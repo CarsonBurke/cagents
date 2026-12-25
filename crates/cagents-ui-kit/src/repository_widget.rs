@@ -13,6 +13,7 @@ use std::{
 #[path = "editor_widget.rs"]
 pub mod text_editor;
 
+mod conflicts;
 mod device_host;
 mod diff_find;
 mod diff_layout;
@@ -31,8 +32,9 @@ mod trail;
 mod typing;
 mod update;
 mod view;
+pub use conflicts::KeptLines;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
-pub use diff_selection::LinesRef;
+pub use diff_selection::{DiffKeyboard, LinesRef};
 pub use file_host::{DeviceFiles, FileHost};
 pub use match_target::{MatchMiss, MatchTarget};
 pub use runtime::ClosingSave;
@@ -41,9 +43,9 @@ pub use typing::LineEdit;
 #[cfg(test)]
 use view::{
     DIFF_MARKER_WIDTH, DIFF_ROW_PADDING, DiffAnnotationMeasure, DiffFold, DiffHorizontalContent,
-    DiffReviewContext, DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy,
-    DiffViewportReport, DrawnCode, completion_row, diff_fold_row, diff_header, diff_model_view,
-    diff_surface, editable_document_view, editor_surface, find_strip, inline_diff_row,
+    DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy, DiffViewportReport, DrawnCode,
+    completion_row, diff_fold_row, diff_header, diff_model_view, diff_surface,
+    disk_comparison_view, editable_document_view, editor_surface, find_strip, inline_diff_row,
     inline_diff_row_with_review, pdf_document_view, replace_field_key, split_diff_row,
     split_diff_row_with_review, staging_choices,
 };
@@ -55,7 +57,7 @@ pub use view::{
     view_with_review,
 };
 use view::{
-    DiffTypography, corresponding_change, corresponding_row, diff_row_lines,
+    DiffReviewContext, DiffTypography, corresponding_change, corresponding_row, diff_row_lines,
     local_file_error_detail, read_only_detail, review_begin_anchor,
 };
 #[cfg(test)]
@@ -682,7 +684,7 @@ impl TabFocus<'_> {
     pub fn description(self) -> String {
         let toggle = self.toggle.map(|chord| {
             crate::interaction::KeyChord::new(chord)
-                .label()
+                .spoken()
                 .into_owned()
         });
         if self.moves {
@@ -693,7 +695,7 @@ impl TabFocus<'_> {
             description
         } else {
             let mut description =
-                "Tab indents. To leave the editor, press Escape, then Tab or Shift+Tab.".to_owned();
+                "Tab indents. To leave the editor, press Escape, then Tab or Shift Tab.".to_owned();
             if let Some(chord) = toggle {
                 description.push_str(&format!(" Press {chord} to make Tab move focus instead."));
             }
@@ -1039,6 +1041,18 @@ pub enum RepositoryAction {
         shown: Box<ShownConflict>,
         keep: ConflictSide,
     },
+    /// Replaces one of the conflicts marked in the text at `revision` with the
+    /// lines kept of it, as one edit that Undo takes back.
+    KeepLines {
+        card: CardId,
+        revision: u64,
+        conflict: usize,
+        keep: KeptLines,
+    },
+    /// Opens the text of a file in conflict at the first of its conflicts.
+    EditConflicts {
+        card: CardId,
+    },
     /// [`Self::StageHunk`] for the changes among the selected lines alone;
     /// [`RepositoryRuntime::line_staging`] says what to run.
     StageLines {
@@ -1300,8 +1314,13 @@ pub enum DiffTextCommand {
     /// Stages them, or unstages them in the staged comparison.
     StageLines,
     RevertLines,
+    /// [`Self::StageLines`] for the whole change that has them.
+    StageChange,
+    RevertChange,
     OpenInEditor,
     AskAgent,
+    /// Begins a review comment on the lines.
+    Comment,
     SelectAll,
     Find,
 }
@@ -1369,6 +1388,8 @@ impl RepositoryAction {
             | Self::StageSelected { card, .. }
             | Self::StageHunk { card, .. }
             | Self::ResolveConflict { card, .. }
+            | Self::KeepLines { card, .. }
+            | Self::EditConflicts { card }
             | Self::StageLines { card, .. }
             | Self::RevertLines { card, .. }
             | Self::LinesRefused { card, .. }
@@ -1487,6 +1508,14 @@ impl RepositoryAction {
                 | Self::ReadingDue { .. }
                 | Self::MarkdownDue { .. }
                 | Self::DiagramsRendered { .. }
+                // The comparison asks for its rows' heights on every frame
+                // until it has them, and draws the next frame to ask again.
+                | Self::MeasureDiffWrap { .. }
+                | Self::DiffWrapMeasured { .. }
+                | Self::DiffAnnotations { .. }
+                // The search field reports once that the keyboard left it,
+                // as for the dialog that took it.
+                | Self::FindInputFocus { focused: false, .. }
         )
     }
 }
@@ -1637,6 +1666,8 @@ struct EditorDocument {
     /// The brackets last found beside the caret, for the text and caret they
     /// were found at.
     matched_brackets: std::cell::Cell<Option<typing::MatchedBrackets>>,
+    /// The conflicts last read from the text, and at which revision.
+    conflicts: std::cell::RefCell<Option<(u64, Arc<conflicts::Conflicts>)>>,
 }
 
 /// What a save whose disk didn't confirm it means for the text. The write
@@ -2847,6 +2878,14 @@ enum Search {
 /// lists after it, before the next `HEAD`.
 const MAX_SEARCH_RETRIES: u8 = 2;
 
+/// What a comparison of `path` showed before it was read again and had no
+/// change left, which it may be before Git's list says where the change went.
+struct EmptiedDiff {
+    path: PathBuf,
+    basis: DiffBasis,
+    model: Arc<DiffModel>,
+}
+
 /// A comparison the pane went over to because an agent staged, unstaged or
 /// committed the change being read.
 #[derive(Debug, Clone, PartialEq)]
@@ -3106,10 +3145,28 @@ struct SourceLineAnchor {
     /// How far into that line, in line heights.
     fraction: f64,
     horizontal: f32,
+    /// Land on the row that holds `line` itself rather than walking back over
+    /// preceding deletion rows, which can push a jumped-to line comment below
+    /// the viewport over a large deletion hunk.
+    exact: bool,
+}
+
+/// The gutter Shift-click anchor for an open line review comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReviewLineAnchor {
+    identity: AsyncIdentity,
+    basis: DiffBasis,
+    /// Non-extending anchor the comment started from: a single line for a
+    /// gutter click, or the full span for "Comment on selected lines" or a
+    /// restored multi-line draft.
+    origin: crate::pull_request_review::discussion::Anchor,
+    /// Latest range requested for the open composer, matched against the live
+    /// composer on sync so a closed or refused draft cannot stay anchored.
+    active: crate::pull_request_review::discussion::Anchor,
 }
 
 /// Scroll coordinates only: the selected document remains the sole live buffer.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct FileViewportAnchors {
     editor: text_editor::ScrollPosition,
     /// Whether the reader has moved the editor since it was last placed for
@@ -3117,7 +3174,26 @@ struct FileViewportAnchors {
     /// they do, entering Diff keeps the comparison's own place.
     editor_moved: bool,
     preview: f32,
+    /// The comparison `diff` belongs to. Diff anchors name model rows and
+    /// change indices of that comparison, so opening the same path on another
+    /// basis must not apply them.
+    diff_basis: Option<DiffBasis>,
     diff: [Option<DiffViewportAnchor>; 2],
+}
+
+impl FileViewportAnchors {
+    /// Discards diff anchors unless they belong to `basis`, leaving editor and
+    /// preview scroll coordinates intact.
+    fn retain_diff_for_basis(&mut self, basis: &DiffBasis) {
+        if self.diff_basis.as_ref() != Some(basis) {
+            self.clear_diff();
+        }
+    }
+
+    fn clear_diff(&mut self) {
+        self.diff_basis = None;
+        self.diff = [None; 2];
+    }
 }
 
 /// The files of a pull request that have a discussion or an open draft.
@@ -3371,6 +3447,8 @@ pub struct RepositoryRuntime {
     kept_comparison: Option<(PathBuf, DiffBasis)>,
     /// The change on screen, once Git no longer lists it.
     departed: Option<Departed>,
+    /// The change last on screen in a comparison that has none any more.
+    emptied: Option<EmptiedDiff>,
     /// The comparison the pane went over to by itself.
     followed: Option<Followed>,
     /// Whose disk and Git answer this pane's reads, listings and
@@ -3444,6 +3522,9 @@ pub struct RepositoryRuntime {
     /// A Git mutation of this worktree has been admitted and has not
     /// finished, so the comparison on screen may already be out of date.
     index_mutation_in_flight: bool,
+    /// What was last reverted, until the host has said so; see
+    /// [`RepositoryRuntime::take_reverted`].
+    reverted: Option<String>,
     /// Last comparison stays readable while Git refreshes this file, or
     /// while it is rebuilt in a new presentation.
     stale_diff: Option<RetainedDiff>,
@@ -3574,16 +3655,15 @@ pub struct RepositoryRuntime {
     /// the current buffer place it: a stale working comparison's rows cannot
     /// name that line after edits above it.
     pending_diff_source: Option<SourceLineAnchor>,
+    /// A line asked to be shown by a review while the comparison is still
+    /// loading, held until its rows arrive.
+    pending_reviewed_line: Option<(crate::github::ReviewDiffSide, u64)>,
     /// Where the comparison of this file about to be opened starts.
     opens_at: Option<(PathBuf, DiffStart)>,
     /// Where the comparison on screen starts, until its rows exist.
     pending_start: Option<DiffStart>,
     diff_layout_revision: u64,
-    review_line_anchor: Option<(
-        AsyncIdentity,
-        DiffBasis,
-        crate::pull_request_review::discussion::Anchor,
-    )>,
+    review_line_anchor: Option<ReviewLineAnchor>,
     diff_horizontal: f32,
     /// Where the diff scrollable was last seen scrolled, written directly by
     /// `DiffScrollObserver` without emitting per-frame `DiffViewport` messages.
@@ -3633,6 +3713,9 @@ pub struct RepositoryRuntime {
     /// A line, and column on it, asked of a file still loading, as
     /// "path:line" in quick open names one. See [`Self::go_to_line_on_open`].
     pending_line: Option<(PathBuf, usize, Option<usize>)>,
+    /// A conflicted text file opened from Source Control, waiting to land in
+    /// the editor at its first conflict marker once its buffer loads.
+    pending_conflict_open: Option<PathBuf>,
     /// A match to show in the file still loading, and whether the reader goes
     /// to it.
     pending_match: Option<(PathBuf, Box<MatchTarget>, bool)>,
@@ -4431,6 +4514,7 @@ pub fn load_directory_listing(root: &Path, relative: &Path) -> Result<Vec<Reposi
     // links among its entries are still listed rather than followed.
     let root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
     let handle_root = crate::fs_safety::Root::open(&root).map_err(|error| error.to_string())?;
+    crate::editor::retained_save::interrupted::finish(&handle_root, relative);
     let (names, more) = crate::fs_safety::first_entries_beneath(&handle_root, relative, LIMIT)
         .map_err(|error| error.to_string())?;
     if more {
@@ -4768,5 +4852,7 @@ fn repository_files(files: &WorkingFiles, status: &StatusSnapshot) -> Vec<Reposi
         .collect()
 }
 
+#[cfg(test)]
+mod diff_page_tests;
 #[cfg(test)]
 mod tests;

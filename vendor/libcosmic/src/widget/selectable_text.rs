@@ -13,6 +13,9 @@ use iced_core::{
 };
 use std::borrow::Cow;
 
+/// How far outside the text its focus ring is drawn.
+const FOCUS_RING_GAP: f32 = 3.0;
+
 type InnerText<'a> = iced_core::widget::text::Text<'a, crate::Theme, Renderer>;
 
 /// A selectable text widget with right-click context menu support.
@@ -61,6 +64,15 @@ impl<'a> SelectableText<'a> {
     /// Pass `false` to keep text selection but disable the context menu.
     pub fn context_menu(mut self, enabled: bool) -> Self {
         self.context_menu = enabled;
+        self
+    }
+
+    /// Controls whether Tab stops on the text while it is selectable. Off by
+    /// default: a click focuses it.
+    ///
+    /// Pass `true` for text that can only be copied by selecting it.
+    pub fn focus_stop(mut self, enabled: bool) -> Self {
+        self.inner = self.inner.focus_stop(enabled);
         self
     }
 
@@ -285,7 +297,8 @@ impl<'a, Message: Clone + 'static> Widget<Message, crate::Theme, Renderer> for S
             inner_tree, renderer, theme, defaults, layout, cursor, viewport,
         );
 
-        // draw a border when the text is focused
+        // draw a border around the text, clear of its letters, when it is
+        // focused from the keyboard
         use iced_core::renderer::Renderer as RendererExt;
         use iced_core::widget::text::State as TextState;
 
@@ -297,7 +310,7 @@ impl<'a, Message: Clone + 'static> Widget<Message, crate::Theme, Renderer> for S
             let accent: Color = cosmic.accent.base.into();
             renderer.fill_quad(
                 renderer::Quad {
-                    bounds: layout.bounds(),
+                    bounds: layout.bounds().expand(FOCUS_RING_GAP),
                     border: iced_core::Border {
                         color: accent,
                         width: 1.0,
@@ -464,12 +477,21 @@ impl<'a, Message: Clone + 'static> Widget<Message, crate::Theme, Renderer> for S
         state: &Tree,
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
-        let inner_state = if self.shows_context_menu() {
-            &state.children[0]
-        } else {
-            state
-        };
-        w::<Message>(&self.inner).a11y_nodes(layout, inner_state, cursor)
+        if !self.shows_context_menu() {
+            return w::<Message>(&self.inner).a11y_nodes(layout, state, cursor);
+        }
+        let inner_state = &state.children[0];
+        let text = w::<Message>(&self.inner).a11y_nodes(layout, inner_state, cursor);
+        let menu = crate::widget::text_context_menu::overlay_nodes(
+            &self.inner,
+            inner_state,
+            &state
+                .state
+                .downcast_ref::<TextWrapperState>()
+                .menu_bar_state,
+            Vector::ZERO - layout.virtual_offset(),
+        );
+        iced_accessibility::A11yTree::join([text, menu].into_iter())
     }
 
     fn id(&self) -> Option<iced_core::widget::Id> {

@@ -74,7 +74,6 @@ pub struct WorktreeOperationReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct WorktreeJournal {
     pub(super) version: u32,
     pub(super) request: CreateWorktreeRequest,
@@ -828,7 +827,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 ).into());
             }
             if let Some(worktree) = self
-                .list_worktrees(&journal.request.repository, cancellation)?
+                .list_checkouts(&journal.request.repository, cancellation)?
                 .iter()
                 .find(|worktree| {
                     worktree.branch.as_deref() == Some(journal.request.branch.full_ref().as_str())
@@ -1493,7 +1492,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             }
             if residual.branch_exists && journal.existing_branch_oid.is_none() {
                 journal.detail = format!(
-                    "The branch {} was left without a worktree. Create the worktree again to use that branch.{}",
+                    "The branch {} was left without a worktree. Create the worktree again, with the base left empty, to use that branch.{}",
                     journal.request.branch.as_str(),
                     failure_reason(journal)
                 );
@@ -1550,7 +1549,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             ))
             .into());
         }
-        for worktree in self.list_worktrees(&request.repository, cancellation)? {
+        for worktree in self.list_checkouts(&request.repository, cancellation)? {
             let missing = !worktree.path.exists();
             if (made && worktree.path == request.destination)
                 || (request.replaces_missing
@@ -1767,45 +1766,61 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     ) -> Result<Vec<WorktreeOperationReport>, S::Error> {
         let mut reports = Vec::new();
         for operation in store.journaled_worktree_operations()? {
-            let Some(mut journal) = WorktreeJournal::decode(&operation) else {
-                reports.push(WorktreeOperationReport {
-                    operation_id: operation.id,
-                    generation: operation.base_generation,
-                    request: None,
-                    state: WorktreeOperationState::MalformedPayload,
-                    outcome: None,
-                    detail: "cagents can't read its record of this creation".into(),
-                    created_at_unix_ms: operation.created_at_unix_ms,
-                });
-                continue;
-            };
-            if matches!(
-                operation.status,
-                PendingOperationStatus::Pending | PendingOperationStatus::NeedsReconciliation
-            ) {
-                // Settlement at launch races every process the daemon is
-                // starting - restored terminals, status polls - and each of
-                // those briefly holds a copy of this lease between fork and
-                // exec. Read without grace, that copy was "a live child" and
-                // an operation that had in fact settled was handed to the
-                // user to reconcile by hand. The grace is the same bound the
-                // in-process path accepts, and costs nothing uncontended.
-                self.settle_worktree_journal(&mut journal, CLEANUP_GRACE);
-                reports.push(finish_worktree_journal(
-                    store,
-                    &journal,
-                    &operation.payload,
-                    operation.created_at_unix_ms,
-                    &|_| {},
-                ));
-            } else {
-                reports.push(self.guard_created_pr_checkout_report(
-                    &journal,
-                    journal.report(operation.created_at_unix_ms),
-                ));
-            }
+            reports.push(self.settle_worktree_operation(store, &operation));
         }
         Ok(reports)
+    }
+
+    /// [`Self::rehydrate_worktree_operations`] for one creation, or `None` if
+    /// `store` has none of that identity. It must not be under way here.
+    pub fn rehydrate_worktree_operation<S: WorktreeOperationStore>(
+        &self,
+        store: &S,
+        id: OperationId,
+    ) -> Result<Option<WorktreeOperationReport>, S::Error> {
+        let operation = store.journaled_worktree_operation(id)?;
+        Ok(operation.map(|operation| self.settle_worktree_operation(store, &operation)))
+    }
+
+    fn settle_worktree_operation(
+        &self,
+        store: &impl WorktreeOperationStore,
+        operation: &PendingOperation,
+    ) -> WorktreeOperationReport {
+        let Some(mut journal) = WorktreeJournal::decode(operation) else {
+            return WorktreeOperationReport {
+                operation_id: operation.id,
+                generation: operation.base_generation,
+                request: None,
+                state: WorktreeOperationState::MalformedPayload,
+                outcome: None,
+                detail: "cagents can't read its record of this creation".into(),
+                created_at_unix_ms: operation.created_at_unix_ms,
+            };
+        };
+        if !matches!(
+            operation.status,
+            PendingOperationStatus::Pending | PendingOperationStatus::NeedsReconciliation
+        ) {
+            return self.guard_created_pr_checkout_report(
+                &journal,
+                journal.report(operation.created_at_unix_ms),
+            );
+        }
+        // Settlement at launch races every process the daemon is starting -
+        // restored terminals, status polls - and each of those briefly holds a
+        // copy of this lease between fork and exec. Read without grace, that
+        // copy was "a live child" and an operation that had in fact settled was
+        // handed to the user to reconcile by hand. The grace is the same bound
+        // the in-process path accepts, and costs nothing uncontended.
+        self.settle_worktree_journal(&mut journal, CLEANUP_GRACE);
+        finish_worktree_journal(
+            store,
+            &journal,
+            &operation.payload,
+            operation.created_at_unix_ms,
+            &|_| {},
+        )
     }
 }
 

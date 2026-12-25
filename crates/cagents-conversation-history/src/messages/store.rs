@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 /// Raised when a row or what is read from the transcripts changes meaning; a
 /// file of any other version is made again.
-const SCHEMA: i32 = 1;
+const SCHEMA: i32 = 2;
 /// Messages worth another thread to search.
 const SHARE: i64 = 4_096;
 /// The words of a query that are looked for, each a bit of
@@ -254,6 +254,23 @@ impl Store {
         tx.commit()?;
         self.unwiped = true;
         self.wipe_rest()
+    }
+
+    /// Keeps the number that the file system of each transcript has now, by
+    /// which [`Known::deleted`] goes.
+    pub(super) fn renumber(&mut self, transcripts: &[(PathBuf, u64)]) -> Result<(), Trouble> {
+        if transcripts.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (path, device) in transcripts {
+            tx.prepare_cached("UPDATE transcripts SET device = ?2 WHERE path = ?1")?
+                .execute(params![bytes(path), device.cast_signed()])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Has what was deleted overwritten in the file now, rather than when it

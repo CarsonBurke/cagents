@@ -441,6 +441,17 @@ pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> Result<(
     Ok(())
 }
 
+/// Writes a payload that is already encoded.
+pub(super) fn write_payload(writer: &mut impl Write, payload: &[u8]) -> Result<(), FrameError> {
+    validate_frame_length(payload.len(), MAX_FRAME_BYTES)?;
+    let mut frame = Vec::with_capacity(LENGTH_PREFIX_BYTES + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(payload);
+    writer.write_all(&frame)?;
+    writer.flush()?;
+    Ok(())
+}
+
 fn validate_frame_length(length: usize, maximum: usize) -> Result<(), FrameError> {
     if length == 0 || length > maximum {
         return Err(FrameError::InvalidLength {

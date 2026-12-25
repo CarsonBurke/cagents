@@ -1,6 +1,5 @@
 use super::{
-    Handle, MIN_HANDLE, SharedHost, caller, directory, earlier, registry, resolve_id,
-    routing_lineages,
+    Handle, SharedHost, caller, directory, earlier, registry, resolve_id, routing_lineages,
 };
 use crate::{
     agent_execution::{
@@ -8,7 +7,7 @@ use crate::{
     },
     chat::runtime::{CompactionOwner, Handle as Conversation, IdleCompaction, Rejection},
     host::chat::Availability,
-    model::TerminalId,
+    model::{MIN_ID_PREFIX, TerminalId},
 };
 use std::{
     collections::BTreeMap,
@@ -52,9 +51,9 @@ pub(in crate::host::agent_execution) fn compact(
     let live = directory::live_sessions(host);
     let registry = registry(host)?;
     let prefix = name.to_ascii_lowercase();
-    if prefix.len() < MIN_HANDLE {
+    if prefix.len() < MIN_ID_PREFIX {
         return Err(format!(
-            "Name the session by at least {MIN_HANDLE} characters of its ID"
+            "Name the session by at least {MIN_ID_PREFIX} characters of its ID"
         ));
     }
     let (lineage, lineages) = {
@@ -122,7 +121,7 @@ pub(in crate::host::agent_execution) fn compact(
             provider,
             conversation,
             || {
-                super::super::account_info::Accounts::load(now)
+                super::super::account_info::Accounts::load(host, now)
                     .and_then(|accounts| accounts.of(provider, conversation))
             },
             now,

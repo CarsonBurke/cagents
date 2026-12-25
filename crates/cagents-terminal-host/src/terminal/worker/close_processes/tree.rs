@@ -218,7 +218,7 @@ impl Procfs for LinuxProcfs<'_> {
     }
 
     fn namespace(&self, pid: libc::pid_t) -> io::Result<(usize, libc::pid_t)> {
-        let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+        let status = crate::process::stat::read_lossy(format!("/proc/{pid}/status"))?;
         let pids = status
             .lines()
             .find_map(|line| line.strip_prefix("NSpid:"))
@@ -241,7 +241,7 @@ impl Procfs for LinuxProcfs<'_> {
 
     fn activity(&self, pid: libc::pid_t, thread: libc::pid_t) -> io::Result<ThreadActivity> {
         let invalid = || io::Error::from(io::ErrorKind::InvalidData);
-        let status = fs::read_to_string(format!("/proc/{pid}/task/{thread}/status"))?;
+        let status = crate::process::stat::read_lossy(format!("/proc/{pid}/task/{thread}/status"))?;
         let field = |name: &str| {
             status
                 .lines()

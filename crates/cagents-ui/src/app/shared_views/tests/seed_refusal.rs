@@ -79,6 +79,81 @@ fn refused_seed_retry_succeeds_and_clears_the_persistent_notice() {
     assert!(!app.has_refused_view_seeds());
 }
 
+/// A restored channel with a chat the registry can't take, beside a pane it
+/// can. The seed's answer shows the one, and the other opens as this window's
+/// own rather than hold its channel back or pass for a copy of a message.
+#[test]
+fn a_restored_chat_its_seed_left_out_opens_beside_the_panes_it_took() {
+    let (mut app, channel, _, pane) = channel_move_fixture();
+    let scope = Scope::Channel(channel);
+    drop(app.new_native_chat(crate::agent::Provider::Claude, Some("/repo".into())));
+    let card = app.workspace.focused().unwrap();
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+        panic!("a native chat expected");
+    };
+    let mut source = runtime.session.clone();
+    source.launch.session_id = Some("conversation".into());
+    app.card_state_mut(card).unwrap().kind = CardKind::Chat(source.clone());
+    assert_eq!(app.local_view_cards(&scope), [pane.id, card]);
+    app.workspace_model.views.clear();
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(app.workspace_model.identity);
+    app.shared_views = State::for_workspace(&app.durable);
+    app.chat_ui = chat_ui::State::with_draft_attachments(
+        HashMap::from([(card, "half a thought".into())]),
+        HashMap::new(),
+    );
+    app.await_shared_chat_admission(card, source.clone());
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    drop(app.reconcile_shared_views());
+    assert_eq!(seeds_for(&rx, &scope), 1);
+    assert!(app.chat_awaiting_admission(card));
+
+    succeed(&mut app, &scope, pane.clone());
+    assert_eq!(app.local_view_cards(&scope), [pane.id, card]);
+    assert!(!app.has_refused_view_seeds());
+    assert!(!app.is_retained_chat_copy(card));
+    assert!(
+        !app.chat_awaiting_admission(card) && app.chat_start_matches(card, &source),
+        "it attaches to its conversation, or offers to reconnect"
+    );
+    assert_eq!(app.held_chat_draft(card), Some("half a thought"));
+
+    // Offered once more on its own, it is refused alone and stays here.
+    drop(app.reconcile_shared_views());
+    let inserts = |rx: &TestModelRequests| {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|edit| match edit {
+                ModelEdit::ChangeView {
+                    scope,
+                    operation,
+                    change: Change::Insert { pane, .. },
+                    ..
+                } if pane.id == card => Some((scope, operation)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let [(owner, operation)] = &inserts(&rx)[..] else {
+        panic!("one offer expected");
+    };
+    assert_eq!(*owner, scope);
+    drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
+        scope: scope.clone(),
+        operation: *operation,
+        error: "The chat belongs to another daemon".into(),
+    }));
+    for _ in 0..3 {
+        drop(app.reconcile_shared_views());
+        app.publish_view_changes();
+    }
+    assert!(inserts(&rx).is_empty(), "it isn't offered again and again");
+    assert_eq!(app.local_view_cards(&scope), [pane.id, card]);
+    assert!(app.shared_views.retained.contains(&card));
+    assert!(!app.is_retained_chat_copy(card));
+    assert!(app.chat_start_matches(card, &source));
+}
+
 #[test]
 fn repeated_seed_refusal_keeps_the_new_reason_without_a_retry_loop() {
     let (mut app, scope, _, rx) = seeding_window();

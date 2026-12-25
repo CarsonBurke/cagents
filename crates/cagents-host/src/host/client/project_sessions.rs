@@ -8,6 +8,7 @@ use crate::{
         agent_execution::continuation,
         chat,
         state::{ClientId, HostState},
+        work::removal::discards,
         workspace,
         worktree_removal::Reservation,
     },
@@ -53,20 +54,46 @@ pub(super) fn remove_worktree(
         return Err(refusal(crate::worktree_cleanup::WORKTREE_CHANGED));
     }
     if close_sessions {
-        removal.ensure_removable().map_err(refusal)?;
+        removal.ensure_removable(deadline).map_err(refusal)?;
+        discards::ensure_none_for_older_window(removal.checkout().path()).map_err(refusal)?;
         let scope = ProjectSessionScope::new(vec![reservation.path().to_owned()], Vec::new());
         // Launch ownership authorizes the close. A reported working
         // directory can be stale or supplied by terminal output, so it only
         // contributes to the refusal checks below.
+        //
+        // What closing these won't end refuses the removal, so it does before
+        // any of them closes. macOS can't tell an outside program from what
+        // these run, so there only the check after they close refuses it.
+        reservation.ensure_no_visitors(host).map_err(refusal)?;
+        reservation.ensure_unclaimed(host).map_err(refusal)?;
+        reservation
+            .ensure_no_outside_processes(&[])
+            .map_err(refusal)?;
+        // The windows that ask this way never showed these to the person.
+        if let Some(agent) = stopped_agents(host, client_id, &scope)
+            .map_err(refusal)?
+            .first()
+        {
+            let agent = match &agent.name {
+                Some(name) => format!("The stopped agent \u{201c}{name}\u{201d}"),
+                None => "A stopped agent".into(),
+            };
+            return Err(refusal(format!(
+                "{agent} still belongs to this worktree. Close it, then try again; nothing was closed."
+            )));
+        }
         close_owned(host, client_id, None, &scope, || {
             check_close_open(host, deadline)?;
             removal.ensure_directories_current().map_err(refusal)
         })?;
+        reservation.await_automations(host).map_err(refusal)?;
     }
     reservation.ensure_unoccupied(host).map_err(refusal)?;
+    let checkout = removal.checkout().path().to_owned();
     removal
         .remove(deadline, || {
             reservation.ensure_no_device_processes()?;
+            discards::ensure_none_for_older_window(&checkout)?;
             check_close_open(host, deadline).map_err(|error| error.message)
         })
         .map_err(refusal)
@@ -416,7 +443,7 @@ fn close_owned(
                 continue;
             }
         };
-        match chat::close_captured(host, target) {
+        match chat::close_for_good(host, target) {
             Err(error)
                 if host
                     .lock()
@@ -428,10 +455,7 @@ fn close_owned(
             }
             // A conversation closed with its project takes its schedule and
             // lines with it.
-            _ => {
-                super::super::schedules::closed(host, session.id);
-                continuation::closed_for_good(host, session.id);
-            }
+            _ => continuation::closed_for_good(host, session.id),
         }
     }
     // Closing native actors can retire their PTYs. Inventory them after the

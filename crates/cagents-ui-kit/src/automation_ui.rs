@@ -1686,7 +1686,7 @@ fn held_reason(
             // It has no session to close, and only a restart proves that a
             // command nobody heard from again has ended.
             Some(crate::automations::LifecycleCause::PrecheckInterrupted) => {
-                "cagents can't tell whether its first command has ended. Restarting the computer clears this"
+                "cagents can't tell whether its first command has ended. Restarting the computer it runs on clears this"
             }
             _ => "See to the run it is stopped at first",
         })
@@ -1988,15 +1988,6 @@ impl State {
         self.draft.is_none()
             && self.confirmation.is_none()
             && !self.pending.is_some_and(|(_, pending)| pending.command())
-    }
-
-    /// Notification reads may supersede background polling, never a draft,
-    /// confirmation or foreground request owned by the user.
-    pub fn can_open_lifecycle(&self) -> bool {
-        self.can_open_run()
-            && self
-                .pending
-                .is_none_or(|(_, pending)| pending.background_read())
     }
 
     /// Makes way for a notice or link that opens an automation: what was
@@ -5383,14 +5374,14 @@ impl State {
         let body = if listing.is_empty() {
             content
         } else {
-            let mut search = crate::ui_controls::field::search("Filter automations", &self.search)
-                .on_input(Action::Search)
-                .width(Length::Fill);
-            if !self.search.is_empty() {
-                search = search.trailing_icon(crate::ui_controls::field::clear(Action::Search(
-                    String::new(),
-                )));
-            }
+            let search = crate::ui_controls::field::clearable(
+                crate::ui_controls::field::search("Filter automations", &self.search)
+                    .id(widget::Id::new("automations.filter"))
+                    .on_input(Action::Search)
+                    .width(Length::Fill),
+                &self.search,
+                Some(Action::Search(String::new())),
+            );
             let side_by_side = width >= SIDE_BY_SIDE_WIDTH;
             // The field stays put while its rows scroll beneath it.
             let list = widget::column::with_children(vec![

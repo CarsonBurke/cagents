@@ -197,7 +197,7 @@ impl Recovery {
         }) || self
             .server_version
             .as_ref()
-            .is_some_and(|version| !VERIFIED_CODEX_VERSIONS.contains(&version.as_str()))
+            .is_some_and(|version| !super::NativeContinuity::names_a_release(version))
         {
             return Err("Native holder has invalid provider confirmation".into());
         }
@@ -231,8 +231,8 @@ impl Recovery {
         identity: super::protocol::ServerIdentity,
         process: crate::daemon::holder_registry::Process,
     ) -> Result<(), String> {
-        let version = verified_codex_version(&identity.user_agent)
-            .ok_or("This Codex version has no verified crash-continuity contract")?;
+        let version = codex_version(&identity.user_agent)
+            .ok_or("This server doesn't say which version of Codex it is")?;
         if !identity.canonical_home.is_absolute()
             || identity.reported_home.is_empty()
             || identity.reported_home.len() > 4096
@@ -376,31 +376,26 @@ fn issued_source_matches(issued: &super::Session, source: &super::Session) -> bo
     issued.id == source.id && issued.proof == source.proof && issued == source
 }
 
-/// Versions verified with an isolated Responses API fixture while disconnecting
-/// during a long command, a yielded-command poll, and a pending approval.
-/// This is deliberately an allowlist: a 0.x version increment is not a promise
-/// that an app-server preserves all three boundaries without a client.
-///
-/// `crates/cagents-host/tests/codex_continuity_qualification.rs` is that verification, run against
-/// the real executable through a killed daemon. A version belongs here only
-/// after it passes; a server of any other version ends with its daemon.
-pub(crate) const VERIFIED_CODEX_VERSIONS: &[&str] =
-    &["0.157.1", "0.160.1", "0.161.0", "0.162.0", "0.172.0"];
-
 /// Codex's initialize response includes its own version in a user agent whose
 /// prefix is the client name supplied by this application. Use that response
 /// from the actual owned server, rather than a separate executable probe that
-/// could race an installation update.
+/// could race an installation update. Of a prerelease or a build of one, this
+/// is the release it belongs to.
+///
+/// A server that says it outlives its daemon, whatever its version is. Never
+/// compare it with versions this build knows: the holder may be one a later
+/// release left behind, with a Codex that is newer than this build. Every
+/// version tried so far goes on with its turn, see
+/// `crates/cagents-host/tests/codex_continuity_qualification.rs`.
 pub(crate) fn codex_version(user_agent: &str) -> Option<&str> {
-    user_agent
+    let version = user_agent
         .strip_prefix("cagents/")?
         .split_whitespace()
-        .next()
-}
-
-/// The server's version, when it is one whose continuity was verified.
-pub(crate) fn verified_codex_version(user_agent: &str) -> Option<&str> {
-    codex_version(user_agent).filter(|version| VERIFIED_CODEX_VERSIONS.contains(version))
+        .next()?;
+    let release = version
+        .split_once(['-', '+'])
+        .map_or(version, |(release, _)| release);
+    super::NativeContinuity::names_a_release(release).then_some(release)
 }
 
 #[cfg(test)]
@@ -595,31 +590,61 @@ mod tests {
     }
 
     #[test]
-    fn native_continuity_requires_the_exact_tested_server_version() {
-        assert_eq!(
-            verified_codex_version("cagents/0.157.1 (Linux; x86_64) terminal (cagents; 0.1.3)"),
-            Some("0.157.1")
-        );
-        assert_eq!(
-            verified_codex_version("cagents/0.160.1 (Linux; x86_64) unknown (cagents; 0.1.3)"),
-            Some("0.160.1")
-        );
-        // An unverified server still reports which version it is, so the
-        // conversation it leaves without durability can be named.
-        assert_eq!(codex_version("cagents/0.158.0 (Linux)"), Some("0.158.0"));
-        assert_eq!(codex_version("another-client/0.157.1 (Linux)"), None);
-        for user_agent in [
-            "cagents/0.153.0 (Linux)",
-            "cagents/0.157.2 (Linux)",
-            "cagents/0.158.0 (Linux)",
-            "cagents/1.0.0 (Linux)",
-            "cagents/0.157.1-dev (Linux)",
-            "cagents/0.157.10 (Linux)",
-            "another-client/0.157.1 (Linux)",
-            "cagents/",
-            "",
+    fn every_codex_that_names_its_version_outlives_the_daemon() {
+        for (user_agent, version) in [
+            (
+                "cagents/0.157.1 (Linux; x86_64) terminal (cagents; 0.1.3)",
+                Some("0.157.1"),
+            ),
+            ("cagents/0.153.0 (Linux)", Some("0.153.0")),
+            ("cagents/1.0.0 (Linux)", Some("1.0.0")),
+            ("cagents/0.180.0-alpha.3 (Linux)", Some("0.180.0")),
+            ("cagents/0.180.0+build.7 (Linux)", Some("0.180.0")),
+            ("another-client/0.157.1 (Linux)", None),
+            ("cagents/ (Linux)", None),
+            ("cagents/latest (Linux)", None),
+            ("cagents/-alpha.3 (Linux)", None),
+            ("cagents/0.157.1\u{202e} (Linux)", None),
+            ("cagents/", None),
+            ("", None),
         ] {
-            assert_eq!(verified_codex_version(user_agent), None, "{user_agent}");
+            assert_eq!(codex_version(user_agent), version, "{user_agent}");
+
+            let mut held = recovery();
+            let boot = held.source.proof.as_ref().unwrap().boot_id.clone();
+            let mut identity = server_identity();
+            identity.user_agent = user_agent.into();
+            let confirmed = held.confirm(
+                uuid::Uuid::new_v4().to_string(),
+                identity,
+                crate::daemon::holder_registry::Process { pid: 42, start: 1 },
+            );
+            assert_eq!(confirmed.is_ok(), version.is_some(), "{user_agent}");
+            assert_eq!(held.is_durable(), version.is_some(), "{user_agent}");
+            assert_eq!(held.server_version.as_deref(), version, "{user_agent}");
+            held.validate(&boot).unwrap();
+            // Whoever else reads the chat has to agree.
+            assert!(held.source.has_valid_native_continuity(), "{user_agent}");
+        }
+    }
+
+    #[test]
+    fn a_holder_whose_server_version_is_no_version_is_refused() {
+        let mut held = recovery();
+        let boot = held.source.proof.as_ref().unwrap().boot_id.clone();
+        held.confirm(
+            uuid::Uuid::new_v4().to_string(),
+            server_identity(),
+            crate::daemon::holder_registry::Process { pid: 42, start: 1 },
+        )
+        .unwrap();
+        held.validate(&boot).unwrap();
+        for version in [String::new(), "latest".into(), "1".repeat(65)] {
+            held.server_version = Some(version.clone());
+            held.source.native_continuity = super::super::NativeContinuity::Durable {
+                provider_version: version.clone(),
+            };
+            assert!(held.validate(&boot).is_err(), "{version}");
         }
     }
 

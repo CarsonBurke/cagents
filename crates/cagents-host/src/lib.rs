@@ -32,6 +32,7 @@ pub(crate) mod account {
 }
 
 pub mod host;
+pub mod supervisor;
 
 cagents::test_binary_setup!();
 

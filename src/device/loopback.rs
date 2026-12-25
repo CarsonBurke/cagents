@@ -94,12 +94,23 @@ pub fn is_loopback(url: &Url) -> bool {
     Destination::of(url).is_some()
 }
 
+/// The port here for each of the devices' this process carries.
+static CARRIED: LazyLock<Mutex<HashMap<(String, Destination), u16>>> =
+    LazyLock::new(Default::default);
+
+/// The port of `device`'s that `url`, an address on this computer, leads to.
+pub fn carried(device: &Device, url: &Url) -> Option<u16> {
+    let here = Destination::of(url)?.port;
+    let carried = CARRIED.lock().unwrap_or_else(|p| p.into_inner());
+    carried
+        .iter()
+        .find(|((host, _), port)| *host == device.host && **port == here)
+        .map(|((_, there), _)| there.port)
+}
+
 /// Makes `url`, a link to `device`'s loopback, reachable from this computer.
 /// The port here is taken at once; connections wait for `carry` to run.
 pub fn open(device: &Device, url: &Url) -> io::Result<Opened> {
-    /// The port here for each of the device's this process carries.
-    static CARRIED: LazyLock<Mutex<HashMap<(String, Destination), u16>>> =
-        LazyLock::new(Default::default);
     let destination = Destination::of(url).ok_or(io::ErrorKind::InvalidInput)?;
     let there = destination.port;
     let key = (device.host.clone(), destination.clone());

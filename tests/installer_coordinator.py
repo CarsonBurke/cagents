@@ -128,6 +128,24 @@ elif args[0] == 'select-install':
     switch = prefix / '.select-fixture'
     switch.symlink_to(selected.relative_to(prefix))
     switch.replace(prefix / 'current')
+elif args[0] == 'take-over-update':
+    assert len(args) == 2
+    assert os.environ['CAGENTS_UI_UPDATE_GUARD_FD'] == 'fixture-only'
+    outcomes = os.environ.get('FIXTURE_TAKE_OVER')
+    if outcomes:
+        version_root = pathlib.Path(sys.argv[0]).resolve().parents[1]
+        assert (version_root / '.cagents-prepared-candidate-v1.json').is_file()
+        record('take-over', job=args[1], executable=str(version_root / 'bin/cagents'))
+        runs = sum(json.loads(line)['event'] == 'take-over' for line in log.read_text().splitlines())
+        outcome = outcomes.split()[runs - 1]
+        if outcome in ('updated', 'updated-then-killed'):
+            prefix = version_root.parents[1]
+            switch = prefix / '.select-fixture'
+            switch.symlink_to(version_root.relative_to(prefix))
+            switch.replace(prefix / 'current')
+        if outcome.endswith('killed'):
+            os.kill(os.getpid(), 9)
+        sys.exit(outcome == 'failed')
 elif args[0] == 'settle-editor-install':
     assert len(args) == 2 and os.environ.get('FIXTURE_COMPATIBLE_WORKER')
     record('settle-editor-install', previous=args[1])
@@ -141,6 +159,20 @@ elif args[:2] == ['daemon', 'capture-update-census']:
                                                'source': fixture_proof if replace_after_compatibility else None,
                                                'terminals': [], 'chats': [],
                                                'checkpoint_before': os.environ.get('FIXTURE_CHECKPOINT_BEFORE')}, separators=(',', ':')))
+elif args[:2] == ['daemon', 'settle-interrupted-update'] and os.environ.get('FIXTURE_INTERRUPTED_UPDATE'):
+    # The real command asks in the terminal; its own tests cover the answers.
+    if args[2:] == ['--help']:
+        print('Usage: cagents daemon settle-interrupted-update')
+        sys.exit(0)
+    assert args[2] == '--prefix' and args[4:] in ([], ['--yes'], ['--yes', '--ignore-running-agents'])
+    assert 'CAGENTS_UI_UPDATE_GUARD_FD' not in os.environ
+    record('settle', executable=pathlib.Path(sys.argv[0]).name, prefix=args[3], answers=args[4:])
+    answer = os.environ['FIXTURE_INTERRUPTED_UPDATE']
+    if answer == 'refused':
+        print('cagents: Nothing was changed.', file=sys.stderr)
+        sys.exit(1)
+    if answer == 'set-aside':
+        print('set-aside')
 elif args[:2] == ['daemon', 'inspect-pending-update-recovery']:
     assert args[2] == '--candidate-cli' and len(args) in (4, 6)
     if len(args) == 6:
@@ -184,7 +216,7 @@ elif args[:2] in (['daemon', 'verify-update-census'], ['daemon', 'inspect-update
             state, accepted = ('no_source', True) if not ready and '--allow-absent' in flags else ('unverified', False)
     elif ready and not os.environ.get('FIXTURE_CENSUS_VERIFICATION_FAILS'):
         state, accepted = 'usable', True
-    elif '--allow-absent' in flags:
+    elif '--allow-absent' in flags and census['checkpoint_before'] is None:
         state, accepted = 'no_source', True
     else:
         state, accepted = 'unverified', False
@@ -347,6 +379,26 @@ class InstallerCoordinator(unittest.TestCase):
         for name in ("curl", "wget", "gh"):
             self.executable(self.tools / name, '#!/bin/sh\nexit 97\n')
         self.executable(self.tools / "cagentsd", '#!/bin/sh\nexit 96\n')
+        # The installer keeps every version while a program that may be ours hides which one it is.
+        # Some tests start such a program, and the suite's parts run side by side, so each test sees
+        # only those that it started itself.
+        find, awk = (shutil.which(name, path=os.defpath) for name in ("find", "awk"))
+        self.executable(self.tools / "find", f"""#!/bin/sh
+[ "$1" = /proc ] || exec {find} "$@"
+{find} "$@" | {awk} -F '\\t' '
+    $2 == "" {{
+        pid = $1
+        sub(".*/", "", pid)
+        while (pid + 0 > 1 && pid + 0 != {os.getpid()}) {{
+            status = "/proc/" pid "/status"
+            pid = 0
+            while ((getline line < status) > 0) if (split(line, field) == 2 && field[1] == "PPid:") pid = field[2]
+            close(status)
+        }}
+        if (pid + 0 != {os.getpid()}) next
+    }}
+    {{ print }}'
+""")
         # The real user manager must never see a fixture's boot unit.
         self.systemctl_calls = self.directory / "systemctl-calls"
         self.executable(
@@ -2464,6 +2516,29 @@ esac
                 (candidate / 'unexpected').unlink(missing_ok=True)
                 (candidate / 'bin\nshare').unlink(missing_ok=True)
 
+    def test_a_prepared_candidate_can_finish_the_update_in_place_of_the_older_updater(self):
+        for outcomes, runs, updated in (('updated', 1, True), ('updated-then-killed went-on', 2, True),
+                                        ('went-back', 1, False), ('failed', 1, False), ('killed killed', 2, False)):
+            with self.subTest(outcomes=outcomes):
+                self.environment['FIXTURE_TAKE_OVER'] = outcomes
+                self.environment['CAGENTS_UI_UPDATE_GUARD_FD'] = 'fixture-only'
+                self.environment['FIXTURE_WINDOWS_PREPARED'] = '1'
+                self.installed_cli(guarded=True)
+                candidate = self.prefix / 'versions' / VERSION
+                result = self.install('--prepare-candidate', JOB)
+                failed = outcomes.split()[-1] in ('failed', 'killed')
+                self.assertEqual(result.returncode != 0, failed, result.stdout + result.stderr)
+                self.assertEqual([(e['event'], e.get('job')) for e in self.events()],
+                                 [('verify', None)] + [('take-over', JOB)] * runs)
+                self.assertEqual(os.readlink(self.prefix / 'current'),
+                                 f'versions/{VERSION}' if updated else 'versions/old')
+                for name in ('.cagents-prepared-candidate-v1.json', '.cagents-prepared-manifest-v1'):
+                    self.assertEqual((candidate / name).exists(), not updated,
+                                     'only a version in use is an ordinary installed tree')
+                self.assertTrue((self.prefix / 'versions/old').is_dir(), 'the previous version stays')
+                self.calls.unlink()
+                shutil.rmtree(self.prefix)
+
     def test_unmarked_existing_candidate_cannot_be_claimed_by_an_ordinary_install(self):
         candidate = self.prepare_candidate()
         self.environment.pop('FIXTURE_WINDOWS_PREPARED')
@@ -2539,6 +2614,292 @@ esac
         self.assertEqual(os.readlink(self.prefix / 'current'), f'versions/{VERSION}')
         self.assertFalse((candidate / '.cagents-prepared-candidate-v1.json').exists())
         self.assertFalse((candidate / '.cagents-prepared-manifest-v1').exists())
+
+    def test_the_release_settles_an_interrupted_update_before_the_installed_coordinator_starts(self):
+        self.installed_cli(guarded=True)
+        self.environment['FIXTURE_INTERRUPTED_UPDATE'] = 'set-aside'
+        result = self.install()
+        self.assert_installed(result, 'installed')
+        self.assertNotIn('stays set aside', result.stderr)
+        events = self.events()
+        self.assertEqual([e['event'] for e in events][:2], ['settle', 'inspect'])
+        # Not the installed one, which can predate the command.
+        self.assertEqual(events[0]['executable'], 'cagents-install-coordinator')
+        self.assertEqual(events[0]['prefix'], str(self.prefix))
+        self.assertEqual(events[0]['answers'], [])
+        self.assertEqual(sum(e['event'] == 'settle' for e in events), 1)
+
+    def test_a_failed_installation_with_nothing_set_aside_does_not_claim_otherwise(self):
+        self.installed_cli(guarded=True)
+        self.environment.update(FIXTURE_INTERRUPTED_UPDATE='nothing', FIXTURE_STORED_SCHEMA_FAILS='1')
+        result = self.install('--restart-daemon')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('stays set aside', result.stderr)
+
+    def test_an_interrupted_update_that_stays_ends_the_installation_unchanged(self):
+        self.installed_cli(guarded=True)
+        self.environment['FIXTURE_INTERRUPTED_UPDATE'] = 'refused'
+        result = self.install()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('cagents: Nothing was changed.\n', result.stderr)
+        self.assertEqual([e['event'] for e in self.events()], ['settle'])
+        self.assertEqual(os.readlink(self.prefix / 'current'), 'versions/old')
+        self.assertFalse((self.prefix / 'versions' / VERSION).exists())
+        self.assertEqual(list(self.downloads.iterdir()), [])
+
+    def test_the_options_answer_yes_to_an_interrupted_update(self):
+        self.installed_cli(guarded=True)
+        self.environment['FIXTURE_INTERRUPTED_UPDATE'] = 'refused'
+        for options in (['--set-aside-interrupted-update'],
+                        ['--set-aside-interrupted-update', '--ignore-running-agents']):
+            with self.subTest(options=options):
+                self.install(*options)
+                self.assertEqual(self.events()[0]['answers'], ['--yes', *options[1:]])
+                self.calls.unlink()
+        # It answers another question than the one that is asked.
+        result = self.install('--ignore-running-agents')
+        self.assertIn('requires --set-aside-interrupted-update', result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_a_failed_installation_says_that_the_interrupted_update_stays_set_aside(self):
+        self.installed_cli(guarded=True)
+        self.environment.update(FIXTURE_INTERRUPTED_UPDATE='set-aside', FIXTURE_STORED_SCHEMA_FAILS='1')
+        result = self.install('--restart-daemon')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('stays set aside; your chats are kept', result.stderr)
+        self.assertEqual(os.readlink(self.prefix / 'current'), 'versions/old')
+
+    def test_an_application_updater_and_staging_never_settle_an_interrupted_update(self):
+        self.installed_cli(guarded=True)
+        self.environment['FIXTURE_INTERRUPTED_UPDATE'] = 'refused'
+        result = self.install('--stage-only')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.environment['CAGENTS_UI_UPDATE_GUARD_FD'] = 'fixture-only'
+        self.install()
+        self.assertNotIn('settle', [e['event'] for e in self.events()])
+        del self.environment['CAGENTS_UI_UPDATE_GUARD_FD']
+        result = self.install('--stage-only', '--set-aside-interrupted-update')
+        self.assertIn('cannot be combined with staging or removal', result.stderr)
+
+    def refused_stage(self):
+        """Stage beside a stopped service whose Ready checkpoint fails the final check."""
+        self.installed_cli(guarded=True)
+        self.environment['FIXTURE_CHECKPOINT_BEFORE'] = 'a' * 64
+        refused = self.install('--stage-only')
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn('the installation did not prove', refused.stderr)
+        self.assertEqual(os.readlink(self.prefix / 'current'), 'versions/old')
+        candidate = self.prefix / 'versions' / VERSION
+        routing = candidate / '.deferred-owner.json'
+        self.assertTrue(routing.is_file())
+        self.assertTrue((candidate / '.cagents-retained-candidate-v1.json').is_file())
+        del self.environment['FIXTURE_CHECKPOINT_BEFORE']
+        return candidate, routing, (candidate / 'bin/cagents').stat()
+
+    def test_an_installation_takes_over_the_tree_of_a_refused_stage(self):
+        candidate, routing, original = self.refused_stage()
+        installed = self.install()
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        self.assertEqual(os.readlink(self.prefix / 'current'), f'versions/{VERSION}')
+        self.assertTrue(os.path.samestat(original, (candidate / 'bin/cagents').stat()))
+        self.assertFalse(routing.exists(), 'the selected version must not route to the owner of the refused stage')
+        self.assertFalse((candidate / '.cagents-retained-candidate-v1.json').exists())
+
+    def test_staging_again_records_its_own_owner_over_a_refused_stage(self):
+        candidate, routing, original = self.refused_stage()
+        routing.write_text('{"version":1,"owner_version":"9.9.7"}\n')
+        staged = self.install('--stage-only')
+        self.assertEqual(staged.returncode, 0, staged.stdout + staged.stderr)
+        self.assertEqual(os.readlink(self.prefix / 'current'), f'versions/{VERSION}')
+        self.assertTrue(os.path.samestat(original, (candidate / 'bin/cagents').stat()))
+        self.assertEqual(json.loads(routing.read_text()), {'version': 1, 'owner_version': None})
+
+    def test_an_application_update_prepares_the_tree_of_a_refused_stage(self):
+        candidate, routing, original = self.refused_stage()
+        self.environment.update(CAGENTS_UI_UPDATE_GUARD_FD='fixture-only', FIXTURE_WINDOWS_PREPARED='1')
+        prepared = self.install('--prepare-candidate', JOB)
+        self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
+        self.assertFalse(routing.exists())
+        self.assertTrue((candidate / '.cagents-prepared-candidate-v1.json').is_file())
+        self.assertTrue(os.path.samestat(original, (candidate / 'bin/cagents').stat()))
+        self.assertEqual(os.readlink(self.prefix / 'current'), 'versions/old')
+
+    def test_a_refused_stage_is_not_taken_over_when_selected_or_changed(self):
+        candidate, routing, _ = self.refused_stage()
+        recorded = routing.read_bytes()
+
+        def assert_refused():
+            for options in ((), ('--stage-only',)):
+                refused = self.install(*options)
+                self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                self.assertIn('the prepared candidate contains unexpected entries', refused.stderr)
+                self.assertEqual(routing.read_bytes(), recorded)
+
+        extra = candidate / 'unexpected'
+        extra.write_text('keep this file\n')
+        assert_refused()
+        self.assertEqual(extra.read_text(), 'keep this file\n')
+        extra.unlink()
+
+        current = self.prefix / 'current'
+        current.unlink()
+        current.symlink_to(f'versions/{VERSION}')
+        assert_refused()
+
+    def killed_stage(self):
+        """Stop a stage dead, as a power loss does, once it has recorded its owner."""
+        self.environment['FIXTURE_INTERRUPT_AFTER_ROUTING'] = '1'
+        killed = self.install('--stage-only')
+        self.assertNotEqual(killed.returncode, 0, killed.stdout + killed.stderr)
+        del self.environment['FIXTURE_INTERRUPT_AFTER_ROUTING']
+        candidate = self.prefix / 'versions' / VERSION
+        self.assertTrue((candidate / '.deferred-owner.json').is_file())
+        return candidate
+
+    def assert_took_over(self, candidate, original, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(os.readlink(self.prefix / 'current'), f'versions/{VERSION}')
+        self.assertTrue(os.path.samestat(original, (candidate / 'bin/cagents').stat()))
+        self.assertEqual([path.name for path in candidate.glob('.cagents-*')], [])
+
+    def test_an_installation_takes_over_a_stage_cut_short_after_its_record(self):
+        self.installed_cli(guarded=True)
+        candidate = self.killed_stage()
+        self.assertEqual(Path(self.environment['FIXTURE_SYNC_CALL']).read_text().split(' ', 1)[0], '-f')
+        self.assertEqual(os.readlink(self.prefix / 'current'), 'versions/old')
+        original = (candidate / 'bin/cagents').stat()
+        self.assert_took_over(candidate, original, self.install())
+        self.assertFalse((candidate / '.deferred-owner.json').exists())
+        again = self.install()
+        self.assertNotEqual(again.returncode, 0)
+        self.assertIn(f'version {VERSION} is already installed', again.stderr)
+
+    def test_a_stage_cut_short_after_its_record_can_be_staged_again(self):
+        self.installed_cli(guarded=True)
+        candidate = self.killed_stage()
+        original = (candidate / 'bin/cagents').stat()
+        self.assert_took_over(candidate, original, self.install('--stage-only'))
+        self.assertTrue((candidate / '.deferred-owner.json').is_file())
+
+    def test_a_stage_cut_short_over_a_prepared_update_is_taken_over(self):
+        candidate = self.prepare_candidate()
+        original = (candidate / 'bin/cagents').stat()
+        self.killed_stage()
+        self.assertTrue((candidate / '.cagents-prepared-candidate-v1.json').is_file())
+        self.assertFalse((candidate / '.cagents-retained-candidate-v1.json').exists())
+        self.environment.pop('FIXTURE_WINDOWS_PREPARED')
+        self.assert_took_over(candidate, original, self.install())
+        self.assertFalse((candidate / '.deferred-owner.json').exists())
+
+    def assert_takes_over_without_a_selected_version(self, target):
+        self.installed_cli(guarded=True)
+        candidate = self.killed_stage()
+        original = (candidate / 'bin/cagents').stat()
+        current = self.prefix / 'current'
+        current.unlink()
+        if target:
+            current.symlink_to(target)
+        self.assert_took_over(candidate, original, self.install())
+        self.assertFalse((candidate / '.deferred-owner.json').exists())
+
+    def test_a_stage_cut_short_is_taken_over_when_nothing_is_selected(self):
+        self.assert_takes_over_without_a_selected_version(None)
+
+    def test_a_stage_cut_short_is_taken_over_when_the_selected_version_is_gone(self):
+        self.assert_takes_over_without_a_selected_version('versions/gone')
+
+    def test_a_stage_cut_short_once_selected_keeps_its_record(self):
+        self.installed_cli(guarded=True)
+        move = self.tools / 'mv'
+        self.executable(move, '''#!/bin/sh
+/usr/bin/mv "$@" || exit
+for destination do :; done
+case $destination in
+    */current) kill -KILL "$PPID" ;;
+esac
+''')
+        killed = self.install('--stage-only')
+        self.assertNotEqual(killed.returncode, 0, killed.stdout + killed.stderr)
+        move.unlink()
+        self.assertEqual(os.readlink(self.prefix / 'current'), f'versions/{VERSION}')
+        routing = self.prefix / 'versions' / VERSION / '.deferred-owner.json'
+        recorded = routing.read_bytes()
+        for options in ((), ('--stage-only',)):
+            refused = self.install(*options)
+            self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+            self.assertIn('the prepared candidate contains unexpected entries', refused.stderr)
+            self.assertEqual(routing.read_bytes(), recorded)
+
+    def assert_stage_needs_the_disk(self):
+        failed = self.install('--stage-only')
+        self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+        self.assertIn('could not durably prepare the staged update', failed.stderr)
+        self.assertEqual(os.readlink(self.prefix / 'current'), 'versions/old')
+        self.assertEqual([path.name for path in (self.prefix / 'versions').iterdir()], ['old'])
+        self.assertEqual(list(self.prefix.glob('.staging.*')), [])
+        self.assertNotIn('census-capture', [event['event'] for event in self.events()])
+
+    def assert_stages(self):
+        staged = self.install('--stage-only')
+        self.assertEqual(staged.returncode, 0, staged.stdout + staged.stderr)
+        self.assertEqual(os.readlink(self.prefix / 'current'), f'versions/{VERSION}')
+        self.assertTrue((self.prefix / 'versions' / VERSION / '.deferred-owner.json').is_file())
+
+    def test_a_stage_that_cannot_reach_the_disk_publishes_nothing(self):
+        self.installed_cli(guarded=True)
+        self.environment['FIXTURE_SYNC_FAIL'] = '1'
+        self.assert_stage_needs_the_disk()
+        del self.environment['FIXTURE_SYNC_FAIL']
+        self.assert_stages()
+
+    def test_a_stage_without_sync_publishes_nothing(self):
+        self.installed_cli(guarded=True)
+        # Every other program stays, so only sync is missing.
+        programs = self.directory / 'programs'
+        programs.mkdir()
+        for directory in os.defpath.split(os.pathsep):
+            for program in Path(directory or '.').iterdir():
+                link = programs / program.name
+                if program.name != 'sync' and not link.is_symlink():
+                    link.symlink_to(program)
+        path = self.environment['PATH']
+        self.environment['PATH'] = f'{self.tools}{os.pathsep}{programs}'
+        sync = self.tools / 'sync'
+        saved = sync.rename(self.directory / 'saved-sync')
+        self.assertIsNone(shutil.which('sync', path=self.environment['PATH']))
+        self.assert_stage_needs_the_disk()
+        saved.rename(sync)
+        self.environment['PATH'] = path
+        self.assert_stages()
+
+    def test_staging_from_another_archive_leaves_a_refused_stage_as_it_was(self):
+        candidate, routing, _ = self.refused_stage()
+        # The same files, packed again: only the archive's hash differs.
+        item = self.payload / 'bin/cagents'
+        os.utime(item, (item.stat().st_atime, item.stat().st_mtime + 5))
+        self.package()
+
+        def tree():
+            return {str(path.relative_to(candidate)): (
+                        path.lstat().st_ino, path.lstat().st_mode, path.lstat().st_mtime_ns,
+                        path.read_bytes() if path.is_file() else None)
+                    for path in candidate.rglob('*')}
+
+        before = tree()
+        self.assertIn(routing.name, before)
+        refused = self.install('--stage-only')
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn('the retained candidate archive differs; the existing tree was preserved', refused.stderr)
+        self.assertEqual(tree(), before)
+        self.assertEqual(os.readlink(self.prefix / 'current'), 'versions/old')
+
+    def test_a_release_without_the_command_installs_unless_told_to_set_an_update_aside(self):
+        self.installed_cli(guarded=True)
+        result = self.install('--set-aside-interrupted-update')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('this release cannot set an interrupted update aside', result.stderr)
+        self.assertEqual(os.readlink(self.prefix / 'current'), 'versions/old')
+        self.assert_installed(self.install(), 'installed')
 
     def test_stale_local_stage_candidate_is_reclaimed_when_unused_and_not_current(self):
         self.installed_cli(guarded=True)

@@ -68,8 +68,8 @@ impl std::ops::Index<&ProjectId> for GitHubAvailabilityMap {
     }
 }
 
-/// A startup failure: what it means for the person, and the component's own
-/// report, which is what a strict launch hands back.
+/// A startup failure the window opened in spite of: what it means for the
+/// person, and the component's own report.
 pub(crate) struct StartupFailure {
     pub(super) headline: &'static str,
     pub(super) cause: String,
@@ -98,8 +98,7 @@ pub(crate) struct Bootstrap {
     pub(super) settings: AppSettings,
     pub(super) settings_path: Option<PathBuf>,
     pub(super) settings_write_blocked: bool,
-    /// Failures that are fatal under the launch handshake, so they stay
-    /// separate from the advisory warnings below.
+    /// What could not be read, which the window opened without.
     pub(super) status: Vec<StartupFailure>,
     pub(super) save_health: Option<SaveHealthState>,
     /// Cards that storage held but could not restore. Advisory, never fatal.
@@ -109,6 +108,8 @@ pub(crate) struct Bootstrap {
     /// Where this window's database is kept that was damaged, if this start
     /// replaced it.
     pub(super) damaged_copy: Option<PathBuf>,
+    /// Whether this window opens on Home because it kept stopping.
+    pub(super) keeps_stopping: bool,
     /// Settings the file holds that this build could not use. Advisory.
     pub(super) settings_problem: Option<settings::FileProblem>,
 }
@@ -120,6 +121,7 @@ pub struct Startup {
     pub(super) bootstrap: Bootstrap,
     pub(super) window_view: Option<WindowView>,
     pub(super) pull_request_memory: pull_request_ui::PullRequestMemory,
+    pub(super) carried: super::carried_state::State,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -246,23 +248,33 @@ pub(super) struct WindowView {
     pub(super) put_away: Vec<CardId>,
 }
 
+/// Has a window open on Home rather than with the panes it showed last. They
+/// all stay in the sidebar.
+pub(super) fn show_home(workspace: &mut WorkspaceState, view: Option<&mut WindowView>) {
+    workspace.active_channel = None;
+    workspace.active_worktree = None;
+    workspace.focused = None;
+    if let Some(view) = view {
+        view.slots.hide();
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct WindowSidebarBinding {
     pub(super) worktree: Option<ActiveWorktreeKey>,
 }
 
-/// Orders view-only saves together with the view carried by a settings save.
+/// The window's view on its way to the window's own store, which takes only
+/// a newer one than it holds.
 pub(super) struct WindowViewSave {
+    pub(super) store: Arc<crate::persistence::StateStore>,
+    pub(super) view: WindowView,
     pub(super) revision: u64,
     pub(super) committed: Arc<std::sync::Mutex<u64>>,
 }
 
 impl WindowViewSave {
-    pub(super) fn write(
-        &self,
-        store: &crate::persistence::StateStore,
-        view: &WindowView,
-    ) -> Result<(), String> {
+    pub(super) fn write(&self) -> Result<(), String> {
         let mut committed = self
             .committed
             .lock()
@@ -270,8 +282,8 @@ impl WindowViewSave {
         if *committed >= self.revision {
             return Ok(());
         }
-        let value = serde_json::to_string(view).map_err(|error| error.to_string())?;
-        store
+        let value = serde_json::to_string(&self.view).map_err(|error| error.to_string())?;
+        self.store
             .save_window_view(&value)
             .map_err(|error| error.to_string())?;
         *committed = self.revision;
@@ -285,9 +297,6 @@ pub(super) struct SettingsSave {
     pub(super) path: PathBuf,
     pub(super) base: Arc<AppSettings>,
     pub(super) desired: AppSettings,
-    pub(super) view: WindowView,
-    pub(super) view_save: WindowViewSave,
-    pub(super) store: Option<Arc<crate::persistence::StateStore>>,
     pub(super) lane: Arc<std::sync::Mutex<Option<SettingsSaved>>>,
     /// Where a save that fails leaves its generation.
     pub(super) failed: Arc<AtomicU64>,
@@ -297,6 +306,8 @@ pub(super) struct SettingsSave {
     pub(super) reset_generation: Option<u64>,
     /// The copy the settings a pending reset replaces are kept in.
     pub(super) kept_copy: Option<PathBuf>,
+    /// Whether a reset leaves which projects chats trust as the file has it.
+    pub(super) keeps_trust: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -335,16 +346,18 @@ impl SettingsSave {
         {
             return Ok(saved.clone());
         }
-        if let Some(store) = self.store {
-            self.view_save.write(&store, &self.view)?;
-        }
         let already_saved = lane.as_ref().map_or(0, |saved| saved.generation);
         let reset = if let Some(generation) = self
             .reset_generation
             .filter(|generation| *generation > already_saved)
         {
-            settings::reset(&self.path, &self.desired, self.kept_copy.as_deref())
-                .map(|kept| Some(SettingsReset { generation, kept }))
+            settings::reset(
+                &self.path,
+                &self.desired,
+                self.kept_copy.as_deref(),
+                self.keeps_trust,
+            )
+            .map(|kept| Some(SettingsReset { generation, kept }))
         } else {
             let base = lane.as_ref().map_or(&self.base, |saved| &saved.settings);
             let explicit =
@@ -373,10 +386,15 @@ impl SettingsSave {
 }
 
 pub(super) struct WorkspaceSave {
-    pub(super) settings: SettingsSave,
+    /// What settings.toml is to hold, or why this window can't write it. The
+    /// workspace is saved either way.
+    pub(super) settings: Result<SettingsSave, String>,
+    pub(super) view: Option<WindowViewSave>,
     pub(super) flush: std::sync::mpsc::Receiver<Result<(), String>>,
 }
 
+/// Saves the settings and the workspace, and says of each on its own whether
+/// it was: a settings file that can't be written holds back nothing else.
 pub(super) async fn flush_workspace(
     save: Result<WorkspaceSave, String>,
 ) -> (Result<SettingsSaved, String>, Result<(), String>) {
@@ -385,11 +403,10 @@ pub(super) async fn flush_workspace(
             Ok(save) => save,
             Err(error) => return (Err(error.clone()), Err(error)),
         };
-        let saved = save.settings.run();
-        let result = saved
-            .as_ref()
-            .map(|_| ())
-            .map_err(Clone::clone)
+        let saved = save.settings.and_then(SettingsSave::run);
+        let result = save
+            .view
+            .map_or(Ok(()), |view| view.write())
             .and_then(|()| {
                 save.flush
                     .recv_timeout(Duration::from_secs(20))
@@ -500,8 +517,6 @@ pub(super) struct DirtyRepositoryClose {
     pub(super) card: CardId,
     pub(super) remaining: VecDeque<CardId>,
     pub(super) intent: DirtyCloseIntent,
-    pub(super) focused: DirtyCloseControl,
-    pub(super) restore_card: Option<CardId>,
 }
 
 impl DirtyRepositoryClose {

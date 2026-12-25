@@ -2,8 +2,6 @@
 use super::*;
 
 pub(in crate::app) const HEADLINE: &str = "This chat didn’t open.";
-pub(in crate::app) const RESTART_HEADLINE: &str =
-    "This chat can't be reopened until you restart this computer.";
 pub(super) const DRAFT_HEADLINE: &str = "This chat couldn't start.";
 pub(in crate::app) const REPLACED_ELSEWHERE: &str =
     "Another window started a new chat in this tab. The earlier chat is still in History.";
@@ -12,7 +10,6 @@ pub(super) const REPLACED_CONVERSATION: &str =
     "This tab now shows a different chat. Look in History for the earlier one.";
 pub(super) const DRAFT_GUIDANCE: &str = "Your message is kept. Copy it into a new chat, or see Details for why this one couldn't start.";
 pub(super) const FRESH_EXPLANATION: &str = "Starts a new chat in this tab, keeping any unsent message; closing the tab discards it. The old chat isn't deleted, but this tab stops pointing at it.";
-pub(super) const RESTART_GUIDANCE: &str = "Leave this tab open and restart this computer when convenient. The next time cagents starts, it reopens the chat here, with any unsent message.";
 pub(super) const RESTART_FRESH_TRADEOFF: &str = "Starting a new chat keeps the message; closing the tab discards it. Either way, the old chat won't reopen here, though it isn't deleted.";
 pub(super) const RESTART_CLOSE_TRADEOFF: &str =
     "Closing the tab discards the message, and the chat won't reopen, though it isn't deleted.";
@@ -25,6 +22,18 @@ pub(super) const UNNAMED_AGENT_BODY: &str =
 /// its draft goes to the window's registry, which is the primary device's.
 const LOCAL_DRAFT_ELSEWHERE: &str =
     "A new chat can't start here for a pane on another computer yet.";
+
+/// Which `computer` has to restart before the chat can come back: the one the
+/// chat ran on, which needn't be the one its window is on.
+pub(super) fn restart_headline(computer: &str) -> String {
+    format!("This chat can't be reopened until you restart {computer}.")
+}
+pub(super) fn restart_guidance(computer: &str) -> String {
+    format!(
+        "Leave this tab open and restart {computer} when convenient. The next time cagents starts, it reopens the chat here, with any unsent message."
+    )
+}
+
 /// Where a pane's new draft is recorded: the window's registry, which is
 /// the primary's. A pane on any other device, connected or not, is refused
 /// with [`LOCAL_DRAFT_ELSEWHERE`] rather than recorded on the wrong one.
@@ -54,6 +63,9 @@ pub(super) const UNSENDABLE_UNTIL_RESTART: Unsendable = Unsendable {
 };
 pub(super) const UNSENDABLE_UNTIL_REOPENED: Unsendable = Unsendable {
     placeholder: "Reopen this chat to send a message",
+};
+pub(super) const UNSENDABLE_UNTIL_PROJECT_REOPENED: Unsendable = Unsendable {
+    placeholder: "Reopen the project to send a message",
 };
 pub(super) const UNSENDABLE_UNTIL_FRESH: Unsendable = Unsendable {
     placeholder: "Start a new chat to send a message",
@@ -92,6 +104,10 @@ pub(super) const UPDATE_DRAFT_HEADLINE: &str = "This chat didn't start during th
 pub(in crate::app) const STOPPED_HEADLINE: &str = "This chat stopped after the update.";
 pub(super) const STOPPED_GUIDANCE: &str = "It couldn't restart after the update, so cagents stopped it. Nothing was resent. Reopen chat starts it again in this tab; Details say why it stopped.";
 pub(in crate::app) const REOPEN_LABEL: &str = "Reopen chat";
+const PROJECT_CLOSED_HEADLINE: &str = "This agent's project is closed.";
+const PROJECT_CLOSED_GUIDANCE: &str =
+    "Reopen the project to continue this chat here. Your unsent message is kept.";
+const REOPEN_PROJECT_LABEL: &str = "Reopen project";
 const DAEMON_LOST_HEADLINE: &str = "This chat stopped when cagents disconnected.";
 const DAEMON_LOST_GUIDANCE: &str =
     "Reopen this chat to continue in this tab. Your unsent message is kept.";
@@ -124,6 +140,11 @@ pub(in crate::app) enum Reopen {
     /// The former daemon ran this provider directly. Reopen checks for the
     /// exact current owner before trying to start it on the saved conversation.
     DaemonLost,
+    /// An open agent works in a project closed since, which its pane outlives
+    /// when another project's channel shows it. The daemon starts an agent
+    /// only in an open project, so the reader's Reopen project opens it and
+    /// repeats the start that was refused.
+    ProjectClosed(chat::Intent),
 }
 
 impl Reopen {
@@ -149,23 +170,28 @@ impl Reopen {
         }
     }
 
-    pub(in crate::app) fn headline(self) -> &'static str {
+    /// `computer` is what the window calls the one the chat ran on.
+    pub(in crate::app) fn headline(self, computer: &str) -> std::borrow::Cow<'static, str> {
         match self {
             Self::Unproven => HEADLINE,
-            Self::AfterRestart => RESTART_HEADLINE,
+            Self::AfterRestart => return restart_headline(computer).into(),
             Self::UnnamedAgent => UNNAMED_AGENT_HEADLINE,
             Self::UpdateRecovery => UPDATE_HEADLINE,
             Self::UpdateStopped => STOPPED_HEADLINE,
             Self::DaemonLost => DAEMON_LOST_HEADLINE,
+            Self::ProjectClosed(_) => PROJECT_CLOSED_HEADLINE,
         }
+        .into()
     }
 
     /// The headline over a first message this refusal kept.
     pub(super) fn draft_headline(self) -> &'static str {
         match self {
-            Self::Unproven | Self::AfterRestart | Self::UpdateStopped | Self::DaemonLost => {
-                DRAFT_HEADLINE
-            }
+            Self::Unproven
+            | Self::AfterRestart
+            | Self::UpdateStopped
+            | Self::DaemonLost
+            | Self::ProjectClosed(_) => DRAFT_HEADLINE,
             Self::UpdateRecovery => UPDATE_DRAFT_HEADLINE,
             Self::UnnamedAgent => UNNAMED_AGENT_HEADLINE,
         }
@@ -174,18 +200,30 @@ impl Reopen {
     /// The caption under a refusal: for a saved conversation, with the
     /// explanation of Start a new conversation when this card offers it,
     /// and for a first message (`draft`), what became of it. `wait` is what
-    /// the daemon last said about its update restore.
-    pub(super) fn guidance(self, fresh: bool, draft: bool, wait: UpdateWait) -> String {
+    /// the daemon last said about its update restore, and `computer` what the
+    /// window calls the one the chat ran on.
+    pub(super) fn guidance(
+        self,
+        fresh: bool,
+        draft: bool,
+        wait: UpdateWait,
+        computer: &str,
+    ) -> String {
         match (self, fresh) {
             (Self::UpdateRecovery, _) => wait.guidance(draft),
             (Self::UnnamedAgent, _) => UNNAMED_AGENT_BODY.to_owned(),
             _ if draft => DRAFT_GUIDANCE.to_owned(),
             (Self::UpdateStopped, _) => STOPPED_GUIDANCE.to_owned(),
             (Self::DaemonLost, _) => DAEMON_LOST_GUIDANCE.to_owned(),
+            (Self::ProjectClosed(_), _) => PROJECT_CLOSED_GUIDANCE.to_owned(),
             (Self::Unproven, true) => FRESH_EXPLANATION.to_owned(),
             (Self::Unproven, false) => CLOSE_GUIDANCE.to_owned(),
-            (Self::AfterRestart, true) => [RESTART_GUIDANCE, RESTART_FRESH_TRADEOFF].join(" "),
-            (Self::AfterRestart, false) => [RESTART_GUIDANCE, RESTART_CLOSE_TRADEOFF].join(" "),
+            (Self::AfterRestart, true) => {
+                format!("{} {RESTART_FRESH_TRADEOFF}", restart_guidance(computer))
+            }
+            (Self::AfterRestart, false) => {
+                format!("{} {RESTART_CLOSE_TRADEOFF}", restart_guidance(computer))
+            }
         }
     }
 
@@ -198,6 +236,7 @@ impl Reopen {
             // update's restore finishes.
             (Self::AfterRestart | Self::UpdateRecovery, _) => UNSENDABLE_UNTIL_RESTART,
             (Self::UpdateStopped | Self::DaemonLost, _) => UNSENDABLE_UNTIL_REOPENED,
+            (Self::ProjectClosed(_), _) => UNSENDABLE_UNTIL_PROJECT_REOPENED,
             (Self::Unproven, true) => UNSENDABLE_UNTIL_FRESH,
             // Its pane shows no message box, only why it can't reopen and
             // Close; this names the case should a draft ever be drawn.
@@ -217,7 +256,7 @@ impl Reopen {
     pub(super) fn offers_fresh(self) -> bool {
         !matches!(
             self,
-            Self::UpdateRecovery | Self::UpdateStopped | Self::DaemonLost
+            Self::UpdateRecovery | Self::UpdateStopped | Self::DaemonLost | Self::ProjectClosed(_)
         )
     }
 
@@ -227,10 +266,19 @@ impl Reopen {
         self.reopen_intent().is_some()
     }
 
+    /// What the button that reopens it is called.
+    pub(in crate::app) fn reopen_label(self) -> &'static str {
+        match self {
+            Self::ProjectClosed(_) => REOPEN_PROJECT_LABEL,
+            _ => REOPEN_LABEL,
+        }
+    }
+
     fn reopen_intent(self) -> Option<chat::Intent> {
         match self {
             Self::UpdateStopped => Some(chat::Intent::Start),
             Self::DaemonLost => Some(chat::Intent::RetryStart),
+            Self::ProjectClosed(refused) => Some(refused),
             _ => None,
         }
     }
@@ -284,6 +332,28 @@ impl UnnamedAgentCopy {
                 close_name: "Close this tab",
             }
         }
+    }
+}
+
+/// What the closed project `repository` is, which closing it forgot, from an
+/// agent of it working in `directory`. A project is known by its Git
+/// directory, which can be a bare repository with its worktrees inside, or by
+/// its own folder when it isn't a repository.
+pub(super) fn closed_project_kind(
+    repository: &Path,
+    directory: &Path,
+) -> crate::model::ProjectKind {
+    let git = repository.file_name().is_some_and(|name| name == ".git")
+        || repository
+            .extension()
+            .is_some_and(|extension| extension == "git")
+        || !directory.starts_with(repository)
+        // Another device's files can't be read from here.
+        || (!crate::device::is_remote() && repository.join("HEAD").is_file());
+    if git {
+        crate::model::ProjectKind::Git
+    } else {
+        crate::model::ProjectKind::Folder
     }
 }
 
@@ -363,12 +433,27 @@ impl Cagents {
         widget::column::with_children(rows).spacing(space::S).into()
     }
 
+    /// What a card without a chat runtime says of the refusal that blocks it.
+    pub(in crate::app) fn blocked_failure_headline(
+        &self,
+        card: CardId,
+    ) -> Option<std::borrow::Cow<'static, str>> {
+        self.blocked_failure(card)
+            .map(|blocked| blocked.reopen.headline(&self.card_computer(card)))
+    }
+
+    /// What the window calls the computer `card` runs on.
+    fn card_computer(&self, card: CardId) -> String {
+        crate::app::device_refusals::computer_name(self.card_device(card))
+    }
+
     pub(in crate::app) fn blocked_failure_guidance(&self, card: CardId) -> Option<String> {
         self.blocked_failure(card).map(|blocked| {
             blocked.reopen.guidance(
                 self.chat_offers_fresh_conversation(card),
                 false,
                 self.chat_ui.update_recovery.wait,
+                &self.card_computer(card),
             )
         })
     }
@@ -657,6 +742,7 @@ impl Cagents {
         if let Some(error) = &liveness.end_error {
             rows.push(
                 widget::selectable_text(error.clone())
+                    .focus_stop(true)
                     .wrapping(iced::widget::text::Wrapping::Word)
                     .width(Length::Fill)
                     .into(),
@@ -723,6 +809,10 @@ impl Cagents {
         if self.workspace_holds_chat_start(card) || self.chat_start_pending(card) {
             return Task::none();
         }
+        if let Some(repository) = self.blocked_by_closed_project(card) {
+            self.reopen_agent_project(card, repository);
+            return Task::none();
+        }
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             let Some(intent) = runtime.start_blocked.and_then(Reopen::reopen_intent) else {
                 return Task::none();
@@ -745,6 +835,94 @@ impl Cagents {
         };
         self.chat_ui.blocked_starts.remove(&card);
         self.retry_card_as(card, Some(intent))
+    }
+
+    /// The closed project that keeps `card`'s agent from starting.
+    fn blocked_by_closed_project(&self, card: CardId) -> Option<PathBuf> {
+        let (reopen, source) = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => (runtime.start_blocked?, &runtime.session),
+            _ => {
+                let blocked = self.blocked_failure(card)?;
+                (blocked.reopen, &blocked.source)
+            }
+        };
+        matches!(reopen, Reopen::ProjectClosed(_))
+            .then(|| self.closed_agent_project(card, source))
+            .flatten()
+    }
+
+    /// Opens the project `card`'s agent works in again, in every window. The
+    /// agent starts once the registry holds the project (see
+    /// [`Self::settle_agent_project_reopens`]).
+    fn reopen_agent_project(&mut self, card: CardId, repository: PathBuf) {
+        if self.refuse_workspace_write() {
+            return;
+        }
+        if self.agent_project_reopening(&repository) {
+            self.chat_ui.agent_project_reopens.insert(card, repository);
+            return;
+        }
+        if self.project_ui.removing.contains_key(&repository)
+            || self
+                .project_ui
+                .closing
+                .values()
+                .any(|closing| *closing == repository)
+        {
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "Wait for this project to finish closing before reopening it.",
+            ));
+            return;
+        }
+        let Some(agent) = self
+            .chat_return_session(card)
+            .and_then(|source| self.open_agent(card, &source))
+        else {
+            return;
+        };
+        let kind = closed_project_kind(&repository, &agent.spec.target.directory);
+        let name = crate::workspace_model::repository_display_name(&repository, None);
+        let observed = self
+            .project_close_observations()
+            .get(&repository)
+            .copied()
+            .flatten();
+        let shown = self.status.take();
+        if self.publish_picked_project(repository.clone(), name, kind, observed, None) {
+            self.status = shown;
+            self.chat_ui.agent_project_reopens.insert(card, repository);
+        } else {
+            // It may have said why itself.
+            self.status.get_or_insert_with(|| {
+                TransientNotice::warning(Raised::Asked, "Couldn't reopen the project. Try again.")
+            });
+        }
+    }
+
+    fn agent_project_reopening(&self, repository: &Path) -> bool {
+        self.project_ui.published_reopens.contains_key(repository)
+            || self.project_ui.is_reopening(repository)
+    }
+
+    /// Starts the agents whose project the registry holds again. One whose
+    /// reopen was refused keeps its button and waits for nothing more.
+    pub(in crate::app) fn settle_agent_project_reopens(&mut self) -> Task<Message> {
+        if self.window_exit.exit.is_some() {
+            self.chat_ui.agent_project_reopens.clear();
+        }
+        if self.chat_ui.agent_project_reopens.is_empty() || self.workspace_write_held() {
+            return Task::none();
+        }
+        let mut starts = Vec::new();
+        for (card, repository) in std::mem::take(&mut self.chat_ui.agent_project_reopens) {
+            if self.workspace_model.project(&repository).is_some() {
+                starts.push(self.reopen_stopped(card));
+            } else if self.agent_project_reopening(&repository) {
+                self.chat_ui.agent_project_reopens.insert(card, repository);
+            }
+        }
+        Task::batch(starts)
     }
 
     pub(in crate::app) fn fresh_conversation_waits_for_registry(&self, card: CardId) -> bool {

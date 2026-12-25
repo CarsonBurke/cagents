@@ -1,6 +1,6 @@
 use super::tests::{
     KNOWN_THREAD, answer_local_fresh_record, answer_start, chat_runtime, chat_runtime_attempt,
-    fresh_close_answer, fresh_close_request, live_chat,
+    chat_runtime_mut, fresh_close_answer, fresh_close_request, live_chat,
 };
 use super::*;
 use crate::app::chat_ui::test_support::{a11y_nodes, operated};
@@ -1852,6 +1852,52 @@ fn blocked_saved_source_cannot_retry_through_auth_text_or_stale_account_recovery
     }
 }
 
+/// Restarting the window's own computer brings back no chat of another one,
+/// so the headline and the caption name the one the chat ran on.
+#[test]
+fn a_chat_that_waits_for_a_restart_names_the_computer_it_ran_on() {
+    use blocked_recovery::{Reopen, restart_guidance, restart_headline};
+    for runtime in [false, true] {
+        let (mut app, card) = blocked_app_with(true, true, runtime, Reopen::AfterRestart);
+        let computer = if runtime {
+            chat_runtime_mut(&mut app, card).files_elsewhere = Some("studio".into());
+            "studio"
+        } else {
+            // One this window has no name for.
+            let id = "5d0c2a9e-2f4b-4b8e-9a43-0f6f1f3e8b17".parse().unwrap();
+            crate::app::device_keys::place_card_on(
+                &mut app,
+                card,
+                crate::device::DeviceKey::Device(id),
+            );
+            "another computer"
+        };
+        let (tree, _) = frame(app.card_view(card, true, false), 900.0, None);
+        let mut said: Vec<String> = labels(&tree).into_iter().map(str::to_owned).collect();
+        if runtime {
+            let runtime = chat_runtime_mut(&mut app, card);
+            runtime.refresh_failure_ui();
+            let incident = runtime.failure_ui.incidents.last().unwrap();
+            let (tree, _) = frame(runtime.failure_view(incident), 900.0, None);
+            said.extend(labels(&tree).into_iter().map(str::to_owned));
+        } else {
+            // Until this window has read what is shared, the pane says that
+            // it waits for that instead.
+            said.extend(app.blocked_failure_guidance(card));
+        }
+        assert!(said.contains(&restart_headline(computer)), "{said:?}");
+        let guidance = restart_guidance(computer);
+        assert!(
+            said.iter().any(|label| label.starts_with(&guidance)),
+            "{said:?}"
+        );
+        assert!(
+            said.iter().all(|label| !label.contains("this computer")),
+            "{said:?}"
+        );
+    }
+}
+
 /// Each permanent refusal's visible headline and caption say what the reason
 /// does, and none promises Resume conversation from the new tab (+) menu: it
 /// prepares or starts the same saved conversation and meets the same refusal.
@@ -1859,10 +1905,13 @@ fn blocked_saved_source_cannot_retry_through_auth_text_or_stale_account_recovery
 fn each_blocked_refusal_kind_renders_its_own_headline_and_caption() {
     use blocked_recovery::{
         CLOSE_GUIDANCE, FRESH_EXPLANATION, HEADLINE, RESTART_CLOSE_TRADEOFF,
-        RESTART_FRESH_TRADEOFF, RESTART_GUIDANCE, RESTART_HEADLINE, Reopen,
+        RESTART_FRESH_TRADEOFF, Reopen, restart_guidance, restart_headline,
     };
-    let fresh_restart = format!("{RESTART_GUIDANCE} {RESTART_FRESH_TRADEOFF}");
-    let close_restart = format!("{RESTART_GUIDANCE} {RESTART_CLOSE_TRADEOFF}");
+    let here = "this computer";
+    let restart = restart_headline(here);
+    let guidance = restart_guidance(here);
+    let fresh_restart = format!("{guidance} {RESTART_FRESH_TRADEOFF}");
+    let close_restart = format!("{guidance} {RESTART_CLOSE_TRADEOFF}");
     for (recovery, reopen, headline, fresh, close_only) in [
         (
             chat::Recovery::Blocked,
@@ -1874,13 +1923,13 @@ fn each_blocked_refusal_kind_renders_its_own_headline_and_caption() {
         (
             chat::Recovery::AfterRestart,
             Reopen::AfterRestart,
-            RESTART_HEADLINE,
+            restart.as_str(),
             fresh_restart.as_str(),
             close_restart.as_str(),
         ),
     ] {
         assert_eq!(Reopen::of(recovery), Some(reopen));
-        assert_eq!(reopen.headline(), headline);
+        assert_eq!(reopen.headline(here), headline);
         // Waiting is the way back only after a restart; no button then
         // stands out as the next step.
         assert_eq!(reopen.waits(), reopen == Reopen::AfterRestart);
@@ -2753,6 +2802,182 @@ fn a_saved_pane_waiting_for_its_workspace_says_whether_the_update_holds_it() {
             labels.iter().all(|l| !l.contains("from history")),
             "{state:?}: {labels:?}"
         );
+    }
+}
+
+/// A bare repository keeps its worktrees inside, as a folder project keeps
+/// its agents, and is known by its name or by what Git keeps in it.
+#[test]
+fn a_closed_bare_repository_reopens_as_one() {
+    use crate::model::ProjectKind;
+    let root = tempfile::tempdir().unwrap();
+    let (bare, folder) = (root.path().join("bare"), root.path().join("folder"));
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    for (repository, directory, kind) in [
+        (bare.clone(), bare.join("main"), ProjectKind::Git),
+        (
+            root.path().join("shop.git"),
+            root.path().join("shop.git/main"),
+            ProjectKind::Git,
+        ),
+        (
+            root.path().join("shop/.git"),
+            root.path().join("shop"),
+            ProjectKind::Git,
+        ),
+        (folder.clone(), folder.join("notes"), ProjectKind::Folder),
+    ] {
+        assert_eq!(
+            blocked_recovery::closed_project_kind(&repository, &directory),
+            kind,
+            "{}",
+            repository.display()
+        );
+    }
+}
+
+/// An agent whose own project closed while another project shows it can't be
+/// started there. Its pane says so and offers Reopen project, which opens the
+/// project and, once the registry holds it, repeats the start it refused.
+#[test]
+fn an_agent_whose_project_closed_reopens_it_and_starts_again() {
+    use crate::app::workspace_model_sync::{ModelUpdate, test_model_channel};
+    use crate::workspace_model::{ModelEdit, ModelProject};
+    use blocked_recovery::Reopen;
+
+    let repository = PathBuf::from("/repo/shop/.git");
+    let close_project = |app: &mut Cagents, card| {
+        let mut agent = crate::app::channel_ui::close_tests::agent(
+            &app.chat_return_session(card).expect("the agent's chat"),
+        );
+        agent.spec.target.repository.clone_from(&repository);
+        agent.spec.target.directory = "/repo/shop".into();
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        app.workspace_model.agents.push(agent);
+        app.workspace_model.closed_projects.push(repository.clone());
+    };
+
+    // Only the daemon's own reason is read as this one, and only while the
+    // project is closed. Any other refusal keeps its explanation. A managed
+    // Codex reconnect gives the reason as one that may pass, after what the
+    // client says did not reopen.
+    let closed_refusal = "The target project is not open";
+    let wrapped_refusal = format!("The conversation could not be reattached. {closed_refusal}");
+    let project_closed = Some(Reopen::ProjectClosed(chat::Intent::RetryStart));
+    for (closed, message, recovery, expected) in [
+        (
+            true,
+            closed_refusal,
+            chat::Recovery::Blocked,
+            project_closed,
+        ),
+        (true, closed_refusal, chat::Recovery::Retry, project_closed),
+        (
+            true,
+            wrapped_refusal.as_str(),
+            chat::Recovery::Retry,
+            project_closed,
+        ),
+        (
+            true,
+            "fixture: refused",
+            chat::Recovery::Blocked,
+            Some(Reopen::Unproven),
+        ),
+        (true, "fixture: refused", chat::Recovery::Retry, None),
+        (
+            false,
+            closed_refusal,
+            chat::Recovery::Blocked,
+            Some(Reopen::Unproven),
+        ),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let session = chat_runtime(&app, card).session.clone();
+        drop(app.start_chat(card, session, chat::Intent::RetryStart, None, false));
+        if closed {
+            close_project(&mut app, card);
+        }
+        let attempt = chat_runtime_attempt(&app, card);
+        answer_start(
+            &mut app,
+            attempt,
+            Err(chat::StartFailure {
+                message: message.into(),
+                recovery,
+            }),
+        );
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.start_blocked, expected,
+            "{closed} {message} {recovery:?}"
+        );
+        assert_eq!(runtime.error.as_deref(), Some(message));
+    }
+
+    for runtime in [false, true] {
+        let case = format!("runtime={runtime}");
+        let (mut app, card) = blocked_app_with(
+            true,
+            true,
+            runtime,
+            Reopen::ProjectClosed(chat::Intent::RetryStart),
+        );
+        close_project(&mut app, card);
+        let (sender, requests) = test_model_channel();
+        app.workspace_model_tx = sender;
+        let press = |app: &mut Cagents| {
+            let (_, messages) = frame(
+                app.card_view(card, true, false),
+                1200.0,
+                Some("Reopen project"),
+            );
+            for message in messages {
+                drop(app.update(message));
+            }
+        };
+
+        // A reopen the registry refuses leaves the button to press again.
+        press(&mut app);
+        let request = requests.try_recv_request().expect("the project reopens");
+        assert!(
+            matches!(
+                &request.edit,
+                ModelEdit::ReopenProject { repository: opened, name, kind }
+                    if *opened == repository
+                        && name == "shop"
+                        && *kind == crate::model::ProjectKind::Git
+            ),
+            "{case}: {:?}",
+            request.edit
+        );
+        assert!(app.chat_ui.attempt(card).is_none(), "{case}");
+        let registry = app.workspace_model.identity;
+        drop(app.apply_workspace_model_update(ModelUpdate::ReopenFailed {
+            reopen: request.reopen.expect("the close it lifts"),
+            registry: Some(registry),
+            repository: repository.clone(),
+            error: "fixture: refused".into(),
+        }));
+        assert!(app.chat_ui.agent_project_reopens.is_empty(), "{case}");
+        assert!(app.chat_ui.attempt(card).is_none(), "{case}");
+
+        press(&mut app);
+        assert!(requests.try_recv_request().is_ok(), "{case}");
+        app.workspace_model.closed_projects.clear();
+        app.workspace_model.projects.push(ModelProject {
+            repository: repository.clone(),
+            name: "shop".into(),
+            kind: crate::model::ProjectKind::Git,
+            ordinal: 0,
+        });
+        drop(app.settle_agent_project_reopens());
+        let attempt = app.chat_ui.attempt(card).expect("the agent starts");
+        assert_eq!(attempt.intent, chat::Intent::RetryStart, "{case}");
+        assert!(app.chat_ui.agent_project_reopens.is_empty(), "{case}");
     }
 }
 

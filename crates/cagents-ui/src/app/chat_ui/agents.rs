@@ -1053,6 +1053,7 @@ impl Runtime {
         &'a self,
         entry: Entry<'a>,
         available: bool,
+        reopens: &dyn Fn(crate::model::AgentId) -> bool,
     ) -> ([u8; 32], Element<'a, Message>) {
         let key = |part: &[u8], id: &[u8]| -> [u8; 32] {
             *blake3::Hasher::new()
@@ -1068,7 +1069,7 @@ impl Runtime {
             ),
             Entry::Agent(child) => (
                 key(b"started\0", child.agent.as_uuid().as_bytes()),
-                self.started_agent_row(child),
+                self.started_agent_row(child, !child.closed || reopens(child.agent)),
             ),
         }
     }
@@ -1080,9 +1081,10 @@ impl Runtime {
 
     /// The row of an agent the conversation started through cagents: its
     /// state's glyph, its name and, where it differs, its model, or its
-    /// provider where that differs. Pressed, an open one brings its own
-    /// pane forward; a closed one is listed for what it did.
-    fn started_agent_row<'a>(&'a self, child: &'a Child) -> Element<'a, Message> {
+    /// provider where that differs. Pressed, one that `opens` brings its own
+    /// pane forward, reopening it if it was closed; another is listed for
+    /// what it did.
+    fn started_agent_row<'a>(&'a self, child: &'a Child, opens: bool) -> Element<'a, Message> {
         let target = self.target;
         let (label, _) = crate::agent_execution::agent_label_parts(
             child.name.as_deref().unwrap_or_default(),
@@ -1116,7 +1118,7 @@ impl Runtime {
             tip.push('\n');
             tip.push_str(said);
         }
-        if !child.closed {
+        if opens {
             tip.push_str("\nOpens its pane");
         }
         let name =
@@ -1135,28 +1137,26 @@ impl Runtime {
                 started_agent_icon(child),
                 design::ROW_ICON_SIZE,
             ))
-            .name(if child.closed {
-                description
-            } else {
+            .name(if opens {
                 format!("{description}, opens its pane")
+            } else {
+                description
             })
             .id(card_control_id(target.card, &started_control(child)))
             .dense()
-            .on_press_maybe(
-                (!child.closed).then(|| action(Action::OpenStartedAgent(target, child.agent))),
-            )
+            .on_press_maybe(opens.then(|| action(Action::OpenStartedAgent(target, child.agent))))
             .into();
-        if child.closed {
-            row
-        } else {
-            opens_elsewhere(row)
-        }
+        if opens { opens_elsewhere(row) } else { row }
     }
 
     /// The Agents section's rows, which hold still under the pointer. A
     /// row opens its subagent's transcript in the pane, and a live one
     /// offers Stop over its end while the pointer is on it or it has focus.
-    pub(in crate::app) fn agents_view(&self) -> Element<'_, Message> {
+    /// `reopens` answers, for a closed agent's row, whether it can be reopened.
+    pub(in crate::app) fn agents_view(
+        &self,
+        reopens: &dyn Fn(crate::model::AgentId) -> bool,
+    ) -> Element<'_, Message> {
         let target = self.target;
         let available = self.composer_available(false);
         let rows = self.agent_rows();
@@ -1194,7 +1194,7 @@ impl Runtime {
         children.extend(
             rows.top[..listed(&rows.top)]
                 .iter()
-                .map(|entry| self.entry_row(*entry, available)),
+                .map(|entry| self.entry_row(*entry, available, reopens)),
         );
         if rows.top.len() > limit {
             children.push(more(false, rows.top.len() - limit));
@@ -1231,7 +1231,7 @@ impl Runtime {
                 children.extend(
                     rows.folded[..listed(&rows.folded)]
                         .iter()
-                        .map(|entry| self.entry_row(*entry, available)),
+                        .map(|entry| self.entry_row(*entry, available, reopens)),
                 );
                 if rows.folded.len() > limit {
                     children.push(more(true, rows.folded.len() - limit));
@@ -1373,11 +1373,16 @@ impl Runtime {
         .height(design::DENSE_ROW_HEIGHT)
         .on_press(action(Action::SelectSubagent(target, None)));
         let mut tip = crate::interaction::RichTip::new("Back to the chat").shortcut("Escape");
+        let goes_to = "Messages you write go to the main agent";
+        // The name says how the chat stands.
+        let unsaid = crate::interaction::TipBody::from(tip.clone().note(goes_to))
+            .description()
+            .unwrap_or_default();
         if let Some((_, state)) = &parent {
             tip = tip.note(format!("The chat: {state}"));
         }
-        tip = tip.note("Messages you write go to the main agent");
-        let mut row = vec![crate::interaction::tooltip(back, tip)];
+        tip = tip.note(goes_to);
+        let mut row = vec![crate::interaction::tooltip_described(back, tip, unsaid)];
 
         // Whose transcript it is: that it is a subagent's, its state's glyph,
         // its name, which fades where the bar runs short, then how it

@@ -418,6 +418,27 @@ impl Cagents {
             .is_some_and(|source| source.key == *key)
     }
 
+    /// Returns the source-control model for `worktree` from either the primary
+    /// bound panel or any open secondary inspector.
+    pub(super) fn source_control_for_worktree(
+        &self,
+        worktree: &Path,
+    ) -> Option<&SourceControlModel> {
+        if let Some(primary) = self
+            .sidebar_model
+            .source_control
+            .as_ref()
+            .filter(|source| source.key.canonical_path == worktree)
+        {
+            return Some(primary);
+        }
+        self.inspector_sources
+            .entries
+            .values()
+            .map(|entry| &entry.model)
+            .find(|source| source.key.canonical_path == worktree)
+    }
+
     /// A new page or filter of `key`'s files opens at its start: the
     /// Projects panel's list scrolls back to its top, and an inspector's
     /// card, which scrolls its sections as one, brings the Files view's
@@ -848,10 +869,7 @@ impl Cagents {
         };
         let worktree = &runtime.descriptor.worktree;
         let key = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| source.key.canonical_path == *worktree)
+            .source_control_for_worktree(worktree)
             .map(|source| source.key.clone())
             .or_else(|| self.sidebar_model.worktree_at(worktree));
         if key.is_none() {
@@ -912,11 +930,16 @@ impl Cagents {
             return None;
         }
         let id = uuid::Uuid::new_v4();
+        let during = self
+            .source_control_model(key)
+            .and_then(|source| source.operation.as_ref())
+            .map(|operation| operation.kind);
         self.source_control_mutations.insert(
             key.canonical_path.clone(),
             SourceControlMutation {
                 id,
                 kind,
+                during,
                 commit_revision,
                 cancellation: CancellationToken::default(),
                 wait: sidebar::MutationWait::Brief,
@@ -925,6 +948,9 @@ impl Cagents {
         );
         if let Some(source) = self.source_control_model_mut(key) {
             source.set_error(None);
+        }
+        if matches!(kind, MutationKind::Stage | MutationKind::Unstage) {
+            self.resolve_notice(NoticeKey::GitIndex(key.clone()));
         }
         self.show_mutation(&key.canonical_path);
         // Their comparisons are stale until the completion refreshes them.

@@ -52,6 +52,8 @@ pub fn run_worker(job_id: &str) -> Result<(), UpdateError> {
         &mut survivors,
     );
     let outcome = finish_worker(&state, &mut job, result, &mut survivors);
+    #[cfg(target_os = "linux")]
+    takeover::forget(job_id);
     #[cfg(target_os = "macos")]
     if outcome.is_err() {
         drop(survivors);
@@ -125,7 +127,10 @@ pub(super) fn finish_worker(
     let unattached = || survivors.ready_unattached();
     #[cfg(not(target_os = "linux"))]
     let unattached = unattached_after_update;
-    job.in_flight = survivors.in_flight_outcomes(unattached);
+    let outcomes = survivors.in_flight_outcomes(unattached);
+    if !outcomes.is_empty() {
+        job.in_flight = outcomes;
+    }
     if let Err(error) = write_job(state, job) {
         if result.is_ok() {
             return Err(error);
@@ -150,12 +155,14 @@ pub(super) fn completion_message(
             pane_notes,
         }) => {
             let message = match handoff {
-                Handoff::NoDaemon => NO_DAEMON_INSTALLED,
-                Handoff::Served => "Update installed; saved windows reopened",
+                Handoff::NoDaemon => NO_DAEMON_INSTALLED.into(),
+                Handoff::Served => "Update installed; saved windows reopened".into(),
+                #[cfg(target_os = "linux")]
+                Handoff::Replaced => format!("Updated to cagents {}", job.version),
             };
             match pane_notes {
                 Some(notes) => format!("{message}\n\n{notes}"),
-                None => message.into(),
+                None => message,
             }
         }
         Err(_) if settled_failure => job.message.clone(),
@@ -359,7 +366,8 @@ pub(super) fn perform_update(
         Installation::detect()?;
         turns.apply(observe_impact(&staged.identity, policy)?)
     };
-    let mut verified_native_startup: Option<bool> = None;
+    // Only a check that passed is kept: without windows there is none yet.
+    let mut verified_native_startup = false;
     let (confirmed, inspection, (mut recovery, mut guard)) = confirm_and_inspect_panes(
         state,
         job,
@@ -380,6 +388,8 @@ pub(super) fn perform_update(
                 }
             }
             let mut recovery = recovery::Context::default();
+            // Recorded again once the windows stand still; one that can't be
+            // recorded ends the update before it asks anything of them.
             recovery.capture(state, job)?;
             let mut guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
             // The launch fence now holds new work, as the drain did until here.
@@ -387,37 +397,32 @@ pub(super) fn perform_update(
             confirmation::check_cancelled(state, job)?;
             #[cfg(target_os = "linux")]
             guard.capture_window_displays()?;
-            let native_startup_verified = match verified_native_startup {
-                Some(verified) => verified,
-                None => {
-                    let verified = windows::verify_candidate(
-                        state,
-                        job,
-                        guard.has_running_windows()?,
-                        &cancellation,
-                        || {
-                            if let Some(expected_ui_digest) = prepared_ui_digest.as_deref() {
-                                candidate::open_prepared_binary(
-                                    &target_root.join("bin/cagents-ui"),
-                                    Some(expected_ui_digest),
-                                )
-                                .map(|(file, _)| file)
-                            } else {
-                                candidate::archive_binary(
-                                    &release,
-                                    &archive,
-                                    "cagents-ui",
-                                    &cancellation,
-                                )
-                            }
-                        },
-                        #[cfg(target_os = "linux")]
-                        guard.window_displays(),
-                    )?;
-                    verified_native_startup = Some(verified);
-                    verified
-                }
-            };
+            if !verified_native_startup {
+                verified_native_startup = windows::verify_candidate(
+                    state,
+                    job,
+                    guard.has_running_windows()?,
+                    &cancellation,
+                    || {
+                        if let Some(expected_ui_digest) = prepared_ui_digest.as_deref() {
+                            candidate::open_prepared_binary(
+                                &target_root.join("bin/cagents-ui"),
+                                Some(expected_ui_digest),
+                            )
+                            .map(|(file, _)| file)
+                        } else {
+                            candidate::archive_binary(
+                                &release,
+                                &archive,
+                                "cagents-ui",
+                                &cancellation,
+                            )
+                        }
+                    },
+                    #[cfg(target_os = "linux")]
+                    guard.window_displays(),
+                )?;
+            }
             set_phase(
                 state,
                 job,
@@ -427,8 +432,13 @@ pub(super) fn perform_update(
             confirmation::check_before_window_preparation(state, job, || {
                 confirmation::check_window_checkpoint(terminal, confirmed)
             })?;
-            let prepared_slots = prepare_windows(state, job, &mut guard)?;
-            if native_startup_verified {
+            let prepared_slots = prepare_windows(
+                state,
+                job,
+                |waits| guard.prepare_windows_waiting(WINDOW_WAIT, waits),
+                |state, job| recovery.capture(state, job),
+            )?;
+            if verified_native_startup {
                 windows::remember_slots(
                     state,
                     job,
@@ -859,16 +869,24 @@ pub(super) fn write_job_log(job: &UpdateJob, line: &str) {
     }
 }
 
-/// Has every window save itself and stand still. One that isn't ready, as
-/// while a dialog is open in it, has a moment to get there: the person has
-/// confirmed the update by now, and may not see that window.
+/// How long the windows may take to get ready for an update.
+pub(super) const WINDOW_WAIT: Duration = Duration::from_secs(45);
+
+/// Has every window save itself and stand still, which `windows` waits for.
+/// One that isn't ready, as while a dialog is open in it, has a moment to get
+/// there: the person has confirmed the update by now, and may not see that
+/// window. It can still be used until then, so `record` takes the sessions to
+/// look for after the update only now: one closed meanwhile isn't missing.
 pub(super) fn prepare_windows(
     state: &Path,
     job: &mut UpdateJob,
-    guard: &mut crate::instance::UiUpdateGuard,
+    windows: impl FnOnce(
+        &mut dyn FnMut(&str) -> Result<(), UpdateError>,
+    ) -> Result<Vec<String>, UpdateError>,
+    record: impl FnOnce(&Path, &UpdateJob) -> Result<(), UpdateError>,
 ) -> Result<Vec<String>, UpdateError> {
     let mut said = String::new();
-    let slots = guard.prepare_windows_waiting(Duration::from_secs(45), |reason| {
+    let slots = windows(&mut |reason| {
         confirmation::check_cancelled(state, job)?;
         if said != reason {
             said = reason.to_owned();
@@ -885,6 +903,7 @@ pub(super) fn prepare_windows(
             "Saving and closing all application windows",
         )?;
     }
+    record(state, job)?;
     Ok(slots)
 }
 
@@ -892,7 +911,9 @@ pub(super) fn prepare_windows(
 /// Shrinking or settling churn proceeds without interruption; widening impact
 /// records the exact uncovered delta in the job log, releases prepared windows,
 /// and returns to `AwaitingConfirmation` with the delta shown instead of
-/// failing the job. That review treats turns as the last answer chose to.
+/// failing the job. So does a window that never gets ready, with its reason,
+/// unless the update was started from a terminal. That review treats turns as
+/// the last answer chose to.
 pub(super) fn confirm_and_inspect_panes<O, I, T>(
     state: &Path,
     job: &mut UpdateJob,
@@ -924,7 +945,21 @@ pub(super) fn confirm_and_inspect_panes<O, I, T>(
             },
         )?;
         let (latest, next_inspection, prepared) =
-            prepare_and_inspect(observer, job, &confirmed, drain)?;
+            match prepare_and_inspect(observer, job, &confirmed, drain) {
+                Ok(prepared) => prepared,
+                // Nothing has closed yet, and the windows already prepared
+                // were let go with the guard. A terminal shows no window's
+                // review, so there the update ends and says why.
+                Err(error) => {
+                    let Some(reason) = error.window_refusal().filter(|_| !terminal) else {
+                        return Err(error);
+                    };
+                    write_job_log(job, &format!("{error}; returning to review"));
+                    windows::forget_slots(state, job);
+                    review_notice = Some(format!("A window isn't ready to update. {reason}"));
+                    continue;
+                }
+            };
         if let Some(gap) = pane_inspection_gap(&confirmed, &latest) {
             write_job_log(
                 job,
@@ -1509,7 +1544,7 @@ pub(super) fn finish_handoff(
         return finish_recording_recovery(&verified, recording_errors);
     }
     if needed {
-        let permission = match census.inspect_restart() {
+        let permission = match census.inspect_restart(None) {
             Ok(p) => p,
             Err(error) => {
                 let receipt = census.unverified(error.to_string())?;

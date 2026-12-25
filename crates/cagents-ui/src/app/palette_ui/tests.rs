@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::Provider;
 use crate::sidebar::SidebarChannel;
 
 /// Presses `event` in the open palette as the window does: the palette's
@@ -92,7 +93,7 @@ fn the_selected_row_stands_off_a_hovered_one() {
             unreachable!("palette rows are custom styled");
         };
         // Over the palette's surface, as drawn.
-        let ground = crate::design::component_base(&theme);
+        let ground = crate::design::floating_fill(&theme);
         let over = |fill: cosmic::iced::Color| crate::design::mix(ground, fill, fill.a);
         let chroma = |color: cosmic::iced::Color| {
             color.r.max(color.g).max(color.b) - color.r.min(color.g).min(color.b)
@@ -111,6 +112,32 @@ fn the_selected_row_stands_off_a_hovered_one() {
             distance(hovered, plain) < distance(selected, hovered),
             "plain {plain:?}, hovered {hovered:?}, selected {selected:?}"
         );
+    }
+}
+
+#[test]
+fn overlay_card_uses_elevated_floating_surface_across_themes() {
+    use cosmic::iced::widget::container::Catalog;
+    for theme in [
+        cosmic::Theme::dark(),
+        cosmic::Theme::light(),
+        cosmic::Theme::dark_hc(),
+        cosmic::Theme::light_hc(),
+    ] {
+        let style = theme.style(&overlay_card());
+        let elevated = theme.style(&crate::design::elevated());
+        let expected_fill = crate::design::floating_fill(&theme);
+        assert_eq!(
+            style.background,
+            Some(cosmic::iced::Background::Color(expected_fill))
+        );
+        assert!(
+            (expected_fill.a - 1.0).abs() < 1e-6,
+            "overlay surface fill must be opaque: {expected_fill:?}"
+        );
+        assert_eq!(style.border.color, crate::design::elevated_border(&theme));
+        assert_eq!(style.border, elevated.border);
+        assert_eq!(style.shadow, elevated.shadow);
     }
 }
 
@@ -817,6 +844,18 @@ fn a_label_mutes_its_verb_and_place_around_the_matches() {
             (" · cagents", false)
         ]
     );
+    assert_eq!(
+        text(label, "Focus pane: Build", true),
+        [
+            ("Focus pane: ", false),
+            ("Build", true),
+            (" · cagents", false)
+        ]
+    );
+    assert_eq!(
+        text("Settings: Keyboard", "Settings:Keyboard", false),
+        [("Settings: ", false), ("Keyboard", true)]
+    );
     // A command has no place to mute, and its matches stand alone.
     assert_eq!(text("New terminal", "term", false), [("term", true)]);
 }
@@ -1151,6 +1190,7 @@ fn ranked_app() -> (Cagents, tempfile::TempDir) {
         ("Fix the login page", Vec::new()),
         ("keyboard shortcuts rewrite", Vec::new()),
         ("rename everything", Vec::new()),
+        ("Fix Actions cache", Vec::new()),
     ]
     .into_iter()
     .enumerate()
@@ -1245,6 +1285,215 @@ fn what_is_typed_finds_what_it_means_first() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Typing an entry's displayed label verbatim (including its kind prefix and
+/// colon, with or without the following space) finds that entry first and runs
+/// it on Enter, without breaking literal colons or Go to line mode.
+#[test]
+fn typing_displayed_labels_with_kind_prefixes_finds_their_entries_first() {
+    let (mut app, _directory) = ranked_app();
+    let project = app.sidebar_model.projects[0].id;
+    app.sidebar_model.projects.push(
+        SidebarProject::new(
+            ProjectId::new(),
+            RepositoryId::new(),
+            "acme".into(),
+            PathBuf::from("/palette-acme-folder"),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_kind(ProjectKind::Folder),
+    );
+    app.sidebar_model.projects[0]
+        .worktrees
+        .push(SidebarWorktree::from_durable(
+            crate::model::WorktreeId::new(),
+            PathBuf::from("/palette-feat-worktree"),
+            Some("feat".into()),
+        ));
+    let mut notes = super::super::tests::terminal_card_state();
+    notes.title = "notes".into();
+    let mut local = super::super::tests::terminal_card_state();
+    local.title = "localhost:3000".into();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.cards.push(notes.clone());
+    durable.cards.push(local.clone());
+    durable.channels.push(crate::model::ProjectChannel {
+        title_source: Default::default(),
+        id: crate::model::ChannelId::new(),
+        project_id: project,
+        title: "main".into(),
+        ordinal: 99,
+        shared: false,
+        cards: vec![notes.id, local.id],
+        focused: None,
+        checkout: None,
+    });
+    app.index_cards();
+    app.refresh_sidebar_channels();
+    app.refresh_palette();
+
+    let mut wrong = Vec::new();
+    for (query, expected) in [
+        ("Settings: Keyboard", "Settings: Keyboard"),
+        ("Settings:Keyboard", "Settings: Keyboard"),
+        ("Settings: key", "Settings: Keyboard"),
+        (
+            "Settings: Closing & restarting",
+            "Settings: Closing & restarting",
+        ),
+        ("keyboard", "Settings: Keyboard"),
+        ("settings keyboard", "Settings: Keyboard"),
+        ("Open project: acme", "Open project: acme"),
+        ("Open project:acme", "Open project: acme"),
+        ("Open channel: main", "Open channel: main · cagents"),
+        (
+            "Open channel: main · cagents",
+            "Open channel: main · cagents",
+        ),
+        ("Open worktree: main", "Open worktree: main · cagents"),
+        ("Open worktree: feat", "Open worktree: feat · cagents"),
+        (
+            "Open worktree: feat · cagents",
+            "Open worktree: feat · cagents",
+        ),
+        ("Focus pane: notes", "Focus pane: notes · main · cagents"),
+        (
+            "Focus pane: notes · main · cagents",
+            "Focus pane: notes · main · cagents",
+        ),
+        (
+            "localhost:3000",
+            "Focus pane: localhost:3000 · main · cagents",
+        ),
+        (
+            "Focus pane: localhost:3000",
+            "Focus pane: localhost:3000 · main · cagents",
+        ),
+    ] {
+        drop(app.update_palette(Action::Query(query.into())));
+        let found = app
+            .palette
+            .results()
+            .next()
+            .map(|entry| entry.label.clone());
+        if found.as_deref() != Some(expected) {
+            wrong.push(format!("{query:?} found {found:?}, not {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    for (prefix_query, expected_prefix) in [
+        ("Settings:", "Settings: "),
+        ("Open project:", "Open project: "),
+        ("Open channel:", "Open channel: "),
+        ("Open worktree:", "Open worktree: "),
+        ("Focus pane:", "Focus pane: "),
+    ] {
+        drop(app.update_palette(Action::Query(prefix_query.into())));
+        let labels: Vec<_> = app
+            .palette
+            .results()
+            .map(|entry| entry.label.as_str())
+            .collect();
+        assert!(!labels.is_empty(), "{prefix_query} must list its entries");
+        assert!(
+            labels
+                .iter()
+                .all(|label| label.starts_with(expected_prefix)),
+            "{prefix_query} matched unrelated entries: {labels:?}"
+        );
+    }
+
+    // Pressing Enter after typing the exact displayed label runs that entry.
+    drop(app.update_palette(Action::Query("Settings: Keyboard".into())));
+    drop(app.update(Message::Palette(Action::Submit)));
+    assert!(!app.palette.is_open());
+    let front = app.workspace.focused().unwrap();
+    assert!(matches!(app.cards.get(&front), Some(CardRuntime::Settings)));
+    assert_eq!(app.settings_ui.category, SettingsCategory::Keyboard);
+
+    // Leading `:` stays Go to line mode.
+    let (mut editor_app, editor_card) = diagnostic_palette_fixture();
+    let lines = "line\n".repeat(50);
+    let (runtime, _) =
+        repository_widget::RepositoryRuntime::open_fixture(editor_card, "notes.txt", &lines);
+    editor_app.card_state_mut(editor_card).unwrap().kind =
+        CardKind::Repository(runtime.descriptor.clone());
+    editor_app
+        .cards
+        .insert(editor_card, CardRuntime::Repository(Box::new(runtime)));
+    drop(editor_app.update_palette(Action::Open));
+    drop(editor_app.update_palette(Action::Query(":42".into())));
+    assert_eq!(
+        editor_app
+            .palette
+            .results()
+            .map(|entry| entry.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Go to line 42"]
+    );
+}
+
+/// The mode Claude Code calls Don't ask is found by that name and by the one
+/// cagents shows, however either is typed. A chat without the mode has
+/// nowhere for them to lead.
+#[test]
+fn a_permission_mode_s_names_find_where_it_is_chosen() {
+    const PICKER: &str = "Choose chat permissions";
+    for provider in [Provider::Claude, Provider::Codex] {
+        let (mut app, _directory) = palette_over_chat(provider);
+        assert!(found(&mut app, "permissions").contains(&PICKER.to_owned()));
+        for query in [
+            "Allowed actions only",
+            "allowed actions",
+            "allowed",
+            "Don't ask",
+            "don’t ask",
+            "dont ask",
+            "dontAsk",
+        ] {
+            let found = found(&mut app, query);
+            if provider == Provider::Claude {
+                assert_eq!(found.first().map(String::as_str), Some(PICKER), "{query}");
+            } else {
+                assert!(!found.contains(&PICKER.to_owned()), "{query}: {found:?}");
+            }
+        }
+    }
+}
+
+/// A word that is only part of a mode's name isn't asking for the mode: what
+/// has the word in its title comes first.
+#[test]
+fn part_of_a_permission_mode_s_name_leaves_titles_first() {
+    let (mut app, _directory) = palette_over_chat(Provider::Claude);
+    let found = found(&mut app, "actions");
+    assert_eq!(
+        found.first().map(String::as_str),
+        Some("Open channel: Fix Actions cache · cagents")
+    );
+    assert!(found.contains(&"Choose chat permissions".to_owned()));
+}
+
+/// The palette open over a new chat of `provider`, among [`ranked_app`]'s
+/// channels.
+fn palette_over_chat(provider: Provider) -> (Cagents, tempfile::TempDir) {
+    let (mut app, directory) = ranked_app();
+    drop(app.update_palette(Action::Close));
+    super::super::chat_ui::tests::draft_chat_for_provider(&mut app, provider);
+    drop(app.update_palette(Action::Open));
+    (app, directory)
+}
+
+/// What the palette lists for `query`, best first.
+fn found(app: &mut Cagents, query: &str) -> Vec<String> {
+    drop(app.update_palette(Action::Query(query.into())));
+    app.palette
+        .results()
+        .map(|entry| entry.label.clone())
+        .collect()
+}
+
 /// A command that would do nothing isn't offered, and comes back with what
 /// it needs.
 #[test]
@@ -1265,6 +1514,7 @@ fn a_command_is_offered_only_while_it_would_do_something() {
         "Reopen closed pane",
         "Next agent to look at",
         "Previous agent to look at",
+        "Next failed chat",
         "Mark all as read",
         "Choose chat model",
         "Choose chat account",
@@ -1312,11 +1562,79 @@ fn a_command_is_offered_only_while_it_would_do_something() {
         "Cycle pane width",
         "Commit changes",
         "Next channel or worktree",
+        "Next failed chat",
         "Show projects needing attention",
     ] {
         assert!(!offers(&empty, idle), "{idle}: nothing is open");
     }
     assert!(offers(&empty, "Open project folder"));
+}
+
+#[test]
+fn palette_hides_worktrees_toggle_without_git_projects_and_next_failed_without_failures() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    super::super::tests::offer_sidebar_checkouts(&mut app);
+
+    let offers = |app: &Cagents, wanted: &str| {
+        app.palette_entries()
+            .iter()
+            .any(|(label, ..)| label.as_str() == wanted)
+    };
+
+    // Fresh launch with 0 projects and 0 failed chats.
+    assert!(!offers(&app, "Show or hide worktrees"));
+    assert!(!offers(&app, "Next failed chat"));
+    let initial_worktrees_mode = app.settings.sidebar_worktrees;
+    drop(app.update(Message::RunCommand(Command::ToggleCheckouts)));
+    assert_eq!(app.settings.sidebar_worktrees, initial_worktrees_mode);
+
+    // Non-Git folder project only: attention filter applies, worktree toggle does not.
+    app.sidebar_model.projects.push(
+        SidebarProject::new(
+            ProjectId::new(),
+            RepositoryId::new(),
+            "Notes".into(),
+            PathBuf::from("/tmp/palette-folder-only"),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_kind(ProjectKind::Folder),
+    );
+    assert!(offers(&app, "Show projects needing attention"));
+    assert!(!offers(&app, "Show or hide worktrees"));
+    drop(app.update(Message::RunCommand(Command::ToggleCheckouts)));
+    assert_eq!(app.settings.sidebar_worktrees, initial_worktrees_mode);
+
+    // Adding a Git project enables the worktree toggle.
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        RepositoryId::new(),
+        "Repo".into(),
+        PathBuf::from("/tmp/palette-git-project"),
+        Vec::new(),
+        Vec::new(),
+    ));
+    assert!(offers(&app, "Show or hide worktrees"));
+
+    // Next failed chat appears only while at least one chat has failed.
+    app.sidebar_state.set_decisions(sidebar::DecisionSummary {
+        pending: 0,
+        needs_refresh: 0,
+        failed: 1,
+    });
+    assert!(
+        app.palette_entries()
+            .iter()
+            .any(|(label, detail, message)| {
+                label == "Next failed chat"
+                    && detail == "1 chat failed"
+                    && matches!(message, Message::Sidebar(SidebarAction::NextFailed))
+            })
+    );
+
+    app.sidebar_state
+        .set_decisions(sidebar::DecisionSummary::default());
+    assert!(!offers(&app, "Next failed chat"));
 }
 
 /// A page of Settings opens on the page, whichever was shown last.
@@ -2074,6 +2392,85 @@ fn palette_row_accessibility_keeps_actionable_full_labels_after_target_reset() {
         "Archive held agent with a complete accessible name",
     );
     assert_button(&after, replacement, "Held new agent");
+}
+
+/// A screen reader goes through the open palette as it is drawn: the field,
+/// the results, then the keys that act on them, each as one phrase. A result
+/// says the shortcut its key caps show.
+#[test]
+fn the_palette_reads_in_the_order_it_is_drawn() {
+    use iced::advanced::{Layout, layout, widget::Tree};
+    use iced::{Size, mouse};
+    use iced_accessibility::accesskit::{Node, NodeId, Role};
+
+    let (mut app, _, _) = inactive_palette_pane(false);
+    drop(app.update_palette(Action::Open));
+    drop(app.update_palette(Action::Query(">toggle projects sidebar".into())));
+    let (label, chords) = app
+        .palette
+        .results()
+        .find_map(|entry| match &entry.detail {
+            Detail::Shortcut { chords, .. } if !chords.is_empty() => {
+                Some((entry.label.clone(), chords.clone()))
+            }
+            _ => None,
+        })
+        .expect("showing the projects sidebar has a shortcut");
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = app.palette_surface().unwrap();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(1000.0, 1600.0)),
+    );
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let tops: Vec<NodeId> = accessible
+        .root()
+        .iter()
+        .map(|node| node.id().clone().into())
+        .collect();
+    let nodes: Vec<(NodeId, Node)> = accessible.into();
+    fn read<'a>(nodes: &'a [(NodeId, Node)], id: NodeId, heard: &mut Vec<&'a Node>) {
+        let (_, node) = nodes
+            .iter()
+            .find(|(node, _)| *node == id)
+            .expect("every node is in the tree");
+        heard.push(node);
+        for child in node.children() {
+            read(nodes, *child, heard);
+        }
+    }
+    let mut heard = Vec::new();
+    for top in tops {
+        read(&nodes, top, &mut heard);
+    }
+    let place = |what: &str, found: &dyn Fn(&Node) -> bool| {
+        heard
+            .iter()
+            .position(|node| found(node))
+            .unwrap_or_else(|| panic!("{what} is read"))
+    };
+    let field = place("the field", &|node| node.role() == Role::EditableComboBox);
+    let option = place("the command", &|node| {
+        node.role() == Role::ListBoxOption && node.label() == Some(label.as_str())
+    });
+    let hint = place("the hint", &|node| node.label() == Some("Escape: close"));
+    assert!(field < option && option < hint, "{field} {option} {hint}");
+
+    let spoken = crate::interaction::spoken_chords(
+        chords
+            .iter()
+            .map(|chord| crate::interaction::KeyChord::new(chord.as_str())),
+    );
+    assert_eq!(
+        heard[option].description(),
+        Some(format!("Shortcut: {spoken}").as_str())
+    );
+    assert!(!spoken.contains('+'), "{spoken}");
 }
 
 #[test]

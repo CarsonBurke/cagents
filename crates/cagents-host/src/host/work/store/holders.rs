@@ -31,6 +31,15 @@ pub(super) const TABLES: &str = "CREATE TABLE IF NOT EXISTS conversations (
          work INTEGER NOT NULL, at_unix_ms INTEGER NOT NULL, by_subagent INTEGER NOT NULL,
          PRIMARY KEY (work, at_unix_ms)) WITHOUT ROWID;";
 
+/// The names of these tables.
+pub(super) const NAMES: [&str; 5] = [
+    "conversations",
+    "conversation_files",
+    "conversation_sources",
+    "conversation_work",
+    "conversation_work_times",
+];
+
 /// A provider's conversation and the session it is open in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::host::work) struct Conversation {

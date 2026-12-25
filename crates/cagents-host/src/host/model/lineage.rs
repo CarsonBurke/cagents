@@ -21,21 +21,26 @@ struct ResumePreparation<'a> {
 }
 
 impl ResumePreparation<'_> {
-    fn pane(self, db: &Connection) -> Result<Option<ResumePane>, String> {
+    fn pane(
+        self,
+        db: &Connection,
+        cookie_cache: &super::schema::CookieCache,
+    ) -> Result<Option<ResumePane>, String> {
         match self.origin {
-            Some(origin) if self.require_open => ResumePane::captured_open(db, origin).map(Some),
-            Some(origin) => ResumePane::captured(db, origin),
+            Some(origin) if self.require_open => {
+                ResumePane::captured_open(db, cookie_cache, origin).map(Some)
+            }
+            Some(origin) => ResumePane::captured(db, cookie_cache, origin),
             None => ResumePane::find(db, self.source),
         }
     }
 }
 
 pub(super) fn lineage_recorded_in(db: &Connection, id: TerminalId) -> Result<bool, String> {
-    db.query_row(
+    db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM session_lineages WHERE session_id = ?1 OR lineage = ?1)",
-        [id.to_string()],
-        |row| row.get(0),
     )
+    .and_then(|mut statement| statement.query_row([id.to_string()], |row| row.get(0)))
     .map_err(|error| error.to_string())
 }
 
@@ -493,7 +498,7 @@ impl Registry {
         origin: &PaneResumeOrigin,
     ) -> Result<(), String> {
         let snapshot = self.db.transaction().map_err(|error| error.to_string())?;
-        ResumePane::captured(&snapshot, origin).map(drop)
+        ResumePane::captured(&snapshot, &self.validated_schema_cookie, origin).map(drop)
     }
 
     pub(in crate::host) fn require_open_pane_resume_origin(
@@ -501,7 +506,7 @@ impl Registry {
         origin: &PaneResumeOrigin,
     ) -> Result<(), String> {
         let snapshot = self.db.transaction().map_err(|error| error.to_string())?;
-        ResumePane::captured_open(&snapshot, origin).map(drop)
+        ResumePane::captured_open(&snapshot, &self.validated_schema_cookie, origin).map(drop)
     }
 
     fn record_succession(
@@ -521,7 +526,7 @@ impl Registry {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
             if let Some(prepared) = prepared.filter(|prepared| prepared.origin.is_some()) {
-                prepared.pane(&tx)?;
+                prepared.pane(&tx, &self.validated_schema_cookie)?;
             }
             super::pane_chat_starts::advance(&tx, predecessor, successor)?;
             tx.commit().map_err(|error| error.to_string())?;
@@ -533,7 +538,7 @@ impl Registry {
         // pane's actual current allocation is quiescent. An already-recorded
         // successor above is a replay and never gets this authority.
         let resume_pane = prepared
-            .map(|prepared| prepared.pane(&self.db))
+            .map(|prepared| prepared.pane(&self.db, &self.validated_schema_cookie))
             .transpose()?
             .flatten();
         let pane_current = if prepared.is_some() {
@@ -578,7 +583,7 @@ impl Registry {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         let current_resume_pane = prepared
-            .map(|prepared| prepared.pane(&tx))
+            .map(|prepared| prepared.pane(&tx, &self.validated_schema_cookie))
             .transpose()?
             .flatten();
         if let Some(refused) = super::pane_chat_starts::prepared_resume(&tx, predecessor)? {
@@ -863,6 +868,11 @@ fn lineage_members_in(db: &Connection, lineage: Lineage) -> Result<Vec<TerminalI
             .map_err(|_| "Stored session lineage is invalid".to_owned())
     })
     .collect()
+}
+
+/// The only open agent bound to a session of the lineage `session` is in.
+pub(super) fn open_agent_in(db: &Connection, session: TerminalId) -> Result<Option<Agent>, String> {
+    lineage_agent_in(db, lineage_in(db, session)?.unwrap_or(Lineage(session)))
 }
 
 fn lineage_agent_in(db: &Connection, lineage: Lineage) -> Result<Option<Agent>, String> {

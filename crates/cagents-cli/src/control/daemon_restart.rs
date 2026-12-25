@@ -88,11 +88,15 @@ fn review(target: Option<&cagents::daemon::RestartTarget>) -> Review {
 fn describe(review: &Review) -> String {
     match (review.daemon.is_some(), review.sessions) {
         (false, _) => "The background service isn't running; a restart only starts it".into(),
-        (true, None) => "The background service didn't say what it runs. Restarting it ends every chat and terminal, with all background subagents".into(),
+        (true, None) => "The background service didn't say what it runs. Restarting it closes every chat and terminal and stops their agents. Agents given a task by another agent, the command line or a phone may go on by themselves afterwards. You can resume a chat afterwards if its agent saved it. Files and drafts are kept".into(),
         (true, Some(sessions)) => format!(
-            "Restarting ends {} with all background subagents ({} currently running or waiting on their own background work)",
+            "Restarting closes {} and stops their agents{}. Agents given a task by another agent, the command line or a phone may go on by themselves afterwards. You can resume a chat afterwards if its agent saved it. Files and drafts are kept",
             cagents::control::chats_and_terminals(sessions),
-            review.background_subagents.unwrap_or_default()
+            match review.background_subagents.unwrap_or_default() {
+                0 => String::new(),
+                1 => ", with a background subagent at work".into(),
+                subagents => format!(", with {subagents} background subagents at work"),
+            }
         ),
     }
 }
@@ -165,7 +169,7 @@ mod tests {
         review.background_subagents = Some(2);
         assert_eq!(
             describe(&review),
-            "Restarting ends 4 chats and terminals with all background subagents (2 currently running or waiting on their own background work)"
+            "Restarting closes 4 chats and terminals and stops their agents, with 2 background subagents at work. Agents given a task by another agent, the command line or a phone may go on by themselves afterwards. You can resume a chat afterwards if its agent saved it. Files and drafts are kept"
         );
     }
 

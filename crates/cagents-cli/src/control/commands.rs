@@ -27,27 +27,39 @@ impl Connection<'_> {
         }
         Ok(self.client.as_mut().expect("connected above"))
     }
+
+    fn client_before(&mut self, deadline: Instant) -> Result<&mut ControlClient, AppError> {
+        if self.client.is_none() {
+            self.client = Some(super::patience::connect_before(deadline).map_err(request_error)?);
+        }
+        Ok(self.client.as_mut().expect("connected above"))
+    }
 }
 
 impl Transport for Connection<'_> {
     fn send(&mut self, request: Request, deadline: Option<Instant>) -> Result<Response, AppError> {
         let authority = self.context.authority.clone();
         let scoped = self.context.scoped();
-        let client = self.client()?;
         // Reading a run is what a wait repeats, so it outlasts the daemon.
-        if matches!(request, Request::ShowRun { .. }) && deadline.is_some() {
+        if matches!(request, Request::ShowRun { .. })
+            && let Some(wait_deadline) = deadline
+        {
+            let client = self.client_before(wait_deadline)?;
             return super::patience::patiently(client, deadline, |client| {
                 client.command_before(authority.clone(), request.clone(), deadline)
             })
             .map_err(request_error);
         }
+        let client = self.client()?;
         // A session's command starts no daemon, so what a key keeps from
         // happening twice is asked again of the one that takes over.
         if scoped && deadline.is_none() && has_key(&request) {
             let mut lost = false;
             let answer = super::patience::repeating(client, |client| {
                 let sent = client.command_before(authority.clone(), request.clone(), None);
-                lost |= sent.as_ref().is_err_and(super::messages::answer_lost);
+                lost |= sent
+                    .as_ref()
+                    .is_err_and(ControlError::may_have_been_carried_out);
                 sent
             });
             return keyed_answer(answer, lost);
@@ -62,7 +74,19 @@ impl Transport for Connection<'_> {
             return Ok(Vec::new());
         }
         let authority = self.context.authority.clone();
-        super::agents::read_wait_mail(self.client()?, &authority, deadline).map_err(request_error)
+        let client = self.client_before(deadline)?;
+        let result = super::agents::read_wait_mail(client, &authority, deadline);
+        if let Err(error) = &result
+            && (is_timeout_error(error)
+                || error.may_have_been_carried_out()
+                || matches!(error, ControlError::Frame(_)))
+        {
+            // A timed-out or broken poll may still have an unanswered reply in
+            // flight on this socket; retire it so the next ShowRun opens a fresh
+            // connection instead of hitting RequestIdMismatch.
+            self.client = None;
+        }
+        result.map_err(request_error)
     }
 }
 
@@ -142,7 +166,13 @@ fn execute_with(
                 "command.create",
                 Request::Create {
                     request,
-                    definition: definition_from(&definition)?,
+                    definition: definition_from(&definition, |definition| {
+                        if let Some(fields) = definition.as_object_mut() {
+                            fields
+                                .entry("accepts")
+                                .or_insert_with(|| json!(Accepts::Nothing));
+                        }
+                    })?,
                 },
                 None,
             )
@@ -154,7 +184,8 @@ fn execute_with(
             request_id,
         } => {
             let request = request_id.unwrap_or_else(Uuid::new_v4);
-            let definition = definition_from(&definition)?;
+            // Filled in, a field left out would change what is saved.
+            let definition = definition_from(&definition, |_| {})?;
             (
                 "command.edit",
                 Request::Edit {
@@ -320,62 +351,16 @@ fn execute_with(
 
 /// The command definition in the file at `path`, refusing a field commands
 /// don't have: a misspelled `permission_mode` would otherwise be dropped and
-/// the command would run in its default mode.
-fn definition_from(path: &Path) -> Result<Definition, AppError> {
-    let invalid = |error: serde_json::Error| AppError::new("command_definition", error);
+/// the command would run in its default mode. `complete` fills in what it may
+/// leave out.
+fn definition_from(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Definition, AppError> {
+    let invalid =
+        |error: serde_json::Error| invalid_definition("command_definition", "command", error);
     let bytes = definition_bytes(path, "command_definition", "command")?;
-    let definition: Definition = parse_definition(&bytes).map_err(invalid)?;
-    let given: Value = serde_json::from_slice(&bytes).map_err(invalid)?;
+    let definition: Definition = parse_definition(&bytes, complete).map_err(invalid)?;
     let known = serde_json::to_value(&definition).map_err(invalid)?;
-    if let Some((unknown, fields)) = unknown_field(&given, &known) {
-        let place = match &unknown[..] {
-            [_] => String::new(),
-            // A variant is named by its place, counted from one.
-            [list, index, _] if index.bytes().all(|byte| byte.is_ascii_digit()) => format!(
-                " in {list}, entry {}",
-                index.parse::<usize>().map_or(1, |index| index + 1)
-            ),
-            [parents @ .., _] => format!(" in {}", parents.join(".")),
-            [] => unreachable!("an unknown field has a name"),
-        };
-        return Err(AppError::new(
-            "command_definition",
-            format!(
-                "Unknown field {:?}{place}. It takes {}",
-                unknown[unknown.len() - 1],
-                fields.join(", ")
-            ),
-        ));
-    }
+    refuse_unknown_fields(&bytes, &known, "command_definition")?;
     Ok(definition)
-}
-
-/// The path of the first field of `given` that `known`, the same value as it
-/// was understood, lacks, and the fields allowed there. Every field of a
-/// definition serializes, whether or not it was given.
-fn unknown_field(given: &Value, known: &Value) -> Option<(Vec<String>, Vec<String>)> {
-    let within = |name: String, given: &Value, known: &Value| {
-        unknown_field(given, known).map(|(mut path, fields)| {
-            path.insert(0, name);
-            (path, fields)
-        })
-    };
-    match (given, known) {
-        (Value::Object(given), Value::Object(known)) => {
-            given
-                .iter()
-                .find_map(|(name, value)| match known.get(name) {
-                    Some(understood) => within(name.clone(), value, understood),
-                    None => Some((vec![name.clone()], known.keys().cloned().collect())),
-                })
-        }
-        (Value::Array(given), Value::Array(known)) => given
-            .iter()
-            .zip(known)
-            .enumerate()
-            .find_map(|(index, (given, known))| within(index.to_string(), given, known)),
-        _ => None,
-    }
 }
 
 /// A page of a listing: how many rows it asked for, and the command that
@@ -442,7 +427,10 @@ fn command_details(
     {
         return Err(AppError {
             kind: "command_unavailable",
-            message: format!("Command {reference:?} is unavailable"),
+            message: format!(
+                "No saved command is named {reference:?}; `{} command list` lists them",
+                format::program()
+            ),
             details: Some(json!({ "name": reference })),
         });
     }
@@ -545,7 +533,7 @@ fn run_retry_hint(command: Uuid, revision: u64, key: Uuid, project: Option<&Path
     )
 }
 
-fn retry_error(mut error: AppError, hint: &str, fields: Value) -> AppError {
+pub(super) fn retry_error(mut error: AppError, hint: &str, fields: Value) -> AppError {
     if !matches!(error.kind, "connection" | "timeout") {
         return error;
     }
@@ -720,6 +708,9 @@ fn wait_for_run(
                 messages: Vec::new(),
             });
         }
+        if Instant::now() >= deadline {
+            return Ok(Waited::default());
+        }
         if read_mail {
             match transport.read_wait_mail(deadline) {
                 Ok(messages) if !messages.is_empty() => {
@@ -729,7 +720,18 @@ fn wait_for_run(
                     });
                 }
                 Ok(_) => {}
-                Err(error) if error.kind == "timeout" => return Ok(Waited::default()),
+                Err(error) if error.kind == "timeout" => {
+                    if Instant::now() >= deadline {
+                        return Ok(Waited::default());
+                    }
+                    tracing::debug!(
+                        error = %error.message,
+                        "timed out reading messages while waiting; continuing"
+                    );
+                }
+                Err(error) if error.kind == "connection" && Instant::now() >= deadline => {
+                    return Err(error);
+                }
                 Err(error) => {
                     tracing::debug!(error = %error.message, "cannot read messages while waiting");
                     read_mail = false;

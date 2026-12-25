@@ -15,7 +15,10 @@ use cagents::{
 };
 use std::{
     fs, io,
-    os::unix::{fs::PermissionsExt, net::UnixListener},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -179,7 +182,7 @@ impl Listing {
                 };
                 assert!(
                     matches!(&scope, agent_execution::directory::Scope::Containing(path) if path.is_absolute())
-                        || matches!(self, Self::AutomationSessions)
+                        || matches!(self, Self::Sessions | Self::AutomationSessions)
                             && scope == agent_execution::directory::Scope::All
                 );
                 let mut sessions = if matches!(self, Self::AccountSessions) {
@@ -304,6 +307,62 @@ impl Listing {
                     accounts,
                     diagnostics: vec![],
                 }))
+            }
+            // The agent's own session, whose run left a command going.
+            (
+                Self::Agents,
+                ClientRequest::Agent {
+                    operation: Operation::Sessions(scope),
+                    ..
+                },
+            ) => {
+                use agent_execution::directory::{Delegation, Owner, Relation};
+                use cagents::agent::background::{Background, Task, Tasks};
+                let id = "00000000-0000-4000-8000-000000000003".parse().unwrap();
+                ServerResponse::Agent(agent_execution::Reply::Sessions(
+                    agent_execution::directory::Sessions {
+                        caller: None,
+                        scope,
+                        sessions: vec![agent_execution::directory::Member {
+                            session: agent_execution::directory::Entry {
+                                id,
+                                surface: agent_execution::directory::Surface::Chat,
+                                provider: Some(Provider::Claude),
+                                title: None,
+                                channel: None,
+                                view_scope: None,
+                                channel_repository: None,
+                                lineage_channel: None,
+                                state: cagents::agent::ActivityState::LeftRunning,
+                                directory: Some("/fixture".into()),
+                                worktree: Some("/fixture".into()),
+                                project: Some("/fixture/.git".into()),
+                                project_name: Some("Fixture".into()),
+                                delegation: Some(Delegation {
+                                    agent: "abcdef00-0000-4000-8000-000000000001".parse().unwrap(),
+                                    owner: Owner::User,
+                                    run: None,
+                                    run_state: None,
+                                }),
+                                relation: Relation::Child,
+                                lineage: agent_execution::Lineage(id),
+                            },
+                            exited: false,
+                            failure: None,
+                            active_at: None,
+                            limit: None,
+                            account: None,
+                            cache: None,
+                            context: None,
+                            request: None,
+                            background: Some(Background {
+                                tasks: Tasks::new([Task::new(None, "npm run dev", true)]),
+                                ..Default::default()
+                            }),
+                            standing: None,
+                        }],
+                    },
+                ))
             }
             (
                 Self::Agents,
@@ -590,16 +649,8 @@ fn output(listing: Listing, populated: bool, json: bool) -> String {
 
 /// [`output`], with `extra` arguments after the listing's own.
 fn output_with(listing: Listing, populated: bool, json: bool, extra: &[&str]) -> String {
-    let root = tempfile::tempdir().unwrap();
-    let runtime = root.path().join("run");
-    fs::create_dir(&runtime).unwrap();
-    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
-    let service = runtime.join(cagents::instance::RUNTIME_SUBDIRECTORY);
-    fs::create_dir(&service).unwrap();
-    fs::set_permissions(&service, fs::Permissions::from_mode(0o700)).unwrap();
-    let listener =
-        UnixListener::bind(service.join(cagents::terminal::ipc::SOCKET_FILE_NAME)).unwrap();
-    listener.set_nonblocking(true).unwrap();
+    let home = PrivateHome::new();
+    let listener = home.listen();
     let selected_fields = extra
         .iter()
         .any(|arg| *arg == "--fields" || arg.starts_with("--fields="));
@@ -611,26 +662,7 @@ fn output_with(listing: Listing, populated: bool, json: bool, extra: &[&str]) ->
             host_incarnation: HostIncarnation::new("private-incarnation"),
         };
         for _ in 0..4 {
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error)
-                        if error.kind() == io::ErrorKind::WouldBlock
-                            && Instant::now() < deadline =>
-                    {
-                        thread::sleep(Duration::from_millis(5))
-                    }
-                    Err(error) => panic!("bounded private accept: {error}"),
-                }
-            };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero());
-            stream
-                .set_read_timeout(Some(remaining.min(Duration::from_secs(3))))
-                .unwrap();
-            stream
-                .set_write_timeout(Some(remaining.min(Duration::from_secs(3))))
-                .unwrap();
+            let mut stream = accept(&listener, deadline);
             let connect: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
             assert!(matches!(connect.request, ClientRequest::Connect { .. }));
             write_frame(
@@ -657,7 +689,8 @@ fn output_with(listing: Listing, populated: bool, json: bool, extra: &[&str]) ->
                 assert_eq!(request.proof.as_ref(), Some(&proof));
                 // A read that only chooses what a Work listing covers
                 // precedes it on the same connection, a populated agent
-                // listing follows with one that names its projects, and a
+                // listing follows with those that name its projects and say
+                // what its agents left going, and a
                 // populated session listing with the model, to mark a chat no
                 // pane shows. A field selection does not need that metadata.
                 let preliminary = match listing {
@@ -671,7 +704,7 @@ fn output_with(listing: Listing, populated: bool, json: bool, extra: &[&str]) ->
                                 ClientRequest::Agent {
                                     operation: Operation::List,
                                     ..
-                                }
+                                } | ClientRequest::ReadWorkspaceMetadata { .. }
                             )
                     }
                     Listing::Compact => matches!(
@@ -724,32 +757,205 @@ fn output_with(listing: Listing, populated: bool, json: bool, extra: &[&str]) ->
         }
         panic!("CLI never issued its expected metadata read");
     });
-    let executable = Path::new(env!("CARGO_BIN_EXE_cagents"));
-    let mut command = CommandSpec::new(executable)
-        .args(["--device", "local"])
-        .args(listing.arguments().iter().copied())
-        .args(extra.iter().copied())
-        .env("HOME", root.path())
-        .env("XDG_RUNTIME_DIR", &runtime)
-        .env("XDG_CONFIG_HOME", root.path().join("config"))
-        .env("XDG_DATA_HOME", root.path().join("data"))
-        .env("XDG_CACHE_HOME", root.path().join("cache"))
-        .timeout(Duration::from_secs(10))
-        .output_limits(64 * 1024, 64 * 1024);
-    if json {
-        command = command.arg("--json");
+    let result = home.run(listing.arguments(), extra, json);
+    peer.join().unwrap();
+    result()
+}
+
+/// What `sessions` prints from a daemon that can list the sessions on linked
+/// devices and has none linked, and whether it was asked for them.
+fn output_with_no_device_linked(json: bool, extra: &[&str]) -> (String, bool) {
+    use agent_execution::directory;
+    use cagents::{
+        device_trust::{Sessions, SessionsReply},
+        terminal::ipc::{
+            FrameCodec, MAX_FRAME_BYTES,
+            capabilities::Capabilities,
+            named::{
+                Frame, NamedEnvelope, Operation as _, Recorded, SessionListing, SessionListingV2,
+            },
+        },
+    };
+
+    let home = PrivateHome::new();
+    let listener = home.listen();
+    let peer = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("list-peer"),
+            boot_id: BootId::new("private-boot"),
+            host_incarnation: HostIncarnation::new("private-incarnation"),
+        };
+        for _ in 0..4 {
+            let mut stream = accept(&listener, deadline);
+            let connect: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+            assert!(matches!(connect.request, ClientRequest::Connect { .. }));
+            let welcome = ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(connect.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: vec![],
+                    },
+                },
+            };
+            let offer = Capabilities::only(SessionListingV2::CAPABILITY).with(Sessions::CAPABILITY);
+            write_frame(&mut stream, &offer.with_frame(welcome)).unwrap();
+            let (mut listed, mut asked) = (false, false);
+            while let Some(frame) = FrameCodec::new(MAX_FRAME_BYTES)
+                .read_decoding(&mut stream, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+            {
+                let Frame::Named(request) = frame else {
+                    panic!("this daemon offered the listing itself");
+                };
+                let respond = |stream: &mut _, reply: NamedEnvelope| {
+                    write_frame(stream, &reply.wire()).unwrap();
+                };
+                let capability = request.capability().unwrap();
+                if capability == SessionListingV2::CAPABILITY {
+                    let SessionListingV2(SessionListing {
+                        authority,
+                        listed: directory::Listed::Scope(scope),
+                        ..
+                    }) = request.decode_payload().unwrap()
+                    else {
+                        panic!("no channel was named");
+                    };
+                    let baseline = ClientRequest::Agent {
+                        authority,
+                        operation: Operation::SessionsWithPlacement(scope),
+                    };
+                    let ServerResponse::Agent(agent_execution::Reply::SessionsWithPlacement(
+                        sessions,
+                    )) = Listing::Sessions.reply(baseline, true)
+                    else {
+                        unreachable!("the fixture answers in kind");
+                    };
+                    let reply: <SessionListingV2 as cagents::terminal::ipc::named::Operation>::Reply =
+                        Recorded(directory::ListingWithAnswerers {
+                            listing: directory::Listing::Sessions(sessions),
+                            answerers_left_out: 0,
+                        });
+                    let reply = NamedEnvelope::new(
+                        PROTOCOL_VERSION,
+                        request.request_id,
+                        proof.clone(),
+                        capability,
+                        reply,
+                    );
+                    respond(&mut stream, reply.unwrap());
+                    listed = true;
+                } else {
+                    assert_eq!(capability, Sessions::CAPABILITY);
+                    let Sessions::Elsewhere { .. } = request.decode_payload().unwrap() else {
+                        panic!("the CLI relays no mail");
+                    };
+                    let reply = NamedEnvelope::new(
+                        PROTOCOL_VERSION,
+                        request.request_id,
+                        proof.clone(),
+                        capability,
+                        SessionsReply::Elsewhere(Vec::new()),
+                    );
+                    respond(&mut stream, reply.unwrap());
+                    asked = true;
+                }
+            }
+            // A probe of the daemon asks for nothing.
+            if listed {
+                return asked;
+            }
+        }
+        panic!("the CLI never listed the sessions");
+    });
+    let result = home.run(Listing::Sessions.arguments(), extra, json);
+    let asked = peer.join().unwrap();
+    (result(), asked)
+}
+
+/// A home and runtime directory of the CLI's own.
+struct PrivateHome {
+    root: tempfile::TempDir,
+    runtime: std::path::PathBuf,
+}
+
+impl PrivateHome {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("run");
+        Self { root, runtime }
     }
-    let result = SystemProcessExecutor.execute(&command, &CancellationToken::new());
-    let settled = peer.join();
-    settled.unwrap();
-    let result = result.unwrap().require_success(executable).unwrap();
-    String::from_utf8(result.stdout).unwrap()
+
+    /// Listens where the CLI looks for its daemon.
+    fn listen(&self) -> UnixListener {
+        let service = self.runtime.join(cagents::instance::RUNTIME_SUBDIRECTORY);
+        fs::create_dir_all(&service).unwrap();
+        for directory in [&self.runtime, &service] {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let listener =
+            UnixListener::bind(service.join(cagents::terminal::ipc::SOCKET_FILE_NAME)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        listener
+    }
+
+    /// Runs the CLI, giving what it printed once its daemon is known to have
+    /// been asked as expected.
+    fn run(&self, arguments: &[&str], extra: &[&str], json: bool) -> impl FnOnce() -> String {
+        let executable = Path::new(env!("CARGO_BIN_EXE_cagents"));
+        let root = self.root.path();
+        let mut command = CommandSpec::new(executable)
+            .args(["--device", "local"])
+            .args(arguments.iter().copied())
+            .args(extra.iter().copied())
+            .env("HOME", root)
+            .env("XDG_RUNTIME_DIR", &self.runtime)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env_remove("COLUMNS")
+            .timeout(Duration::from_secs(10))
+            .output_limits(64 * 1024, 64 * 1024);
+        if json {
+            command = command.arg("--json");
+        }
+        let result = SystemProcessExecutor.execute(&command, &CancellationToken::new());
+        move || {
+            let result = result.unwrap().require_success(executable).unwrap();
+            String::from_utf8(result.stdout).unwrap()
+        }
+    }
+}
+
+/// The CLI's next connection, which must come by `deadline`.
+fn accept(listener: &UnixListener, deadline: Instant) -> UnixStream {
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(5))
+            }
+            Err(error) => panic!("bounded private accept: {error}"),
+        }
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    assert!(!remaining.is_zero());
+    let limit = Some(remaining.min(Duration::from_secs(3)));
+    stream.set_read_timeout(limit).unwrap();
+    stream.set_write_timeout(limit).unwrap();
+    stream
 }
 
 #[derive(Clone, Copy)]
 enum AcceptedWait {
     CodedError,
     Disconnect,
+    DisconnectThenFinish,
     WrongStatus,
     Running,
     QueuedInterrupt,
@@ -994,6 +1200,16 @@ fn accepted_wait_output(
                         run_reads += 1;
                         match behavior {
                             AcceptedWait::Disconnect => break,
+                            AcceptedWait::DisconnectThenFinish if run_reads == 1 => break,
+                            AcceptedWait::DisconnectThenFinish => {
+                                let mut run = accepted.run.clone();
+                                run.state = State::Succeeded;
+                                run.finished_ms = Some(789);
+                                Reply::Status {
+                                    agent: accepted.agent.clone(),
+                                    run,
+                                }
+                            }
                             AcceptedWait::CodedError => {
                                 respond(
                                     &mut stream,
@@ -1074,7 +1290,7 @@ fn a_queued_interrupt_receipt_reports_only_that_the_follow_up_waits() {
         let text = String::from_utf8(output.stdout).unwrap();
         let receipt = text.lines().next().unwrap();
         assert!(
-            receipt.ends_with("it waits, unsent, until the agent's current turn ends, then starts"),
+            receipt.ends_with("it waits, unsent, and starts once the agent can take it"),
             "{receipt}"
         );
     }
@@ -1101,15 +1317,29 @@ fn accepted_wait_errors_retain_original_receipts_without_resubmission() {
     }
 }
 
-/// The daemon may only be on its way back, and the work goes on without it.
+/// Losing the connection through the wait deadline reports a connection
+/// failure with the original acceptance receipt rather than a false exit-3
+/// timeout. Regaining the connection before the deadline reads the real
+/// finished state and succeeds.
 #[test]
-fn an_accepted_wait_that_loses_its_daemon_ends_at_its_own_timeout() {
+fn an_accepted_wait_that_loses_its_daemon_reports_connection_loss_or_recovers() {
     for spawn in [false, true] {
         let (output, acceptance) =
             accepted_wait_output(spawn, None, true, AcceptedWait::Disconnect);
-        assert_eq!(output.exit_code, Some(3));
+        assert_eq!(output.exit_code, Some(1));
+        assert!(output.stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["ok"], false);
+        assert_eq!(error["error"]["kind"], "connection");
+        assert_eq!(error["error"]["details"]["acceptance"], acceptance);
+
+        let (output, acceptance) =
+            accepted_wait_output(spawn, None, true, AcceptedWait::DisconnectThenFinish);
+        assert_eq!(output.exit_code, Some(0));
+        assert!(output.stderr.is_empty());
         let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(response["data"]["timed_out"], true);
+        assert_eq!(response["data"]["timed_out"], false);
+        assert_eq!(response["data"]["run"]["state"], "Succeeded");
         assert_eq!(response["data"]["run"]["id"], acceptance["run"]["id"]);
         assert_eq!(
             response["data"]["idempotency_key"],
@@ -1205,7 +1435,7 @@ fn standalone_lists_show_headers_or_explicit_empty_states_without_debug_values()
             Listing::Channels,
             "CHANNEL",
             "No channels",
-            "Fixture channel",
+            "/fixture    Fixture channel",
         ),
         (
             Listing::Automations,
@@ -1286,6 +1516,11 @@ fn agent_list_names_its_project_and_the_next_step() {
         "{human}"
     );
     assert!(!human.contains("PROJECT"), "{human}");
+    // Its run says nothing of what the agent left going.
+    assert!(
+        human.contains("A background command is still running: npm run dev"),
+        "{human}"
+    );
     assert!(
         human.trim_end().ends_with(
             "hint: `cagents --device local agent status abcdef00` shows its latest result; \
@@ -1344,7 +1579,8 @@ fn agent_list_json_reports_compact_rows() {
             "directory": "/fixture",
             "channel": channel,
             "console": "00000000-0000-4000-8000-000000000002",
-            "created_at": 0
+            "created_at": 0,
+            "background": "A background command is still running: npm run dev"
         }]})
     );
 }
@@ -1387,8 +1623,7 @@ fn work_alone_lists_the_board_in_its_json_envelope() {
                 "forge": "not_github"
             }],
             "stale_after_days": 7,
-            "holders_unavailable": "the running background service is older than this command. \
-                                    Restart cagents to update it",
+            "holders_unavailable": "the running background service is older than this command.",
             "cards": [{
                 "card": "fixture/branch",
                 "project": "Fixture",
@@ -1450,6 +1685,78 @@ fn session_listings_report_compact_rows_and_selected_fields() {
             "context": {"tokens": 42_000, "budget": 168_000, "used_fraction": 0.25}
         }]})
     );
+}
+
+/// Where no other computer is linked, `ls` and `ls --all` print exactly
+/// what they did before a listing could show another computer's sessions: no
+/// column, line or key is added for one. That holds for a daemon that can't
+/// tell of any and for one that says there are none.
+#[test]
+fn session_listings_without_linked_devices_name_no_device() {
+    // One listing, one project: `--all` differs only in what it asks for.
+    for extra in [&[][..], &["--all"]] {
+        // Without `--all` the daemon says it widened to every project.
+        let scope = if extra.is_empty() {
+            "(project Fixture at /fixture; not run in an open project, so listing all of them)"
+        } else {
+            "(project Fixture at /fixture)"
+        };
+        let human = output_with(Listing::Sessions, true, false, extra);
+        assert_eq!(
+            human.trim_end_matches('\n'),
+            [
+                "SESSION   PROVIDER  STATE    CONTEXT",
+                "00000000  claude    working  \"Fixture session\"; no pane",
+                scope,
+                "hint: `cagents --device local transcript SESSION` reads one; `cagents --device local send SESSION MESSAGE` messages one;",
+                "      `cagents --device local work show 123` says who holds pull request 123;",
+                "      `cagents --device local channel move SESSION --to CHANNEL` shows one with no pane in a channel",
+            ]
+            .join("\n"),
+            "{extra:?}"
+        );
+        // Only `--all` asks which sessions run elsewhere.
+        let asks = !extra.is_empty();
+        assert_eq!(
+            output_with_no_device_linked(false, extra),
+            (human, asks),
+            "{extra:?}"
+        );
+        let json = output_with(Listing::Sessions, true, true, extra);
+        assert_eq!(
+            output_with_no_device_linked(true, extra),
+            (json.clone(), asks),
+            "{extra:?}"
+        );
+        assert_eq!(
+            json.trim_end_matches('\n'),
+            serde_json::json!({
+                "ok": true,
+                "command": "sessions",
+                "data": {
+                    "scope": "all",
+                    "sessions": [{
+                        "id": "00000000-0000-4000-8000-000000000001",
+                        "provider": "claude",
+                        "state": "working",
+                        "title": "Fixture session",
+                        "project": "Fixture",
+                        "directory": "/fixture",
+                        "no_pane": true,
+                        "context": {"tokens": 42_000, "budget": 168_000, "used_fraction": 0.25}
+                    }]
+                }
+            })
+            .to_string(),
+            "{extra:?}"
+        );
+        let empty = output_with(Listing::Sessions, false, false, extra);
+        assert_eq!(
+            empty.lines().next(),
+            Some("No live chats or terminals"),
+            "{empty}"
+        );
+    }
 }
 
 /// The CLI lists every session the daemon sends, a built-in automation's

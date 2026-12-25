@@ -1,13 +1,15 @@
 //! Durable records and transitions for hosted agent execution.
 
 mod admission;
+pub(super) mod holds;
 pub(super) mod limits;
+pub(super) mod sandbox;
 pub(super) mod saved_conversation;
 
 pub(in crate::host) use admission::Selection;
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
 pub(super) use admission::{limit_reached, rehome_automation_agent};
-pub(in crate::host) use limits::{Cause, HeldRun};
+pub(in crate::host) use limits::{Cause, CutRun, HeldRun};
 
 use super::super::chat::{CodexListenerRoots, replays};
 use super::{Registry, repository_key};
@@ -26,6 +28,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Prefixes the key of the run that sends an agent's first prompt again after
 /// its provider asked it to sign in; the first run's ID follows.
 pub(in crate::host) const RESUMED_SIGN_IN_KEY: &str = "resume-sign-in:";
+
+/// How the diagnostic begins of a run that another agent than its owner
+/// stopped; that agent's session follows.
+const STOPPED_BY_ANOTHER: &str = "Another agent stopped this run, from session ";
 
 // Archived automation agents keep their records and session IDs for Run
 // history. The view excludes them before any live inventory or limit is read.
@@ -812,6 +818,32 @@ impl Registry {
         Ok(Some(run))
     }
 
+    /// Has the run under way in `chat` go on, although an update killed the
+    /// service its provider ended with, and its agent keep the permission
+    /// `mode` it had there.
+    #[cfg(target_os = "linux")]
+    pub(in crate::host) fn continue_ended_agent(
+        &mut self,
+        chat: crate::model::TerminalId,
+        mode: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let Some(agent) = self.agent_for_session(chat)? else {
+            return Ok(());
+        };
+        let Some(run) = self.mark_update_suspension(agent.id, now_ms)? else {
+            return Ok(());
+        };
+        let Some(mode) = mode else {
+            return Ok(());
+        };
+        self.choose_agent_mode(agent.id, Some(mode))
+            .or_else(|error| {
+                self.clear_update_suspension(run)?;
+                Err(error)
+            })
+    }
+
     /// Withdraws [`Self::mark_update_suspension`]'s mark when the provider
     /// refused to stop the run's turn, which goes on as before.
     pub(in crate::host) fn clear_update_suspension(&mut self, run: RunId) -> Result<(), String> {
@@ -1043,7 +1075,8 @@ impl Registry {
     /// a busy conversation under either policy, and a lead whose team keeps
     /// messaging it might never let the update start. Nor does an automation's
     /// run that is tried again, which its scheduler does after the update, or
-    /// a new agent's that waits for an agent slot, which the update defers.
+    /// a new agent's that waits for an agent slot, which the update defers, or
+    /// for the later version an update brings.
     pub(crate) fn agent_update_holds(
         &self,
         session: Option<TerminalId>,
@@ -1063,10 +1096,11 @@ impl Registry {
                  OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND
                      ((r.state = 'accepted' AND (NOT ({UNSENT})
                          OR (a.session_id IS NULL AND NOT ({SCHEDULED})
-                             AND NOT ({awaits_slot}))))
+                             AND NOT ({awaits_slot}) AND NOT {newer})))
                       OR (a.session_id IS NULL AND r.state IN ('running', 'waiting'))))
              ) {target} ORDER BY a.id LIMIT ?1",
                 awaits_slot = admission::awaits_slot(),
+                newer = holds::WAITS_FOR_NEWER,
             ))
             .map_err(|error| error.to_string())?;
         let records = query
@@ -2195,14 +2229,32 @@ impl Registry {
         }
     }
 
-    /// An agent that another agent started in the provider's `conversation`,
-    /// closed or not. Reopened from the provider's history, a conversation has
+    /// An open agent that another agent started in the provider's
+    /// `conversation`. Reopened from the provider's history, a conversation has
     /// a session no agent is in. A chat's record names its conversation. A
     /// terminal's names one it was started to resume; one seen in it later is
     /// known to its pane alone.
-    pub(in crate::host) fn agent_started_with(
+    pub(in crate::host) fn open_agent_started_with(
         &self,
         conversation: &str,
+    ) -> Result<Option<Agent>, String> {
+        self.agent_started_in(conversation, false)
+    }
+
+    /// [`Self::open_agent_started_with`], or else the closed agent that had
+    /// the conversation last. Closing an agent ends what it may do but not the
+    /// sandbox its conversation runs in.
+    pub(in crate::host) fn open_or_closed_agent_started_with(
+        &self,
+        conversation: &str,
+    ) -> Result<Option<Agent>, String> {
+        self.agent_started_in(conversation, true)
+    }
+
+    fn agent_started_in(
+        &self,
+        conversation: &str,
+        or_closed: bool,
     ) -> Result<Option<Agent>, String> {
         let conversation = conversation.to_lowercase();
         if conversation.is_empty() {
@@ -2216,11 +2268,13 @@ impl Registry {
                      WHERE kind = 'terminal' AND instr(lower(descriptor), ?1) > 0
                  )
                  SELECT record, session_id IS NOT NULL AND session_id IN seen AS shown
-                 FROM agents WHERE shown OR instr(lower(record), ?1) > 0",
+                 FROM agents
+                 WHERE (closed = 0 OR ?2) AND (shown OR instr(lower(record), ?1) > 0)
+                 ORDER BY closed, closed * rowid DESC",
             )
             .and_then(|mut query| {
                 query
-                    .query_map([&conversation], |row| {
+                    .query_map(params![conversation, or_closed], |row| {
                         Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
                     })?
                     .collect::<Result<Vec<_>, _>>()
@@ -2314,11 +2368,18 @@ impl Registry {
         // has taken one, whoever accepted it.
         if already_claimed
             || limits::is_held(&tx, accepted.run.id)?
+            || holds::waits_for_newer(&tx, accepted.run.id)?
             || admission::run_waits_for_slot(&tx, accepted.run.id)?
         {
             return Ok(false);
         }
-        if !Self::automation_dispatch_allowed_in(&tx, accepted, &agent, now_ms)? {
+        if !Self::automation_dispatch_allowed_in(
+            &tx,
+            &self.validated_schema_cookie,
+            accepted,
+            &agent,
+            now_ms,
+        )? {
             tx.commit().map_err(|error| error.to_string())?;
             return Ok(false);
         }
@@ -2525,7 +2586,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        super::schema::require_current(&tx)?;
+        super::schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
         let mut ids = Vec::with_capacity(TERMINAL_ID_BATCH_SIZE);
         {
             let mut insert = tx
@@ -2705,21 +2766,23 @@ impl Registry {
 
     /// Each open agent's next queued prompt that nothing waits ahead of: an
     /// unsent accepted run, the agent's earliest unfinished one, unless it
-    /// is held at a usage limit or its automation's scheduler starts it. What
-    /// the person started comes first, then the caller with the least
-    /// unfinished work, so that one that starts agents without end can't keep
-    /// a free slot from the others, and then the oldest.
+    /// is held at a usage limit, needs a later version of cagents, or its
+    /// automation's scheduler starts it. What the person started comes first,
+    /// then the caller with the least unfinished work, so that one that starts
+    /// agents without end can't keep a free slot from the others, and then the
+    /// oldest.
     pub(crate) fn queued_agent_runs(&self) -> Result<Vec<Accepted>, String> {
         let mut query = self
             .db
             .prepare(&format!(
                 "SELECT r.record, a.record FROM agent_runs r JOIN live_agents a ON a.id = r.agent
-                 WHERE {UNSENT} AND NOT ({SCHEDULED}) AND NOT ({held})
+                 WHERE {UNSENT} AND NOT ({SCHEDULED}) AND NOT ({held}) AND NOT {newer}
                    AND NOT EXISTS(SELECT 1 FROM agent_runs e WHERE e.agent = r.agent
                        AND e.rowid < r.rowid AND e.state IN ('accepted', 'running', 'waiting'))
                  ORDER BY r.origin <> ?1, (SELECT count(*) FROM agent_runs o WHERE o.origin = r.origin
                        AND o.state IN ('accepted', 'running', 'waiting')), r.rowid",
                 held = limits::HELD,
+                newer = holds::WAITS_FOR_NEWER,
             ))
             .map_err(|e| e.to_string())?;
         let rows = query
@@ -3649,6 +3712,7 @@ impl Registry {
         {
             return Err("The agent's original process has not settled for the view switch".into());
         }
+        note_interrupted_process_gone_in(&tx, agent.id)?;
         if source.id() != successor.id() && process_agent(&tx, successor)?.is_some() {
             return Err("The replacement already belongs to another agent".into());
         }
@@ -3993,6 +4057,7 @@ impl Registry {
         if !earlier_boot && !stopped {
             return Err("The predecessor may still be running; stop it first".into());
         }
+        note_interrupted_process_gone_in(&tx, agent.id)?;
         // Any authority left from an earlier boot is stale. Rewriting the
         // record below also drops the predecessor's stop marker.
         if in_place {
@@ -4161,6 +4226,7 @@ impl Registry {
         {
             return Ok(false);
         }
+        note_interrupted_process_gone_in(&tx, id)?;
         tx.execute(
             "UPDATE agents SET record = json_remove(record, '$.process_end') WHERE id = ?1",
             [id.to_string()],
@@ -4600,6 +4666,34 @@ impl Registry {
         Ok(true)
     }
 
+    /// Notes on the unfinished `run` that `by`, an agent that doesn't own it,
+    /// is stopping it, for the run's owner to read once it ended so. `None`
+    /// takes that back, where it couldn't be stopped. A run that says
+    /// something already, as that it waits for a slot, never started.
+    pub(in crate::host) fn note_run_stopped_by(
+        &mut self,
+        run: RunId,
+        by: Option<Lineage>,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut run = read_agent_run(&tx, run)?;
+        let said = run.result.diagnostic.as_deref();
+        if run.state.is_terminal() || said.is_some_and(|said| !said.starts_with(STOPPED_BY_ANOTHER))
+        {
+            return Ok(());
+        }
+        run.result.diagnostic = by.map(|by| format!("{STOPPED_BY_ANOTHER}{by}"));
+        tx.execute(
+            "UPDATE agent_runs SET record = ?2 WHERE id = ?1",
+            params![run.id.to_string(), encode(&run)?],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     /// Cancels `run` as its agent closes. Unlike its dispatcher, the close
     /// cannot tell whether a claimed prompt reached the provider, so only a
     /// queued one gives its message back.
@@ -4661,9 +4755,9 @@ enum Settler {
     /// its provider never reported starting, so the prompt is not sent
     /// again.
     Lost { requeue: bool },
-    /// The person closed the agent or what it was in, or paused its automation,
-    /// while the run waited to go on, as its diagnostic says. That ended it,
-    /// whatever it waited for.
+    /// The person closed the agent or what it was in, paused its automation or
+    /// dropped the run from the agent's queue, while the run waited to go on,
+    /// as its diagnostic says. That ended it, whatever it waited for.
     PutAway,
 }
 
@@ -4791,6 +4885,11 @@ fn apply_run_update(
         Update::Waiting => run.state = State::Waiting,
         Update::Resumed => run.state = State::Running,
         Update::Finished { state, mut result } => {
+            let stopped_by = run
+                .result
+                .diagnostic
+                .clone()
+                .filter(|said| said.starts_with(STOPPED_BY_ANOTHER));
             // One that waited for an agent slot starts no more.
             result.diagnostic.take_if(|said| said == WAITS_FOR_SLOT);
             // The turn a usage limit stopped may go on under another account.
@@ -4860,7 +4959,10 @@ fn apply_run_update(
                 && matches!(state, State::Failed | State::Cancelled)
                 && (settler != Settler::Close || run_is_unsent(tx, id)?)
             {
-                super::mailbox::return_run_message_in(tx, id)?;
+                let returned = super::mailbox::return_run_message_in(tx, id)?;
+                if returned && result.diagnostic.as_deref() == Some(UNVERIFIED_BEHIND) {
+                    result.diagnostic = Some(UNVERIFIED_BEHIND_MESSAGE.into());
+                }
             }
             // What follows an update's stop is not for it to promise once
             // the agent closes, or its owner interrupted it and withdrew
@@ -4943,6 +5045,12 @@ fn apply_run_update(
                 if result.diagnostic.is_none() {
                     result.diagnostic = went_on;
                 }
+            }
+            if let Some(by) = stopped_by.filter(|_| state != State::Succeeded) {
+                result.diagnostic = Some(match result.diagnostic.take() {
+                    Some(ended) if !ended.starts_with(&by) => format!("{by}\n{ended}"),
+                    _ => by,
+                });
             }
             result.bound();
             run.result = result;
@@ -5257,8 +5365,65 @@ pub(super) fn agent_is_interactive_in(db: &Connection, id: AgentId) -> Result<bo
     .map_err(|error| error.to_string())
 }
 
-/// The same interruption blocks acceptance, determines standing and holds a
-/// slot. Its terminal result remains available even after acknowledgment.
+/// Whether nothing is left of the process that `run` of `agent` was sent to
+/// before it was interrupted, so what it did is over, however it ended. True
+/// where the agent has neither a process nor a launch, where a stop recorded
+/// that its process ended, where all it has comes from before the computer
+/// last started, and where another process has taken over since. A process
+/// this can't tell about may still run. A stop is also recorded of a provider
+/// that outlived its daemon with nobody left to reach it: it may finish the
+/// step it was in, but gets no new work.
+fn interrupted_process_gone(db: &Connection, agent: AgentId, run: RunId) -> Result<bool, String> {
+    let (record, launch, succeeded): (String, Option<String>, bool) = db
+        .query_row(
+            "SELECT a.record, p.source, json_extract(r.request, '$.process_gone') IS NOT NULL
+             FROM agents a JOIN agent_runs r ON r.agent = a.id
+             LEFT JOIN agent_launches p ON p.agent = a.id
+             WHERE a.id = ?1 AND r.id = ?2",
+            [agent.to_string(), run.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|error| error.to_string())?;
+    let launch = launch
+        .map(|source| decode::<HostedSession>(&source))
+        .transpose()?;
+    let bound = decode::<Agent>(&record)?
+        .session
+        .filter(|_| !succeeded)
+        .map(|session| process_ended(db, agent).map(|ended| (!ended).then_some(session)))
+        .transpose()?
+        .flatten();
+    let mut left = bound.iter().chain(&launch).peekable();
+    if left.peek().is_none() {
+        return Ok(true);
+    }
+    let Ok(boot) = crate::model::current_boot_id() else {
+        return Ok(false);
+    };
+    Ok(left.all(|session| {
+        session.has_complete_proof() && session.proof().is_some_and(|proof| proof.boot_id != boot)
+    }))
+}
+
+/// Remembers, for an interruption of `agent` that nobody has acknowledged,
+/// that the process it was in is proved gone, before another takes its place
+/// in the agent's record. It is kept beside the request, where older
+/// builds ignore it.
+fn note_interrupted_process_gone_in(tx: &Transaction<'_>, agent: AgentId) -> Result<(), String> {
+    tx.execute(
+        &format!(
+            "UPDATE agent_runs AS r SET request = json_set(request, '$.process_gone', json('true'))
+             WHERE r.agent = ?1 AND {UNACKNOWLEDGED_INTERRUPTION}"
+        ),
+        [agent.to_string()],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+/// The same interruption blocks acceptance and determines standing. It holds
+/// a slot too, unless its process is gone: see [`interrupted_process_gone`].
+/// Its terminal result remains available even after acknowledgment.
 const UNACKNOWLEDGED_INTERRUPTION: &str = "r.state = 'interrupted'
     AND NOT EXISTS(SELECT 1 FROM agent_run_continuations c WHERE c.interrupted = r.id)";
 
@@ -5271,6 +5436,9 @@ const STOPPED_BEHIND_MESSAGE: &str = "Not run: the agent's process stopped durin
 /// Why a prompt waiting behind a run interrupted without proof of its outcome
 /// was not sent.
 pub(crate) const UNVERIFIED_BEHIND: &str = "Not sent: the run ahead of it was interrupted without proof of its outcome. Inspect the conversation before continuing the agent";
+/// [`UNVERIFIED_BEHIND`] of a run made of a message, which went back to wait
+/// for the conversation: sent again, it would arrive twice.
+const UNVERIFIED_BEHIND_MESSAGE: &str = "Not run: the run ahead of it was interrupted without proof of its outcome. The message waits for the conversation and arrives there once it runs again; do not send it again";
 
 /// The earliest of `agent`'s runs that has not finished, if any.
 fn active_run(db: &Connection, agent: AgentId) -> Result<Option<RunId>, String> {

@@ -1018,6 +1018,15 @@ impl std::fmt::Display for DaemonNotRunning {
     }
 }
 impl std::error::Error for DaemonNotRunning {}
+/// The command this bridge was started as leads to another version by now.
+#[derive(Debug)]
+struct BridgeReplaced;
+impl std::fmt::Display for BridgeReplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cagents was replaced on this device; connect again")
+    }
+}
+impl std::error::Error for BridgeReplaced {}
 pub fn daemon_absent(error: &io::Error) -> bool {
     error
         .get_ref()
@@ -1226,6 +1235,9 @@ impl CarrierDiagnostics {
 #[derive(Clone, Default)]
 struct StreamFailure {
     unreachable: Option<UnreachableReason>,
+    /// When a shared `.down` record that held this stream back without
+    /// dialling expires, if that is why it failed.
+    down_until: Option<std::time::SystemTime>,
     /// The remote bridge explicitly reported that its daemon was absent.
     daemon_missing: bool,
     /// Daemon presence reported by a bridge that found a held lease.
@@ -1356,6 +1368,15 @@ impl DeviceEndpoint {
             .and_then(|context| context_transport(context, true))
             .and_then(|transport| transport.newest_stream())
             .is_some_and(|stream| stream.failure().daemon_missing)
+    }
+
+    /// If the newest stream to this device's existing daemon was held back by
+    /// a shared `.down` record without dialling, when that record expires.
+    pub fn existing_down_until(self) -> Option<std::time::SystemTime> {
+        self.0
+            .and_then(|context| context_transport(context, true))
+            .and_then(|transport| transport.newest_stream())
+            .and_then(|stream| stream.failure().down_until)
     }
 }
 
@@ -2063,7 +2084,16 @@ fn share_master(command: &mut Command, control: Option<&str>) {
             "-o",
             &format!("ControlPersist={MASTER_PERSIST_SECONDS}"),
         ]);
+    } else {
+        never_master(command);
     }
+}
+/// Keeps SSH from becoming the user's own master, where their configuration
+/// has the first connection be one: cagents ends its connections with what
+/// they are for, which would end every session of the user's riding on it. A
+/// master of theirs that listens still carries it.
+fn never_master(command: &mut Command) {
+    command.args(["-o", "ControlMaster=no"]);
 }
 /// A multiplexed session's SSH, by its `route`: through the master every
 /// cagents process of this user and instance shares for its destination
@@ -2071,8 +2101,8 @@ fn share_master(command: &mut Command, control: Option<&str>) {
 /// when none listens, and keeps only a client of it: OpenSSH detaches the
 /// master, which ends `SHARED_MASTER_PERSIST_SECONDS` after its last session
 /// and is never told to exit by cagents. A session that joins only rides a
-/// master that listens. One on its own adds no control options, so the
-/// user's own multiplexing applies, as it did before masters were shared.
+/// master that listens. One on its own rides a master of the user's that
+/// listens, by their configuration, and never becomes one ([`never_master`]).
 fn session_ssh(route: &shared_ssh::Route) -> Command {
     use shared_ssh::Route;
     let mut command = match route {
@@ -2099,7 +2129,10 @@ fn session_ssh(route: &shared_ssh::Route) -> Command {
             "-o",
             &format!("ControlPath={}", master.control),
         ]),
-        Route::Alone => &mut command,
+        Route::Alone => {
+            never_master(&mut command);
+            &mut command
+        }
     };
     command
 }
@@ -2114,7 +2147,7 @@ pub async fn answers(name: &str) -> bool {
         // No longer saved, which connecting says.
         return true;
     };
-    let mut command = tokio::process::Command::from(plain_ssh());
+    let mut command = tokio::process::Command::from(lone_ssh());
     command
         .args(["--", &device.host, "true"])
         .stdin(Stdio::null())
@@ -2134,6 +2167,12 @@ fn plain_ssh() -> Command {
     ssh_options(&mut command);
     command
 }
+/// [`plain_ssh`] for one command.
+fn lone_ssh() -> Command {
+    let mut command = plain_ssh();
+    never_master(&mut command);
+    command
+}
 /// How long [`run_cli`] waits for a device, connecting included.
 const CLI_TIMEOUT: Duration = Duration::from_secs(40);
 const CLI_OUTPUT_LIMIT: usize = 64 * 1024;
@@ -2147,11 +2186,11 @@ pub fn run_cli(
     input: Vec<u8>,
 ) -> io::Result<crate::process::ProcessOutput> {
     validate(device)?;
-    let ssh = plain_ssh();
+    // A master this left behind would hold the output open, too.
+    let ssh = lone_ssh();
     let mut spec = crate::process::CommandSpec::new(ssh.get_program())
         .args(ssh.get_args())
-        // A master this left behind would hold the output open.
-        .args(["-o", "ControlMaster=no", "--", device.host.as_str()])
+        .args(["--", device.host.as_str()])
         .arg(remote_cli_command(&device.executable, arguments))
         .stdin(input)
         .timeout(CLI_TIMEOUT)
@@ -2371,14 +2410,6 @@ fn evict_stopped(bridge: &mut Option<Bridge>) {
     }) {
         drop(bridge.take());
     }
-}
-/// Accept errors that pass on their own: the process or system is out of
-/// descriptors or memory for the moment, or a client gave up while queued.
-fn transient_accept_error(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM | libc::ECONNABORTED)
-    )
 }
 /// The longest a bridge waits before accepting again after a transient error.
 const ACCEPT_BACKOFF_LIMIT: Duration = Duration::from_secs(1);
@@ -2674,6 +2705,7 @@ impl Forwarding {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = StreamFailure {
                 unreachable,
+                down_until: None,
                 daemon_missing: status.code() == Some(i32::from(BRIDGE_ABSENT_EXIT))
                     && detail.daemon_absent,
                 held_lease_daemon_present: (status.code()
@@ -3107,17 +3139,36 @@ fn bridge_preflight() -> io::Result<()> {
 /// daemon unless `--no-start` says not to.
 fn bridge_daemon_socket() -> io::Result<PathBuf> {
     if crate::control::daemon_autostart_disabled() {
-        crate::terminal::ipc::daemon_socket_path()
-    } else {
-        crate::terminal::ensure_daemon_ready().map_err(io::Error::other)
+        return crate::terminal::ipc::daemon_socket_path();
     }
+    let refused = match crate::terminal::ensure_daemon_ready() {
+        Ok(socket) => return Ok(socket),
+        Err(refused) => refused,
+    };
+    // While an update waits for the windows of the version before it, no other
+    // daemon may start, and looking for theirs brings it back. It can't start
+    // while a second look is under way, and streams that a daemon's end closed
+    // all open again at once.
+    static LOOKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = LOOKING.lock().unwrap_or_else(|p| p.into_inner());
+    let owner = crate::install_guard::staged_owner_bin(
+        &crate::process::current_executable()?,
+        true,
+        #[cfg(target_os = "macos")]
+        None,
+    )?;
+    if owner.is_none() {
+        return Err(io::Error::other(refused));
+    }
+    crate::terminal::ipc::daemon_socket_path()
 }
 
 /// Runs on the selected host through SSH. stdout contains only framed protocol
 /// bytes; diagnostics stay on stderr. EOF detaches the UI, leaving jobs alive.
 pub fn serve_stdio() -> io::Result<()> {
     bridge_preflight()?;
-    let stream = connect_bridged_daemon()?;
+    // It lasts as long as its one connection, so it was started just now.
+    let stream = connect_bridged_daemon(|| false)?;
     // A single reader owns stdin. Use an unbuffered handle so a readiness
     // check cannot block while stdio still has bytes buffered in userspace.
     let stdin = fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
@@ -3125,24 +3176,34 @@ pub fn serve_stdio() -> io::Result<()> {
 }
 
 /// Every daemon connection the computer that started this makes, over this
-/// one SSH session: `cagents daemon bridge --multiplex`.
-pub fn serve_multiplexed() -> io::Result<()> {
-    multiplex::serve_stdio()
+/// one SSH session: `cagents daemon bridge --multiplex`. `carried` is the
+/// descriptor of a session that another version hands on to this one.
+pub fn serve_multiplexed(carried: Option<std::os::fd::RawFd>) -> io::Result<()> {
+    multiplex::serve_stdio(carried)
 }
 
 /// Connects one bridged connection to the device's daemon. A daemon that is
 /// absent or between owners is a typed error the bridge reports as such.
-fn connect_bridged_daemon() -> io::Result<UnixStream> {
-    let path = bridge_daemon_socket()?;
-    let stream = match crate::control::connect_control_socket(&path, Duration::from_secs(5)) {
+///
+/// Whoever listens is the daemon, of whatever version, and what it can do for
+/// the computer at the other end is between those two. Only where nobody does
+/// is one started, by the version this bridge belongs to; so not by one that
+/// was `replaced`, which would bring back the version before an update.
+fn connect_bridged_daemon(replaced: impl Fn() -> bool) -> io::Result<UnixStream> {
+    let connect =
+        |path: &Path| crate::control::connect_control_socket(path, Duration::from_secs(5));
+    let path = crate::terminal::ipc::daemon_socket_path()?;
+    let stream = match connect(&path) {
         Ok(stream) => stream,
         Err(error)
-            if crate::control::daemon_autostart_disabled()
-                && matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) =>
+            if !matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
         {
+            return Err(error);
+        }
+        Err(_) if crate::control::daemon_autostart_disabled() => {
             if crate::daemon::HostLease::is_held_at(&path).map_err(io::Error::other)? {
                 // Only a definitive answer can refine the legacy receipt.
                 // A daemon starting up may not have published its PID yet.
@@ -3159,7 +3220,8 @@ fn connect_bridged_daemon() -> io::Result<UnixStream> {
                 DaemonNotRunning,
             ));
         }
-        Err(error) => return Err(error),
+        Err(_) if replaced() => return Err(io::Error::other(BridgeReplaced)),
+        Err(_) => connect(&bridge_daemon_socket()?)?,
     };
     Ok(stream)
 }
@@ -3265,10 +3327,17 @@ pub fn shell() -> Option<&'static str> {
         .map(String::as_str)
 }
 pub fn prepare() -> io::Result<()> {
+    prepare_with(crate::agent_execution::Authority::from_environment())
+}
+/// [`prepare`] for a caller that has settled whose authority it acts with.
+pub fn prepare_with(authority: crate::agent_execution::Authority) -> io::Result<()> {
     if !is_remote() {
         return Ok(());
     }
-    match crate::device_service::request_refusable(crate::device_service::Operation::Home) {
+    match crate::device_service::request_refusable(
+        crate::device_service::Operation::Home,
+        authority,
+    ) {
         Ok(crate::device_service::Reply::Home {
             path,
             shell,

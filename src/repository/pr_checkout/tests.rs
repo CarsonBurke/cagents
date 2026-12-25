@@ -2004,8 +2004,9 @@ fn concurrent_private_config_snapshot_never_widens_the_named_lock_or_exposes_new
                 changed_hook.store(true, std::sync::atomic::Ordering::SeqCst);
             } else if phase == "before_source_validation" {
                 assert_eq!(fs::metadata(&lock).unwrap().mode() & 0o777, 0o600);
+                let locked = fs::read_to_string(&lock).unwrap();
                 assert!(
-                    fs::read(&lock).unwrap().is_empty(),
+                    !locked.contains("private-new-secret"),
                     "new private bytes must never reach the old public lock"
                 );
                 checked_hook.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2044,6 +2045,11 @@ fn foreign_index_lock_is_preserved_without_publishing_tracking() {
     .unwrap();
     let failure = fixture.apply(&plan).unwrap_err();
     assert_eq!(failure.kind, PrCheckoutFailureKind::Refused);
+    // A person can only get on by finding and deleting it.
+    assert!(
+        failure.detail.contains(".git/index.lock") && failure.detail.contains("has to be deleted"),
+        "{failure:?}"
+    );
     assert_eq!(
         fs::read(fixture.root.join(".git/index.lock")).unwrap(),
         b"foreign lock evidence"
@@ -2564,6 +2570,35 @@ fn packed_nested_branches_repair_absent_tracking_and_can_fast_forward() {
             expected.as_str()
         );
     }
+}
+
+/// Git lists a submodule's main checkout as the directory holding its data.
+#[test]
+fn a_pull_request_is_checked_out_in_a_submodules_own_folder() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::",
+        stringify!(a_pull_request_is_checked_out_in_a_submodules_own_folder)
+    )) {
+        return;
+    }
+    let mut fixture = Fixture::new(true);
+    fixture.root = fixture.root.canonicalize().unwrap();
+    // As `git submodule add` leaves one.
+    run_git(&fixture.root, &["init", "--separate-git-dir", "../data"]);
+    run_git(&fixture.root, &["config", "core.worktree", "../checkout"]);
+    let expected = fixture.advance(|root| fs::write(root.join("file"), "new\n").unwrap());
+    let verified = fixture
+        .apply(&fixture.prepare(&fixture.request(expected.clone())))
+        .unwrap();
+    assert_eq!(verified.path(), fixture.root);
+    assert_eq!(verified.head(), &expected);
+    assert_eq!(fs::read(fixture.root.join("file")).unwrap(), b"new\n");
+    assert_eq!(git_text(&fixture.root, &["status", "--porcelain"]), "");
+    assert_eq!(
+        git_text(&fixture.root, &["config", "core.worktree"]),
+        "../checkout"
+    );
 }
 
 #[test]
