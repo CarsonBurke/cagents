@@ -2166,11 +2166,12 @@ impl Handle {
         while let Some(job) = self.0.jobs.next() {
             let started = Instant::now();
             let result = super::service::attempt("Work board scan", || {
-                crate::worktree_cleanup::recover(&job.repository);
+                // These change files, so never in another repository that the
+                // project's `.git` names now.
+                let common = git_directory(&job.repository)?;
+                crate::worktree_cleanup::recover(&common);
                 #[cfg(target_os = "linux")]
-                self.0
-                    .dead_locks
-                    .clear(&job.repository, job.previous.is_none());
+                self.0.dead_locks.clear(&common, job.previous.is_none());
                 scan::scan(scan::Input {
                     id: job.id,
                     repository: &job.repository,
