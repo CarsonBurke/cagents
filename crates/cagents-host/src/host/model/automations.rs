@@ -2365,6 +2365,18 @@ impl Registry {
         })
     }
 
+    /// Why the next run of enabled automation `id` won't start on the command
+    /// it runs. As with [`Self::why_paused`], one that can't be told leaves the
+    /// others listed.
+    fn why_wont_start(&self, id: Uuid) -> Option<String> {
+        self.automation(id)
+            .and_then(|automation| wont_start(&self.db, &automation.definition))
+            .unwrap_or_else(|error| {
+                tracing::warn!(%id, %error, "cannot tell whether an automation can start");
+                None
+            })
+    }
+
     pub(crate) fn automation_for_start(
         &self,
         id: Uuid,
@@ -2410,8 +2422,7 @@ impl Registry {
             }
         }
         if summary.enabled && summary.command.is_some() {
-            let automation = read_automation(&self.db, summary.id)?;
-            summary.wont_start = wont_start(&self.db, &automation.definition)?;
+            summary.wont_start = self.why_wont_start(summary.id);
         }
         if !summary.enabled {
             summary.paused_because = self.why_paused(
