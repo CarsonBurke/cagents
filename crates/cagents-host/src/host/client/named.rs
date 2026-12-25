@@ -11,7 +11,7 @@ use crate::terminal_ipc::named::{
     CandidateItemsReply, CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending,
     ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply,
     ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
-    ChatPendingRequestsReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
+    ChatPendingRequestsReply, ChatReopens, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
     ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatUnfinished, ChatUnfinishedReply,
     CheckoutChannel, HostedChat, InterruptAgent, LimitWaits, MergePullRequest,
     MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope,
@@ -195,6 +195,7 @@ fn dispatch(
         Some(RemoveAgentName::CAPABILITY) => agents::remove_name(host, client_id, frame, proof),
         Some(ChatUnfinished::CAPABILITY) => chats::unfinished(host, client_id, frame, proof),
         Some(ChatSettle::CAPABILITY) => chats::settle(host, client_id, frame, proof),
+        Some(ChatReopens::CAPABILITY) => chats::reopens(host, client_id, frame, proof),
         Some(ChatLatest::CAPABILITY) => chats::latest(host, client_id, frame, proof),
         Some(ChatRunningCommands::CAPABILITY) => {
             chats::running_commands(host, client_id, frame, proof)

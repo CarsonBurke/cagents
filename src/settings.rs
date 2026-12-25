@@ -945,11 +945,10 @@ pub enum Experiment {
 impl Experiment {
     /// Every experiment this build offers, in the order Settings lists them.
     /// Settings hides its Experimental page when this is empty.
-    pub const ALL: &'static [Self] = &[
-        Self::MultiDeviceWindow,
-        Self::WorkspaceView,
-        Self::SidebarCheckouts,
-    ];
+    ///
+    /// `MultiDeviceWindow` is left out until its sidebar shows what the title
+    /// promises. A settings file that turns it on keeps it on.
+    pub const ALL: &'static [Self] = &[Self::WorkspaceView, Self::SidebarCheckouts];
 
     /// The experiment's stable name: its key under `[experiments]` in
     /// settings.toml. Never reuse a retired key for a different experiment.

@@ -33,6 +33,16 @@ impl Waits {
         self.read && self.view.is_none() && self.asked.is_none()
     }
 
+    /// The pane is another target now, which an answer to a question still
+    /// out doesn't reach. It is asked again, and pressed again.
+    pub(super) fn retarget(&mut self) {
+        if self.asked.take().is_some() {
+            self.read = false;
+        }
+        self.changing = false;
+        self.refused = None;
+    }
+
     #[cfg(test)]
     pub(super) fn read_for_test(&mut self) {
         *self = Self {
@@ -698,6 +708,10 @@ impl Cagents {
                 let shown = waits.view.is_some();
                 waits.view.clone_from(&view);
                 waits.read = true;
+                if view.is_none() {
+                    // What was refused was about a wait that is over.
+                    waits.refused = None;
+                }
                 if shown != view.is_some() {
                     // The transcript and this line take turns to say it.
                     runtime.refresh_failure_ui();

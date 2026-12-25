@@ -160,6 +160,19 @@ impl<E: ProcessExecutor> GitHubService<E> {
             .0
     }
 
+    /// As [`Self::resolve_branch_heads`], for someone who asks again. Of the
+    /// answers other processes left, only a merge at the very commit still
+    /// stands, which nothing undoes.
+    pub fn refresh_branch_heads(
+        &self,
+        repository: &GitHubRepoKey,
+        heads: &[BranchHead],
+        cancellation: &CancellationToken,
+    ) -> Vec<BranchPullRequest> {
+        self.ask_branch_heads(repository, heads, None, true, cancellation)
+            .0
+    }
+
     /// As [`Self::resolve_branch_heads`], with each request allowed
     /// `timeout`, and the failure that left the rest unasked.
     pub fn read_branch_heads(
@@ -167,6 +180,17 @@ impl<E: ProcessExecutor> GitHubService<E> {
         repository: &GitHubRepoKey,
         heads: &[BranchHead],
         timeout: Option<Duration>,
+        cancellation: &CancellationToken,
+    ) -> (Vec<BranchPullRequest>, Option<GitHubError>) {
+        self.ask_branch_heads(repository, heads, timeout, false, cancellation)
+    }
+
+    fn ask_branch_heads(
+        &self,
+        repository: &GitHubRepoKey,
+        heads: &[BranchHead],
+        timeout: Option<Duration>,
+        refresh: bool,
         cancellation: &CancellationToken,
     ) -> (Vec<BranchPullRequest>, Option<GitHubError>) {
         if heads.is_empty() {
@@ -201,8 +225,15 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let mut answers: Vec<Option<BranchPullRequest>> = match (&shared_ctx, &disk_keys) {
             (Some((root, _)), Some(keys)) => repo_cache::lookup_branch_heads(root, keys, now_unix)
                 .into_iter()
-                .map(|hit| {
-                    hit.map(|cached| match cached.pull_request {
+                .zip(heads)
+                .map(|(hit, head)| {
+                    hit.filter(|cached| {
+                        !refresh
+                            || cached.pull_request.as_ref().is_some_and(|found| {
+                                found.state.0 == "MERGED" && found.head_ref_oid == head.head_oid
+                            })
+                    })
+                    .map(|cached| match cached.pull_request {
                         Some(pr) => BranchPullRequest::Found(Box::new(pr)),
                         None => BranchPullRequest::Missing,
                     })
@@ -712,6 +743,77 @@ mod tests {
             assert_eq!(number(&answers[0]), Some(11));
             assert_eq!(forge.queries.lock().unwrap().len(), asked);
         }
+    }
+
+    #[test]
+    fn a_refresh_takes_only_what_merged_from_the_shared_cache() {
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = polling::set_test_shared_root(self.0.take());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = Restore(polling::set_test_shared_root(Some(
+            dir.path().join("gh-shared"),
+        )));
+
+        let heads = [
+            head("merged-here", "a"),
+            head("merged-since", "b"),
+            head("opened-since", "c"),
+            // Its earlier pull request merged at another commit.
+            head("moved-on", "local"),
+        ];
+        let ask = |refresh: bool, pull_requests| {
+            let forge = Forge::new(pull_requests);
+            let service = GitHubService::new("gh", forge.clone());
+            let cancellation = CancellationToken::new();
+            let answers = if refresh {
+                service.refresh_branch_heads(&repository(), &heads, &cancellation)
+            } else {
+                service.resolve_branch_heads(&repository(), &heads, &cancellation)
+            };
+            let states = answers
+                .iter()
+                .map(|answer| match answer {
+                    BranchPullRequest::Found(pr) => Some((pr.number, pr.state.0.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let queries = forge.queries.lock().unwrap().clone();
+            (states, queries)
+        };
+        let is = |number: u64, state: &str| Some((number, state.to_owned()));
+        let before = vec![
+            pull_request(1, "merged-here", "a", "MERGED"),
+            pull_request(2, "merged-since", "b", "OPEN"),
+            pull_request(4, "moved-on", "old", "MERGED"),
+        ];
+        let known = vec![is(1, "MERGED"), is(2, "OPEN"), None, is(4, "MERGED")];
+        assert_eq!(ask(false, before).0, known);
+
+        let since = || {
+            vec![
+                pull_request(2, "merged-since", "b", "MERGED"),
+                pull_request(3, "opened-since", "c", "OPEN"),
+                pull_request(4, "moved-on", "old", "MERGED"),
+                pull_request(5, "moved-on", "local", "OPEN"),
+            ]
+        };
+        assert_eq!(ask(false, since()), (known, vec![]));
+        let (states, queries) = ask(true, since());
+        assert_eq!(
+            states,
+            [
+                is(1, "MERGED"),
+                is(2, "MERGED"),
+                is(3, "OPEN"),
+                is(5, "OPEN")
+            ]
+        );
+        assert_eq!(queries.len(), 1);
+        assert_eq!(queries[0].matches(":pullRequests(").count(), 3);
     }
 
     #[test]

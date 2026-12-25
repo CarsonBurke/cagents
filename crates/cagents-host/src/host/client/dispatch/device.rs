@@ -198,6 +198,28 @@ fn execute(
                 Operation::ConversationHistory(request) => {
                     conversation_history(host, shared, request)
                 }
+                // Git can take minutes, which must not hold the fence that
+                // shutdown and upgrades take. A running creation refuses
+                // those itself, once it is counted.
+                operation @ Operation::Git {
+                    operation:
+                        GitOperation::CreateWorktree { .. }
+                        | GitOperation::CreateWorktreeFromBranch { .. }
+                        | GitOperation::RecreateWorktree { .. },
+                    ..
+                } => {
+                    let _creating = host.services().worktree_creations().begin();
+                    drop(shared);
+                    device_service::execute(operation)
+                }
+                // Both reads may wait for a creation.
+                operation @ Operation::Git {
+                    operation: GitOperation::Worktrees,
+                    ..
+                } => {
+                    drop(shared);
+                    device_service::execute(operation)
+                }
                 Operation::Git {
                     root,
                     operation: GitOperation::CheckWorktreeRemoval { name },
