@@ -3186,6 +3186,11 @@ fn handles_resolve_by_unique_prefix_and_name_their_rivals() {
     );
     assert!(resolve(&summaries, "zzzz").is_err());
     assert!(resolve(&summaries, "").is_err());
+
+    // One that starts several of the caller's own is not looked up among
+    // other sessions, where it could name exactly one.
+    assert!(begins_one(&summaries, " 1A2B"));
+    assert!(!begins_one(&summaries, "zzzz"));
 }
 
 #[test]
