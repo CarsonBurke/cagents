@@ -2,6 +2,7 @@
 //! reopening closed tabs, stepping through the strip, jumping to a place in
 //! it, and leaving a file whose edits are still being saved.
 use super::*;
+use crate::preferences::TabView;
 use cagents::repository::ChangeArea;
 
 /// Closed tabs a window remembers for reopening.
@@ -22,15 +23,18 @@ pub struct Placement {
     /// Sidebar entry to focus (and fallback opener) once this tab's Files panel
     /// lists it, used when New File opens beside a tab holding unsaved edits.
     focus_sidebar: Option<(RepoPath, file_operations::FileDialogOpener)>,
+    /// How its file was left, when this reopens a closed tab.
+    view: TabView,
 }
 
-/// A tab as it was when closed: its folder, the file it showed, and its
-/// place in the strip.
+/// A tab as it was when closed: its folder, the file it showed and how it
+/// was left, and its place in the strip.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ClosedTab {
     root: PathBuf,
     file: Option<PathBuf>,
     language: Option<DocumentLanguage>,
+    view: TabView,
     index: usize,
 }
 
@@ -72,6 +76,7 @@ impl Editor {
             .or_else(|| tab.owned_file.clone());
         Some(ClosedTab {
             language: Self::tab_language(tab),
+            view: Self::saved_view(tab).unwrap_or_default(),
             index: self.tabs.iter().position(|tab| tab.id == id)?,
             root,
             file,
@@ -92,7 +97,7 @@ impl Editor {
         if self.modal_open() || self.exiting {
             return Task::none();
         }
-        let Some(closed) = self.closed_tabs.0.pop() else {
+        let Some(mut closed) = self.closed_tabs.0.pop() else {
             return Task::none();
         };
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
@@ -103,6 +108,7 @@ impl Editor {
             change: None,
             line: None,
             focus_sidebar: None,
+            view: std::mem::take(&mut closed.view),
         };
         cosmic::task::future(async move {
             let ClosedTab {
@@ -157,7 +163,13 @@ impl Editor {
             return Task::none();
         }
         let count = self.tabs.len();
-        let task = self.add(opened, epoch == self.selection_epoch);
+        // Reopened on its folder, a tab has no file for the view to be of.
+        let view = if opened.file.is_some() {
+            placement.view
+        } else {
+            TabView::default()
+        };
+        let task = self.add_restored(opened, epoch == self.selection_epoch, view);
         if self.tabs.len() == count {
             // Another tab already showed the file and was focused instead.
             return task;
@@ -274,6 +286,7 @@ impl Editor {
             change: change.map(|area| (path, area)),
             line,
             focus_sidebar,
+            view: TabView::default(),
         };
         // A change opens on its folder; the file may be gone from disk.
         let file = placement.change.is_none().then_some(absolute);
@@ -305,6 +318,7 @@ impl Editor {
             change: None,
             line: Some(line),
             focus_sidebar: None,
+            view: TabView::default(),
         };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || Self::resolve_open(file))

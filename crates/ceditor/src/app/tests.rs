@@ -10320,6 +10320,13 @@ fn a_closed_tab_whose_file_is_gone_reopens_on_its_folder() {
     let root = root.canonicalize().unwrap();
     let mut app = editor();
     let id = add(&mut app, root.to_str().unwrap(), Some("a.txt"));
+    load_selected(&mut app, id);
+    drop(
+        app.tab_mut(id)
+            .unwrap()
+            .runtime
+            .restore_find(id, "a".into()),
+    );
     drop(app.update(Message::CloseTab(id)));
     std::fs::remove_file(root.join("a.txt")).unwrap();
     let task = app.update(Message::ReopenClosedTab);
@@ -10328,7 +10335,63 @@ fn a_closed_tab_whose_file_is_gone_reopens_on_its_folder() {
     let reopened = &app.tabs[0];
     assert_eq!(reopened.runtime.descriptor.worktree, root);
     assert_eq!(reopened.runtime.selected_path(), None);
+    // Find stays closed for whichever file is chosen next.
+    assert_eq!(reopened.pending_find, None);
     assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
+}
+
+#[test]
+fn a_reopened_tab_shows_its_file_as_it_was_left() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("folder");
+    std::fs::create_dir_all(&root).unwrap();
+    let lines: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+    for name in ["code.txt", "notes.md", "last.txt"] {
+        std::fs::write(root.join(name), &lines).unwrap();
+    }
+    let root = root.canonicalize().unwrap();
+    let mut app = editor();
+    let ids: Vec<_> = ["code.txt", "notes.md", "last.txt"]
+        .into_iter()
+        .map(|file| {
+            let id = add(&mut app, root.to_str().unwrap(), Some(file));
+            load_selected(&mut app, id);
+            id
+        })
+        .collect();
+    drop(app.update(Message::Select(ids[0])));
+    drop(app.go_to_line_here(
+        ids[0],
+        LineTarget {
+            line: 120,
+            column: Some(3),
+        },
+    ));
+    let code = &mut app.tab_mut(ids[0]).unwrap().runtime;
+    drop(code.restore_find(ids[0], "line 12".into()));
+    drop(app.update(Message::CloseTab(ids[0])));
+    let task = app.update(Message::ReopenClosedTab);
+    run_tasks(&mut app, task);
+    // Back at its place in the strip, not on the tab that was last.
+    let code = &app.tabs[0].runtime;
+    assert_eq!(code.selected_path(), Some(Path::new("code.txt")));
+    let caret = code
+        .navigation()
+        .and_then(|navigation| navigation.editor)
+        .map(|editor| (editor.caret.line, editor.caret.column));
+    assert_eq!(caret, Some((119, 2)));
+    assert_eq!(code.find_query(), Some("line 12"));
+
+    drop(app.update(Message::Select(ids[1])));
+    let notes = &mut app.tab_mut(ids[1]).unwrap().runtime;
+    drop(notes.preview_at(ids[1], 520.0));
+    drop(app.update(Message::CloseTab(ids[1])));
+    let task = app.update(Message::ReopenClosedTab);
+    run_tasks(&mut app, task);
+    let notes = &app.tabs[1].runtime;
+    assert_eq!(notes.selected_path(), Some(Path::new("notes.md")));
+    assert!(notes.preview_surface_visible());
+    assert_eq!(notes.preview_scroll(), Some(520.0));
 }
 
 #[test]
