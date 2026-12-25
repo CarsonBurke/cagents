@@ -16,22 +16,35 @@ use crate::{
 /// whole worktree, and the daemon refuses more removals than it can reserve,
 /// so a large selection takes turns.
 static REVIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+/// Turns for one worktree asked about by itself, which waits behind no
+/// selection, nor behind reviews of one that a stalled disk still holds.
+static SINGLE_REVIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 static DELETIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
-/// Runs blocking `work` once one of `turns` is free.
+/// Runs blocking `work` once one of `turns` is free. The turn is the work's
+/// until it ends, even if nobody waits for its answer any more.
 async fn in_turn<T: Send + 'static>(
-    turns: &tokio::sync::Semaphore,
+    turns: &'static tokio::sync::Semaphore,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, tokio::task::JoinError> {
     // Neither semaphore is ever closed.
-    let _turn = turns.acquire().await;
-    tokio::task::spawn_blocking(work).await
+    let turn = turns.acquire().await;
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        work()
+    })
+    .await
 }
 
 /// [`review`], in its turn. `creations` holds this window's worktree
 /// creations, one of which may have stopped before unlocking its worktree.
-pub(super) async fn reviewed(subject: Subject, creations: Option<Arc<StateStore>>) -> Answer {
-    in_turn(&REVIEWS, move || {
+pub(super) async fn reviewed(
+    subject: Subject,
+    creations: Option<Arc<StateStore>>,
+    alone: bool,
+) -> Answer {
+    let turns = if alone { &SINGLE_REVIEWS } else { &REVIEWS };
+    in_turn(turns, move || {
         review_unlocked(&subject, review, |subject| {
             creations.is_some_and(|store| clear_abandoned_lock(subject, &store))
         })
@@ -162,21 +175,38 @@ impl Answer {
 pub(super) struct Checks {
     /// Numbers each question, so an answer to an earlier one is dropped.
     next: u64,
-    checks: HashMap<WorktreeId, (u64, Option<Answer>)>,
+    checks: HashMap<WorktreeId, Check>,
+}
+
+/// One question, and what came of it.
+#[derive(Debug)]
+struct Check {
+    number: u64,
+    answer: Option<Answer>,
+    /// Whether that says something would be lost for good.
+    loses: bool,
 }
 
 impl Checks {
     pub(super) fn ask(&mut self, worktree: WorktreeId) -> u64 {
         self.next += 1;
-        self.checks.insert(worktree, (self.next, None));
+        let check = Check {
+            number: self.next,
+            answer: None,
+            loses: false,
+        };
+        self.checks.insert(worktree, check);
         self.next
     }
 
     /// Whether `answer` was to the latest question about `worktree`.
     pub(super) fn answered(&mut self, worktree: WorktreeId, check: u64, answer: Answer) -> bool {
         match self.checks.get_mut(&worktree) {
-            Some((number, slot)) if *number == check => {
-                *slot = Some(answer);
+            Some(asked) if asked.number == check => {
+                asked.loses = answer
+                    .review()
+                    .is_some_and(|review| !consequences(review, Telling::Listed).lost.is_empty());
+                asked.answer = Some(answer);
                 true
             }
             _ => false,
@@ -184,7 +214,13 @@ impl Checks {
     }
 
     pub(super) fn answer(&self, worktree: WorktreeId) -> Option<&Answer> {
-        self.checks.get(&worktree)?.1.as_ref()
+        self.checks.get(&worktree)?.answer.as_ref()
+    }
+
+    /// Whether the answer about `worktree` says something would be lost for
+    /// good.
+    pub(super) fn loses(&self, worktree: WorktreeId) -> bool {
+        self.checks.get(&worktree).is_some_and(|check| check.loses)
     }
 }
 
@@ -515,6 +551,53 @@ pub(super) fn landed_branch(review: &Review) -> Option<&str> {
 /// request merged at the very commit the worktree is on.
 pub(super) fn deletes_branch_by_default(review: &Review) -> bool {
     review.merged_pull_request.is_some() && landed_branch(review).is_some()
+}
+
+/// Why a worktree is left out where many are deleted at once, and nobody reads
+/// closely what each would lose: it has work that is nowhere else, or that
+/// can't be known.
+pub(super) fn left_out(answer: &Answer) -> Option<String> {
+    let review = match answer {
+        Answer::Reviewed(review) => review,
+        Answer::Refused(reason) => return Some(reason.clone()),
+        Answer::DeviceRemovable(_) => {
+            return Some(
+                "That computer's cagents is too old to say whether its commits are pushed.".into(),
+            );
+        }
+    };
+    let Some(inspection) = review.inspection() else {
+        return Some("Its folder isn't there, so nobody can tell what was in it.".into());
+    };
+    if review.working() > 0 {
+        return Some("An agent is still working in it.".into());
+    }
+    let has = |what: &str| Some(format!("It has {what}."));
+    match &inspection.verdict {
+        Verdict::Blocked(_) => review.refusal(),
+        Verdict::Unsaved {
+            beyond_snapshot: true,
+            ..
+        } => Some(NEEDS_ITS_OWN_CONFIRMATION.into()),
+        Verdict::Unsaved {
+            uncommitted: true,
+            unreachable: true,
+            ..
+        } => has("changes nobody committed, and commits that are on no branch"),
+        Verdict::Unsaved {
+            unreachable: true, ..
+        } => has("commits that are on no branch"),
+        Verdict::Unsaved { .. } => has("changes nobody committed"),
+        Verdict::Landed => None,
+        Verdict::CommitsKept if review.merged_pull_request.is_some() => None,
+        Verdict::CommitsKept => match review.unpushed {
+            Some(0) => None,
+            Some(1) => has("1 commit that isn't pushed"),
+            Some(commits) => has(&format!("{commits} commits that aren't pushed")),
+            // The repository has no remote to push them to.
+            None => has("commits that are only on this computer"),
+        },
+    }
 }
 
 /// Where a worktree's consequences are told.

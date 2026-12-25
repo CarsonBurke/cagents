@@ -33,7 +33,7 @@ use cosmic::{Element, iced, widget};
 pub use page::{COMPOSER_ID, Destination, Draft, Outgoing, Page, PageTab, TIMELINE_PAGE};
 pub use selection::Selection;
 
-use rows::{Counts, Figures, Filter, Line, Listing, Row, Standing};
+use rows::{Counts, Figures, Filter, Fold, Line, Listing, Row, Standing};
 
 use crate::{
     agent::{ActivityState, Provider},
@@ -49,7 +49,7 @@ use crate::{
     live_read::{LiveRead, Ticket},
     model::{ChannelId, TerminalId},
     settings::PullRequestFilter,
-    sidebar::{AttentionState, SidebarProject},
+    sidebar::{AttentionState, RowDeletion, SidebarProject},
     steward_ui,
     ui_controls::{Icon, listbox::option_id},
     work::{Board, Forge, WorkSession as _},
@@ -326,8 +326,8 @@ pub enum Action {
     /// Shows the work the list leaves out for being under the other tab or
     /// of another project: see [`State::elsewhere`].
     ShowElsewhere,
-    /// Lists the work nobody touched for long, or folds it away.
-    Old(bool),
+    /// Lists the rows one line at the end is for, or folds them away.
+    Fold(Fold, bool),
     /// Escape closed an open menu: focus goes back to what opened it.
     Dismiss(widget::Id),
     /// Reads what was filed and the open page again now: Try again, or a
@@ -343,7 +343,7 @@ pub enum Action {
     Step(ListStep),
     /// The keyboard moves through the list, selecting what it passes.
     Extend(ListStep),
-    /// Opens the work under the keyboard, or the line of old rows.
+    /// Opens the work under the keyboard, or the line that folds rows away.
     OpenCurrent,
     /// Selects the row under the keyboard, or takes it out.
     ToggleCurrent,
@@ -360,11 +360,16 @@ pub enum Action {
     CheckEnd,
     /// A project's own mark: the same for every row listed under it.
     CheckProject(PathBuf),
+    /// The mark of a line that folds rows away: lists and selects all of
+    /// them, or takes them out again.
+    CheckFold(Fold),
     /// Selects every row listed.
     SelectAll,
     ClearSelection,
     /// Asks to dismiss what is selected and still open.
     DismissSelected,
+    /// Asks to delete the worktrees of the branches selected.
+    DeleteSelected,
     /// Opens the chat of the agent on a row that waits for the person or
     /// stopped.
     OpenChat(TerminalId),
@@ -472,6 +477,8 @@ pub enum Effect {
     /// Ask the person to confirm dismissing these, with what goes with them,
     /// answering [`Action::DismissConfirmed`].
     ConfirmDismiss(Vec<Candidate>),
+    /// Ask the person to confirm deleting the worktrees of these branches.
+    ConfirmDelete(Vec<Clearable>),
     /// Open this agent's chat.
     OpenChat(TerminalId),
     /// Put this text on the clipboard.
@@ -507,19 +514,28 @@ pub enum Effect {
     },
 }
 
+/// A branch whose worktree the person asked to delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Clearable {
+    pub title: String,
+    /// Its project and branch.
+    pub detail: String,
+    pub worktree: PathBuf,
+}
+
 /// The line of the list the keyboard is on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Cursor {
     Card(CardRef),
-    /// The line that folds the old rows away.
-    Old,
+    /// A line that folds rows away.
+    Fold(Fold),
 }
 
 impl Cursor {
     fn control(&self) -> widget::Id {
         match self {
             Self::Card(card) => row_id(card),
-            Self::Old => old_id(),
+            Self::Fold(fold) => fold_id(*fold),
         }
     }
 }
@@ -537,6 +553,8 @@ pub struct State {
     sessions: Vec<Session>,
     /// What keeps each chat's agent from finishing, by the chat.
     halts: HashMap<TerminalId, Halt>,
+    /// The worktrees being deleted, and those that couldn't be, by path.
+    deletions: HashMap<PathBuf, RowDeletion>,
     /// The steward queue, where the daemon has one, and which of its entries
     /// each row's work is.
     steward: steward_ui::Shared,
@@ -582,9 +600,9 @@ pub struct State {
     counts: Counts,
     figures: Figures,
     several_projects: bool,
-    /// Whether the old rows are listed, once the person chose. Until then
+    /// Which rows folded away are listed, where the person chose. Until then
     /// they are only where the filter leaves nothing else.
-    unfolded: Option<bool>,
+    unfolded: HashMap<Fold, bool>,
     /// When the person last did something here, which holds the rows still.
     touched: Option<Instant>,
     /// When the pull request being read was opened from here.
@@ -644,6 +662,7 @@ impl State {
             unsent,
             outbox: std::mem::take(&mut self.outbox),
             halts: std::mem::take(&mut self.halts),
+            deletions: std::mem::take(&mut self.deletions),
             steward: self.steward.take(),
             ..Self::default()
         };
@@ -713,7 +732,8 @@ impl State {
         if let Some(chosen) = self.chosen_tab {
             return chosen;
         }
-        let shown = || (self.rows.iter()).filter(|row| self.filter.has_project(row));
+        let shown =
+            || (self.rows.iter()).filter(|row| self.filter.has_project(row) && !row.is_finished());
         let only_branches = self.tab == PullRequestFilter::With
             && shown().next().is_some()
             && !shown().any(|row| row.pull_request)
@@ -798,6 +818,39 @@ impl State {
         self.halts = halts;
     }
 
+    /// Takes which worktrees are being deleted or couldn't be, by path. Work
+    /// whose worktree goes is no longer among what is selected.
+    pub fn set_deletions(&mut self, deletions: HashMap<PathBuf, RowDeletion>) {
+        self.deletions = deletions;
+        let going: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|row| self.selection.contains(&row.card) && self.deletes_worktree(row))
+            .map(|row| row.card.clone())
+            .collect();
+        for card in &going {
+            self.selection.remove(card);
+        }
+    }
+
+    /// What became of deleting the worktree of `row`'s work.
+    fn deletion(&self, row: &Row) -> Option<&RowDeletion> {
+        self.deletions.get(&self.item(row)?.worktree.as_ref()?.path)
+    }
+
+    /// The rows folded under `fold` that selecting it selects: those whose
+    /// worktree is being deleted are dealt with.
+    fn pickable(&self, fold: Fold) -> impl Iterator<Item = &CardRef> {
+        (self.listing.folded(fold).iter())
+            .map(move |row| &self.rows[*row])
+            .filter(move |row| !self.deletes_worktree(row))
+            .map(|row| &row.card)
+    }
+
+    fn deletes_worktree(&self, row: &Row) -> bool {
+        self.deletion(row) == Some(&RowDeletion::Deleting)
+    }
+
     /// Takes the steward queue as it is now, or `None` where the daemon has
     /// none, which hides all there is of it here.
     pub fn set_steward(&mut self, queue: steward_ui::Shared) {
@@ -822,11 +875,12 @@ impl State {
         };
     }
 
-    /// Every branch and pull request listed, whose last looks a read of the
-    /// list brings along.
+    /// The branches and pull requests there are to go through, whose last
+    /// looks a read of the list brings along.
     pub fn items(&self) -> Vec<ItemRef> {
         self.rows
             .iter()
+            .filter(|row| !row.is_finished())
             .filter_map(|row| Some(look_name(row, self.item(row)?)))
             .collect()
     }
@@ -836,7 +890,7 @@ impl State {
     fn find_unread(&mut self) {
         let mut unread = HashSet::new();
         let mut unasked = false;
-        for row in &self.rows {
+        for row in self.rows.iter().filter(|row| !row.is_finished()) {
             let item = self.item(row).map(|item| (item, look_name(row, item)));
             if let (Some(looks), Some((_, item))) = (&self.looks, &item) {
                 unasked |= !looks.contains_key(item);
@@ -1431,14 +1485,14 @@ impl State {
                 }
                 effects
             }
-            Action::Old(open) => {
-                self.unfolded = Some(open);
+            Action::Fold(fold, open) => {
+                self.unfolded.insert(fold, open);
                 self.set_lines();
-                self.cursor = Some(Cursor::Old);
+                self.cursor = Some(Cursor::Fold(fold));
                 vec![if open {
-                    Effect::RevealAfter(old_id())
+                    Effect::RevealAfter(fold_id(fold))
                 } else {
-                    Effect::Reveal(old_id())
+                    Effect::Reveal(fold_id(fold))
                 }]
             }
             Action::Dismiss(opener) => {
@@ -1490,7 +1544,7 @@ impl State {
             Action::Extend(step) => self.extend(step),
             Action::OpenCurrent => match self.current() {
                 Some((_, Line::Row(row))) => self.open(self.rows[row].card.clone()),
-                Some((_, Line::Old)) => self.update(Action::Old(!self.unfolds())),
+                Some((_, Line::Fold(fold))) => self.update(Action::Fold(fold, !self.unfolds(fold))),
                 Some((_, Line::Project(_))) | None => Vec::new(),
             },
             Action::ToggleCurrent => match self.current() {
@@ -1498,7 +1552,10 @@ impl State {
                     self.selection.toggle(&self.rows[row].card);
                     self.go_to(line)
                 }
-                Some((_, Line::Old)) => self.update(Action::Old(!self.unfolds())),
+                Some((_, Line::Fold(Fold::Finished))) => {
+                    self.update(Action::CheckFold(Fold::Finished))
+                }
+                Some((_, Line::Fold(fold))) => self.update(Action::Fold(fold, !self.unfolds(fold))),
                 Some((_, Line::Project(_))) | None => Vec::new(),
             },
             Action::ToggleRow(card) => {
@@ -1543,6 +1600,15 @@ impl State {
                     .toggle_all(listed.map(|row| &self.rows[*row].card));
                 Vec::new()
             }
+            Action::CheckFold(fold) => {
+                // Only what is listed is ever acted on.
+                self.unfolded.insert(fold, true);
+                self.set_lines();
+                let picked: Vec<_> = self.pickable(fold).cloned().collect();
+                self.selection.toggle_all(picked.iter());
+                self.cursor = Some(Cursor::Fold(fold));
+                self.left_on().into_iter().collect()
+            }
             Action::SelectAll => {
                 self.selection.all(&self.shown);
                 Vec::new()
@@ -1558,6 +1624,14 @@ impl State {
                     return Vec::new();
                 }
                 vec![Effect::ConfirmDismiss(targets)]
+            }
+            Action::DeleteSelected => {
+                self.menu = None;
+                let clearable: Vec<_> = self.clearable().collect();
+                if clearable.is_empty() {
+                    return Vec::new();
+                }
+                vec![Effect::ConfirmDelete(clearable)]
             }
             Action::OpenChat(chat) => vec![Effect::OpenChat(chat)],
             Action::SettleSelected => {
@@ -1649,11 +1723,14 @@ impl State {
                 // The keyboard returns to the row it left, which a link to
                 // the page may never have been on.
                 if let Some(card) = self.card_of(page.id()) {
-                    let mut old = self.listing.old.iter().map(|row| &self.rows[*row].card);
-                    let folded = !self.unfolds() && old.any(|old| *old == card);
+                    let holds = |fold: &Fold| {
+                        let mut folded = self.listing.folded(*fold).iter();
+                        !self.unfolds(*fold) && folded.any(|row| self.rows[*row].card == card)
+                    };
+                    let folded = Fold::ALL.into_iter().find(holds);
                     self.cursor = Some(Cursor::Card(card));
-                    if folded {
-                        self.unfolded = Some(true);
+                    if let Some(fold) = folded {
+                        self.unfolded.insert(fold, true);
                         self.set_lines();
                     }
                 }
@@ -1972,11 +2049,9 @@ impl State {
 
     /// Lists the rows afresh, in answer to someone who asked for others.
     fn relist(&mut self) {
-        // Old rows folded away for being all there was show again when they
-        // are for another filter.
-        if self.unfolded == Some(false) {
-            self.unfolded = None;
-        }
+        // Rows folded away for being all there was show again when they are
+        // for another filter.
+        self.unfolded.retain(|_, unfolded| *unfolded);
         self.arrange(None);
         if self.cursor_line().is_none() {
             self.cursor = None;
@@ -1998,20 +2073,30 @@ impl State {
         self.set_lines();
     }
 
-    fn unfolds(&self) -> bool {
-        self.unfolded
-            .unwrap_or_else(|| self.filter.narrows() && self.listing.groups.is_empty())
+    fn unfolds(&self, fold: Fold) -> bool {
+        let nothing_else = || {
+            self.listing.groups.is_empty()
+                && match fold {
+                    Fold::Old => self.filter.narrows(),
+                    // Those are listed for whoever looks for one.
+                    Fold::Finished => {
+                        self.listing.folded(Fold::Old).is_empty()
+                            && !self.filter.query.trim().is_empty()
+                    }
+                }
+        };
+        (self.unfolded.get(&fold).copied()).unwrap_or_else(nothing_else)
     }
 
     fn set_lines(&mut self) {
-        self.lines = rows::lines(&self.listing, self.unfolds());
+        self.lines = rows::lines(&self.listing, |fold| self.unfolds(fold));
         self.keys = self
             .lines
             .iter()
             .map(|line| match line {
                 Line::Project(group) => heading_key(&self.listing.groups[*group].project),
                 Line::Row(row) => self.rows[*row].widget_key(),
-                Line::Old => OLD_KEY,
+                Line::Fold(fold) => fold_key(*fold),
             })
             .collect();
         self.shown = self
@@ -2019,7 +2104,7 @@ impl State {
             .iter()
             .filter_map(|line| match line {
                 Line::Row(row) => Some(self.rows[*row].card.clone()),
-                Line::Project(_) | Line::Old => None,
+                Line::Project(_) | Line::Fold(_) => None,
             })
             .collect();
     }
@@ -2047,7 +2132,7 @@ impl State {
         let cursor = self.cursor.as_ref()?;
         self.lines.iter().position(|line| match (line, cursor) {
             (Line::Row(row), Cursor::Card(card)) => self.rows[*row].card == *card,
-            (Line::Old, Cursor::Old) => true,
+            (Line::Fold(fold), Cursor::Fold(on)) => fold == on,
             _ => false,
         })
     }
@@ -2055,7 +2140,7 @@ impl State {
     fn cursor_at(&self, line: usize) -> Option<Cursor> {
         match self.lines[line] {
             Line::Row(row) => Some(Cursor::Card(self.rows[row].card.clone())),
-            Line::Old => Some(Cursor::Old),
+            Line::Fold(fold) => Some(Cursor::Fold(fold)),
             Line::Project(_) => None,
         }
     }
@@ -2144,12 +2229,12 @@ impl State {
     }
 
     /// The last row the keyboard has swept: the one it is on, or on the line
-    /// that folds the old rows away, the row it passed to get there.
+    /// that folds rows away, the row it passed to get there.
     fn swept_to(&self) -> Option<&CardRef> {
         let to = self.cursor_line()?;
         let row = |line: &Line| match line {
             Line::Row(row) => Some(&self.rows[*row].card),
-            Line::Project(_) | Line::Old => None,
+            Line::Project(_) | Line::Fold(_) => None,
         };
         let from_below = self.selection.sweeping_from().is_some_and(|from| {
             self.lines[to..]
@@ -2235,7 +2320,8 @@ impl State {
 
     /// Whether the old rows are folded away with pull requests among them.
     pub fn folds_pull_requests(&self) -> bool {
-        !self.unfolds() && (self.listing.old.iter()).any(|row| self.rows[*row].pull_request)
+        let mut old = self.listing.folded(Fold::Old).iter();
+        !self.unfolds(Fold::Old) && old.any(|row| self.rows[*row].pull_request)
     }
 
     /// Has the keyboard go on from a row whose pull request is now read,
@@ -2254,10 +2340,9 @@ impl State {
     /// Leaves the keyboard on the row a press just acted on, so that no key
     /// goes to another that had it.
     fn left_on(&self) -> Option<Effect> {
-        match &self.cursor {
-            Some(Cursor::Card(card)) => Some(Effect::LeaveKeyboardOn(row_id(card))),
-            Some(Cursor::Old) | None => None,
-        }
+        self.cursor
+            .as_ref()
+            .map(|cursor| Effect::LeaveKeyboardOn(cursor.control()))
     }
 
     /// Selects a row or takes it out, or with Shift held, selects from the
@@ -2299,10 +2384,32 @@ impl State {
             .iter()
             .filter_map(|line| match line {
                 Line::Row(row) => Some(&self.rows[*row]),
-                Line::Project(_) | Line::Old => None,
+                Line::Project(_) | Line::Fold(_) => None,
             })
             .filter(|row| self.selection.contains(&row.card))
             .collect()
+    }
+
+    /// The selected branches whose worktrees can be asked about. A pull
+    /// request's is still needed until that is merged or closed.
+    fn clearable(&self) -> impl Iterator<Item = Clearable> + '_ {
+        self.selected_rows()
+            .into_iter()
+            .filter(|row| !row.pull_request && !self.deletes_worktree(row))
+            .filter_map(|row| Some((row, self.item(row)?)))
+            .filter(|(_, item)| rows::has_linked_worktree(item))
+            .filter_map(|(row, item)| {
+                let worktree = item.worktree.as_ref()?.path.clone();
+                Some(Clearable {
+                    title: row.title.clone(),
+                    detail: format!(
+                        "{} · {}",
+                        self.facts.project_name(&row.card.project),
+                        work_ui::name(item)
+                    ),
+                    worktree,
+                })
+            })
     }
 
     /// The selected work listed that was filed for review and is in a state
@@ -2403,7 +2510,8 @@ impl State {
     fn projects(&self) -> Vec<(&Path, usize)> {
         let mut counts: HashMap<&Path, usize> = HashMap::new();
         for row in &self.rows {
-            *counts.entry(row.card.project.as_path()).or_default() += usize::from(!row.old);
+            *counts.entry(row.card.project.as_path()).or_default() +=
+                usize::from(row.fold.is_none());
         }
         let mut projects: Vec<_> = self
             .board
@@ -2535,9 +2643,12 @@ fn row_id(card: &CardRef) -> widget::Id {
     option_id(format!("candidates.row.{:016x}", card.widget_key()))
 }
 
-/// The control that folds the old rows away, likewise.
-fn old_id() -> widget::Id {
-    option_id("candidates.old")
+/// The control that folds rows away, likewise.
+fn fold_id(fold: Fold) -> widget::Id {
+    option_id(match fold {
+        Fold::Old => "candidates.old",
+        Fold::Finished => "candidates.finished",
+    })
 }
 
 /// The key that opens the chat of the agent that stopped on the row the
@@ -2556,8 +2667,13 @@ fn one_tab(filter: PullRequestFilter) -> PullRequestFilter {
     }
 }
 
-/// The identity of the old rows' line among the list's widgets.
-const OLD_KEY: u64 = 0;
+/// The identity of a line that folds rows away among the list's widgets.
+const fn fold_key(fold: Fold) -> u64 {
+    match fold {
+        Fold::Old => 0,
+        Fold::Finished => 1,
+    }
+}
 
 /// The identity of a project's name among the list's widgets.
 fn heading_key(project: &Path) -> u64 {

@@ -508,6 +508,48 @@ fn stays(notice: TransientNotice) -> bool {
     log.next_expiry().is_none()
 }
 
+/// Only what surely isn't the last copy of anything goes with many others.
+#[test]
+fn many_are_deleted_without_those_that_hold_the_last_copy() {
+    let kept = |unpushed| inspected(|review, _| review.unpushed = unpushed);
+    let landed = inspected(|review, inspection| {
+        review.unpushed = Some(3);
+        inspection.verdict = Verdict::Landed;
+    });
+    let merged = inspected(|review, _| {
+        review.unpushed = Some(3);
+        review.merged_pull_request = Some(7);
+    });
+    let goes = |review: Review| left_out(&Answer::Reviewed(Arc::new(review))).is_none();
+    assert!(goes(kept(Some(0))));
+    assert!(goes(landed));
+    assert!(goes(merged));
+    assert!(!goes(kept(Some(1))));
+    assert!(!goes(kept(None)), "nowhere to push them");
+    assert!(!goes(unsaved(|_| {})));
+    assert!(!goes(inspected(|review, inspection| {
+        review.merged_pull_request = Some(7);
+        inspection.verdict = Verdict::Blocked(Blocker::Locked);
+    })));
+    assert!(!goes(inspected(|review, inspection| {
+        inspection.verdict = Verdict::Landed;
+        review.sessions = vec![crate::worktree_deletion::Session {
+            id: crate::model::TerminalId::new(),
+            kind: SessionKind::Chat,
+            working: true,
+        }];
+    })));
+    assert!(!goes(Review {
+        content: Content::Missing {
+            branch: None,
+            token: "token".into(),
+        },
+        ..kept(Some(0))
+    }));
+    assert!(left_out(&Answer::Refused("The service is restarting.".into())).is_some());
+    assert!(left_out(&Answer::DeviceRemovable(None)).is_some());
+}
+
 /// The total never promises a branch to commits that have none, and never
 /// passes over a folder that may only be on a disk that isn't connected.
 #[test]
@@ -583,11 +625,11 @@ fn working_agents_are_named_where_this_window_can() {
 #[tokio::test]
 async fn a_large_selection_takes_turns() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let turns = tokio::sync::Semaphore::new(2);
+    static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let work = || {
         let (running, most) = (Arc::clone(&running), Arc::clone(&most));
-        in_turn(&turns, move || {
+        in_turn(&TURNS, move || {
             most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(20));
             running.fetch_sub(1, Ordering::SeqCst);
