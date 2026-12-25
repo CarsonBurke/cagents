@@ -350,12 +350,7 @@ impl Memory {
         else {
             return;
         };
-        if let Some((id, was)) = &mut item.known
-            && let Some(now) = places.get(id)
-        {
-            item.index += now.saturating_sub(*was);
-            *was = (*was).max(*now);
-        }
+        item.move_along(places);
     }
     /// Let the main transcript's reader go from `edge`, if they are held
     /// there.
@@ -1714,6 +1709,18 @@ pub(super) struct ReadItem {
     /// An item loaded when `index` was given, and its place then. Earlier
     /// messages that arrive move both alike.
     pub(super) known: Option<(String, u64)>,
+}
+impl ReadItem {
+    /// Moves it by as many items as arrived before it, which the loaded items'
+    /// `places` tell.
+    pub(super) fn move_along(&mut self, places: &HashMap<String, u64>) {
+        if let Some((id, was)) = &mut self.known
+            && let Some(now) = places.get(id)
+        {
+            self.index += now.saturating_sub(*was);
+            *was = (*was).max(*now);
+        }
+    }
 }
 impl Reading {
     pub(super) fn subagent(&self) -> Option<&str> {
