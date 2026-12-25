@@ -2095,6 +2095,9 @@ fn a_device_removal_refuses_what_it_cannot_delete_or_would_lose() {
 
     let head = String::from_utf8(git_output(root, &["rev-parse", "HEAD"])).unwrap();
     let gitlink = format!("160000,{},vendored", head.trim());
+    let modules = "[submodule \"vendored\"]\n\tpath = vendored\n\turl = ./vendored\n";
+    fs::write(checkout.join(".gitmodules"), modules).unwrap();
+    git_output(&checkout, &["add", ".gitmodules"]);
     git_output(
         &checkout,
         &["update-index", "--add", "--cacheinfo", &gitlink],
