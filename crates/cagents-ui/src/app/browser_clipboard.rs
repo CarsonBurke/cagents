@@ -194,21 +194,29 @@ impl Cagents {
         }
     }
 
+    /// The question the page now in browser pane `card` waits on, if any.
+    fn current_question(&self, card: CardId) -> Option<&Question> {
+        let question = self.browser_clipboard.questions.get(&card)?;
+        matches!(
+            self.cards.get(&card),
+            Some(CardRuntime::Browser(browser))
+                if browser.handle.event_source_id() == question.source
+        )
+        .then_some(question)
+    }
+
+    /// Whether browser pane `card` shows the question.
+    pub(super) fn asks_for_clipboard(&self, card: CardId) -> bool {
+        self.current_question(card).is_some()
+    }
+
     /// The question under browser pane `card`'s toolbar, if its page asked
     /// one.
     pub(super) fn browser_clipboard_question<'a>(
         &'a self,
         card: CardId,
     ) -> Option<Element<'a, Message>> {
-        let question = self.browser_clipboard.questions.get(&card)?;
-        let current = matches!(
-            self.cards.get(&card),
-            Some(CardRuntime::Browser(browser))
-                if browser.handle.event_source_id() == question.source
-        );
-        if !current {
-            return None;
-        }
+        let question = self.current_question(card)?;
         let icon = widget::icon(Icon::Copy.handle()).size(design::ROW_ICON_SIZE);
         let allow = crate::ui_controls::button::primary("Allow")
             .id(card_control_id(card, "browser.clipboard-allow"))

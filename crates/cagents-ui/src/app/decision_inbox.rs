@@ -617,7 +617,10 @@ impl Cagents {
                     .sidebar_state
                     .card_activity(card.id)
                     .is_some_and(|activity| is_structured_decision_state(activity.state));
+            // A web page's question has its tab's and its channel's mark, but
+            // these are the agents that wait.
             if attention.waits_on_user()
+                && attention.pages == 0
                 && !answerable
                 && conversation(card).is_none_or(|session| waiting.insert(session))
             {
