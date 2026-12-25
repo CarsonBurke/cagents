@@ -354,6 +354,21 @@ impl Cagents {
         pane_retention::wrap_card_chrome_view(id, &props, surface)
     }
 
+    /// Whether `card` is framed as needing the person: its agent waits for
+    /// them or failed, as its row and tab say. Plain news is only their dot.
+    /// The chosen pane does not mark itself; one the pointer only passed over
+    /// was not chosen and keeps its mark.
+    pub(super) fn pane_needs_you(&self, card: CardId, focused: bool) -> bool {
+        (!focused || self.hover_focused(card))
+            && self
+                .sidebar_state
+                .card_attention(card)
+                .state()
+                .is_some_and(|state| {
+                    state.waits_on_user() || state == crate::sidebar::AttentionState::Failed
+                })
+    }
+
     pub(super) fn card_view<'a>(
         &'a self,
         id: CardId,
@@ -361,10 +376,7 @@ impl Cagents {
         show_resize_splitter: bool,
     ) -> Element<'a, Message> {
         let card = self.card_state(id);
-        // The chosen pane does not mark itself; one the pointer only passed
-        // over has not been read and keeps its mark.
-        let attention =
-            self.sidebar_state.has_card_update(id) && (!focused || self.hover_focused(id));
+        let attention = self.pane_needs_you(id, focused);
         let labels = self.card_labels(card.map(|card| &card.kind));
         // `sync_chrome` keeps an entry for every durable card the strip can
         // show; a miss can only be a card that is not durable, which renders
