@@ -1173,6 +1173,17 @@ fn context_transport(context: &ConnectionContext, no_start: bool) -> Option<Arc<
         .map(|bridge| bridge.transport.clone())
 }
 
+/// The connections kept for reads to the device this process works on, over
+/// the bridge its ordinary requests take. `None` for this computer.
+#[cfg(feature = "ui")]
+pub(crate) fn kept_reads() -> Option<Arc<crate::device_service::kept::Kept>> {
+    let context = primary_context()?;
+    let no_start = context_no_start(context);
+    // Replaces a bridge that stopped, and what was kept over it.
+    context.socket_path_with_policy(no_start).ok()?;
+    context_transport(context, no_start).map(|transport| transport.kept.clone())
+}
+
 impl DeviceEndpoint {
     /// Whether the newest stream to this device's existing daemon found no
     /// daemon running there. Never for this computer, which has no bridge.
@@ -1764,6 +1775,8 @@ struct Transport {
     /// The newest stream's progress: the one a caller that just connected
     /// waits on.
     stream: Mutex<Option<Arc<StreamStatus>>>,
+    #[cfg(feature = "ui")]
+    kept: Arc<crate::device_service::kept::Kept>,
     cancelled: Cancellation,
 }
 impl Transport {
@@ -1799,6 +1812,8 @@ struct Bridge {
 }
 impl Drop for Bridge {
     fn drop(&mut self) {
+        #[cfg(feature = "ui")]
+        self.transport.kept.close();
         self.transport.cancelled.cancel();
         if let Some(worker) = self.worker.take() {
             join_bounded(worker, MASTER_EXIT_TIMEOUT);
@@ -2195,6 +2210,8 @@ impl ConnectionContext {
             paused: Mutex::new(None),
             accept_error: Mutex::new(None),
             stream: Mutex::new(None),
+            #[cfg(feature = "ui")]
+            kept: Arc::default(),
             cancelled,
         });
         fs::set_permissions(&transport.directory, fs::Permissions::from_mode(0o700))?;

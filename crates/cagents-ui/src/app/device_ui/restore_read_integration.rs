@@ -12,6 +12,7 @@ use cagents::{
     },
 };
 use std::{
+    io::Read,
     os::{
         fd::{AsFd, AsRawFd},
         unix::net::{UnixListener, UnixStream},
@@ -116,7 +117,6 @@ fn answer_project(peer: &mut UnixStream, navigation: Navigation) {
             reply: Reply::ProjectNavigation(navigation),
         },
     );
-    assert!(read_frame::<ClientEnvelope>(peer).unwrap().is_none());
 }
 
 fn run_child(test: &str, marker: &str) {
@@ -200,8 +200,9 @@ fn existing_only_project_read_retries_one_reset_handshake() {
         // Leaving Connect unread gives the client the same reset as a bridge
         // that drops a stream before relaying the daemon's hello.
         drop(first);
-        answer_project(&mut accept(&listener), navigation);
-        listener
+        let mut peer = accept(&listener);
+        answer_project(&mut peer, navigation);
+        (listener, peer)
     });
 
     let result = tokio::runtime::Builder::new_current_thread()
@@ -223,8 +224,14 @@ fn existing_only_project_read_retries_one_reset_handshake() {
     {
         eprintln!("project read returned {error}");
     }
-    let listener = peer.expect("the project-read fixture peer failed");
+    let (listener, peer) = peer.expect("the project-read fixture peer failed");
     assert_eq!(result.unwrap(), expected);
+    // Asked nothing more, and kept for the next read.
+    peer.set_nonblocking(true).unwrap();
+    assert_eq!(
+        (&peer).read(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     listener.set_nonblocking(true).unwrap();
     assert_eq!(
         listener.accept().unwrap_err().kind(),

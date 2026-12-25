@@ -29,8 +29,8 @@ pub struct DeviceFolders {
 impl DeviceFolders {
     pub fn open() -> Result<Self, String> {
         // Every daemon lists folders; an older one only in one reply.
-        let connection = ReadConnection::open(0, |_| String::new())
-            .map_err(|failure| read_failure(failure, "reaching it"))?;
+        let connection =
+            ReadConnection::open_kept().map_err(|failure| read_failure(failure, "reaching it"))?;
         let paged = connection.protocol() >= crate::terminal_ipc::DIRECTORY_PAGE_PROTOCOL;
         Ok(Self {
             connection,

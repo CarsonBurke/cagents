@@ -50,6 +50,8 @@ pub mod file_download;
 pub mod file_replace;
 pub mod file_upload;
 pub mod image_upload;
+#[cfg(feature = "ui")]
+pub(crate) mod kept;
 pub mod repository_change;
 #[cfg(feature = "ui")]
 mod steps;
@@ -2123,8 +2125,16 @@ fn unstage_command(
 #[cfg(all(test, feature = "host"))]
 mod tests;
 
-/// Convenience boundary for background UI/CLI tasks; all paths are interpreted
+/// Convenience boundary for background UI tasks; all paths are interpreted
 /// by the daemon selected for this process.
+#[cfg(feature = "ui")]
+pub fn request(operation: Operation) -> Result<Reply, String> {
+    request_selected(operation, |error| error.to_string())
+}
+
+/// Convenience boundary for background CLI tasks; all paths are interpreted
+/// by the daemon selected for this process.
+#[cfg(not(feature = "ui"))]
 pub fn request(operation: Operation) -> Result<Reply, String> {
     let authority = crate::agent_execution::Authority::from_environment();
     request_as(
@@ -2134,6 +2144,49 @@ pub fn request(operation: Operation) -> Result<Reply, String> {
         || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
         ready_client,
     )
+}
+
+/// The selected daemon's answer to `operation`: a device's to a read over a
+/// connection kept from an earlier one, where there is one.
+#[cfg(feature = "ui")]
+fn request_selected<E: From<String>>(
+    operation: Operation,
+    describe: impl Fn(crate::control::ControlError) -> E,
+) -> Result<Reply, E> {
+    let connect = || connect_selected(&describe);
+    kept::Reader::open(kept_for(&operation), connect)?.request(operation, None, connect, &describe)
+}
+
+/// An authenticated connection to the selected daemon.
+#[cfg(feature = "ui")]
+fn connect_selected<E: From<String>>(
+    describe: impl FnMut(crate::control::ControlError) -> E,
+) -> Result<crate::control::ControlClient, E> {
+    connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        describe,
+    )
+}
+
+/// The connections kept to the window's device, if `operation` may use one.
+#[cfg(feature = "ui")]
+fn kept_for(operation: &Operation) -> Option<std::sync::Arc<kept::Kept>> {
+    kept::Read::of(operation).and_then(|_| kept_connections())
+}
+
+/// The connections kept to the window's device. A window of an agent's
+/// session has none: it proves the session on each connection it makes, so
+/// that ending the session ends what it may read.
+#[cfg(feature = "ui")]
+fn kept_connections() -> Option<std::sync::Arc<kept::Kept>> {
+    crate::agent_execution::Authority::from_environment()
+        .token()
+        .is_none()
+        .then(crate::device::kept_reads)
+        .flatten()
 }
 
 /// Read routing evidence for the home the conversation will use.
@@ -2624,19 +2677,12 @@ pub fn request_worktree_removal_on(
 /// failure keeps the client's framing.
 #[cfg(feature = "ui")]
 pub fn request_for_reader(operation: Operation) -> Result<Reply, String> {
-    let authority = crate::agent_execution::Authority::from_environment();
-    request_described(
-        operation,
-        authority,
-        crate::control::daemon_autostart_disabled(),
-        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
-        ready_client,
-        reader_message,
-    )
+    request_selected(operation, reader_message)
 }
 
 /// Reads from the selected device using one deadline for connection,
-/// authentication, and the reply. The connection closes before returning.
+/// authentication, and the reply. A read that reaches it closes its
+/// connection.
 #[cfg(feature = "ui")]
 pub fn request_read_until(
     operation: Operation,
@@ -2645,6 +2691,7 @@ pub fn request_read_until(
     let socket =
         crate::terminal_ipc::daemon_socket_path().map_err(crate::control::ControlError::Connect)?;
     request_read_on_socket_until(
+        kept_for(&operation),
         &socket,
         crate::agent_execution::Authority::from_environment(),
         operation,
@@ -2654,14 +2701,18 @@ pub fn request_read_until(
 
 #[cfg(feature = "ui")]
 fn request_read_on_socket_until(
+    kept: Option<std::sync::Arc<kept::Kept>>,
     socket: &std::path::Path,
     authority: crate::agent_execution::Authority,
     operation: Operation,
     deadline: std::time::Instant,
 ) -> Result<Reply, crate::control::ControlError> {
-    let mut client = connect_read_socket_until(socket, deadline)?;
-    client.authenticate_for_device_read(authority, deadline)?;
-    client.device_read_until(operation, deadline)
+    let connect = || -> Result<_, crate::control::ControlError> {
+        let mut client = connect_read_socket_until(socket, deadline)?;
+        client.authenticate_for_device_read(authority.clone(), deadline)?;
+        Ok(client)
+    };
+    kept::Reader::open(kept, connect)?.request(operation, Some(deadline), connect, |error| error)
 }
 
 #[cfg(feature = "ui")]
@@ -2895,14 +2946,7 @@ fn read_failure_from(
 /// read can be sent again and the loss said plainly.
 #[cfg(feature = "ui")]
 pub fn request_read(operation: Operation) -> Result<Reply, ReadFailure> {
-    request_described(
-        operation,
-        crate::agent_execution::Authority::from_environment(),
-        crate::control::daemon_autostart_disabled(),
-        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
-        ready_client,
-        request_read_failure,
-    )
+    request_selected(operation, request_read_failure)
 }
 
 /// A connection that sends several reads in turn, as a listing read page by
@@ -2912,7 +2956,7 @@ pub fn request_read(operation: Operation) -> Result<Reply, ReadFailure> {
 /// this computer's, since it could not decode the operation.
 #[cfg(feature = "ui")]
 pub struct ReadConnection {
-    client: crate::control::ControlClient,
+    reader: kept::Reader,
     deadline: Option<std::time::Instant>,
 }
 
@@ -2922,14 +2966,18 @@ impl ReadConnection {
         since: u16,
         outdated: impl FnOnce(Option<&str>) -> String,
     ) -> Result<Self, ReadFailure> {
-        let client = connect_described(
-            crate::agent_execution::Authority::from_environment(),
-            crate::control::daemon_autostart_disabled(),
-            || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
-            ready_client,
-            read_failure,
-        )?;
-        Self::after_handshake(client, since, outdated, None)
+        let client = connect_selected(read_failure)?;
+        Self::supported(&client, since, outdated)?;
+        Ok(Self::made(client, None))
+    }
+
+    /// A connection to a daemon of any protocol, kept from an earlier read
+    /// where there is one, and for a later one once dropped.
+    pub fn open_kept() -> Result<Self, ReadFailure> {
+        Ok(Self {
+            reader: kept::Reader::open(kept_connections(), || connect_selected(read_failure))?,
+            deadline: None,
+        })
     }
 
     /// Reads from the selected daemon within one I/O budget, including the
@@ -2952,33 +3000,50 @@ impl ReadConnection {
         outdated: impl FnOnce(Option<&str>) -> String,
         deadline: std::time::Instant,
     ) -> Result<Self, ReadFailure> {
-        let client = connect_read_socket_until(socket, deadline).map_err(read_failure)?;
-        let mut read = Self::after_handshake(client, since, outdated, Some(deadline))?;
-        read.client
+        let mut client = connect_read_socket_until(socket, deadline).map_err(read_failure)?;
+        Self::supported(&client, since, outdated)?;
+        client
             .authenticate_for_device_read(authority, deadline)
             .map_err(read_failure)?;
-        Ok(read)
+        Ok(Self::made(client, Some(deadline)))
     }
 
-    fn after_handshake(
-        client: crate::control::ControlClient,
+    /// On a connection made for these reads, closed after them.
+    fn made(client: crate::control::ControlClient, deadline: Option<std::time::Instant>) -> Self {
+        Self {
+            reader: kept::Reader::new(client),
+            deadline,
+        }
+    }
+
+    fn supported(
+        client: &crate::control::ControlClient,
         since: u16,
         outdated: impl FnOnce(Option<&str>) -> String,
-        deadline: Option<std::time::Instant>,
-    ) -> Result<Self, ReadFailure> {
+    ) -> Result<(), ReadFailure> {
         if client.protocol() < since {
             let device = crate::device::selected().map(|device| device.name.as_str());
             return Err(ReadFailure::Failed(outdated(device)));
         }
-        Ok(Self { client, deadline })
+        Ok(())
     }
 
     pub fn request(&mut self, operation: Operation) -> Result<Reply, ReadFailure> {
-        match self.deadline {
-            Some(deadline) => self.client.device_read_until(operation, deadline),
-            None => self.client.device_operation(operation),
-        }
-        .map_err(read_failure)
+        let protocol = self.protocol();
+        self.reader.request(
+            operation,
+            self.deadline,
+            // Only a kept connection is ever replaced, before its first answer.
+            || {
+                let client = connect_selected(read_failure)?;
+                // The caller asks in the form the first one's daemon reads.
+                if client.protocol() != protocol {
+                    return Err(read_failure(crate::control::ControlError::ConnectionClosed));
+                }
+                Ok(client)
+            },
+            read_failure,
+        )
     }
 
     /// [`Self::open`] for reads the caller may stop wanting; see
@@ -2989,16 +3054,14 @@ impl ReadConnection {
         cancel: &'token crate::process::CancellationToken,
     ) -> Result<(Self, crate::process::CancellationWaker<'token>), ReadFailure> {
         let (client, hang_up) = connect_unless(cancel, read_failure)?;
-        Ok((
-            Self::after_handshake(client, since, outdated, None)?,
-            hang_up,
-        ))
+        Self::supported(&client, since, outdated)?;
+        Ok((Self::made(client, None), hang_up))
     }
 
     /// The protocol of the daemon answering, for a reader that asks an
     /// older one in the form it understands.
     pub fn protocol(&self) -> u16 {
-        self.client.protocol()
+        self.reader.protocol()
     }
 }
 
@@ -3057,22 +3120,27 @@ pub fn request_since(
     since: u16,
     outdated: impl FnOnce(Option<&str>) -> String,
 ) -> Result<Reply, Unanswered> {
-    let mut client = connect_described(
-        crate::agent_execution::Authority::from_environment(),
-        crate::control::daemon_autostart_disabled(),
-        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
-        ready_client,
-        reader_message,
-    )
-    .map_err(Unanswered::Unreached)?;
-    if client.protocol() < since {
+    let connect = || connect_selected(reader_message).map_err(Unanswered::Unreached);
+    let mut reader = kept::Reader::open(kept_for(&operation), connect)?;
+    if reader.protocol() < since {
         return Err(Unanswered::Outdated(outdated(
             crate::device::selected().map(|device| device.name.as_str()),
         )));
     }
-    client
-        .device_operation(operation)
-        .map_err(|error| match error {
+    reader.request(
+        operation,
+        None,
+        || {
+            let client = connect()?;
+            // An older daemon took the first one's place.
+            if client.protocol() < since {
+                return Err(Unanswered::Unreached(reader_message(
+                    crate::control::ControlError::ConnectionClosed,
+                )));
+            }
+            Ok(client)
+        },
+        |error| match error {
             // What the operation itself returned: the daemon answers every
             // failure of a device operation it carried out so.
             crate::control::ControlError::Remote {
@@ -3081,22 +3149,15 @@ pub fn request_since(
                 ..
             } => Unanswered::Refused(message),
             error => Unanswered::Unreached(reader_message(error)),
-        })
+        },
+    )
 }
 
 /// [`request`] for a caller that leaves its state as it was, and says so,
 /// when the daemon was too busy to admit the operation.
 #[cfg(feature = "ui")]
 pub fn request_unless_busy(operation: Operation) -> Result<Reply, crate::control::RequestError> {
-    let authority = crate::agent_execution::Authority::from_environment();
-    request_described(
-        operation,
-        authority,
-        crate::control::daemon_autostart_disabled(),
-        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
-        ready_client,
-        crate::control::RequestError::from,
-    )
+    request_selected(operation, crate::control::RequestError::from)
 }
 
 /// A User connection to the daemon, started if need be, on the connection
@@ -3155,6 +3216,7 @@ fn reader_message(error: crate::control::ControlError) -> String {
     }
 }
 
+#[cfg(any(test, not(feature = "ui")))]
 fn request_as(
     operation: Operation,
     authority: crate::agent_execution::Authority,
@@ -3309,7 +3371,7 @@ fn refusable(error: crate::control::ControlError) -> Failure {
 #[cfg(test)]
 mod no_start_entry_tests;
 #[cfg(test)]
-mod request_tests;
+pub(crate) mod request_tests;
 
 #[cfg(any(feature = "ui", feature = "host"))]
 #[derive(Debug, Clone, Serialize, Deserialize)]

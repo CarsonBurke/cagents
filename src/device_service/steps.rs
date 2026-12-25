@@ -110,11 +110,5 @@ impl Steps {
 pub(super) fn connect<E: From<String>>(
     describe: impl FnMut(ControlError) -> E,
 ) -> Result<ControlClient, E> {
-    super::connect_described(
-        crate::agent_execution::Authority::from_environment(),
-        crate::control::daemon_autostart_disabled(),
-        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
-        super::ready_client,
-        describe,
-    )
+    super::connect_selected(describe)
 }
