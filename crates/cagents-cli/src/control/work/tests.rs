@@ -758,10 +758,13 @@ fn a_listing_says_which_problems_went_back_or_need_the_user() {
     let selected = board_json(&board, &Scope::All, &told, &["sent_back".into()], NOW);
     assert_eq!(selected["cards"][1], json!({ "sent_back": null }));
     // Named without `holder`, it is asked for all the same.
-    assert!(tells_of_holders(&["sent_back".into()]));
-    assert!(tells_of_holders(&["card".into(), "holder".into()]));
-    assert!(tells_of_holders(&[]));
-    assert!(!tells_of_holders(&["card".into()]));
+    assert!(selects_holders(&["sent_back".into()]));
+    assert!(selects_holders(&["card".into(), "holder".into()]));
+    assert!(!selects_holders(&["card".into()]));
+    // `--fields` takes every name a card reports.
+    for field in json["cards"][0].as_object().unwrap().keys() {
+        assert!(FIELDS.contains(&field.as_str()), "{field}");
+    }
 }
 
 /// The listing's own options carry into its hints: the device, the
@@ -976,12 +979,22 @@ fn a_removal_says_where_its_snapshot_can_be_restored() {
         deleted_branch: None,
         branch_error: None,
     };
-    let restore = format!(
-        "Removed /repo/.worktrees/login\n\
-         Unsaved work is in {SNAPSHOT}; bring the worktree back with `{} work restore 1`",
-        super::super::format::program()
-    );
-    assert_eq!(removed_human(&removed("/repo/.git")), restore);
+    let unsaved = Verdict::Unsaved {
+        uncommitted: true,
+        unreachable: false,
+        beyond_snapshot: false,
+    };
+    for (verdict, held) in [
+        (unsaved, "Unsaved work is"),
+        (Verdict::Landed, "Commits it had moved away from are"),
+    ] {
+        let restore = format!(
+            "Removed /repo/.worktrees/login\n\
+             {held} in {SNAPSHOT}; bring the worktree back with `{} work restore 1`",
+            super::super::format::program()
+        );
+        assert_eq!(removed_human(&removed("/repo/.git"), &verdict), restore);
+    }
 }
 
 #[test]

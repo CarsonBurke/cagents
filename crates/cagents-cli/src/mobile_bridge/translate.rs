@@ -435,9 +435,14 @@ fn plan(snapshot: &chat::Snapshot) -> Vec<api::PlanStep> {
 }
 
 /// A conversation's failure as the phone says it. A phone can't sign in to an
-/// account, so a rejected Claude login names where to, in place of the
-/// provider's terminal commands.
+/// account, so a rejected Claude or Codex login names where to, in place of
+/// the provider's own instructions.
 fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
+    if provider == Provider::Codex && chat::requires_sign_in(provider, message) {
+        return Cow::Borrowed(
+            "Codex sign-in is no longer valid. Sign in to the account on your computer to continue.",
+        );
+    }
     if provider == Provider::Codex {
         return Cow::Borrowed(codex_words(message));
     }

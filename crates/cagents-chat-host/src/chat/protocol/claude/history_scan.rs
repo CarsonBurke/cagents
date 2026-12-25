@@ -469,6 +469,7 @@ mod tests {
             agent_addresses,
             agent_labels,
             agent_status,
+            failed_launches,
             latest_prompt,
             latest_turn,
             opening_title,

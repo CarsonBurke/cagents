@@ -43,6 +43,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -1413,11 +1414,7 @@ pub(in crate::host) fn waits_for_usage_until(
         tracing::warn!(%lineage, %error, "cannot read whether a conversation waits for usage");
         None
     })?;
-    let at_most = if wait.automation.is_none() && wait.until_ms().is_none() {
-        after(wait.stopped_ms, OVERDUE)
-    } else {
-        overdue_after(&wait).unwrap_or(u64::MAX)
-    };
+    let at_most = held_for_until(&wait);
     (goes_on_with_usage(&wait, now) && now <= at_most).then_some(at_most)
 }
 
@@ -1485,6 +1482,33 @@ pub(in crate::host::agent_execution) fn chats_out_of_usage(
         tracing::warn!(%error, "cannot read which conversations wait for usage");
         BTreeMap::new()
     })
+}
+
+/// Until when other work waits at most for `wait` to be over.
+fn held_for_until(wait: &LimitWait) -> u64 {
+    if wait.automation.is_none() && wait.until_ms().is_none() {
+        after(wait.stopped_ms, OVERDUE)
+    } else {
+        overdue_after(wait).unwrap_or(u64::MAX)
+    }
+}
+
+/// The folders of the stopped conversations that go on by themselves, whether
+/// or not they have a process now, so that no other agent is started there in
+/// the meantime. Like a message, that waits no longer than a day where nobody
+/// knows when usage is back.
+pub(in crate::host) fn folders_waited_in(
+    registry: &Registry,
+    now: u64,
+) -> Result<Vec<PathBuf>, String> {
+    Ok(registry
+        .limit_waits()?
+        .into_iter()
+        .filter(|wait| {
+            wait.phase == WaitPhase::Waiting && !overdue(wait, now) && now <= held_for_until(wait)
+        })
+        .map(|wait| wait.session.launch.recipe.working_directory)
+        .collect())
 }
 
 /// The person interrupted `chat`, so it doesn't go on by itself. An agent's

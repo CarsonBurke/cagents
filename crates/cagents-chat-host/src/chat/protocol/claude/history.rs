@@ -348,7 +348,8 @@ impl History {
         let mut reader = std::io::BufReader::new((&mut file).take(end - before));
         let mut nodes = HashMap::<String, HistoryNode>::new();
         let mut parents = std::collections::HashSet::new();
-        let mut message_offsets = HashMap::<String, usize>::new();
+        // Where each message began, and how many blocks of it were read.
+        let mut message_offsets = HashMap::<String, (u64, usize)>::new();
         let mut first_message = None;
         let mut retracted = std::collections::HashSet::<String>::new();
         let mut queued_sources = HashMap::<String, String>::new();
@@ -594,13 +595,17 @@ impl History {
                 first_message = value["message"]["id"].as_str().map(str::to_owned);
             }
             let message_id = value["message"]["id"].as_str().unwrap_or(uuid);
-            let base = nodes
-                .get(uuid)
-                .map(|node| node.range.2)
-                .unwrap_or_else(|| *message_offsets.get(message_id).unwrap_or(&0));
+            let (message_start, read) = message_offsets
+                .get(message_id)
+                .copied()
+                .unwrap_or((record_offset, 0));
+            let base = nodes.get(uuid).map_or(read, |node| node.range.2);
             message_offsets.insert(
                 message_id.into(),
-                base + value["message"]["content"].as_array().map_or(1, Vec::len),
+                (
+                    message_start,
+                    base + value["message"]["content"].as_array().map_or(1, Vec::len),
+                ),
             );
             let range = (record_offset, count as u64, base);
             let order = record_offset as usize;
@@ -707,6 +712,7 @@ impl History {
                     asks,
                     tool_result_carrier,
                     range,
+                    message_start,
                     order,
                     tool_refs,
                     agents,
@@ -960,7 +966,7 @@ impl History {
                 message: record
                     .message_id
                     .as_ref()
-                    .and_then(|id| Some((id.clone(), *message_offsets.get(id)?))),
+                    .and_then(|id| Some((id.clone(), message_offsets.get(id)?.1))),
                 visible,
                 shown: false,
                 retry_at: None,
@@ -1082,16 +1088,18 @@ impl History {
             index_stop_markers(stops, &nodes, &chain, &provider_stops, &refused_results);
         let stopped_tools =
             index_stopped_tools(&nodes, &stop_markers, &provider_stops, &result_calls);
-        let active_offsets: HashSet<u64> = seen
+        // Of the calls made together, only some lead to the newest record, and
+        // so do only some of their results. All are the branch's.
+        let active_messages: HashSet<u64> = seen
             .iter()
             .filter_map(|uuid| nodes.get(*uuid))
-            .filter(|node| node.visible && node.top_level)
-            .map(|node| node.range.0)
+            .filter(|node| node.assistant)
+            .map(|node| node.message_start)
             .collect();
         let mut plan_call_sites = HashSet::new();
         for (uuid, blocks) in node_plan_calls {
-            if seen.contains(uuid.as_str())
-                && let Some(node) = nodes.get(&uuid)
+            if let Some(node) = nodes.get(&uuid)
+                && active_messages.contains(&node.message_start)
                 && node.visible
                 && node.top_level
             {
@@ -1103,11 +1111,9 @@ impl History {
         let mut plan_result_records = HashSet::new();
         if !plan_call_sites.is_empty() {
             for (&result_offset, deps) in &result_calls {
-                if active_offsets.contains(&result_offset)
-                    && deps.iter().any(|&(_, (call_offset, _, _, call_block))| {
-                        plan_call_sites.contains(&(call_offset, call_block))
-                    })
-                {
+                if deps.iter().any(|&(_, (call_offset, _, _, call_block))| {
+                    plan_call_sites.contains(&(call_offset, call_block))
+                }) {
                     plan_result_records.insert(result_offset);
                 }
             }
@@ -1129,6 +1135,7 @@ impl History {
             agent_addresses: HashMap::new(),
             agent_labels: HashMap::new(),
             agent_status: HashMap::new(),
+            failed_launches: HashMap::new(),
             latest_prompt,
             latest_turn,
             opening_title: None,
@@ -1385,10 +1392,7 @@ impl History {
                 .and_then(|dir| {
                     self.agent_ids
                         .get(tool)
-                        .filter(|agent| {
-                            !agent.is_empty()
-                                && agent.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                        })
+                        .filter(|agent| names_a_sidecar(agent))
                         .and_then(|agent| {
                             sidecar_meta(&dir.join(format!("agent-{agent}.meta.json")))
                         })
@@ -1400,6 +1404,90 @@ impl History {
                 ToolStatus::Ended
             };
         }
+    }
+    /// The Agent calls Claude Code refused, whose agents never ran.
+    ///
+    /// Claude Code writes a file for each agent it starts, naming the call,
+    /// so where those files are whole a failed call none of them names
+    /// started nothing. Where they are gone, only the refusal's own words
+    /// tell it from an agent that ran and failed. A stop has no such words,
+    /// but a conversation that never had such a file started no agent.
+    pub(super) fn refused_launches(&self) -> HashSet<String> {
+        if self.failed_launches.is_empty() {
+            return HashSet::new();
+        }
+        let (named, files) = self.sidecar_calls();
+        self.failed_launches
+            .iter()
+            .filter(|(tool, failed)| {
+                let raw = self.agent_raw_tools.get(*tool).unwrap_or(tool);
+                !named.contains(raw)
+                    && match failed {
+                        FailedLaunch::Refused => true,
+                        FailedLaunch::Unclear => files == AgentFiles::Whole,
+                        FailedLaunch::Stopped => files != AgentFiles::Partial,
+                    }
+            })
+            .map(|(tool, _)| tool.clone())
+            .collect()
+    }
+    /// The Agent calls this conversation's sidecar files name, and how much
+    /// those files can be relied on to name every agent that ran.
+    fn sidecar_calls(&self) -> (HashSet<String>, AgentFiles) {
+        let mut calls = HashSet::new();
+        if self.agent_addresses.is_empty()
+            && self.subagent_dir.as_ref().is_some_and(|dir| {
+                std::fs::symlink_metadata(dir)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            })
+        {
+            return (calls, AgentFiles::Never);
+        }
+        // As [`Self::subagent_frames`], never through a link.
+        let entries = self
+            .subagent_dir
+            .as_ref()
+            .filter(|dir| {
+                std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_dir())
+            })
+            .and_then(|dir| std::fs::read_dir(dir).ok());
+        let Some(entries) = entries else {
+            return (calls, AgentFiles::Partial);
+        };
+        let mut agents = HashSet::new();
+        let mut whole = true;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                whole = false;
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(agent) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("agent-")?.strip_suffix(".meta.json"))
+            else {
+                continue;
+            };
+            let meta = sidecar_meta(&entry.path());
+            match meta.as_ref().and_then(|meta| meta["toolUseId"].as_str()) {
+                Some(call) => {
+                    calls.insert(call.to_owned());
+                    agents.insert(agent.to_owned());
+                }
+                None => whole = false,
+            }
+        }
+        whole &= !agents.is_empty()
+            && self
+                .agent_addresses
+                .values()
+                .all(|agent| agents.contains(agent));
+        let files = if whole {
+            AgentFiles::Whole
+        } else {
+            AgentFiles::Partial
+        };
+        (calls, files)
     }
     /// Load only children linked by a tool-use ID in this exact parent session.
     /// A bounded tail keeps reopening a long-running session cheap.
@@ -1460,7 +1548,7 @@ impl History {
                 continue;
             };
             let agent_id = stem.strip_prefix("agent-").unwrap_or("");
-            if agent_id.is_empty() || !agent_id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            if !names_a_sidecar(agent_id) {
                 continue;
             }
             let Some(meta) = sidecar_meta(&meta_path) else {

@@ -3967,7 +3967,7 @@ fn a_chosen_loose_match_stays_chosen_when_a_chat_with_the_word_arrives() {
     assert_eq!(app.resume_ui.counts, [0, 1, 1]);
 
     arrives(&mut app, row(here, "Open a prt file", 4));
-    assert_eq!(listed(&app), ["Open a prt file", "Part of the plan"]);
+    assert_eq!(listed(&app), ["Part of the plan", "Open a prt file"]);
     assert_eq!(chosen(&app), "Part of the plan");
     assert_eq!(app.resume_ui.counts, [0, 2, 2]);
 
@@ -4019,6 +4019,8 @@ fn hears(app: &mut Cagents, heard: Vec<Heard>, reading: bool) {
         failed: false,
     };
     let question = app.resume_ui.listening.question();
+    // As if the list had been looked at since the last answer.
+    app.resume_ui.top = None;
     let _ = app.update_resume(Action::Heard(question, Ok(messages)));
 }
 
@@ -4070,6 +4072,122 @@ fn a_chat_is_found_by_what_was_said_in_the_middle_of_it() {
     assert!(listed(&app).is_empty());
     let _ = app.update_resume(Action::Query(String::new()));
     assert_eq!(listed(&app), ["Sweep warnings", "Port a rewrite"]);
+}
+
+/// A chat opens at the words that were said in it. Its title and place are
+/// not in its messages, so their words would find nothing there.
+#[test]
+fn a_chat_is_opened_at_the_words_said_in_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Port a rewrite"]);
+    let words = |app: &Cagents| {
+        let search = Search::of(&app.resume_ui)?;
+        search.words_said(&app.resume_ui.rows[0])
+    };
+    assert_eq!(words(&app), None);
+    let line = "The marmalade clause fails";
+    let (first, last) = ("Here the marmalade is missing", "and a clause is left over");
+    for (query, lines, together, opens_at) in [
+        (
+            "Marmalade  clause",
+            vec![line],
+            true,
+            Some("Marmalade clause"),
+        ),
+        (
+            "clause marmalade",
+            vec![line],
+            true,
+            Some("clause marmalade"),
+        ),
+        // Lines of one long message, then of two messages.
+        (
+            "marmalade clause",
+            vec![first, last],
+            true,
+            Some("marmalade clause"),
+        ),
+        (
+            "marmalade left",
+            vec![first, last],
+            false,
+            Some("marmalade"),
+        ),
+        ("port marmalade", vec![line], false, Some("marmalade")),
+        ("port rewrite", vec![line], false, None),
+        ("claude", vec![line], false, None),
+    ] {
+        let _ = app.update_resume(Action::Query(query.into()));
+        let mut told = said_in(&app, "Port a rewrite", 0, "");
+        told.whole = false;
+        told.together = together;
+        told.passages = lines
+            .iter()
+            .map(|&text| Passage {
+                by_reader: false,
+                text: text.into(),
+            })
+            .collect();
+        hears(&mut app, vec![told], false);
+        assert_eq!(words(&app).as_deref(), opens_at, "{query} in {lines:?}");
+    }
+}
+
+/// The picked chat goes to those words once it shows its messages, and only
+/// the once. Opening the picker again gives that up.
+#[test]
+fn a_picked_chat_goes_to_what_it_was_found_by_once_it_shows() {
+    use super::super::chat_ui::tests::live_chat_in;
+    use super::super::chat_ui::{found_for_test, show_chat_snapshot_for_test};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let mut entry = saved(directory.path());
+    let conversation = entry.session.launch.session_id.clone().unwrap();
+    let card = live_chat_in(
+        &mut app,
+        Provider::Claude,
+        directory.path(),
+        Some(&conversation),
+    );
+    let CardKind::Chat(session) = &app.card_state(card).unwrap().kind else {
+        panic!("the chat is open");
+    };
+    entry.session = session.clone();
+    let title = entry.title.clone();
+    app.resume_ui.open = true;
+    list(&mut app, 0, vec![entry]);
+    let _ = app.update_resume(Action::Query("marmalade".into()));
+    let told = said_in(&app, &title, 1, "The marmalade clause fails");
+    hears(&mut app, vec![told], false);
+    drop(app.update_resume(Action::Submit));
+    assert!(!app.resume_ui.open);
+
+    // It has nothing to look through yet.
+    drop(app.arrive_from_resume());
+    assert_eq!(found_for_test(&app, card), None);
+    assert!(app.resume_ui.destination.is_some());
+
+    let shown = |text: &str| chat::Snapshot {
+        ready: true,
+        session_id: Some(conversation.clone()),
+        items: vec![Arc::new(chat::Item {
+            id: "said".into(),
+            role: chat::Role::Assistant,
+            content: chat::ItemContent::Text {
+                text: text.into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+            at: None,
+            started_at: None,
+        })],
+        ..chat::Snapshot::default()
+    };
+    show_chat_snapshot_for_test(&mut app, card, shown("The marmalade clause fails"));
+    drop(app.arrive_from_resume());
+    assert_eq!(found_for_test(&app, card), Some("marmalade"));
+    assert!(app.resume_ui.destination.is_none());
 }
 
 /// More is found while the daemon still reads, but the chat the reader has
@@ -4144,6 +4262,65 @@ fn an_answer_ranks_the_chats_around_the_one_highlighted() {
     hears(&mut app, vec![late], false);
     assert_eq!(listed(&app), [titles[1], titles[2], titles[0]]);
     assert_eq!(chosen(&app), titles[1]);
+
+    // Nor does a better match move it that is read, or listed by an agent,
+    // after that.
+    let selected = app.resume_ui.selection_to_keep();
+    let found = found(directory.path(), "Claude's settings", 200);
+    let row = Row::found(found, Provider::Claude, String::new(), "project".into());
+    app.resume_ui.rows.push(row);
+    app.resume_rows_changed(selected);
+    assert_eq!(
+        listed(&app),
+        [titles[1], "Claude's settings", titles[2], titles[0]]
+    );
+    assert_eq!(chosen(&app), titles[1]);
+}
+
+/// Transcripts are read, and agents list their chats, on their own time. Once
+/// the reader can have looked at the list, a better match among those comes
+/// after the row they see highlighted, though they chose none.
+#[test]
+fn a_chat_read_later_leaves_the_highlighted_one_on_top() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Port a rewrite"]);
+    app.resume_ui.seeds = Arc::from([saved(directory.path()).session]);
+    app.resume_ui.seed_accounts = vec![String::new()];
+    let generation = app.resume_ui.generation;
+    let read = |app: &mut Cagents, title: &str, at| {
+        let _ = app.update_resume(Action::Indexed(
+            generation,
+            Progress::Found {
+                conversations: vec![found(directory.path(), title, at)],
+                titles: Vec::new(),
+                matched: Vec::new(),
+                read: 1,
+            },
+        ));
+    };
+    for query in ["claude", "c"] {
+        let _ = app.update_resume(Action::Query(query.into()));
+        assert!(app.resume_ui.listening.typed.is_some());
+    }
+    let _ = app.update_resume(Action::Query("claude".into()));
+    // At once, however slow the test runs.
+    app.resume_ui.listening.typed = Some(Instant::now() + std::time::Duration::from_secs(60));
+    read(&mut app, "Claude's settings", 200);
+    assert_eq!(listed(&app), ["Claude's settings", "Port a rewrite"]);
+
+    // One just listed has not been looked at, whenever they typed.
+    app.resume_ui.listening.typed = None;
+    app.resume_ui.top.as_mut().unwrap().1 = Instant::now() + std::time::Duration::from_secs(60);
+    read(&mut app, "Claude", 300);
+    assert_eq!(listed(&app)[0], "Claude");
+
+    app.resume_ui.top = None;
+    read(&mut app, "Claude 5", 400);
+    assert_eq!(
+        listed(&app),
+        ["Claude", "Claude 5", "Claude's settings", "Port a rewrite"]
+    );
+    assert_eq!(app.resume_ui.selected_row().unwrap().title, "Claude");
 }
 
 /// What was found stays listed while the daemon can't be asked.

@@ -258,6 +258,7 @@ mod thumbnails;
 mod tool_text;
 mod turn;
 mod unanswered;
+pub(super) use request_keys::SECOND_PRESS;
 pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
@@ -790,6 +791,9 @@ struct CapacityRoute {
     revision: u64,
     launch: chat::Launch,
     settings: SendSettings,
+    /// The skills the draft offered, which the chosen account's were
+    /// compared with.
+    skills: Vec<chat::Skill>,
     cancel: RouteCancel,
 }
 
@@ -4767,10 +4771,9 @@ pub(super) struct Runtime {
     /// The card whose answers have the keyboard, and which of them, as it
     /// last said.
     keyboard_card: Option<(u64, request_keys::CardFocus)>,
-    /// Until when the composer ignores Enter and Escape: see
-    /// [`request_keys::SECOND_PRESS`]. With the count of the pointer's presses
-    /// then, as the next press ends it sooner.
-    composer_rests: std::cell::Cell<Option<(Instant, u64)>>,
+    /// The keys that do nothing pressed again, and until when: see
+    /// [`request_keys::SECOND_PRESS`].
+    composer_rests: std::cell::Cell<Option<request_keys::KeyRest>>,
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,
@@ -5507,4 +5510,12 @@ thread_local! { static REPORT_COLLAPSE_VISITS: std::cell::Cell<usize> = const { 
 #[cfg(test)]
 pub(super) fn report_collapse_visits() -> usize {
     REPORT_COLLAPSE_VISITS.with(std::cell::Cell::get)
+}
+#[cfg(test)]
+thread_local! { static TRANSCRIPT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// How many times chats on this thread passed over their whole transcript to
+/// prepare its messages.
+#[cfg(test)]
+fn transcript_passes() -> usize {
+    TRANSCRIPT_PASSES.with(std::cell::Cell::get)
 }
