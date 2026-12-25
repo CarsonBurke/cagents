@@ -292,6 +292,7 @@ fn a_schedule_that_cannot_be_saved_is_kept_and_saved_later() {
         show_refused: HashMap::new(),
         lineages: HashMap::new(),
         firing: HashMap::new(),
+        loops: HashMap::new(),
         held: HashMap::new(),
         exited: HashMap::new(),
         had_network: false,
