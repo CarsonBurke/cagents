@@ -852,10 +852,16 @@ impl Editor {
             // about the one there now.
             Err(ReplaceRefusal::Changed) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
+                // The chooser takes a link that leads nowhere for a new name.
+                let why = if path.is_symlink() && !path.exists() {
+                    "is a link to a file that doesn't exist"
+                } else {
+                    "changed after you chose it"
+                };
                 self.set_notice(
                     NoticeSource::SaveAs,
                     Some(format!(
-                        "\u{201c}{name}\u{201d} changed after you chose it, so nothing was saved. Choose again where to save."
+                        "\u{201c}{name}\u{201d} {why}, so nothing was saved. Choose again where to save."
                     )),
                 );
                 let deleted = self.tab(id).is_some_and(|tab| tab.deleted);

@@ -544,7 +544,7 @@ pub(crate) fn read_file_at(
 pub(crate) const BYTE_ORDER_MARK: &str = "\u{feff}";
 
 /// `text`, read from a file, as an editor shows it.
-pub(crate) fn without_byte_order_mark(text: &str) -> &str {
+pub fn without_byte_order_mark(text: &str) -> &str {
     text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text)
 }
 

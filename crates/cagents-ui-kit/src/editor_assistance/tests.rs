@@ -932,3 +932,138 @@ async fn a_fix_that_reaches_a_file_the_server_has_not_read_lands_in_the_right_pl
     assert_eq!(handle.entries("textDocument/didOpen").len(), 3);
     manager.shutdown();
 }
+
+/// The other file begins with a byte order mark, which its pane and so the
+/// server leave out: the rename finds the name in its first line, and the file
+/// keeps the mark.
+#[tokio::test]
+async fn a_rename_reaches_an_open_file_with_a_byte_order_mark() {
+    use crate::lsp::test_support::{
+        handle_of, incremental_capabilities, install_fake, next_matching, rust_language,
+        rust_manager, workspace,
+    };
+    use crate::model::RepositoryView;
+    use crate::repository_widget::test_support::{finish, isolated_test};
+    use serde_json::json;
+    if isolated_test(
+        "editor_assistance::tests::a_rename_reaches_an_open_file_with_a_byte_order_mark",
+    ) {
+        return;
+    }
+    let (_guard, worktree, file) = workspace();
+    let other = worktree.join("other.rs");
+    std::fs::write(&other, "\u{feff}main();\n").unwrap();
+    let card = CardId::new();
+    let mut runtimes = Vec::new();
+    for name in ["main.rs", "other.rs"] {
+        let mut runtime = RepositoryRuntime::new_directory(RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: worktree.clone(),
+            worktree: worktree.clone(),
+            selected_file: Some(name.into()),
+            reveal: None,
+        });
+        let task = runtime.update(RepositoryAction::OpenFile {
+            card,
+            path: name.into(),
+        });
+        drop(finish(&mut runtime, task).await);
+        runtimes.push(runtime);
+    }
+    let beside = runtimes.pop().unwrap();
+    let mut runtime = runtimes.pop().unwrap();
+    assert!(runtime.configure_save_recovery(Default::default(), vec![worktree.clone()]));
+    drop(runtime.take_lsp_intents());
+
+    let uri = |path: &std::path::Path| url::Url::from_file_path(path).unwrap().to_string();
+    let edit = |start: u32, end: u32| {
+        json!([{
+            "range": {
+                "start": { "line": 0, "character": start },
+                "end": { "line": 0, "character": end },
+            },
+            "newText": "start",
+        }])
+    };
+    let everywhere = json!({ "changes": {
+        uri(&file).as_str(): edit(3, 7),
+        uri(&other).as_str(): edit(0, 4),
+    } });
+    let mut manager = rust_manager();
+    let slot = install_fake(&mut manager, incremental_capabilities(), move |incoming| {
+        if incoming.method != "textDocument/rename" {
+            return Vec::new();
+        }
+        vec![json!({ "jsonrpc": "2.0", "id": incoming.id, "result": everywhere.clone() })]
+    });
+    let events = manager.events();
+    let doc = LspDocumentId(1);
+    let text = runtime.editor_text().unwrap();
+    manager.open_for_test(doc, &file, &worktree, rust_language(), 1, &text);
+    let handle = handle_of(&slot).await;
+    next_matching(&events, |event| match event {
+        LspEvent::Status { status, .. } if status.is_ready() => Some(()),
+        _ => None,
+    })
+    .await;
+    let text = beside.editor_text().unwrap();
+    manager.open_for_test(
+        LspDocumentId(2),
+        &other,
+        &worktree,
+        rust_language(),
+        1,
+        &text,
+    );
+    drop(handle.wait_for_count("textDocument/didOpen", 2).await);
+    let mut attachment = AttachmentState {
+        document: Some(doc),
+        ..Default::default()
+    };
+    let policy = RuntimeEventPolicy {
+        clear_diagnostics_on_desync: false,
+    };
+
+    for action in [
+        RefactorAction::StartRename(Some(LspPosition::new(0, 4))),
+        RefactorAction::RenameInput("start".into()),
+        RefactorAction::Rename,
+    ] {
+        drop(attachment.refactor(card, &mut manager, &mut runtime, action, Vec::new()));
+    }
+    // Once as it is asked for, and again once the server was shown the files.
+    for _ in 0..2 {
+        let event = next_matching(&events, |event| match event {
+            LspEvent::WorkspaceEdit { .. } | LspEvent::RequestFailed { .. } => Some(event.clone()),
+            _ => None,
+        })
+        .await;
+        match attachment.apply_runtime_event(card, &mut manager, event, policy, Some(&mut runtime))
+        {
+            RuntimeEventOutcome::WorkspaceEdit { edit, purpose } => {
+                let task = runtime.apply_workspace_edit(card, edit, purpose, Vec::new());
+                drop(finish(&mut runtime, task).await);
+            }
+            outcome => panic!("{outcome:?}"),
+        }
+        for intent in runtime.take_lsp_intents() {
+            if let LspIntent::ConfirmRefactor { purpose, files } = intent {
+                attachment.confirm_refactor(&mut manager, &mut runtime, purpose, &files);
+            }
+        }
+    }
+    let read = |path| std::fs::read_to_string(path).unwrap();
+    assert_eq!(read(&other), "\u{feff}start();\n");
+    assert_eq!(read(&file), "fn start() {}\n");
+
+    let task = attachment.refactor(
+        card,
+        &mut manager,
+        &mut runtime,
+        RefactorAction::Undo,
+        Vec::new(),
+    );
+    drop(finish(&mut runtime, task).await);
+    assert_eq!(read(&other), "\u{feff}main();\n");
+    manager.shutdown();
+}
