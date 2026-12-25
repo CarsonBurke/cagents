@@ -2745,6 +2745,33 @@ pub(super) fn try_out(path: &std::path::Path) -> Result<(), String> {
         .map(drop)
 }
 
+/// Writes to the copy at `path` as the broker does.
+pub(super) fn try_writing(path: &std::path::Path) -> Result<(), String> {
+    let mut journal = Journal::open(path).map_err(|error| error.to_string())?;
+    let sessions = [TerminalId::new(), TerminalId::new()];
+    // The second takes the place of the first.
+    for key in ["try-out:1", "try-out:2"] {
+        for session in sessions {
+            let event = Event::session(
+                session,
+                crate::agent::Provider::Claude,
+                "/try-out".into(),
+                crate::notifications::Evidence {
+                    key: key.into(),
+                    kind: Kind::Succeeded,
+                },
+            );
+            let notice = journal
+                .record(event, false)?
+                .ok_or("a notification isn't recorded")?;
+            journal.delivered(notice.id)?;
+        }
+    }
+    sessions
+        .into_iter()
+        .try_for_each(|session| journal.retire(Target::Session(session)))
+}
+
 fn journal_path() -> Option<PathBuf> {
     crate::instance::project_dirs().map(|dirs| dirs.data_dir().join(FILE_NAME))
 }

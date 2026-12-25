@@ -1057,6 +1057,58 @@ pub(super) fn try_out(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Writes to the copy at `path` as the board does.
+pub(super) fn try_writing(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    let repositories = ["/try-out/1", "/try-out/2"].map(PathBuf::from);
+    let [first, second] = &repositories;
+    let pins = [
+        (first, "branch:1"),
+        (first, "branch:2"),
+        (second, "branch:1"),
+    ];
+    let tickets = ["try-out:1", "try-out:2"];
+    for (at, column) in [(1, Column::InReview), (2, Column::Stale)] {
+        for (repository, item) in pins {
+            store.set_pin(repository, item, Some(column))?;
+        }
+        let ticket = store::Ticket {
+            identifier: "TRY-1".into(),
+            title: format!("Try-out {at}"),
+            url: "https://linear.app".into(),
+        };
+        for reference in tickets {
+            store.save_ticket(reference, &ticket)?;
+        }
+        for repository in &repositories {
+            // Only its age ever deletes this one.
+            store.save_forge_snapshot(repository, at, "{}")?;
+        }
+        store.record_session_activity(&repositories.clone().map(|path| (path, at)), 0)?;
+        let (pinned, named, active) = (store.pins()?, store.tickets()?, store.session_activity()?);
+        if pins
+            .iter()
+            .any(|&(path, item)| pinned.get(&(path.clone(), item.to_owned())) != Some(&column))
+            || tickets
+                .iter()
+                .any(|&reference| named.get(reference) != Some(&ticket))
+            || repositories
+                .iter()
+                .any(|path| active.get(path) != Some(&at))
+        {
+            return Err("a change isn't kept".into());
+        }
+    }
+    for (repository, item) in pins {
+        store.set_pin(repository, item, None)?;
+    }
+    for reference in tickets {
+        store.forget_ticket(reference)?;
+    }
+    // Everything older than what was recorded above.
+    store.record_session_activity(&[], 3)
+}
+
 #[derive(Clone)]
 pub(in crate::host) struct Handle(Arc<Inner>);
 

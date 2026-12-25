@@ -18,12 +18,13 @@
 
 use crate::{
     model::OperationId,
-    persistence::StateStore,
+    persistence::{StateStore, StoreError},
     process::CancellationToken,
     repository::{
-        CreateWorktreeRequest, PrWorktreeCreationConsent, RepositoryError, RepositoryService,
-        WorktreeCreationOutcome, WorktreeLockStatus, WorktreeOperationReport,
-        WorktreeOperationState, WorktreeProgress, WorktreeProgressEvent, WorktreeProgressStage,
+        CreateWorktreeRequest, PendingOperation, PendingOperationStatus, PrWorktreeCreationConsent,
+        RepositoryError, RepositoryService, WorktreeCreationOutcome, WorktreeLockStatus,
+        WorktreeOperationReport, WorktreeOperationState, WorktreeProgress, WorktreeProgressEvent,
+        WorktreeProgressStage,
     },
     worktree_creation::{self, Issue, MAX_OPERATIONS, MAX_OPERATIONS_BYTES, Operation, Progress},
 };
@@ -49,6 +50,36 @@ pub(super) fn try_out(path: &Path) -> Result<(), String> {
         .journaled_worktree_operations()
         .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// Writes to the copy at `path` as creations do.
+pub(super) fn try_writing(path: &Path) -> Result<(), String> {
+    let boot = crate::model::current_boot_id().map_err(|error| error.to_string())?;
+    let store = StateStore::open(path, boot).map_err(|error| error.to_string())?;
+    let ids = [OperationId::new(), OperationId::new()];
+    let (started, done) = (serde_json::json!({}), serde_json::json!({"done": true}));
+    let write = || -> Result<(), StoreError> {
+        for id in ids {
+            store.begin_operation(&PendingOperation {
+                id,
+                entity_kind: "worktree_creation".into(),
+                // One lease each.
+                entity_id: id.to_string(),
+                action: "try-out".into(),
+                base_generation: 0,
+                payload: started.clone(),
+                status: PendingOperationStatus::Pending,
+                created_at_unix_ms: 1,
+                updated_at_unix_ms: 1,
+            })?;
+        }
+        for id in ids {
+            store.update_operation(id, &started, &done, PendingOperationStatus::Applied)?;
+        }
+        ids.into_iter()
+            .try_for_each(|id| store.release_worktree_creation(id))
+    };
+    write().map_err(|error| error.to_string())
 }
 
 /// Creations running at once. Each is a checkout, so more would only slow the

@@ -15,13 +15,14 @@ use std::{
 
 /// What row `id` of `table` was read as, for a list, which goes on without
 /// one that can't be read. Lists are read again and again, so each such row
-/// is logged once.
+/// is logged once. A try-out counts them.
 pub(super) fn readable<T>(
     table: &'static str,
     id: &str,
     read: Result<T, impl Display>,
 ) -> Option<T> {
     static LOGGED: Mutex<BTreeSet<(&str, String)>> = Mutex::new(BTreeSet::new());
+    crate::host::try_out::saw(table, id, read.is_ok());
     match read {
         Ok(record) => Some(record),
         Err(error) => {

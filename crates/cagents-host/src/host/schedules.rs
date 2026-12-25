@@ -59,6 +59,34 @@ pub(super) const FILE_NAME: &str = "schedules.sqlite3";
 pub(super) fn try_out(path: &Path) -> Result<(), String> {
     Store::open(path)?.load().map(drop)
 }
+
+/// Writes to the copy at `path` as conversations do.
+pub(super) fn try_writing(path: &Path) -> Result<(), String> {
+    let store = Store::open(path)?;
+    let lineages = [TerminalId::new(), TerminalId::new()].map(Lineage);
+    for paused in [false, true] {
+        let schedule = Schedule {
+            wakeup: Some(Wakeup::default()),
+            paused,
+            kept: true,
+            ..Schedule::default()
+        };
+        for lineage in lineages {
+            store.save(lineage, &schedule)?;
+        }
+        let saved = store.load()?;
+        if lineages
+            .iter()
+            .any(|lineage| saved.get(lineage) != Some(&schedule))
+        {
+            return Err("a schedule isn't kept as it was saved".into());
+        }
+    }
+    lineages
+        .into_iter()
+        .try_for_each(|lineage| store.remove(lineage))
+}
+
 /// How often it looks again with nothing due, in case a wake was missed.
 const IDLE_RECHECK: Duration = Duration::from_secs(60);
 /// How often it looks again while something due waits for its conversation,

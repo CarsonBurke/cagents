@@ -34,7 +34,7 @@ fn command() -> clap::Command {
                 .help(
                     "Say in one line of JSON whether this version can use what is saved here, \
                      tried on copies in DIR, which must be empty, then exit. The daemon that \
-                     runs goes on.",
+                     runs goes on, and the copies stay for --back.",
                 )
                 .value_parser(clap::value_parser!(std::path::PathBuf)),
         )
