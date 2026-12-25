@@ -9,7 +9,9 @@
 //! SQLite POSIX record locks stay intact), hashes it from that descriptor,
 //! and streams each part straight from it without writing a whole-file
 //! snapshot on the device. Atomic replacements leave the opened inode intact,
-//! while in-place rewrites fail cleanly instead of serving mixed bytes.
+//! while in-place rewrites fail cleanly instead of serving mixed bytes. The
+//! window waits longer for that part than for others, since a large file on a
+//! slow disk takes minutes to hash.
 //!
 //! A file of any size opens while this computer's disk has room for it and
 //! still keeps [`super::file_upload::free_reserve`] free. The window writes

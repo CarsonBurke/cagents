@@ -641,6 +641,26 @@ pub const DEVICE_OPERATION_DEADLINE: Duration = Duration::from_secs(120);
 /// goes on once it has begun, whoever waits.
 const ACCOUNT_ARCHIVE_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
+/// The same for the first part of a file, which the device sends only once it
+/// has read the whole file for its digest. A slow disk holding a video or a
+/// disk image needs far more than [`DEVICE_OPERATION_DEADLINE`], and a retry
+/// would start over. A device that is gone still ends the wait sooner: its
+/// connection closes.
+const FILE_DIGEST_DEADLINE: Duration = Duration::from_secs(30 * 60);
+
+/// How long to wait for the device to answer `operation`.
+fn device_operation_patience(operation: &crate::device_service::Operation) -> Duration {
+    use crate::account::remote::Operation as Account;
+    use crate::device_service::Operation;
+    match operation {
+        Operation::AccountLifecycle {
+            operation: Account::Archive { .. },
+        } => ACCOUNT_ARCHIVE_DEADLINE,
+        Operation::ReadFilePart(part) if part.offset == 0 => FILE_DIGEST_DEADLINE,
+        _ => DEVICE_OPERATION_DEADLINE,
+    }
+}
+
 /// What [`ControlClient::resident_terminals`] reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResidentTerminals {
@@ -3780,13 +3800,7 @@ impl ControlClient {
         &mut self,
         operation: crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, ControlError> {
-        use crate::account::remote::Operation as Account;
-        let patience = match &operation {
-            crate::device_service::Operation::AccountLifecycle {
-                operation: Account::Archive { .. },
-            } => ACCOUNT_ARCHIVE_DEADLINE,
-            _ => DEVICE_OPERATION_DEADLINE,
-        };
+        let patience = device_operation_patience(&operation);
         self.device_operation_by(
             operation,
             RequestDeadline::Request(Instant::now() + patience),
