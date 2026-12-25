@@ -1173,9 +1173,11 @@ impl Codex {
                                 .is_some_and(|early| early.terminal_observed)
                         {
                             self.held_stop = HeldStop::Dropped;
+                            self.interrupted = InterruptedTurn::Ended;
                         } else {
                             self.send_interrupt(id.to_owned(), &mut step)?;
                             self.held_stop = HeldStop::Sent;
+                            self.interrupted = InterruptedTurn::Named(id.to_owned());
                         }
                     }
                     // An active-status update may announce newer work before
@@ -2036,6 +2038,10 @@ impl Codex {
                     compaction.turn.as_deref() == Some(turn_id) && !compaction.user_input
                 });
                 if method == "turn/completed" {
+                    if matches!(&self.interrupted, InterruptedTurn::Named(turn) if turn == turn_id)
+                    {
+                        self.interrupted = InterruptedTurn::Ended;
+                    }
                     self.complete_compaction_turn(turn_id, turn, &mut step);
                 }
                 for item in turn["items"].as_array().into_iter().flatten() {
@@ -2093,6 +2099,7 @@ impl Codex {
                 }
                 if current {
                     if method == "turn/completed" {
+                        self.goals.expect_turn();
                         if self.model_turn.as_deref() == Some(turn_id) {
                             self.model_turn_settled = true;
                         }
