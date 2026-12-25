@@ -864,10 +864,7 @@ fn prompt_changes(before: &str, after: &str) -> Vec<(crate::diff_view::DiffRowKi
             DiffRowKind::Deletion => "− ",
             DiffRowKind::Context | DiffRowKind::Modification => "",
         };
-        let line = diff.inline_text(row);
-        // A line that ended in CRLF keeps half of it.
-        let line = shown.text(line.strip_suffix('\r').unwrap_or(line));
-        let line = format!("{marker}{line}");
+        let line = format!("{marker}{}", shown.text(diff.inline_text(row)));
         match runs.last_mut() {
             Some((kind, text)) if *kind == row.kind => {
                 text.push('\n');
@@ -3781,6 +3778,14 @@ mod tests {
             ]
         );
         assert_eq!(prompt_changes("Tag\\u{200b}.", "Tag\u{200b}.").len(), 2);
+        assert_eq!(
+            prompt_changes("Same.\r\nTag", "Same.\r\nTag\r"),
+            [
+                (Context, "Same.".to_owned()),
+                (Deletion, "− Tag".to_owned()),
+                (Addition, "+ Tag\\u{d}".to_owned()),
+            ]
+        );
     }
 
     /// In a narrow pane a request's text wraps, and its button still shows.
