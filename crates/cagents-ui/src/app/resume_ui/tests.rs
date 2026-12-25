@@ -4462,6 +4462,42 @@ fn a_chat_read_later_leaves_the_highlighted_one_on_top() {
     assert_eq!(app.resume_ui.selected_row().unwrap().title, "Claude");
 }
 
+/// The next process of a window reads its transcripts anew. The chat that was
+/// highlighted is so again once it is found, however long another has been on
+/// top by then.
+#[test]
+fn the_chat_highlighted_before_waits_until_it_is_found() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Claude's settings"]);
+    app.resume_ui.seeds = Arc::from([saved(directory.path()).session]);
+    app.resume_ui.seed_accounts = vec![String::new()];
+    app.resume_ui.seed_homes = vec![(Account::system(Provider::Claude), None)];
+    let generation = app.resume_ui.generation;
+    let _ = app.update_resume(Action::Query("claude".into()));
+    let highlighted = found(directory.path(), "Claude's tests", 100);
+    app.resume_ui.returning = Some(
+        serde_json::from_value(serde_json::json!({ "conversation": highlighted.id() })).unwrap(),
+    );
+    for found in [found(directory.path(), "Claude", 300), highlighted] {
+        app.resume_ui.listening.typed = None;
+        app.resume_ui.top = None;
+        let _ = app.update_resume(Action::Indexed(
+            generation,
+            Progress::Found {
+                conversations: vec![found],
+                titles: Vec::new(),
+                matched: Vec::new(),
+                read: 1,
+            },
+        ));
+    }
+    assert_eq!(listed(&app).len(), 3);
+    assert_eq!(
+        app.resume_ui.selected_row().unwrap().title,
+        "Claude's tests"
+    );
+}
+
 /// What was found stays listed while the daemon can't be asked.
 #[test]
 fn a_question_that_failed_keeps_what_was_heard() {

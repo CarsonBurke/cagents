@@ -469,15 +469,29 @@ fn call(request: Request) -> Result<Outcome, String> {
     let unreachable = |error: ControlError| format!("cagents could not be reached: {error}");
     let socket = crate::terminal_ipc::local_daemon_socket_path()
         .map_err(|error| format!("cagents could not be reached: {error}"))?;
-    let mut client = ControlClient::connect_before(&socket, deadline).map_err(unreachable)?;
+    // The daemon may be replaced under the chat, which goes on.
+    let mut client =
+        ControlClient::connect_through_takeover(&socket, Some(deadline)).map_err(unreachable)?;
     if !client.supports(AgentSchedule::CAPABILITY) {
         return Err("The cagents serving this chat can't schedule; update cagents.".into());
     }
     match client.request_named_until(AgentSchedule { authority, request }, deadline) {
         Ok(Some(outcome)) => Ok(outcome),
         Ok(None) => Err("The cagents serving this chat can't schedule; update cagents.".into()),
-        Err(ControlError::Remote { message, .. }) => Err(message),
-        Err(error) => Err(unreachable(error)),
+        Err(error) => Err(unanswered(error)),
+    }
+}
+
+/// Why a call has no outcome. An agent told only that it failed would schedule
+/// the same thing twice.
+fn unanswered(error: ControlError) -> String {
+    match error {
+        ControlError::Remote { message, .. } => message,
+        error if error.may_have_been_carried_out() => format!(
+            "cagents went away before it answered, so this may have been done. \
+             Look with {LIST} before you call it again. ({error})"
+        ),
+        error => format!("cagents could not be reached: {error}"),
     }
 }
 
@@ -645,6 +659,19 @@ mod tests {
             .filter(|line| !line.is_empty())
             .map(|line| serde_json::from_slice(line).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn an_agent_is_told_that_a_call_may_have_been_carried_out() {
+        let lost = unanswered(ControlError::Unacknowledged(Box::new(
+            ControlError::ConnectionClosed,
+        )));
+        assert!(lost.contains("may have been done"), "{lost}");
+        assert!(lost.contains(LIST), "{lost}");
+        let unreached = unanswered(ControlError::Connect(
+            io::ErrorKind::ConnectionRefused.into(),
+        ));
+        assert!(unreached.starts_with("cagents could not be reached"));
     }
 
     #[test]

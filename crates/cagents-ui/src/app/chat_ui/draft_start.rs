@@ -3032,8 +3032,14 @@ impl Cagents {
             self.run_once_started(target, pending, true);
             return Task::none();
         }
-        if self.chat_start_pending(target.card) {
+        let rejoins = self.chat_rejoins_quietly(target.card);
+        if !rejoins
+            && (self.chat_start_pending(target.card) || self.waits_for_chat_return(target.card))
+        {
             return Task::none();
+        }
+        if rejoins || self.chat_reconnects_quietly(target.card) {
+            return self.run_once_returned(target, pending, Instant::now());
         }
         let reconnects = self
             .chat_runtime(target)
@@ -3071,14 +3077,17 @@ impl Cagents {
         };
         // Only the agent knows its commands, and it reads one only where a
         // message begins. It goes from the box, to be read as one then.
-        if may_be_command(&runtime.composer.text()) {
-            if !runtime.followups.is_empty() {
-                return self.decline_send(
-                    target,
-                    SendRefusal::SubmissionRejected,
-                    "Send or remove the messages waiting here first, then use this command.",
-                );
-            }
+        let command = may_be_command(&runtime.composer.text());
+        if command && !runtime.followups.is_empty() {
+            return self.decline_send(
+                target,
+                SendRefusal::SubmissionRejected,
+                "Send or remove the messages waiting here first, then use this command.",
+            );
+        }
+        // So does any message to a chat that is back in a moment, as its pane
+        // says nothing of having lost it.
+        if command || runtime.reconnects_quietly() {
             let revision = runtime.revision;
             return self.wake_parked_chat(target, IdleResumeAction::Submit { revision, mode });
         }
@@ -3120,7 +3129,7 @@ impl Cagents {
         {
             let attempted = attempt.target;
             if let Some(runtime) = self.chat_runtime_mut(target) {
-                runtime.idle_resume = Some((attempted, pending));
+                runtime.idle_resume = Some((Some(attempted), pending));
                 let _ = runtime.present();
             }
         } else {
