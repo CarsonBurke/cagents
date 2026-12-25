@@ -557,6 +557,43 @@ fn a_retry_refused_because_terminals_are_still_restoring_says_so() {
         );
     }
 }
+/// The folder a terminal ran in can be gone by the time it is started again,
+/// which neither a reconnect nor another press alone gets past.
+#[test]
+fn a_retry_refused_because_the_folder_is_gone_says_so() {
+    let (mut app, card, _) = app_and_session();
+    let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!()
+    };
+    session.continuity = TerminalContinuity::Live {
+        host_session_id: crate::model::HostSessionId::new("old-host"),
+        boot_id: crate::model::BootId::new("old-boot"),
+        host_incarnation: crate::model::HostIncarnation::new("old"),
+    };
+    let terminal = session.id;
+    app.fail_runtime(card, TERMINAL_NOT_HOSTED.into());
+    drop(app.retry_card(card));
+    let operation = app.terminal_failure.attempts[&card].operation;
+    drop(app.update_terminal_failure(Action::RetryFinished {
+        card,
+        operation,
+        terminal,
+        result: Err("terminal worker failed to start: pin terminal launch directory /repo: No such file or directory (os error 2)".into()),
+    }));
+    let details = app.terminal_details(card).unwrap();
+    assert_eq!(details.code, "terminal_directory_missing");
+    assert_eq!(details.message, "This terminal's folder is missing.");
+    assert_eq!(details.consequence, RESTORE_FOLDER);
+    assert_eq!(
+        details.retry_refusal,
+        Some(format!("Retry didn't start anything. {RESTORE_FOLDER}"))
+    );
+    let pane = app.notice_pane_name(card).unwrap();
+    assert_eq!(
+        app.status.as_ref().unwrap().message,
+        format!("{pane}: Retry didn't start anything. This terminal's folder is missing.")
+    );
+}
 /// Once restoring has finished, a press can be refused for another reason.
 /// The pane then says that, not that terminals are still being restored.
 #[test]

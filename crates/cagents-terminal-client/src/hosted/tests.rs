@@ -702,6 +702,83 @@ fn rejected_spawn_wakes_attachment_waiter_without_consuming_failure_event() {
     ));
 }
 
+/// A start the daemon keeps refusing ends with its reason. Blaming the
+/// connection would send the person to look in the wrong place.
+#[test]
+fn a_start_refused_until_time_runs_out_reports_the_daemons_reason() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let listener = cagents::descriptor::bind(&socket).unwrap();
+    let pinned = proof("refusing");
+    let handle = HostedTerminalHandle::attach_or_spawn_at(
+        socket,
+        session(),
+        TerminalSpawnOptions::default(),
+        Some(pinned.clone()),
+        |_| {},
+    )
+    .unwrap();
+    let ended = Arc::new(AtomicBool::new(false));
+    let daemon = thread::spawn({
+        let ended = ended.clone();
+        move || {
+            let mut refusals = 0;
+            listener.set_nonblocking(true).unwrap();
+            while !ended.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = cagents::descriptor::accept(&listener) else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let answer = |stream: &mut UnixStream, request_id, message| {
+                    write_frame(
+                        stream,
+                        &ServerEnvelope {
+                            version: PROTOCOL_VERSION,
+                            request_id: Some(request_id),
+                            proof: pinned.clone(),
+                            message,
+                        },
+                    )
+                    .unwrap();
+                };
+                let connect: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+                answer(
+                    &mut stream,
+                    connect.request_id,
+                    ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof: pinned.clone(),
+                            resumed: Vec::new(),
+                        },
+                    },
+                );
+                let spawn: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+                assert!(matches!(spawn.request, ClientRequest::Spawn { .. }));
+                answer(
+                    &mut stream,
+                    spawn.request_id,
+                    ServerMessage::Error(ProtocolError::new(
+                        ProtocolErrorCode::TerminalUnavailable,
+                        "the folder is gone",
+                        true,
+                    )),
+                );
+                refusals += 1;
+                // Closing first could cost the handle the refusal.
+                while let Ok(Some(_)) = read_frame::<ClientEnvelope>(&mut stream) {}
+            }
+            refusals
+        }
+    });
+    let failure = handle.wait_until_attached(ATTACHMENT_TIMEOUT * 3);
+    ended.store(true, Ordering::Release);
+    assert_eq!(failure, Err("the folder is gone".to_owned()));
+    assert!(daemon.join().unwrap() > 1, "it was tried again first");
+}
+
 fn assert_handshake_stops(message: ServerMessage, correlated: bool) {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("daemon.sock");

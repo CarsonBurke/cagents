@@ -290,6 +290,9 @@ struct HostedPublishedState {
     proof: Mutex<Option<HostSessionProof>>,
     attachment: Mutex<AttachmentState>,
     attachment_changed: Condvar,
+    /// Why the daemon turned the latest connection away, if it did and said
+    /// to try again. It is the reason to give once trying ends.
+    refusal: Mutex<Option<String>>,
     wake: Arc<WakeCallback>,
 }
 
@@ -342,6 +345,7 @@ impl HostedPublishedState {
             proof: Mutex::new(expected_host),
             attachment: Mutex::new(AttachmentState::default()),
             attachment_changed: Condvar::new(),
+            refusal: Mutex::new(None),
             wake,
         }
     }
@@ -661,6 +665,19 @@ impl HostedPublishedState {
     fn lose_typing(&self) {
         self.typing_lost.store(true, Ordering::Release);
         self.request_semantic_wake();
+    }
+
+    /// Keeps the daemon's own reason for a refusal that is tried again.
+    fn refused(&self, message: &str) {
+        *self.refusal.lock().unwrap_or_else(|p| p.into_inner()) = Some(message.to_owned());
+    }
+
+    /// The latest connection's refusal, which the next one starts without.
+    fn take_refusal(&self) -> Option<String> {
+        self.refusal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
     }
 
     /// This handle can't reach the terminal again, so nothing typed that still
@@ -1981,15 +1998,14 @@ fn client_loop(
                 }
                 let started = reconnect_started.get_or_insert_with(Instant::now);
                 if started.elapsed() >= ATTACHMENT_TIMEOUT {
+                    let reason = published.take_refusal().unwrap_or_else(|| {
+                        "daemon connection was lost; rediscovery is required before this terminal can continue".to_owned()
+                    });
                     reject_handshake(
                         &events,
                         &published,
                         &stop,
-                        ProtocolError::new(
-                            ProtocolErrorCode::InvalidRequest,
-                            "daemon connection was lost; rediscovery is required before this terminal can continue",
-                            false,
-                        ),
+                        ProtocolError::new(ProtocolErrorCode::InvalidRequest, reason, false),
                     );
                     break;
                 }
@@ -2178,6 +2194,7 @@ fn checked_attachment(
             if error.retryable && error.code != ProtocolErrorCode::ProofMismatch {
                 // No worker was confirmed. A failure event could reach the
                 // pane after this transport retry has already attached it.
+                published.refused(&error.message);
                 Err(ConnectionEnd::Retry)
             } else {
                 Err(reject_handshake(events, published, stop, error))
@@ -2260,6 +2277,7 @@ fn serve_connection(
     } = context;
     let terminal_id = *terminal_id;
     published.clear_current_attachment();
+    published.take_refusal();
     let connected_at = Instant::now();
     // Retire currentness on every EOF, retry, stop, or unwind before the next
     // connection can authenticate. The remembered proof remains unchanged.
@@ -3251,7 +3269,9 @@ fn serve_connection(
                     // The frame carries the only accurate reason the UI can
                     // report; without it a drop looks like a dead daemon.
                     let retryable = error.retryable;
-                    if !retryable {
+                    if retryable {
+                        published.refused(&error.message);
+                    } else {
                         published.give_up(error.message.clone());
                     }
                     publish_protocol_error(events, published, "cagents daemon connection", error);
@@ -3364,6 +3384,8 @@ fn serve_connection(
                 }
                 if fatal {
                     published.give_up(format!("{operation}: {}", error.message));
+                } else if attachment_failed {
+                    published.refused(&error.message);
                 }
                 if let Some(request) = copy_request {
                     publish_event(
@@ -3584,6 +3606,7 @@ fn reject_handshake(
     // target another incarnation, even when the protocol marks it retryable.
     let retry = error.retryable && error.code != ProtocolErrorCode::ProofMismatch;
     if retry {
+        published.refused(&error.message);
         publish_protocol_error(events, published, "connect to cagents daemon", error);
         return ConnectionEnd::Retry;
     }
