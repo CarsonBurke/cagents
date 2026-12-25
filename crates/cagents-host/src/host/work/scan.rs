@@ -169,9 +169,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
         cancellation,
     } = input;
     let full = full || previous.is_none();
-    let repository = &*crate::project_location::recorded_repository(repository)
-        .map_err(text)?
-        .ok_or_else(|| format!("{} has no Git repository", repository.display()))?;
+    let repository = &*super::git_directory(repository)?;
 
     // The worktree list moves only with Git's worktree bookkeeping, which
     // the watcher reports as a topology change, as it does when it cannot

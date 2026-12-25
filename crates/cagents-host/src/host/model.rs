@@ -3209,10 +3209,7 @@ mod tests {
 
     #[test]
     fn a_folder_that_becomes_a_git_project_keeps_all_that_is_in_it() {
-        use crate::workspace_model::{
-            NavigationItem,
-            views::{Change, Scope},
-        };
+        use crate::workspace_model::{NavigationItem, views::Scope};
 
         let (mut registry, _directory) = registry();
         let folder = PathBuf::from("/work/notes");
@@ -3236,6 +3233,8 @@ mod tests {
                 })
                 .unwrap();
         }
+        // Panes no longer open in a project's own view, but one saved there by
+        // an earlier version is still in it.
         for scope in [
             Scope::Channel(channels[0]),
             Scope::Worktree {
@@ -3244,14 +3243,10 @@ mod tests {
             },
         ] {
             registry
-                .apply(&ModelEdit::ChangeView {
-                    expected_revision: registry.view_revision(&scope).unwrap(),
+                .apply(&ModelEdit::SeedView {
                     scope,
-                    operation: Uuid::new_v4(),
-                    change: Change::Insert {
-                        pane: views::browser_pane("Reference"),
-                        before: None,
-                    },
+                    panes: vec![views::browser_pane("Reference")],
+                    closed: Vec::new(),
                 })
                 .unwrap();
         }
@@ -3277,6 +3272,7 @@ mod tests {
 
         let before = registry.model().unwrap();
         assert_eq!(before.navigation_orders.len(), 1);
+        assert_eq!(before.views.iter().flat_map(|view| &view.panes).count(), 2);
         assert_eq!(before.project_order.first(), Some(&folder));
         let mut observed = before.clone();
         let applied = registry.apply(&opened(ProjectKind::Git)).unwrap();

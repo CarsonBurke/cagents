@@ -770,8 +770,11 @@ fn read(
 ) -> Result<Option<Snapshot>, Failure> {
     let git = RepositoryService::system("git");
     let gh = GitHubService::system("gh");
+    // From a folder without a `.git`, Git would read the repository around it,
+    // whose pull requests would replace this project's.
+    let common = super::git_directory(&target.repository)?;
     let remotes = git
-        .remotes(&target.repository, cancellation)
+        .remotes(&common, cancellation)
         .map_err(|error| Failure::from(error.to_string()))?;
     if !gh.has_associated_remote(&remotes, cancellation)? {
         memory.listing = None;

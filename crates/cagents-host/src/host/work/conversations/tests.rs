@@ -3027,6 +3027,156 @@ fn a_poll_from_before_a_close_does_not_overwrite_a_reopened_checkout() {
     );
 }
 
+/// Makes `folder` with an empty repository in its `.git`.
+fn create_repository(folder: &Path) {
+    let git = folder.join(".git");
+    for directory in ["objects", "refs"] {
+        std::fs::create_dir_all(git.join(directory)).unwrap();
+    }
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+}
+
+/// A folder without its `.git` may be the empty mount point of a disk that is
+/// not there yet, so only closing the project forgets what is known of it.
+#[test]
+fn a_project_whose_git_directory_is_gone_for_a_while_keeps_what_is_known_of_it() {
+    use crate::{
+        host::{
+            model::Registry,
+            service::test_host,
+            work::{Job, Scanner, store},
+        },
+        model::ProjectKind,
+        repository::CancellationToken,
+        work::Scope,
+        workspace_model::ModelEdit,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    // The project lies inside another repository, which is not its own.
+    create_repository(&root);
+    let folder = root.join("notes");
+    create_repository(&folder);
+    let (git, away) = (folder.join(".git"), root.join("away"));
+    let registry = Arc::new(Mutex::new(
+        Registry::at(&root.join("registry.sqlite3")).unwrap(),
+    ));
+    registry
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::OpenProject {
+            repository: folder.clone(),
+            name: "Notes".into(),
+            kind: ProjectKind::Git,
+        })
+        .unwrap();
+    let database = root.join("work.sqlite3");
+    let snapshot = facts("/w/app").project.unwrap().snapshot.unwrap();
+    let mut store = store::Store::open(&database).unwrap();
+    store
+        .save_forge_snapshot(
+            &folder,
+            1,
+            &serde_json::to_string(snapshot.as_ref()).unwrap(),
+        )
+        .unwrap();
+    let host = test_host();
+    host.services()
+        .set_execution_registry(Some(registry.clone()));
+    let work = Handle::load(Arc::downgrade(&host), Some(store), 7);
+    let scanner = Scanner::default();
+    let scanned = |result| {
+        let id = work.shared().projects[&folder].id;
+        let job = Job {
+            repository: folder.clone(),
+            id,
+            previous: None,
+            change: Default::default(),
+            full: true,
+            in_use: Arc::default(),
+            hints: Arc::default(),
+            sequence: 1,
+        };
+        work.publish(job, result);
+    };
+    let projection = || work.0.conversations.projection.load(Ordering::Acquire);
+    let shown = || work.resolve(&host, &Scope::All).unwrap().len();
+
+    assert!(scanner.refresh_projects(&work, &host));
+    let id = work.shared().projects[&folder].id;
+    scanned(Ok(Default::default()));
+    assert_eq!(shown(), 1);
+
+    std::fs::rename(&git, &away).unwrap();
+    assert!(scanner.refresh_projects(&work, &host));
+    scanned(Err("no repository".into()));
+    assert_eq!(shown(), 0);
+    {
+        let shared = work.shared();
+        let tracked = &shared.projects[&folder];
+        assert_eq!(tracked.id, id);
+        assert!(tracked.local.is_some());
+        assert_eq!(tracked.snapshot.as_deref(), Some(snapshot.as_ref()));
+    }
+    // Its notices about merged worktrees stand until it can be read again.
+    let merged = work.merged_worktree_scan();
+    assert!(merged.open_projects.contains(&folder));
+    assert!(merged.scanned_projects.is_empty());
+    let target = forge::Target {
+        repository: folder.clone(),
+        root: None,
+        checked_out: Vec::new(),
+    };
+    assert!(matches!(
+        forge::poll(
+            &target,
+            &mut forge::Memory::default(),
+            forge::Freshness::Unwatched,
+            &CancellationToken::new(),
+        ),
+        forge::Outcome::Failed(_)
+    ));
+
+    // A daemon that starts meanwhile knows the project too.
+    let restarted = Handle::load(
+        Arc::downgrade(&host),
+        Some(store::Store::open(&database).unwrap()),
+        7,
+    );
+    assert!(Scanner::default().refresh_projects(&restarted, &host));
+    assert_eq!(
+        restarted.shared().projects[&folder].snapshot.as_deref(),
+        Some(snapshot.as_ref())
+    );
+
+    // Its return is news to conversations even if nothing in it moved.
+    std::fs::rename(&away, &git).unwrap();
+    let before = projection();
+    scanned(Ok(Default::default()));
+    assert_ne!(projection(), before);
+    assert_eq!(shown(), 1);
+    assert!(
+        work.merged_worktree_scan()
+            .scanned_projects
+            .contains(&folder)
+    );
+    assert_eq!(work.shared().projects[&folder].id, id);
+    let before = projection();
+    scanned(Ok(Default::default()));
+    assert_eq!(projection(), before);
+
+    registry
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::CloseProject {
+            repository: folder.clone(),
+        })
+        .unwrap();
+    assert!(scanner.refresh_projects(&work, &host));
+    assert!(work.shared().projects.is_empty());
+}
+
 #[test]
 fn closing_projects_and_watches_releases_branch_history_but_keeps_reads_before_restart() {
     use crate::{
@@ -3048,7 +3198,7 @@ fn closing_projects_and_watches_releases_branch_history_but_keeps_reads_before_r
         Registry::at(&root.join("registry.sqlite3")).unwrap(),
     ));
     for repository in [&closing, &remaining] {
-        std::fs::create_dir(repository).unwrap();
+        create_repository(repository);
         registry
             .lock()
             .unwrap()
