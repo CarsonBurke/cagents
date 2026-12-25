@@ -97,7 +97,7 @@ pub enum AgentCommand {
         sends nothing; settings that took stay changed even if the prompt is then refused."
     )]
     Send {
-        /// Agent handle, ID, or unique ID prefix.
+        #[arg(help = ANY_HANDLE)]
         agent: String,
         #[command(flatten)]
         prompt: PromptArgs,
@@ -144,9 +144,9 @@ pub enum AgentCommand {
         first ready run decides; otherwise failure outranks input, then timeout."
     )]
     Wait {
-        #[arg(required = true, value_name = "AGENT_OR_RUN")]
+        #[arg(value_name = "AGENT_OR_RUN")]
         #[arg(
-            help = "Agent handles or IDs wait for the agent's last waiting run, or its standing one, and any active turn. Run IDs wait for that run. Unique prefixes work, except of a run with others waiting behind it, which takes its whole ID."
+            help = "Without any, waits for every agent of yours that hasn't finished. Agent handles, IDs or their session IDs wait for the agent's last waiting run, or its standing one, and any active turn. Run IDs wait for that run. Unique prefixes work, except of a run with others waiting behind it, which takes its whole ID."
         )]
         handles: Vec<String>,
         /// Return as soon as any of them is ready, rather than all.
@@ -158,11 +158,16 @@ pub enum AgentCommand {
         #[command(flatten)]
         show: ShowArgs,
     },
-    /// List the questions and approvals an agent is waiting on.
+    /// List the questions and approvals agents are waiting on.
     #[command(after_help = ANY_AGENT)]
     Requests {
-        #[arg(help = ANY_HANDLE)]
-        agent: String,
+        #[arg(
+            help = "Agent handle or ID, or a session ID. Unique ID prefixes work. Without one, lists what each of your agents asks"
+        )]
+        agent: Option<String>,
+        /// List what every session's agent or chat asks, whoever started it.
+        #[arg(long, conflicts_with = "agent")]
+        all: bool,
     },
     /// Answer one of an agent's requests with one of its actions.
     #[command(after_help = ANY_AGENT)]
@@ -205,12 +210,12 @@ pub enum AgentCommand {
             .args(["model", "effort", "fast", "no_fast"]))
     )]
     Set {
-        #[arg(help = "Agent handle, ID, or unique ID prefix")]
+        #[arg(help = ANY_HANDLE)]
         agent: String,
         #[command(flatten)]
         settings: SettingsArgs,
     },
-    /// Stop and close an agent, including its background subagents.
+    /// Stop and close agents, including their background subagents.
     #[command(after_help = ANY_AGENT)]
     Close {
         #[arg(help = ANY_HANDLE)]
@@ -218,7 +223,8 @@ pub enum AgentCommand {
             required_unless_present = "interrupted",
             conflicts_with = "interrupted"
         )]
-        agent: Option<String>,
+        #[arg(value_name = "AGENT")]
+        agents: Vec<String>,
         /// Close your open agents whose interrupted runs still hold a slot.
         #[arg(long)]
         interrupted: bool,
@@ -307,7 +313,7 @@ pub struct ShowArgs {
     pub full: bool,
     /// How many of a result's last lines to print; pictures in earlier ones
     /// are named too.
-    #[arg(long, default_value_t = 20)]
+    #[arg(long, default_value_t = 400)]
     pub tail: usize,
 }
 
@@ -350,6 +356,7 @@ pub const LIST_FIELDS: &[&str] = &[
     "worktree",
     "session",
     "console",
+    "background",
     "created_at",
 ];
 
