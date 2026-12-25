@@ -3,7 +3,8 @@
 //! RunId rather than consulting whichever turn happens to be current.
 use super::{
     control_gate::OwnedShared,
-    model::{ClaimCas, Forgone, Led, PreLaunchClaim, Registry, Sandbox, Selection},
+    model::{ClaimCas, Forgone, Led, PreLaunchClaim, PromptAtRisk, Registry, Sandbox, Selection},
+    parting,
     state::{ClientId, HostState, SharedHost},
     torture_fault,
     unfinished::Who,
@@ -19,7 +20,7 @@ use crate::{
 };
 use std::{
     borrow::Cow,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -43,11 +44,12 @@ pub(super) use directory::{
 };
 pub(super) mod holds;
 pub(super) mod mailbox;
+mod named_agent;
 pub(super) mod observations;
 pub(super) mod owed_modes;
 mod ownership;
 pub(super) mod presenter;
-pub(super) use observations::{flush_observations, observed};
+pub(super) use observations::{flush_observations, note_provider_ended, observed};
 pub(super) mod prompt_cache;
 mod resume;
 pub(super) mod sandbox;
@@ -524,6 +526,30 @@ fn ended_ceiling(
         }))
 }
 
+/// Whether a running Oh My Pi chat of `lineage` has finished opening.
+fn omp_chat_is_ready(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    lineage: Lineage,
+) -> Result<bool, String> {
+    let sources = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry
+            .lineage_succession(lineage)?
+            .into_iter()
+            .filter_map(|session| registry.retained_agent_authority_source(session).ok()?)
+            .collect::<Vec<_>>()
+    };
+    Ok(sources.iter().any(|source| {
+        matches!(source, HostedSession::Chat(chat)
+            if chat.launch.provider == crate::agent::Provider::Omp)
+            && host
+                .chat_presentation()
+                .handle(source.id())
+                .is_some_and(|handle| handle.is_ready())
+    }))
+}
+
 /// The ceiling of the lead of `lineage` now, or `None` when nothing is known of
 /// its mode any more. What of it is known counts: a terminal that shows no mode
 /// itself has that of the agent that started it, and one of which only a part
@@ -538,6 +564,9 @@ fn lead_ceiling(
     let depth = crate::agent_execution::MAX_PARENT_DEPTH + 1;
     let mut lineage = lead;
     for _ in 0..depth {
+        // Read first: a chat that becomes ready meanwhile isn't mistaken for
+        // one whose mode can't be read.
+        let omp_ready = omp_chat_is_ready(host, registry, lineage)?;
         if let Some(ceiling) = running_ceiling(host, lineage, depth)? {
             let in_terminal = || -> Result<bool, String> {
                 let sessions = registry
@@ -550,8 +579,14 @@ fn lead_ceiling(
                     .any(|session| state.terminal_is_live(session)))
             };
             // A chat that has reported no mode yet, as while it is opened
-            // again, has the one kept for it.
-            if ceiling.names_mode() || (ceiling != Ceiling::unknown() && in_terminal()?) {
+            // again, has the one kept for it. An Oh My Pi chat reports its
+            // mode before it is ready: one that is ready without a mode
+            // couldn't read its settings, which may be stricter than what was
+            // kept, so it asks.
+            if ceiling.names_mode()
+                || omp_ready
+                || (ceiling != Ceiling::unknown() && in_terminal()?)
+            {
                 return Ok(Some(ceiling));
             }
         }
@@ -1556,11 +1591,16 @@ fn start_with_interrupt(
         created: true,
     };
     // Ends a run that can't go on with the turn it was cut off in.
+    let agent_id = agent.id;
     let give_up = |chat: Option<&chat::Session>, error: String| {
         if cut_off
             && let Some(chat) = chat
-            && settle_cut_turn(host, &registry, id, chat, CutTurn::Over)
+            && matches!(
+                settle_cut_turn(host, &registry, id, chat, CutTurn::Over),
+                Ok(true)
+            )
         {
+            host.execution().reopening_ended(agent_id);
             return Ok((Start::Sent { resumed: false }, None));
         }
         Err(fail(error))
@@ -1586,8 +1626,20 @@ fn start_with_interrupt(
         }
         Some(Provider::Gone(source)) => {
             // Its turn was completed after all: nothing to open it for.
-            if cut_off && settle_cut_turn(host, &registry, id, &source, CutTurn::MayGoOn) {
-                return Ok((Start::Sent { resumed: false }, None));
+            if cut_off {
+                match settle_cut_turn(host, &registry, id, &source, CutTurn::MayGoOn) {
+                    Ok(true) => {
+                        host.execution().reopening_ended(agent.id);
+                        return Ok((Start::Sent { resumed: false }, None));
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        if resumes && reopens_later(host, agent.id, id, &error) {
+                            return Ok((Start::Queued { behind: None }, None));
+                        }
+                        return Err(fail(error));
+                    }
+                }
             }
             // Nothing was ever sent to it, so there is nothing to reopen.
             let unused = registry
@@ -1609,7 +1661,7 @@ fn start_with_interrupt(
                 .hosts_chat(source.id);
             // Before it opens, so that it has the mode from the start. Given
             // later, that would pass for the person's choice.
-            let owes = cut_off || (unseen && !resumes);
+            let owes = cut_off || unseen;
             if owes {
                 // What its last process changed to since counts.
                 continuation::last_look(host, source.id);
@@ -1748,6 +1800,15 @@ fn resume(
     Ok(session)
 }
 
+/// What [`resume`] does for an agent's next prompt.
+#[cfg(test)]
+pub(in crate::host) fn reopen_for_prompt(
+    host: &SharedHost,
+    source: &chat::Session,
+) -> Result<chat::Session, String> {
+    resume::reopen(host, source, resume::Basis::Prompt).map(|reopened| reopened.session)
+}
+
 /// Restarts a parked provider for work addressed to its conversation, without
 /// submitting a managed run. The caller can retry when the exact attachment
 /// or the agent's start gate is already changing hands.
@@ -1770,7 +1831,7 @@ pub(super) fn reopen_parked(
         return reopen_parked_pane(host, &registry, id, expected);
     };
     let gate = start_gate(host, agent.id);
-    let Ok(_start) = gate.try_lock() else {
+    let Some(_start) = begin_start(&gate) else {
         return Ok(None);
     };
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -2014,7 +2075,8 @@ fn continues_after_update(
     Err(failed(reason.into()))
 }
 
-/// The usage limit that stops `agent`'s live conversation, if one does.
+/// The usage limit that stops `agent`'s live conversation, if one does and a
+/// run given to it now wouldn't go on under another account.
 fn usage_limit(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -2037,7 +2099,8 @@ fn usage_limit(
     else {
         return Ok(None);
     };
-    Ok(current_chat_limit(host, provider, &handle))
+    let limit = current_chat_limit(host, provider, &handle);
+    Ok(limit.filter(|_| !continuation::has_room_elsewhere(host, &agent)))
 }
 
 pub(super) fn current_chat_limit(
@@ -2496,7 +2559,10 @@ fn waits_to_reopen(
         {
             return Err((State::Cancelled, "its owner interrupted it".into()));
         }
-        // What settles a lost helper can have put it back already.
+        // What settles a lost helper can have put it back already, or ended it.
+        if registry.agent_run(run).map_err(before)?.state.is_terminal() {
+            return Ok(false);
+        }
         if registry.agent_run_is_queued(run).map_err(before)? {
             return Ok(true);
         }
@@ -2564,6 +2630,13 @@ fn dispatch(
     dispatch_with_claim(host, accepted, directory, &mut staged_claim)
 }
 
+fn apply_confirmed_identity(session: &mut chat::Session, current: &chat::Session) {
+    if session.launch.session_id.is_none() && chat::is_confirmed_identity_update(session, current) {
+        session.launch.session_id = current.launch.session_id.clone();
+        session.native_continuity = current.native_continuity.clone();
+    }
+}
+
 fn dispatch_with_claim(
     host: &SharedHost,
     accepted: &Accepted,
@@ -2577,11 +2650,17 @@ fn dispatch_with_claim(
     let gate = agent_gate(host, accepted.agent.id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let registry = registry(host).map_err(before)?;
-    registry
+    let current = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .validate_agent_dispatch(accepted)
         .map_err(before)?;
+    let current = Accepted {
+        agent: current,
+        run: accepted.run.clone(),
+        created: accepted.created,
+    };
+    let accepted = &current;
     let resumes = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -2628,7 +2707,9 @@ fn dispatch_with_claim(
             store.agent_request_attachments(run).map_err(before)?,
         )
     };
-    let (session, handle) = if let Some(HostedSession::Chat(session)) = &accepted.agent.session {
+    let (mut session, handle) = if let Some(HostedSession::Chat(current_session)) =
+        &accepted.agent.session
+    {
         let ended = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2642,13 +2723,19 @@ fn dispatch_with_claim(
             })
         } else {
             host.chat_presentation()
-                .running_chat_for_process(session)
+                .running_chat_for_process(current_session)
                 // Its helper is gone, so it could take nothing.
                 .filter(|(_, handle)| !handle.lost_helper())
                 .ok_or("The exact hosted conversation is unavailable; its prompt was not resent")
         };
         match running {
-            Ok(running) => running,
+            Ok((mut running_session, handle)) => {
+                // The presentation stream can keep the unnamed launch alias
+                // after the agent row learned its confirmed identity; carry
+                // the current session forward for downstream dispatch work.
+                apply_confirmed_identity(&mut running_session, current_session);
+                (running_session, handle)
+            }
             // A provider can end as soon as it is opened again.
             Err(error)
                 if waits_to_reopen(
@@ -3004,13 +3091,13 @@ fn dispatch_with_claim(
         };
         return Err((state, error));
     }
-    host.execution().reopening_ended(accepted.agent.id);
     save_identity();
     let automatic_dispatch_permitted =
         automatic_dispatch_is_authorized(host, &registry, accepted).map_err(before)?;
-    {
+    let current_agent = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        if registry.agent(accepted.agent.id).map_err(before)?.closed
+        let current_agent = registry.agent(accepted.agent.id).map_err(before)?;
+        if current_agent.closed
             || registry.agent_run(accepted.run.id).map_err(before)? != accepted.run
             || !automatic_dispatch_permitted
         {
@@ -3018,15 +3105,39 @@ fn dispatch_with_claim(
                 "Execution ownership changed while the provider initialized".into(),
             ));
         }
+        current_agent
+    };
+    if let Some(HostedSession::Chat(learned)) = &current_agent.session {
+        apply_confirmed_identity(&mut session, learned);
     }
     if resumes {
         // No turn is under way, so the one it was cut off in is over, and
         // may have been completed by a process that outlived the daemon.
-        if settle_cut_turn(host, &registry, accepted.run.id, &session, CutTurn::Over) {
-            return Ok(());
+        match settle_cut_turn(host, &registry, accepted.run.id, &session, CutTurn::Over) {
+            Ok(true) => {
+                host.execution().reopening_ended(accepted.agent.id);
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                if waits_to_reopen(
+                    host,
+                    &registry,
+                    accepted,
+                    resumes,
+                    &error,
+                    staged_claim.as_ref(),
+                )? {
+                    drop(dispatch);
+                    mailbox::wake(host);
+                    return Ok(());
+                }
+                return Err(before(error));
+            }
         }
         continues_after_update(&registry, accepted)?;
     }
+    host.execution().reopening_ended(accepted.agent.id);
     if !host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -3252,7 +3363,10 @@ fn fail_dispatch(
     };
     if let Some(session) = hosted_chat(&accepted.agent)
         && let Ok(store) = &store
-        && settle_cut_turn(host, store, accepted.run.id, session, turn)
+        && matches!(
+            settle_cut_turn(host, store, accepted.run.id, session, turn),
+            Ok(true)
+        )
     {
         return;
     }
@@ -3278,7 +3392,7 @@ fn keep_cut_turn(host: &SharedHost, registry: &SharedRegistry, run: RunId) {
     if let Ok(agent) = agent
         && let Some(session) = hosted_chat(&agent)
     {
-        settle_cut_turn(host, registry, run, session, CutTurn::Stopped);
+        let _ = settle_cut_turn(host, registry, run, session, CutTurn::Stopped);
     }
 }
 
@@ -3372,20 +3486,26 @@ pub(super) fn said_after(
 /// added to the run's result once it is over: no process is left to report it,
 /// and the run's owner hears nothing more of it.
 ///
-/// Where it can't be read, the run goes on without it.
+/// Where a Codex rollout can't be read, returns an error without marking the
+/// turn counted, so callers retry once the rollout is readable instead of
+/// duplicating a turn that may already have completed. Other providers'
+/// transcripts never record turn completion, so a read error leaves the run to
+/// go on without it.
 fn settle_cut_turn(
     host: &SharedHost,
     registry: &SharedRegistry,
     run: RunId,
     chat: &chat::Session,
     turn: CutTurn,
-) -> bool {
+) -> Result<bool, String> {
     let locked = || registry.lock().unwrap_or_else(|p| p.into_inner());
+    let mut codex = chat.launch.provider == crate::agent::Provider::Codex;
     let settled = (|| {
         let uncounted = locked().uncounted_cut_turn(run)?;
         let Some(key) = uncounted else {
             return Ok(None);
         };
+        codex |= key.starts_with("codex:");
         let chat = named_chat(registry, chat)?;
         // Read outside the registry: a long conversation takes a while.
         let Some(saved) = transcript::turn(host, &chat, &key)? else {
@@ -3408,11 +3528,15 @@ fn settle_cut_turn(
                 }
                 announce(host, registry);
             }
-            ended.is_some()
+            Ok(ended.is_some())
+        }
+        Err(error) if codex => {
+            tracing::warn!(%run, %error, "cannot read what a run did before it was cut off");
+            Err(error)
         }
         Err(error) => {
             tracing::warn!(%run, %error, "cannot read what a run did before it was cut off");
-            false
+            Ok(false)
         }
     }
 }
@@ -3432,19 +3556,22 @@ fn lost_its_prompt(
     let at_risk = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .agent_run_prompt_at_risk(run)
+        .agent_run_prompt_at_risk(run, now())
         .map_err(failed)?;
-    let Some(key) = at_risk else {
+    let Some(PromptAtRisk { key, went_down }) = at_risk else {
         return Ok(false);
     };
     let chat = named_chat(registry, chat).map_err(failed)?;
     // Read outside the registry, as a long conversation takes a while.
-    Ok(
-        !transcript::has_prompt(host, &chat, &key).unwrap_or_else(|error| {
+    Ok(match transcript::has_prompt(host, &chat, &key) {
+        Ok(Some(has)) => !has,
+        // Then only a computer that is known to have gone down can have lost it.
+        Ok(None) => went_down,
+        Err(error) => {
             tracing::warn!(%run, %error, "cannot tell whether a conversation still has its prompt");
-            false
-        }),
-    )
+            true
+        }
+    })
 }
 
 /// The prompt of a run an agent session gave an agent it started, framed
@@ -3926,6 +4053,38 @@ pub(super) fn publish_automation_pane(
     Ok(())
 }
 
+pub(super) fn wake_slot_waiters(host: &SharedHost) {
+    super::automations::wake(host);
+    mailbox::wake(host);
+}
+
+/// Records that the provider process of `session` has exited or been retired,
+/// freeing any concurrency slot held by an unacknowledged interruption on that
+/// exact process without recording full attachment teardown (`process_end`).
+pub(in crate::host) fn note_interrupted_provider_ended(host: &SharedHost, session: &chat::Session) {
+    let Ok(registry) = registry(host) else {
+        return;
+    };
+    let freed = match registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .note_interrupted_process_gone(&HostedSession::Chat(session.clone()))
+    {
+        Ok(freed) => freed,
+        Err(error) => {
+            tracing::warn!(
+                chat = %session.id,
+                %error,
+                "cannot record that an interrupted agent's provider ended"
+            );
+            return;
+        }
+    };
+    if freed {
+        wake_slot_waiters(host);
+    }
+}
+
 pub(super) fn announce(host: &SharedHost, registry: &SharedRegistry) {
     // Retain the connection mutex through delivery: an announcer that follows
     // this drain cannot overtake its scope revisions on the watcher socket.
@@ -4197,7 +4356,7 @@ fn admit_input(
         // Where a conversation goes on, it first gets back the settings it
         // had, such as a narrower permission mode than it was launched with.
         if continuation::arriving(host, chat) && !handle.is_completed() {
-            if Instant::now() < until {
+            if Instant::now() < until && !parting::is_last_moment(host) {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
@@ -4213,7 +4372,7 @@ fn admit_input(
         // daemon began by itself yields to the input instead.
         let moving = state.account_moves.contains_key(&chat);
         if moving && !handle.is_completed() {
-            if taken_back && Instant::now() < until {
+            if taken_back && Instant::now() < until && !parting::is_last_moment(host) {
                 drop(state);
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
@@ -4581,8 +4740,9 @@ fn adopt_successor(
 /// provider work, and recording the stop revokes any authority issued to it.
 /// The process itself is not proven to have exited, as an earlier boot would
 /// prove: it may still finish a step it had begun. The restart that runs
-/// `successor` beside it already accepted that, which is why a prompt alone
-/// never reopens such a conversation (`resume::Basis::Prompt`).
+/// `successor` beside it already accepted that. A prompt alone doesn't, so it
+/// reopens such a conversation only where the start itself proves the exit
+/// (`resume::Basis::Prompt`).
 /// That holds only for a provider nothing else kept: a live native holder, a
 /// retained provider, or a paired terminal or console may outlive the daemon,
 /// and those keep their own recovery. A pending launch or a closed agent is
@@ -4815,6 +4975,15 @@ pub(super) fn agent_gate(host: &SharedHost, id: AgentId) -> Arc<Mutex<Option<Und
 /// holds it while it stops the agent's provider, so no start sends to it.
 pub(super) fn start_gate(host: &SharedHost, id: AgentId) -> Arc<Mutex<()>> {
     host.execution().start_gate(id)
+}
+
+/// Holds the `gate` of an agent's starts, unless another start has it.
+pub(super) fn begin_start(gate: &Mutex<()>) -> Option<MutexGuard<'_, ()>> {
+    match gate.try_lock() {
+        Ok(start) => Some(start),
+        Err(TryLockError::Poisoned(start)) => Some(start.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 fn retire_closed_agent_attention(host: &SharedHost, session: Option<&HostedSession>) {
@@ -5305,12 +5474,22 @@ pub(super) fn process(
             account_info::read(host, &authority, query, false).map(Reply::AccountInfo)
         }
         Operation::Requests(id) => {
-            let handle = match plain_chat(host, &authority, id)? {
-                Some((_, handle)) => handle,
-                None => answerable_provider(host, &authority, id)?.2,
+            let (handle, decline_only) = match plain_chat(host, &authority, id)? {
+                Some((_, handle)) => (handle, None),
+                None => {
+                    let (agent, run, handle) = answerable_provider(host, &authority, id)?;
+                    let answerer = Answerer::of(host, &authority)?;
+                    let decline_only = (run.state.is_terminal() && !answerer.reaches_any())
+                        .then_some(agent.spec.provider);
+                    (handle, decline_only)
+                }
             };
             refresh_retained_requests(&handle);
-            Ok(Reply::Requests(displayed_requests(&handle)))
+            let requests = match decline_only {
+                Some(provider) => displayed_decline_only_requests(&handle, provider),
+                None => displayed_requests(&handle),
+            };
+            Ok(Reply::Requests(requests))
         }
         Operation::Control { agent, command } => {
             control(host, &authority, agent, command).map(|(requests, _)| Reply::Requests(requests))
@@ -5641,6 +5820,66 @@ fn displayed_requests(handle: &chat::runtime::Handle) -> Vec<chat::Request> {
     let mut requests = handle.requests();
     hide_secrets(&mut requests);
     requests
+}
+
+/// Pending requests for a caller that may only decline them (because the
+/// agent's standing run has already settled): keeps only actions the provider
+/// reads as declining and that do not outlast the chat.
+fn displayed_decline_only_requests(
+    handle: &chat::runtime::Handle,
+    provider: crate::agent::Provider,
+) -> Vec<chat::Request> {
+    let mut requests = displayed_requests(handle);
+    for request in &mut requests {
+        let request_id = &request.id;
+        let kind = request.kind;
+        request.actions.retain(|choice| {
+            action_declines(handle, provider, request_id, kind, choice)
+                && !crate::automations::prompts::outlasts_chat(choice)
+        });
+    }
+    requests
+}
+
+/// Whether `choice` is an action the provider reads as declining `request_id`.
+/// Uses the provider adapter's exact `answer_declines` reading when recorded;
+/// falls back only when a retained helper predates recording it.
+fn action_declines(
+    handle: &chat::runtime::Handle,
+    provider: crate::agent::Provider,
+    request_id: &str,
+    kind: chat::RequestKind,
+    choice: &chat::Choice,
+) -> bool {
+    if let Some(declines) = handle.answer_declines(request_id, &choice.id) {
+        return declines;
+    }
+    match handle.plain_answer(request_id, &choice.id) {
+        Some(chat::PlainAnswer::Refuse) => true,
+        Some(chat::PlainAnswer::Allow) => false,
+        None => {
+            if provider == crate::agent::Provider::Codex && kind == chat::RequestKind::Question {
+                false
+            } else if provider.speaks_acp() && kind == chat::RequestKind::Approval {
+                choice.id == "cancel"
+            } else {
+                chat::declines(&choice.id)
+            }
+        }
+    }
+}
+
+/// Why a non-declining answer to a settled run's pending request was refused,
+/// and how the caller can proceed.
+fn settled_run_refusal(target: &Target) -> String {
+    let state = match target {
+        Target::Agent(_, run) => format!(" (latest run is {:?})", run.state),
+        Target::Chat(_) => String::new(),
+    };
+    format!(
+        "{}{state}. Decline it, then start the agent again with `cagents agent send`, or ask the person or an agent with Full approvals to answer it.",
+        chat::runtime::NOT_A_DECLINE
+    )
 }
 
 fn hide_secrets(requests: &mut [chat::Request]) {
@@ -6131,7 +6370,7 @@ fn control(
                     }
                     withheld
                         .or_else(|| ceiling.as_ref().map(refusal))
-                        .unwrap_or(error)
+                        .unwrap_or_else(|| settled_run_refusal(&target))
                 })?;
             } else if limited {
                 handle.answer_by_agent(command)?;
@@ -6149,7 +6388,16 @@ fn control(
     };
     // An answered request is no longer the caller's to answer, even before the
     // provider has dropped it.
-    let mut requests = handle.as_ref().map(displayed_requests).unwrap_or_default();
+    let mut requests = handle
+        .as_ref()
+        .map(|handle| {
+            if target.is_settled() && !answerer.reaches_any() {
+                displayed_decline_only_requests(handle, target.provider())
+            } else {
+                displayed_requests(handle)
+            }
+        })
+        .unwrap_or_default();
     requests.retain(|request| Some(&request.id) != answered.as_ref());
     Ok((requests, interrupted))
 }

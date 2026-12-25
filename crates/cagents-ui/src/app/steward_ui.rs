@@ -515,11 +515,14 @@ fn marked_notice(label: &str, queue: &Queue, item: &ItemRef) -> TransientNotice 
             match (&entry.automation, &entry.note) {
                 (Some(automation), None) => TransientNotice::success(
                     Raised::Asked,
-                    format!("Queued “{label}” for “{}”{how}.", automation.name),
+                    format!(
+                        "Queued “{label}” for “{}”{how}.",
+                        crate::hidden_text::shown_line(&automation.name)
+                    ),
                 ),
                 (Some(automation), Some(note)) => warning(format!(
                     "Queued “{label}” for “{}”{how}, but it can’t be taken yet.",
-                    automation.name
+                    crate::hidden_text::shown_line(&automation.name)
                 ))
                 .with_details(note.clone()),
                 (None, _) => warning(format!(
@@ -602,13 +605,12 @@ fn open_steward_run(
     {
         return Ok((OpenedRun::Saved(Box::new(entry)), Vec::new(), None));
     }
-    let request = crate::automations::Request::ShowFiring { id: firing };
-    let activity = request_failure::Activity::automation(&request);
-    let scoped = context.is_scoped();
-    let mut client = context.connect(activity)?;
-    let response = client
-        .request_with_visibility(request)
-        .map_err(|error| request_failure::message(error, activity, scoped))?;
+    let (response, labels, opened_model, _) = super::automation_ui::open_run_on_client(
+        context,
+        crate::automations::Request::ShowFiring { id: firing },
+        true,
+        opens_writable_pane,
+    )?;
     let crate::automations::Response::Detail(detail) = response else {
         return Err("The background service sent an unexpected answer.".to_owned());
     };
@@ -626,28 +628,6 @@ fn open_steward_run(
             None,
         ));
     };
-    let mut opened_model = None;
-    if opens_writable_pane {
-        use crate::agent_execution::{HostedSession, Surface};
-        let session = match agent.spec.surface {
-            Surface::Chat => agent.session.clone(),
-            Surface::Terminal => agent.console.clone().map(HostedSession::Terminal),
-        };
-        if let Some(session) = session.filter(HostedSession::has_complete_proof)
-            && client
-                .open_automation_pane(agent.id, session)
-                .map_err(|error| request_failure::message(error, activity, scoped))?
-        {
-            opened_model = Some(
-                client
-                    .read_workspace_model()
-                    .map_err(|error| request_failure::message(error, activity, scoped))?,
-            );
-        }
-    }
-    let labels = client
-        .read_agent_labels()
-        .map_err(|error| request_failure::message(error, activity, scoped))?;
     Ok((
         OpenedRun::Run {
             agent: Box::new(agent),

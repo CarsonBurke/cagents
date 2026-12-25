@@ -440,6 +440,21 @@ fn reaper_allocation_failure_prevents_daemon_launch() {
     ));
 }
 
+/// A first start on a busy disk took 30 seconds and was reported as failed
+/// while the daemon went on starting.
+#[test]
+fn a_launched_daemon_has_longer_than_an_update_that_can_go_back() {
+    assert_eq!(
+        launched_daemon_timeout(STARTUP_BASE, false),
+        LAUNCHED_DAEMON_TIMEOUT
+    );
+    assert_eq!(launched_daemon_timeout(STARTUP_BASE, true), STARTUP_BASE);
+    let restoring = LAUNCHED_DAEMON_TIMEOUT * 2;
+    for updating in [false, true] {
+        assert_eq!(launched_daemon_timeout(restoring, updating), restoring);
+    }
+}
+
 #[test]
 fn failed_launch_releases_unused_reaper() {
     let (sender, receiver) = mpsc::sync_channel(1);
@@ -1223,6 +1238,29 @@ fn installation(versions: &[(&str, Option<(u16, u16)>)]) -> (tempfile::TempDir, 
         }
     }
     (folder, root)
+}
+
+/// The installer holds the same fence the first time and over a version that
+/// works, which it goes back to.
+#[test]
+fn only_an_installation_with_another_version_can_go_back() {
+    use std::os::unix::fs::symlink;
+
+    let ours = crate::terminal_ipc::PROTOCOL_VERSION;
+    let (_folder, root) = installation(&[
+        ("0.2.20", Some((ours, ours))),
+        ("0.2.21", Some((ours, ours))),
+    ]);
+    let new = root.join("versions/0.2.21/bin/cagents");
+    symlink("versions/0.2.21", root.join("current")).unwrap();
+    assert!(!has_a_way_back(&new));
+    symlink("versions/0.2.20", root.join("previous")).unwrap();
+    assert!(has_a_way_back(&new));
+    // Tried before it is selected.
+    std::fs::remove_file(root.join("previous")).unwrap();
+    std::fs::remove_file(root.join("current")).unwrap();
+    symlink("versions/0.2.20", root.join("current")).unwrap();
+    assert!(has_a_way_back(&new));
 }
 
 #[test]

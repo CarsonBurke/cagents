@@ -7,6 +7,8 @@ use cagents::automations::{
 };
 use uuid::Uuid;
 
+mod proposals;
+
 pub(super) fn execute(command: AutomationCommand) -> Result<CommandOutput, AppError> {
     execute_with_context(command, &ServiceRequestContext::capture())
 }
@@ -15,6 +17,17 @@ pub(super) fn execute_with_context(
     command: AutomationCommand,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
+    let command = match command {
+        AutomationCommand::Proposals { id: None } => return proposals::list(context),
+        AutomationCommand::Proposals { id: Some(id) } => return proposals::show(id, context),
+        AutomationCommand::Approve { id, revision } => {
+            return proposals::resolve(id, revision, true, context);
+        }
+        AutomationCommand::Decline { id, revision } => {
+            return proposals::resolve(id, revision, false, context);
+        }
+        command => command,
+    };
     let authority = &context.authority;
     let wait = match &command {
         AutomationCommand::Propose {
@@ -57,13 +70,11 @@ pub(super) fn execute_with_context(
         ),
         None => error,
     };
-    if (unchanged.is_some() || !request.allowed_from_hosted_conversation())
-        && context.hosted_agent()
-    {
-        return Err(AppError::new(
-            "automation_authority",
+    if unchanged.is_some() || !request.allowed_from_hosted_conversation() {
+        person_only(
+            context,
             "An inherited agent capability cannot alter unattended schedules; use automation propose for user approval",
-        ));
+        )?;
     }
     let mut client = context.connect()?;
     let mut reply = match client.automation_with_visibility(authority.clone(), request) {
@@ -236,6 +247,14 @@ fn response_output(
     }
 }
 
+/// Refuses an agent what only the person may do, saying `refusal`.
+fn person_only(context: &ServiceRequestContext, refusal: &str) -> Result<(), AppError> {
+    if context.hosted_agent() {
+        return Err(AppError::new("automation_authority", refusal));
+    }
+    Ok(())
+}
+
 fn when_human(when: &cagents::automations::When) -> String {
     match when {
         cagents::automations::When::Schedule(schedule) => format!(
@@ -267,7 +286,7 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
             automation.revision,
             automation.execution_revision,
         ),
-        super::format::plain(&automation.definition.name),
+        cagents::hidden_text::shown_line(&automation.definition.name).into_owned(),
         format!("Starts: {}", when_human(&automation.definition.when)),
     ];
     let agent = &automation.definition.agent;
@@ -362,7 +381,7 @@ fn answering_human(status: &cagents::automations::prompts::Status) -> String {
         format!(
             "{}\t{}\t{}",
             coverage.session,
-            coverage.name,
+            cagents::hidden_text::shown_line(&coverage.name),
             if coverage.on { "on" } else { "off" }
         )
     }));
@@ -524,7 +543,7 @@ fn list_human(
             .map(|entry| {
                 [
                     entry.id.to_string(),
-                    entry.name.clone(),
+                    cagents::hidden_text::shown_line(&entry.name).into_owned(),
                     entry.provider.executable().into(),
                     status_human(entry, now_ms),
                     entry.directory.display().to_string(),
@@ -589,7 +608,7 @@ fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_m
                 [
                     run.id.to_string(),
                     run.automation.to_string(),
-                    run.name.clone(),
+                    cagents::hidden_text::shown_line(&run.name).into_owned(),
                     run.state_label().into(),
                     super::format::relative_time(run.created_ms, now_ms),
                     detail,
@@ -675,7 +694,7 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
     use cagents::automations::{FiringState, Trigger};
     let firing = &detail.firing;
     let result = detail.run.as_ref().map(|run| &run.result);
-    let name = super::format::plain(if !firing.name.is_empty() {
+    let name = cagents::hidden_text::shown_line(if !firing.name.is_empty() {
         firing.name.as_str()
     } else {
         detail.definition.name.as_str()
@@ -969,9 +988,15 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
             },
         ),
         AutomationCommand::Proposal { id, .. } => ("automation.proposal", Request::Proposal { id }),
+        AutomationCommand::Proposals { .. }
+        | AutomationCommand::Approve { .. }
+        | AutomationCommand::Decline { .. } => {
+            unreachable!("answering requests to schedule work has its own path")
+        }
         AutomationCommand::Create { definition } => (
             "automation.create",
             Request::Create {
+                id: None,
                 definition: read_new_definition(&definition)?,
             },
         ),
@@ -1221,6 +1246,12 @@ mod tests {
         assert!(human.contains("Morning check"));
         assert!(human.contains("Blocked: Missing account repair required"));
         assert!(human.ends_with("/repo"));
+        let hiding = cagents::automations::Summary {
+            name: "Morning\u{200b} check".into(),
+            ..entry.clone()
+        };
+        let human = list_human(&[hiding], "cagents automation list", 20, 120_000);
+        assert!(human.contains(r"Morning\u{200b} check"), "{human}");
         let status = |change: fn(&mut cagents::automations::Summary)| {
             let mut entry = entry.clone();
             entry.blocked = None;
@@ -1474,6 +1505,7 @@ mod tests {
                 account: "claude/system".parse().unwrap(),
                 reason: cagents::automations::AccountReason::Default,
                 instead_of: None,
+                billed: None,
             }),
             ..succeeded
         };
@@ -2901,7 +2933,7 @@ mod tests {
         let shown_lines: Vec<&str> = shown.lines().collect();
         assert_eq!(shown_lines.len(), 6, "{shown}");
         assert_eq!(shown_lines[0].split('\t').count(), 4, "{shown}");
-        assert_eq!(shown_lines[1], "Bad   [31mname");
+        assert_eq!(shown_lines[1], r"Bad\u{a}\u{9}\u{1b}[31mname");
         // A cron with control characters is none the daemon keeps.
         assert_eq!(shown_lines[2], "Starts: Invalid schedule (UTC [0m)");
         assert_eq!(shown_lines[3], "Agent: claude · claude -opus [1m · high  ");
@@ -2957,7 +2989,7 @@ mod tests {
         assert_eq!(run_lines.len(), 2, "{run_shown}");
         assert_eq!(run_lines[0].split('\t').count(), 3, "{run_shown}");
         assert!(
-            run_lines[0].ends_with("\tNightly   [31mreview"),
+            run_lines[0].ends_with("\tNightly\\u{9}\\u{a}\\u{1b}[31mreview"),
             "{run_shown}"
         );
         assert!(

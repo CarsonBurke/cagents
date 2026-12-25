@@ -112,7 +112,6 @@ pub(super) fn fresh_session_inner(
 /// not override. Antigravity's terminal has no spelling for its default, so a
 /// native launch names that one as `--mode default` (see
 /// [`apply_native_permission_mode`]).
-#[cfg(any(feature = "host", feature = "ui"))]
 pub fn antigravity_names_permissions(recipe: &LaunchRecipe) -> bool {
     antigravity_bypasses(recipe)
         || antigravity_mode(recipe).is_some()

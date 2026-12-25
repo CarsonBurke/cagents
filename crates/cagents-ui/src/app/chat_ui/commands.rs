@@ -134,6 +134,19 @@ pub(super) struct PendingCommand {
 }
 
 impl PendingCommand {
+    /// Whether this is a change the person made to the conversation's
+    /// permissions.
+    fn changes_permissions(&self) -> bool {
+        matches!(self.choice, Some(Choice::PermissionMode(_)))
+            || matches!(
+                self.repeat,
+                Some(
+                    Command::UpdatePermissionSettings { .. }
+                        | Command::DismissPermissionDenial { .. }
+                )
+            )
+    }
+
     pub(super) fn new(id: u64, command: &Command) -> Self {
         let text = match command {
             Command::Prompt { text, .. } if !text.trim().is_empty() => Some(text.clone()),
@@ -935,6 +948,8 @@ pub(super) struct Commands {
     /// Whether the messages [`Self::accepted`], which are saved, changed
     /// since [`Self::take_accepted_changed`].
     accepted_changed: bool,
+    /// See [`Self::permission_error`].
+    permission_error: Option<String>,
 }
 
 /// A turn that a held provider command may start. Codex answers `/goal
@@ -1169,16 +1184,29 @@ impl Commands {
     /// is still on its way, which the permissions panel says it is waiting
     /// on. Reading the settings again is the app's own doing, not theirs.
     pub(super) fn awaiting_permissions(&self) -> bool {
-        self.iter().any(|pending| {
-            matches!(pending.choice, Some(Choice::PermissionMode(_)))
-                || matches!(
-                    pending.repeat,
-                    Some(
-                        Command::UpdatePermissionSettings { .. }
-                            | Command::DismissPermissionDenial { .. }
-                    )
-                )
-        })
+        self.iter().any(PendingCommand::changes_permissions)
+    }
+
+    /// The error a change of this conversation's permissions, or a read of its
+    /// permission settings, last came to. It stands for as long as the
+    /// conversation reports it.
+    pub(super) fn permission_error(&self) -> Option<&str> {
+        self.permission_error.as_deref()
+    }
+
+    /// Keeps `error`, which `pending` came to, where that was a change of
+    /// permissions or a read of their settings, as Load settings asks for. The
+    /// same words said of anything else are no longer of them.
+    pub(super) fn failed_with(&mut self, pending: &PendingCommand, error: &str) {
+        let reads = pending
+            .repeat
+            .as_ref()
+            .is_some_and(reports_permission_settings);
+        if reads || pending.changes_permissions() {
+            self.permission_error = Some(error.to_owned());
+        } else {
+            self.permission_error.take_if(|known| known == error);
+        }
     }
 
     /// Adds a command to the end of the line without dispatching yet. Callers
@@ -1679,6 +1707,13 @@ impl Commands {
                 Effect::Choice(ref choice) => {
                     if !settling.choice_settled_by(choice, snapshot) {
                         self.settling.push(settling);
+                    } else if matches!(choice, Choice::PermissionMode(_))
+                        && !choice.shown_by(snapshot)
+                        && !snapshot.exited
+                        && reported_error(snapshot) != settling.error.as_deref()
+                    {
+                        // What undid the choice is what went wrong with it.
+                        self.permission_error = reported_error(snapshot).map(str::to_owned);
                     }
                 }
                 Effect::PermissionSettings => {
@@ -2169,6 +2204,88 @@ impl Runtime {
             .or_else(|| self.session.proof.clone().map(DaemonRun::from))
     }
 
+    /// Releases runtime state held by a failed or abandoned command (stop
+    /// flags, permission-mode choice, page/seek scroll guards, and any unsent
+    /// prompt or plan-change draft).
+    ///
+    /// When `collect_unsent` is `Some`, fresh unsent prompts are appended there
+    /// so the caller can return a batch to the composer in order; otherwise the
+    /// prompt and any messages lined up behind it return to the composer
+    /// immediately. Returns whether any draft or unconfirmed state changed.
+    pub(super) fn unwind_failed_command(
+        &mut self,
+        pending: &mut PendingCommand,
+        command: Option<Command>,
+        collect_unsent: Option<&mut Vec<Outgoing>>,
+    ) -> bool {
+        // A stop cagents could not carry out leaves what it named scheduled,
+        // and Stop offered again.
+        if pending.stops_scheduled() {
+            self.schedule_stops.clear();
+        }
+        // A Stop made here that came to nothing says nothing of how the turn
+        // ends: someone else may still stop it.
+        if pending.stops_turn() {
+            self.followups_go = None;
+            self.stopped_turn = None;
+        }
+        if let Some(Choice::PermissionMode(mode)) = &pending.choice
+            && self.mode_to_remember.as_ref() == Some(mode)
+        {
+            self.mode_to_remember = None;
+        }
+        if pending.page == Some(view::Page::Latest) {
+            self.scroll_memory.release(scroll::Edge::Latest);
+            self.scroll_memory.cancel_preserve(pending.id);
+        }
+        if pending.page.is_some() || pending.seeks() {
+            self.page_request = None;
+            self.earlier_asked = None;
+            self.later_asked = None;
+            self.sought = None;
+            self.scroll_memory.no_window_comes();
+            // Stop the failed request's own continuation.
+            // A newer gesture still gets to choose the next window.
+            if self.deferred_page != Some(HistoryNavigation::Seek) {
+                self.scroll_memory.release(scroll::Edge::Start);
+                self.scroll_memory.cancel_landing();
+                self.scroll_memory.give_up_return();
+                if self.deferred_page == Some(HistoryNavigation::ContinueSeek) {
+                    self.deferred_page = None;
+                }
+            }
+        }
+        let Some(outgoing) = pending.take_unsent() else {
+            return false;
+        };
+        if let Some(plan) = &pending.request {
+            self.return_plan_changes(plan, outgoing);
+            if collect_unsent.is_none() {
+                self.prepare_local_prompt();
+            }
+            return true;
+        }
+        if !outgoing.again.is_empty()
+            && let Some(command) = command
+        {
+            self.commands.return_unconfirmed(outgoing, command);
+            return true;
+        }
+        if let Some(unsent) = collect_unsent {
+            unsent.push(outgoing);
+            return false;
+        }
+        // A message the provider did not take goes back to the composer, and
+        // so does any written after it: sent without it, they would arrive out
+        // of order. Held follow-ups were written after it too, or are what it
+        // carried.
+        let mut messages = vec![outgoing];
+        messages.extend(self.commands.withdraw_messages());
+        self.take_back_lined_up(messages);
+        self.prepare_local_prompt();
+        true
+    }
+
     /// Drops commands still waiting locally when the live connection goes
     /// away, returning unsent messages to the composer or back to unconfirmed
     /// so a settling turn that will never report on the dead connection cannot
@@ -2183,63 +2300,15 @@ impl Runtime {
         let mut unsent = Vec::new();
         let mut changed = false;
         for (mut pending, command) in waiting {
-            if pending.stops_scheduled() {
-                self.schedule_stops.clear();
-            }
-            if pending.stops_turn() {
-                self.followups_go = None;
-                self.stopped_turn = None;
-            }
             if let Some(id) = &pending.recall {
                 self.recalling.retain(|recall| &recall.message.id != id);
-                if let Some(batch) = &self.recall_batch
-                    && !self
-                        .recalling
-                        .iter()
-                        .any(|recall| recall.batch.is_some_and(|member| member.batch == batch.id))
-                {
-                    self.recall_batch = None;
-                }
-            }
-            if let Some(Choice::PermissionMode(mode)) = &pending.choice
-                && self.mode_to_remember.as_ref() == Some(mode)
-            {
-                self.mode_to_remember = None;
-            }
-            if pending.page == Some(view::Page::Latest) {
-                self.scroll_memory.release(scroll::Edge::Latest);
-                self.scroll_memory.cancel_preserve(pending.id);
-            }
-            if pending.page.is_some() || pending.seeks() {
-                self.page_request = None;
-                self.earlier_asked = None;
-                self.later_asked = None;
-                self.sought = None;
-                self.scroll_memory.no_window_comes();
-                if self.deferred_page != Some(HistoryNavigation::Seek) {
-                    self.scroll_memory.release(scroll::Edge::Start);
-                    self.scroll_memory.cancel_landing();
-                    self.scroll_memory.give_up_return();
-                    if self.deferred_page == Some(HistoryNavigation::ContinueSeek) {
-                        self.deferred_page = None;
-                    }
-                }
+                self.end_answered_batch();
             }
             if !pending.asked.is_empty() {
                 self.answer_failed(&pending.asked, false);
                 changed |= std::mem::take(&mut self.draft_echo_settled);
             }
-            if let Some(outgoing) = pending.take_unsent() {
-                if let Some(plan) = &pending.request {
-                    self.return_plan_changes(plan, outgoing);
-                    changed = true;
-                } else if !outgoing.again.is_empty() {
-                    self.commands.return_unconfirmed(outgoing, command);
-                    changed = true;
-                } else {
-                    unsent.push(outgoing);
-                }
-            }
+            changed |= self.unwind_failed_command(&mut pending, Some(command), Some(&mut unsent));
         }
         if !unsent.is_empty() {
             self.take_back_lined_up(unsent);
@@ -6475,8 +6544,10 @@ mod tests {
         assert_eq!(runtime.commands.waiting(), 0);
         assert_eq!(runtime.commands.accepted().count(), 1);
         assert_eq!(runtime.composer.text().trim_end(), "Second prompt");
+        // The pane says nothing of the loss for its first moments.
+        app.chat_loss_shows_for_test(card);
         assert_eq!(
-            runtime.stopped(false, false).primary,
+            chat_runtime(&app, card).stopped(false, false).primary,
             Some(("Reconnect now", stopped::Press::Reconnect, true))
         );
         assert!(app.chat_ui.reattach.waits(card));
@@ -6508,8 +6579,9 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert!(runtime.commands.is_idle());
         assert_eq!(runtime.commands.accepted().count(), 1);
+        app.chat_loss_shows_for_test(card);
         assert_eq!(
-            runtime.stopped(false, false).primary,
+            chat_runtime(&app, card).stopped(false, false).primary,
             Some(("Reconnect now", stopped::Press::Reconnect, true))
         );
     }

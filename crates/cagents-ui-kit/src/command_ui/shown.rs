@@ -3,7 +3,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Shown {
     command: Option<Uuid>,
@@ -11,7 +11,7 @@ pub struct Shown {
 }
 
 /// An open form. What is written in it is kept apart; see [`State::unsent`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 struct Form {
     /// The command it edits, unless it is for a new one.
@@ -46,6 +46,21 @@ impl State {
                 command: draft.base.map(|(id, _)| id),
             }),
         }
+    }
+
+    pub fn hash_shown(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        if let Some(returning) = &self.returning {
+            0u8.hash(state);
+            returning.to.hash(state);
+            return;
+        }
+        1u8.hash(state);
+        self.open_command().hash(state);
+        self.draft
+            .as_ref()
+            .map(|draft| draft.base.map(|(id, _)| id))
+            .hash(state);
     }
 
     /// Has the view show `shown` again, a step at a time as

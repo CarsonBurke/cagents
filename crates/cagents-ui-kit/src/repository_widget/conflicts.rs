@@ -618,6 +618,94 @@ mod tests {
         assert_eq!(delete_conflict.source_surface, SourceSurface::Diff);
     }
 
+    fn press_conflict_strip_button(
+        mut element: Element<'_, RepositoryAction>,
+        label: &str,
+    ) -> (bool, Option<String>, Vec<RepositoryAction>) {
+        use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, mouse, widget::Tree};
+        use cosmic::iced::{Event, Point, Rectangle, Size};
+        use iced_accessibility::accesskit::Role;
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(1200.0, 800.0));
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let found = nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .find(|node| node.node().role() == Role::Button && node.node().label() == Some(label))
+            .unwrap_or_else(|| panic!("expected button labeled {label:?}"));
+        let disabled = found.node().is_disabled();
+        let description = found.node().description().map(str::to_owned);
+        let bounds = found
+            .node()
+            .bounds()
+            .unwrap_or_else(|| panic!("expected bounds for button labeled {label:?}"));
+        let center = Point::new(
+            ((bounds.x0 + bounds.x1) * 0.5) as f32,
+            ((bounds.y0 + bounds.y1) * 0.5) as f32,
+        );
+        let cursor = mouse::Cursor::Available(center);
+        let mut messages = Vec::new();
+        for event in [
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(event),
+                Layout::new(&node),
+                cursor,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+        }
+        (disabled, description, messages)
+    }
+
+    fn save_clean(runtime: &mut RepositoryRuntime, card: CardId) {
+        let identity = runtime.current_identity(card, PathBuf::from("notes.txt"));
+        let (revision, snapshot) = {
+            let DocumentState::Editable(document) = &mut runtime.document else {
+                panic!("editable document expected");
+            };
+            let snapshot = document.content.text();
+            let revision = document.revision;
+            document.active_save = Some(SaveTicket {
+                id: 1,
+                identity: identity.clone(),
+                revision,
+                history_revision: document.history.revision(),
+                basis: document.history.basis().cloned(),
+                snapshot_source: document.content.text_snapshot(),
+                snapshot: snapshot.clone(),
+            });
+            (revision, snapshot)
+        };
+        let content_hash = blake3::hash(snapshot.as_bytes());
+        drop(runtime.update(RepositoryAction::SaveFinished {
+            identity,
+            ticket: 1,
+            revision,
+            saved_text: snapshot,
+            result: Ok(SaveOutcome::Saved {
+                content_hash,
+                durability: SaveDurability::Durable,
+            }),
+        }));
+    }
+
     #[test]
     fn conflict_strip_keeps_mark_resolved_accessible_when_markers_remain() {
         let card = CardId::new();
@@ -635,15 +723,73 @@ mod tests {
         );
         assert!(runtime.selected_staging_selection(true).is_some());
 
+        // Clean with markers remaining: Mark resolved is pressable and emits
+        // StageSelected (staging still confirms once when markers remain).
+        let (disabled, description, messages) = press_conflict_strip_button(
+            super::super::view::conflict_strip(card, &runtime).unwrap(),
+            "Mark resolved",
+        );
+        assert!(!disabled);
+        assert_eq!(description.as_deref(), Some("Stage the file as it is now"));
+        assert!(
+            matches!(
+                &messages[..],
+                [RepositoryAction::StageSelected {
+                    card: pressed,
+                    stage: true,
+                }] if *pressed == card
+            ),
+            "{messages:?}"
+        );
+
         // Editing one conflict makes the buffer dirty while another remains:
-        // Save is offered alongside Mark resolved, and staging stays disabled
-        // until the edits are saved.
+        // the strip does not add a duplicate Save button (Ctrl+S and the
+        // header Save already save), and Mark resolved stays disabled until
+        // the edits are saved.
         keep(&mut runtime, card, 0, KeptLines::Upper);
         assert!(runtime.is_dirty());
         assert!(runtime.selected_staging_selection(true).is_none());
         let dirty_labels = labels(&runtime);
-        assert!(dirty_labels.iter().any(|label| label == "Save"));
+        assert!(
+            !dirty_labels.iter().any(|label| label == "Save"),
+            "markers-remaining conflict strip must not add a duplicate Save button: {dirty_labels:?}"
+        );
         assert!(dirty_labels.iter().any(|label| label == "Mark resolved"));
+        let (disabled, description, messages) = press_conflict_strip_button(
+            super::super::view::conflict_strip(card, &runtime).unwrap(),
+            "Mark resolved",
+        );
+        assert!(disabled);
+        assert_eq!(
+            description.as_deref(),
+            Some("Save your edits before marking resolved")
+        );
+        assert!(messages.is_empty(), "{messages:?}");
+
+        // Once saved (with markers still remaining), Mark resolved becomes
+        // pressable again.
+        save_clean(&mut runtime, card);
+        assert!(!runtime.is_dirty());
+        assert!(runtime.selected_staging_selection(true).is_some());
+        let saved_labels = labels(&runtime);
+        assert!(!saved_labels.iter().any(|label| label == "Save"));
+        assert!(saved_labels.iter().any(|label| label == "Mark resolved"));
+        let (disabled, description, messages) = press_conflict_strip_button(
+            super::super::view::conflict_strip(card, &runtime).unwrap(),
+            "Mark resolved",
+        );
+        assert!(!disabled);
+        assert_eq!(description.as_deref(), Some("Stage the file as it is now"));
+        assert!(
+            matches!(
+                &messages[..],
+                [RepositoryAction::StageSelected {
+                    card: pressed,
+                    stage: true,
+                }] if *pressed == card
+            ),
+            "{messages:?}"
+        );
     }
 
     #[test]

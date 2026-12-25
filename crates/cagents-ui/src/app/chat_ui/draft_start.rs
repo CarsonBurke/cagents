@@ -1933,7 +1933,7 @@ impl Cagents {
         // A message to resume stopped work, held while its conversation
         // reopened, may find it reopened stopped: saved history read without
         // a provider, say. It then takes the pane's way back first. While
-        // nothing can bring one back yet (its history still loading, say),
+        // nothing can bring one back yet (its folder still missing, say),
         // it waits for the change that can, as the message does.
         if !self.chat_start_pending(target.card)
             && self.chat_ui.resuming_on_attach.contains_key(&target.card)
@@ -2034,6 +2034,7 @@ impl Cagents {
         };
         // Stopped somewhere else, the turn leaves them to the reader.
         runtime.observe_stopped_followups(&latest);
+        runtime.observe_access_failure(&latest);
         // The daemon says when the limit is gone. The look back covers a
         // turn it never judges, and a reset that passes without word of it.
         if runtime.followups_wait_for_usage(&latest) {
@@ -2051,6 +2052,11 @@ impl Cagents {
                 tokio::time::sleep(wait).await;
                 Message::ChatUi(Action::DispatchQueued(target))
             });
+        }
+        // A sign-in refusal or missing allowance would only fail these again
+        // until access returns or the reader chooses Send now.
+        if runtime.followups_wait_for_access(&latest).is_some() {
+            return Task::none();
         }
         // Nobody asked its provider, parked while idle, for anything since
         // these were restored, so they start it again themselves, once.
@@ -3170,6 +3176,7 @@ impl Cagents {
                     }
                 }
             }
+            IdleResumeAction::RetrySideQuestion => self.retry_side_question(target),
             IdleResumeAction::PermissionMode { mode, remember } => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.mode_to_remember = remember.then(|| mode.clone());

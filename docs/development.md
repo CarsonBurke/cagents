@@ -3543,9 +3543,9 @@ itself, so bring its worktree up to date with `origin/main` first.
 
 It squash-merges the PR pinned to the head it checked (a REST merge with
 `sha=`), so a push made meanwhile can't land unseen. The squash message is the PR
-title with `(#1234)` and a `*` bullet per commit message, with AI attribution
-lines removed: a `…-by:` trailer whose value is Claude, Anthropic, OpenAI,
-Codex, ChatGPT, GPT or Copilot (`Co-Authored-By`, `Generated-by`,
+title with `(#1234)` and a `*` bullet for each commit `main` lacks, with AI
+attribution lines removed: a `…-by:` trailer whose value is Claude, Anthropic,
+OpenAI, Codex, ChatGPT, GPT or Copilot (`Co-Authored-By`, `Generated-by`,
 `Assisted-by`), an `AI-…:` trailer, a line that is only a "Generated with",
 "Made with" or similar footer naming one of them, with an optional emoji and
 link, and lines with `noreply@anthropic.com`, `noreply@openai.com` or
@@ -4900,9 +4900,13 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
   no client is there that could start the service again: it has to come back by
   itself, or within 2 s of the first client where the strike left no process.
   `--installer` has another installer begin during every switch and keep services
-  from starting for 2 s. The switch is asked for again when it was put off for that,
-  and fails when it gave up for another reason. Each line says whether the installer
-  was in the way, and a run in which it never was fails.
+  from starting for 2 s, or as many as it says, up to 60; the held turns take that much
+  longer. The switch is asked for again when it
+  was put off for that, and fails when it gave up for another reason. Each line says
+  whether the installer was in the way, and a run in which it never was fails. With
+  `--install` it is at work before Update is pressed: no other version may serve before
+  it is done, the service has to go on by itself within 5 s of its end, and the command
+  that asked must not have failed. A release up to 0.2.19 has nothing it could hold up.
 - `--chats 80 --terminals 30 --providers codex,agy,muse,omp --other-chats 2` is a
   large workload, and `--past 1200` puts that many closed agents with their runs
   into the store.
@@ -4912,19 +4916,25 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
   Some flushes run side by side, so their times add up to more than a client waits.
   `strace` slows the switch, so no time limit applies, and a traced service takes
   every caller for a sandboxed one.
-- `--steps` keeps what each part of the new version's start took, by its own account.
+- `--steps` keeps how the old service let go and what each part of the new one's start
+  took, by their own account. With `--install`, for releases from 0.2.20 on, it starts
+  the installed service again, as only one that is started here writes `service.log`.
 - `--computers 3` links three private users, over an `ssh` of its own, and presses
   Update on the first.
 
 It fails when a prompt, a terminal's line, an approval or a run is lost, doubled
-or stuck, when a chat's permission mode differs, when another version serves than
-was asked for, or when no chat was at work, and names each. Where commands go on
+or stuck, when a chat's permission mode differs, when a turn finished and its run
+says otherwise, when another version serves than was asked for, or when no chat was at
+work, and names each. With `--windows` it also fails when the window stays on the old
+version or shows something else once it has followed, when it gave up on the chat it
+shows, which was started from the command line, and when that chat isn't connected and
+in view at the end. Where commands go on
 during the switch, none may fail, and none may wait: 300 ms without a service that
 serves is the most, 2 s after a strike, and a command may take that much longer than
 twice what it took before. Updates from 0.2.19 are timed without a limit.
 `--report FILE` keeps every number, `--keep` the private user's files, with what the
-service said in `service.log` (`--way update`, up to a strike after which a client
-started it).
+service said in `service.log` (`--way update` or `--steps`, up to a strike after
+which a client started it).
 
 `scripts/prove-network` presses Update on one of three linked private users, each
 with a release installed and a service of its own, and puts something in the way:
