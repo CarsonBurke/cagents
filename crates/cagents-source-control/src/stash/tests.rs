@@ -511,6 +511,43 @@ fn a_tracked_file_beside_another_repository_comes_back() {
 }
 
 #[test]
+fn a_repository_beside_tracked_files_is_never_lost_with_their_folder() {
+    let fixture = Fixture::new();
+    let lib = fixture.work.join("lib");
+    let nested = lib.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fixture.write("lib/nested/file", "one\n");
+    git(&fixture.work, &["add", "lib"]);
+    git(&fixture.work, &["commit", "-m", "lib"]);
+    git(&nested, &["init"]);
+    git(&nested, &["commit", "--allow-empty", "-m", "only here"]);
+
+    let aside = fixture.work.with_file_name("aside");
+    fs::rename(&lib, &aside).unwrap();
+    fixture.write("lib", "a file now\n");
+    git(&fixture.work, &["add", "--all", "lib"]);
+    assert!(applied(&fixture.push("file")));
+    fs::remove_dir_all(&lib).unwrap();
+    fs::rename(&aside, &lib).unwrap();
+
+    let stash = fixture.list().remove(0);
+    let reason = refused(fixture.restore(&stash));
+    assert!(
+        reason.contains("Restoring could delete lib/nested/.git,"),
+        "{reason}"
+    );
+    assert!(nested.join(".git").is_dir());
+    assert_eq!(fixture.messages(), ["file"]);
+
+    // Doing as it says is enough.
+    fs::rename(nested.join(".git"), &aside).unwrap();
+    assert!(applied(&fixture.restore(&stash)));
+    assert_eq!(fixture.read("lib").as_deref(), Some("a file now\n"));
+    assert!(aside.join("HEAD").is_file());
+    assert!(fixture.list().is_empty());
+}
+
+#[test]
 fn a_repository_above_or_below_a_stashed_file_is_never_touched() {
     for (stashed, repository) in [("folder/file", "folder"), ("tracked", "tracked/nested")] {
         let fixture = Fixture::new();

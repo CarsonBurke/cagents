@@ -14,6 +14,7 @@ use cagents::{
 };
 use std::{
     collections::{BTreeSet, HashSet},
+    fmt,
     path::Path,
     sync::LazyLock,
 };
@@ -135,8 +136,8 @@ fn listed_submodules(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
         })
 }
 
-fn repository_in_the_way(doing: &str, path: &RepoPath) -> String {
-    format!("{doing} could delete {path}, a Git repository of its own. Move it away first.")
+fn repository_in_the_way(doing: &str, repository: impl fmt::Display) -> String {
+    format!("{doing} could delete {repository}, a Git repository of its own. Move it away first.")
 }
 
 /// "WIP on <branch>: <commit> <subject>" when nobody gave a message, and
@@ -840,15 +841,26 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             if git.symlink_metadata().is_err() {
                 continue;
             }
-            // Git restores files it tracks beside another repository's own.
-            if !folders.contains(&path) {
-                let at = BTreeSet::from([path.clone()]);
-                let tracked = self.listing(&["ls-files", "--stage", "-z"], &at, cancellation)?;
-                if !tracked.is_empty() && listed_submodules(&tracked).all(|at| at != path) {
-                    continue;
-                }
+            let at = BTreeSet::from([path.clone()]);
+            let tracked = self.listing(&["ls-files", "--stage", "-z"], &at, cancellation)?;
+            // Git tracks files beside another repository's own.
+            let beside = !tracked.is_empty()
+                && listed_submodules(&tracked).all(|submodule| submodule != path);
+            if !beside {
+                return Ok(Some(repository_in_the_way("Restoring", &path)));
             }
-            return Ok(Some(repository_in_the_way("Restoring", &path)));
+            // It restores those one by one, except where a file takes the
+            // place of the whole folder.
+            if folders
+                .iter()
+                .any(|folder| path.as_path().starts_with(folder.as_path()))
+            {
+                // Without the tracked files, which would count as deleted.
+                return Ok(Some(repository_in_the_way(
+                    "Restoring",
+                    format_args!("{path}/.git"),
+                )));
+            }
         }
         // Git doesn't list what is in a submodule that isn't checked out.
         if let Some(path) = listed_submodules(&within).find(|at| {
