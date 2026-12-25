@@ -21,6 +21,8 @@ pub(super) struct Dialogs {
     pub(super) unsent_pull_requests: Vec<crate::model::UnsentPullRequest>,
     /// Opening or dismissing a newer draft supersedes in-flight draft recovery.
     pub(super) pull_request_generation: u64,
+    /// The latest read of the open draft's branch.
+    pub(super) pull_request_reads: u64,
     pub(super) dirty_repository_close: Option<DirtyRepositoryClose>,
     pub(super) chat_close_confirm: Option<chat_close::ChatCloseConfirm>,
     pub(super) transient_work_close: Option<window::Id>,
@@ -1170,6 +1172,27 @@ impl Cagents {
                     .into(),
             );
         }
+        if let Some(mut line) = dialog.branch_line() {
+            let uncommitted = self
+                .sidebar_model
+                .project(dialog.project_id)
+                .and_then(|project| {
+                    project
+                        .worktrees
+                        .iter()
+                        .find(|row| dialog.worktree.as_ref() == Some(&row.path))
+                })
+                .and_then(|row| row.dirty.as_ref())
+                .is_some_and(|dirty| dirty.is_dirty());
+            if uncommitted && dialog.push().is_some() {
+                line.push_str(" Uncommitted changes stay here.");
+            }
+            rows.push(
+                design::caption(line)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .into(),
+            );
+        }
         let refusal = self.pull_request_refusal(dialog).map(|why| {
             let read_again = self.pull_request_unread_project().map(|project| {
                 crate::ui_controls::button::quiet("Try again")
@@ -1185,7 +1208,7 @@ impl Cagents {
         let actions = dialog_ui::confirmation_actions_beside(
             refusal,
             crate::ui_controls::button::secondary("Cancel").on_press(Message::CancelDialog),
-            crate::ui_controls::button::primary("Create").on_press_maybe(
+            crate::ui_controls::button::primary(dialog.create_label()).on_press_maybe(
                 self.pull_request_submission_allowed()
                     .then_some(Message::SubmitPullRequest),
             ),
@@ -1478,6 +1501,7 @@ mod tests {
             retry_confirmation: None,
             candidate: None,
             edited: false,
+            reading: None,
         }
     }
 
