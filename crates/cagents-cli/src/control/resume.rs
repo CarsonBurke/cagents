@@ -148,7 +148,7 @@ fn listed(
     CommandOutput {
         command: "resume",
         human: if super::human_output() {
-            listed_human(found, flag, program, limit)
+            listed_human(found, flag, program, limit, super::budget::line_width())
         } else {
             String::new()
         },
@@ -174,8 +174,8 @@ fn listed_human(
     flag: &str,
     program: &str,
     limit: Option<usize>,
+    width: usize,
 ) -> String {
-    let width = super::budget::line_width();
     let mut lines = Vec::new();
     match found.sessions.len() {
         0 => lines.push("No stopped chats to resume.".to_owned()),
@@ -405,7 +405,13 @@ mod tests {
             output.data["stopped"][0]["failure"],
             "Antigravity sign-in needs attention"
         );
-        let text = listed_human(&found, "--all", "cagents --device desktop", None);
+        let text = listed_human(
+            &found,
+            "--all",
+            "cagents --device desktop",
+            None,
+            crate::control::budget::LINE_WIDTH,
+        );
         assert!(text.starts_with("1 stopped chat can be resumed:"), "{text}");
         assert!(
             text.contains(&format!("{id}  Antigravity, Fix the build")),
@@ -432,7 +438,13 @@ mod tests {
             sessions: (0..50).map(|_| found.sessions[0].clone()).collect(),
             in_app_only: 0,
         };
-        let text = listed_human(&many, "--all", "cagents", None);
+        let text = listed_human(
+            &many,
+            "--all",
+            "cagents",
+            None,
+            crate::control::budget::LINE_WIDTH,
+        );
         assert_eq!(text.lines().count(), 1 + 2 * 20 + 2, "{text}");
         assert!(text.contains("\n+30 more stopped chats\n"), "{text}");
         assert!(
@@ -450,7 +462,13 @@ mod tests {
         let limited = listed(&many, "--all", "cagents", Some(5)).data;
         assert_eq!(limited["stopped"].as_array().unwrap().len(), 5);
         assert_eq!(limited["omitted"], 45);
-        let empty = listed_human(&StoppedSessions::default(), "--all", "cagents", None);
+        let empty = listed_human(
+            &StoppedSessions::default(),
+            "--all",
+            "cagents",
+            None,
+            crate::control::budget::LINE_WIDTH,
+        );
         assert_eq!(empty, "No stopped chats to resume.");
     }
 

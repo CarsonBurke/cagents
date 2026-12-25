@@ -916,6 +916,7 @@ impl PrivateHome {
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_DATA_HOME", root.join("data"))
             .env("XDG_CACHE_HOME", root.join("cache"))
+            .env_remove("COLUMNS")
             .timeout(Duration::from_secs(10))
             .output_limits(64 * 1024, 64 * 1024);
         if json {
