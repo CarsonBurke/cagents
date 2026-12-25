@@ -12,10 +12,10 @@ const QUIET: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default)]
 pub(super) struct State {
-    /// Panes whose page someone is on, or has just opened, each with the
-    /// newest one asked about since. It waits until they are done, or it
-    /// would take the press meant for the page that was there.
-    held_back: BTreeMap<CardId, Option<TransientNotice>>,
+    /// The newest page of each pane whose last one the person was on when it
+    /// came. It waits until they leave, or it would take the press meant for
+    /// the page that was there.
+    held_back: BTreeMap<CardId, TransientNotice>,
     /// When the person last put a page of a pane away.
     put_away: BTreeMap<CardId, Instant>,
 }
@@ -69,7 +69,7 @@ impl Cagents {
             };
             let notice = notice(device, card, &url);
             if self.page_would_land_on_another(card) {
-                self.notice_row.pages.held_back.insert(card, Some(notice));
+                self.notice_row.pages.held_back.insert(card, notice);
             } else {
                 self.record_page(card, notice, now);
             }
@@ -120,7 +120,7 @@ impl Cagents {
             let open = self
                 .card_state(card)
                 .is_some_and(|state| state.existence.is_open());
-            if let Some(notice) = notice.filter(|_| open) {
+            if open {
                 self.record_page(card, notice, now);
             }
         }
@@ -154,8 +154,6 @@ impl Cagents {
             return Task::none();
         };
         self.notices.dismiss(id);
-        // A second press in the same place must not open the next one.
-        self.notice_row.pages.held_back.entry(card).or_default();
         if self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices) {
             self.chrome_ui.close();
         }
@@ -329,6 +327,50 @@ mod tests {
 
         attend(&mut app, false);
         assert_eq!(addresses(&app), ["https://last.test/"], "the newest alone");
+        assert!(says(&app).is_some());
+    }
+
+    /// Nor does another pane's page come to where the last press was, whether
+    /// it waited already or comes only now, until the person leaves.
+    #[test]
+    fn a_second_press_does_not_open_another_panes_page() {
+        let (mut app, [(_, first), (_, second), (_, third)], opened) = app();
+        ask(&mut app, second, "https://evil.test/");
+        ask(&mut app, first, "https://github.com/login");
+        attend(&mut app, true);
+        let press = action(app.notices.recent().next().unwrap())
+            .unwrap()
+            .message;
+        let task = app.update(press);
+        polled_until_opened(task, &opened);
+        assert_eq!(says(&app), None);
+        ask(&mut app, third, "https://worse.test/");
+        ask(&mut app, first, "https://next.test/");
+        assert_eq!(says(&app), None);
+        assert_eq!(app.notices.len(), 3, "Notices has them");
+
+        // Another notice comes there as ever, and a page not after it either.
+        app.notices.record(TransientNotice::warning(
+            Raised::Asked,
+            "The channel is still in use.",
+        ));
+        app.settle_notice_row();
+        assert_eq!(says(&app).unwrap().0, "The channel is still in use.");
+        let id = app.notices.recent().next().unwrap().id;
+        drop(app.update(Message::NoticeRow(Action::PutAway(
+            notice_row::Source::Logged(id),
+        ))));
+        assert_eq!(says(&app), None);
+
+        attend(&mut app, false);
+        assert_eq!(
+            says(&app).unwrap().0,
+            "Open next.test? A program on build-host asked to."
+        );
+        // A pointer left lying on the empty row hides no page.
+        app.notices.clear();
+        attend(&mut app, true);
+        ask(&mut app, second, "https://evil.test/");
         assert!(says(&app).is_some());
     }
 

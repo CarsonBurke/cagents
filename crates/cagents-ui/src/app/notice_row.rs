@@ -153,6 +153,9 @@ pub(super) struct State {
     /// newer takes its place.
     attended: bool,
     held: Option<Source>,
+    /// The row has said something since the person came to it, so they may be
+    /// pressing there: no web page moves into that place until they leave.
+    said: bool,
     /// The stops asked for in this window's run. One a former run left is in
     /// Notices alone.
     asked_stops: HashSet<TerminalId>,
@@ -299,13 +302,33 @@ impl Cagents {
         self.settle_asked_pages(now);
         if !self.notice_row.attended {
             self.notice_row.held = None;
+            self.notice_row.said = false;
             return;
         }
-        let answers = self.standing_answers();
-        let holds = |held| answers.contains(&held);
-        if !self.notice_row.held.is_some_and(holds) {
-            self.notice_row.held = answers.first().copied();
-        }
+        self.notice_row.held = self.shown_answer(&self.standing_answers());
+        self.notice_row.said |= self.notice_row.held.is_some();
+    }
+
+    /// Which of the standing `answers` the row says: the one the person is on,
+    /// or else the newest that may take its place. A press of theirs can still
+    /// land there, and must not open a page they haven't read about.
+    fn shown_answer(&self, answers: &[Source]) -> Option<Source> {
+        let is_page = |source| match source {
+            Source::Logged(id) => self
+                .notices
+                .get(id)
+                .is_some_and(|entry| matches!(entry.notice.key, Some(NoticeKey::PageAsked(_)))),
+            Source::Stop(_) => false,
+        };
+        self.notice_row
+            .held
+            .filter(|held| answers.contains(held))
+            .or_else(|| {
+                answers
+                    .iter()
+                    .copied()
+                    .find(|source| !(self.notice_row.said && is_page(*source)))
+            })
     }
 
     pub(super) fn update_notice_row(&mut self, action: Action) -> Task<Message> {
@@ -364,11 +387,11 @@ impl Cagents {
         Task::none()
     }
 
-    /// Gives the focused pane the keyboard once the row has nothing left to
-    /// say. Until then the next answer has its own controls in the same place,
-    /// for the pointer and the keyboard alike.
+    /// Gives the focused pane the keyboard once the row says nothing more.
+    /// Until then the next answer has its own controls in the same place, for
+    /// the pointer and the keyboard alike.
     pub(super) fn focus_after_answer(&self) -> Task<Message> {
-        if self.standing_answers().is_empty()
+        if self.shown_answer(&self.standing_answers()).is_none()
             && let Some(card) = self.workspace.focused()
             && self.card_holds_keyboard(card)
         {
@@ -564,11 +587,7 @@ impl Cagents {
     /// What the row says now.
     fn answer(&self) -> Option<Answer<'_>> {
         let answers = self.standing_answers();
-        let source = self
-            .notice_row
-            .held
-            .filter(|held| answers.contains(held))
-            .or_else(|| answers.first().copied())?;
+        let source = self.shown_answer(&answers)?;
         match source {
             Source::Logged(id) => {
                 let entry = self.notices.get(id)?;
