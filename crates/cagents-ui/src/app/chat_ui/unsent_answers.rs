@@ -46,6 +46,24 @@ pub(super) fn initial(field: &chat::Field) -> Vec<String> {
     }
 }
 
+/// What was typed among `answers`, without the choices, which mean nothing
+/// once their question is gone, and whether some of it was sent and may have
+/// arrived.
+fn typed_words(answers: impl IntoIterator<Item = UnsentAnswer>) -> Option<(String, bool)> {
+    let mut sent = false;
+    let mut typed = Vec::new();
+    for mut answer in answers {
+        if let Some(at) = answer.typed.filter(|at| *at < answer.values.len()) {
+            let text = answer.values.swap_remove(at);
+            if !text.trim().is_empty() {
+                sent |= answer.sent;
+                typed.push(text);
+            }
+        }
+    }
+    (!typed.is_empty()).then(|| (typed.join("\n"), sent))
+}
+
 impl Runtime {
     /// The answers begun and not sent, with those whose question hasn't come
     /// back yet. A secret is never among them.
@@ -171,28 +189,17 @@ impl Runtime {
                 .saved_answers
                 .iter()
                 .any(|answer| self.commands.answering(&answer.request))
+            // Last, since it takes the answers.
+            && let Some((words, sent)) = typed_words(std::mem::take(&mut self.saved_answers))
         {
-            let mut sent = false;
-            let mut typed = Vec::new();
-            for mut answer in std::mem::take(&mut self.saved_answers) {
-                if let Some(at) = answer.typed.filter(|at| *at < answer.values.len()) {
-                    let text = answer.values.swap_remove(at);
-                    if !text.trim().is_empty() {
-                        sent |= answer.sent;
-                        typed.push(text);
-                    }
-                }
-            }
-            if !typed.is_empty() {
-                // Whoever is writing goes on where they are.
-                self.prepend_to_draft_with_selection(&typed.join("\n"), Vec::new(), true);
-                self.note_attempt(if sent {
-                    QUESTION_GONE_IN_DOUBT
-                } else {
-                    QUESTION_GONE
-                });
-                self.draft_echo_settled = true;
-            }
+            // Whoever is writing goes on where they are.
+            self.prepend_to_draft_with_selection(&words, Vec::new(), true);
+            self.note_attempt(if sent {
+                QUESTION_GONE_IN_DOUBT
+            } else {
+                QUESTION_GONE
+            });
+            self.draft_echo_settled = true;
         }
     }
 }
@@ -239,6 +246,36 @@ impl Cagents {
             ))
         });
         answers
+    }
+
+    /// What was typed for the questions of `card`'s chat, for a close that
+    /// ends them, and whether some of it may have arrived.
+    pub(super) fn words_for_questions(&self, card: CardId) -> Option<(String, bool)> {
+        let CardKind::Chat(session) = &self.card_state(card)?.kind else {
+            return None;
+        };
+        match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => typed_words(runtime.unsent_answers()),
+            _ => typed_words(
+                self.chat_ui
+                    .unsent_answers
+                    .iter()
+                    .filter(|answer| answer.chat == session.id)
+                    .cloned(),
+            ),
+        }
+    }
+
+    /// Lets go of the answers begun in `card`'s chat `session`, once its close
+    /// has kept their words. A chat that comes back would have them twice.
+    pub(super) fn forget_unsent_answers(&mut self, card: CardId, session: TerminalId) {
+        self.chat_ui
+            .unsent_answers
+            .retain(|answer| answer.chat != session);
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            runtime.answers.clear();
+            runtime.saved_answers.clear();
+        }
     }
 
     /// Gives `runtime` what was saved of its conversation's answers.
@@ -416,6 +453,54 @@ mod tests {
             };
             assert_eq!(app.unsent_text().answers.len(), saved);
             assert_eq!(chat_runtime(&app, card).unsent_text().trim_end(), draft);
+        }
+    }
+
+    /// Ending the chat ends its question, so what was typed for it is kept
+    /// with the draft, whether or not the question is still asked, and says
+    /// when it may have arrived. While the agent goes on it stays an answer.
+    #[test]
+    fn words_typed_for_a_question_are_kept_when_its_chat_ends() {
+        for (asked, sent, draft, text) in [
+            (
+                true,
+                false,
+                "Then tidy up",
+                "It has the trace\nThen tidy up",
+            ),
+            (true, false, "", "It has the trace"),
+            (
+                false,
+                false,
+                "Then tidy up",
+                "It has the trace\nThen tidy up",
+            ),
+            (true, true, "Then tidy up", "It has the trace\nThen tidy up"),
+        ] {
+            let (mut app, card) = begun();
+            let target = chat_runtime(&app, card).target;
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            runtime.replace_draft(text_editor::Content::with_text(draft));
+            if sent {
+                runtime.answer_failed("1", true);
+            }
+            if !asked {
+                let mut snapshot = (*runtime.snapshot).clone();
+                snapshot.generation += 1;
+                snapshot.requests.clear();
+                show_chat_snapshot_for_test(&mut app, card, snapshot);
+            }
+            assert_eq!(app.draft_to_keep(card, None).text.trim_end(), draft);
+            assert!(app.close_keeps_unsent(card, dialog_ui::Question::StopWorkingChat));
+
+            drop(app.update(Message::EndCard(card)));
+            assert!(app.chat_close_asked(card));
+            drop(app.update(Message::ConfirmChatClose));
+
+            let kept = &app.durable.kept_chat_drafts[&card];
+            assert_eq!(kept.text.trim_end(), text);
+            assert_eq!(kept.sending, sent);
+            assert!(app.chat_ui.unsent_answers.is_empty());
         }
     }
 

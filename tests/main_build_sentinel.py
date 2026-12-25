@@ -180,12 +180,14 @@ if Path('broken-' + lane).exists():
 import json, os, re, sys
 from urllib.parse import parse_qs, urlsplit
 arguments = sys.argv[1:]
+comments = os.environ['SENTINEL_CALLS'] + '.comments'
+cut = os.environ.get('SENTINEL_CUT_SHORT') and 'GET' not in arguments
 def record(*call):
     with open(os.environ['SENTINEL_CALLS'], 'a') as out:
         out.write(json.dumps(call) + '\\n')
 def answer(status, body, **headers):
-    print(f'HTTP/2.0 {status} Said', *(f"{name.replace('_', '-')}: {value}" for name, value in headers.items()), '', json.dumps(body), sep='\\r\\n')
-    sys.exit(0 if status < 300 else 1)
+    print(f'HTTP/2.0 {status} Said', *(f"{name.replace('_', '-')}: {value}" for name, value in headers.items()), '', json.dumps(body)[:5 if cut else None], sep='\\r\\n')
+    sys.exit(0 if status < 300 and not cut else 1)
 if arguments[:3] == ['api', '--include', '--allow-escape-sequences']:
     # Recorded by what it does to an issue, as ['issue', 'comment', '42', '--body', ...].
     method, path = arguments[arguments.index('--method') + 1], arguments[-1]
@@ -194,9 +196,19 @@ if arguments[:3] == ['api', '--include', '--allow-escape-sequences']:
     if method == 'GET' and urlsplit(path).path == 'search/issues':
         does = 'list'
         record('issue', does, *parse_qs(urlsplit(path).query)['q'])
+    elif method == 'GET' and re.fullmatch('repos/fixture/repository/issues/42/comments', urlsplit(path).path):
+        since = parse_qs(urlsplit(path).query)['since'][0]
+        record('comments since', since)
+        posted = map(json.loads, open(comments)) if os.path.exists(comments) else ()
+        answer(200, [{'body': said} for at, said in posted if at >= since])
     elif method == 'POST' and where and where[2]:
         does = 'comment'
         record('issue', does, where[1], '--body', fields['body'])
+        if at := os.environ.get('SENTINEL_COMMENT_POSTED'):
+            with open(comments, 'a') as out:
+                out.write(json.dumps([at, fields['body']]) + '\\n')
+            if not cut:
+                sys.exit(1)
     elif method == 'POST' and where and not where[1]:
         does = 'create'
         record('issue', does, '--title', fields['title'], '--body', fields['body'])
@@ -2329,6 +2341,49 @@ if Path('warning-' + lane).exists():
         self.assertEqual(calls, ["edit", "comment", "close", "close"])
         self.assertEqual(json.loads((self.state / "watcher-issue.json").read_text()),
                          {"github_repository": "fixture/repository", "issue": 42})
+
+    def test_a_comment_posted_though_its_answer_was_lost_is_not_posted_again(self):
+        self.state.mkdir()
+        path = self.state / "watcher-issue.json"
+
+        def status(error=None, **environment):
+            """What a tick did to the issue, once it ended with ERROR or without one."""
+            self.now += 3600
+            before = len(self.recorded()) if self.calls.exists() else 0
+            at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now))
+            with (patch.object(sentinel.time, "time", side_effect=lambda: self.now), contextlib.redirect_stderr(io.StringIO()),
+                  patch.dict(os.environ, {name: value or at for name, value in environment.items()})):
+                sentinel.report_watcher_status(self.state, "fixture/repository", error)
+            return [entry[1] for entry in self.recorded()[before:] if entry[0] == "issue"]
+
+        self.assertEqual(status(RuntimeError("first")), ["list", "create"])
+        # Its connection ended before any answer, or within one.
+        for lost in ({"SENTINEL_COMMENT_POSTED": ""}, {"SENTINEL_COMMENT_POSTED": "", "SENTINEL_CUT_SHORT": "1"}):
+            with self.subTest(lost=lost):
+                incident = json.loads(path.read_text()) | {"error": "RuntimeError: again", "reported": True}
+                incident.pop("recovered", None)
+                path.write_text(json.dumps(incident))
+                if "SENTINEL_CUT_SHORT" in lost:
+                    # The edit before it is answered.
+                    sent = sentinel.github
+                    with patch.object(sentinel, "github", side_effect=lambda *a, **k: {} if a[2] == "PATCH" else sent(*a, **k)):
+                        self.assertEqual(status(**lost), ["comment"])
+                else:
+                    self.assertEqual(status(**lost), ["edit", "comment"])
+                self.assertEqual(status(), ["edit", "close"])
+                self.assertEqual(json.loads(path.read_text()), {"github_repository": "fixture/repository", "issue": 42})
+        # One that says the same of an earlier recovery is not this one, which never arrived.
+        status(RuntimeError("third"))
+        self.assertEqual(status(SENTINEL_COMMENT_FAIL="1"), ["edit", "comment"])
+        self.assertEqual(status(), ["edit", "comment", "close"])
+
+    def test_an_answer_cut_short_is_a_report_that_failed(self):
+        self.commit("broken", broken="ui")
+        with patch.dict(os.environ, SENTINEL_CUT_SHORT="1"), \
+                self.assertRaisesRegex(sentinel.GitHubNotificationError, "HTTP 201, but its answer was cut short"):
+            self.tick()
+        self.assertFalse((self.state / "watcher-issue.json").exists())
+        self.assertIn("pending", self.saved())
 
     def test_release_bundles_that_stopped_coming_are_reported_until_they_resume(self):
         prebuilder = self.root / "prebuild-release"
