@@ -1232,6 +1232,51 @@ fn a_message_that_went_is_not_said_to_be_unsent() {
     );
 }
 
+/// A prompt whose sender waits for its run went, however the wait ended.
+#[test]
+fn a_prompt_that_waited_says_how_its_run_stood() {
+    let running = "agent 1a2b3c4d (codex) run 5e6f7a8b Running (wait timed out)\n";
+    let failed = "agent 1a2b3c4d (codex) run 5e6f7a8b Failed\n";
+    for (ended, printed, says) in [
+        (
+            ToolStatus::Stopped,
+            "Accepted agent 1a2b3c4d run 5e6f7a8b\n",
+            RowStatus::warning("Stopped waiting"),
+        ),
+        (
+            ToolStatus::Failed,
+            running,
+            RowStatus {
+                detail: Some("The wait timed out".to_owned()),
+                ..RowStatus::live(state_phrase(State::Running)).quiet()
+            },
+        ),
+        (
+            ToolStatus::Failed,
+            failed,
+            RowStatus::error(state_phrase(State::Failed)).quiet(),
+        ),
+    ] {
+        let mut item = running_command("sent", "cagents agent send 1a2b3c4d --wait Continue");
+        if let ItemContent::Command { status, output, .. } = &mut item.content {
+            *status = ended;
+            *output = printed.into();
+        }
+        let coordinated = Coordinated::of(chat::coordination::recognize(&item, Provider::Claude));
+        let step = coordinated.step();
+        let (status, output) = reported(&item, step);
+        let Kind::Message(message) = &step.reading.kind else {
+            panic!("a message");
+        };
+        assert_eq!(status, ended, "{printed}");
+        assert_eq!(
+            message_state(&step.reading, message, status, output),
+            says,
+            "{printed}"
+        );
+    }
+}
+
 /// Claude addresses an agent by the agent ID it gave it, never by the
 /// call that started it: the card names the agent as its tab does, and
 /// one the conversation does not list without showing its ID.

@@ -1241,6 +1241,13 @@ fn message_state(
 ) -> RowStatus {
     let receipt = reading.outcome.receipt.as_ref();
     let answered = !reading.outcome.messages.is_empty();
+    // The prompt went: what failed is the run it began, or the wait for it.
+    if status == ToolStatus::Failed
+        && message.waits
+        && let Some(run) = &reading.outcome.run
+    {
+        return run_status(run);
+    }
     match (status, receipt) {
         (ToolStatus::Running, _) if message.waits => RowStatus::live("Waiting for an answer"),
         (ToolStatus::Running, _) => RowStatus::live("Sending"),
