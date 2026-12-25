@@ -1566,7 +1566,7 @@ mod action_tests {
         assert_eq!(last(), at(here));
         assert_eq!(sent(&app), [at(here)]);
         assert_eq!(
-            app.status.as_ref().unwrap().message,
+            app.notices.recent().next().unwrap().notice.message,
             format!("Port {there} on links-test opens as port {here} on this computer.")
         );
 
