@@ -1799,6 +1799,7 @@ impl Cagents {
     /// The pane leaves the strip later, in one edit with everything else the
     /// projection changes there: see `SharedViews::strip_detached`.
     pub(super) fn detach_shared_pane(&mut self, id: CardId) {
+        self.note_front_going(id);
         self.clear_retained_editor_change(id);
         self.shared_views.pending_reveals.remove(&id);
         self.shared_views.defaults.remove(&id);
@@ -1863,8 +1864,8 @@ impl Cagents {
     /// read, and any navigation already in flight, where the reader left them.
     ///
     /// `front` is the pane in front before the first pane was detached. Nobody
-    /// here asked for the one that takes its place, unless they moved it away,
-    /// or for the first in a strip, unless they have just opened the strip.
+    /// here asked for the one that takes its place, unless they moved it away or
+    /// closed it, or for the first in a strip, unless they have just opened the strip.
     pub(super) fn finish_shared_viewport_projection(
         &mut self,
         front: Option<CardId>,
