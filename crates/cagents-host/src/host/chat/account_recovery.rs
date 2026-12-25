@@ -2,8 +2,15 @@ use super::*;
 use crate::{
     account::routing::Reach,
     chat::runtime::{IdleCloseOutcome, idle_close_left_open},
-    host::agent_execution::account_selection::{self, AccountSelection},
+    host::agent_execution::{
+        account_selection::{self, AccountSelection},
+        continuation::Carried,
+    },
 };
+
+/// How long a moved conversation's provider has to become ready and take the
+/// settings the conversation had, before its window is answered.
+const TAKES_SETTINGS: Duration = Duration::from_secs(10);
 
 /// An automatic switch of an idle conversation, rather than the recovery of
 /// one whose account is gone.
@@ -21,6 +28,9 @@ pub(in crate::host) struct AutomaticSwitch<'a, 'gate> {
     /// The person chose the other account, so a conversation that keeps its
     /// own moves too.
     pub(in crate::host) chosen: bool,
+    /// The switch gives the conversation the settings it had. Without this
+    /// its caller does.
+    pub(in crate::host) keeps_settings: bool,
 }
 
 impl AutomaticSwitch<'_, '_> {
@@ -32,6 +42,7 @@ impl AutomaticSwitch<'_, '_> {
             until: Instant::now(),
             withdrawn: &|| false,
             chosen: false,
+            keeps_settings: true,
         }
     }
 }
@@ -498,6 +509,7 @@ pub(in crate::host) fn recover_account(
             &source,
             replacement,
             &mut None,
+            None,
             execution_environment,
         )?;
         super::super::agent_execution::continuation::switched(host, source.id, successor);
@@ -522,7 +534,20 @@ pub(in crate::host) fn recover_account(
                 failure.not_admitted()
             }
         })?;
-    moving.close(host, &source, switch.generation, history)?;
+    let carried = switch
+        .keeps_settings
+        .then(|| Carried::take(host, &source, &moving.original.handle))
+        .transpose()?;
+    if let Err(failure) = moving.close(host, &source, switch.generation, history) {
+        // After any other failure the original may have closed, and what
+        // opens the conversation next owes it the mode.
+        if failure.code == ProtocolErrorCode::NotAdmitted
+            && let Some(carried) = carried
+        {
+            carried.stays(host);
+        }
+        return Err(failure);
+    }
     #[cfg(test)]
     reached(Reached::Closed);
     let successor = replacement.id;
@@ -532,6 +557,7 @@ pub(in crate::host) fn recover_account(
         &source,
         replacement,
         &mut switch.shared,
+        carried.as_ref(),
         execution_environment,
     )?;
     super::super::agent_execution::continuation::switched(host, source.id, successor);
@@ -541,13 +567,15 @@ pub(in crate::host) fn recover_account(
 /// Starts `replacement` in place of `source`, which no longer runs, and waits
 /// for its provider to open the same conversation, outside the control gate
 /// where `shared` is an admission to give up. A candidate that doesn't open it
-/// is closed again.
+/// is closed again. One that does is given the settings `carried` there before
+/// its window is answered, so the window sees what it has.
 fn start_successor(
     host: &SharedHost,
     client: ClientId,
     source: &Session,
     replacement: Session,
     shared: &mut Option<Shared<'_>>,
+    carried: Option<&Carried>,
     execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
 ) -> Result<ServerResponse, ProtocolError> {
     let id = replacement.id;
@@ -628,13 +656,21 @@ fn start_successor(
         || {
             #[cfg(test)]
             reached(Reached::Confirming);
-            Ok(confirm_saved_conversation(
+            let stopping = || crate::daemon::termination_requested() || host.shutting_down();
+            let confirmed = confirm_saved_conversation(
                 &handle,
                 source.launch.session_id.as_deref().unwrap(),
                 false,
                 Instant::now() + opening_patience(host, id),
-                || crate::daemon::termination_requested() || host.shutting_down(),
-            ))
+                stopping,
+            );
+            if confirmed.is_ok()
+                && !stopping()
+                && let Some(carried) = carried
+            {
+                carried.give(&handle, TAKES_SETTINGS);
+            }
+            Ok(confirmed)
         },
         // A daemon that exits meanwhile closes the candidate itself.
         |gate| {

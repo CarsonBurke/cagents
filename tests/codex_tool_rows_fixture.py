@@ -522,6 +522,44 @@ class CodexToolRowsFixture(unittest.TestCase):
             ran = json.loads(Path(home, "fixture-queue-ran.json").read_text())
             self.assertEqual([entry["id"] for entry in ran], ids[1:])
 
+    def test_a_server_that_resumes_a_thread_forgets_its_mode_and_takes_the_one_named(self):
+        import json
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
+            home = Path(directory, "home")
+            home.mkdir()
+            Path(home, "fixture-rollouts").touch()
+            permissions = Path(home, "fixture-permissions.json")
+            account = {"approvalPolicy": "on-request", "sandbox": {"type": "readOnly"},
+                       "sandbox_workspace_write": {"network_access": True, "writable_roots": ["/srv"]}}
+            permissions.write_text(json.dumps(account))
+            earlier = PEER["Scenario"]()
+            earlier.request({"id": 1, "method": "thread/start", "params": {"cwd": directory}},
+                            str(home))
+            thread = {"threadId": earlier.thread}
+            [answer, told] = earlier.request({"id": 2, "method": "thread/settings/update", "params": {
+                **thread, "approvalPolicy": "on-request",
+                "sandboxPolicy": {"type": "workspaceWrite"}}}, str(home))
+            self.assertEqual(answer["result"], {})
+            chosen = told["params"]["threadSettings"]["sandboxPolicy"]
+            self.assertFalse(chosen["networkAccess"])
+
+            def resumed(scenario, **named):
+                [answer] = scenario.request({"id": 3, "method": "thread/resume", "params": {
+                    **thread, **named}}, str(home))
+                return answer["result"]["sandbox"]
+
+            self.assertEqual(resumed(earlier), chosen)
+            later = PEER["Scenario"]
+            self.assertEqual(resumed(later()), {"type": "readOnly"})
+            configured = resumed(later(), sandbox="workspace-write")
+            self.assertTrue(configured["networkAccess"])
+            self.assertEqual(configured["writableRoots"], ["/srv"])
+            self.assertEqual(resumed(later(), sandbox="workspace-write", config={
+                "sandbox_workspace_write": {"network_access": False, "writable_roots": []}}), chosen)
+            permissions.write_text(json.dumps({**account, "ignoresResume": True}))
+            self.assertEqual(resumed(later(), sandbox="danger-full-access"), {"type": "readOnly"})
+
     def test_a_resumed_thread_serves_its_every_turn_with_thread_history(self):
         import json
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:

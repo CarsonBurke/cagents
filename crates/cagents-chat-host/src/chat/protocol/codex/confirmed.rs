@@ -55,6 +55,21 @@ impl ThreadPolicy {
             .find_map(|(spelled, name)| (*name == kind).then_some(*spelled))
     }
 
+    /// What `workspace-write` allows beyond its name, as Codex's config spells
+    /// it. The account's config can allow more than this thread had, so what
+    /// it had none of is written out too.
+    fn workspace_access(&self) -> Option<Value> {
+        let sandbox = &self.sandbox;
+        (sandbox["type"] == "workspaceWrite").then(|| {
+            json!({
+                "writable_roots": sandbox["writableRoots"].as_array().cloned().unwrap_or_default(),
+                "network_access": sandbox["networkAccess"] == true,
+                "exclude_tmpdir_env_var": sandbox["excludeTmpdirEnvVar"] == true,
+                "exclude_slash_tmp": sandbox["excludeSlashTmp"] == true,
+            })
+        })
+    }
+
     fn fast(&self) -> bool {
         // Asked for as `fast`, and reported as `priority` by later versions.
         matches!(self.tier.as_str(), Some("fast" | "priority"))
@@ -75,21 +90,37 @@ impl ThreadPolicy {
 #[derive(Default)]
 pub(super) struct ConfirmedPolicy {
     policy: Option<ThreadPolicy>,
-    /// An approval policy and sandbox asked for and not confirmed. Codex may
-    /// or may not have taken it up, so until then the policy is unknown.
-    asked: Option<(String, &'static str)>,
+    /// The approval policy and sandbox the person chose last. Codex reports
+    /// quick choices one after another, so whatever it confirmed, the policy is
+    /// known only while it is this one.
+    chosen: Option<(String, &'static str)>,
+    /// `chosen` was asked for and not confirmed since. Codex may or may not
+    /// have taken it up.
+    unconfirmed: bool,
 }
 
 impl ConfirmedPolicy {
     pub(super) fn attached(&mut self, reply: &Value) {
         *self = Self {
             policy: Some(ThreadPolicy::attached(reply)),
-            asked: None,
+            chosen: None,
+            unconfirmed: false,
         };
     }
 
+    /// Whether the policy Codex last reported is the one chosen last.
+    fn as_chosen(&self) -> bool {
+        let Some((approval, sandbox)) = &self.chosen else {
+            return true;
+        };
+        self.policy.as_ref().is_some_and(|policy| {
+            policy.approval == approval.as_str() && policy.sandbox["type"] == *sandbox
+        })
+    }
+
     pub(super) fn ask(&mut self, approval: &str, sandbox: &'static str) {
-        self.asked = Some((approval.to_owned(), sandbox));
+        self.chosen = Some((approval.to_owned(), sandbox));
+        self.unconfirmed = true;
     }
 
     /// Take `thread/settings/updated`, which names only what it reports.
@@ -108,10 +139,8 @@ impl ConfirmedPolicy {
                 held.clone_from(value);
             }
         }
-        if self.asked.as_ref().is_some_and(|(approval, sandbox)| {
-            policy.approval == approval.as_str() && policy.sandbox["type"] == *sandbox
-        }) {
-            self.asked = None;
+        if self.as_chosen() {
+            self.unconfirmed = false;
         }
     }
 
@@ -126,12 +155,8 @@ impl ConfirmedPolicy {
             && policy.sandbox["writableRoots"]
                 .as_array()
                 .is_none_or(Vec::is_empty);
-        if bare
-            && self.asked.as_ref().is_some_and(|(approval, sandbox)| {
-                policy.approval == approval.as_str() && policy.sandbox["type"] == *sandbox
-            })
-        {
-            self.asked = None;
+        if bare && self.as_chosen() {
+            self.unconfirmed = false;
         }
     }
 
@@ -140,7 +165,9 @@ impl ConfirmedPolicy {
     pub(super) fn stopped(&self) -> Option<ThreadPolicy> {
         self.policy
             .as_ref()
-            .filter(|policy| self.asked.is_none() && policy.requested_sandbox().is_some())
+            .filter(|policy| {
+                !self.unconfirmed && self.as_chosen() && policy.requested_sandbox().is_some()
+            })
             .cloned()
     }
 }
@@ -184,15 +211,33 @@ impl Restore {
         if let Some(reasoning) = &self.reasoning {
             params["config"][super::REASONING_EFFORT_KEY] = json!(reasoning);
         }
+        if let Some(access) = self.policy.workspace_access() {
+            params["config"]["sandbox_workspace_write"] = access;
+        }
     }
 
     pub(super) fn check(&self, reply: &Value) -> Result<(), String> {
         if self.policy.restored(&ThreadPolicy::attached(reply)) {
             Ok(())
         } else {
-            Err("Codex reopened this conversation with different permissions or speed, so it was closed again. No message was sent to it.".into())
+            Err(format!(
+                "Codex reopened this conversation with different permissions or speed, so it was closed again. No message was sent to it. {OPEN_FROM_HISTORY}"
+            ))
         }
     }
+}
+
+/// Trying again asks for the same, so this is the way on when Codex won't
+/// give it. Its history opens the thread as Codex saved it.
+const OPEN_FROM_HISTORY: &str = "To go on without its last model and speed, close this chat and open it again from its history. It may then open with other permissions.";
+
+/// What a person is told when Codex refuses, with `reason`, to resume a
+/// crashed chat's thread as it was.
+pub(super) fn resume_refused(reason: &str) -> String {
+    format!(
+        "{}. {OPEN_FROM_HISTORY}",
+        reason.trim_end().trim_end_matches('.')
+    )
 }
 
 /// Whether `error` says the server is too old to keep a queue. Codex answers a
@@ -272,9 +317,8 @@ mod tests {
             .collect()
     }
 
-    /// Connect `adapter` to its thread, answering with `reply`. Gives the
-    /// attach request's params and how the reply was taken.
-    fn attach(adapter: &mut Codex, reply: Value) -> (Value, Result<Step, String>) {
+    /// Connect `adapter` up to its request for the thread, and give that.
+    fn connect(adapter: &mut Codex) -> Value {
         let initialize = adapter.initialize().unwrap();
         let mut step = adapter
             .receive(json!({"id":initialize.writes[0]["id"],"result":{
@@ -287,12 +331,13 @@ mod tests {
                 .receive(json!({"id":list[0]["id"],"result":{"data":[],"nextCursor":null}}))
                 .unwrap();
         }
-        let request = step
-            .writes
-            .iter()
-            .find(|frame| frame["method"] == "thread/resume")
-            .unwrap()
-            .clone();
+        sent(&step, "thread/resume").remove(0)
+    }
+
+    /// Connect `adapter` to its thread, answering with `reply`. Gives the
+    /// attach request's params and how the reply was taken.
+    fn attach(adapter: &mut Codex, reply: Value) -> (Value, Result<Step, String>) {
+        let request = connect(adapter);
         let taken = adapter.receive(json!({"id":request["id"],"result":reply}));
         (request["params"].clone(), taken)
     }
@@ -359,7 +404,139 @@ mod tests {
             params["config"]["projects"]["/tmp"]["trust_level"],
             "trusted"
         );
+        // The account's config may allow more, so nothing is left to it.
+        assert_eq!(
+            params["config"]["sandbox_workspace_write"],
+            json!({"writable_roots":[],"network_access":false,
+                "exclude_tmpdir_env_var":false,"exclude_slash_tmp":false})
+        );
         assert!(next.stopped_continuity().codex_policy().is_some());
+
+        // Opened with the network and a folder from the account's config, and
+        // changed away and back, which Codex answers without the network.
+        let workspace = |network: bool| {
+            json!({"type":"workspaceWrite","writableRoots":["/srv/shared"],
+                "networkAccess":network,"excludeTmpdirEnvVar":true,"excludeSlashTmp":false})
+        };
+        let opened = |network| {
+            let mut reply = attach_reply("on-request", "workspaceWrite");
+            reply["sandbox"] = workspace(network);
+            reply
+        };
+        let mut adapter = super::super::tests::adapter();
+        attach(&mut adapter, opened(true)).1.unwrap();
+        for (mode, sandbox) in [
+            ("readOnly", json!({"type":"readOnly","networkAccess":false})),
+            ("workspaceWrite", workspace(false)),
+        ] {
+            let request = change(&mut adapter, mode);
+            adapter.receive(json!({"id":request,"result":{}})).unwrap();
+            updated(
+                &mut adapter,
+                json!({"approvalPolicy":"on-request","sandboxPolicy":sandbox}),
+            );
+        }
+        let policy = adapter.stopped_continuity().codex_policy().unwrap();
+        let mut next = super::super::tests::adapter();
+        next.restore = Restore::new(policy, None, None, Default::default());
+        let (params, taken) = attach(&mut next, opened(false));
+        taken.unwrap();
+        assert_eq!(
+            params["config"]["sandbox_workspace_write"],
+            json!({"writable_roots":["/srv/shared"],"network_access":false,
+                "exclude_tmpdir_env_var":true,"exclude_slash_tmp":false})
+        );
+    }
+
+    /// Codex reports quick choices one after another, so a crash can come
+    /// while it last reported one the person had already left.
+    #[test]
+    fn a_mode_left_by_a_later_choice_is_never_asked_for_after_a_crash() {
+        let known = |adapter: &Codex| {
+            adapter
+                .stopped_continuity()
+                .codex_policy()
+                .map(|policy| policy.sandbox["type"].clone())
+        };
+        let report = |adapter: &mut Codex, approval: &str, sandbox: &str| {
+            updated(
+                adapter,
+                json!({"approvalPolicy":approval,"sandboxPolicy":{"type":sandbox}}),
+            );
+        };
+
+        // Back to the mode Codex still reports as the first is answered.
+        let mut adapter = attached("on-request", "workspaceWrite");
+        let wider = change(&mut adapter, "yolo");
+        let back = change(&mut adapter, "workspaceWrite");
+        adapter.receive(json!({"id":wider,"result":{}})).unwrap();
+        assert_eq!(known(&adapter), None);
+        report(&mut adapter, "never", "dangerFullAccess");
+        assert_eq!(known(&adapter), None);
+        adapter.receive(json!({"id":back,"result":{}})).unwrap();
+        assert_eq!(known(&adapter), None);
+        report(&mut adapter, "on-request", "workspaceWrite");
+        assert_eq!(known(&adapter), Some(json!("workspaceWrite")));
+
+        // The first report already is the last choice, with a wider one between.
+        for mode in ["readOnly", "yolo", "readOnly"] {
+            let request = change(&mut adapter, mode);
+            adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        }
+        report(&mut adapter, "on-request", "readOnly");
+        assert_eq!(known(&adapter), Some(json!("readOnly")));
+        report(&mut adapter, "never", "dangerFullAccess");
+        assert_eq!(known(&adapter), None);
+        report(&mut adapter, "on-request", "readOnly");
+        let policy = adapter.stopped_continuity().codex_policy().unwrap();
+        let mut next = super::super::tests::adapter();
+        next.restore = Restore::new(policy, None, None, Default::default());
+        let mut reply = attach_reply("on-request", "readOnly");
+        reply["sandbox"] = json!({"type":"readOnly"});
+        let (params, taken) = attach(&mut next, reply);
+        taken.unwrap();
+        assert_eq!(params["approvalPolicy"], "on-request");
+        assert_eq!(params["sandbox"], "read-only");
+        assert!(params["config"].get("sandbox_workspace_write").is_none());
+    }
+
+    #[test]
+    fn a_refused_resume_after_a_crash_names_the_way_on() {
+        let policy = attached("on-request", "readOnly")
+            .stopped_continuity()
+            .codex_policy()
+            .unwrap();
+        let refuse = |adapter: &mut Codex| {
+            let request = connect(adapter);
+            let step = adapter
+                .receive(json!({"id":request["id"],
+                    "error":{"code":-32600,"message":"model not found."}}))
+                .unwrap();
+            step.events
+                .into_iter()
+                .find_map(|event| match event {
+                    Event::Error {
+                        message,
+                        fatal: true,
+                    } => Some(message),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let mut crashed = adapter();
+        crashed.restore = Restore::new(policy, Some("gone".into()), None, Default::default());
+        assert_eq!(
+            refuse(&mut crashed),
+            format!(
+                "{}model not found. {}",
+                chat::CODEX_REFUSED_PREFIX,
+                super::OPEN_FROM_HISTORY
+            )
+        );
+        assert_eq!(
+            refuse(&mut adapter()),
+            format!("{}model not found.", chat::CODEX_REFUSED_PREFIX)
+        );
     }
 
     #[test]
@@ -397,7 +574,12 @@ mod tests {
             let mut next = adapter();
             next.restore = Restore::new(policy(), None, None, Default::default());
             let (_, taken) = attach(&mut next, reply.clone());
-            assert!(taken.is_err(), "{reply}");
+            assert!(
+                taken
+                    .err()
+                    .is_some_and(|error| error.ends_with(super::OPEN_FROM_HISTORY)),
+                "{reply}"
+            );
             assert!(!next.attached);
         }
         // A tier Codex now names, and which isn't fast, is the same speed.

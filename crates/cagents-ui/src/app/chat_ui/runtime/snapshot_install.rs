@@ -149,6 +149,7 @@ impl Runtime {
                 .retain(|stop| stop.scheduled(&snapshot.schedule, now));
         }
         if !self.presents() {
+            self.settle_recalls(&snapshot);
             self.observe_plan(&snapshot);
             self.keep_answers_of_gone_questions(&snapshot);
             self.release_transcript_presentation();

@@ -76,6 +76,11 @@ agent mid-task, such as a test run still going.
 CODEX_HOME/fixture-permissions.json may hold the "approvalPolicy" and
 "sandbox" a started or resumed thread reports, such as on-request with
 {"type": "dangerFullAccess"}, instead of on-request in a read-only sandbox.
+A resume that names an approvalPolicy or sandbox gets that instead, unless the
+file's "ignoresResume" is true. A workspace-write sandbox takes what it allows
+from the resume's config.sandbox_workspace_write, and what that leaves out from
+the file's own "sandbox_workspace_write", as from the account's config.toml.
+A mode set with thread/settings/update lasts as long as the server.
 Optional "tokenUsage" publishes the turn's prompt and context counts in the
 app-server's thread/tokenUsage/updated notification.
 With CODEX_HOME/fixture-elicitation.json present, each prompt instead asks
@@ -420,6 +425,24 @@ def fail_handoff_on_close(codex_home, thread):
         history.write('{"fixture_conflict":true}\n')
 
 
+def workspace_sandbox(allowed):
+    """The sandbox Codex reports for `allowed`, a sandbox_workspace_write table."""
+    return {"type": "workspaceWrite", "writableRoots": allowed.get("writable_roots", []),
+            "networkAccess": allowed.get("network_access", False),
+            "excludeTmpdirEnvVar": allowed.get("exclude_tmpdir_env_var", False),
+            "excludeSlashTmp": allowed.get("exclude_slash_tmp", False)}
+
+
+def resumed_sandbox(params, configured):
+    """The sandbox a thread/resume names, with what its config leaves out from
+    `configured`, the account's own table."""
+    kind = {"read-only": "readOnly", "workspace-write": "workspaceWrite",
+            "danger-full-access": "dangerFullAccess"}[params["sandbox"]]
+    if kind != "workspaceWrite":
+        return {"type": kind}
+    return workspace_sandbox({**configured, **params.get("config", {}).get("sandbox_workspace_write", {})})
+
+
 def saved_state_path(codex_home, thread):
     path = rollout(codex_home, thread)
     return path and path.with_name(f"turn-{thread}.json")
@@ -481,6 +504,8 @@ class Scenario:
         self.prompts = {}
         self.model = "fixture-mini"
         self.reasoning = None
+        # The approval policy and sandbox set while this server ran.
+        self.permissions = None
         self.name = "Offline tool rows"
         self.never_confirm_interrupt = os.environ.get("CAGENTS_TOOL_ROWS_NEVER_CONFIRM_INTERRUPT") == "1"
         self.never_confirm_close = os.environ.get("CAGENTS_TOOL_ROWS_NEVER_CONFIRM_CLOSE") == "1"
@@ -1075,6 +1100,14 @@ class Scenario:
                 chosen = json.loads(permissions.read_text())
                 result["approvalPolicy"] = chosen["approvalPolicy"]
                 result["sandbox"] = chosen["sandbox"]
+            else:
+                chosen = {}
+            if method == "thread/resume" and not chosen.get("ignoresResume"):
+                result.update(self.permissions or {})
+                if "approvalPolicy" in params:
+                    result["approvalPolicy"] = params["approvalPolicy"]
+                if "sandbox" in params:
+                    result["sandbox"] = resumed_sandbox(params, chosen.get("sandbox_workspace_write", {}))
             resume_audit = Path(codex_home) / "fixture-resume-audit"
             if method == "thread/resume" and resume_audit.is_file():
                 with open_fixture_write("CODEX_HOME", resume_audit, "a") as audit:
@@ -1095,6 +1128,16 @@ class Scenario:
         elif method == "thread/settings/update" and params.keys() == {"threadId", "model", "effort"}:
             self.model, self.reasoning = params["model"], params["effort"]
             result = {}
+        elif method == "thread/settings/update" \
+                and params.keys() == {"threadId", "approvalPolicy", "sandboxPolicy"}:
+            kind = params["sandboxPolicy"]["type"]
+            sandbox = workspace_sandbox({}) if kind == "workspaceWrite" else {"type": kind}
+            self.permissions = {"approvalPolicy": params["approvalPolicy"], "sandbox": sandbox}
+            result = {}
+            after = [{"method": "thread/settings/updated", "params": {
+                "threadId": params["threadId"], "threadSettings": {
+                    "approvalPolicy": params["approvalPolicy"], "sandboxPolicy": sandbox,
+                    "model": self.model, "effort": self.reasoning}}}]
         elif method == "thread/goal/get" and idle_goal.is_file():
             if params.get("threadId") != self.thread:
                 return [{"id": identifier, "error": {"code": -32602, "message": "Unknown fixture thread"}}]

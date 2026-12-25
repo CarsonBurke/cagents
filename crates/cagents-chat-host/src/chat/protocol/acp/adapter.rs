@@ -9,11 +9,14 @@ impl Acp {
     ) -> Result<prompt::Prompt, String> {
         let mut next = 0;
         let base = self.next_item;
+        // What waits can come to share this message's frame.
+        let (_, held) = self.held_for_agent();
         let prompt = prompt::build(
             text,
             attachments,
             self.images == Some(true),
             self.profile.max_image_bytes,
+            super::super::file_references::MAX_INLINE_IMAGES.saturating_sub(held),
             &mut || {
                 next += 1;
                 format!("acp:{}", base + next)
@@ -516,21 +519,7 @@ impl Adapter for Acp {
     }
 
     fn permission_mode_settled(&self) -> bool {
-        self.was_ready
-            && self.restart_to.is_none()
-            && !self
-                .settings
-                .iter()
-                .any(|setting| matches!(setting, Setting::Mode(_)))
-            && !self.pending.values().any(|pending| {
-                matches!(
-                    pending,
-                    Pending::Setting {
-                        setting: Setting::Mode(_),
-                        ..
-                    }
-                )
-            })
+        self.was_ready && !self.mode_pending()
     }
 
     fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
@@ -672,6 +661,23 @@ impl Adapter for Acp {
                 .pending
                 .values()
                 .any(|pending| !matches!(pending, Pending::ListTitle { .. }))
+    }
+
+    fn mode_pending(&self) -> bool {
+        self.restart_to.is_some()
+            || self
+                .settings
+                .iter()
+                .any(|setting| matches!(setting, Setting::Mode(_)))
+            || self.pending.values().any(|pending| {
+                matches!(
+                    pending,
+                    Pending::Setting {
+                        setting: Setting::Mode(_),
+                        ..
+                    }
+                )
+            })
     }
 
     fn outcome_pending(&self) -> bool {

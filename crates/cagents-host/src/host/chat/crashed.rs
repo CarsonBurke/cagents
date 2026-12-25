@@ -124,13 +124,23 @@ pub(super) fn refusal(state: &HostState, source: &Session) -> Option<String> {
         Provider::Codex => source.owns_codex_listener(),
         _ => false,
     };
-    (ours && stopped(state, source) && candidate(state, source).is_none())
-    .then(|| {
-        format!(
-            "{} stopped, and this chat can't start it again. Close the chat, then reopen it with Resume chat in the new tab (+) menu",
-            provider.label()
-        )
-    })
+    if !ours || !stopped(state, source) || candidate(state, source).is_some() {
+        return None;
+    }
+    let label = provider.label();
+    let mut refusal = format!(
+        "{label} stopped, and this chat can't start it again. Close the chat, then reopen it with Resume chat in the new tab (+) menu"
+    );
+    // Codex saves its queue, and runs it as soon as the conversation resumes.
+    if provider == Provider::Codex
+        && state
+            .chats
+            .get(&source.id)
+            .is_some_and(|record| !record.handle().stopped_queue().is_empty())
+    {
+        refusal.push_str("; Codex then runs the messages still queued in it");
+    }
+    Some(refusal)
 }
 
 /// Whether `source`'s chat can be reopened where it stopped.

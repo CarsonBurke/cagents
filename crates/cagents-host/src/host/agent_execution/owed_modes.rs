@@ -121,6 +121,22 @@ impl OwedModes {
         };
     }
 
+    /// `conversation`'s process has `mode`, so that is no longer owed. Returns
+    /// whether it was. While someone holds the mode it stays owed, since they
+    /// may be about to give the conversation another process.
+    pub(super) fn given(&self, conversation: &str, mode: &str) -> bool {
+        let mut state = self.state();
+        let settles = !state.held.contains(conversation)
+            && state
+                .owed
+                .get(conversation)
+                .is_some_and(|owed| owed == mode);
+        if settles {
+            state.owed.remove(conversation);
+        }
+        settles
+    }
+
     /// Saves what was noted since the last time.
     pub(super) fn save(&self, registry: &mut Registry) -> Result<(), String> {
         let mut state = self.state();
