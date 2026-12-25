@@ -13,6 +13,7 @@ use super::{
 };
 use crate::{
     account::{UsageStatus, routing::AUTOMATIC_MARKER},
+    agent::standing::Standing,
     agent_execution::{
         Accepted, Authority, Control, Destination, Operation, Reply, Run, Start, State as RunState,
         Submit,
@@ -528,6 +529,27 @@ impl Limited {
         mail.message
     }
 
+    /// How a listing shows the conversation.
+    fn listed(&self) -> crate::agent_execution::directory::Member {
+        let listing = super::super::directory::sessions(
+            &self.host,
+            &Authority::default(),
+            crate::agent_execution::directory::Scope::All,
+        );
+        let mut members = listing.unwrap().sessions.into_iter();
+        members
+            .find(|member| member.session.id == self.chat.id)
+            .expect("the conversation is listed")
+    }
+
+    fn standing(&self) -> Standing {
+        let mut standings = super::super::standings(&self.host).into_iter();
+        let (_, standing) = standings
+            .find(|(chat, _)| *chat == self.chat.id)
+            .expect("the conversation is hosted");
+        standing
+    }
+
     fn is_pending(&self, mail: &crate::agent_execution::mailbox::Message) -> bool {
         use crate::agent_execution::mailbox::State;
         let stored = with_registry(&self.host, |registry| registry.message(mail.id));
@@ -737,6 +759,48 @@ impl Limited {
         std::fs::write(self.root.join("initialize-release"), "").unwrap();
     }
 
+    /// The conversation moved to the second account, which ran out as well.
+    fn waiting_on_the_second() -> (Self, TerminalId) {
+        let chat = Self::new();
+        chat.run_out();
+        let successor = chat.assert_moved();
+        eventually("the conversation being asked to go on", || {
+            chat.prompts().len() == 2
+        });
+        let handle = chat.handle(successor);
+        eventually("the work ending", || handle.is_idle());
+        chat.accounts
+            .keep(&chat.accounts.other, UsageStatus::Limited, 1.0);
+        chat.show(successor);
+        chat.prompt(successor, "USAGE_LIMIT");
+        eventually("the second account running out", || ran_out(&handle));
+        eventually("the wait for an account", || {
+            chat.scan();
+            chat.wait().is_some_and(|wait| wait.waits_for.is_some())
+        });
+        assert_eq!(chat.prompts().len(), 3);
+        (chat, successor)
+    }
+
+    /// The first account has room before its reset, and the conversation is
+    /// asked there. Returns the process that has it.
+    fn returns_to_the_first(&self, left: TerminalId) -> TerminalId {
+        self.account_is_back();
+        eventually("the conversation being asked on the first again", || {
+            self.scan();
+            self.prompts().len() == 4
+        });
+        assert!(self.prompts()[3].contains("Continued on Personal. "));
+        let running = self.running();
+        let [(back, home)] = running.as_slice() else {
+            panic!("one process runs the conversation: {running:?}");
+        };
+        assert_ne!(*back, left);
+        let first = self.accounts.default.resolved_home().unwrap();
+        assert_eq!(home, first.to_str().unwrap());
+        *back
+    }
+
     /// Shows the window the process the conversation moved to, as its pane
     /// does once that names it. A test can learn the name before the process
     /// is published, which the daemon refuses as something to ask again.
@@ -802,7 +866,7 @@ fn a_limited_conversation_goes_on_under_an_account_with_room_once() {
 
     chat.accounts
         .keep(&chat.accounts.other, UsageStatus::Limited, 1.0);
-    // Even where the first is thought to have room again.
+    // Even where a reading from before this stop shows the first with room.
     chat.accounts
         .keep(&chat.accounts.default, UsageStatus::Ok, 0.0);
     chat.show(successor);
@@ -953,6 +1017,71 @@ fn a_conversation_waits_while_every_account_is_out() {
         chat.scan();
         chat.wait().is_none()
     });
+}
+
+/// The first account can be back before the reset it gave, such as once the
+/// person used a reset they had.
+#[test]
+fn a_conversation_goes_back_to_an_account_that_has_room_before_its_reset() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_goes_back_to_an_account_that_has_room_before_its_reset").is_some() {
+        return;
+    }
+    let (chat, second) = Limited::waiting_on_the_second();
+    let back = chat.returns_to_the_first(second);
+    let handle = chat.handle(back);
+    eventually("the work ending", || handle.is_idle());
+}
+
+/// Two accounts that show room and refuse the work all the same don't pass it
+/// back and forth.
+#[test]
+fn a_conversation_two_accounts_refuse_does_not_go_between_them() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_two_accounts_refuse_does_not_go_between_them").is_some() {
+        return;
+    }
+    let (chat, second) = Limited::waiting_on_the_second();
+    let stopped = chat.wait().unwrap().stopped_ms;
+    std::fs::write(chat.root.join("out-of-usage"), "").unwrap();
+    let first = chat.returns_to_the_first(second);
+    eventually("the new stop being followed", || {
+        chat.scan();
+        chat.wait()
+            .is_some_and(|wait| wait.stopped_ms > stopped && wait.waits_for.is_some())
+    });
+    let other = &chat.accounts.other;
+    chat.accounts
+        .reported(other, UsageStatus::Ok, 0.05, 0.0, now() + 1);
+    for _ in 0..3 {
+        chat.look_now();
+        chat.scan();
+    }
+    eventually("the last look ending", || {
+        !chat.continuations().continuations().moving()
+    });
+    assert_eq!(chat.prompts().len(), 4);
+    let running: Vec<_> = chat.running().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(running, [first]);
+}
+
+/// An archived account takes no new work, but what was stopped on it goes on
+/// there, also with no process left to tell which account that was.
+#[test]
+fn a_conversation_goes_on_under_an_account_archived_while_it_waited() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_goes_on_under_an_account_archived_while_it_waited").is_some() {
+        return;
+    }
+    let chat = Limited::held("1", |accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    chat.run_out();
+    chat.settled();
+    let chat = chat.over_a_reboot(&[]);
+    let Accounts { default, other, .. } = &chat.accounts;
+    chat.accounts.edit(|registry| {
+        assert!(registry.archive_duplicate(default.registry_key().unwrap(), other));
+    });
+    chat.account_is_back();
+    chat.assert_goes_on_where_it_is();
 }
 
 /// A window's rows say until when, which another account can bring sooner than
@@ -1344,6 +1473,76 @@ fn a_message_from_another_session_waits_for_usage_after_a_reboot() {
     assert!(prompts[2].contains(&mail.body), "{prompts:?}");
 }
 
+/// Who asks it then is told so, and waits for no answer that can't come, until
+/// the person has the conversation stay stopped.
+#[test]
+fn a_conversation_that_waits_after_a_reboot_is_limited_to_whoever_asks() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_that_waits_after_a_reboot_is_limited_to_whoever_asks").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    let asked = process(
+        &chat.host,
+        Authority::default(),
+        Operation::Send(Outgoing {
+            to: To::Session(chat.chat.id.to_string()),
+            body: "a question".into(),
+            wait_ms: Some(60_000),
+        }),
+    );
+    let Reply::Delivered(asked) = asked.unwrap() else {
+        panic!("delivery reply");
+    };
+    assert!(chat.is_pending(&asked.sent.message));
+    assert_eq!(asked.sent.message.wait_until_ms, None);
+    let limit = asked.recipient.unwrap().limit.expect("the limit is told");
+    assert_eq!(limit.summary, "Claude usage limit reached");
+    let back = chat.wait().unwrap().until_ms().unwrap();
+    assert_eq!(limit.resets_at, Some(back.div_ceil(1000) as i64));
+    assert_eq!(chat.listed().limit, Some(limit));
+    assert_eq!(chat.standing(), Standing::Limited);
+
+    chat.plan(Some(LimitWaitChange::Stop));
+    assert_eq!(chat.listed().limit, None);
+    assert_ne!(chat.standing(), Standing::Limited);
+}
+
+/// Nor is it limited once its usage is back, though it can't go on yet.
+#[test]
+fn a_conversation_whose_usage_is_back_after_a_reboot_is_not_limited() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_whose_usage_is_back_after_a_reboot_is_not_limited").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    network::OFFLINE.store(true, std::sync::atomic::Ordering::Relaxed);
+    chat.reset_passed(RECHECK);
+    assert_eq!(chat.listed().limit, None);
+    assert_ne!(chat.standing(), Standing::Limited);
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+}
+
+/// Nor once the person went on with it, also before the courier sees that.
+#[test]
+fn a_conversation_the_person_went_on_with_after_a_reboot_is_not_limited() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_the_person_went_on_with_after_a_reboot_is_not_limited").is_some() {
+        return;
+    }
+    let mut chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    chat.show(chat.chat.id);
+    chat.courier = None;
+    chat.prompt(chat.chat.id, "something else");
+    let handle = chat.handle(chat.chat.id);
+    eventually("the message's turn ending", || {
+        handle.turn_generation() > 0 && handle.is_idle()
+    });
+    assert!(chat.wait().is_some(), "nothing has ended the wait yet");
+    assert_eq!(chat.listed().limit, None);
+    assert_ne!(chat.standing(), Standing::Limited);
+}
+
 /// Where nobody knows when usage is back, each look at the accounts puts off
 /// when the conversation gives up, but not how long messages wait for it.
 #[test]
@@ -1370,6 +1569,30 @@ fn messages_wait_a_day_at_most_for_a_reset_nobody_knows() {
         assert_eq!(until, Ok(held.then_some(day_after)));
         assert!(!waits::overdue(&wait, now()), "it still goes on by itself");
     }
+}
+
+/// No other agent is started in the folder of one that goes on by itself, even
+/// while it has no process. Once the person has it stay stopped, or its usage
+/// has been back for so long that only the person starts it, nothing waits.
+#[test]
+fn a_folder_is_waited_for_until_its_stopped_conversation_no_longer_goes_on() {
+    if isolated("host::agent_execution::continuation::tests::a_folder_is_waited_for_until_its_stopped_conversation_no_longer_goes_on").is_some() {
+        return;
+    }
+    let folders = |chat: &Limited| {
+        with_registry(&chat.host, |registry| folders_waited_in(registry, now())).unwrap()
+    };
+    let chat = Limited::waiting();
+    let project = chat.root.join("project").canonicalize().unwrap();
+    assert_eq!(folders(&chat), std::slice::from_ref(&project));
+    let chat = chat.over_a_reboot(&[]);
+    assert_eq!(folders(&chat), [project]);
+    chat.reset_passed(Duration::from_secs(25 * 60 * 60));
+    assert!(folders(&chat).is_empty());
+    chat.reset_passed(Duration::ZERO);
+    assert_eq!(folders(&chat).len(), 1);
+    chat.plan(Some(LimitWaitChange::Stop));
+    assert!(folders(&chat).is_empty());
 }
 
 /// Once the person has the conversation stay stopped, nothing goes before the
@@ -1415,6 +1638,35 @@ fn a_conversation_carried_on_elsewhere_is_not_asked_after_a_reboot() {
     });
     assert_eq!(chat.running(), []);
     assert_eq!(chat.prompts().len(), 1);
+}
+
+/// The provider read what its background work came to before it ended. Opened
+/// again, its conversation shows that as the last turn, which nobody sent.
+#[test]
+fn a_turn_the_provider_began_leaves_the_stopped_one_to_go_on_after_a_reboot() {
+    if isolated("host::agent_execution::continuation::tests::a_turn_the_provider_began_leaves_the_stopped_one_to_go_on_after_a_reboot").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    let stopped = chat.wait().unwrap().point.unwrap();
+    let path = chat.history(&chat.accounts.default);
+    let own = uuid::Uuid::new_v4().to_string();
+    let read = serde_json::json!({
+        "type": "user", "sessionId": path.file_stem().unwrap().to_str().unwrap(),
+        "uuid": own, "parentUuid": stopped.turn(),
+        "timestamp": "2026-11-01T00:00:01.000Z",
+        "origin": {"kind": "task-notification"},
+        "message": {"role": "user", "content": "<task-notification><task-id>agent-1</task-id><status>completed</status><summary>Agent finished</summary><result>Done</result></task-notification>"},
+    });
+    let saved = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{saved}{read}\n")).unwrap();
+    chat.account_is_back();
+    chat.assert_goes_on_where_it_is();
+    let snapshot = chat.handle(chat.running()[0].0).snapshot(None).unwrap();
+    assert!(
+        snapshot.items.iter().any(|item| item.id.starts_with(&own)),
+        "the conversation shows the provider's own turn"
+    );
 }
 
 /// Claude may never have saved the message the limit refused. The last turn in
@@ -1693,6 +1945,34 @@ fn a_move_waits_for_a_subagent_that_still_works() {
     });
     // It looks again within seconds.
     chat.assert_moved();
+}
+
+/// Nobody went on with the conversation when its provider began a turn to read
+/// what its subagent came to.
+#[test]
+fn a_turn_the_provider_begins_by_itself_leaves_the_stopped_one_to_go_on() {
+    if isolated("host::agent_execution::continuation::tests::a_turn_the_provider_begins_by_itself_leaves_the_stopped_one_to_go_on").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    std::fs::write(chat.root.join("reads-reports"), "").unwrap();
+    chat.hold(true);
+    chat.run_out_with("USAGE_LIMIT LIMIT_BEHIND_SUBAGENT");
+    let handle = chat.handle(chat.chat.id);
+    std::fs::write(chat.root.join("subagent-release"), "").unwrap();
+    eventually("the stop being saved", || {
+        chat.scan();
+        chat.wait().is_some()
+    });
+    let stopped = handle.turn_generation();
+    std::fs::write(chat.root.join("report-turn"), "").unwrap();
+    eventually("the provider's own turn ending", || {
+        handle.turn_generation() > stopped && handle.is_idle() && handle.finished_at().is_some()
+    });
+    chat.scan();
+    assert!(chat.wait().is_some(), "it still goes on");
+    chat.hold(false);
+    chat.assert_goes_on_where_it_is();
 }
 
 /// A first turn can be seen to run out before it confirms its conversation.
@@ -2286,6 +2566,94 @@ fn start_goes_ahead_of_what_the_person_wrote_since_the_limit() {
         chat.wait().is_none()
     });
     chat.plan(Some(LimitWaitChange::Start));
+    chat.assert_goes_on_where_it_is();
+}
+
+/// The person can press Start again just as a wait ends. What is known of the
+/// old one is forgotten before that can save another, so it isn't lost.
+#[test]
+fn no_start_is_saved_until_the_wait_before_it_is_forgotten() {
+    if isolated("host::agent_execution::continuation::tests::no_start_is_saved_until_the_wait_before_it_is_forgotten").is_some() {
+        return;
+    }
+    let mut chat = Limited::waiting();
+    let (host, id) = (Arc::clone(&chat.host), chat.chat.id);
+    let courier = chat.continuations();
+    chat.courier = None;
+    let continuations = courier.continuations();
+    let registry = registry(&host).unwrap();
+    // Whether `act` keeps the registry while it can't get at what is known.
+    let keeps_the_registry = |act: &(dyn Fn() + Sync)| {
+        std::thread::scope(|scope| {
+            let state = continuations.state();
+            let acting = scope.spawn(act);
+            let mut kept: Option<Instant> = None;
+            eventually("the registry being kept", || {
+                if registry.try_lock().is_ok() {
+                    kept = None;
+                    return false;
+                }
+                kept.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(200)
+            });
+            drop(state);
+            acting.join().unwrap();
+        });
+    };
+    let lineage = lineage_of(&host, id).unwrap();
+    let turn = Turn::of(&host, id).unwrap();
+    keeps_the_registry(&|| {
+        continuations
+            .over(&courier, &host, lineage, Some((id, turn)))
+            .unwrap();
+    });
+    assert!(chat.wait().is_none());
+    assert!(continuations.has_ended(id, &turn));
+    keeps_the_registry(&|| {
+        continuations.step_waits(&courier, &host, &BTreeMap::new(), &BTreeMap::new(), now());
+    });
+}
+
+/// A look that found that the person wrote can end the wait only as it read
+/// it. They pressed Start before it did, so that stands.
+#[test]
+fn a_look_from_before_start_does_not_end_the_wait() {
+    if isolated("host::agent_execution::continuation::tests::a_look_from_before_start_does_not_end_the_wait").is_some() {
+        return;
+    }
+    let chat = Limited::waiting();
+    chat.keep_here(true);
+    let (id, courier) = (chat.chat.id, chat.continuations());
+    let turn = Turn::of(&chat.host, id).unwrap();
+    let judged = chat.wait().unwrap();
+    chat.plan(Some(LimitWaitChange::Start));
+    let continuations = courier.continuations();
+    let over = continuations.over_as_judged(&courier, &chat.host, &judged, Some((id, turn)));
+    assert_eq!(over, Ok(false));
+    assert!(chat.wait().is_some());
+    assert!(continuations.pressed(judged.lineage));
+    assert!(!continuations.has_ended(id, &turn));
+    chat.keep_here(false);
+    chat.assert_goes_on_where_it_is();
+}
+
+/// The wait ends for what the person wrote just after their Start read it.
+#[test]
+fn start_goes_ahead_where_the_wait_it_read_has_ended() {
+    if isolated("host::agent_execution::continuation::tests::start_goes_ahead_where_the_wait_it_read_has_ended").is_some() {
+        return;
+    }
+    let chat = Limited::waiting();
+    let (id, courier) = (chat.chat.id, chat.continuations());
+    let turn = Turn::of(&chat.host, id).unwrap();
+    let read = chat.wait().unwrap();
+    let lineage = read.lineage;
+    courier
+        .continuations()
+        .over(&courier, &chat.host, lineage, Some((id, turn)))
+        .unwrap();
+    assert!(chat.wait().is_none());
+    let start = LimitWaitChange::Start;
+    waits::wait_again(&courier, &chat.host, id, lineage, start, Some(read)).unwrap();
     chat.assert_goes_on_where_it_is();
 }
 
@@ -5380,4 +5748,24 @@ fn a_move_that_fails_says_that_the_agent_is_the_persons_now() {
     let other = &agent.chat.accounts.other;
     agent.chat.assert_refused(other, TAKEN_OVER);
     assert!(agent.registry(|registry| registry.agent_is_interactive(agent.agent).unwrap()));
+}
+
+/// A choice the provider never answered counts unless it allows more.
+#[test]
+fn a_chat_whose_provider_ended_goes_on_in_the_narrower_of_shown_and_chosen() {
+    let keeps = |shown: Option<&str>, chosen: Option<&str>| {
+        mode_to_keep(
+            Provider::Codex,
+            shown.map(str::to_owned),
+            chosen.map(str::to_owned),
+        )
+    };
+    let (narrow, wide) = (Some("readOnly"), Some("yolo"));
+    assert_eq!(keeps(wide, None).as_deref(), wide);
+    assert_eq!(keeps(wide, narrow).as_deref(), narrow);
+    assert_eq!(keeps(narrow, wide).as_deref(), narrow);
+    assert_eq!(keeps(None, narrow), None);
+    // It asks before more, but may write.
+    assert_eq!(keeps(Some("untrusted/workspace-write"), narrow), None);
+    assert_eq!(keeps(Some("unheard/of"), narrow), None);
 }

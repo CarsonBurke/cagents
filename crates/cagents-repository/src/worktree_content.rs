@@ -20,12 +20,13 @@
 //! user saw the plan. Changes inside a collapsed ignored directory are not
 //! bound, nor are those inside the repository of a submodule that is no longer
 //! checked out, which is bound by name. Removal also drops the worktree's admin
-//! directory: its HEAD reflog, so commits reachable only from it, such as those
-//! a `reset --hard` left behind, are not judged; and its `config.worktree` and
-//! sparse-checkout patterns.
+//! directory: its `config.worktree` and sparse-checkout patterns; and its HEAD
+//! reflog. Commits reachable only from that, such as those a `reset --hard` left
+//! behind, are not judged: a removal that doesn't discard them keeps them in a
+//! snapshot.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// What to inspect, and the refs whose content counts as landed besides the
 /// repository's default branch.
@@ -70,6 +71,14 @@ pub struct Inspection {
     /// Binds the inspected content. Absent for a blocked worktree, which is
     /// never removed.
     pub token: Option<String>,
+}
+
+impl Inspection {
+    /// Whether a snapshot keeps any of the unsaved work.
+    pub fn snapshot_keeps_work(&self) -> bool {
+        matches!(self.verdict, Verdict::Unsaved { unreachable, .. }
+            if unreachable || self.staged + self.modified + self.untracked > 0)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,7 +175,7 @@ impl std::fmt::Display for Operation {
 }
 
 /// What an unfinished operation leaves in a worktree's Git directory.
-pub const OPERATIONS: [(&str, Operation); 7] = [
+const OPERATIONS: [(&str, Operation); 7] = [
     ("MERGE_HEAD", Operation::Merge),
     ("rebase-merge", Operation::Rebase),
     ("rebase-apply", Operation::Rebase),
@@ -176,12 +185,22 @@ pub const OPERATIONS: [(&str, Operation); 7] = [
     ("sequencer", Operation::Sequencer),
 ];
 
+/// What the worktree whose Git directory is `admin` is in the middle of.
+pub fn unfinished_operation(admin: &Path) -> Option<Operation> {
+    OPERATIONS
+        .into_iter()
+        .find(|(name, _)| admin.join(name).symlink_metadata().is_ok())
+        .map(|(_, operation)| operation)
+}
+
 /// Where snapshots live. Shared by every worktree, unlike `refs/worktree/`.
 pub const SNAPSHOT_REFS: &str = "refs/cagents/snapshots/";
 
 /// A stash-shaped commit holding a worktree's uncommitted content: its tree is
 /// `W`, and its parents are HEAD, the index and, when there are any, the
-/// untracked files. `git stash apply --index <refname>` restores it. A Git
+/// untracked files. The index's commit has as further parents the commits that
+/// only the worktree's HEAD reflog still reached.
+/// `git stash apply --index <refname>` restores it. A Git
 /// LFS file is kept as its pointer; `git lfs prune` may delete an object only
 /// a snapshot refers to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

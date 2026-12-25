@@ -32,6 +32,7 @@ use mime::{AllowedMimeTypes, AsMimeTypes, MimeType};
 use read::{ReadReply, READ_TIMEOUT};
 use state::Target;
 use text::Text;
+use worker::StoreReply;
 
 pub type SimpleClipboard = Clipboard<WlSurface>;
 
@@ -146,7 +147,21 @@ impl<T: 'static + Send + Clone> Clipboard<T> {
     ///
     /// Stores data of the provided type to a clipboard on a last observed seat.
     pub fn store<D: AsMimeTypes + Send + 'static>(&self, data: D) {
-        self.store_inner(data, Target::Clipboard);
+        self.store_inner(data, Target::Clipboard, None);
+    }
+
+    /// Store custom data to a clipboard and report the outcome.
+    ///
+    /// `reply` runs on the clipboard worker once it has asked the compositor
+    /// to set the selection, or could not, and should return promptly.
+    /// `ErrorKind::NotConnected` means that this client doesn't have the
+    /// keyboard focus that setting a selection requires.
+    pub fn store_async<D: AsMimeTypes + Send + 'static>(
+        &self,
+        data: D,
+        reply: impl FnOnce(Result<()>) + Send + 'static,
+    ) {
+        self.store_inner(data, Target::Clipboard, Some(Box::new(reply)));
     }
 
     /// Store to a clipboard.
@@ -161,7 +176,7 @@ impl<T: 'static + Send + Clone> Clipboard<T> {
     /// Stores data of the provided type to a primary clipboard on a last
     /// observed seat.
     pub fn store_primary<D: AsMimeTypes + Send + 'static>(&self, data: D) {
-        self.store_inner(data, Target::Primary);
+        self.store_inner(data, Target::Primary, None);
     }
 
     /// Store to a primary clipboard.
@@ -210,9 +225,19 @@ impl<T: 'static + Send + Clone> Clipboard<T> {
         deadline
     }
 
-    fn store_inner<D: AsMimeTypes + Send + 'static>(&self, data: D, target: Target) {
-        let request = worker::Command::Store(Box::new(data), target);
-        let _ = self.request_sender.send(request);
+    fn store_inner<D: AsMimeTypes + Send + 'static>(
+        &self,
+        data: D,
+        target: Target,
+        reply: Option<StoreReply>,
+    ) {
+        let request = worker::Command::Store(Box::new(data), target, reply);
+        // A worker that has stopped hands the request back.
+        if let Err(mpsc::SendError(worker::Command::Store(_, _, Some(reply)))) =
+            self.request_sender.send(request)
+        {
+            reply(Err(read::worker_stopped()));
+        }
     }
 }
 
