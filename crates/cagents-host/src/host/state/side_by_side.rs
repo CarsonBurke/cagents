@@ -1,9 +1,10 @@
-//! Restores several of an update's conversations at once.
+//! Restores several sessions at once.
 //!
-//! No window can connect until every conversation is back, and each spends
-//! most of its time waiting for its own helper or provider to answer.
+//! No window shows anything until every session is back, and each spends most
+//! of its time waiting for its own helper or provider to answer.
 
 use std::{
+    convert::Infallible,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
 };
@@ -47,7 +48,7 @@ pub(super) fn try_each<T: Sync, R: Send, E: Send>(
                     .name("cagents-restore".into())
                     .spawn_scoped(scope, run)
                     .inspect_err(|error| {
-                        tracing::warn!(%error, "restoring fewer conversations at once");
+                        tracing::warn!(%error, "restoring fewer sessions at once");
                     })
                     .ok()
             })
@@ -63,6 +64,16 @@ pub(super) fn try_each<T: Sync, R: Send, E: Send>(
     });
     finished.sort_unstable_by_key(|(index, _)| *index);
     finished.into_iter().map(|(_, result)| result).collect()
+}
+
+/// [`try_each`] for items that each settle their own failure, so that none
+/// keeps another from being started.
+pub(in crate::host) fn each<T: Sync, R: Send>(
+    items: &[T],
+    work: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let Ok(results) = try_each(items, |item| Ok::<_, Infallible>(work(item)));
+    results
 }
 
 #[cfg(test)]
@@ -87,6 +98,28 @@ mod tests {
         let expected: Vec<usize> = items.iter().map(|item| item * 2).collect();
         assert_eq!(results, Ok(expected));
         assert_eq!(most.load(Ordering::SeqCst), AT_ONCE);
+    }
+
+    #[test]
+    fn a_slow_item_keeps_none_of_the_others_waiting() {
+        let items: Vec<usize> = (0..AT_ONCE * 3).collect();
+        let (finished, others) = std::sync::mpsc::channel();
+        let others = Mutex::new(others);
+        let results = each(&items, |&item| {
+            if item == 0 {
+                // Answers only once every other item has.
+                let others = others.lock().unwrap();
+                for _ in 1..items.len() {
+                    others
+                        .recv_timeout(std::time::Duration::from_secs(30))
+                        .expect("the others waited for the slow one");
+                }
+            } else {
+                finished.send(item).unwrap();
+            }
+            item
+        });
+        assert_eq!(results, items);
     }
 
     #[test]

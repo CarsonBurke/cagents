@@ -95,7 +95,15 @@ where
     let settings = program.settings();
     let window_settings = program.window();
 
-    let event_loop = EventLoop::new().expect("Create event loop");
+    let mut event_loop = EventLoop::builder();
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::EventLoopBuilderExtMacOS as _;
+        event_loop.with_activate_ignoring_other_apps(
+            !runtime::window::opens_in_background(),
+        );
+    }
+    let event_loop = event_loop.build().expect("Create event loop");
 
     #[cfg(wayland_platform)]
     let is_wayland =
@@ -461,16 +469,52 @@ where
                             }
                             Control::CreateWindow {
                                 id,
-                                settings,
+                                mut settings,
                                 title,
                                 scale_factor,
                                 monitor,
                                 on_open,
                             } => {
+                                // A Wayland compositor places a window itself, and
+                                // tells it how large it can be.
+                                #[cfg(target_os = "linux")]
+                                let places_itself = !winit::platform::wayland::ActiveEventLoopExtWayland::is_wayland(event_loop);
+                                #[cfg(not(target_os = "linux"))]
+                                let places_itself = true;
+                                if places_itself {
+                                    let monitors: Vec<_> = event_loop
+                                        .primary_monitor()
+                                        .into_iter()
+                                        .chain(event_loop.available_monitors())
+                                        .collect();
+                                    // On X11 a place in logical pixels means
+                                    // nothing between monitors that scale
+                                    // differently.
+                                    let scale = monitors
+                                        .first()
+                                        .map(|monitor| monitor.scale_factor());
+                                    if platform_specific::is_x11()
+                                        && monitors.iter().any(|monitor| {
+                                            Some(monitor.scale_factor())
+                                                != scale
+                                        })
+                                    {
+                                        settings.position =
+                                            core::window::Position::Default;
+                                    }
+                                    let monitors: Vec<_> = monitors
+                                        .iter()
+                                        .filter_map(conversion::monitor_bounds)
+                                        .collect();
+                                    settings =
+                                        conversion::within(&monitors, settings);
+                                }
+
                                 let exit_on_close_request =
                                     settings.exit_on_close_request;
 
                                 let visible = settings.visible;
+                                let maximized = settings.maximized;
 
                                 #[cfg(target_arch = "wasm32")]
                                 let target =
@@ -578,6 +622,7 @@ where
                                         window,
                                         exit_on_close_request,
                                         make_visible: visible,
+                                        maximized,
                                         on_open,
                                         resize_border,
                                     }),
@@ -709,6 +754,11 @@ where
                             #[cfg(feature = "a11y")]
                             Control::RoutesKeyboard(id) => {
                                 self.host_focus.routes(id);
+                                self.tell_host_focus();
+                            }
+                            #[cfg(all(feature = "a11y", wayland_platform))]
+                            Control::KeyboardFocus(id, focused) => {
+                                self.host_focus.keyboard(id, focused);
                                 self.tell_host_focus();
                             }
                             #[cfg(feature = "a11y")]
@@ -900,6 +950,7 @@ enum Event<Message: 'static> {
         window: Arc<dyn winit::window::Window>,
         exit_on_close_request: bool,
         make_visible: bool,
+        maximized: bool,
         on_open: oneshot::Sender<window::Id>,
         resize_border: u32,
     },
@@ -968,6 +1019,10 @@ enum Control {
     /// A popup gets its window's keys from now on: see
     /// [`crate::a11y::HostFocus`].
     RoutesKeyboard(window::Id),
+    #[cfg(all(feature = "a11y", wayland_platform))]
+    /// The platform gave an SCTK surface the keyboard or took it: see
+    /// [`crate::a11y::HostFocus`].
+    KeyboardFocus(window::Id, bool),
     #[cfg(feature = "a11y")]
     UpdateAccessibility(window::Id, iced_accessibility::accesskit::TreeUpdate),
     PlatformSpecific(crate::platform_specific::Event),
@@ -1125,6 +1180,7 @@ async fn run_instance<P>(
                 window,
                 exit_on_close_request,
                 make_visible,
+                maximized,
                 on_open,
                 resize_border,
             } => {
@@ -1215,8 +1271,18 @@ async fn run_instance<P>(
                 );
                 let _ = ui_caches.remove(&id);
 
+                // X11 window managers disregard what a window asked for before
+                // it was shown.
+                let maximize_when_shown =
+                    maximized && platform_specific::is_x11();
                 if make_visible {
                     window.raw.set_visible(true);
+                    if maximize_when_shown {
+                        window.raw.set_maximized(true);
+                    }
+                } else {
+                    window.visibility.withhold();
+                    window.maximize_when_shown = maximize_when_shown;
                 }
                 x11_visibility.watch(id, window.raw.as_ref());
 
@@ -1369,7 +1435,8 @@ async fn run_instance<P>(
                 // it neither draws nor presents, and its animations and
                 // timed redraws lapse rather than wake the loop for frames
                 // no one sees. The window draws in full when it can be seen
-                // again, and its widgets renew their requests. See
+                // again, and its widgets renew their requests. One that the
+                // application hasn't shown yet doesn't draw at all. See
                 // `visibility::Visibility`.
                 if window.visibility.skips_frames() {
                     window.needs_draw = true;
@@ -1677,7 +1744,18 @@ async fn run_instance<P>(
                 match presented {
                     Ok(()) => {
                         present_span.finish();
-                        window.visibility.presented();
+                        let appears = window.visibility.presented();
+                        if appears {
+                            window.raw.set_visible(true);
+                            if window.maximize_when_shown {
+                                window.raw.set_maximized(true);
+                            }
+                        }
+                        // X11 drops what is drawn before a window is mapped,
+                        // so its picture comes with the next frame.
+                        if !(appears && platform_specific::is_x11()) {
+                            runtime::frame::presented(id);
+                        }
                         if let Some(clock) = &frame_clock {
                             clock.presented();
                         }
@@ -1790,6 +1868,10 @@ async fn run_instance<P>(
                             window.request_draw();
                         } else if window.visibility.skips_frames() {
                             window.pause_for_visibility();
+                            // Such as one that X11 maps behind a screen locker.
+                            if !window.visibility.is_withheld() {
+                                runtime::frame::presented(id);
+                            }
                         }
                         if let Some(obscured) =
                             window.visibility.take_reported_obscured()
@@ -3023,7 +3105,14 @@ where
             }
             window::Action::SetMode(id, mode) => {
                 if let Some(window) = window_manager.get_mut(id) {
-                    window.raw.set_visible(conversion::visible(mode));
+                    if !conversion::visible(mode) {
+                        window.visibility.hide();
+                        window.raw.set_visible(false);
+                    } else if window.visibility.show() {
+                        window.request_draw();
+                    } else {
+                        window.raw.set_visible(true);
+                    }
                     window.raw.set_fullscreen(conversion::fullscreen(
                         window.raw.current_monitor(),
                         mode,
@@ -3037,13 +3126,15 @@ where
             }
             window::Action::GetMode(id, channel) => {
                 if let Some(window) = window_manager.get_mut(id) {
-                    let mode = if window.raw.is_visible().unwrap_or(true) {
-                        conversion::mode(window.raw.fullscreen())
+                    if window.raw.is_visible().unwrap_or(true) {
+                        x11_visibility.answer_mode(
+                            id,
+                            conversion::mode(window.raw.fullscreen()),
+                            channel,
+                        );
                     } else {
-                        core::window::Mode::Hidden
-                    };
-
-                    let _ = channel.send(mode);
+                        let _ = channel.send(core::window::Mode::Hidden);
+                    }
                 }
             }
             window::Action::ToggleMaximize(id) => {

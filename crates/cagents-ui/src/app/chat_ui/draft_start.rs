@@ -2406,9 +2406,15 @@ impl Cagents {
         if let Some(error) = error
             && chat::failure::DeliveryOutcome::parse(&error).is_none()
         {
-            runtime.note(format!(
-                "The first message arrived, but its sending reported: {error}"
-            ));
+            runtime.note(
+                if chat::failure::internal_failure(provider, &error).is_some() {
+                    format!(
+                        "The first message arrived, but something went wrong while sending it.\n\n{error}"
+                    )
+                } else {
+                    format!("The first message arrived, but its sending reported: {error}")
+                },
+            );
         }
         if let Some((text, attachments)) = text {
             runtime.remember_with_attachments(text, attachments);
@@ -3018,8 +3024,14 @@ impl Cagents {
         target: Target,
         pending: IdleResumeAction,
     ) -> Task<Message> {
-        if self.chat_start_pending(target.card) {
+        let rejoins = self.chat_rejoins_quietly(target.card);
+        if !rejoins
+            && (self.chat_start_pending(target.card) || self.waits_for_chat_return(target.card))
+        {
             return Task::none();
+        }
+        if rejoins || self.chat_reconnects_quietly(target.card) {
+            return self.run_once_returned(target, pending, Instant::now());
         }
         let reconnects = self
             .chat_runtime(target)
@@ -3058,7 +3070,7 @@ impl Cagents {
         {
             let attempted = attempt.target;
             if let Some(runtime) = self.chat_runtime_mut(target) {
-                runtime.idle_resume = Some((attempted, pending));
+                runtime.idle_resume = Some((Some(attempted), pending));
                 let _ = runtime.present();
             }
         } else {
@@ -3511,7 +3523,7 @@ impl Cagents {
         {
             self.save_snapshot();
         }
-        run_chat_command(target, dispatch, handle, saved)
+        run_chat_command(target, dispatch, handle, saved, self.carried.barrier())
     }
 
     /// Saves follow-ups on their way from `target` as such, where storage has
@@ -3841,7 +3853,7 @@ impl Cagents {
     pub(super) fn open_chat_url(&mut self, source: Option<CardId>, raw: &str) -> Task<Message> {
         match Url::parse(raw) {
             Ok(url) if matches!(url.scheme(), "https" | "http" | "file") => {
-                self.open_clicked_link_from(source, url)
+                self.open_clicked_pull_request_or_link(source, url)
             }
             _ => {
                 self.status = Some(TransientNotice::error(

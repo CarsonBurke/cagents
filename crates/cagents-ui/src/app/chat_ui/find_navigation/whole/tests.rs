@@ -158,6 +158,31 @@ fn a_match_the_reader_moved_away_from_keeps_its_place() {
 }
 
 #[test]
+fn a_match_that_goes_moves_no_reader_who_has_left_it() {
+    let mut whole = typed(&[85, 97]);
+    whole.go();
+    reply(&mut whole, answer(100, 0, &[85, 3], true));
+    whole.stay_put();
+    show(&mut whole, 80..100, 100, &[85]);
+    whole.stay_put();
+    assert_eq!((whole.rank(), whole.len()), (Some(1), 2));
+    assert_eq!(whole.current().unwrap().item, name(85));
+    assert_eq!((whole.go(), whole.arriving()), (None, None));
+    assert!(whole.needs_origin(), "they are not there");
+}
+
+#[test]
+fn a_search_that_starts_over_goes_on_to_the_match_it_was_going_to() {
+    let mut whole = typed(&[85, 97]);
+    whole.go();
+    whole.return_to_match();
+    whole.restart();
+    assert_eq!(whole.arriving(), Some(97));
+    show(&mut whole, 80..100, 100, &[85, 97]);
+    assert_eq!((whole.go(), whole.arriving()), (None, Some(97)));
+}
+
+#[test]
 fn what_an_agent_adds_is_counted_and_what_it_rewrites_is_not() {
     let mut whole = typed(&[85, 97]);
     whole.go();

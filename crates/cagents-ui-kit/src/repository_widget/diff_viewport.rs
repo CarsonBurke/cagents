@@ -114,6 +114,16 @@ impl RepositoryRuntime {
             anchor.change = anchor.change.min(self.change_count().saturating_sub(1));
             self.move_diff_viewport(anchor, rests);
         } else if restores_current && let Some(mut anchor) = self.pending_diff_anchor {
+            // A retained anchor whose row no longer exists (for example after a
+            // push shrank the file) cannot name a place in the new diff.
+            if let Some(diff_layout::Anchor::Row { row, .. }) = anchor.row
+                && self
+                    .diff_model()
+                    .is_some_and(|model| row >= model.row_count(self.diff_mode))
+            {
+                self.viewports.clear_diff();
+                anchor = DiffViewportAnchor::FIRST_CHANGE;
+            }
             anchor.change = anchor.change.min(self.change_count().saturating_sub(1));
             self.apply_diff_viewport(anchor);
             // Leading threads may not be measured yet; retain their logical
@@ -502,6 +512,7 @@ impl RepositoryRuntime {
         self.preview_scroll_seen.set(None);
         self.preview_user_scrolled.set(false);
         self.pending_preview_scroll = None;
+        self.pending_conflict_open = None;
         self.selected = Some(RepositoryFile {
             path: path.clone(),
             ..RepositoryFile::default()
@@ -695,6 +706,7 @@ impl RepositoryRuntime {
         self.trail.opening_preview = None;
         self.pending_editor_navigation = place;
         self.pending_line = None;
+        self.pending_conflict_open = None;
         self.pending_match = None;
         self.pending_editor_focus = None;
         self.pending_start = None;
@@ -845,6 +857,7 @@ impl RepositoryRuntime {
         self.pending_fragment = None;
         self.pending_editor_navigation = None;
         self.pending_line = None;
+        self.pending_conflict_open = None;
         self.pending_match = None;
         self.pending_editor_focus = None;
         self.restored_navigation = None;

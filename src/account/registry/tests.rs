@@ -646,6 +646,32 @@ fn managed(provider: Provider, email: &str) -> Registered {
 }
 
 #[test]
+fn what_a_later_version_adds_survives_a_change_by_this_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::at(directory.path().join("config"));
+    let registered = |email| {
+        let account = managed(Provider::Claude, email);
+        store
+            .update(|registry| registry.register(account, &[]).unwrap())
+            .unwrap();
+    };
+    registered("one@example.com");
+    let saved = fs::read_to_string(store.path()).unwrap();
+    fs::write(
+        store.path(),
+        format!("paused = [\"claude\"]\n{saved}\n[turns]\nclaude = 3\n"),
+    )
+    .unwrap();
+
+    registered("two@example.com");
+
+    let saved: toml::Table = fs::read_to_string(store.path()).unwrap().parse().unwrap();
+    assert_eq!(saved["account"].as_array().unwrap().len(), 2);
+    assert_eq!(saved["paused"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["turns"]["claude"].as_integer(), Some(3));
+}
+
+#[test]
 fn a_registry_round_trips_through_a_private_file() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::at(directory.path().join("config"));
@@ -1053,6 +1079,57 @@ fn an_archived_account_is_listed_again_under_its_own_key() {
     assert!(registry.unarchive(key));
     assert!(!registry.is_archived(key));
     assert_eq!(registry.find(key), Some(&registered));
+}
+
+#[test]
+fn linking_an_archived_home_refuses_sign_out_pending_and_allows_signed_out() {
+    let directory = tempfile::tempdir().unwrap();
+    let homes = Homes::at(directory.path().join("accounts"));
+    let (key, home) = homes.create(Provider::Claude, None).unwrap();
+    let selected = home.canonicalize().unwrap();
+    let mut registry = Registry::default();
+    let mut registered = managed(Provider::Claude, "pending@example.com");
+    registered.key = key;
+    registry.register(registered, &[]).unwrap();
+    registry.archived.push(key);
+    registry.sign_out_pending.push(key);
+    let before = registry.clone();
+
+    let error = registry
+        .link(
+            Provider::Claude,
+            Uuid::new_v4(),
+            selected.clone(),
+            None,
+            Some(&homes),
+            2,
+        )
+        .unwrap_err();
+    assert!(error.contains("signed out"), "{error}");
+    assert_eq!(registry, before);
+    assert_eq!(
+        registry.archive_state(key),
+        Some(ArchiveState::SignOutPending)
+    );
+    assert_eq!(registry.registered().len(), 1);
+
+    registry.sign_out_pending.clear();
+    registry.signed_out.push(key);
+    assert_eq!(registry.archive_state(key), Some(ArchiveState::SignedOut));
+    assert_eq!(
+        registry.link(
+            Provider::Claude,
+            Uuid::new_v4(),
+            selected,
+            None,
+            Some(&homes),
+            3
+        ),
+        Ok(key)
+    );
+    assert!(!registry.is_archived(key));
+    assert_eq!(registry.archive_state(key), None);
+    assert_eq!(registry.registered().len(), 1);
 }
 
 #[test]
@@ -1585,6 +1662,28 @@ fn a_released_home_is_not_offered_for_restore_after_the_list_is_lost() {
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert!(home.is_dir() && homes.is_released(provider, key));
     assert!(store.load().unwrap().find(key).is_none());
+}
+
+#[test]
+fn a_registry_released_home_without_a_disk_marker_is_not_offered_by_unregistered() {
+    let directory = tempfile::tempdir().unwrap();
+    let homes = Homes::at(directory.path().join("accounts"));
+    let (released, _) = homes.create(Provider::Claude, None).unwrap();
+    let (restorable, _) = homes.create(Provider::Claude, None).unwrap();
+    let mut registry = Registry::default();
+    registry.release(released, &homes);
+    assert!(registry.is_released(released));
+    assert!(!homes.is_released(Provider::Claude, released));
+    assert!(homes.is_unregistered(&registry, Provider::Claude, released));
+    assert!(!homes.is_restorable(&registry, Provider::Claude, released));
+    assert_eq!(
+        homes
+            .unregistered(&registry)
+            .into_iter()
+            .map(|(provider, key, _)| (provider, key))
+            .collect::<Vec<_>>(),
+        [(Provider::Claude, restorable)]
+    );
 }
 
 #[cfg(feature = "host")]

@@ -1003,6 +1003,20 @@ struct DeferredViewConflict {
 }
 
 impl State {
+    /// Whether an editor stays in this window only for its unsaved work, where
+    /// another window put something else in its pane by now, or closed it.
+    pub(super) fn holds_editor(&self, card: CardId) -> bool {
+        self.held_editor_placements.contains(&card)
+            || self
+                .retained_editor_changes
+                .get(&card)
+                .is_some_and(|change| match change.source {
+                    RetainedEditorChangeSource::Replacement(_) => true,
+                    // One that was never shared is this window's own.
+                    RetainedEditorChangeSource::Removal { retired } => retired,
+                })
+    }
+
     /// Whether this window takes `pane` to be in the registry's view of `scope`.
     #[cfg(test)]
     pub(super) fn holds_as_shared(&self, scope: &Scope, pane: CardId) -> bool {
