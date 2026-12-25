@@ -50,6 +50,11 @@ pub enum Request {
         id: Uuid,
     },
     Create {
+        /// The ID to create it under, so that sending the request again
+        /// returns the automation already made. Its sender chooses it. Only
+        /// [`crate::terminal_ipc::named::AutomationJson`] carries it.
+        #[serde(skip)]
+        id: Option<Uuid>,
         definition: Definition,
     },
     Edit {
@@ -153,7 +158,7 @@ impl Request {
 
     pub fn definition_mut(&mut self) -> Option<&mut Definition> {
         match self {
-            Self::Create { definition }
+            Self::Create { definition, .. }
             | Self::Edit { definition, .. }
             | Self::Propose { definition, .. } => Some(definition),
             _ => None,
@@ -261,6 +266,19 @@ const TARGET_REPLACED: &str =
 /// comes after its folder was looked at, so it also says that the folder is
 /// the one the automation was saved with.
 pub const CONFIRM_ENABLING: &str = "Confirm unattended execution before enabling this automation";
+
+/// The refusal to read or change an automation that isn't there.
+pub const NOT_FOUND: &str = "Automation was removed or does not exist";
+
+/// The refusal to create an automation again under an ID whose automation has
+/// another definition.
+pub const SAVED_OTHERWISE: &str =
+    "This automation is already saved, with other settings. Edit it to change them.";
+
+/// The refusal to create an automation again under an ID whose automation has
+/// been removed. The app then saves what was written under another.
+pub const REMOVED_SINCE: &str =
+    "This automation was saved, and has been removed since. Save again to add it as a new one.";
 
 impl StartProblem {
     /// The doubts about a folder that the person settles by confirming it.
@@ -598,20 +616,36 @@ pub enum SchedulePattern {
     },
 }
 
+/// A reuse time as the editor and an automation's page say it.
+pub fn reuse_time_label(minutes: Option<u32>) -> String {
+    const DAY: u32 = 24 * 60;
+    let plural =
+        |count: u32, unit: &str| format!("{count} {unit}{}", if count == 1 { "" } else { "s" });
+    match minutes {
+        None => "Never".into(),
+        Some(minutes) if minutes % (7 * DAY) == 0 => plural(minutes / (7 * DAY), "week"),
+        Some(minutes) if minutes % DAY == 0 => plural(minutes / DAY, "day"),
+        Some(minutes) if minutes % 60 == 0 => plural(minutes / 60, "hour"),
+        Some(minutes) => plural(minutes, "minute"),
+    }
+}
+
+/// The days [`SchedulePattern::Weekly`] counts from 1.
+pub const WEEKDAYS: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+
 impl SchedulePattern {
     /// The schedule as a person reads it, in its own timezone: `Weekdays at
     /// 08:30`, and a cron expression in words where it has them. The
     /// expression itself is the editor's.
     pub fn phrase(&self) -> String {
-        const WEEKDAYS: [&str; 7] = [
-            "Monday",
-            "Tuesday",
-            "Wednesday",
-            "Thursday",
-            "Friday",
-            "Saturday",
-            "Sunday",
-        ];
         match self {
             Self::Hourly { minute } => format!("Every hour at :{minute:02}"),
             Self::Daily { hour, minute } => format!("Every day at {hour:02}:{minute:02}"),
@@ -944,6 +978,18 @@ pub struct Definition {
 }
 
 impl Definition {
+    /// Which chat each run goes to, as whoever approves it reads.
+    pub fn each_run(&self) -> String {
+        match (self.session_mode, self.reuse_minutes) {
+            (SessionMode::Fresh, _) => "Starts a new chat".into(),
+            (SessionMode::Reuse, None) => "Continues the same chat".into(),
+            (SessionMode::Reuse, minutes) => format!(
+                "Continues the same chat, starting a new one after {} idle",
+                reuse_time_label(minutes)
+            ),
+        }
+    }
+
     /// Name, visibility and reuse time are presentation settings: none
     /// changes what a run may do, so changing one keeps the person's
     /// consent and the automation's schedule.
@@ -1494,6 +1540,11 @@ pub struct RunAccount {
     /// work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instead_of: Option<LeftAccount>,
+    /// Whether each use of the account might be billed when the run went
+    /// there, so that held work goes on by itself only where that is so
+    /// still. `None` where nothing said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billed: Option<bool>,
 }
 
 /// An account a run left, or did not start on.

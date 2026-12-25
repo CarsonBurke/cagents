@@ -14,7 +14,7 @@ use crate::{
     agent::{ActivityState, background::Background},
     agent_execution::{
         mailbox::{Recognizer, RetainedRecognition, Seal},
-        permission::Restriction,
+        permission::{Ceiling, Restriction},
     },
     chat::{
         self, Command, Snapshot,
@@ -305,6 +305,11 @@ pub struct Resident {
     /// reports none, so its requests offer nothing in one tap.
     #[serde(default)]
     pub request_readings: BTreeMap<String, chat::RequestReading>,
+    /// Action IDs the provider reads as declining each pending request; see
+    /// [`chat::Snapshot::request_declines`]. A helper that predates it omits
+    /// the field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub request_declines: BTreeMap<String, Vec<String>>,
     /// Whether the helper shows and takes its requests under ids cagents
     /// makes. One that predates them reports false and uses its provider's
     /// own, which the attachment replaces before anyone reads them.
@@ -706,6 +711,22 @@ pub(super) struct Attached {
     execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
     recovery_environment: BTreeMap<String, String>,
 }
+/// What restricts the agents that `source` starts, where its helper predates
+/// saying so. Claude Code's sandbox is one of its settings, which its agent
+/// can have edited by now; nothing tells it of any other provider.
+fn untold_restrictions(source: &chat::Session, resident: &Resident) -> Vec<Restriction> {
+    use crate::agent::Provider;
+    match source.launch.provider {
+        Provider::Claude if resident.delegation_restrictions.is_some() => Vec::new(),
+        Provider::Claude => {
+            Ceiling::conversation_running_sandbox(Provider::Claude, &source.launch.recipe)
+                .into_iter()
+                .collect()
+        }
+        _ => vec![Restriction::UnreadableSettings],
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RemoteActor(Arc<Remote>);
 
@@ -787,6 +808,9 @@ struct Remote {
     /// The newest generation a snapshot read from the helper carried, which
     /// can be ahead of the last published state.
     presented_generation: std::sync::atomic::AtomicU64,
+    /// What restricts the agents its conversation starts, for a helper that
+    /// predates saying so.
+    untold_restrictions: Vec<Restriction>,
     record_reads: Mutex<RecordReads>,
     desired_observe: AtomicBool,
     notified_prompt_revision: std::sync::atomic::AtomicU64,
@@ -1038,6 +1062,10 @@ impl RemoteActor {
         // with, so the daemon preserves it across an update.
         Arc::make_mut(remote.state.get_mut().unwrap()).native_continuity =
             source.native_continuity.clone();
+        // What was found of it, for a script that says nothing itself.
+        let mut untold = Resident::clone(remote.state.get_mut().unwrap());
+        untold.delegation_restrictions = None;
+        remote.untold_restrictions = untold_restrictions(&source, &untold);
         remote.source = source;
         remote.launch_account_scope = scope;
         actor
@@ -1084,6 +1112,7 @@ impl RemoteActor {
             native_continuity: Default::default(),
             requests: Vec::new(),
             request_readings: Default::default(),
+            request_declines: Default::default(),
             binds_requests: true,
             raw_requests: BTreeMap::new(),
             notification_content: Vec::new(),
@@ -1155,6 +1184,7 @@ impl RemoteActor {
         };
         Self(Arc::new(Remote {
             close_only: false,
+            untold_restrictions: Vec::new(),
             source: fixture_source(),
             identity: ActorIdentity {
                 instance: uuid::Uuid::new_v4(),
@@ -1583,6 +1613,12 @@ impl RemoteActor {
             .clone()
     }
 
+    /// Whether this retained helper remembers inputs by name and deduplicates
+    /// replays (`InputPayload::Once`).
+    pub fn takes_once(&self) -> bool {
+        self.state().takes_once
+    }
+
     pub(in crate::chat::runtime) fn retirement_unconfirmed(&self) -> bool {
         self.0.retirement_unconfirmed.load(Ordering::Acquire)
     }
@@ -1741,6 +1777,7 @@ impl RemoteActor {
             usage: state.usage.clone(),
             requests: state.requests.clone(),
             request_readings: state.request_readings.clone(),
+            request_declines: state.request_declines.clone(),
             native_continuity: state.native_continuity.clone(),
             error: state.failure.clone(),
             exited: state.completed,
@@ -2147,6 +2184,7 @@ impl RemoteActor {
         attached.resident.bind_requests(attached.identity.instance);
         let recovering_inputs = attached.resident.has_retirable_inputs();
         let remote = Self(Arc::new(Remote {
+            untold_restrictions: untold_restrictions(&attached.source, &attached.resident),
             close_only: attached.close_only,
             source: attached.source,
             identity: attached.identity,

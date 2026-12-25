@@ -656,14 +656,18 @@ impl Runtime {
     }
 
     /// Adds or takes off quoted lines, as `change` does, as one undoable
-    /// step. Answers whether it did.
+    /// step. Answers whether it did, or they already were as it would have them.
     pub(super) fn change_quotes(
         &mut self,
         change: impl FnOnce(&mut quotes::Composer) -> bool,
     ) -> bool {
+        let held = self.composer.quotes().len();
         let before = self.composer.quotes().into();
         if !change(&mut self.composer) {
             return false;
+        }
+        if self.composer.quotes().len() == held {
+            return true;
         }
         self.composer_undo.record_effect(
             draft_images::Beside::Quotes {
@@ -1234,6 +1238,60 @@ impl Runtime {
                 })
     }
 
+    /// Whether `error` refuses this conversation for lack of sign-in or usage
+    /// allowance, so follow-ups held here wait until access returns or the
+    /// reader sends them.
+    pub(in crate::app::chat_ui) fn access_failure_kind(
+        provider: Provider,
+        error: &str,
+    ) -> Option<chat::failure::FailureKind> {
+        if chat::requires_sign_in(provider, error) {
+            return Some(chat::failure::FailureKind::Authentication);
+        }
+        match chat::failure::Failure::parse(provider, error).map(|failure| failure.kind) {
+            Some(
+                kind @ (chat::failure::FailureKind::Authentication
+                | chat::failure::FailureKind::NoAllowance),
+            ) => Some(kind),
+            _ => None,
+        }
+    }
+
+    /// Clears any earlier follow-up release when `snapshot` brings a fresh
+    /// sign-in or no-allowance error, so it cannot auto-fire into the refusal.
+    pub(in crate::app::chat_ui) fn observe_access_failure(&mut self, snapshot: &Snapshot) {
+        if snapshot.error != self.snapshot.error
+            && snapshot.error.as_deref().is_some_and(|error| {
+                Self::access_failure_kind(self.session.launch.provider, error).is_some()
+            })
+        {
+            self.followups_go = None;
+        }
+    }
+
+    /// Whether what this window holds waits because the conversation's login
+    /// needs sign-in or has no usage allowance. The turn these messages follow
+    /// would only fail them again until sign-in returns or the reader chooses
+    /// Send now.
+    pub(in crate::app::chat_ui) fn followups_wait_for_access(
+        &self,
+        snapshot: &Snapshot,
+    ) -> Option<chat::failure::FailureKind> {
+        if snapshot.busy
+            || self.going_followups().next().is_none()
+            || self.followups_go == Some(snapshot.turn_generation)
+        {
+            return None;
+        }
+        let provider = self.session.launch.provider;
+        snapshot
+            .error
+            .as_deref()
+            .into_iter()
+            .chain(self.error.as_deref())
+            .find_map(|error| Self::access_failure_kind(provider, error))
+    }
+
     /// Holds `text` for the turn after the running one, as a message written
     /// in the composer and queued would be.
     #[cfg(test)]
@@ -1525,7 +1583,7 @@ impl Runtime {
 
     /// Once every message of a batch has been answered, where the rest would
     /// go no longer matters.
-    fn end_answered_batch(&mut self) {
+    pub(super) fn end_answered_batch(&mut self) {
         if let Some(batch) = &self.recall_batch
             && !self
                 .recalling
@@ -2117,6 +2175,7 @@ impl Runtime {
             // the old target, and would not find this runtime.
             self.restored_wait = None;
             self.commands.retarget();
+            self.find_navigation.retarget();
             self.end_colour_waits();
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
@@ -2293,6 +2352,7 @@ impl Runtime {
             mode_before_plan: None,
             mode_to_remember: None,
             branch_picker: false,
+            sending_now: None,
             schedule_stops: Vec::new(),
             stopped_turn: None,
             schedule_shown: None,
@@ -2423,6 +2483,7 @@ impl Runtime {
             close_refusal: None,
             resume_failed: false,
             idle_resume: None,
+            stop_on_return: false,
             terminal_handoff_stopped: false,
             start_blocked: None,
             update_wait: UpdateWait::default(),
@@ -3072,6 +3133,16 @@ impl Runtime {
             && self.queued.is_none()
     }
 
+    /// Whether the turn can be stopped now: whenever the composer is live,
+    /// and while the pane reconnects quietly after a brief disconnect.
+    pub(in crate::app::chat_ui) fn stop_available(&self, transitioning: bool) -> bool {
+        !transitioning
+            && !self.closed_elsewhere
+            && (!self.disconnected || self.reconnects_quietly())
+            && !self.provider_stopped()
+            && self.queued.is_none()
+    }
+
     pub(in crate::app) fn workspace_holds_submission(&self, waiting_for_workspace: bool) -> bool {
         if !waiting_for_workspace || !self.is_draft() {
             return false;
@@ -3119,15 +3190,23 @@ impl Runtime {
     ) -> Vec<(ComposerRow, bool)> {
         let snapshot = &self.snapshot;
         let parked = self.can_send_after_idle_resume();
+        let quietly_parked = self.reconnects_quietly()
+            && snapshot.provider_parked
+            && snapshot.read_only_reason.is_none()
+            && !self.terminal_handoff_stopped
+            && !self.resume_failed;
         let available = self.composer_available(transitioning);
         let commands = available
             && (snapshot.ready || parked)
             && !snapshot.busy
             && snapshot.read_only_reason.is_none();
         let attach = !transitioning
-            && (!self.provider_stopped() || parked || self.has_connected_saved_history(snapshot))
+            && (!self.provider_stopped()
+                || parked
+                || quietly_parked
+                || self.has_connected_saved_history(snapshot))
             && !self.closed_elsewhere
-            && (!self.disconnected || self.sends_by_reconnecting())
+            && (!self.disconnected || self.reconnects_quietly() || self.sends_by_reconnecting())
             && self.queued.is_none();
         [
             (

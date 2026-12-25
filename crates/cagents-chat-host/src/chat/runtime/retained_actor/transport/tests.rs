@@ -643,6 +643,46 @@ fn resident_fixture_with_body(body: Option<String>) -> Fixture {
 }
 /// A resident fixture's parts, for a test that moves the server into
 /// [`Server::serve`], which closes its actor on the way out.
+/// A helper that predates saying what restricts its conversation started it
+/// with settings that its agent can have edited since.
+#[test]
+fn what_an_earlier_helper_does_not_say_is_read_from_the_settings() {
+    use crate::agent::Provider;
+    let (server, root) = resident_server(None);
+    let mut resident = server.resident().unwrap();
+    let mut source = fixture_source();
+    let (account, project) = (root.path().join("account"), root.path().join("project"));
+    std::fs::create_dir(&account).unwrap();
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    let recipe = &mut source.launch.recipe;
+    recipe.working_directory = project.clone();
+    recipe.environment = [
+        ("HOME", root.path()),
+        ("CLAUDE_CONFIG_DIR", account.as_path()),
+    ]
+    .map(|(name, path)| (name.into(), path.display().to_string()))
+    .into();
+    let choose = |settings: &std::path::Path, enabled: bool| {
+        let chosen = json!({"sandbox": {"enabled": enabled}});
+        std::fs::write(settings, chosen.to_string()).unwrap();
+    };
+    choose(&account.join("settings.json"), true);
+    choose(&project.join(".claude/settings.local.json"), false);
+
+    // One that says it is believed.
+    assert!(resident.delegation_restrictions.is_some());
+    assert_eq!(untold_restrictions(&source, &resident), []);
+    resident.delegation_restrictions = None;
+    let sandbox = [Restriction::Sandbox];
+    assert_eq!(untold_restrictions(&source, &resident), sandbox);
+    choose(&account.join("settings.json"), false);
+    assert_eq!(untold_restrictions(&source, &resident), []);
+    // Nothing tells it of a provider that isn't Claude.
+    source.launch.provider = Provider::Antigravity;
+    let unread = [Restriction::UnreadableSettings];
+    assert_eq!(untold_restrictions(&source, &resident), unread);
+}
+
 pub(super) fn resident_server(body: Option<String>) -> (Server, tempfile::TempDir) {
     use crate::chat::protocol::{Adapter, Step};
     struct Idle;
@@ -5193,9 +5233,15 @@ fn a_helpers_reading_of_its_requests_reaches_the_daemon() {
     resident.requests = vec![request.clone()];
     resident.request_readings =
         std::collections::BTreeMap::from([(request.id.clone(), reading.clone())]);
+    resident.request_declines =
+        std::collections::BTreeMap::from([(request.id.clone(), vec!["deny".to_owned()])]);
     let sent = serde_json::to_value(&resident).unwrap();
     let received: Resident = serde_json::from_value(sent.clone()).unwrap();
     assert_eq!(received.request_readings.get("toolu_1"), Some(&reading));
+    assert_eq!(
+        received.request_declines.get("toolu_1"),
+        Some(&vec!["deny".to_owned()])
+    );
     let summary = request
         .summary(None, received.request_readings.get("toolu_1"))
         .unwrap();
@@ -5203,8 +5249,10 @@ fn a_helpers_reading_of_its_requests_reaches_the_daemon() {
 
     let mut old = sent;
     old.as_object_mut().unwrap().remove("request_readings");
+    old.as_object_mut().unwrap().remove("request_declines");
     let received: Resident = serde_json::from_value(old).unwrap();
     assert!(received.request_readings.is_empty());
+    assert!(received.request_declines.is_empty());
 }
 
 /// A helper that shows its provider's own ids has them replaced before anyone
@@ -5516,7 +5564,7 @@ fn a_helper_makes_the_adapter_prepared_for_every_json_lines_provider_and_none_fo
     let mut claude_identity = None;
     for (provider, program) in [
         (Provider::Claude, "claude"),
-        (Provider::Omp, "omp"),
+        (Provider::Omp, "/fixture/omp"),
         (Provider::Antigravity, "agy"),
         (Provider::Muse, "muse"),
     ] {
@@ -5782,6 +5830,17 @@ fn a_helper_takes_what_is_named_only_once() {
             .unwrap();
         serde_json::from_value(taken).unwrap()
     };
+    let taken_or_pending = |server: &mut Server, names: &[&str]| -> (Vec<String>, Vec<String>) {
+        let answer = server
+            .invoke(Invocation {
+                proof: server.proof.clone(),
+                epoch: Some(server.epoch),
+                method: "taken_or_pending".into(),
+                args: json!([names]),
+            })
+            .unwrap();
+        serde_json::from_value(answer).unwrap()
+    };
     let named = |names: &[&str]| InputPayload::Once {
         names: names.iter().map(ToString::to_string).collect(),
         input: Box::new(InputPayload::Command {
@@ -5805,11 +5864,20 @@ fn a_helper_takes_what_is_named_only_once() {
         give(server, &named(&["a", "b"])).state,
         InputState::Accepted
     );
-    // Until its outcome is known, it is neither taken again nor settled.
+    // Until its outcome is known, it is neither taken again nor settled,
+    // while `taken_or_pending` reports it in flight so crash recovery defers.
     assert_eq!(give(server, &named(&["b", "c"])).state, already);
     assert!(taken(server, &["a", "b", "c"]).is_empty());
+    assert_eq!(
+        taken_or_pending(server, &["a", "b", "c"]),
+        (Vec::new(), vec!["a".into(), "b".into()])
+    );
     settle(server);
     assert_eq!(taken(server, &["a", "b", "c"]), ["a", "b"]);
+    assert_eq!(
+        taken_or_pending(server, &["a", "b", "c"]),
+        (vec!["a".into(), "b".into()], Vec::new())
+    );
     assert_eq!(give(server, &named(&["a"])).state, already);
     assert_eq!(give(server, &named(&["c"])).state, InputState::Accepted);
     settle(server);
@@ -5819,7 +5887,7 @@ fn a_helper_takes_what_is_named_only_once() {
     {
         let mut journal = server.journal.lock().unwrap();
         journal.admit(&identity).unwrap();
-        journal.remember_names(&identity, vec!["d".into()]);
+        journal.remember_names(&identity, vec!["d".into()]).unwrap();
         assert!(journal.was_given(&["d".into()]));
         journal
             .finish(&identity, InputState::Acknowledged(Err("busy".into())))

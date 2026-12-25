@@ -26,6 +26,7 @@ mod document;
 mod file_history;
 mod file_host;
 mod match_target;
+mod refactor;
 mod runtime;
 mod save_and_reload;
 mod trail;
@@ -38,6 +39,8 @@ pub use diff_selection::{DiffKeyboard, LinesRef};
 pub(crate) use diff_viewport::DiffMoves;
 pub use file_host::{DeviceFiles, FileHost};
 pub use match_target::{MatchMiss, MatchTarget};
+use refactor::{Done, RefactorNotice, RefactorPopup, Refactors};
+pub use refactor::{FilesRead, RefactorAction, RefactorPurpose, TakenFix};
 pub use runtime::ClosingSave;
 pub use trail::Travel;
 pub use typing::LineEdit;
@@ -544,6 +547,14 @@ pub enum LspIntent {
     Change { version: i32, text: LspChangeText },
     /// The buffer reached disk. `text` is what was written.
     Save { text: String },
+    /// Files other than the buffer's were written, which no document says.
+    FilesChanged(Vec<PathBuf>),
+    /// Asks again for the edits `purpose` is for, with the server shown how
+    /// the files they reach read.
+    ConfirmRefactor {
+        purpose: RefactorPurpose,
+        files: Arc<[crate::lsp::LspFileText]>,
+    },
     /// The buffer is gone: another file was opened over it, or the card
     /// returned to its file list.
     Close,
@@ -602,6 +613,8 @@ pub enum EditorLspAction {
     References(Option<LspPosition>),
     /// Lays the whole file out.
     Format,
+    /// Renames a symbol, or takes a fix the server offers.
+    Refactor(RefactorAction),
     Diagnostics,
     Diagnostic(bool),
     Choose {
@@ -632,6 +645,12 @@ struct EditorLanguageState {
     completions: Vec<Arc<LspCompletionItem>>,
     completion_epoch: CompletionEpoch,
     selected: usize,
+    /// The rename field or the offered fixes, which stand where completions
+    /// do and never beside them.
+    refactor: Option<RefactorPopup>,
+    /// What that popup waits for while the files it reaches are read and the
+    /// server is asked again.
+    asking: Option<refactor::Asking>,
     hover: Arc<[markdown::Item]>,
     hover_source: Option<Box<str>>,
     hover_visible: bool,
@@ -651,6 +670,13 @@ impl EditorLanguageState {
     fn retire_completions(&mut self, intent: &mut u64) {
         *intent = intent.wrapping_add(1);
         self.completions.clear();
+        self.close_refactor();
+    }
+
+    /// Closes the rename field or the fixes, and gives up what they wait for.
+    fn close_refactor(&mut self) {
+        self.refactor = None;
+        self.asking = None;
     }
 
     fn hover_items(&self) -> &[markdown::Item] {
@@ -900,6 +926,18 @@ pub enum RepositoryAction {
     Language {
         card: CardId,
         action: EditorLspAction,
+    },
+    /// The files a change reaches beyond the buffer were read.
+    WorkspaceEditRead {
+        card: CardId,
+        ticket: u64,
+        read: FilesRead,
+    },
+    /// Those files were written, or put back.
+    WorkspaceEditWritten {
+        card: CardId,
+        ticket: u64,
+        result: Result<(), String>,
     },
     /// A command of the comparison's own menu, on the text selected in it.
     DiffText {
@@ -1374,6 +1412,8 @@ impl RepositoryAction {
             | Self::EditorAction { card, .. }
             | Self::EditLines { card, .. }
             | Self::Language { card, .. }
+            | Self::WorkspaceEditRead { card, .. }
+            | Self::WorkspaceEditWritten { card, .. }
             | Self::ContextMenuAt { card, .. }
             | Self::DiffText { card, .. }
             | Self::Clipboard { card, .. }
@@ -1502,6 +1542,8 @@ impl RepositoryAction {
                 | Self::DiffColored { .. }
                 | Self::DiffBasisResolved { .. }
                 | Self::DiffBasisRefreshed { .. }
+                | Self::WorkspaceEditRead { .. }
+                | Self::WorkspaceEditWritten { .. }
                 | Self::SaveFinished { .. }
                 | Self::DeviceSaveFinished { .. }
                 | Self::RetainedSaveFinished { .. }
@@ -2874,20 +2916,28 @@ struct Departed {
     search: Search,
     /// The commit `HEAD` named when the search began.
     head: Option<String>,
+    /// Git couldn't be asked the last time, which the pane says until it can.
+    unchecked: bool,
 }
 
 /// Looking for a [`Departed`] change in what is committed.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Search {
-    Running,
-    /// Git couldn't be asked, so it is tried again with the next status.
-    Failed,
+    Running(
+        #[expect(dead_code, reason = "held only to stop the search when dropped")]
+        iced::task::Handle,
+    ),
+    /// Git couldn't be asked, so it is tried again once the worktree moves,
+    /// or for a commit once `HEAD` does, or after a while.
+    Failed { retry_at: Instant },
     /// It isn't in the last commit either.
     Nothing,
 }
 
-/// How often a search for a commit that Git failed is tried again, with the
-/// lists after it, before the next `HEAD`.
+/// How long a search Git failed waits while nothing in the worktree moves.
+const SEARCH_RETRY: Duration = Duration::from_secs(60);
+
+/// How often a search for a commit that Git failed is tried again with the
+/// lists after it, before the pane says so and waits [`SEARCH_RETRY`].
 const MAX_SEARCH_RETRIES: u8 = 2;
 
 /// What a comparison of `path` showed before it was read again and had no
@@ -2913,7 +2963,8 @@ struct Followed {
     /// The `HEAD` whose history was last searched for the commit `basis`
     /// names. Another one may not have it, as after an amend.
     head: Option<String>,
-    /// How many searches of one `HEAD`'s history Git has failed.
+    /// How many searches Git has failed since it last answered one, up to
+    /// [`MAX_SEARCH_RETRIES`].
     failures: u8,
     /// That history has neither the commit nor what it was rewritten to, and
     /// the change isn't back in the worktree either.
@@ -3005,10 +3056,10 @@ struct WorkingDiffJob {
     cancellation: CancellationToken,
 }
 
-/// The outstanding file-list read, cancelled when it is dropped.
-struct FileListReadJob(CancellationToken);
+/// A read's cancellation, which happens when what waits for it is dropped.
+struct CancelOnDrop(CancellationToken);
 
-impl Drop for FileListReadJob {
+impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.cancel();
     }
@@ -3191,6 +3242,24 @@ struct FileViewportAnchors {
     /// comparison must not apply them.
     diff_basis: Option<DiffBasis>,
     diff: [Option<DiffViewportAnchor>; 2],
+    /// What `diff` can be found again by once the rows it names are others.
+    left_line: Option<LeftLine>,
+}
+
+/// The line at the top of a comparison the reader left, to find it by when
+/// the file has changed by the time they return.
+#[derive(Debug, Clone, Copy)]
+struct LeftLine {
+    /// [`DiffModel::rows_digest`] of the comparison its row was counted in.
+    rows: u64,
+    /// One-based new-side source line.
+    line: u32,
+    /// Digests of that line and those after it, zero for a blank one.
+    lines: [u64; 8],
+    /// Whether the row at the top was a deleted one shown above that line.
+    deleted: bool,
+    /// Whether a fold hid it.
+    folded: bool,
 }
 
 impl FileViewportAnchors {
@@ -3211,6 +3280,7 @@ impl FileViewportAnchors {
     fn clear_diff(&mut self) {
         self.diff_basis = None;
         self.diff = [None; 2];
+        self.left_line = None;
     }
 }
 
@@ -3573,7 +3643,7 @@ pub struct RepositoryRuntime {
     /// it, the card gives up on a file it could not open, or the card is
     /// closed. A read the card no longer wants for any other reason finishes
     /// and is discarded by [`RepositoryRuntime::accepts_file_list`].
-    file_list_read: Option<FileListReadJob>,
+    file_list_read: Option<CancelOnDrop>,
     /// Where the worker leaves the digest of the read in flight, tagged with
     /// the generation that asked for it. Committed into
     /// [`RepositoryRuntime::file_list_digest`] only once the matching list
@@ -3805,6 +3875,7 @@ pub struct RepositoryRuntime {
     /// the application, which owns the manager, can mint one.
     lsp_document: Option<LspDocumentId>,
     language: EditorLanguageState,
+    refactors: Refactors,
     /// Protocol notifications this buffer has earned but nobody has performed
     /// yet, oldest first.
     ///
@@ -4228,9 +4299,10 @@ fn resolve_basis(worktree: &Path, choice: CommittedChoice) -> Result<ResolvedBas
                 },
             })
         }
-        CommittedChoice::LastCommit => {
-            read_history(worktree, HistoryRevision::Head, None).map(|page| last_commit(&page))
-        }
+        CommittedChoice::LastCommit => service
+            .last_commit(worktree, None, &cancellation)
+            .map(|commit| last_commit(commit.as_ref()))
+            .map_err(|error| error.to_string()),
     }
 }
 
@@ -4240,6 +4312,7 @@ fn read_history(
     worktree: &Path,
     revision: HistoryRevision,
     path: Option<RepoPath>,
+    cancellation: &CancellationToken,
 ) -> Result<Vec<CommitSummary>, String> {
     RepositoryService::system("git")
         .history(
@@ -4249,18 +4322,34 @@ fn read_history(
                 page: 0,
                 path,
             },
-            &CancellationToken::new(),
+            cancellation,
         )
         .map_err(|error| error.to_string())
 }
 
 /// Whether the repository still has the commit `oid`: a range names none that
 /// is missing.
-fn has_commit(worktree: &Path, oid: &Oid) -> Result<bool, String> {
+fn has_commit(
+    worktree: &Path,
+    oid: &Oid,
+    cancellation: &CancellationToken,
+) -> Result<bool, String> {
     let commit = HistoryRevision::Object { oid: oid.clone() };
     RepositoryService::system("git")
-        .work_range(worktree, &commit, &commit, &CancellationToken::new())
+        .work_range(worktree, &commit, &commit, cancellation)
         .map(|range| range.is_some())
+        .map_err(|error| error.to_string())
+}
+
+/// Whether `HEAD` reaches the commit `oid`, `None` for one the repository
+/// doesn't have.
+fn in_history(
+    worktree: &Path,
+    oid: &Oid,
+    cancellation: &CancellationToken,
+) -> Result<Option<bool>, String> {
+    RepositoryService::system("git")
+        .in_history(worktree, oid, cancellation)
         .map_err(|error| error.to_string())
 }
 
@@ -4272,9 +4361,9 @@ fn commit_basis(commit: &CommitSummary) -> DiffBasis {
     }
 }
 
-/// The newest commit of a page of history.
-fn last_commit(page: &[CommitSummary]) -> ResolvedBasis {
-    page.first().map_or(ResolvedBasis::NoCommit, |commit| {
+/// What the last commit changed, if there is one.
+fn last_commit(commit: Option<&CommitSummary>) -> ResolvedBasis {
+    commit.map_or(ResolvedBasis::NoCommit, |commit| {
         ResolvedBasis::Ready(commit_basis(commit))
     })
 }
@@ -4293,8 +4382,9 @@ struct ChangeSearch {
     shown: Arc<DiffModel>,
     /// The commit the change was last seen in.
     commit: Option<Oid>,
-    /// Whether the rows are of a change that wasn't committed yet.
-    uncommitted: bool,
+    /// What the rows compare.
+    basis: DiffBasis,
+    cancellation: CancellationToken,
 }
 
 impl ChangeSearch {
@@ -4305,26 +4395,47 @@ impl ChangeSearch {
     /// commit left it: any other edit is not this change. A discarded change is
     /// in no commit, and neither is one another branch doesn't have.
     fn run(&self) -> Result<ResolvedBasis, String> {
-        let commits = self
-            .host
-            .commits_of(&self.worktree, HistoryRevision::Head, &self.path)?;
+        let committed = self.basis.is_immutable();
+        // `None` for a device from before the question, or a pruned commit:
+        // the pages below tell.
+        let in_history = match &self.commit {
+            Some(oid) => self
+                .host
+                .in_history(&self.worktree, oid, &self.cancellation)?,
+            None => None,
+        };
+        if committed && in_history == Some(true) {
+            return Ok(ResolvedBasis::Ready(self.basis.clone()));
+        }
+        let commits = if self.commit.is_some() {
+            self.commits_of(HistoryRevision::Head)?
+        } else {
+            // Git walks on through all of history to fill a page.
+            self.host
+                .last_commit_of(&self.worktree, &self.path, &self.cancellation)?
+                .into_iter()
+                .collect()
+        };
         let mut rewrites = Vec::<&CommitSummary>::new();
         if let Some(oid) = &self.commit {
             if let Some(commit) = commits.iter().find(|commit| commit.oid == *oid) {
                 return Ok(ResolvedBasis::Ready(commit_basis(commit)));
             }
-            let before = match self.host.commits_of(
-                &self.worktree,
-                HistoryRevision::Object { oid: oid.clone() },
-                &self.path,
-            ) {
+            let before = match self.commits_of(HistoryRevision::Object { oid: oid.clone() }) {
                 // Git has pruned the commit, as it may one that no history
                 // has. Only the text can tell where the change is.
-                Err(_) if !self.host.has_commit(&self.worktree, oid)? => Vec::new(),
+                Err(_)
+                    if in_history.is_none()
+                        && !self
+                            .host
+                            .has_commit(&self.worktree, oid, &self.cancellation)? =>
+                {
+                    Vec::new()
+                }
                 before => before?,
             };
             if let Some(commit) = before.iter().find(|commit| commit.oid == *oid) {
-                if may_be_past(&commits, commit) {
+                if in_history.unwrap_or_else(|| may_be_past(&commits, commit)) {
                     return Ok(ResolvedBasis::Ready(commit_basis(commit)));
                 }
                 rewrites.extend(commits.iter().filter(|candidate| {
@@ -4351,15 +4462,13 @@ impl ChangeSearch {
             }
         }
         // What is on disk now says nothing of a change committed before.
-        let current = on_disk.filter(|_| self.uncommitted);
+        let current = on_disk.filter(|_| !committed);
         if let Some(last) = commits.first()
             && self.is_in(last, current)?
         {
             return Ok(ResolvedBasis::Ready(commit_basis(last)));
         }
-        if !self.uncommitted
-            && let DiffContent::Comparison { old, new, .. } = &working
-        {
+        if committed && let DiffContent::Comparison { old, new, .. } = &working {
             let [_, after] = self.shown_texts();
             if has_text(old, after) {
                 return Ok(ResolvedBasis::Ready(DiffBasis::HeadToIndex));
@@ -4385,6 +4494,11 @@ impl ChangeSearch {
         ))
     }
 
+    fn commits_of(&self, revision: HistoryRevision) -> Result<Vec<CommitSummary>, String> {
+        self.host
+            .commits_of(&self.worktree, revision, &self.path, &self.cancellation)
+    }
+
     fn compare(&self, basis: &DiffBasis, old_path: Option<&Path>) -> Result<DiffContent, String> {
         self.host.diff(
             self.git.as_ref(),
@@ -4392,7 +4506,7 @@ impl ChangeSearch {
             &self.path,
             basis,
             old_path,
-            &CancellationToken::new(),
+            &self.cancellation,
         )
     }
 

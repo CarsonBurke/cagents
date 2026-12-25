@@ -142,6 +142,7 @@ impl Runtime {
             // Reconnecting comes before any other send.
             self.withdraw_send_answer();
             if !was_disconnected {
+                self.stop_on_return = false;
                 return self.abandon_waiting_commands();
             }
         } else {
@@ -301,21 +302,37 @@ impl Runtime {
             || !self.followups.is_empty()
             || self.awaits_recall()
             || self.idle_resume.is_some()
+            || self.stop_on_return
             || self.send_under_way()
     }
 
-    /// Whether a message the person sent has yet to leave this window because
-    /// it waits: for an account, for a look at what its start would use, for
-    /// an attachment or the last dictated words, or for its chat's provider.
-    /// It goes by itself wherever the chat is, but not without this window.
-    /// One edited while its provider comes up no longer goes.
+    /// Whether something the person sent or chose has yet to leave this window
+    /// because it waits: for an account, for a look at what its start would
+    /// use, for an attachment or the last dictated words, or for its chat's
+    /// provider (including a permission mode or provider command). It goes by
+    /// itself wherever the chat is, but not without this window. A message
+    /// edited while its provider comes up no longer goes.
     pub(in crate::app) fn send_under_way(&self) -> bool {
         self.send_waits
             || self.draft_permission.checking_start.is_some()
             || self.attachment_inserts.admission.has_pending_send()
             || self.has_deferred_dictation_send()
-            || self.send_waits_for_provider()
+            || self.action_waits_for_provider()
             || self.holds_until_connected()
+    }
+
+    /// Whether something the person asked of the chat goes once the start
+    /// under way has brought its provider up: a message (unless edited
+    /// meanwhile), a permission mode, or a provider command.
+    fn action_waits_for_provider(&self) -> bool {
+        self.send_waits_for_provider()
+            || matches!(
+                self.idle_resume,
+                Some((
+                    _,
+                    IdleResumeAction::PermissionMode { .. } | IdleResumeAction::Command(_)
+                ))
+            )
     }
 
     /// Whether the message in the composer goes once the start under way has
@@ -325,6 +342,26 @@ impl Runtime {
             self.idle_resume,
             Some((_, IdleResumeAction::Submit { revision, .. })) if revision == self.revision
         )
+    }
+
+    /// Whether a Stop pressed while this chat reconnects quietly is waiting
+    /// for its connection to come back.
+    #[cfg(test)]
+    pub(in crate::app::chat_ui) fn stop_waits_for_return(&self) -> bool {
+        self.stop_on_return
+    }
+
+    /// Whether a Stop is on its way to the provider, either over the live
+    /// connection or waiting for a quiet reconnect to finish.
+    pub(in crate::app::chat_ui) fn stopping(&self) -> bool {
+        self.commands.stopping() || self.stop_on_return
+    }
+
+    /// Clears a Stop waiting for quiet reconnect without raising a refusal note.
+    pub(in crate::app::chat_ui) fn clear_stop_on_return(&mut self) {
+        if std::mem::take(&mut self.stop_on_return) {
+            let _ = self.present();
+        }
     }
 
     /// Takes what waits for the start `attempted` to have its provider up.
@@ -718,16 +755,27 @@ impl Runtime {
     }
 
     /// Explicit Fresh is available after a permanent refusal or when the
-    /// provider ended before loading the requested conversation. Its recipe
-    /// must independently support a fresh start; retirement is checked later.
+    /// provider ended before loading the requested conversation, and is the
+    /// only way on from one the update stopped before it was recorded. Its
+    /// recipe must independently support a fresh start; retirement is checked
+    /// later.
     pub(in crate::app) fn offers_fresh_conversation(&self) -> bool {
         let source = self.return_session();
-        source.launch.session_id.is_some()
-            && self.start_blocked.map_or(
+        let offered = if source.launch.session_id.is_some() {
+            self.start_blocked.map_or(
                 self.snapshot.exited && self.snapshot.session_id != source.launch.session_id,
                 blocked_recovery::Reopen::offers_fresh,
             )
-            && source.fresh_start().is_some()
+        } else {
+            self.start_blocked.is_none() && self.has_connected_saved_history(&self.snapshot)
+        };
+        offered && source.fresh_start().is_some()
+    }
+    /// Whether this card reads what was captured of a conversation that the
+    /// update stopped before its provider named it. The daemon has nothing to
+    /// resume it by.
+    pub(in crate::app) fn reads_unrecorded_chat(&self) -> bool {
+        self.session.launch.session_id.is_none() && self.is_saved_history_snapshot(&self.snapshot)
     }
     /// Whether this card can ask its daemon to resume the stopped actor.
     /// Retained Claude communicates exit through its attachment. A failed
@@ -925,8 +973,22 @@ impl Runtime {
     /// an unsent draft, and the text of one on its way back would be lost.
     pub(in crate::app) fn unfinished_blocker(&self) -> Option<&'static str> {
         self.pending_blocker().or_else(|| {
-            if self.send_under_way() {
-                Some("Wait for your message to be sent first.")
+            if self.stop_on_return {
+                Some("Wait for the pending chat command to finish first.")
+            } else if self.send_under_way() {
+                Some(
+                    if matches!(
+                        self.idle_resume,
+                        Some((
+                            _,
+                            IdleResumeAction::PermissionMode { .. } | IdleResumeAction::Command(_)
+                        ))
+                    ) {
+                        "Wait for the pending chat command to finish first."
+                    } else {
+                        "Wait for your message to be sent first."
+                    },
+                )
             } else if self.text_returning() {
                 Some("Wait for the message you took back first.")
             } else if self.secret_answer_begun() {

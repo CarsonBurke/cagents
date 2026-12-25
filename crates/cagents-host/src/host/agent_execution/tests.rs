@@ -212,6 +212,8 @@ pub(in crate::host) fn install_claude(path: &Path) {
     std::fs::write(path, r#"#!/bin/sh
 set -eu
 printf 'spawn\n' >> "$HOME/../spawns"
+# The account of each, where it isn't the one of the CLI's own home.
+printf '%s\n' "${CLAUDE_CONFIG_DIR:-}" >> "$HOME/../spawn-accounts"
 # The latest provider, which a test can end as a crash ends it.
 printf '%s\n' "$$" > "$HOME/../provider-pid"
 pwd -P >> "$HOME/../directories"
@@ -331,8 +333,13 @@ while IFS= read -r frame; do
             result='{"rate_limits_available":false}'
           fi
           ;;
-        # Records each permission mode it is given.
+        # Records each permission mode it is given. Ends instead under an
+        # account a test spoils, which can't start another from then on.
         *'"subtype":"set_permission_mode"'*)
+          if [ -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/end-at-mode" ]; then
+            mv "$CLAUDE_CONFIG_DIR/end-at-mode" "$CLAUDE_CONFIG_DIR/refuse-start"
+            exit 4
+          fi
           mode=${frame#*'"mode":"'}
           printf '%s\n' "${mode%%'"'*}" >> "$HOME/../permission-modes"
           # A process takes this mode only when launched for it.
@@ -415,6 +422,11 @@ while IFS= read -r frame; do
       [ ! -e "$HOME/../out-of-usage" ] || frame="$frame USAGE_LIMIT"
       # Read the prompt, then exit cleanly without a result.
       [ ! -e "$HOME/../exit-before-result" ] || exit 0
+      # Says something, then crashes in the middle of the turn.
+      if [ -e "$HOME/../crash-mid-turn" ]; then
+        printf '{"type":"assistant","uuid":"half-%s","message":{"id":"half-%s","role":"assistant","content":[{"type":"text","text":"HALF_OF_THE_WORK"}],"usage":{"input_tokens":7,"output_tokens":3}}}\n' "$n" "$n"
+        exit 3
+      fi
       case "$frame" in
         *'"/compact"'*)
           if [ -e "$HOME/../compact-provider" ]; then
@@ -597,11 +609,20 @@ while IFS= read -r frame; do
           # A background subagent asks, then the main turn ends without it.
           printf '{"type":"control_request","request_id":"background-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"}}}\n' "$n" "$n"
           ;;
+        *BACKGROUND_PLAN*)
+          printf '{"type":"control_request","request_id":"background-plan-%s","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"tool-%s","requires_user_interaction":true,"input":{"plan":"1. Edit"}}}\n' "$n" "$n"
+          ;;
       esac
       case "$frame" in
         *ASK_PERMISSION*)
           held=1
           printf '{"type":"control_request","request_id":"permission-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"}}}\n' "$n" "$n"
+          continue
+          ;;
+        # One that can be answered for the rest of the session.
+        *ASK_LASTING*)
+          held=1
+          printf '{"type":"control_request","request_id":"lasting-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"},"permission_suggestions":[{"type":"addRules","behavior":"allow","destination":"localSettings","rules":[{"toolName":"Bash","ruleContent":"true"}]}]}}\n' "$n" "$n"
           continue
           ;;
         *ASK_PLAN*)
@@ -3261,7 +3282,8 @@ fn retained_old_alias_preflights_current_agent_before_real_holder_release() {
         environment: Default::default(),
         unset_environment: Default::default(),
     };
-    let mut holder = chat::native_holder::spawn(process, original.clone()).unwrap();
+    let nothing = chat::native_holder::ProjectLimits::Nothing;
+    let mut holder = chat::native_holder::spawn(process, original.clone(), nothing).unwrap();
     context.installed();
     let owner = holders::evidence(
         &holders::socket(&holders::directory(Kind::Native).unwrap(), id),
@@ -7340,6 +7362,220 @@ fn a_limited_owner_declines_a_background_request_a_full_agent_may_approve() {
     );
 }
 
+#[test]
+fn settled_run_requests_offer_only_declines_and_refusal_tells_how_to_continue() {
+    if isolated("settled_run_requests_offer_only_declines_and_refusal_tells_how_to_continue")
+        .is_some()
+    {
+        return;
+    }
+    let (host, mut request, _path) = fixture();
+    let session_with = |key: &str, mode: &str| {
+        let mut request = request.clone();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some(mode.into());
+        request.prompt = key.into();
+        request.idempotency_key = key.into();
+        let accepted = submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        agent_authority(&host, accepted.agent.id)
+    };
+    let owner = session_with("parent", "default");
+    let lead = session_with("lead", "bypassPermissions");
+
+    // While a run is active, `Operation::Requests` still offers both allow and deny.
+    request.prompt = "ASK_PERMISSION while active".into();
+    let active = submit(&host, &owner, request).unwrap();
+    let agent = active.agent.id;
+    let asked = pending(&host, &owner, agent);
+    let [asked] = asked.as_slice() else {
+        panic!("{asked:?}")
+    };
+    fn action_ids(req: &chat::Request) -> Vec<&str> {
+        req.actions
+            .iter()
+            .map(|choice| choice.id.as_str())
+            .collect()
+    }
+    assert!(
+        action_ids(asked).contains(&"allow") && action_ids(asked).contains(&"deny"),
+        "active run should still offer allow and deny: {:?}",
+        asked.actions
+    );
+    process(
+        &host,
+        owner.clone(),
+        Operation::Control {
+            agent,
+            command: Control::Answer {
+                request_id: asked.id.clone(),
+                action: "deny".into(),
+                answers: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, active.run.id).state, State::Succeeded);
+
+    // Once a run settles, a limited owner's `Operation::Requests` offers only
+    // declining actions, while a Full-approvals agent and the person still see allow.
+    let bg_perm = submit(
+        &host,
+        &owner,
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent),
+            prompt: "BACKGROUND_PERMISSION while the turn ends".into(),
+            idempotency_key: "bg-perm".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, bg_perm.run.id).state, State::Succeeded);
+    let owner_asked = pending(&host, &owner, agent);
+    let [owner_asked] = owner_asked.as_slice() else {
+        panic!("{owner_asked:?}")
+    };
+    assert_eq!(action_ids(owner_asked), ["deny"]);
+    let lead_asked = pending(&host, &lead, agent);
+    assert!(action_ids(&lead_asked[0]).contains(&"allow"));
+    assert!(action_ids(&lead_asked[0]).contains(&"deny"));
+    let person_asked = pending(&host, &Authority::default(), agent);
+    assert!(action_ids(&person_asked[0]).contains(&"allow"));
+    assert!(action_ids(&person_asked[0]).contains(&"deny"));
+    process(
+        &host,
+        owner.clone(),
+        Operation::Control {
+            agent,
+            command: Control::Answer {
+                request_id: owner_asked.id.clone(),
+                action: "deny".into(),
+                answers: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    eventually(
+        || {
+            matches!(
+                process(&host, owner.clone(), Operation::Requests(agent)),
+                Ok(Reply::Requests(requests)) if requests.is_empty()
+            )
+        },
+        "the background permission request was never resolved",
+    );
+
+    // A non-declining answer refused solely because the run settled tells the
+    // caller to decline it and start the agent again, while declining succeeds.
+    let bg_plan = submit(
+        &host,
+        &owner,
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent),
+            prompt: "BACKGROUND_PLAN while the turn ends".into(),
+            idempotency_key: "bg-plan".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, bg_plan.run.id).state, State::Succeeded);
+    let owner_plan = pending(&host, &owner, agent);
+    let [owner_plan] = owner_plan.as_slice() else {
+        panic!("{owner_plan:?}")
+    };
+    assert_eq!(action_ids(owner_plan), ["deny"]);
+    let refused = process(
+        &host,
+        owner.clone(),
+        Operation::Control {
+            agent,
+            command: Control::Answer {
+                request_id: owner_plan.id.clone(),
+                action: "approve:manual".into(),
+                answers: Vec::new(),
+            },
+        },
+    )
+    .unwrap_err();
+    assert!(
+        refused.contains(chat::runtime::NOT_A_DECLINE)
+            && refused.contains("Succeeded")
+            && refused.contains("Decline it")
+            && refused.contains("`cagents agent send`"),
+        "{refused}"
+    );
+    process(
+        &host,
+        owner.clone(),
+        Operation::Control {
+            agent,
+            command: Control::Answer {
+                request_id: owner_plan.id.clone(),
+                action: "deny".into(),
+                answers: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    eventually(
+        || {
+            matches!(
+                process(&host, owner.clone(), Operation::Requests(agent)),
+                Ok(Reply::Requests(requests)) if requests.is_empty()
+            )
+        },
+        "the background plan request was never resolved",
+    );
+    let followup = submit(
+        &host,
+        &owner,
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent),
+            prompt: "start again after declining".into(),
+            idempotency_key: "after-plan-decline".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, followup.run.id).state, State::Succeeded);
+}
+
+#[test]
+fn displayed_decline_only_requests_filters_outlasts_chat_unconditionally() {
+    let choice = |id: &str, label: &str, description: &str| chat::Choice {
+        id: id.into(),
+        label: label.into(),
+        description: description.into(),
+    };
+    let request = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "req-1".into(),
+        title: "Tool approval".into(),
+        description: "ls".into(),
+        fields: Vec::new(),
+        actions: vec![
+            choice("allow", "Allow", ""),
+            choice("deny", "Deny", ""),
+            choice("reject", "Always reject", chat::ACP_LASTING_DESCRIPTION),
+            choice(
+                "decline",
+                "Always refuse",
+                chat::ACP_REJECT_ONCE_DESCRIPTION,
+            ),
+        ],
+        subject: None,
+    };
+    let handle = chat::runtime::Handle::fixture_asking_remote(vec![request]);
+    let filtered = super::displayed_decline_only_requests(&handle, Provider::Claude);
+    let [only] = filtered.as_slice() else {
+        panic!("{filtered:?}")
+    };
+    let ids: Vec<&str> = only.actions.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["deny", "decline"]);
+}
+
 /// Its run has ended, so there is no turn to interrupt, but the subagent it
 /// left at work can still be stopped, and only when that is asked for.
 #[test]
@@ -8936,6 +9172,19 @@ fn a_prompt_answering_automations_sessions_list_only_when_everything_is_asked_fo
     assert!(sessions.contains(&answering));
     assert_eq!(left_out, 0);
     close(&host, &Authority::default(), user.agent.id).unwrap();
+}
+
+#[test]
+fn a_limit_on_some_of_an_account_s_models_lets_a_follow_up_try_another() {
+    let limit = crate::agent_execution::directory::UsageLimit {
+        summary: "weekly limit reached".into(),
+        reset: None,
+        resets_at: Some(1_798_200_000),
+    };
+    let holds = |provider| follow_up_limit(provider, limit.clone()).resets_at.is_some();
+    assert!(holds(Provider::Claude));
+    assert!(holds(Provider::Codex));
+    assert!(!holds(Provider::Antigravity));
 }
 
 #[test]

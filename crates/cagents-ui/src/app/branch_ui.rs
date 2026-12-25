@@ -44,6 +44,12 @@ fn comparison_state(
     runtime: &RepositoryRuntime,
     source: Option<&SourceControlModel>,
 ) -> Option<(&'static str, &'static str)> {
+    if runtime.search_failed() {
+        return Some((
+            "Not checked",
+            "Git couldn’t say where this change went, so it may be out of date",
+        ));
+    }
     let shown = runtime.selected_diff_basis();
     if runtime.reviewed_basis() != shown {
         return Some(match shown {
@@ -69,6 +75,15 @@ fn comparison_state(
                 "This isn’t the latest comparison of the branch",
             ))
         }
+        (
+            DiffBasis::MergeBaseToHead { base_ref, .. },
+            Some(BranchChanges::Error {
+                base_ref: failed, ..
+            }),
+        ) if failed == base_ref && !runtime.resolves_comparison() => Some((
+            "Not checked",
+            "The branch couldn’t be compared again, so this may be out of date",
+        )),
         _ => None,
     }
 }
@@ -94,6 +109,7 @@ struct Pending {
 pub(super) struct State {
     generation: u64,
     pending: HashMap<ActiveWorktreeKey, Pending>,
+    /// The comparison last read of each worktree whose changes are loaded.
     cached: HashMap<ActiveWorktreeKey, (Identity, Arc<BranchChangesModel>)>,
     /// The branch last read in each worktree and its comparison, which the
     /// panes showing it go on from once the branch has moved. A rebase
@@ -145,6 +161,12 @@ impl State {
             self.cancel_for(&key);
         }
         self.cached.retain(|key, _| active.contains(key));
+    }
+
+    /// Drops what is kept of a deleted worktree.
+    pub(super) fn forget_worktree(&mut self, worktree: crate::model::WorktreeId) {
+        self.cached.retain(|key, _| key.worktree_id != worktree);
+        self.named.retain(|key, _| key.worktree_id != worktree);
     }
 }
 
@@ -286,12 +308,6 @@ fn comparison_refused(
 }
 
 impl Cagents {
-    /// Cancels any in-flight branch comparison for `key`, leaving other open
-    /// inspectors' comparisons running.
-    pub(super) fn cancel_branch_changes_for(&mut self, key: &ActiveWorktreeKey) {
-        self.branch_ui.cancel_for(key);
-    }
-
     /// Local files/status are already published before this independent task
     /// starts. The per-worktree cache retains immutable presentation rows
     /// across ordinary status refreshes without cloning the file list.
@@ -726,15 +742,15 @@ impl Cagents {
         Some((source.key.clone(), scope, position))
     }
 
-    /// The branch's changes, or while they are read again after a commit,
-    /// those last read.
+    /// The branch's changes, or those last read while they are read again
+    /// after a commit or can't be.
     fn listed_branch<'a>(
         &'a self,
         source: &'a SourceControlModel,
     ) -> Option<&'a BranchChangesModel> {
         match &source.branch_changes {
             BranchChanges::Ready(branch) => Some(branch),
-            BranchChanges::Loading(_) => self
+            BranchChanges::Loading(_) | BranchChanges::Error { .. } => self
                 .branch_ui
                 .cached
                 .get(&source.key)
@@ -1108,6 +1124,7 @@ impl Cagents {
             return repository_widget::DiffReview {
                 stepper: None,
                 action: None,
+                files: [false; 2],
             };
         };
         let review = self.review_position(card);
@@ -1181,6 +1198,7 @@ impl Cagents {
                 return repository_widget::DiffReview {
                     stepper,
                     action: None,
+                    files: [false; 2],
                 };
             }
         };
@@ -1239,6 +1257,7 @@ impl Cagents {
                 disabled_reason: disabled_reason.map(str::to_owned),
                 chord: crate::shortcut_hints::fixed_chord(STAGE_SHORTCUT).map(str::to_owned),
             }),
+            files: [false; 2],
         }
     }
 
@@ -1592,6 +1611,40 @@ fn saves_as_read(runtime: &RepositoryRuntime) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A diff whose commit Git couldn't be asked about says so once the quick
+    /// retries are over, and until one succeeds, not only between them.
+    #[test]
+    fn a_failed_search_is_said_until_one_succeeds() {
+        use crate::repository_widget::test_support::{follow_commit, move_head, search_answer};
+
+        let card = CardId::new();
+        let mut runtime = RepositoryRuntime::new(crate::model::RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: "/repo/.git".into(),
+            worktree: "/repo".into(),
+            selected_file: None,
+            reveal: None,
+        });
+        follow_commit(&mut runtime);
+        let said = |runtime: &RepositoryRuntime| comparison_state(runtime, None).unwrap().0;
+        move_head(&mut runtime, "3");
+        for then in ["Committed", "Committed", "Not checked"] {
+            drop(runtime.recheck_change(card));
+            assert_eq!(said(&runtime), "Committed");
+            let answer = search_answer(&runtime, card, false);
+            drop(runtime.update(answer));
+            assert_eq!(said(&runtime), then);
+        }
+        for (head, found, then) in [("4", false, "Not checked"), ("5", true, "Committed")] {
+            move_head(&mut runtime, head);
+            drop(runtime.recheck_change(card));
+            assert_eq!(said(&runtime), "Not checked", "while it is asked again");
+            let answer = search_answer(&runtime, card, found);
+            drop(runtime.update(answer));
+            assert_eq!(said(&runtime), then);
+        }
+    }
 
     /// A comparison that can't sit beside an editor names what holds the
     /// editor open: there is nothing to save or discard in one that is loading

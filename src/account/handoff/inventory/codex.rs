@@ -33,18 +33,19 @@ pub(in crate::account::handoff) fn plain_sibling(path: &Path) -> PathBuf {
 }
 
 pub(super) fn check_metadata(path: &Path, id: Uuid) -> Result<(), String> {
-    if metadata(path, id)?.history_base.is_some() {
+    let metadata = metadata(path, id).map_err(|error| error.to_string())?;
+    if metadata.history_base.is_some() {
         return Err("The rollout depends on history in another rollout.".into());
     }
     Ok(())
 }
 
 /// What the rollout at `path` says of itself, which is thread `id`'s.
-pub(in crate::account::handoff) fn metadata(path: &Path, id: Uuid) -> Result<RolloutHead, String> {
-    let file = open_transcript(path).map_err(|error| error.to_string())?;
-    require_regular(&file).map_err(|error| error.to_string())?;
+pub(in crate::account::handoff) fn metadata(path: &Path, id: Uuid) -> io::Result<RolloutHead> {
+    let file = open_transcript(path)?;
+    require_regular(&file)?;
     let head = if path.extension().is_some_and(|ext| ext == "zst") {
-        RolloutHead::try_read(decoder(file).map_err(|error| error.to_string())?)
+        RolloutHead::try_read(decoder(file)?)
     } else {
         RolloutHead::try_read(file)
     }?;
@@ -52,11 +53,15 @@ pub(in crate::account::handoff) fn metadata(path: &Path, id: Uuid) -> Result<Rol
         head.history_mode.as_deref(),
         None | Some("legacy" | "paginated")
     ) {
-        return Err("The rollout keeps its history in an unsupported way.".into());
+        return Err(io::Error::other(
+            "The rollout keeps its history in an unsupported way.",
+        ));
     }
     let thread = head.id.as_deref();
     if thread.and_then(|thread| Uuid::parse_str(thread).ok()) != Some(id) {
-        return Err("The rollout belongs to a different thread.".into());
+        return Err(io::Error::other(
+            "The rollout belongs to a different thread.",
+        ));
     }
     Ok(head)
 }
@@ -103,7 +108,9 @@ pub fn histories(home: &Path, id: &str) -> Result<Vec<PathBuf>, String> {
         if let Err(error) = find_files(&home.join(folder), depth, &named, &mut budget, &mut found) {
             // In a history too large to search, the thread's own days still
             // tell.
-            return rollout(&home, id).map(|path| vec![path]).map_err(|_| error);
+            return rollout(&home, id)
+                .map(|path| vec![path])
+                .map_err(|_| error.to_string());
         }
     }
     let plain: Vec<_> = found

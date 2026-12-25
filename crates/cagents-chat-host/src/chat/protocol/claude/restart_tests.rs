@@ -1039,6 +1039,7 @@ fn a_policy_or_root_refuses_the_mode_without_a_restart() {
     adapter.bypass_refused_as_root = true;
     let refused = choose_bypass(&mut adapter);
     assert!(errors(&refused)[0].contains("as root"));
+    assert!(chat::failure::permission::is_reported(errors(&refused)[0]));
     assert!(adapter.take_restart().is_none());
 }
 
@@ -1088,6 +1089,87 @@ fn a_mode_the_provider_reports_never_restarts_it() {
     let refused = refuse_unlaunched(&mut adapter, &request.writes[0]);
     assert_eq!(errors(&refused).len(), 1);
     assert!(adapter.take_restart().is_none());
+}
+
+/// Whoever opens it waits for the name before anything is sent, so that comes
+/// with the answer to the start, as where Claude Code resumes.
+#[test]
+fn a_conversation_that_is_gone_begins_anew_under_its_name() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("config");
+    let project = config.join("projects/-another-project");
+    std::fs::create_dir_all(&project).unwrap();
+    let launch = Launch {
+        provider: Provider::Claude,
+        session_id: Some(SESSION.into()),
+        recipe: LaunchRecipe {
+            program: "claude".into(),
+            arguments: Vec::new(),
+            working_directory: root.path().canonicalize().unwrap(),
+            environment: std::collections::BTreeMap::from([(
+                "CLAUDE_CONFIG_DIR".into(),
+                config.to_string_lossy().into_owned(),
+            )]),
+            unset_environment: Default::default(),
+        },
+        draft_model: None,
+    };
+    assert!(history_is_gone(&launch));
+    assert!(create_unread(&launch, None).is_err());
+    let settings = ResumeSettings {
+        permission_mode: Some("plan".into()),
+        ..ResumeSettings::default()
+    };
+    let (spec, adapter) = create_anew(&launch, Some(settings)).unwrap();
+    let named = |arguments: &[String]| {
+        arguments
+            .iter()
+            .filter(|argument| argument.contains(SESSION))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        named(&spec.arguments),
+        [restart::session_argument(false, SESSION)]
+    );
+
+    // The helper makes its own adapter of what this one prepared.
+    let metadata = adapter.provider_metadata();
+    let prepared = metadata.prepared_claude_identity().unwrap();
+    let (again, mut adapter) = create_prepared(&launch, prepared).unwrap();
+    assert_eq!(again.arguments, spec.arguments);
+    let start = adapter.initialize().unwrap();
+    assert!(
+        start.events.iter().any(|event| matches!(
+            event,
+            Event::Item(Item { content: ItemContent::Delivery { summary, .. }, .. })
+                if summary == "Earlier messages in this conversation were lost"
+        )),
+        "{:?}",
+        start.events
+    );
+    let mut step = start;
+    let mut events = Vec::new();
+    // Its mode is given back first.
+    for _ in 0..4 {
+        let Some(asked) = step.writes.first().cloned() else {
+            break;
+        };
+        let answer = json!({"type":"control_response","response":{
+            "subtype":"success","request_id":asked["request_id"],
+            "response":{"model":"launch-model","claude_code_version":"2.1.354"}
+        }});
+        step = adapter.receive(answer).unwrap();
+        events.append(&mut step.events);
+    }
+    assert!(events.contains(&Event::Ready(true)), "{events:?}");
+    assert!(
+        events.contains(&Event::Session {
+            id: SESSION.into(),
+            title: None,
+        }),
+        "{events:?}"
+    );
 }
 
 #[test]

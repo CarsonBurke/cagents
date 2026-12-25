@@ -344,7 +344,7 @@ impl RolloutHead {
 
     /// Like [`Self::read`], for what may only go on from a rollout that says
     /// what it is.
-    pub(crate) fn try_read(rollout: impl std::io::Read) -> Result<Self, String> {
+    pub(crate) fn try_read(rollout: impl std::io::Read) -> std::io::Result<Self> {
         use std::io::BufRead as _;
         const BYTES: u64 = 1024 * 1024;
         #[derive(serde::Deserialize)]
@@ -356,15 +356,15 @@ impl RolloutHead {
         let mut line = Vec::new();
         while line.trim_ascii().is_empty() {
             line.clear();
-            let length = reader
-                .read_until(b'\n', &mut line)
-                .map_err(|error| error.to_string())?;
-            if length == 0 {
-                return Err("The rollout is missing bounded session metadata.".into());
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                return Err(std::io::Error::other(
+                    "The rollout is missing bounded session metadata.",
+                ));
             }
         }
-        let Record::SessionMeta(head) = serde_json::from_slice(&line)
-            .map_err(|_| "The rollout starts with unsupported session metadata.")?;
+        let Record::SessionMeta(head) = serde_json::from_slice(&line).map_err(|_| {
+            std::io::Error::other("The rollout starts with unsupported session metadata.")
+        })?;
         Ok(head)
     }
 
@@ -494,10 +494,10 @@ pub(crate) fn thread_index(home: &std::path::Path) -> Result<Option<rusqlite::Co
 /// link, as to another disk, and one that can't be read counts as empty: few
 /// threads need it. Other links inside the home aren't followed.
 #[cfg(feature = "host")]
-pub fn rollout_files(home: &std::path::Path) -> Result<Vec<PathBuf>, String> {
+pub fn rollout_files(home: &std::path::Path) -> std::io::Result<Vec<PathBuf>> {
     let home = match home.canonicalize() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        result => result.map_err(|error| format!("The Codex history is unavailable: {error}"))?,
+        home => home?,
     };
     let mut budget = ROLLOUT_SCAN;
     let mut live = Vec::new();
@@ -604,7 +604,7 @@ fn find_rollouts(
             .and_then(rollout_ids)
             .is_some_and(|(thread, rollout)| named(thread, rollout))
     };
-    find_files(root, depth, &wanted, budget, found)
+    find_files(root, depth, &wanted, budget, found).map_err(|error| error.to_string())
 }
 
 /// Finds the files whose names `wanted` accepts, `depth` directories deep.
@@ -615,22 +615,24 @@ pub(crate) fn find_files(
     wanted: &dyn Fn(&str) -> bool,
     budget: &mut usize,
     found: &mut Vec<PathBuf>,
-) -> Result<(), String> {
+) -> std::io::Result<()> {
     if depth == 0 {
         return Ok(());
     }
-    crate::secure_file::reject_symlink_components(root).map_err(|error| error.to_string())?;
+    crate::secure_file::reject_symlink_components(root)?;
     let entries = match std::fs::read_dir(root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        entries => entries.map_err(|error| error.to_string())?,
+        entries => entries?,
     };
     for entry in entries {
         if *budget == 0 {
-            return Err("The Codex history is too large to search".into());
+            return Err(std::io::Error::other(
+                "The Codex history is too large to search",
+            ));
         }
         *budget -= 1;
-        let entry = entry.map_err(|error| error.to_string())?;
-        let kind = entry.file_type().map_err(|error| error.to_string())?;
+        let entry = entry?;
+        let kind = entry.file_type()?;
         if kind.is_dir() {
             find_files(&entry.path(), depth - 1, wanted, budget, found)?;
         } else if kind.is_file() && entry.file_name().to_str().is_some_and(wanted) {

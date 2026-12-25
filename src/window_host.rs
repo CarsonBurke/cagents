@@ -212,6 +212,7 @@ impl Host {
         let acts = self
             .swap
             .happened(event, self.hands.load(Ordering::Relaxed), Instant::now());
+        let replaced = acts.contains(&Act::Over(Outcome::Replaced));
         let mut status: Option<ExitStatus> = None;
         for act in acts {
             match act {
@@ -229,11 +230,14 @@ impl Host {
                     match word {
                         Word::LetGo(_) => self.let_go = Some(Instant::now()),
                         // This process may be gone as soon as it is said.
-                        Word::End => tracing::info!(
+                        Word::End if replaced => tracing::info!(
                             prepared = ?self.let_go.and_then(|at| at.checked_duration_since(self.started)),
                             stood_still = ?self.let_go.map(|at| at.elapsed()),
                             "another program has this window now"
                         ),
+                        Word::End => {
+                            tracing::info!("this window closed before another program had it");
+                        }
                         _ => {}
                     }
                     tell(&self.old, word);
@@ -255,7 +259,7 @@ impl Host {
                 }
                 Act::Over(outcome) => {
                     match outcome {
-                        Outcome::Replaced => {}
+                        Outcome::Replaced | Outcome::Closed => {}
                         Outcome::Untouched(why) => {
                             tracing::warn!(%why, "this window keeps its program");
                         }

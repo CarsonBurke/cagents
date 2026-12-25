@@ -6,6 +6,7 @@ mod item_store;
 pub(super) mod items;
 pub(super) mod steward;
 mod store;
+pub(super) use store::OpenError;
 
 use crate::digest::sha256_hex;
 use std::{
@@ -93,12 +94,13 @@ pub(super) fn invalid(error: impl Into<String>) -> ProtocolError {
 
 /// Settle feedback interrupted between its candidate-store and workspace
 /// writes before handing the mailbox to the courier. This never sends it.
-pub(super) fn repair_pending_feedback(host: &SharedHost) {
-    if let Some(candidates) = host.services().candidates()
-        && let Err(error) = candidates.repair_pending_feedback(host)
-    {
-        tracing::warn!(%error, "could not inspect interrupted candidate feedback");
-    }
+/// Returns `Ok(true)` when pending feedback was busy or could not be settled
+/// yet and should be retried.
+pub(super) fn repair_pending_feedback(host: &SharedHost) -> Result<bool, String> {
+    let Some(candidates) = host.services().candidates() else {
+        return Ok(false);
+    };
+    candidates.repair_pending_feedback(host)
 }
 
 pub(super) const FILE_NAME: &str = "candidates.sqlite3";
@@ -150,12 +152,22 @@ pub(super) fn try_writing(path: &Path) -> Result<(), String> {
 
 impl Handle {
     pub(super) fn open() -> Result<Self, String> {
-        let dirs = crate::instance::project_dirs().ok_or("The data directory is unavailable")?;
-        Self::at(&dirs.data_dir().join(FILE_NAME))
+        Self::open_for_startup().map_err(|error| error.message)
     }
 
+    pub(super) fn open_for_startup() -> Result<Self, OpenError> {
+        let dirs = crate::instance::project_dirs()
+            .ok_or_else(|| OpenError::permanent("The data directory is unavailable"))?;
+        Self::at_detailed(&dirs.data_dir().join(FILE_NAME))
+    }
+
+    #[cfg(test)]
     pub(super) fn at(path: &Path) -> Result<Self, String> {
-        let store = store::Store::open(path)?;
+        Self::at_detailed(path).map_err(|error| error.message)
+    }
+
+    pub(super) fn at_detailed(path: &Path) -> Result<Self, OpenError> {
+        let store = store::Store::open_detailed(path)?;
         let initial_revision = store.revision();
         Ok(Self(Arc::new(Inner {
             store: Mutex::new(store),
@@ -305,22 +317,25 @@ impl Handle {
         })
     }
 
-    fn repair_pending_feedback(&self, host: &SharedHost) -> Result<(), String> {
+    fn repair_pending_feedback(&self, host: &SharedHost) -> Result<bool, String> {
         let _notify = self.notify_guard(host);
         let pending = self.store().pending_feedback()?;
         if pending.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        let registry = agent_execution::registry(host)?;
+        agent_execution::registry(host)?;
+        let mut pending_remaining = false;
         for (id, sequence) in pending {
-            let repair = || {
+            let repair = || -> Result<bool, String> {
                 let id = id
                     .parse::<CandidateId>()
                     .map_err(|error| error.to_string())?;
                 // During deferred workspace reopening a client may already
-                // be retrying. Check the saved event after taking its guard.
+                // hold this candidate's handoff guard. Report remaining work
+                // so a concurrent EnsureChannel or unrelated Feedback never
+                // leaves this event stuck Pending.
                 let Ok(_handoff) = self.reserve_handoff(id) else {
-                    return Ok::<(), String>(());
+                    return Ok(true);
                 };
                 let event = self.store().feedback_event(sequence)?;
                 let by = self.store().feedback_agent(sequence)?;
@@ -331,17 +346,16 @@ impl Handle {
                     delivery: FeedbackDelivery::Pending,
                 } = &event.kind
                 else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 let candidate = self.store().candidate(id)?;
-                let text = feedback_text(&candidate, by, feedback)?;
+                let text = format_feedback_text(&candidate, by, feedback)?;
                 let delivery = match destination {
                     FeedbackDestination::Author => {
                         if let Some(author) = &candidate.author {
                             let message = MessageId::from_uuid(*feedback_id);
-                            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
                             agent_execution::candidates::previous_author_feedback(
-                                &registry, author, by, message, &text,
+                                host, author, by, message, &text,
                             )?
                         } else {
                             None
@@ -365,13 +379,22 @@ impl Handle {
                     )
                 });
                 self.store().finish_feedback(id, event, delivery)?;
-                Ok(())
+                Ok(false)
             };
-            if let Err(error) = repair() {
-                tracing::warn!(candidate = %id, sequence, %error, "could not repair candidate feedback");
+            match repair() {
+                Ok(remaining) => pending_remaining |= remaining,
+                Err(error) => {
+                    pending_remaining = true;
+                    tracing::warn!(
+                        candidate = %id,
+                        sequence,
+                        %error,
+                        "could not repair candidate feedback"
+                    );
+                }
             }
         }
-        Ok(())
+        Ok(pending_remaining)
     }
 
     pub(super) fn process(
@@ -748,6 +771,15 @@ impl Handle {
             if !matches!(actor, Actor::User) {
                 self::actor(host, authority)?;
             }
+            // Whoever asked for the removal was not told of this candidate.
+            super::worktree_removal::ensure_outside(host, &checkout.worktree).map_err(|error| {
+                ProtocolError {
+                    message:
+                        "This worktree is being removed, so no candidate can be filed from it."
+                            .into(),
+                    ..error
+                }
+            })?;
             self.store()
                 .create(
                     Candidate {
@@ -913,13 +945,14 @@ impl Handle {
     }
 
     fn request_closed_diff(&self, candidate: &Candidate, metadata: &store::RowMetadata) {
+        let project = crate::project_location::common_directory(&candidate.project);
         let mut refresh = self.0.refresh.lock().unwrap_or_else(|p| p.into_inner());
         if refresh.closed_diffs.len() < 4 * usize::from(MAX_LIMIT) {
             refresh
                 .closed_diffs
                 .entry(candidate.id)
                 .or_insert_with(|| ClosedDiff {
-                    project: candidate.project.clone(),
+                    project,
                     tips: metadata.tips.clone(),
                 });
         }
@@ -981,7 +1014,10 @@ impl Handle {
         {
             return Err(OWN_CANDIDATE.into());
         }
-        let text = feedback_text(&candidate, sent.by, &feedback)?;
+        let text = format_feedback_text(&candidate, sent.by, &feedback)?;
+        if text.text.len() > MAX_MESSAGE_BYTES && !self.store().has_feedback(sent.id)? {
+            check_feedback_text_length(&text)?;
+        }
         let event = self.store().begin_feedback(
             id,
             sent.id,
@@ -1051,6 +1087,7 @@ impl Handle {
         )? {
             return Ok(delivery);
         }
+        check_feedback_text_length(text)?;
         git::check_worktree_branch(&candidate.project, &candidate.worktree, &candidate.branch)?;
         let channel = self.channel(host, candidate, sent.by)?;
         let candidate = self.store().candidate(candidate.id)?;
@@ -1081,15 +1118,16 @@ impl Handle {
     ) -> Result<ChannelId, String> {
         let registry = agent_execution::registry(host)?;
         let reservation = self.store().candidate(candidate.id)?.channel;
-        let (project_open, usable) = {
+        let (open, projects, usable) = {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             let usable = match reservation {
                 Some(id) => !registry.channel_was_deleted(id)?,
                 None => false,
             };
-            (registry.project_is_open(&candidate.project)?, usable)
+            let open = registry.project_of_repository(&candidate.project)?;
+            (open, registry.projects()?, usable)
         };
-        if !project_open && !candidate.project.is_dir() {
+        if open.is_none() && !candidate.project.is_dir() {
             return Err("The candidate's Git project is gone".into());
         }
         let channel = reservation
@@ -1103,20 +1141,36 @@ impl Handle {
         // This RPC returns candidate metadata, so every workspace watcher,
         // including the caller, needs the corresponding model edges.
         let edit = |edit| workspace::edit_delta(host, 0, edit).map_err(|error| error.message);
-        if !project_open {
-            let name = candidate
-                .project
-                .parent()
-                .and_then(Path::file_name)
-                .unwrap_or_else(|| candidate.project.as_os_str())
-                .to_string_lossy()
-                .into_owned();
+        let project = if let Some(open) = open {
+            open
+        } else {
+            // It may be open as the folder it was before Git was set up there.
+            let kept = |path: &Path| projects.iter().find(|project| project.repository == path);
+            let repository = crate::project_location::ProjectLocation {
+                key: candidate.project.clone(),
+                kind: ProjectKind::Git,
+            }
+            .among(&|path| kept(path).map(|project| project.kind))
+            .key;
+            let name = kept(&repository).map_or_else(
+                || {
+                    candidate
+                        .project
+                        .parent()
+                        .and_then(Path::file_name)
+                        .unwrap_or_else(|| candidate.project.as_os_str())
+                        .to_string_lossy()
+                        .into_owned()
+                },
+                |project| project.name.clone(),
+            );
             edit(ModelEdit::ReopenProject {
-                repository: candidate.project.clone(),
+                repository: repository.clone(),
                 name,
                 kind: ProjectKind::Git,
             })?;
-        }
+            repository
+        };
         let existing = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1124,7 +1178,7 @@ impl Handle {
         if existing.is_none() {
             edit(ModelEdit::CreateChannel {
                 id: channel,
-                repository: candidate.project.clone(),
+                repository: project,
                 title: candidate.title.clone(),
                 title_source: if by.is_some() {
                     ChannelTitleSource::Agent
@@ -1171,7 +1225,15 @@ impl Drop for RefreshProbe<'_> {
 
 fn pull_request_worktrees(host: &SharedHost, project: Option<&Path>) -> Vec<PullRequestWorktree> {
     host.services().work().map_or_else(Vec::new, |work| {
-        work.candidate_pull_request_worktrees(project)
+        // The store knows a project by its common Git directory.
+        work.candidate_pull_request_worktrees()
+            .into_iter()
+            .map(|(key, worktree, branch)| {
+                let common = crate::project_location::common_directory(&key);
+                (common, worktree, branch)
+            })
+            .filter(|(common, ..)| project.is_none_or(|project| project == common))
+            .collect()
     })
 }
 
@@ -1374,27 +1436,31 @@ fn project_status(host: &SharedHost, candidates: &mut [Candidate]) {
 }
 
 fn project_locations(host: &SharedHost, candidates: &mut [Candidate]) {
-    // The durable mapping doubles as the reservation. Expose it once
-    // workspace creation commits, even after a crash during handoff.
-    if candidates
-        .iter()
-        .any(|candidate| candidate.channel.is_some())
-        && let Ok(registry) = agent_execution::registry(host)
-    {
-        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        for candidate in candidates.iter_mut() {
-            if let Some(id) = candidate.channel
-                && matches!(registry.channel(id), Ok(None))
-            {
-                candidate.channel = None;
-            }
-        }
-    }
     let mut worktrees = HashMap::new();
-    for candidate in candidates {
+    for candidate in candidates.iter_mut() {
         candidate.worktree_gone = *worktrees
             .entry((candidate.project.clone(), candidate.worktree.clone()))
             .or_insert_with(|| !git::worktree_exists(&candidate.project, &candidate.worktree));
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let Ok(registry) = agent_execution::registry(host) else {
+        return;
+    };
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    for candidate in candidates {
+        // The durable mapping doubles as the reservation. Expose it once
+        // workspace creation commits, even after a crash during handoff.
+        if let Some(id) = candidate.channel
+            && matches!(registry.channel(id), Ok(None))
+        {
+            candidate.channel = None;
+        }
+        // Clients know the project by the key it is open under.
+        if let Ok(Some(open)) = registry.project_of_repository(&candidate.project) {
+            candidate.project = open;
+        }
     }
 }
 
@@ -1455,11 +1521,11 @@ fn validate_pr(pr: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The message feedback is delivered as: whose it is, the person's or that of
-/// the agent it is `by`, what they wrote, and then what it is about as data,
-/// since agents chose the title and the files' names. Its first line starts so
-/// that a new session's conversation isn't named after it.
-pub(super) fn feedback_text(
+/// Formats feedback as the message delivered to an agent without enforcing
+/// [`MAX_MESSAGE_BYTES`]. Matching an existing delivery ignores the
+/// candidate's title, so repair and retries of already-recorded feedback
+/// still format it even after the title was lengthened.
+fn format_feedback_text(
     candidate: &Candidate,
     by: Option<Reviewer>,
     feedback: &Feedback,
@@ -1530,11 +1596,30 @@ pub(super) fn feedback_text(
     let mut prompt = Prompt::new(words);
     prompt.data(data);
     let text = prompt.finish();
+    Ok(FeedbackText { text, body })
+}
+
+fn check_feedback_text_length(text: &FeedbackText) -> Result<(), String> {
     // Names are longer as data when they hold hidden characters.
-    if text.len() > MAX_MESSAGE_BYTES {
+    if text.text.len() > MAX_MESSAGE_BYTES {
         return Err("The files' names are too long. Comment on fewer lines at once".into());
     }
-    Ok(FeedbackText { text, body })
+    Ok(())
+}
+
+/// The message feedback is delivered as: whose it is, the person's or that of
+/// the agent it is `by`, what they wrote, and then what it is about as data,
+/// since agents chose the title and the files' names. Its first line starts so
+/// that a new session's conversation isn't named after it.
+#[cfg(test)]
+pub(super) fn feedback_text(
+    candidate: &Candidate,
+    by: Option<Reviewer>,
+    feedback: &Feedback,
+) -> Result<FeedbackText, String> {
+    let text = format_feedback_text(candidate, by, feedback)?;
+    check_feedback_text_length(&text)?;
+    Ok(text)
 }
 
 /// Says what has become by now of feedback that was handed over: how far the

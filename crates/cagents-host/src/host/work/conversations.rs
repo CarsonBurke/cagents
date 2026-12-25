@@ -2051,26 +2051,32 @@ impl Handle {
             .working_directory(conversation)
             .or_else(|| Some(ended_run(host, conversation)?.recipe.working_directory))?;
         let directory = std::fs::canonicalize(&directory).unwrap_or(directory);
+        let mut common = None;
         let resolved = self.trackable_projects(read, || {
             let projects = super::open_projects(host)?;
-            Ok(Self::project_at(projects, &directory)?
-                .filter(|project| project.kind == ProjectKind::Git)
-                .into_iter()
-                .collect())
+            let project = Self::project_at(projects, &directory)?
+                .filter(|project| project.kind == ProjectKind::Git);
+            common = project
+                .as_ref()
+                .map(|project| crate::project_location::common_directory(&project.repository));
+            Ok(project.into_iter().collect())
         });
         let project_known = resolved.is_ok();
-        let project = resolved.ok().and_then(|(selected, mut shared)| {
-            let watching = shared.watching;
-            let project = selected.into_iter().next()?;
-            let tracked = shared
-                .projects
-                .get_mut(&project.repository)
-                .filter(|tracked| tracked.ordinal == project.ordinal)?;
-            if read && tracked.read(watching) {
-                self.0.forge.notify();
-            }
-            Some(ProjectFacts::of(project.repository, tracked))
-        });
+        let project = resolved
+            .ok()
+            .zip(common)
+            .and_then(|((selected, mut shared), common)| {
+                let watching = shared.watching;
+                let project = selected.into_iter().next()?;
+                let tracked = shared
+                    .projects
+                    .get_mut(&project.repository)
+                    .filter(|tracked| tracked.ordinal == project.ordinal)?;
+                if read && tracked.read(watching) {
+                    self.0.forge.notify();
+                }
+                Some(ProjectFacts::of(common, tracked))
+            });
         Some(Facts {
             directory,
             project,
@@ -3171,7 +3177,12 @@ fn assemble(
                         let observed_at_unix_ms =
                             project.and_then(|project| match project.snapshot.as_deref() {
                                 Some(snapshot) if is_other => {
-                                    snapshot.read_of(found).map(|read| read.at_unix_ms)
+                                    // It dates the checks shown, which can be older.
+                                    snapshot.read_of(found).map(|read| {
+                                        found
+                                            .checks_read_at
+                                            .map_or(read.at_unix_ms, |at| at.min(read.at_unix_ms))
+                                    })
                                 }
                                 _ => project.synced_at_unix_ms,
                             });

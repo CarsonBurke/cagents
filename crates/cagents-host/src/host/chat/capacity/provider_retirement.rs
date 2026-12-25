@@ -299,7 +299,10 @@ impl Retirement {
         // well as the composer admission shared by all panes.
         let agent = agent.map(|agent| agent.id);
         let gate = agent.map(|agent| agent_execution::start_gate(host, agent));
-        let _starts = gate.as_ref().map(|gate| gate.try_lock()).transpose().ok()?;
+        let _starts = match gate.as_deref().map(agent_execution::begin_start) {
+            Some(None) => return None,
+            starts => starts.flatten(),
+        };
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let waiting = registry.pending_message_lineages().ok()?;
         let lineage = registry
@@ -373,6 +376,9 @@ impl Retirement {
         }
         match retired {
             Ok(true) => {
+                if self.candidate.handle.provider_confirmed_stopped() {
+                    agent_execution::note_interrupted_provider_ended(host, self.fence.source());
+                }
                 if self.candidate.outdated_actor {
                     match retained_actor::finish_outdated_exited_attachment(
                         host,
@@ -435,8 +441,9 @@ fn retire_exited_outdated(
         agent.map(|agent| agent.id)
     };
     let gate = agent.map(|agent| agent_execution::start_gate(host, agent));
-    let Ok(_starts) = gate.as_ref().map(|gate| gate.try_lock()).transpose() else {
-        return false;
+    let _starts = match gate.as_deref().map(agent_execution::begin_start) {
+        Some(None) => return false,
+        starts => starts.flatten(),
     };
     let fence = {
         // Hold `registry` across `host.lock()` and `Reservation::closing`
@@ -872,10 +879,17 @@ mod tests {
         OpensLooser,
     }
 
+    /// The thread of this process's one test, which no other test's Codex has:
+    /// a daemon looks through every process for one that still writes to the
+    /// thread it opens again.
     #[cfg(target_os = "linux")]
-    const CODEX_THREAD: &str = "72200000-1111-4111-8111-111111111111";
+    fn codex_thread() -> &'static str {
+        static THREAD: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+        &THREAD
+    }
 
-    /// An idle Codex agent on the fixture server, in [`CODEX_THREAD`], that
+    /// An idle Codex agent on the fixture server, in [`codex_thread`], that
     /// has finished its first run.
     #[cfg(target_os = "linux")]
     fn codex_agent(
@@ -898,7 +912,7 @@ mod tests {
 
         let home = root.join("home/.codex");
         agent_execution::tests::install_codex(root);
-        let thread = CODEX_THREAD;
+        let thread = codex_thread();
         std::fs::write(
             home.join("fixture-turn.json"),
             serde_json::json!({"threadId":thread,"name":"Idle Codex","items":[],"answer":"Done."})
@@ -1035,9 +1049,9 @@ mod tests {
         assert!(!successor.same_actor(&handle));
         assert_eq!(
             successor.confirmed_session_id().as_deref(),
-            Some(CODEX_THREAD)
+            Some(codex_thread())
         );
-        assert_eq!(resumed(), format!("{CODEX_THREAD}\n"));
+        assert_eq!(resumed(), format!("{}\n", codex_thread()));
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);
@@ -1188,7 +1202,7 @@ mod tests {
             let registry = agent_execution::registry(&host).unwrap();
             let mut registry = registry.lock().unwrap();
             registry
-                .save_owed_modes(&[(CODEX_THREAD.to_owned(), "yolo".to_owned())].into())
+                .save_owed_modes(&[(codex_thread().to_owned(), "yolo".to_owned())].into())
                 .unwrap();
             host.services().owed_modes().load(&registry).unwrap();
         }
@@ -1317,12 +1331,12 @@ mod tests {
         next.load(&agent_execution::registry(&host).unwrap().lock().unwrap())
             .unwrap();
         assert_eq!(
-            next.get(CODEX_THREAD).as_deref(),
+            next.get(codex_thread()).as_deref(),
             Some("readOnly"),
             "the next process is given the one Codex took last"
         );
         assert!(
-            !next.chose(CODEX_THREAD, |mode| mode == "yolo"),
+            !next.chose(codex_thread(), |mode| mode == "yolo"),
             "the narrower choice ended the one before"
         );
         drop(choosing);
@@ -1357,7 +1371,7 @@ mod tests {
         // It has more than this. A chat goes on without one that allows more.
         agent_execution::continuation::opens(&host, &session, Some("readOnly"));
         assert_eq!(
-            host.services().owed_modes().get(CODEX_THREAD).as_deref(),
+            host.services().owed_modes().get(codex_thread()).as_deref(),
             Some("readOnly")
         );
         host.lock()
@@ -1656,7 +1670,7 @@ mod tests {
             .unwrap();
         }
         let (agent, source, handle) = codex_agent(&host, request, root);
-        let thread = CODEX_THREAD;
+        let thread = codex_thread();
 
         agent_execution::tests::eventually(
             || {
@@ -2750,6 +2764,78 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(root.join("compactions")).unwrap(),
             "compact\n"
+        );
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    /// The gate of `agent`'s starts after one panicked, which poisons it and
+    /// holds it no longer. It is forgotten once nobody has it, so keep it.
+    fn panicked_start(host: &SharedHost, agent: crate::model::AgentId) -> Arc<Mutex<()>> {
+        let gate = agent_execution::start_gate(host, agent);
+        let starting = Arc::clone(&gate);
+        thread::spawn(move || {
+            let _start = starting.lock().unwrap();
+            panic!("a start fails");
+        })
+        .join()
+        .unwrap_err();
+        assert!(gate.is_poisoned());
+        gate
+    }
+
+    #[test]
+    fn a_start_that_panicked_keeps_no_provider_from_making_room() {
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, _path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
+        let done = settled(&host, accepted.run.id);
+        assert_eq!(done.state, State::Succeeded);
+        let handle = {
+            let mut state = host.lock().unwrap();
+            state.native_chat_capacity = 1;
+            assert_eq!(state.chats.len(), 1);
+            state.chats.values().next().unwrap().handle()
+        };
+        let _gate = panicked_start(&host, accepted.agent.id);
+        agent_execution::tests::eventually(
+            || make_room(&host),
+            "the idle provider did not make room",
+        );
+        assert!(handle.is_completed());
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    fn a_start_that_panicked_keeps_no_provider_from_parking_or_reopening() {
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let handle = host.lock().unwrap().chats[&source.id].handle();
+        let _gate = panicked_start(&host, accepted.agent.id);
+        agent_execution::tests::eventually(
+            || {
+                Sweep::default().collect(&host, u64::MAX);
+                handle.provider_parked()
+            },
+            "the idle provider did not park",
+        );
+        let (reopened, replacement) = agent_execution::reopen_parked(&host, source.id, &handle)
+            .unwrap()
+            .expect("nothing else starts the agent");
+        assert_ne!(reopened, source.id);
+        assert_eq!(
+            replacement.confirmed_session_id().as_deref(),
+            Some(conversation.as_str())
         );
         crate::host::finish_chat_shutdown(&host).unwrap();
     }

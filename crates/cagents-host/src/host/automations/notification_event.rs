@@ -54,7 +54,7 @@ fn event(
         return Err("Automation attention requires an exact system pause receipt".into());
     }
     let content = name
-        .map(presentation::title)
+        .map(|name| presentation::title(&crate::hidden_text::shown_line(name)))
         .filter(|name| !name.is_empty())
         .map(|conversation| Content {
             conversation,

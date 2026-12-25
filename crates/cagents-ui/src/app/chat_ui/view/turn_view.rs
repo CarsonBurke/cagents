@@ -900,6 +900,9 @@ impl Runtime {
                 (&agent.id, &agent.kind, &agent.description, &agent.model).hash(&mut hasher);
                 self.hash_agent_state(agent, &mut hasher);
             }
+            for child in &self.activity.children {
+                (child.agent, &child.name, &child.task).hash(&mut hasher);
+            }
             // The client replaces its map whenever it learns an address, and a
             // new handle brings its own.
             std::sync::Arc::as_ptr(&self.agent_addresses).hash(&mut hasher);
@@ -1686,6 +1689,7 @@ impl Runtime {
         let mut rows = Vec::new();
         let held = self.queue_held();
         let send_now = self.send_now_standing();
+        let overdue = self.send_now_overdue();
         let compacting = self.waiting_for_compaction();
         let after_stop = self.queue_after_stop();
         for queued in &self.snapshot.queued_messages {
@@ -1752,14 +1756,17 @@ impl Runtime {
             }
             rows.push(QueueRow {
                 key: queue_row_key("provider", queued.id.as_bytes()),
-                timing: QueueTiming::of_provider_message(
+                timing: match QueueTiming::of_provider_message(
                     queued.delivery,
                     recalling,
                     held,
                     send_now,
                     compacting,
                     after_stop,
-                ),
+                ) {
+                    QueueTiming::Leaving if overdue => QueueTiming::Overdue,
+                    timing => timing,
+                },
                 text: preview.as_ref().map_or_else(
                     || Cow::Borrowed("Message…"),
                     |preview| Cow::Owned(preview.preview.to_string()),
@@ -1840,6 +1847,12 @@ impl Runtime {
                     QueueTiming::Held
                 } else if self.update_holds {
                     QueueTiming::AfterUpdate
+                } else if let Some(kind) = self.followups_wait_for_access(&self.snapshot) {
+                    if kind == chat::failure::FailureKind::NoAllowance {
+                        QueueTiming::WithUsage
+                    } else {
+                        QueueTiming::WithSignIn
+                    }
                 } else if self.goes_on_after_limit() {
                     QueueTiming::WithUsage
                 } else if self.provider_stopped() && !self.silently_parked() {
@@ -1955,9 +1968,10 @@ impl Runtime {
             )])));
         }
         // "Sending…" is the one thing about the queue a reader can't see
-        // from its rows.
+        // from its rows. Beside messages that haven't gone it would read as
+        // said of them, so their own rows say it then.
         let status = match (status, self.queue_sending()) {
-            (Some(status), true) if !status.ends_with("sending now…") => {
+            (Some(status), true) if !overdue && !status.ends_with("sending now…") => {
                 Some(format!("{status} · Sending…"))
             }
             (None, true) => Some("Sending…".to_owned()),
@@ -2059,6 +2073,7 @@ impl Runtime {
                 Some(
                     QueueTiming::AfterUpdate
                     | QueueTiming::WithUsage
+                    | QueueTiming::WithSignIn
                     | QueueTiming::OnceRunning
                     | QueueTiming::OnceConnected
                     | QueueTiming::Held
@@ -3181,6 +3196,17 @@ impl Runtime {
                 ),
                 show_surface,
             )
+        };
+        // The answer is kept on the computer the chat runs on.
+        let offered =
+            cagents::project_trust::payer::offered(item).filter(|_| !crate::device::is_remote());
+        let body = match offered {
+            Some((project, entry)) => {
+                let answer = Action::UseProjectPayer(project.to_owned(), entry.to_owned());
+                let offer = widget::button::link("Use it in this project");
+                widget::column::with_children([body, offer.on_press(action(answer)).into()]).into()
+            }
+            None => body,
         };
         widget::container(body)
             .max_width(design::READABLE_MEASURE)
