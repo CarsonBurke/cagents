@@ -982,6 +982,92 @@ mod action_tests {
             assert_eq!(spawned[1].0.url, address);
         }
 
+        /// A pane of the person's that they opened blank while the daemon was
+        /// away, and the session it saved, two pages into its history.
+        async fn opened_blank(
+            app: &mut Cagents,
+            card: CardId,
+            parent: window::Id,
+        ) -> crate::model::BrowserSession {
+            app.browser_agents.forget_registry();
+            app.shared_views.registry_unavailable = true;
+            let session = app.browser_session_mut(card).unwrap();
+            let before = Url::parse("https://person.example/before").unwrap();
+            session.history = vec![before, session.current_url.clone()];
+            session.history_index = 1;
+            let saved = session.clone();
+            hydrate(app, card, parent).await;
+            let task = app.update(Message::BrowserAgent(browser_agents::Action::OpenBlank {
+                card,
+            }));
+            sweep(app, task).await;
+            assert!(app.browser_stand_in(card).is_some());
+            saved
+        }
+
+        fn saved(app: &Cagents, card: CardId) -> &crate::model::BrowserSession {
+            let CardKind::Browser(session) = &app.card_state(card).unwrap().kind else {
+                unreachable!()
+            };
+            session
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_pane_opened_blank_and_not_used_opens_its_saved_page_once_known_to_be_the_persons()
+         {
+            let spawns = BrowserHandle::record_spawns();
+            let (mut app, card, parent) = app();
+            let session = opened_blank(&mut app, card, parent).await;
+            assert_eq!(spawns.spawns().len(), 1);
+
+            app.browser_agents.recorded_persons(session.id);
+            let (task, _) = app.settle_browser_agents();
+            // The blank page's last report arrives as the pane opens again.
+            drop(app.update(Message::BrowserEvent {
+                card,
+                profile: None,
+                event: BrowserEvent::UrlChanged(Url::parse("about:blank").unwrap()),
+            }));
+            sweep(&mut app, task).await;
+            assert!(app.browser_stand_in(card).is_none());
+            assert_eq!(*saved(&app, card), session);
+            let spawned = spawns.spawns();
+            assert_eq!(spawned.len(), 2);
+            assert_eq!(spawned[1].1, None);
+            assert_eq!(spawned[1].0.url, session.current_url);
+            assert_eq!(spawned[1].0.history, session.history);
+            assert_eq!(spawned[1].0.history_index, 1);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_saved_page_does_not_open_over_an_address_the_person_is_typing() {
+            let spawns = BrowserHandle::record_spawns();
+            let (mut app, card, parent) = app();
+            let session = opened_blank(&mut app, card, parent).await;
+            drop(app.update(Message::BrowserAddressChanged {
+                card,
+                value: "person.example/inb".into(),
+            }));
+
+            app.browser_agents.recorded_persons(session.id);
+            let (task, _) = app.settle_browser_agents();
+            sweep(&mut app, task).await;
+            assert_eq!(spawns.spawns().len(), 1, "the blank page stays");
+            assert!(matches!(
+                app.cards.get(&card),
+                Some(CardRuntime::Browser(runtime))
+                    if runtime.address.as_str() == "person.example/inb"
+            ));
+            assert_eq!(*saved(&app, card), session);
+
+            // Where they went is saved as soon as the page is there.
+            let inbox = Url::parse("https://person.example/inbox").unwrap();
+            drop(app.handle_browser_event(card, BrowserEvent::UrlChanged(inbox.clone())));
+            assert!(app.browser_stand_in(card).is_none());
+            assert_eq!(saved(&app, card).current_url, inbox);
+            assert_eq!(spawns.spawns().len(), 1);
+        }
+
         #[tokio::test(flavor = "current_thread")]
         async fn without_the_daemon_a_page_known_to_be_an_agents_opens_in_its_profile() {
             let spawns = BrowserHandle::record_spawns();

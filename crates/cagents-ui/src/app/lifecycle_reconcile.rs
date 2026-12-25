@@ -1212,6 +1212,11 @@ impl Cagents {
                     session.current_url = url;
                     durable_changed = true;
                 }
+                // The person may have gone somewhere in a pane that stood in
+                // blank only until they did.
+                if self.settle_stand_in(id) {
+                    tasks.push(cosmic::task::message(Message::LifecycleSweep));
+                }
                 // The site is the page's saved name. An address reported
                 // again also replaces a page's title an earlier build saved.
                 if self.browser_stand_in(id).is_none()

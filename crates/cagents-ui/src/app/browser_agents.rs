@@ -133,7 +133,7 @@ pub(super) struct State {
     /// whose owner is unknown, so a later start waits for it again, and an
     /// agent's page reopens in the agent's profile where it was. Until the
     /// window learns whose the page is, what the person does in the pane is
-    /// this run's only.
+    /// this run's only: see [`Cagents::settle_stand_in`].
     #[cfg(target_os = "linux")]
     standing_in: HashMap<CardId, crate::model::BrowserSession>,
 }
@@ -833,7 +833,8 @@ impl Cagents {
     /// comes from a runtime the pane no longer runs, in a profile other than
     /// its owner's now: one closed as an agent's page found running in the
     /// person's profile, whose last reports may still be on their way. What
-    /// it reports of its page isn't the pane's to save.
+    /// it reports of its page isn't the pane's to save. Nor is anything
+    /// reported while the pane opens again, before its next page runs.
     #[cfg(target_os = "linux")]
     pub(super) fn browser_event_is_stale(
         &self,
@@ -855,6 +856,9 @@ impl Cagents {
         else {
             return true;
         };
+        if matches!(self.cards.get(&card), Some(CardRuntime::Loading)) {
+            return true;
+        }
         // A runtime stays its pane's while the window can't tell whose the
         // page is, as when a view runs ahead of its edges: only a verdict
         // that runs the pane elsewhere makes its reports another's. A stand-in
@@ -912,7 +916,11 @@ impl Cagents {
         let mut projection = Projection::Unchanged;
         // Before an agent's page is reopened, so it reopens at its own page.
         #[cfg(target_os = "linux")]
-        self.settle_stand_ins();
+        if self.settle_stand_ins() {
+            tasks.push(cosmic::task::message(Message::LifecycleSweep));
+            tasks.push(self.sync_chrome());
+            projection = Projection::Full;
+        }
         if self.browser_agents.seen != self.workspace_model.browser_agents {
             let agents = self.workspace_model.browser_agents.clone();
             self.browser_agents.labels = agents
@@ -972,39 +980,104 @@ impl Cagents {
         (task, projection)
     }
 
-    /// Ends the stand-in of each pane the person opened blank whose owner
-    /// the window now knows. An agent's goes back to its saved page, in the
-    /// agent's profile; the person's runs on, and saves what it shows.
+    /// Settles every stand-in: see [`Self::settle_stand_in`]. Answers
+    /// whether any pane is to open again.
     #[cfg(target_os = "linux")]
-    fn settle_stand_ins(&mut self) {
+    fn settle_stand_ins(&mut self) -> bool {
         let cards: Vec<CardId> = self.browser_agents.standing_in.keys().copied().collect();
+        let mut reopened = false;
         for card in cards {
-            // A closed pane's stand-in goes with it: reopened, it is a copy.
-            let owner = match self.card_state(card) {
-                Some(state) if state.existence.is_open() => match &state.kind {
-                    CardKind::Browser(session) => Some(self.browser_pane_owner(card, session.id)),
-                    _ => None,
-                },
+            reopened |= self.settle_stand_in(card);
+        }
+        reopened
+    }
+
+    /// Ends the stand-in of pane `card`, which the person opened blank, once
+    /// the window knows its owner. An agent's goes back to its saved page, in
+    /// the agent's profile. The person's runs on and saves what it shows if
+    /// they went anywhere in it; one still blank opens its saved page, but
+    /// not over another address they are typing. Answers whether the pane is
+    /// to open again, for which the caller asks a lifecycle sweep.
+    #[cfg(target_os = "linux")]
+    pub(super) fn settle_stand_in(&mut self, card: CardId) -> bool {
+        let Some(stand_in) = self.browser_agents.standing_in.get(&card) else {
+            return false;
+        };
+        // A closed pane's stand-in goes with it: reopened, it is a copy.
+        let saved = self
+            .card_state(card)
+            .filter(|state| state.existence.is_open())
+            .and_then(|state| match &state.kind {
+                CardKind::Browser(session) => Some(session),
                 _ => None,
-            };
-            if owner == Some(Owner::Unknown) {
-                continue;
+            });
+        let owner = saved.map(|saved| self.browser_pane_owner(card, saved.id));
+        let blank = stand_in.current_url.as_str() == crate::browser_agent::BLANK_PAGE
+            && stand_in.history.len() <= 1;
+        let typing = blank && saved.is_some_and(|saved| self.other_address(card, saved));
+        if owner == Some(Owner::Unknown) || (owner == Some(Owner::Person) && typing) {
+            return false;
+        }
+        let live = self.browser_agents.standing_in.remove(&card);
+        self.browser_agents.unloaded.remove(&card);
+        if owner != Some(Owner::Person) {
+            return false;
+        }
+        if blank {
+            let running = matches!(self.cards.get(&card), Some(CardRuntime::Browser(_)));
+            if running {
+                self.reopen_browser(card);
             }
-            let live = self.browser_agents.standing_in.remove(&card);
-            self.browser_agents.unloaded.remove(&card);
-            if owner == Some(Owner::Person)
-                && let Some(live) = live
-                && let Some(CardKind::Browser(session)) =
-                    self.card_state_mut(card).map(|state| &mut state.kind)
-            {
-                *session = live;
-                let browser = session.id;
-                self.persist();
-                // This window made the session it stood in with, which no
-                // agent's page ever ran.
-                self.remember_persons_browser(browser);
+            return running;
+        }
+        if let Some(live) = live
+            && let Some(CardKind::Browser(session)) =
+                self.card_state_mut(card).map(|state| &mut state.kind)
+        {
+            *session = live;
+            let browser = session.id;
+            self.persist();
+            // This window made the session it stood in with, which no
+            // agent's page ever ran.
+            self.remember_persons_browser(browser);
+        }
+        false
+    }
+
+    /// Whether the address bar of pane `card`, standing in blank for `saved`,
+    /// holds an address of the person's own: one they are typing, or one they
+    /// opened that the page hasn't reached yet.
+    #[cfg(target_os = "linux")]
+    fn other_address(&self, card: CardId, saved: &crate::model::BrowserSession) -> bool {
+        let Some(CardRuntime::Browser(browser)) = self.cards.get(&card) else {
+            return false;
+        };
+        match &browser.address {
+            BrowserAddress::UserInput(text) => text != saved.current_url.as_str(),
+            BrowserAddress::Location { authoritative, .. } => {
+                *authoritative != saved.current_url
+                    && authoritative.as_str() != crate::browser_agent::BLANK_PAGE
             }
         }
+    }
+
+    /// Closes browser pane `card`'s page and returns the pane to the
+    /// lifecycle, whose next sweep starts it again from its saved session.
+    #[cfg(target_os = "linux")]
+    fn reopen_browser(&mut self, card: CardId) {
+        if let Some(CardRuntime::Browser(browser)) = self.cards.remove(&card) {
+            let _ = browser.handle.set_visible(false);
+            self.begin_browser_teardown(browser.handle);
+        }
+        self.resolve_notice(NoticeKey::PaneUnload(card));
+        self.cards.insert(card, CardRuntime::Loading);
+        self.lifecycle.register(
+            card,
+            self.exposure(card),
+            Residency::Hibernated,
+            Instant::now(),
+        );
+        self.set_residency(card, Residency::Hibernated);
     }
 
     /// Closes each agent's page found running in the person's profile and
@@ -1029,19 +1102,7 @@ impl Cagents {
                 ?card,
                 "an agent's browser pane ran in the person's profile; reopening it in the agent's"
             );
-            if let Some(CardRuntime::Browser(browser)) = self.cards.remove(card) {
-                let _ = browser.handle.set_visible(false);
-                self.begin_browser_teardown(browser.handle);
-            }
-            self.resolve_notice(NoticeKey::PaneUnload(*card));
-            self.cards.insert(*card, CardRuntime::Loading);
-            self.lifecycle.register(
-                *card,
-                self.exposure(*card),
-                Residency::Hibernated,
-                Instant::now(),
-            );
-            self.set_residency(*card, Residency::Hibernated);
+            self.reopen_browser(*card);
         }
         !misplaced.is_empty()
     }
