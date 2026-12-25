@@ -535,8 +535,9 @@ impl Dialog {
         self.opened.elapsed() < super::branch_ui::DOUBLE_PRESS
     }
 
-    /// `project` knows the pull requests that would lose the branch they merge
-    /// into here, so such a branch goes only when the person says so.
+    /// `project` knows which branches pull requests merge into. Such a branch,
+    /// or any while no list of them has been read, goes only when the person
+    /// says so.
     fn deletes_branch(
         &self,
         review: &crate::worktree_deletion::Review,
@@ -550,9 +551,10 @@ impl Dialog {
             }
             _ => {
                 worktree_deletion::deletes_branch_by_default(review)
-                    && !worktree_deletion::landed_branch(review)
+                    && worktree_deletion::landed_branch(review)
                         .zip(project)
-                        .is_some_and(|(branch, project)| project.pull_requests_target(branch))
+                        .and_then(|(branch, project)| project.pull_requests_target(branch))
+                        == Some(false)
             }
         }
     }
