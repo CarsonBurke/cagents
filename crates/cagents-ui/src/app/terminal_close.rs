@@ -882,6 +882,21 @@ impl Cagents {
             || self.chat_close_asked(card)
     }
 
+    /// Whether the person closed `card` here and it only has yet to go. One a
+    /// question is still open about may be kept, and nobody asked for a tidied
+    /// one to go.
+    pub(super) fn closing_as_asked(&self, card: CardId) -> bool {
+        let questioned = self
+            .terminal_close_state
+            .intent
+            .as_ref()
+            .is_some_and(|intent| intent.card == card && intent.shows_dialog() && !intent.pending)
+            || self.chat_close_asked(card);
+        self.pane_close_owned(card)
+            && !questioned
+            && self.terminal_close_state.tidying != Some(card)
+    }
+
     /// The title of the terminal close dialog on screen, if one is.
     #[cfg(test)]
     pub(super) fn terminal_close_dialog_title(&self) -> Option<String> {

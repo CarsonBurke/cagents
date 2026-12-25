@@ -1348,6 +1348,13 @@ fn a_finished_deletion_leaves_the_keyboard_where_it_is() {
 /// takes its place, and what the window hears of the deletion.
 fn front_chat_going(app: &mut Cagents, target: Target) -> (CardId, CardId, Message) {
     let (_, gone) = channel_of_chats(app, target.project, &[&target.path, &target.repository]);
+    let (next, deleted) = pane_going(app, target, gone);
+    (gone, next, deleted)
+}
+
+/// The pane beside `gone`, whose worktree has been deleted, and what the window
+/// hears of the deletion.
+fn pane_going(app: &mut Cagents, target: Target, gone: CardId) -> (CardId, Message) {
     let next = app.workspace.order().find(|card| *card != gone).unwrap();
     let capture = Box::new(app.capture_worktree_removal(&target));
     std::fs::remove_dir(&target.path).unwrap();
@@ -1356,7 +1363,15 @@ fn front_chat_going(app: &mut Cagents, target: Target) -> (CardId, CardId, Messa
         capture,
         result: Ok(Box::default()),
     });
-    (gone, next, deleted)
+    (next, deleted)
+}
+
+/// Makes a terminal in `directory` of the chat `card`.
+fn become_terminal(app: &mut Cagents, card: CardId, directory: &Path, root: &Path) {
+    let session = fresh_terminal_session(LaunchRecipe::shell(directory.to_path_buf()).unwrap());
+    let surface = super::super::tests::unconnected_surface(root, session.id);
+    app.card_state_mut(card).unwrap().kind = CardKind::Terminal(session);
+    app.cards.insert(card, CardRuntime::Terminal(surface));
 }
 
 fn type_x(window: &mut super::super::tests::Keyboard<'_>) {
@@ -1386,7 +1401,7 @@ fn told_of_lost_pane(app: &Cagents) -> usize {
 #[test]
 fn typing_ends_with_the_chat_it_was_for() {
     use super::super::keyboard_focus::LandingEvent;
-    use super::super::tests::{KeyPress, Keyboard, unconnected_surface};
+    use super::super::tests::{KeyPress, Keyboard};
     use keyboard::key::Named;
 
     for terminal in [false, true] {
@@ -1402,13 +1417,7 @@ fn typing_ends_with_the_chat_it_was_for() {
         window.update(deleted);
         assert_eq!(window.app.workspace.focused(), Some(next));
         if terminal {
-            let session = fresh_terminal_session(LaunchRecipe::shell(repository).unwrap());
-            let surface = unconnected_surface(root.path(), session.id);
-            window.app.card_state_mut(next).unwrap().kind = CardKind::Terminal(session);
-            window
-                .app
-                .cards
-                .insert(next, CardRuntime::Terminal(surface));
+            become_terminal(window.app, next, &repository, root.path());
         }
 
         let tab = window.app.card_header_widget_id(next);
@@ -1418,8 +1427,7 @@ fn typing_ends_with_the_chat_it_was_for() {
         }
         assert_eq!(window.focused(), Some(tab.clone()));
         assert_eq!(told_of_lost_pane(window.app), 0, "nothing was typed yet");
-        // The tab has the first letter. A terminal takes keys without native
-        // focus, and would have written it into its shell.
+        // The tab has the first letter.
         let (messages, heard) = window.deliver_letter("x");
         assert!(matches!(heard, Message::KeyEvent { captured: true, .. }));
         assert!(
@@ -1428,12 +1436,6 @@ fn typing_ends_with_the_chat_it_was_for() {
                 Message::Landing(LandingEvent::Typed(card)) if *card == next
             )),
             "terminal: {terminal}"
-        );
-        assert!(
-            !messages
-                .iter()
-                .any(|message| matches!(message, Message::TerminalError { .. })),
-            "nothing was written to the shell"
         );
         for message in messages.into_iter().chain([heard]) {
             window.update(message);
@@ -1515,26 +1517,87 @@ fn choosing_the_pane_that_replaced_a_lost_one_ends_the_wait() {
 }
 
 /// A key is meant for the lost pane also where nothing has the keyboard, as
-/// after its dialog went with it.
+/// after its dialog went with it. A chat takes such a key into its draft, and a
+/// terminal, which takes keys without native focus, into its shell.
 #[test]
 fn typing_for_a_lost_pane_goes_nowhere_with_the_keyboard_on_nothing() {
-    use super::super::tests::{KeyPress, Keyboard};
+    use super::super::tests::Keyboard;
     use keyboard::key::Named;
 
-    let (mut app, _root, target) = removal_lsp_app();
-    let (_, next, deleted) = front_chat_going(&mut app, target);
-    let mut window = Keyboard::new(&mut app);
-    window.press(Named::Shift);
-    window.update(deleted);
-    assert!(window.app.landed_on(next));
-    let draft = window.app.chat_composer_text(next);
-    window.update(Message::KeyEvent {
-        event: KeyPress::character("x").typing_event(),
-        captured: false,
-    });
-    window.update(KeyPress::named(Named::Enter).message(false));
-    assert_eq!(window.app.chat_composer_text(next), draft);
-    assert_eq!(told_of_lost_pane(window.app), 1);
+    for terminal in [false, true] {
+        let (mut app, root, target) = removal_lsp_app();
+        // Or no terminal takes keys.
+        app.refresh_ui.focused = true;
+        let repository = target.repository.clone();
+        let (_, next, deleted) = front_chat_going(&mut app, target);
+        let mut window = Keyboard::new(&mut app);
+        window.press(Named::Shift);
+        window.update(deleted);
+        if terminal {
+            become_terminal(window.app, next, &repository, root.path());
+        }
+        assert!(window.app.landed_on(next));
+        let draft = (!terminal).then(|| window.app.chat_composer_text(next));
+        // Focus on a control that isn't there leaves it on none.
+        window.run(iced::widget::operation::focus(widget::Id::unique()));
+        assert_eq!(window.focused(), None);
+        let (messages, heard) = window.deliver_letter("x");
+        assert!(
+            matches!(
+                heard,
+                Message::KeyEvent {
+                    captured: false,
+                    ..
+                }
+            ),
+            "the pane left it alone, terminal: {terminal}"
+        );
+        for message in messages.into_iter().chain([heard]) {
+            window.update(message);
+        }
+        window.press(Named::Enter);
+        if let Some(draft) = draft {
+            assert_eq!(window.app.chat_composer_text(next), draft);
+        }
+        assert!(window.app.landed_on(next));
+        assert_eq!(told_of_lost_pane(window.app), 1);
+    }
+}
+
+/// The terminal being typed in goes. A chord its shell would have had acts on
+/// the window over the chat in its place, where Ctrl+W closes a pane and Ctrl+P
+/// opens the saved commands for the Enter that follows to run. It was typed
+/// for the shell, so it does nothing here, and what follows it neither.
+#[test]
+fn a_chord_typed_for_a_lost_terminal_does_nothing_to_the_window() {
+    use super::super::tests::{KeyPress, Keyboard};
+    use keyboard::{Modifiers, key::Named};
+
+    for chord in ["w", "p", "c"] {
+        let (mut app, root, target) = removal_lsp_app();
+        let (_, gone) = channel_of_chats(
+            &mut app,
+            target.project,
+            &[&target.path, &target.repository],
+        );
+        become_terminal(&mut app, gone, &target.path, root.path());
+        let (next, deleted) = pane_going(&mut app, target, gone);
+        let draft = app.chat_composer_text(next);
+        let mut window = Keyboard::new(&mut app);
+        window.press(Named::Shift);
+        window.update(deleted);
+        assert!(window.app.landed_on(next));
+
+        window.press_key(KeyPress::character(chord).modifiers(Modifiers::CTRL));
+        assert_eq!(told_of_lost_pane(window.app), 1, "Ctrl+{chord} was typing");
+        type_x(&mut window);
+        window.press(Named::Enter);
+        assert!(window.app.landed_on(next), "Ctrl+{chord} ended no wait");
+        assert_eq!(window.app.workspace.focused(), Some(next));
+        assert!(window.app.workspace.pending_close().is_none());
+        assert!(!window.app.palette.is_open());
+        assert_eq!(window.app.chat_composer_text(next), draft);
+    }
 }
 
 /// A dialog that goes with its pane gives the keyboard back. The typing hasn't
@@ -1590,6 +1653,13 @@ fn a_command_that_leads_elsewhere_ends_the_wait() {
     assert!(window.app.landed_on(next));
     assert_eq!(told_of_lost_pane(window.app), 1);
 
+    window.press_key(KeyPress::character("w").modifiers(Modifiers::CTRL));
+    assert!(
+        window.app.landed_on(next),
+        "it closes the lost pane or none"
+    );
+    assert!(window.app.workspace.pending_close().is_none());
+
     window.press_key(
         KeyPress::character("p")
             .modified("P")
@@ -1616,6 +1686,38 @@ fn a_press_in_the_pane_that_replaced_a_lost_one_ends_the_wait() {
     window.click(&composer);
     assert!(!window.app.landed_on(next));
     assert_eq!(window.focused(), Some(composer));
+}
+
+/// So does a press anywhere else. The keyboard goes where the press put it, or
+/// else to the pane in front at once.
+#[test]
+fn a_press_elsewhere_ends_the_wait_for_a_lost_pane() {
+    use super::super::keyboard_focus::LandingEvent;
+    use super::super::tests::Keyboard;
+    use keyboard::key::Named;
+
+    for on_search in [true, false] {
+        let (mut app, _root, target) = removal_lsp_app();
+        let (gone, next, deleted) = front_chat_going(&mut app, target);
+        let composer = app.card_keyboard_focus(gone);
+        let mut window = Keyboard::new(&mut app);
+        window.update(Message::FocusProjectSearch);
+        window.focus(&composer);
+        window.press(Named::Shift);
+        window.update(deleted);
+        assert!(window.app.landed_on(next));
+        let expected = if on_search {
+            window.click(&sidebar::search_focus_id());
+            sidebar::search_focus_id()
+        } else {
+            window.update(Message::Landing(LandingEvent::Pressed));
+            window.app.card_keyboard_focus(next)
+        };
+        assert!(!window.app.has_landing(), "on the search: {on_search}");
+        assert_eq!(window.focused(), Some(expected));
+        type_x(&mut window);
+        assert_eq!(told_of_lost_pane(window.app), 0);
+    }
 }
 
 /// Nothing typed in the sidebar was for the pane that went, so there is
@@ -1691,11 +1793,15 @@ fn a_pane_out_of_view_takes_only_a_keyboard_that_is_free() {
         let (mut app, _root, target) = removal_lsp_app();
         let directories: [&Path; 8] = [&target.repository; 8];
         let (channel, _) = channel_of_chats(&mut app, target.project, &directories);
-        let far = app.workspace.order().last().unwrap();
+        let far = app.workspace.order().next().unwrap();
+        let last = app.workspace.order().last().unwrap();
+        drop(app.focus_workspace_card(last));
+        let scrolled = app.workspace.camera().target();
+        assert!(scrolled > 0.0);
         let durable = Arc::make_mut(&mut app.durable);
         durable.active_channel = None;
         durable.channels[0].focused = Some(far);
-        app.channel_offsets.insert(channel, 0.0);
+        app.channel_offsets.insert(channel, scrolled);
         let shown = app.unasked(|app| app.select_channel(channel));
         assert_eq!(app.workspace.focused(), Some(far));
         let in_view = |app: &Cagents| {

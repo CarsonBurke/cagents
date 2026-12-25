@@ -1052,6 +1052,26 @@ fn a_conversation_waits_for_the_account_chosen_for_it() {
     chat.assert_goes_on_where_it_is();
 }
 
+/// Usage that is back while the computer has no network, as just after it
+/// woke, costs the conversation nothing: it goes on once there is one.
+#[test]
+fn a_conversation_waits_for_the_network_once_its_usage_is_back() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_waits_for_the_network_once_its_usage_is_back").is_some() {
+        return;
+    }
+    let chat = Limited::waiting();
+    let offline = |offline| network::OFFLINE.store(offline, std::sync::atomic::Ordering::Relaxed);
+    offline(true);
+    chat.reset_passed(RECHECK);
+    chat.account_is_back();
+    chat.assert_rests();
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+
+    offline(false);
+    chat.look_now();
+    chat.assert_goes_on_where_it_is();
+}
+
 /// What the person said holds until they say otherwise.
 #[test]
 fn a_conversation_told_to_stay_stopped_goes_on_only_when_told() {
@@ -1085,6 +1105,32 @@ fn a_waiting_conversation_is_tried_at_once_when_the_person_asks() {
     }
     let chat = Limited::waiting();
     chat.plan(Some(LimitWaitChange::Start));
+    chat.assert_goes_on_where_it_is();
+}
+
+/// The daemon may be finding out by itself whether it can go on when the
+/// person presses Start.
+#[test]
+fn start_counts_while_the_daemon_looks_for_an_account() {
+    if isolated("host::agent_execution::continuation::tests::start_counts_while_the_daemon_looks_for_an_account").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_for_either(false);
+    let reservations = Arc::clone(chat.host.account_reservations());
+    let routing = account_selection::Routing::lock(&reservations);
+    let unused = Arc::strong_count(&reservations);
+    chat.reset_passed(RECHECK);
+    chat.look_now();
+    chat.continuations().wake();
+    eventually("an account being looked for", || {
+        Arc::strong_count(&reservations) > unused
+    });
+    assert_eq!(
+        chat.plan(Some(LimitWaitChange::Start)),
+        Some(LimitWaitState::Waiting)
+    );
+    assert_eq!(chat.prompts().len(), 1, "nothing was asked yet");
+    drop(routing);
     chat.assert_goes_on_where_it_is();
 }
 

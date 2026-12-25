@@ -56,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -138,22 +139,25 @@ internal data class NewWorkTarget(
     val channel: String? = null,
     /** The computer it starts on, by its ID. */
     val computer: String = "",
+    /** The work it is about, as its first message begins by naming it. */
+    val about: String? = null,
 ) {
     /**
      * What its first message is kept as while it isn't sent, beside the
      * conversations' own drafts: one for a new channel, whichever project it
-     * ends up in, and one for each channel an agent is added to.
+     * ends up in, one for each channel an agent is added to, and one for
+     * each piece of work a chat is started about.
      */
-    val draft: String get() = if (channel == null) "new-chat" else "new-chat/$channel"
+    val draft: String get() = listOfNotNull("new-chat", channel, about?.let { "about $it" }).joinToString("/")
 
     companion object {
-        fun of(project: String?, channel: String? = null, computer: String) =
-            NewWorkTarget(UUID.randomUUID().toString(), project, channel, computer)
+        fun of(project: String?, channel: String? = null, computer: String, about: String? = null) =
+            NewWorkTarget(UUID.randomUUID().toString(), project, channel, computer, about)
 
         val Saver: Saver<NewWorkTarget?, Any> = listSaver(
-            save = { target -> target?.let { listOf(it.sheet, it.project.orEmpty(), it.channel.orEmpty(), it.computer) }.orEmpty() },
+            save = { target -> target?.let { listOf(it.sheet, it.project.orEmpty(), it.channel.orEmpty(), it.computer, it.about.orEmpty()) }.orEmpty() },
             restore = { saved ->
-                if (saved.size != 4) null else NewWorkTarget(saved[0], saved[1].ifEmpty { null }, saved[2].ifEmpty { null }, saved[3])
+                if (saved.size != 5) null else NewWorkTarget(saved[0], saved[1].ifEmpty { null }, saved[2].ifEmpty { null }, saved[3], saved[4].ifEmpty { null })
             },
         )
     }
@@ -324,19 +328,24 @@ internal class NewWorkRun(
     private val keep: suspend (StartMemory, error: String?) -> Unit,
     /** The chat started as this where the computer offered that, for the next one to start as too. */
     private val onUsed: (AgentChoice, WorkOptions) -> Unit = { _, _ -> },
+    /** What the first message begins with while nothing of it is written; see [NewWorkTarget.about]. */
+    private val about: String? = null,
 ) {
     /** The first message being written. */
     var input by mutableStateOf(TextFieldValue())
     val prompt: String get() = input.text
 
+    /** The words of the person's in it: none while it only names what it is [about]. */
+    val written: String get() = if (prompt.isBlank() || prompt.trim() == about) "" else prompt
+
     /** Whether nothing is written, nor any start of it under way or left open. */
     val untouched: Boolean
-        get() = restored && prompt.isBlank() && attached.isEmpty && !attached.reading &&
+        get() = restored && written.isEmpty() && attached.isEmpty && !attached.reading &&
             _progress.value.run { !busy && started == null && !memory.placeFixed && !memory.agentFixed }
 
     /** The photos and files going with it. */
     val attached = Attachments(drafts, scope, restored = { restored })
-    private val draft: Draft get() = Draft(prompt, attached.images, files = attached.files)
+    private val draft: Draft get() = Draft(written, attached.images, files = attached.files)
 
     /** Whether the message kept before has been read back. Until then the field waits, so nothing typed is lost to it. */
     var restored by mutableStateOf(false)
@@ -377,10 +386,11 @@ internal class NewWorkRun(
     private val drafting = scope.launch {
         val kept = keeper.restore()
         if (_progress.value.started != null) return@launch sent()
-        if (finished?.sent(kept.text, kept.images, kept.files.map(drafts::outgoing)) == true) {
+        val text = kept.text.ifBlank { about?.let { "$it\n\n" }.orEmpty() }
+        if (finished?.sent(text, kept.images, kept.files.map(drafts::outgoing)) == true) {
             sent()
         } else {
-            input = TextFieldValue(kept.text, TextRange(kept.text.length))
+            input = TextFieldValue(text, TextRange(text.length))
             attached.restore(kept)
         }
         restored = true
@@ -402,7 +412,7 @@ internal class NewWorkRun(
         snapshotFlow { restored || _progress.value.started != null }.first { it }
         if (_progress.value.run { busy || started != null || memory.agentFixed }) return false
         if (with != null && !attached.takeFrom(with)) return false
-        val all = listOf(prompt.trimEnd(), text).filter(String::isNotBlank).joinToString("\n\n")
+        val all = listOf(written.trimEnd(), text).filter(String::isNotBlank).joinToString("\n\n")
         input = TextFieldValue(all, TextRange(all.length))
         keepDraft()
         return true
@@ -819,8 +829,10 @@ internal fun NewWorkSheet(
     }
     val startsWithFiles = !remote.lacks(Feature.StartAttachments)
     // They live with the sheet rather than its list, so their answer outlasts it.
-    val photos = rememberPhotoSources(attached, MAX_UPLOAD_IMAGES, attached::say)
-    val chooseFiles = rememberFilePicker(attached, MAX_UPLOAD_IMAGES, attached::say)
+    // The words that go with it are written next.
+    var added by remember { mutableStateOf(false) }
+    val photos = rememberPhotoSources(attached, MAX_UPLOAD_IMAGES, attached::say) { added = true }
+    val chooseFiles = rememberFilePicker(attached, MAX_UPLOAD_IMAGES, attached::say) { added = true }
     // Ended mid-start before the message could be kept, a retry needs it again.
     val lacksPrompt = run.restored && progress.memory.lacksPrompt(prompt, attached.images, attached.outgoing)
     // The message is fixed only once the agent may have been asked for with it.
@@ -939,6 +951,13 @@ internal fun NewWorkSheet(
             if (!opened && run.restored && project != null) {
                 opened = true
                 runCatching { field.requestFocus() }
+            }
+        }
+        val window = LocalWindowInfo.current
+        LaunchedEffect(added) {
+            if (added) {
+                field.focusIn(window)
+                added = false
             }
         }
         val starting = busy || started != null
