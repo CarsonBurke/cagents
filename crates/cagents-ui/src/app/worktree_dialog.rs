@@ -2862,7 +2862,7 @@ mod tests {
                 })
                 .await
                 .expect("failed creation reducer settles finitely");
-                assert!(!fixture.app.has_active_worktree_operations());
+                assert!(fixture.app.running_worktree_creation().is_none());
                 assert_eq!(
                     fixture.app.worktree_operations[&operation].reopenable_draft(),
                     Some(&draft)
@@ -3205,7 +3205,7 @@ mod tests {
 
         // It goes on there: closing this window neither waits for it nor
         // stops it.
-        assert!(!app.has_active_worktree_operations());
+        assert!(app.running_worktree_creation().is_none());
         let generation = 1;
         drop(app.update(Message::DeviceWorktreeLost {
             operation,
