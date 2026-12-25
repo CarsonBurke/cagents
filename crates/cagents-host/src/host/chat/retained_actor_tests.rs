@@ -1315,9 +1315,23 @@ fn retained_turn_final_action(action: &str) {
                 worker.close_checked(true),
                 crate::terminal_ipc::TerminalCloseResult::Closed
             );
-            let session = successor.lock().unwrap().descriptor(0, id).unwrap().session;
+            // The worker is done before the daemon has recorded how it exited,
+            // and a client releases only a terminal listed with its exit.
+            let listed = || successor.lock().unwrap().descriptor(0, id).unwrap().session;
+            wait_until(
+                || {
+                    matches!(
+                        listed().continuity,
+                        crate::model::TerminalContinuity::RelaunchAvailable {
+                            last_exit: Some(_),
+                            ..
+                        }
+                    )
+                },
+                "the daemon never recorded the closed terminal's exit",
+            );
             ClientRequest::ReleaseCompletedTerminal {
-                session,
+                session: listed(),
                 allow_active: true,
             }
         };

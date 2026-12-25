@@ -10157,6 +10157,18 @@ fn prompts(root: &Path) -> usize {
         .count()
 }
 
+/// Waits until the fake provider has noted its first interrupt. Its shell makes
+/// the file before it writes the line, so the file alone doesn't say so.
+fn provider_interrupted_once(root: &Path) {
+    eventually(
+        || {
+            std::fs::read_to_string(root.join("interrupts"))
+                .is_ok_and(|interrupts| interrupts == "interrupt\n")
+        },
+        "the provider never got exactly one interrupt",
+    );
+}
+
 thread_local! {
     static BEFORE_DISPATCH_INPUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
@@ -11671,11 +11683,7 @@ fn an_interrupt_stops_a_turn_no_run_started() {
 
     interrupt().unwrap();
     std::fs::write(root.join("resume-result"), "").unwrap();
-    eventually(
-        || root.join("interrupts").exists(),
-        "the provider never got the interrupt",
-    );
-    assert_eq!(interrupts(), "interrupt\n");
+    provider_interrupted_once(root);
     assert_eq!(settled(&host, first.id), first);
 
     eventually(
@@ -11743,14 +11751,7 @@ fn an_interrupting_prompt_stops_a_turn_no_run_started_or_says_it_did_not() {
     );
 
     std::fs::write(root.join("resume-result"), "").unwrap();
-    eventually(
-        || root.join("interrupts").exists(),
-        "the provider never got the interrupt",
-    );
-    assert_eq!(
-        std::fs::read_to_string(root.join("interrupts")).unwrap(),
-        "interrupt\n"
-    );
+    provider_interrupted_once(root);
 }
 
 #[test]
