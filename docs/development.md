@@ -1182,7 +1182,8 @@ once there is one: what stopped them may be the commit's own scripts. A
 bisection then checks the lane at a commit it had an answer for. If that one
 answers, it passes over the stopped commit and tries another; its comment names those
 passed over where one of them may be the first to fail. If neither answers,
-as when the disk is full, it waits up to four hours before it passes over any.
+as when the disk is full, it waits up to four hours, once for all of its lanes,
+before it passes over any.
 
 Once the newest checked commit compiles, the sentinel starts its release
 prebuild. The watcher starts another automatic test run at least an hour

@@ -945,6 +945,71 @@ if Path('warning-' + lane).exists():
         self.assertIn(f"- `{commits[2]}` (merge three): daemon; or a commit before it whose check gave no answer: "
                       f"`{commits[0]}`, `{commits[1]}`\n", self.bisected())
 
+    def test_a_bisection_waits_once_for_all_its_lanes(self):
+        self.tick()
+        (self.origin / "broken-ui").touch()
+        self.commit("merge one", broken="daemon")
+        self.commit("merge two")
+        real = sentinel.check_commit
+
+        def refused(repository, directory, sha, lanes, *args, **options):
+            with patch.dict(os.environ, SENTINEL_STOP_CHECK=f"{lanes[0]}:2" if len(lanes) == 1 else ""):
+                return real(repository, directory, sha, lanes, *args, **options)
+
+        def skipped(wait):
+            self.now += wait
+            with patch.object(sentinel, "check_commit", refused), self.assertRaisesRegex(RuntimeError, "with status 2"):
+                self.tick()
+            return [bounds.get("skipped", []) for bounds in self.saved()["bisect"]["lanes"].values()]
+
+        self.assertEqual(len(skipped(120)), 2)
+        self.assertEqual(skipped(sentinel.BISECT_WAIT_LIMIT), [[0], []])
+        self.assertEqual(skipped(120), [[0], [0]])
+
+    def stopped_bisection(self, control):
+        """Runs a tick whose search stops at its first commit; CONTROL answers for the
+        check of the one known to fail."""
+        self.tick()
+        self.commit("bad daemon merge", broken="daemon")
+        tip = self.commit("merge two")
+        real = sentinel.check_commit
+
+        def check(repository, directory, sha, lanes, *args, **options):
+            if lanes != ["daemon"]:
+                return real(repository, directory, sha, lanes, *args, **options)
+            return control(options) if sha == tip else ({"daemon": 2}, {"daemon": 0})
+
+        self.now += 120
+        with patch.object(sentinel, "check_commit", check):
+            self.tick()
+
+    def test_a_bisection_does_not_take_a_busy_build_host_for_a_stopped_one(self):
+        with self.assertRaisesRegex(RuntimeError, "daemon with status 2"):
+            self.stopped_bisection(lambda options: ({"daemon": 124 if options.get("yielding", True) else 101}, {"daemon": 0}))
+        search = self.saved()["bisect"]
+        self.assertEqual(search["lanes"]["daemon"]["skipped"], [0])
+        self.assertNotIn("stopped_since", search)
+
+    def test_an_interrupted_bisection_keeps_how_long_it_has_waited(self):
+        def interrupted(options):
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.stopped_bisection(interrupted)
+        self.assertEqual(self.saved()["bisect"]["stopped_since"], self.now)
+
+    def test_a_bisection_saved_before_lanes_shared_their_wait_goes_on(self):
+        with self.assertRaisesRegex(RuntimeError, "daemon with status 2"):
+            self.stopped_bisection(lambda options: ({"daemon": 2}, {"daemon": 0}))
+        path = self.state / "state.json"
+        state = self.saved()
+        state["bisect"]["lanes"]["daemon"]["stopped_since"] = state["bisect"].pop("stopped_since")
+        path.write_text(json.dumps(state))
+        self.now += 120
+        self.tick()
+        self.assertNotIn("bisect", self.saved())
+        self.assertIn("(bad daemon merge): daemon\n", self.bisected())
+
     def test_a_bisection_that_gets_no_answer_ends_and_names_what_it_could_not_tell(self):
         self.tick()
         self.break_gate()()
