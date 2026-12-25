@@ -52,6 +52,8 @@ pub fn run_worker(job_id: &str) -> Result<(), UpdateError> {
         &mut survivors,
     );
     let outcome = finish_worker(&state, &mut job, result, &mut survivors);
+    #[cfg(target_os = "linux")]
+    takeover::forget(job_id);
     #[cfg(target_os = "macos")]
     if outcome.is_err() {
         drop(survivors);
@@ -125,7 +127,10 @@ pub(super) fn finish_worker(
     let unattached = || survivors.ready_unattached();
     #[cfg(not(target_os = "linux"))]
     let unattached = unattached_after_update;
-    job.in_flight = survivors.in_flight_outcomes(unattached);
+    let outcomes = survivors.in_flight_outcomes(unattached);
+    if !outcomes.is_empty() {
+        job.in_flight = outcomes;
+    }
     if let Err(error) = write_job(state, job) {
         if result.is_ok() {
             return Err(error);
@@ -150,12 +155,14 @@ pub(super) fn completion_message(
             pane_notes,
         }) => {
             let message = match handoff {
-                Handoff::NoDaemon => NO_DAEMON_INSTALLED,
-                Handoff::Served => "Update installed; saved windows reopened",
+                Handoff::NoDaemon => NO_DAEMON_INSTALLED.into(),
+                Handoff::Served => "Update installed; saved windows reopened".into(),
+                #[cfg(target_os = "linux")]
+                Handoff::Replaced => format!("Updated to cagents {}", job.version),
             };
             match pane_notes {
                 Some(notes) => format!("{message}\n\n{notes}"),
-                None => message.into(),
+                None => message,
             }
         }
         Err(_) if settled_failure => job.message.clone(),
