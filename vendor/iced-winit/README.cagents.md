@@ -45,6 +45,11 @@ otherwise retain its last frame. Missing representations remain empty results.
 A failed transfer also emits a clipboard failure event for the application's
 notice surface.
 
+The shell also discarded whether a write succeeded. `write_if_result` and
+`write_data_if_result` in iced_runtime report it to the task that wrote: a
+Wayland client without keyboard focus may not set the clipboard, and
+window_clipboard takes only text on X11 and macOS.
+
 The pinned shell kept an already-elapsed `WaitUntil` deadline whenever a later
 one was requested, because it always preferred the earlier deadline. A redraw
 scheduled with `RedrawRequest::At` while an older deadline was still the event
@@ -103,7 +108,8 @@ observer can read how long presenting the frame took and which part of it
 waited. The shell timestamps non-synthetic, non-repeating key presses when
 winit delivers them. The frame observer receives those timestamps only after
 the corresponding input batch is dispatched, so a redraw before dispatch
-cannot complete the measurement. Cagents logs arrival-to-presentation as
+cannot complete the measurement; that frame reports how many keys it missed
+instead. Cagents logs arrival-to-presentation as
 `ui-trace latency key press queued MS` and retains `ui-trace latency key press MS`
 for widget-handling start to presentation. Keys delivered directly to Wayland
 popups through SCTK can still have the widget timing. The key arrival hook skips

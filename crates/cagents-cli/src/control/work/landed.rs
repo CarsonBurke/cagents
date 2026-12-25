@@ -241,7 +241,7 @@ impl Daemon {
             Ok(Some(plan)) => Ok(plan),
             Ok(None) => Err(Unplanned::Failed(AppError::new(
                 "unsupported",
-                "The running background service is older than this command. Restart cagents to update it",
+                older_service("The running background service is older than this command."),
             ))),
             Err(ControlError::Remote { code, message, .. }) if of_one_worktree(code) => {
                 Err(Unplanned::Stays(message))
@@ -256,7 +256,7 @@ impl Daemon {
     }
 }
 
-/// Removes one worktree by its plan. It never saves or discards anything: a
+/// Removes one worktree by its plan. It asks to save or discard nothing: a
 /// worktree that holds unsaved work by now is refused.
 fn removal(plan: &RemovalPlan, scope: Scope, delete_branch: bool) -> Option<Removal> {
     Some(Removal {
@@ -409,6 +409,17 @@ fn cleared_human(sorted: &Sorted, cleared: &Cleared, program: &str, explained: b
         sections.push(format!(
             "Branches kept although their worktrees are gone:\n{}",
             kept_branches.join("\n")
+        ));
+    }
+    let saved = cleared
+        .removed
+        .iter()
+        .filter(|removed| removed.snapshot.is_some())
+        .count();
+    if saved > 0 {
+        sections.push(format!(
+            "Commits that {} had moved away from are kept. `{program} work snapshots` lists where.",
+            worktrees(saved)
         ));
     }
     if let Some(failed) = kept_human("couldn't be removed:", &cleared.failed) {

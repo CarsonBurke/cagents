@@ -364,11 +364,19 @@ impl Cagents {
                 // afresh, with none of the queue the last one held.
                 let other_daemon =
                     attempt.session.proof.is_none() || attempt.session.proof != session.proof;
-                let saved = self
+                let mut saved = self
                     .chat_ui
                     .waiting
                     .remove(&target.card)
                     .unwrap_or_default();
+                let ended_here = completed_here && attempt.session.id == session.id;
+                if ended_here {
+                    saved.settle(|id| {
+                        completed
+                            .iter()
+                            .any(|receipt| receipt.messages.iter().any(|named| named.id == id))
+                    });
+                }
                 // A queue saved under an earlier daemon than the one
                 // this conversation last connected through is older
                 // than that connection: a build that keeps no queue
@@ -391,6 +399,7 @@ impl Cagents {
                 handle.take_observed();
                 let visible =
                     self.workspace.visibility(target.card) == Some(VisibilityClass::Visible);
+                let mut keeps_place = false;
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
                     // A provider that ended took its queue with it,
                     // whichever daemon starts the next one.
@@ -413,6 +422,12 @@ impl Cagents {
                         runtime.settle_recalls(&snapshot);
                         waiting.clear();
                     }
+                    // An ended conversation goes on under a chat ID of its own.
+                    let read_as = resumed_source
+                        .as_ref()
+                        .map_or(session.id, |source| source.id);
+                    let kept_place = runtime.place_to_keep(read_as).filter(|_| visible);
+                    keeps_place = kept_place.is_some();
                     runtime.preparation.clear();
                     runtime.forget_local_presentations();
                     if runtime.retains_source_body() {
@@ -429,8 +444,7 @@ impl Cagents {
                     runtime.retarget(target);
                     runtime.changes.reconnected();
                     runtime.connection = Connection::Live(handle);
-                    runtime.model_picker = None;
-                    runtime.close_account_picker();
+                    runtime.close_start_pickers();
                     if runtime.session.id != session.id {
                         runtime.restored_queue = None;
                         runtime.forget_limit_wait();
@@ -477,7 +491,10 @@ impl Cagents {
                         runtime.terminal_handoff_stopped = false;
                     }
                     runtime.start_blocked = None;
-                    runtime.logical_prose.release();
+                    if !keeps_place {
+                        runtime.logical_prose.release();
+                    }
+                    runtime.kept_place = kept_place;
                     runtime.resume_source_pinned = false;
                     runtime.load_recovered_prompts(&self.durable.recovered_chat_prompts);
                     runtime.awaits_answer = activity.state.waits_on_user().then(warm::stamp);
@@ -526,6 +543,10 @@ impl Cagents {
                         waiting.clear();
                     }
                 }
+                // This chat's own last queue names all of it that was left.
+                if ended_here {
+                    waiting.clear();
+                }
                 // What the new provider lists is still waiting there,
                 // and what its history shows sent has arrived. The
                 // rest may never have reached the agent, or may have
@@ -536,19 +557,15 @@ impl Cagents {
                         waiting.push(message);
                     }
                 }
-                let waiting = if completed_here && attempt.session.id == session.id {
-                    Vec::new()
-                } else {
-                    waiting.retain(|message| {
-                        !completed.iter().any(|receipt| {
-                            receipt
-                                .messages
-                                .iter()
-                                .any(|returned| returned.id == message.id)
-                        })
-                    });
-                    unaccounted(&snapshot, waiting)
-                };
+                waiting.retain(|message| {
+                    !completed.iter().any(|receipt| {
+                        receipt
+                            .messages
+                            .iter()
+                            .any(|returned| returned.id == message.id)
+                    })
+                });
+                let waiting = unaccounted(&snapshot, waiting);
                 let mut restored_waiting = !waiting.is_empty();
                 let mut draft_echo_settled = false;
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
@@ -773,6 +790,11 @@ impl Cagents {
                     self.check_update_resume_history(),
                     submitted,
                     disconnect_task,
+                    if keeps_place {
+                        Self::await_kept_place(target)
+                    } else {
+                        Task::none()
+                    },
                     usage,
                     limits,
                     opening_name,
@@ -1016,13 +1038,16 @@ impl Cagents {
                 } else {
                     self.chat_ui.fresh_offers.remove(&target.card);
                 }
-                // A chat that only couldn't be reached still has its saved
-                // conversation to read, so it opens as one that isn't
-                // connected rather than as a pane that failed.
+                // A chat that only couldn't be reached, or that stopped with
+                // its service, still has its saved conversation to read, so
+                // it opens as one that isn't connected rather than as a pane
+                // that failed.
                 // One another window handed over, or whose place couldn't be
                 // saved, was reached: that failure stays the pane's own.
-                if failure.recovery == chat::Recovery::Retry
-                    && !account_removed
+                if matches!(
+                    failure.recovery,
+                    chat::Recovery::Retry | chat::Recovery::DaemonLost
+                ) && !account_removed
                     && attempt.shared_attachment.is_none()
                     && !attempt.upgrade_unsaved
                     && matches!(

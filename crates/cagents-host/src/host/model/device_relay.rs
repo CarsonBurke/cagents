@@ -6,6 +6,8 @@
 //! so a device gives mail only to those, and which device each message it
 //! carried here came from, where a reply to it goes.
 
+use std::collections::BTreeMap;
+
 use rusqlite::{OptionalExtension, params};
 
 use super::{
@@ -141,6 +143,24 @@ impl Registry {
                 ],
             )
             .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// `peer`'s sessions that proved themselves here: the lineage each has
+    /// here, with the one it has on that computer.
+    pub(crate) fn lineages_of_peer(
+        &self,
+        peer: uuid::Uuid,
+    ) -> Result<BTreeMap<Lineage, Lineage>, String> {
+        self.db
+            .prepare_cached("SELECT lineage, remote FROM device_peer_lineages WHERE peer = ?1")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([peer.to_string()], |row| {
+                        Ok((lineage(row, 0)?, lineage(row, 1)?))
+                    })?
+                    .collect()
+            })
             .map_err(|error| error.to_string())
     }
 

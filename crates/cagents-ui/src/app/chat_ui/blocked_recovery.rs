@@ -1128,6 +1128,11 @@ impl Cagents {
         self.chat_ui.capacity_offers.remove(&card);
         self.clear_chat_account_recovery(card);
         self.resolve_notice(NoticeKey::ChatAttach(card));
+        // No provider will say more of a message on its way back.
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            let returning = runtime.unanswered_take_backs();
+            runtime.restore_waiting(returning);
+        }
         // The text was written to a different conversation, so it is never
         // mistaken for a repeat of the new conversation's first message.
         self.carry_unsent_chat(card, false);

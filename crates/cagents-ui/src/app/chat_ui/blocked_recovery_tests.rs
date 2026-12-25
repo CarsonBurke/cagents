@@ -684,6 +684,41 @@ fn a_stopped_pane_follows_a_new_conversation_another_window_started() {
     assert!(notice.key.is_none());
 }
 
+/// Up asks for the last one first, and they come back in the order they waited.
+#[test]
+fn messages_on_their_way_back_open_in_the_conversation_that_replaces_theirs() {
+    let (mut app, card) = shared_blocked_app();
+    let target = chat_runtime(&app, card).target;
+    let view = app.chat_runtime_mut(target).unwrap();
+    let blocked = view.start_blocked.take();
+    let handle = view.handle().unwrap().clone();
+    super::tests::publish(&mut app, target, &handle, |snapshot| {
+        snapshot.capabilities.queue_remove = true;
+        snapshot.queued_messages = ["one", "two"]
+            .map(|text| chat::QueuedMessage::new(text.into(), text.into()))
+            .to_vec();
+    });
+    for _ in 0..2 {
+        drop(app.handle_chat_ui(Action::TakeBackQueued(target, None)));
+    }
+    assert!(["one", "two"].map(|id| chat_runtime(&app, card).is_recalling(id)) == [true; 2]);
+    app.chat_runtime_mut(target).unwrap().start_blocked = blocked;
+
+    publish_peer_fresh(&mut app, card);
+    let (kept, doubted) = match app.cards.get(&card) {
+        Some(CardRuntime::Chat(runtime)) => (runtime.composer.text(), runtime.restored_waiting),
+        _ => (
+            app.chat_ui.drafts[&card].clone(),
+            app.chat_ui.restored_draft_queues.get(&card).copied(),
+        ),
+    };
+    assert_eq!(kept.trim_end(), "one\ntwo\nKeep this unsent note.");
+    assert_eq!(
+        doubted.map(|notice| (notice.count, notice.delivery)),
+        Some((2, RecoveredDelivery::Uncertain))
+    );
+}
+
 #[test]
 fn missing_claude_transcript_details_keep_retry_and_follow_the_exact_chat() {
     let (mut app, card) = blocked_app(true, true, true);

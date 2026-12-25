@@ -316,8 +316,8 @@ fn a_hand_over_is_asked_for_once_and_never_for_an_ended_page() {
     #[cfg(target_os = "linux")]
     assert!(
         app.browser_take_over_on_input(app.durable.cards[0].id)
-            .is_none(),
-        "after a refusal, only the button asks again"
+            .is_some(),
+        "after a refusal, the next press or key asks again"
     );
 
     // Granted: the edge that shows it clears the request.
@@ -661,6 +661,8 @@ fn run_page(app: &mut Cagents, card: CardId, profile: Option<crate::browser::Pro
             address: BrowserAddress::location(&page),
             typing: None,
             address_error: false,
+            unverified: false,
+            cut_off: false,
             cursor: None,
             load_state: None,
             title: None,
@@ -748,8 +750,8 @@ fn a_page_title_shows_in_its_tab_and_reaches_nothing_else() {
     ] {
         assert_eq!(name, "example.test");
     }
-    assert!(!app.card_chrome[&card].resize_name.contains("4711"));
-    assert!(!format!("{:?} {:?}", app.durable, app.workspace_model).contains("4711"));
+    assert!(!app.card_chrome[&card].resize_name.contains("Reset code"));
+    assert!(!format!("{:?} {:?}", app.durable, app.workspace_model).contains("Reset code"));
 
     // A name someone gave the pane shows over it.
     app.chrome_ui.user_titles.insert(card, "Mail".into());
@@ -812,6 +814,88 @@ fn a_tab_shows_a_page_title_cleaned() {
     drop(app.sync_chrome());
     assert_eq!(app.card_chrome[&card].tab_title(), "localhost:5173");
     assert_eq!(app.card_state(card).unwrap().title, "localhost:5173");
+}
+
+/// Whatever names a page by its address reads what the pane last reported.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_with_a_very_long_address_is_named_by_its_site_everywhere() {
+    use crate::browser::HostedPage;
+    let first = "https://example.test/";
+    let long = |start: &str| format!("{start}{}", "a".repeat(20_000));
+    for (address, shown, site) in [
+        (
+            long("https://other.example/?q="),
+            "https://other.example/",
+            "other.example",
+        ),
+        (
+            long("https://name:"),
+            "about:blank",
+            BrowserSession::UNSITED,
+        ),
+    ] {
+        for agents in [false, true] {
+            let (mut app, card) = if agents {
+                let (app, card, _) = running_agent_page();
+                (app, card)
+            } else {
+                running_persons_page()
+            };
+            app.browser_session_mut(card).unwrap().fidelity =
+                BrowserRestoreFidelity::HistoryAndScroll;
+            let profile = match &app.cards[&card] {
+                CardRuntime::Browser(browser) => browser.profile.clone(),
+                _ => unreachable!(),
+            };
+            let mut page = HostedPage::open(first);
+            for sent in [
+                HostedPage::address(first),
+                HostedPage::history(&[first], 0),
+                HostedPage::address(&address),
+                HostedPage::document(),
+                HostedPage::history(&[first, &address], 1),
+            ] {
+                for event in page.host_sends(sent) {
+                    drop(app.update(Message::BrowserEvent {
+                        card,
+                        profile: profile.clone(),
+                        event,
+                    }));
+                }
+            }
+            drop(app.sync_chrome());
+
+            // The address bar, and what copying from it takes.
+            let CardRuntime::Browser(browser) = &app.cards[&card] else {
+                unreachable!()
+            };
+            assert_eq!(browser.address.editable_str(true), shown);
+            assert!(!browser.address.as_str().contains("example.test"));
+            // The system browser.
+            let (_, opened) = app.browser_system_request(card).unwrap();
+            assert_eq!(opened.as_str(), shown);
+            // The saved name, and the tab of a page that is the person's.
+            let state = app.card_state(card).unwrap();
+            assert_eq!(state.title, site);
+            if !agents {
+                assert_eq!(app.card_chrome[&card].tab_title(), site);
+            }
+            // What the daemon tells the agent of its page.
+            let pane = Pane::from_card(state, None).unwrap();
+            let CardKind::Browser(told) = &pane.kind else {
+                unreachable!()
+            };
+            assert_eq!(told.current_url.as_str(), shown);
+            // What a restart reopens.
+            let CardKind::Browser(session) = &state.kind else {
+                unreachable!()
+            };
+            let saved = session.durable_descriptor();
+            assert_eq!(saved.current_url.as_str(), shown);
+            assert_eq!(saved.history[saved.history_index].as_str(), shown);
+        }
+    }
 }
 
 /// Earlier builds saved a page's title as its pane's.
@@ -1459,12 +1543,80 @@ async fn a_repeated_refusal_shows_one_notice_until_the_last_expires() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_refused_take_over_is_asked_again_after_reconnecting() {
+fn a_refused_take_over_holds_input_until_the_page_is_the_persons() {
     let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
-    app.browser_agents.refused.insert(browser);
-    assert!(app.browser_take_over_on_input(card).is_none());
-    app.browser_agents.reconnected();
+    drop(app.settle_browser_agents());
+    let ask = |app: &mut Cagents| {
+        drop(app.update_browser_agent(Action::SetControl {
+            browser,
+            control: BrowserControl::Person,
+            pressed: true,
+        }));
+    };
+    let refuse = |app: &mut Cagents| {
+        drop(app.update_browser_agent(Action::ControlSet {
+            browser,
+            control: BrowserControl::Person,
+            pressed: true,
+            result: Err("the disk is full".into()),
+        }));
+    };
+    ask(&mut app);
+    assert!(
+        !app.browser_holds_input(card),
+        "the first press goes through"
+    );
+    refuse(&mut app);
+    assert!(app.browser_holds_input(card));
     assert!(app.browser_take_over_on_input(card).is_some());
+
+    // The next key asks only after a pause, and is held while it waits.
+    ask(&mut app);
+    assert!(app.browser_agents.requested.is_empty());
+    *app.browser_agents.refused.get_mut(&browser).unwrap() -= TAKE_OVER_PAUSE;
+    ask(&mut app);
+    assert!(app.browser_agents.requested.contains_key(&browser));
+    assert!(app.browser_holds_input(card));
+    refuse(&mut app);
+    let key = NoticeKey::BrowserTakeOver(browser);
+    assert!(app.notice_stands(key.clone()));
+
+    app.workspace_model.browser_agents[0].control = BrowserControl::Person;
+    assert!(!app.browser_holds_input(card));
+    drop(app.settle_browser_agents());
+    assert!(app.browser_agents.refused.is_empty());
+    assert!(!app.notice_stands(key.clone()));
+
+    // An agent that goes takes the refusal with it.
+    app.workspace_model.browser_agents[0].control = BrowserControl::Agent;
+    drop(app.settle_browser_agents());
+    ask(&mut app);
+    refuse(&mut app);
+    assert!(app.browser_holds_input(card));
+    app.workspace_model.browser_agents.clear();
+    drop(app.settle_browser_agents());
+    assert!(!app.browser_holds_input(card));
+    assert!(app.browser_agents.refused.is_empty());
+    assert!(!app.notice_stands(key));
+}
+
+#[test]
+fn a_take_over_the_model_shows_is_not_called_failed() {
+    let (mut app, _, browser) = app_with_agent_page(BrowserControl::Agent);
+    drop(app.update_browser_agent(Action::SetControl {
+        browser,
+        control: BrowserControl::Person,
+        pressed: false,
+    }));
+    app.workspace_model.browser_agents[0].control = BrowserControl::Person;
+    drop(app.update_browser_agent(Action::ControlSet {
+        browser,
+        control: BrowserControl::Person,
+        pressed: false,
+        result: Err("the pane could not be read".into()),
+    }));
+    assert!(app.status.is_none());
+    assert!(app.browser_agents.requested.is_empty());
 }
 
 #[cfg(target_os = "linux")]

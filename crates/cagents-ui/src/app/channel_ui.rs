@@ -5,6 +5,7 @@ use crate::workspace_model::ModelEdit;
 use std::collections::BTreeMap;
 
 mod checkout;
+pub(in crate::app) use checkout::NewPanePlace;
 pub(in crate::app) mod missing_checkout;
 
 /// Closes the live sessions behind `sessions` on the daemon at `endpoint`, the
@@ -70,8 +71,9 @@ pub(super) fn close_captured_chat(
 
 /// A connection to stop `source` over, or `None` when no daemon runs and it
 /// is known to have ended with it. Nothing has been asked of the daemon yet
-/// when this fails, so one that didn't answer is told apart from a refusal:
-/// the stop is still to be sent.
+/// when this fails, so one that didn't answer, or doesn't run while the
+/// provider can outlive it, is told apart from a refusal: the stop is still
+/// to be sent.
 pub(super) fn connect_for_chat_close(
     socket: &std::path::Path,
     source: &crate::chat::Session,
@@ -84,19 +86,25 @@ pub(super) fn connect_for_chat_close(
         }
     })?;
     if client.is_none() {
-        no_daemon_captured_close_result(source).map_err(ChatCloseConnectError::Refused)?;
+        no_daemon_captured_close_result(source).map_err(ChatCloseConnectError::Unanswered)?;
     }
     Ok(client)
 }
 
 /// Why nothing closes while no daemon can say whether a provider that
 /// outlives it stopped.
-const STOP_UNCONFIRMED: &str = "Its agent may still be running, and only Cagents' background service can tell. Try again once it answers";
+pub(super) const STOP_UNCONFIRMED: &str = "Its agent may still be running, and only Cagents' background service can tell. Try again once it answers";
+
+/// Whether `reason`, why a stop failed, is that no daemon was there to ask:
+/// nothing refused it, and once one answers it says nothing true any more.
+pub(super) fn awaits_service_to_stop(reason: &str) -> bool {
+    reason.ends_with(STOP_UNCONFIRMED)
+}
 
 /// Why no connection was made to stop a conversation over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ChatCloseConnectError {
-    /// The daemon is there but didn't answer in time, or the connection
+    /// No daemon runs, or it didn't answer in time, or the connection
     /// broke: asked again later, it may well take the stop.
     Unanswered(String),
     /// Asking again changes nothing by itself.
@@ -130,11 +138,14 @@ impl From<crate::terminal::HostedTerminalStartError> for ChatCloseConnectError {
     }
 }
 
-/// Whether `error`, from connecting, means only that the daemon is slow or
-/// went away meanwhile. One of another version, or that turns this window
-/// away, answers the same however often it is asked.
+/// Whether `error`, from connecting or a request, means only that the daemon
+/// is slow, or goes or went away meanwhile. One of another version, or that
+/// turns this window away, answers the same however often it is asked.
 fn unanswered(error: &crate::control::ControlError) -> bool {
     use crate::{control::ControlError as E, terminal::ipc::FrameError};
+    if daemon_leaves(error) {
+        return true;
+    }
     match error {
         E::Connect(error) => error.kind() != std::io::ErrorKind::PermissionDenied,
         E::ReplyTimeout { .. } | E::ConnectionClosed | E::Frame(FrameError::Io(_)) => true,
@@ -142,6 +153,122 @@ fn unanswered(error: &crate::control::ControlError) -> bool {
         E::Remote { retryable, .. } | E::ConnectionRejected { retryable, .. } => *retryable,
         _ => false,
     }
+}
+
+/// Whether `error` is the answer of a daemon that is stopping or updating. It
+/// did nothing and refuses the request for good, but the next daemon takes it.
+pub(super) fn daemon_leaves(error: &crate::control::ControlError) -> bool {
+    use crate::{control::ControlError as E, terminal::ipc::ProtocolErrorCode};
+    let (E::Remote { code, message, .. } | E::ConnectionRejected { code, message, .. }) = error
+    else {
+        return false;
+    };
+    *code == ProtocolErrorCode::DaemonShutdownCommitted
+        || crate::control::is_daemon_stopping(*code, message)
+}
+
+const CHAT_REPLACED: &str = "Another chat runs in its place, so nothing was stopped.";
+const CHAT_WENT_ON: &str =
+    "It was opened again or moved to another account since you ended it, so it wasn't stopped.";
+const CHAT_MESSAGED_SINCE: &str = "It got a message since you ended it, so it wasn't stopped.";
+const CHAT_HAS_QUEUE: &str = "A message is still waiting in it, so it wasn't stopped.";
+
+/// What a stop asked for earlier finds of its chat.
+#[derive(Debug, PartialEq)]
+pub(super) enum ChatToStop {
+    /// The chat to name in the stop.
+    Here(crate::chat::Session),
+    /// The process that runs the conversation now. The one that was to stop
+    /// is gone, so stopping it would end nothing and yet be confirmed.
+    Elsewhere(crate::chat::Session),
+}
+
+/// The chat to stop now for `source`, the chat as its pane closed. A daemon
+/// that started since hosts it under a proof of its own, and takes only a
+/// stop that names that.
+///
+/// One the window sends by itself, some time after the person asked for it at
+/// `asked_at`, ends only the chat as it was then: not once it runs elsewhere
+/// or on another account, or got a message since. Any of those refuses it,
+/// for the person to ask again.
+pub(super) fn chat_to_stop(
+    client: &mut crate::control::ControlClient,
+    source: &crate::chat::Session,
+    asked_at: Option<std::time::SystemTime>,
+) -> Result<ChatToStop, ChatCloseConnectError> {
+    let failed = |error: crate::control::ControlError| {
+        if unanswered(&error) {
+            ChatCloseConnectError::Unanswered(error.reason())
+        } else {
+            ChatCloseConnectError::Refused(error.reason())
+        }
+    };
+    let refused = |reason: &str| Err(ChatCloseConnectError::Refused(reason.to_owned()));
+    let chats = client.list_chats().map_err(failed)?;
+    let live = chats.iter().find(|live| live.id == source.id);
+    if live.is_some_and(|live| !same_conversation_hosted(source, live)) {
+        return refused(CHAT_REPLACED);
+    }
+    let elsewhere = crate::chat::runs_elsewhere(source, &chats);
+    if live.is_none()
+        && let Some(elsewhere) = elsewhere
+    {
+        return Ok(ChatToStop::Elsewhere(elsewhere.clone()));
+    }
+    if let Some(asked_at) = asked_at {
+        if elsewhere.is_some()
+            || live.is_some_and(|live| launched_with(live) != launched_with(source))
+        {
+            return refused(CHAT_WENT_ON);
+        }
+        if let Some(live) = live {
+            let snapshot = client.capture_chat_snapshot(live.clone()).map_err(failed)?;
+            if messaged_since(&snapshot, asked_at) {
+                return refused(CHAT_MESSAGED_SINCE);
+            }
+            if !snapshot.queued_messages.is_empty() {
+                return refused(CHAT_HAS_QUEUE);
+            }
+        }
+    }
+    Ok(ChatToStop::Here(live.unwrap_or(source).clone()))
+}
+
+/// Whether `live`, hosted under `source`'s identity, is its conversation.
+/// The provider may have named it since.
+fn same_conversation_hosted(source: &crate::chat::Session, live: &crate::chat::Session) -> bool {
+    live.launch.provider == source.launch.provider
+        && source
+            .launch
+            .session_id
+            .as_ref()
+            .is_none_or(|id| live.launch.session_id.as_ref() == Some(id))
+}
+
+/// What `session` runs with, its account included, but not the listener a
+/// daemon allocates for it.
+fn launched_with(session: &crate::chat::Session) -> crate::model::LaunchRecipe {
+    let mut session = session.clone();
+    session.reset_owned_codex_listener();
+    session.launch.recipe
+}
+
+/// Whether the reader sent `snapshot`'s chat a message after `asked_at`, from
+/// any window or device. The daemon times messages by its own clock, so the
+/// moment is placed on that.
+fn messaged_since(snapshot: &crate::chat::Snapshot, asked_at: std::time::SystemTime) -> bool {
+    let Ok(since) = asked_at.elapsed() else {
+        // The clock went back, so nothing says which came first.
+        return true;
+    };
+    let now = snapshot
+        .sampled_at
+        .or_else(crate::chat::now_ms)
+        .unwrap_or_default();
+    let asked_at = now.saturating_sub(u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+    snapshot.items.iter().any(|item| {
+        item.reader_message() && item.started_at.or(item.at).is_some_and(|at| at > asked_at)
+    })
 }
 
 fn no_daemon_captured_close_result(source: &crate::chat::Session) -> Result<(), String> {
@@ -875,6 +1002,10 @@ pub struct State {
     /// or a save kept the window from going there. Tried again as the
     /// workspace changes.
     pub(in crate::app) strip_left: Option<super::pane_follow::ShownStrip>,
+    /// The strip panes last moved into a channel for a pane opened beside
+    /// them, while the daemon has yet to answer for that pane. They go back if
+    /// it refuses.
+    pub(in crate::app) strip_move: Option<super::shared_views::StripMove>,
     /// The channels asked of the daemon for panes in no channel, by checkout.
     pub(super) strip_channels: HashMap<(ProjectId, Option<PathBuf>), StripChannel>,
     /// Panes a strip's view still listed once its registry had answered. The
@@ -1014,7 +1145,29 @@ struct ChannelCloseAttempt {
     project: ProjectId,
     members: Vec<CardId>,
     inactive: Vec<CardId>,
-    panes: Vec<(CardId, CardKind, bool)>,
+    panes: Vec<CapturedPane>,
+}
+
+/// A pane as it was when its channel's sessions began to close.
+#[derive(Debug)]
+struct CapturedPane {
+    card: CardId,
+    kind: CardKind,
+    /// What the registry listed the pane as, if it did. It leaves out what
+    /// belongs to one window, and can lag behind `kind`.
+    shared: Option<CardKind>,
+}
+
+impl CapturedPane {
+    /// Whether `current` is still what the pane showed, here or in the
+    /// registry.
+    fn still_shows(&self, current: &CardKind) -> bool {
+        closed_channel_source_matches(&self.kind, current)
+            || self
+                .shared
+                .as_ref()
+                .is_some_and(|shared| closed_channel_source_matches(shared, current))
+    }
 }
 
 /// One question to the daemon: which channel takes a checkout's panes.
@@ -1070,20 +1223,17 @@ fn closed_terminal_source_matches(
     before: &crate::model::TerminalSession,
     current: &crate::model::TerminalSession,
 ) -> bool {
-    if before == current {
+    if !before.same_terminal(current) {
+        return false;
+    }
+    if before.continuity == current.continuity {
         return true;
     }
-    if !terminal_ended(current) {
-        return false;
-    }
-    if let TerminalContinuity::RelaunchAvailable { recipe, .. } = &current.continuity
-        && recipe != &before.launch
-    {
-        return false;
-    }
-    let mut ended = current.clone();
-    ended.continuity = before.continuity.clone();
-    &ended == before
+    terminal_ended(current)
+        && !matches!(
+            &current.continuity,
+            TerminalContinuity::RelaunchAvailable { recipe, .. } if recipe != &before.launch
+        )
 }
 
 fn closed_chat_source_matches(
@@ -1127,7 +1277,9 @@ fn closed_chat_source_matches(
 // Closing a terminal or chat may publish its ended or downgraded projection
 // before the worker's completion. Allow benign teardown churn for the exact
 // same session identity, but never a different session, launch, replacement
-// conversation, or moved pane.
+// conversation, or moved pane. Any other pane has nothing to stop: where a page
+// is scrolled or which file is open is not a change to what is deleted, and
+// unsaved editors are asked about on their own.
 fn closed_channel_source_matches(before: &CardKind, current: &CardKind) -> bool {
     if before == current {
         return true;
@@ -1139,7 +1291,8 @@ fn closed_channel_source_matches(before: &CardKind, current: &CardKind) -> bool 
         (CardKind::Chat(before), CardKind::Chat(current)) => {
             closed_chat_source_matches(before, current)
         }
-        _ => false,
+        (CardKind::Browser(before), CardKind::Browser(current)) => before.id == current.id,
+        _ => PaneSource::of(before) == PaneSource::of(current),
     }
 }
 
@@ -1571,13 +1724,9 @@ impl Cagents {
                     // from the channel before its validated receipt arrives.
                     // Remember their deleted origin while the exact capture
                     // still names them; they are not ordinary undo history.
-                    self.channel_ui.deleted_cards.extend(
-                        attempt
-                            .panes
-                            .iter()
-                            .filter(|(_, kind, _)| !kind.is_utility())
-                            .map(|(card, _, _)| *card),
-                    );
+                    self.channel_ui
+                        .deleted_cards
+                        .extend(attempt.panes.iter().map(|pane| pane.card));
                     self.delete_closed_channels(vec![id])
                 }
                 Err(error) => {
@@ -3105,6 +3254,9 @@ impl Cagents {
             self.channel_ui.failed.remove(&id);
             // This attempt answers for itself; the last one's report is stale.
             self.resolve_notice(NoticeKey::ChannelDelete(id));
+            if self.refuse_unclosable_channel(id, &cards) {
+                continue;
+            }
             started.push((id, cards, deadline));
         }
         if started.is_empty() {
@@ -3250,6 +3402,9 @@ impl Cagents {
         };
         let blocker = self.channel_deletion_blocker(&cards);
         if blocker.is_none() {
+            if self.refuse_unclosable_channel(id, &cards) {
+                return Task::none();
+            }
             self.cancel_pending_channel_chat_starts(&cards);
         }
         let starting = self.channel_has_starting_session(&cards);
@@ -3273,45 +3428,35 @@ impl Cagents {
         }
     }
 
-    /// Asks the daemon to close the sessions of channel `id`, being deleted,
-    /// and captures what the channel holds so its answer is applied only to
-    /// the channel it closed.
-    fn close_deleted_channel_sessions(&mut self, id: ChannelId) -> Task<Message> {
-        let Some((cards, project)) = self
+    /// What channel `id` holds as its sessions begin to close. A utility pane
+    /// only visits the channel, and can leave it meanwhile.
+    fn capture_channel_close(&self, id: ChannelId) -> Option<ChannelCloseAttempt> {
+        let channel = self
             .durable
             .channels
             .iter()
-            .find(|channel| channel.id == id)
-            .map(|channel| (channel.cards.clone(), channel.project_id))
-        else {
-            self.channel_ui.deleting.remove(&id);
-            return Task::none();
-        };
-        let sessions = self.channel_sessions_to_close(&cards);
-        // Its sessions run on the channel's device, which alone closes them.
-        let endpoint = crate::device::registry().resolve(self.channel_device(id));
-        let operation = uuid::Uuid::new_v4();
-        let panes = self
-            .durable
+            .find(|channel| channel.id == id)?;
+        let members = channel
             .cards
             .iter()
-            .filter(|card| {
-                cards.contains(&card.id)
-                    && card.existence.is_open()
-                    && !self.shared_views.quarantined.contains(&card.id)
-            })
-            .map(|card| {
-                (
-                    card.id,
-                    card.kind.clone(),
-                    self.workspace_model
-                        .views
-                        .iter()
-                        .any(|view| view.panes.iter().any(|pane| pane.id == card.id)),
-                )
+            .copied()
+            .filter(|card| self.is_channel_content(*card))
+            .collect::<Vec<_>>();
+        let panes = self
+            .channel_cards_to_close(&members)
+            .map(|card| CapturedPane {
+                card: card.id,
+                kind: card.kind.clone(),
+                shared: self
+                    .workspace_model
+                    .views
+                    .iter()
+                    .flat_map(|view| &view.panes)
+                    .find(|pane| pane.id == card.id)
+                    .map(|pane| pane.kind.clone()),
             })
             .collect();
-        let inactive = cards
+        let inactive = members
             .iter()
             .copied()
             .filter(|card| {
@@ -3319,17 +3464,46 @@ impl Cagents {
                     .is_none_or(|state| !state.existence.is_open())
             })
             .collect();
-        self.channel_ui.closing.insert(
-            id,
-            ChannelCloseAttempt {
-                operation,
-                registry: self.workspace_model.identity,
-                project,
-                members: cards,
-                inactive,
-                panes,
-            },
-        );
+        Some(ChannelCloseAttempt {
+            operation: uuid::Uuid::new_v4(),
+            registry: self.workspace_model.identity,
+            project: channel.project_id,
+            members,
+            inactive,
+            panes,
+        })
+    }
+
+    /// Ends the deletion of channel `id`, holding `cards`, before anything in
+    /// it stops, if closing its sessions could not end in deleting it: one of
+    /// its panes is also listed elsewhere, or as another session.
+    fn refuse_unclosable_channel(&mut self, id: ChannelId, cards: &[CardId]) -> bool {
+        let refused = self.channel_holds_sessions(cards)
+            && self
+                .capture_channel_close(id)
+                .is_some_and(|attempt| !self.channel_close_targets_current(id, &attempt));
+        if refused {
+            self.fail_channel_deletion(
+                id,
+                "A pane in this channel is also open somewhere else, or is still changing. Nothing was closed. Check the channel's panes, then delete it again.".into(),
+            );
+        }
+        refused
+    }
+
+    /// Asks the daemon to close the sessions of channel `id`, being deleted,
+    /// and captures what the channel holds so its answer is applied only to
+    /// the channel it closed.
+    fn close_deleted_channel_sessions(&mut self, id: ChannelId) -> Task<Message> {
+        let Some(attempt) = self.capture_channel_close(id) else {
+            self.channel_ui.deleting.remove(&id);
+            return Task::none();
+        };
+        let sessions = self.channel_sessions_to_close(&attempt.members);
+        // Its sessions run on the channel's device, which alone closes them.
+        let endpoint = crate::device::registry().resolve(self.channel_device(id));
+        let operation = attempt.operation;
+        self.channel_ui.closing.insert(id, attempt);
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 close_sessions_retiring_agents(endpoint.map_err(|away| away.to_string())?, sessions)
@@ -3368,8 +3542,8 @@ impl Cagents {
         // receipt arrives. Only that exact source removal may shrink the
         // captured membership; additions, moves and replacements still fail.
         let removed = |card: CardId| {
-            attempt.panes.iter().any(|(captured, before, was_shared)| {
-                *captured == card
+            attempt.panes.iter().any(|captured| {
+                captured.card == card
                     && !self.pane_transfer_pending(card)
                     && !self
                         .durable
@@ -3377,8 +3551,9 @@ impl Cagents {
                         .iter()
                         .any(|channel| channel.id != id && channel.cards.contains(&card))
                     && self.card_state(card).is_some_and(|current| {
-                        let retired_locally = !*was_shared && !current.existence.is_open();
-                        let retired_shared = *was_shared
+                        let retired_locally =
+                            captured.shared.is_none() && !current.existence.is_open();
+                        let retired_shared = captured.shared.is_some()
                             && (registry_dropped
                                 || self.workspace_model.views.iter().any(|view| {
                                     view.scope == crate::workspace_model::views::Scope::Channel(id)
@@ -3389,12 +3564,15 @@ impl Cagents {
                                 .views
                                 .iter()
                                 .any(|view| view.panes.iter().any(|pane| pane.id == card));
-                        (retired_shared || retired_locally)
-                            && closed_channel_source_matches(before, &current.kind)
+                        (retired_shared || retired_locally) && captured.still_shows(&current.kind)
                     })
             })
         };
-        let mut current = channel.cards.iter().peekable();
+        let mut current = channel
+            .cards
+            .iter()
+            .filter(|card| self.is_channel_content(**card))
+            .peekable();
         for original in &attempt.members {
             if current.peek().is_some_and(|next| *next == original) {
                 current.next();
@@ -3405,31 +3583,39 @@ impl Cagents {
         if current.next().is_some() {
             return false;
         }
-        attempt.panes.iter().all(|(card, before, was_shared)| {
+        attempt.panes.iter().all(|captured| {
+            let card = captured.card;
             let mut owners = self.workspace_model.views.iter().flat_map(|view| {
                 view.panes
                     .iter()
-                    .filter(move |pane| pane.id == *card)
+                    .filter(move |pane| pane.id == card)
                     .map(move |pane| (&view.scope, pane))
             });
             let shared_current = match (owners.next(), owners.next()) {
-                (None, None) => !was_shared || removed(*card),
+                (None, None) => captured.shared.is_none() || removed(card),
                 (Some((scope, pane)), None) => {
                     *scope == crate::workspace_model::views::Scope::Channel(id)
-                        && closed_channel_source_matches(before, &pane.kind)
+                        && captured.still_shows(&pane.kind)
                 }
                 _ => false,
             };
-            !self.pane_transfer_pending(*card)
+            // The daemon closes the session this window shows, so the registry
+            // must not list the pane as another.
+            let one_source = captured
+                .shared
+                .as_ref()
+                .is_none_or(|shared| PaneSource::of(shared) == PaneSource::of(&captured.kind));
+            one_source
+                && shared_current
+                && !self.pane_transfer_pending(card)
                 && !self
                     .durable
                     .channels
                     .iter()
-                    .any(|channel| channel.id != id && channel.cards.contains(card))
-                && shared_current
+                    .any(|channel| channel.id != id && channel.cards.contains(&card))
                 && self
-                    .card_state(*card)
-                    .is_some_and(|current| closed_channel_source_matches(before, &current.kind))
+                    .card_state(card)
+                    .is_some_and(|current| captured.still_shows(&current.kind))
         })
     }
 
@@ -3915,7 +4101,7 @@ impl Cagents {
             self.channel_ui.emptied.retain(|emptied| emptied.id != id);
         }
         let mut freed_utility = false;
-        let mut kept = super::chat_ui::KeptWork::default();
+        let mut kept = Vec::new();
         for card in channel.cards {
             // A utility pane outlives the channel it was visiting: it leaves
             // with no channel, which every worktree strip shows, and opening
@@ -3973,7 +4159,7 @@ impl Cagents {
                     .card_state(card)
                     .is_some_and(|state| state.existence.is_open())
                 {
-                    kept = kept.max(self.keep_unsent_on_close(card));
+                    kept.push((card, self.keep_unsent_on_close(card)));
                 }
                 self.chat_discard(card);
             }
@@ -3982,7 +4168,7 @@ impl Cagents {
                 state.existence = super::project_ui::removed_existence(removal.reason());
             }
         }
-        self.report_kept_chat_work(kept);
+        self.report_kept_chat_work(&kept);
         if retained_scope.is_some() {
             self.status = Some(TransientNotice::warning(
                 Raised::Background,
@@ -4321,6 +4507,7 @@ impl Cagents {
             .set_channel_selected(self.durable.active_channel.is_some());
         self.sync_failures();
         self.mark_usage_waits();
+        self.mark_stopping();
         self.refresh_attention_projection();
         let window_facts = self.window_facts();
         let registry = self.workspace_model.identity;

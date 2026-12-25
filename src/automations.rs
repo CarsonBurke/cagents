@@ -26,6 +26,10 @@ pub const MAX_PRECHECK_SECONDS: u32 = 300;
 /// What a run's diagnostic starts with that lists what ended with its chat.
 pub const STOPPED_WITH_IT: &str =
     "What its agent had left running in the background stopped with it: ";
+/// What a finished run's diagnostic starts with, before any it has of its own,
+/// while its agent may still have more to say.
+pub const SUBAGENTS_AT_WORK: &str =
+    "Its subagents are still at work, so its agent may have more to say.";
 pub const MISFIRE_GRACE_MS: u64 = 15 * 60 * 1000;
 /// The longest [`Definition::reuse_minutes`]: thirty days.
 pub const MAX_REUSE_MINUTES: u32 = 30 * 24 * 60;
@@ -369,7 +373,7 @@ impl LifecycleCause {
                 "The computer it runs on restarted before the result of its first command was saved. Check what the command did, then enable the automation again."
             }
             Self::RunInterrupted => {
-                "Its last run was cut off, and its agent may still be at work. End its agent, then enable the automation again."
+                "Its last run was cut off. Check what its chat got done, end that chat, then enable the automation again."
             }
             Self::ReleaseBlocked => {
                 "Its last run is over, but its chat is still open. End that chat, then enable the automation again."
@@ -780,6 +784,21 @@ pub struct UnsentAutomation {
     /// The automation it changes and the revision that was read; none for a
     /// new one.
     pub base: Option<(Uuid, u64)>,
+    /// The saved definition the edit began from, which tells an edit made
+    /// elsewhere since from a revision that only turned it on or off. None
+    /// for a new one, where its path can't be saved, in a record from before
+    /// this was kept, and where another version wrote one this can't read:
+    /// what the person wrote is still theirs.
+    #[serde(
+        default,
+        deserialize_with = "readable_definition",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub saved: Option<Box<Definition>>,
+    /// Whether the person was told that saving it replaces an edit made
+    /// elsewhere.
+    #[serde(default)]
+    pub replaces: bool,
     /// The built-in it began as.
     pub builtin: Option<builtin::Reference>,
     pub name: String,
@@ -808,6 +827,13 @@ pub struct UnsentAutomation {
     pub precheck: bool,
     pub shell: String,
     pub timeout: String,
+}
+
+fn readable_definition<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<Definition>>, D::Error> {
+    let saved = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(saved).unwrap_or_default())
 }
 
 /// Whether the automation's agent should appear automatically at its destination.
@@ -1313,7 +1339,7 @@ impl FiringState {
             Self::Failed => "Failed",
             Self::Skipped => "Skipped",
             Self::Cancelled => "Cancelled",
-            Self::Interrupted => "Outcome uncertain",
+            Self::Interrupted => "Outcome unknown",
         }
     }
 }
@@ -1521,6 +1547,31 @@ impl Firing {
     /// automation, accepted with no run, until it can have one.
     pub fn awaits_start(&self) -> bool {
         self.state == FiringState::Accepted && self.run.is_none()
+    }
+
+    /// Whether its run is over while subagents it left at work may still have
+    /// its agent say more: what that said so far isn't what came of the run.
+    pub fn awaits_subagents(&self) -> bool {
+        self.release_pending
+            && self.state == FiringState::Succeeded
+            && self
+                .diagnostic
+                .as_deref()
+                .is_some_and(|diagnostic| diagnostic.starts_with(SUBAGENTS_AT_WORK))
+    }
+
+    /// What there is to say of it, from its diagnostic. A release that doesn't
+    /// know that a run waits for its subagents lets go of the run and leaves
+    /// that it does there.
+    pub fn note(&self) -> Option<&str> {
+        let says = self.diagnostic.as_deref()?;
+        let note = if self.awaits_subagents() {
+            says
+        } else {
+            says.strip_prefix(SUBAGENTS_AT_WORK)
+                .map_or(says, str::trim_start)
+        };
+        (!note.is_empty()).then_some(note)
     }
 
     /// Why this firing waits, where it does for something other than its turn:

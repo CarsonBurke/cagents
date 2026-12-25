@@ -308,6 +308,12 @@ pub enum Action {
         path: PathBuf,
         result: Result<Reply, crate::device_service::Unanswered>,
     },
+    /// The project of an unanswered Recreate at `path` is due to be listed
+    /// again, as `due` arranged.
+    RecreationDue {
+        path: PathBuf,
+        due: uuid::Uuid,
+    },
     ImageLoaded {
         generation: u64,
         result: Result<iced::widget::image::Handle, String>,
@@ -320,7 +326,13 @@ pub enum Action {
         replace: bool,
         source_token: Option<String>,
     },
+    /// Goes on with the switch the banner is about: closes this window for
+    /// the one opened, or connects to the device it asked about.
     FinishSwitch,
+    /// Does so although changes the background service hasn't taken are lost.
+    SwitchAnyway,
+    /// Drops the switch the banner asked about before it connected.
+    StayOnDevice,
     KeepBothWindows,
     SwitchDestinationChecked {
         slot: String,
@@ -336,6 +348,22 @@ pub struct OpenedSwitch {
     pub(super) device: String,
     pub(super) slot: String,
     pub(super) origin: Option<String>,
+}
+
+#[cfg(test)]
+impl OpenedSwitch {
+    /// A window found ready on `device`, and its slot.
+    pub(in crate::app) fn fixture(device: &str) -> (Self, String) {
+        let (_, opened) = Self::target(
+            device,
+            WindowOrigin {
+                name: "primary".into(),
+                takes_place: true,
+            },
+        );
+        let slot = opened.slot.clone();
+        (opened, slot)
+    }
 }
 
 /// The name this window shares with its counterparts on other devices, which

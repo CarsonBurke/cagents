@@ -13,7 +13,7 @@ mod going_back;
 mod history;
 mod unsent;
 
-pub(super) use going_back::settle_unsent;
+pub(super) use going_back::{settle_subagents, settle_unsent};
 pub(crate) use unsent::Unsent as UnsentRun;
 
 pub(super) fn workspace_title(name: &str) -> String {
@@ -26,8 +26,8 @@ pub(super) fn migrate_history(tx: &Transaction<'_>) -> Result<(), String> {
 use crate::automations::LifecycleCause;
 use crate::automations::{
     AccountReason, Automation, Definition, Firing, FiringState, HistoryCursor, HistoryPage,
-    MAX_HISTORY_PAGE, Occurrence, PromptScope, RunAccount, SessionMode, StartProblem, Summary,
-    Visibility, WAITED_FOR_ANSWER, When,
+    MAX_HISTORY_PAGE, Occurrence, PromptScope, RunAccount, SUBAGENTS_AT_WORK, SessionMode,
+    StartProblem, Summary, Visibility, WAITED_FOR_ANSWER, When,
 };
 use crate::host::automations::target::Identity as TargetIdentity;
 
@@ -204,6 +204,92 @@ pub(super) fn close_project(
         }
     }
     Ok(())
+}
+
+/// Ends every run under way for `why`, once what a damaged registry said of
+/// some is lost: which of them already ran can't be told any more. With
+/// `pause`, what started them is lost as well, so each automation waits for
+/// the person to turn it on again, from then on. Each is left as one they can
+/// turn on, edit and remove.
+pub(super) fn end_after_damage(
+    tx: &Transaction<'_>,
+    why: &str,
+    pause: bool,
+    now_ms: u64,
+) -> Result<(), String> {
+    // The state's column has it as JSON.
+    tx.execute(
+        "UPDATE automation_firings SET state = '\"interrupted\"', record = json_set(record,
+             '$.state', 'interrupted', '$.finished_ms', ?1, '$.diagnostic', ?2)
+         WHERE state IN ('\"prechecking\"', '\"accepted\"', '\"running\"', '\"waiting\"')",
+        params![now_ms, why],
+    )
+    .and_then(|_| {
+        tx.execute(
+            "UPDATE automation_firings
+                 SET record = json_set(record, '$.release_pending', json('false'))
+             WHERE json_extract(record, '$.release_pending') = 1",
+            [],
+        )
+    })
+    .map_err(|error| error.to_string())?;
+    let records = tx
+        .prepare("SELECT record FROM automations WHERE deleted_ms IS NULL")
+        .map_err(|error| error.to_string())?
+        .query_map([], |row| row.get::<_, String>(0))
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+        .map_err(|error| error.to_string())?;
+    for record in records {
+        let mut automation: Automation = decode(&record)?;
+        automation.active_firing = None;
+        automation.also_active.clear();
+        // Only the run that did it, which is let go of, could lift it.
+        automation.blocked = None;
+        if let Some(agent) = automation.reuse_agent
+            && !row_exists(tx, "SELECT 1 FROM agents WHERE id=?1", [agent.to_string()])?
+        {
+            automation.reuse_agent = None;
+        }
+        if !row_exists(
+            tx,
+            "SELECT 1 FROM automation_revisions WHERE automation=?1 AND revision=?2",
+            params![automation.id.to_string(), automation.execution_revision],
+        )? {
+            tx.execute(
+                "INSERT INTO automation_revisions(automation,revision,definition,target_identity)
+                 VALUES(?1,?2,?3,?4)",
+                params![
+                    automation.id.to_string(),
+                    automation.execution_revision,
+                    encode(&automation.definition)?,
+                    encode(&TargetIdentity::from(automation.target_identity.clone()))?
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        let paused = pause && automation.enabled;
+        if paused {
+            automation.enabled = false;
+            automation.next = None;
+            automation.updated_ms = now_ms;
+        }
+        write_automation(tx, &automation)?;
+        if paused {
+            automation_merges::disarm(tx, automation.id)?;
+            automation_audit::record(tx, &automation, LifecycleCause::Disabled, None)?;
+        }
+    }
+    Ok(())
+}
+
+fn row_exists(
+    tx: &Transaction<'_>,
+    query: &str,
+    of: impl rusqlite::Params,
+) -> Result<bool, String> {
+    tx.prepare_cached(query)
+        .and_then(|mut statement| statement.exists(of))
+        .map_err(|error| error.to_string())
 }
 
 /// Whether an event in any project starts `automation`, such as one that
@@ -719,6 +805,34 @@ impl Registry {
         });
         tx.commit().map_err(|e| e.to_string())?;
         Ok(matches)
+    }
+
+    /// The conversation a finished run's agent still holds, when `reader` is
+    /// its saved transcript. The agent keeps the proof of the daemon that ran
+    /// it, so a start from the reader has to name this one to take it over.
+    /// Only the process is known to have ended: a prompt still queued goes to
+    /// the resumed one, as for any stopped chat.
+    pub(in crate::host) fn finished_run_source(
+        &self,
+        reader: &crate::chat::Session,
+    ) -> Result<Option<crate::chat::Session>, String> {
+        use crate::agent_execution::{HostedSession, Origin};
+
+        let tx = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let Some(agent) = super::execution::agent_for_session_in(&tx, reader.id)? else {
+            return Ok(None);
+        };
+        let ended = matches!(agent.origin, Origin::Automation { .. })
+            && super::execution::process_ended(&tx, agent.id)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(match agent.session {
+            Some(HostedSession::Chat(bound))
+                if ended && reader.is_saved_history_projection_of(&bound) =>
+            {
+                Some(bound)
+            }
+            _ => None,
+        })
     }
 
     /// A History or notification Open gives the user ownership of the
@@ -1345,6 +1459,11 @@ impl Registry {
         {
             return Err("Automation session changed before its ownership could be released".into());
         }
+        // A run given up with nothing sent, whose chat has ended, couldn't open
+        // it again. No later run goes on in it.
+        let unopened = firing.state == FiringState::Failed
+            && firing.started_ms.is_none()
+            && super::execution::process_ended(&tx, agent.id)?;
         if !automation_chat_detached(&tx, agent.id)? {
             let latest: String = tx
                 .query_row(
@@ -1366,7 +1485,8 @@ impl Registry {
                     .map_err(|error| error.to_string())?;
             }
             let definition = read_definition(&tx, automation.id, firing.revision)?;
-            let fresh = definition.session_mode == SessionMode::Fresh;
+            // Its chat is let go of as a fresh run's is.
+            let fresh = definition.session_mode == SessionMode::Fresh || unopened;
             let fresh_chat = fresh
                 && agent.spec.surface == crate::agent_execution::Surface::Chat
                 && matches!(
@@ -1404,6 +1524,7 @@ impl Registry {
             }
         }
         firing.release_pending = false;
+        subagents_done(&mut firing);
         automation.release(firing.id);
         // Another run beside it may be what blocks the automation.
         let blocks = automation
@@ -1416,7 +1537,7 @@ impl Registry {
             });
         let recovered = !blocks && automation.blocked.take().is_some();
         automation.updated_ms = now_ms;
-        if agent.closed && automation.reuse_agent == Some(agent.id) {
+        if (agent.closed || unopened) && automation.reuse_agent == Some(agent.id) {
             automation.reuse_agent = None;
         }
         write_firing(&tx, &firing)?;
@@ -1438,6 +1559,86 @@ impl Registry {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// Has a finished run say that its subagents are still at work, in place of
+    /// what its agent said so far, and holds its notice back until it is let go
+    /// of or can't be. Whether that is news.
+    pub(crate) fn automation_awaits_subagents(
+        &mut self,
+        firing_id: Uuid,
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut firing = read_firing(&tx, firing_id)?;
+        let mut automation = read_automation(&tx, firing.automation)?;
+        if !automation.holds(firing.id)
+            || !firing.release_pending
+            || firing.state != FiringState::Succeeded
+            || firing.awaits_subagents()
+        {
+            return Ok(false);
+        }
+        firing.diagnostic = Some(match firing.diagnostic.take() {
+            Some(own) => format!("{SUBAGENTS_AT_WORK} {own}"),
+            None => SUBAGENTS_AT_WORK.into(),
+        });
+        automation.updated_ms = now_ms;
+        write_firing(&tx, &firing)?;
+        write_automation(&tx, &automation)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
+    /// Has a run that waited for its subagents show what its agent `said` once
+    /// they were done, and no longer that it waits for them, unless a person has
+    /// its chat by now. Its outcome stays as it was, so its revision does too,
+    /// which receipts are for.
+    pub(crate) fn automation_said_last(
+        &mut self,
+        firing_id: Uuid,
+        said: String,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut firing = read_firing(&tx, firing_id)?;
+        let mut automation = read_automation(&tx, firing.automation)?;
+        let (Some(agent), Some(run)) = (firing.agent, firing.run) else {
+            return Ok(());
+        };
+        if !automation.holds(firing.id)
+            || !firing.awaits_subagents()
+            || automation_chat_detached(&tx, agent)?
+        {
+            return Ok(());
+        }
+        let mut run: crate::agent_execution::Run = decode(
+            &tx.query_row(
+                "SELECT record FROM agent_runs WHERE id=?1",
+                [run.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|error| error.to_string())?,
+        )?;
+        run.result.text = said;
+        run.result.bound();
+        tx.execute(
+            "UPDATE agent_runs SET record=?2 WHERE id=?1",
+            params![run.id.to_string(), encode(&run)?],
+        )
+        .map_err(|error| error.to_string())?;
+        // With the reply, or a release tried again would add it once more.
+        subagents_done(&mut firing);
+        automation.updated_ms = now_ms;
+        write_firing(&tx, &firing)?;
+        write_automation(&tx, &automation)?;
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     /// Has a run whose chat was closed say what of its own was still running
     /// and ended with it, as its agent may have finished only to wait for that.
     pub(crate) fn automation_left_running(
@@ -1452,6 +1653,7 @@ impl Registry {
             .map_err(|error| error.to_string())?;
         let mut firing = read_firing(&tx, firing_id)?;
         let mut automation = read_automation(&tx, firing.automation)?;
+        subagents_done(&mut firing);
         let says = |note: &String| note != SLOT_WAITED;
         // How a run that was stopped or failed ended matters more.
         if !automation.holds(firing.id)
@@ -1485,7 +1687,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        let firing = read_firing(&tx, firing_id)?;
+        let mut firing = read_firing(&tx, firing_id)?;
         let mut automation = read_automation(&tx, firing.automation)?;
         if !automation.holds(firing.id) || !firing.release_pending {
             return Err("Automation no longer owns this cleanup".into());
@@ -1508,7 +1710,8 @@ impl Registry {
             &mut diagnostic,
             crate::agent_execution::MAX_DIAGNOSTIC_BYTES,
         );
-        if automation.blocked.as_ref() == Some(&diagnostic) && !automation.enabled {
+        let awaited = subagents_done(&mut firing);
+        if automation.blocked.as_ref() == Some(&diagnostic) && !automation.enabled && !awaited {
             return Ok(());
         }
         automation.blocked = Some(diagnostic);
@@ -1517,6 +1720,7 @@ impl Registry {
         automation.enabled = false;
         automation.next = None;
         automation.updated_ms = now_ms;
+        write_firing(&tx, &firing)?;
         write_automation(&tx, &automation)?;
         automation_audit::record(
             &tx,
@@ -2056,7 +2260,7 @@ impl Registry {
         let interrupted_owned =
             state == FiringState::Interrupted && interruption_pauses(&tx, &firing)?;
         if interrupted_owned {
-            automation.blocked = Some("Its last run was cut off, and its agent may still be at work. End its agent, then enable the automation again.".into());
+            automation.blocked = Some("Its last run was cut off. Check what its chat got done, end that chat, then enable the automation again.".into());
             automation.enabled = false;
             automation.next = None;
             // Keep the exact firing as the unresolved owner even though its
@@ -2151,9 +2355,9 @@ impl Registry {
             .collect()
     }
 
-    /// The summary saved as `record`, with how the run it tells of stands now
-    /// and why the system paused it.
-    fn listed(&self, record: &str) -> Result<Summary, String> {
+    /// The summary saved as `record`, with how the run it tells of stands now.
+    /// A run held for its account changes without its automation.
+    pub(super) fn summary_now(&self, record: &str) -> Result<Summary, String> {
         let mut summary: Summary = decode(record)?;
         if summary.active_firing.is_some() {
             let automation = read_automation(&self.db, summary.id)?;
@@ -2162,6 +2366,12 @@ impl Registry {
                 summary.last_state = Some(firing.state);
             }
         }
+        Ok(summary)
+    }
+
+    /// As [`summary_now`](Self::summary_now), with why the system paused it.
+    fn listed(&self, record: &str) -> Result<Summary, String> {
+        let mut summary = self.summary_now(record)?;
         if !summary.enabled {
             summary.paused_because = self.why_paused(
                 summary.id,
@@ -2599,6 +2809,21 @@ impl Registry {
             .flatten();
         Ok(HistoryPage { firings, next })
     }
+}
+
+/// Takes back that the subagents of `firing`'s run are still at work, leaving
+/// what else it says. Whether it said so.
+fn subagents_done(firing: &mut Firing) -> bool {
+    let Some(own) = firing
+        .diagnostic
+        .as_deref()
+        .and_then(|diagnostic| diagnostic.strip_prefix(SUBAGENTS_AT_WORK))
+        .map(|own| own.trim_start().to_owned())
+    else {
+        return false;
+    };
+    firing.diagnostic = (!own.is_empty()).then_some(own);
+    true
 }
 
 /// How what the run of a finished `firing` said reads on a line, if it said

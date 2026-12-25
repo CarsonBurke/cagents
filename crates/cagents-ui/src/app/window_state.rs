@@ -106,6 +106,11 @@ pub(crate) struct Bootstrap {
     pub(super) restore_warnings: Vec<cagents_window_store::RestoreWarning>,
     /// How many other devices' saved layouts could not be restored. Advisory.
     pub(super) unread_device_layouts: usize,
+    /// Where this window's database is kept that was damaged, if this start
+    /// replaced it.
+    pub(super) damaged_copy: Option<PathBuf>,
+    /// Whether this window opens on Home because it kept stopping.
+    pub(super) keeps_stopping: bool,
     /// Settings the file holds that this build could not use. Advisory.
     pub(super) settings_problem: Option<settings::FileProblem>,
 }
@@ -243,6 +248,17 @@ pub(super) struct WindowView {
     pub(super) put_away: Vec<CardId>,
 }
 
+/// Has a window open on Home rather than with the panes it showed last. They
+/// all stay in the sidebar.
+pub(super) fn show_home(workspace: &mut WorkspaceState, view: Option<&mut WindowView>) {
+    workspace.active_channel = None;
+    workspace.active_worktree = None;
+    workspace.focused = None;
+    if let Some(view) = view {
+        view.slots.hide();
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct WindowSidebarBinding {
     pub(super) worktree: Option<ActiveWorktreeKey>,
@@ -294,6 +310,8 @@ pub(super) struct SettingsSave {
     pub(super) reset_generation: Option<u64>,
     /// The copy the settings a pending reset replaces are kept in.
     pub(super) kept_copy: Option<PathBuf>,
+    /// Whether a reset leaves which projects chats trust as the file has it.
+    pub(super) keeps_trust: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -340,8 +358,13 @@ impl SettingsSave {
             .reset_generation
             .filter(|generation| *generation > already_saved)
         {
-            settings::reset(&self.path, &self.desired, self.kept_copy.as_deref())
-                .map(|kept| Some(SettingsReset { generation, kept }))
+            settings::reset(
+                &self.path,
+                &self.desired,
+                self.kept_copy.as_deref(),
+                self.keeps_trust,
+            )
+            .map(|kept| Some(SettingsReset { generation, kept }))
         } else {
             let base = lane.as_ref().map_or(&self.base, |saved| &saved.settings);
             let explicit =
@@ -497,8 +520,6 @@ pub(super) struct DirtyRepositoryClose {
     pub(super) card: CardId,
     pub(super) remaining: VecDeque<CardId>,
     pub(super) intent: DirtyCloseIntent,
-    pub(super) focused: DirtyCloseControl,
-    pub(super) restore_card: Option<CardId>,
 }
 
 impl DirtyRepositoryClose {
