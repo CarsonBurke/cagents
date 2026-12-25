@@ -1391,6 +1391,8 @@ impl Cagents {
                 }
                 Task::none()
             }
+            #[cfg(target_os = "macos")]
+            Message::MacOsQuitRequested => self.handle_macos_quit_request(),
             Message::VerifyStartupPanes => self.verify_startup_gate(),
             Message::StartupStateInspected(state) => self.startup_state_inspected(state),
             Message::LateStartupStateInspected(state) => self.late_restore_inspected(*state),
@@ -3160,16 +3162,20 @@ impl Cagents {
             Message::PullRequestReview { card, action } => {
                 self.handle_pull_request_review(card, action)
             }
-            Message::AgentAsked { card, ask, workers } => {
-                self.put_in_agents_chat(card, *ask, &workers)
-            }
+            Message::AgentAsked {
+                card,
+                ask,
+                workers,
+                worktree,
+            } => self.put_in_agents_chat(card, *ask, &workers, worktree),
             Message::LinesAsked {
                 card,
                 focused,
                 quote,
                 target,
                 workers,
-            } => self.put_lines_in_agents_chat(card, focused, quote, *target, &workers),
+                worktree,
+            } => self.put_lines_in_agents_chat(card, focused, quote, *target, &workers, worktree),
             Message::DiffLinesAsked {
                 card,
                 focused,
@@ -3425,6 +3431,7 @@ impl Cagents {
                     exit.closing = None;
                 }
             }),
+            Message::FinishApplicationExit => self.finish_application_exit(),
             Message::SessionSaveHealthChanged(event) => {
                 let chat_close_acks_waiting_for_save = !self.chat_close_acknowledgement_save_ready();
                 if let Some(health) = &mut self.save_health {

@@ -9573,7 +9573,9 @@ fn typing_for_a_lost_pane_does_nothing_to_the_candidates_in_its_place() {
 /// stands. It goes once, when the limit is gone.
 #[test]
 fn a_followup_waits_while_its_account_is_out_of_usage() {
-    for judged in [false, true] {
+    let undated = "You've hit your usage limit.";
+    let dated = "You've hit your usage limit. Try again at Nov 8th, 2026 11:11 AM.";
+    for (judged, error) in [(false, undated), (false, dated), (true, undated)] {
         let (mut app, card, target) = live_app(Some("followup"));
         let handle = chat_runtime(&app, card).handle().unwrap().clone();
         publish(&mut app, target, &handle, |snapshot| {
@@ -9589,11 +9591,11 @@ fn a_followup_waits_while_its_account_is_out_of_usage() {
         publish(&mut app, target, &handle, |snapshot| {
             snapshot.busy = false;
             snapshot.finished_at = chat::now_ms();
-            snapshot.error = Some("You've hit your usage limit.".into());
+            snapshot.error = Some(error.into());
         });
         drop(app.dispatch_queued(target));
         let runtime = chat_runtime(&app, card);
-        assert!(runtime.commands.is_idle(), "nothing is sent");
+        assert!(runtime.commands.is_idle(), "nothing is sent: {error}");
         assert_eq!(runtime.followups.len(), 1);
         assert_eq!(runtime.queue_title(1), "Queued · 1 · waiting for usage");
 
@@ -41680,6 +41682,39 @@ fn a_chat_that_does_not_reconnect_after_an_upgrade_is_still_saved_as_its_view_li
         );
         assert_inert_live_recovery_copy(&f);
     }
+}
+
+/// The service can refuse the unnamed chat before the window reads its name,
+/// as it already knows the name itself. The window's store may still hold the
+/// chat as it was before the update then.
+#[test]
+fn a_chat_refused_before_its_name_is_listed_attaches_once_it_is() {
+    let mut f = live_shared_recovery_fixture_for_identity(None);
+    let target = project_live_shared_recovery(&mut f);
+    answer_start(
+        &mut f.app,
+        target,
+        Err("The background service did not confirm the chat.".into()),
+    );
+    assert!(matches!(
+        f.app.cards.get(&f.card),
+        Some(CardRuntime::Failed(_))
+    ));
+
+    let named = republish_live_shared_recovery(&mut f, |session| {
+        session.launch.session_id = Some(KNOWN_THREAD.into());
+    });
+    assert!(
+        !matches!(f.app.cards.get(&f.card), Some(CardRuntime::Failed(_))),
+        "nobody has to press Retry"
+    );
+    let attempt = f.app.chat_ui.attempt(f.card).expect("the chat attaches");
+    assert_eq!(attempt.session, named);
+    assert_eq!(attempt.intent, chat::Intent::Restore);
+    assert_draft_kept_without_copy(&mut f, &named);
+    f.app.persist();
+    assert_eq!(stored_recovery_chat(&f), CardKind::Chat(named));
+    assert_eq!(f.app.session.as_ref().unwrap().last_error(), None);
 }
 
 #[test]

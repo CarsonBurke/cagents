@@ -128,6 +128,13 @@ impl Registered {
     pub fn conflicts_with(&self, reported: &Identity) -> bool {
         self.email.is_some() && reported.email.is_some() && !self.identity().same_login(reported)
     }
+
+    /// Whether the home reports what this account wasn't added as: another
+    /// login or, for Codex, an API key, where each use is billed.
+    pub fn replaced_by(&self, reported: &Identity) -> bool {
+        self.conflicts_with(reported)
+            || self.provider == Provider::Codex && self.email.is_some() && reported.email.is_none()
+    }
 }
 
 /// How an account's reported login compares with the one it was added with.
@@ -161,6 +168,15 @@ pub enum ArchiveState {
     Duplicate,
     SignOutPending,
     SignedOut,
+}
+
+/// What of the registry decides which accounts work may go to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choosable {
+    /// Each with its login, whose allowance is the one it has.
+    accounts: BTreeMap<Uuid, (Identity, Option<ArchiveState>)>,
+    defaults: BTreeMap<String, String>,
+    project_defaults: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// The whole registry.
@@ -441,6 +457,20 @@ impl Registry {
 
     pub fn registered(&self) -> &[Registered] {
         &self.records.accounts
+    }
+
+    pub fn choosable(&self) -> Choosable {
+        let accounts = self.records.accounts.iter();
+        Choosable {
+            accounts: accounts
+                .map(|account| {
+                    let state = self.archive_state(account.key);
+                    (account.key, (account.identity(), state))
+                })
+                .collect(),
+            defaults: self.defaults.clone(),
+            project_defaults: self.project_defaults.clone(),
+        }
     }
 
     pub fn find(&self, key: Uuid) -> Option<&Registered> {

@@ -284,7 +284,7 @@ fn unused_agent(db: &Connection, accepted: &Accepted) -> Result<Option<Agent>, S
         .then_some(agent))
 }
 
-fn firing_of(db: &Connection, run: RunId) -> Result<Option<Firing>, String> {
+pub(super) fn firing_of(db: &Connection, run: RunId) -> Result<Option<Firing>, String> {
     db.query_row(
         "SELECT record FROM automation_firings WHERE run_id=?1",
         [run.to_string()],

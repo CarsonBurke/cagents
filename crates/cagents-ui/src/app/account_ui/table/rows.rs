@@ -196,13 +196,31 @@ pub(super) fn problem(state: &State, account: &AccountState, now: Millis) -> Opt
         return Some(Problem {
             icon: Icon::Warning,
             text: "Signed out".to_owned(),
-            tip: snapshot.and_then(|snapshot| snapshot.detail.clone()),
+            // A variable cagents was started with may look like the way to go
+            // on without signing in.
+            tip: snapshot
+                .and_then(|snapshot| snapshot.detail.clone())
+                .into_iter()
+                .chain(withheld_key_tip(state, account))
+                .reduce(|said, more| format!("{said}\n{more}")),
             remedy: (!account.account.is_brokered()).then(|| {
                 (
                     "Sign in again",
                     Some(Message::AccountUi(Action::SignIn(id.clone()))),
                 )
             }),
+            busy: false,
+        });
+    }
+    if let Some(snapshot) = snapshot.filter(|snapshot| snapshot.plan_unused()) {
+        return Some(Problem {
+            icon: Icon::Unavailable,
+            text: snapshot.off_plan_label().to_owned(),
+            tip: match snapshot.key_setting.as_deref() {
+                Some(setting) => Some(key_setting_tip(state, account, setting)),
+                None => snapshot.detail.clone(),
+            },
+            remedy: None,
             busy: false,
         });
     }
@@ -280,6 +298,159 @@ pub(super) fn problem(state: &State, account: &AccountState, now: Millis) -> Opt
     }
     None
 }
+
+/// Which setting `account`'s work goes to, or goes elsewhere by, and where it
+/// is set. Only an account that is also signed in to a plan has anything to go
+/// back to: a key may be the only sign-in, chosen as such.
+pub(super) fn key_setting_tip(state: &State, account: &AccountState, setting: &str) -> String {
+    if account::codex_settings::sends_elsewhere(setting) {
+        // The file may be a link to the reader's own, which other accounts
+        // and Codex itself go by too.
+        let file = settings_file(state, account, account::codex_settings::FILE);
+        return format!(
+            "This account's config.toml sets {setting}, so Codex sends its work there. {UNTOLD_PAYER} To use only the account's own sign-in, remove it from {file}. Other accounts may share that file."
+        );
+    }
+    let shell = account
+        .usage()
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.shell_key.as_ref());
+    let file = settings_file(state, account, account::claude_settings::FILE);
+    let own_key = shell.is_some_and(|shell| shell.own_key);
+    if let Some(route) = shell.and_then(|shell| shell.route.as_deref()) {
+        if own_key {
+            return format!(
+                "{route} is set where cagents was started, so Claude sends this account's work to that address with {setting} from {file}. Whoever runs the address bills for it."
+            );
+        }
+        return route_tip(route, setting);
+    }
+    let in_shell = shell.is_some() && !own_key;
+    if !in_shell && account::redirects(setting) {
+        return format!(
+            "This account's settings.json sets {setting}, which changes where Claude sends its requests, or the sign-in it sends with them. {UNTOLD_PAYER} To use only the account's own sign-in, remove it from {file}."
+        );
+    }
+    if in_shell && account.plan().is_some() {
+        format!(
+            "{setting} is set where cagents was started and you approved it in Claude, so Claude uses that instead of the plan you signed in to. To use the plan, start cagents without it."
+        )
+    } else if in_shell {
+        format!("Claude uses {setting} from where cagents was started.")
+    } else if account.plan().is_some() {
+        format!(
+            "This account's settings.json sets {setting}, so Claude uses that instead of the plan you signed in to. To use the plan, remove it from {file}."
+        )
+    } else {
+        format!("Claude uses {setting} from {file}.")
+    }
+}
+
+/// Where the variable `route` has an account's requests go, and who pays for
+/// them there. `setting` is what they are sent with, or `route` itself.
+fn route_tip(route: &str, setting: &str) -> String {
+    if !account::redirects(route) {
+        format!(
+            "{route} is set where cagents was started, so Claude sends this account's work to that cloud provider, which bills it. To use the account's own sign-in, start cagents without it."
+        )
+    } else if setting == route {
+        format!(
+            "{route} is set where cagents was started, so Claude sends this account's work to that address. {UNTOLD_PAYER} Limits shown here are those of the account's own sign-in, which may not be what pays."
+        )
+    } else {
+        format!(
+            "{route} and {setting} are set where cagents was started, so Claude sends this account's work to that address with that credential. Whoever runs the address bills for it."
+        )
+    }
+}
+
+/// The gateway or cloud provider cagents was started with that the chats of
+/// `account`, which the person added, go without, and how to have them use it.
+pub(super) fn left_route_tip(state: &State, account: &AccountState) -> Option<String> {
+    let route = left_route(account)?;
+    let file = settings_file(state, account, account::claude_settings::FILE);
+    Some(format!(
+        "{route} is set where cagents was started, but this account's work goes without it. To have it use {route}, add it to {file} with the key or token that goes with it."
+    ))
+}
+
+fn left_route(account: &AccountState) -> Option<&str> {
+    let shell = account.usage().snapshot.as_ref()?.shell_key.as_ref()?;
+    shell.route.as_deref().filter(|_| shell.added)
+}
+
+/// What of the environment cagents was started with `account`'s chats go
+/// without, or which sign-in they take from it, and more on it.
+pub(super) fn from_shell(state: &State, account: &AccountState) -> Option<(String, String)> {
+    if let Some(tip) = left_route_tip(state, account) {
+        let route = left_route(account)?;
+        return Some((format!("{route} from your shell isn't used here"), tip));
+    }
+    let shell = account.usage().snapshot.as_ref()?.shell_key.as_ref()?;
+    let withheld = withheld_key_tip(state, account);
+    if let Some(name) = &shell.sign_in {
+        let used = format!(
+            "{name} is set where cagents was started, so Claude uses that sign-in instead of one stored for this account. To use the stored one, start cagents without it."
+        );
+        let tip = [Some(used), withheld].into_iter().flatten();
+        return Some((
+            format!("{name} from your shell is used here"),
+            tip.collect::<Vec<_>>().join("\n"),
+        ));
+    }
+    let tip = withheld?;
+    let caption = match shell.withheld.as_slice() {
+        [only] => format!("{only} from your shell isn't used here"),
+        _ => "Keys from your shell aren't used here".to_owned(),
+    };
+    Some((caption, tip))
+}
+
+/// The file `name` in `account`'s home, as the reader would look for it.
+fn settings_file(state: &State, account: &AccountState, name: &str) -> String {
+    match account.account.resolved_home() {
+        Some(home) => state
+            .display_home_path(&home.join(name).to_string_lossy())
+            .into_owned(),
+        None => format!("its {name}"),
+    }
+}
+
+/// Which credentials cagents was started with that `account`'s chats go
+/// without, and how to have them use one after all.
+pub(super) fn withheld_key_tip(state: &State, account: &AccountState) -> Option<String> {
+    let shell = account.usage().snapshot.as_ref()?.shell_key.as_ref()?;
+    let (names, them) = match shell.withheld.as_slice() {
+        [] => return None,
+        [only] => (format!("{only} is"), "it"),
+        [first @ .., last] => (format!("{} and {last} are", first.join(", ")), "them"),
+    };
+    let file = settings_file(state, account, account::claude_settings::FILE);
+    if shell.own_key {
+        // Claude's record of approved keys changes nothing there.
+        return Some(format!(
+            "{names} set where cagents was started, but new chats go without {them} and use the sign-in that {file} sets."
+        ));
+    }
+    let approve = if shell.approval_unread {
+        " cagents couldn't read whether you approved the key in Claude."
+    } else {
+        ""
+    };
+    // Approving the key brings back none of the others.
+    let or_approve = if !shell.approval_unread && shell.withheld == ["ANTHROPIC_API_KEY"] {
+        ", or run claude in a terminal and approve the key there"
+    } else {
+        ""
+    };
+    Some(format!(
+        "{names} set where cagents was started, but new chats go without {them} and use this account's own sign-in.{approve} To use {them}, add {them} to {file}{or_approve}."
+    ))
+}
+
+/// What follows for an account whose requests go elsewhere.
+const UNTOLD_PAYER: &str = "cagents can't tell who pays for that, so it starts work here only when you choose this account or no plan has room.";
 
 /// A [`Problem`] in the room of an account's figures.
 pub(super) fn problem_cell<'a>(problem: Problem) -> Element<'a, Message> {
@@ -752,6 +923,25 @@ pub(super) fn row<'a>(
             .align_y(Alignment::Center)
             .into(),
         ));
+    }
+    // Its login may still pay, so its figures stay.
+    if let Some((snapshot, setting)) = snapshot
+        .filter(|snapshot| snapshot.payer_unknown())
+        .and_then(|snapshot| Some((snapshot, snapshot.key_setting.as_deref()?)))
+    {
+        lines.push(beneath(crate::interaction::tooltip(
+            design::caption(snapshot.off_plan_label())
+                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+            key_setting_tip(state, account, setting),
+        )));
+    }
+    if let Some((caption, tip)) = from_shell(state, account) {
+        lines.push(beneath(crate::interaction::tooltip(
+            design::caption(caption)
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                .width(Length::Fill),
+            tip,
+        )));
     }
     lines.extend(failed_check);
     if let Some(resets) = app.usage_reset_controls(account) {

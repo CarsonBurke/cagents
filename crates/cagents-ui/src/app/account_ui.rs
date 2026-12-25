@@ -1050,6 +1050,11 @@ impl State {
             .filter(|other| other.id != account.id && !other.account.is_brokered())
     }
 
+    /// Whether new work of `provider` goes to whichever account has room.
+    pub(super) fn chooses_automatically(&self, provider: Provider) -> bool {
+        self.registry.automatic(provider)
+    }
+
     /// Whether `provider` is in use, rather than turned off in the settings.
     pub(super) fn uses(&self, provider: Provider) -> bool {
         !self.turned_off.contains(&provider)
@@ -1190,13 +1195,16 @@ impl State {
     }
 
     /// Whether `account` can take no work for want of a sign-in, rather than
-    /// of usage.
+    /// of usage. One whose home was never created has none, and no reading
+    /// that says so.
     fn signed_out(&self, account: &AccountState, now: Millis) -> bool {
-        self.routing_blocked(&account.account, now)
-            && account
-                .probe
-                .snapshot()
-                .is_some_and(|snapshot| snapshot.status != UsageStatus::Limited)
+        match account.probe.snapshot() {
+            Some(snapshot) => {
+                snapshot.status != UsageStatus::Limited
+                    && self.routing_blocked(&account.account, now)
+            }
+            None => account.usage().absent_since.is_some(),
+        }
     }
 
     /// The account `provider` starts new work on outside a project at
@@ -1204,7 +1212,62 @@ impl State {
     /// moves to.
     fn new_work_account(&self, provider: Provider, now: Millis) -> Account {
         let chosen = self.chosen_account(provider);
-        self.automatic_alternate(&chosen, now).unwrap_or(chosen)
+        let missing = self
+            .account(&chosen.id())
+            .is_some_and(|account| self.signed_out(account, now));
+        let out = missing || self.routing_blocked(&chosen, now);
+        let gives_way = self.registry.automatic(provider)
+            && self
+                .account(&chosen.id())
+                .and_then(|account| account.usage().snapshot.as_ref())
+                .is_some_and(account::routing::only_when_chosen);
+        if !out && !gives_way {
+            return chosen;
+        }
+        self.available_alternate(&chosen, None, None, now)
+            .or_else(|| {
+                // With no plan left, new work starts where it may be billed,
+                // but tries one that may have room first.
+                let billed = if out {
+                    let other = self
+                        .alternate_accounts(&chosen, None)
+                        .find(|other| self.usage_available_for_routing(other, now))
+                        .or_else(|| {
+                            // A reset brings back a spent login, not a missing one.
+                            self.alternate_accounts(&chosen, None)
+                                .filter(|_| missing)
+                                .find(|other| self.can_be_billed(other))
+                        })?;
+                    other.account.clone()
+                } else {
+                    chosen.clone()
+                };
+                let plan = self.alternate_accounts(&chosen, None).find(|other| {
+                    let read = other.usage().snapshot.as_ref();
+                    // Nothing can start on one that was never set up.
+                    other.usage().present
+                        && self.login_conflict(other).is_none()
+                        && account::routing::may_have_room(&other.account, read, None, None, now)
+                });
+                Some(plan.map_or(billed, |plan| plan.account.clone()))
+            })
+            .unwrap_or(chosen)
+    }
+
+    /// Whether `candidate` was set up to run where each use may be billed, and
+    /// can do so.
+    fn can_be_billed(&self, candidate: &AccountState) -> bool {
+        let usage = candidate.usage();
+        usage.present
+            && self.login_conflict(candidate).is_none()
+            && usage.snapshot.as_ref().is_some_and(|snapshot| {
+                account::routing::can_be_billed(
+                    &self.registry,
+                    &candidate.account,
+                    snapshot,
+                    usage.identity.as_ref(),
+                )
+            })
     }
 
     /// The account chosen for `provider`'s new work outside a project,
@@ -1218,6 +1281,7 @@ impl State {
     /// The account automatic switching moves to from `current` at `now`,
     /// once `current` reports exhaustion. Alternatives need current
     /// successful quota evidence and a nonconflicting identity.
+    #[cfg(test)]
     fn automatic_alternate(&self, current: &Account, now: Millis) -> Option<Account> {
         self.routing_blocked(current, now)
             .then(|| self.available_alternate(current, None, None, now))
@@ -1311,7 +1375,7 @@ impl State {
             default.is_none()
                 && self.alternate_accounts(account, None).any(|alternate| {
                     self.account_offers(provider, &alternate.id, model, now) == Some(true)
-                        && self.usage_available_for_routing(alternate, now)
+                        && self.takes_routed_work(alternate, now)
                 })
         };
         (lacks(first) && !leaves()).then(|| first.clone())
@@ -1321,7 +1385,7 @@ impl State {
     /// list leaves out `model`.
     fn passed_over_for_model(&self, current: &Account, model: &str, now: Millis) -> bool {
         self.alternate_accounts(current, None).any(|alternate| {
-            self.usage_available_for_routing(alternate, now)
+            self.takes_routed_work(alternate, now)
                 && self.account_offers(current.provider, &alternate.id, model, now) == Some(false)
         })
     }
@@ -1369,6 +1433,16 @@ impl State {
                 .is_some_and(|snapshot| account::routing::available(snapshot, now))
     }
 
+    /// Whether work goes to `candidate` without the person choosing it.
+    fn takes_routed_work(&self, candidate: &AccountState, now: Millis) -> bool {
+        self.usage_available_for_routing(candidate, now)
+            && !candidate
+                .usage()
+                .snapshot
+                .as_ref()
+                .is_some_and(account::routing::only_when_chosen)
+    }
+
     /// The account work on `current` goes to: the one the background service
     /// would start a chat on, by the same ranking and what each account has
     /// left. It also counts the work running on each and how fast each one's
@@ -1382,7 +1456,7 @@ impl State {
     ) -> Option<Account> {
         let candidates: Vec<_> = self
             .alternates_offering(current, only, model, now)
-            .filter(|candidate| self.usage_available_for_routing(candidate, now))
+            .filter(|candidate| self.takes_routed_work(candidate, now))
             .collect();
         // Drawing a view asks this too, so one account isn't ranked.
         if let [only] = candidates.as_slice() {
@@ -3149,7 +3223,9 @@ fn chip_with_window(
             tooltip: RichTip::new(format!("{name} is signed out. Sign in to see its usage.")),
         },
         UsageStatus::Unavailable => Chip {
-            text: if account.usage().identity.is_some() {
+            text: if snapshot.plan_unused() || snapshot.payer_unknown() {
+                snapshot.off_plan_label().into()
+            } else if account.usage().identity.is_some() {
                 "No usage reported".into()
             } else {
                 "Unavailable".into()
@@ -4018,12 +4094,17 @@ impl ProviderChoices {
             if listed && account.usage().present {
                 choices.present += 1;
             }
-            let mut detail = Vec::new();
-            if let Some(plan) = account.plan() {
-                detail.push(plan);
-            }
             let window = account.headline(state.now_ms);
             let snapshot = account.usage().snapshot.as_ref();
+            let off_plan = snapshot.filter(|snapshot| snapshot.plan_unused());
+            let mut detail = Vec::new();
+            if let Some(plan) = account.plan().filter(|_| off_plan.is_none()) {
+                detail.push(plan);
+            }
+            // Its login may still pay, so its figures stay.
+            if let Some(snapshot) = snapshot.filter(|snapshot| snapshot.payer_unknown()) {
+                detail.push(snapshot.off_plan_label().into());
+            }
             let limited =
                 snapshot.is_some_and(|snapshot| snapshot.limited_beyond(window, state.now_ms));
             let out = snapshot
@@ -4052,7 +4133,7 @@ impl ProviderChoices {
                 (Some(snapshot), None) if snapshot.status == UsageStatus::NeedsLogin => {
                     detail.push("Signed out".into())
                 }
-                _ => {}
+                _ => detail.extend(off_plan.map(|snapshot| snapshot.off_plan_label().to_owned())),
             }
             // An old figure says its age, as the status bar's list does.
             detail.extend(

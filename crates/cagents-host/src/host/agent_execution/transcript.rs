@@ -174,12 +174,12 @@ pub(super) fn turn(
 
 /// Whether `chat`'s conversation certainly has the prompt of the turn that the
 /// run key `key` names, as its provider saved it. An error where that can't be
-/// read, and false where nothing there tells.
+/// read, and `None` where this provider's never tells.
 pub(super) fn has_prompt(
     host: &SharedHost,
     chat: &chat::Session,
     key: &str,
-) -> Result<bool, String> {
+) -> Result<Option<bool>, String> {
     source(host, chat.id, false, Some(&chat.launch))?.has_prompt(key)
 }
 
@@ -1148,18 +1148,18 @@ impl Source {
     }
 
     /// See [`has_prompt`].
-    fn has_prompt(&self, key: &str) -> Result<bool, String> {
+    fn has_prompt(&self, key: &str) -> Result<Option<bool>, String> {
         if let Some(prompt) = key.strip_prefix("claude:") {
-            Ok(ResumePoint::of_turn(&self.launch, prompt)
-                .and_then(|point| point.is_saved(&self.launch))
-                .unwrap_or(false))
+            let saved = ResumePoint::of_turn(&self.launch, prompt)
+                .and_then(|point| point.is_saved(&self.launch));
+            Ok(Some(saved.unwrap_or(false)))
         } else if let Some(message) = key.strip_prefix("codex:") {
             Rollout::open(&self.path()?)?
                 .after_message(message)
-                .map(|after| after.is_some())
+                .map(|after| Some(after.is_some()))
                 .map_err(|error| error.to_string())
         } else {
-            Ok(false)
+            Ok(None)
         }
     }
 
@@ -1877,8 +1877,9 @@ mod tests {
         let turn = |key: &str| source.turn(key).unwrap().map(|turn| turn.did.text);
         assert_eq!(turn("codex:second").as_deref(), Some("Half.\n\nMore."));
         assert_eq!(turn("codex:never-saved"), None);
-        assert_eq!(source.has_prompt("codex:second"), Ok(true));
-        assert_eq!(source.has_prompt("codex:never-saved"), Ok(false));
+        assert_eq!(source.has_prompt("codex:second"), Ok(Some(true)));
+        assert_eq!(source.has_prompt("codex:never-saved"), Ok(Some(false)));
+        assert_eq!(source.has_prompt("codex-request:cagents-3"), Ok(None));
         // As an older version named it.
         assert_eq!(turn("codex-request:cagents-3"), None);
     }

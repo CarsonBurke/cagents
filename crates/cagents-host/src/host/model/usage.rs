@@ -1,8 +1,9 @@
-//! The conversations cagents ran, for the counts of what they used.
-#[cfg(test)]
+//! The conversations cagents ran, for the counts of what they used, and where
+//! they may have run.
 use super::Registry;
 use crate::agent::Provider;
 use rusqlite::Connection;
+use std::{collections::BTreeSet, path::PathBuf};
 
 /// A provider's conversation that a chat, open or closed, ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,8 +56,34 @@ pub(super) fn conversations_ran(db: &Connection) -> Result<Vec<Ran>, String> {
         .collect())
 }
 
-#[cfg(test)]
 impl Registry {
+    /// Every directory a Claude chat may have run in, a project's as its key.
+    /// An agent's is kept with it. A chat the person started leaves nothing
+    /// once it is closed, so all their projects and checkouts are among them.
+    pub(in crate::host) fn claude_directories(&self) -> Result<BTreeSet<PathBuf>, String> {
+        self.db
+            .prepare(
+                "SELECT repository FROM projects
+                 UNION SELECT repository FROM closed_projects
+                 UNION SELECT checkout FROM channels WHERE checkout IS NOT NULL
+                 UNION SELECT worktree FROM view_scopes WHERE worktree IS NOT NULL
+                 UNION SELECT descriptor ->> '$.launch.recipe.working_directory'
+                     FROM panes WHERE kind = 'chat' AND provider = 'Claude'
+                 UNION SELECT record ->> '$.spec.target.directory' FROM agents
+                     WHERE record ->> '$.spec.provider' = 'Claude'
+                 UNION SELECT record ->> '$.spec.target.repository' FROM agents
+                     WHERE record ->> '$.spec.provider' = 'Claude'",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get::<_, Option<String>>(0))?
+                    .filter_map(|row| row.map(|path| path.map(PathBuf::from)).transpose())
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(test)]
     pub(in crate::host) fn conversations_ran(&self) -> Result<Vec<Ran>, String> {
         conversations_ran(&self.db)
     }

@@ -165,7 +165,7 @@ fn a_run_by_hand_held_at_its_limit_ends_once_its_automation_is_paused() {
     assert!(registry.held_run_may_go_on(run).unwrap());
     stopped_switch(&mut registry, claim.firing.automation, false);
     assert!(!registry.held_run_may_go_on(run).unwrap());
-    assert!(registry.give_up_held_run(run, 450).unwrap());
+    assert!(registry.give_up_held_run(run, None, 450).unwrap());
     let ended = registry.agent_run(run).unwrap();
     assert_eq!(ended.state, crate::agent_execution::State::Failed);
     assert_eq!(ended.result.text, "Half of it");

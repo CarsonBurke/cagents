@@ -18,7 +18,7 @@ mod publish;
 pub(super) mod trust;
 use publish::*;
 pub(super) use publish::{LaunchFence, StartExecutionError};
-pub(in crate::host) use trust::{mode_within_limits, off_notice};
+pub(in crate::host) use trust::{mode_within_limits, off_notice, settle_payers};
 mod account_recovery;
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use account_recovery::BEFORE_RETAINED_UPGRADE_CONFIRMATION;

@@ -131,12 +131,49 @@ pub(in crate::host) struct LimitWait {
     pub mode_chosen: bool,
     /// The agent's run that goes on with it.
     pub run: Option<RunId>,
+    /// Whether its project chose that account, while the account was last
+    /// listed. Removing the account clears that choice, and work held to it
+    /// goes to no other by itself. An older daemon didn't save this.
+    #[serde(default)]
+    pub project_chose: bool,
     /// None until a look found no account with room. Until then the
     /// conversation is about to go on, and nobody is told that it waits.
     pub waits_for: Option<WaitsFor>,
     /// Set for an automation's run, which waits as long as it takes.
     #[serde(default)]
     pub automation: Option<AutomationWait>,
+    /// What it is still to be told of its last move. An older daemon ignores
+    /// this, and asks it to go on without.
+    #[serde(default)]
+    pub unsaid: Option<Unsaid>,
+}
+
+/// What the prompt says of where a conversation went on and why, until it is
+/// sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::host) struct Unsaid {
+    /// The account it moved to. Under any other, the prompt isn't true.
+    pub account: AccountId,
+    pub moved: Moved,
+    /// What it is asked, for the reason it moved.
+    pub why: String,
+    /// How many commands in the background the move ended.
+    pub ended: usize,
+}
+
+/// A move, as its reader is told of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::host) struct Moved {
+    /// The reader's names for the account it moved to and the one it left.
+    pub to: Option<String>,
+    pub from: Option<String>,
+    /// Why it left that one.
+    pub left: Cause,
+    /// When that one is back, where that is known.
+    pub back_ms: Option<u64>,
+    /// Whether it left that one because the person archived it.
+    #[serde(default)]
+    pub archived: bool,
 }
 
 /// What an automation's run waits for, which can be more than usage.
@@ -145,6 +182,10 @@ pub(in crate::host) struct AutomationWait {
     pub cause: Cause,
     /// When a provider without capacity, or out of reach, is asked again.
     pub again_ms: Option<u64>,
+    /// Whether each use of its account might be billed when the run went
+    /// there. `None` where nothing said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billed: Option<bool>,
 }
 
 impl LimitWait {
@@ -168,9 +209,24 @@ impl LimitWait {
             kept,
             mode_chosen: false,
             run,
+            project_chose: false,
             waits_for: None,
             automation: None,
+            unsaid: None,
         }
+    }
+
+    /// What it is still to be told of its move to `account`, if it just moved
+    /// there.
+    pub(in crate::host) fn unsaid_on(&self, account: Option<&AccountId>) -> Option<&Unsaid> {
+        self.unsaid
+            .as_ref()
+            .filter(|unsaid| Some(&unsaid.account) == account)
+    }
+
+    /// Whether it is to go on and no window says that it will.
+    pub(in crate::host) fn unannounced(&self) -> bool {
+        self.phase == WaitPhase::Waiting && self.waits_for.is_none() && self.automation.is_none()
     }
 
     /// Whether usage is what it waits for.

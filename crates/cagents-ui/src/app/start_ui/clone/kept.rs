@@ -28,6 +28,26 @@ impl Cagents {
         })
     }
 
+    pub(in crate::app) fn hash_kept_clone(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let Some(form) = self.start_ui.clone.as_ref() else {
+            false.hash(state);
+            return;
+        };
+        let Some(parent) = form.parent.to_str() else {
+            false.hash(state);
+            return;
+        };
+        true.hash(state);
+        let address = if form.held_secret {
+            ""
+        } else {
+            form.address.0.as_str()
+        };
+        address.hash(state);
+        parent.hash(state);
+    }
+
     pub(in crate::app) fn reopen_clone(&mut self, kept: KeptClone) {
         // The folder it offers, and the picker, are this computer's.
         if crate::device::is_remote() || kept.parent.as_os_str().is_empty() {

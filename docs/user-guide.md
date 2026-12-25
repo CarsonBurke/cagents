@@ -108,6 +108,10 @@ The answers belong to the computer the chats run on. In a window that works with
 - cagents trusts a folder along with a project only if Git's own files confirm that it belongs to the project. They don't for the main folder of a submodule, or of a repository made with `--separate-git-dir`, that you added as a project of its own, nor for a worktree while Git's record of it can't be read. A chat there starts untrusted and says so if anything is off. If you turned the setting off, it asks first, and your answer is for that folder only.
 - Chats started from your phone, by an automation or on a linked computer can't ask. They follow the settings of the computer they run on, and say what is off if the project isn't trusted.
 
+#### A project's key or gateway
+
+A project's Claude Code settings can bring an API key, a gateway or a cloud provider. A chat on an account that has a sign-in of its own doesn't use it, whether you trust the project or not. The chat says what was left out and from which file. **Use it in this project** has every later chat and automation in the project use it, and this chat from its next start. The projects you already had when cagents was updated to do this go on with theirs, and their chats say so. See [who pays](account-configuration.md#a-key-or-gateway-in-a-projects-settings).
+
 #### Turn a project off
 
 Choosing **Don't trust**, or turning a project off under **Settings → Projects → Trust**, leaves out what the project brings from every chat there, whoever starts it. It applies the next time a chat is started or resumed; one that is running goes on as it is. Your answer in the agent's own record isn't changed, and terminals go by that one.
@@ -2663,9 +2667,23 @@ The helper stays ready for two minutes, using about 900 MB of memory, and then e
 
 A Claude or Codex account you added uses its own sign-in, whatever API keys or
 tokens your shell sets: cagents removes those variables from its chats, terminals,
-sign-ins and checks. The agent's own login (shown as, for example, **Codex's own
-login**) keeps your environment, as the agent's CLI does; choose it to work with
-an API key. cagents never keeps or shows a credential's value.
+sign-ins and checks. A gateway or cloud provider your shell sets isn't used on a
+Claude account you added either. The agent's own login (shown as, for example,
+**Codex's own login**) keeps your environment, as the agent's CLI does. The
+exception is a key or token in your shell beside a sign-in on Claude Code's own
+login: new chats there use the sign-in, unless you approved the key in Claude, or your
+shell or the login's `settings.json` sets a gateway or cloud provider it may be for.
+`CLAUDE_CODE_OAUTH_TOKEN` stays in use, as it draws on a plan. The account's row says
+what isn't used or who pays, and
+[The provider's own login](account-configuration.md#the-providers-own-login) has the
+details. cagents never keeps or shows a credential's value.
+
+An account whose own `settings.json` sets a key says **Uses an API key** in place of its
+limits. **Automatic** starts new work on a plan with room first, and on the agent's
+own login where no plan has any, also if that may bill each use. If that login, or the
+account you made the default, was never set up or is signed out, an account with a key
+takes the work; if it has only used up its limits, the work waits for the reset. It
+never moves work under way to one unless you chose it.
 
 A Claude account you add starts with a copy of your settings without the
 credentials in them, and without a gateway address, its headers or a required

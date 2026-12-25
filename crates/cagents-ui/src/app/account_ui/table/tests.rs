@@ -2103,6 +2103,244 @@ fn a_row_without_figures_says_why_and_offers_the_remedy() {
     );
 }
 
+/// An account that runs on a key says so where its figures would be, and
+/// where to change that if it has a plan to go back to.
+#[test]
+fn a_row_on_a_key_names_the_setting_and_its_file() {
+    let state = State::default();
+    let now = 1_000;
+    let mut account = account_with(Provider::Claude, 1, Some((0.4, 500)));
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.plan = Some("max".into());
+    snapshot.charge_to_setting("ANTHROPIC_API_KEY");
+    let on_key = problem(&state, &account, now).unwrap();
+    assert_eq!(on_key.text, "Uses an API key");
+    assert_eq!(
+        on_key.tip.as_deref().unwrap(),
+        "This account's settings.json sets ANTHROPIC_API_KEY, so Claude uses that instead of the plan you signed in to. To use the plan, remove it from /accounts/1/settings.json."
+    );
+    assert!(on_key.remedy.is_none() && !on_key.busy);
+
+    // The only sign-in isn't called a mistake.
+    let mut account = account_with(Provider::Claude, 1, Some((0.4, 500)));
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.charge_to_setting("apiKeyHelper");
+    let on_key = problem(&state, &account, now).unwrap();
+    assert_eq!(on_key.text, "Uses an API key");
+    assert_eq!(
+        on_key.tip.unwrap(),
+        "Claude uses apiKeyHelper from /accounts/1/settings.json."
+    );
+
+    // One cagents was started with isn't blamed on the file.
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.charge_to_setting("ANTHROPIC_API_KEY");
+    snapshot.shell_key = Some(Default::default());
+    assert_eq!(
+        problem(&state, &account, now).unwrap().tip.as_deref(),
+        Some("Claude uses ANTHROPIC_API_KEY from where cagents was started.")
+    );
+
+    // The account's own key beside one of the shell's is still its own, also
+    // where it goes to the shell's address.
+    let own_key = |account: &mut AccountState, route: Option<&str>| {
+        let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+        snapshot.shell_key = Some(account::ShellKey {
+            route: route.map(str::to_owned),
+            own_key: true,
+            ..Default::default()
+        });
+        problem(&state, account, now).unwrap().tip.unwrap()
+    };
+    let tip = own_key(&mut account, None);
+    assert_eq!(
+        tip,
+        "Claude uses ANTHROPIC_API_KEY from /accounts/1/settings.json."
+    );
+    let tip = own_key(&mut account, Some("ANTHROPIC_BASE_URL"));
+    assert!(
+        tip.contains("with ANTHROPIC_API_KEY from /accounts/1/settings.json"),
+        "{tip}"
+    );
+
+    // A route is named with what goes to it.
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.shell_key.as_mut().unwrap().own_key = false;
+    let routed = problem(&state, &account, now).unwrap();
+    assert_eq!(routed.text, "Uses another address");
+    let tip = routed.tip.unwrap();
+    assert!(
+        tip.starts_with("ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY are set where cagents"),
+        "{tip}"
+    );
+    let cloud = "CLAUDE_CODE_USE_BEDROCK";
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.charge_to_setting(cloud);
+    snapshot.shell_key = Some(account::ShellKey {
+        route: Some(cloud.into()),
+        ..Default::default()
+    });
+    let routed = problem(&state, &account, now).unwrap();
+    assert_eq!(routed.text, "Uses a cloud provider");
+    assert!(routed.tip.unwrap().contains("which bills it"));
+}
+
+/// An address from the environment leaves the figures of the login there, and
+/// the row says that they may not be what its chats use.
+#[test]
+fn an_address_from_the_environment_is_told_beside_the_figures() {
+    let state = State::default();
+    let mut account = account_with(Provider::Claude, 1, Some((0.4, 500)));
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.key_setting = Some("ANTHROPIC_BASE_URL".into());
+    snapshot.shell_key = Some(account::ShellKey {
+        route: Some("ANTHROPIC_BASE_URL".into()),
+        ..Default::default()
+    });
+    assert!(snapshot.payer_unknown());
+    assert!(
+        problem(&state, &account, 1_000).is_none(),
+        "keeps its figures"
+    );
+    let tip = key_setting_tip(&state, &account, "ANTHROPIC_BASE_URL");
+    assert!(tip.contains("set where cagents was started"), "{tip}");
+    assert!(tip.contains("may not be what pays"), "{tip}");
+    assert!(!tip.contains("settings.json"), "{tip}");
+}
+
+/// An added account keeps its own sign-in and its figures. Its row says which
+/// gateway from the environment isn't used there, and how to use it.
+#[test]
+fn a_row_says_that_an_added_account_goes_without_the_shells_gateway() {
+    let state = State::default();
+    let mut account = account_with(Provider::Claude, 1, Some((0.4, 500)));
+    assert_eq!(from_shell(&state, &account), None);
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.shell_key = Some(account::ShellKey {
+        route: Some("ANTHROPIC_BASE_URL".into()),
+        added: true,
+        ..Default::default()
+    });
+    assert!(problem(&state, &account, 1_000).is_none());
+    let (caption, tip) = from_shell(&state, &account).unwrap();
+    assert_eq!(
+        caption,
+        "ANTHROPIC_BASE_URL from your shell isn't used here"
+    );
+    assert!(tip.contains("goes without it"), "{tip}");
+    assert!(tip.contains("/accounts/1/settings.json"), "{tip}");
+}
+
+/// A plan that chats use in place of an inherited key keeps its figures, and
+/// its row says which variables were held back.
+#[test]
+fn a_row_names_the_variables_its_chats_go_without() {
+    let state = State::default();
+    let mut account = account_with(Provider::Claude, 1, Some((0.4, 500)));
+    assert_eq!(withheld_key_tip(&state, &account), None);
+    let mut tip = |withheld: &[&str], approval_unread| {
+        account
+            .usage_for_test()
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .shell_key = Some(account::ShellKey {
+            withheld: withheld.iter().map(|&name| name.to_owned()).collect(),
+            approval_unread,
+            ..Default::default()
+        });
+        assert!(problem(&state, &account, 1_000).is_none());
+        withheld_key_tip(&state, &account).unwrap()
+    };
+    assert_eq!(
+        tip(&["ANTHROPIC_API_KEY"], false),
+        "ANTHROPIC_API_KEY is set where cagents was started, but new chats go without it and use this account's own sign-in. To use it, add it to /accounts/1/settings.json, or run claude in a terminal and approve the key there."
+    );
+    assert_eq!(
+        tip(&["ANTHROPIC_API_KEY"], true),
+        "ANTHROPIC_API_KEY is set where cagents was started, but new chats go without it and use this account's own sign-in. cagents couldn't read whether you approved the key in Claude. To use it, add it to /accounts/1/settings.json."
+    );
+    assert_eq!(
+        tip(&["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"], false),
+        "ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN are set where cagents was started, but new chats go without them and use this account's own sign-in. To use them, add them to /accounts/1/settings.json."
+    );
+    // Beside a key of the account's own, approving one changes nothing.
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.shell_key = Some(account::ShellKey {
+        withheld: vec!["ANTHROPIC_API_KEY".into()],
+        own_key: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        withheld_key_tip(&state, &account).unwrap(),
+        "ANTHROPIC_API_KEY is set where cagents was started, but new chats go without it and use the sign-in that /accounts/1/settings.json sets."
+    );
+}
+
+/// A plan's own token from the environment isn't held back, and the row says
+/// that it is used.
+#[test]
+fn a_row_names_the_shells_sign_in() {
+    let state = State::default();
+    let mut account = account_with(Provider::Claude, 1, Some((0.4, 500)));
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.shell_key = Some(account::ShellKey {
+        sign_in: Some("FAKE_SIGN_IN".into()),
+        withheld: vec!["ANTHROPIC_API_KEY".into()],
+        ..Default::default()
+    });
+    assert!(problem(&state, &account, 1_000).is_none());
+    let (caption, tip) = from_shell(&state, &account).unwrap();
+    assert_eq!(caption, "FAKE_SIGN_IN from your shell is used here");
+    assert!(tip.contains("instead of one stored"), "{tip}");
+    assert!(tip.contains("ANTHROPIC_API_KEY is set"), "{tip}");
+}
+
+/// A Codex account from before new ones went without these settings says so,
+/// and keeps figures its login still has.
+#[test]
+fn a_codex_row_off_its_plan_says_why() {
+    let state = State::default();
+    let now = 1_000;
+    let mut account = account_with(Provider::Codex, 1, Some((0.4, 500)));
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.key_setting = Some("openai_base_url".into());
+    assert!(problem(&state, &account, now).is_none());
+
+    // Claude's too, whose tip names what to change.
+    let mut claude = account_with(Provider::Claude, 1, Some((0.4, 500)));
+    let snapshot = claude.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.key_setting = Some("ANTHROPIC_BASE_URL".into());
+    assert!(problem(&state, &claude, now).is_none(), "keeps its figures");
+    let tip = key_setting_tip(&state, &claude, "ANTHROPIC_BASE_URL");
+    assert!(tip.contains("sets ANTHROPIC_BASE_URL"), "{tip}");
+    assert!(tip.contains("can't tell who pays"), "{tip}");
+    assert!(
+        tip.ends_with("remove it from /accounts/1/settings.json."),
+        "{tip}"
+    );
+
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    *snapshot = UsageSnapshot::state(UsageStatus::Unavailable, "no plan", now);
+    snapshot.off_plan = true;
+    let billed = problem(&state, &account, now).unwrap();
+    assert_eq!(billed.text, "Not on a plan");
+    assert_eq!(billed.tip.as_deref(), Some("no plan"));
+
+    account
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .key_setting = Some("model_provider".into());
+    let elsewhere = problem(&state, &account, now).unwrap();
+    assert_eq!(elsewhere.text, "Uses another provider");
+    assert_eq!(
+        elsewhere.tip.unwrap(),
+        "This account's config.toml sets model_provider, so Codex sends its work there. cagents can't tell who pays for that, so it starts work here only when you choose this account or no plan has room. To use only the account's own sign-in, remove it from /accounts/1/config.toml. Other accounts may share that file."
+    );
+}
+
 #[test]
 fn a_meter_says_when_its_forecast_runs_it_out_before_the_reset() {
     use cagents_ui_accounts::forecast::Pace;
@@ -2538,6 +2776,87 @@ fn new_chats_are_said_to_start_where_the_background_service_starts_them() {
             .id(),
         sooner
     );
+}
+
+/// Left to cagents, new work starts on a plan with room rather than a key. A
+/// key the reader made the default stays where it starts.
+#[test]
+fn new_work_starts_on_a_key_only_where_the_reader_chose_it() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.account_ui.now_ms = now_ms();
+    let provider = Provider::Claude;
+    let system = Account::system(provider);
+    let plan = app.account_ui.add_managed_fixture(provider, 431);
+    let mut key = UsageSnapshot::state(UsageStatus::Ok, "", app.account_ui.now_ms);
+    key.charge_to_setting("ANTHROPIC_API_KEY");
+    let usage = app
+        .account_ui
+        .account_mut(&system.id())
+        .unwrap()
+        .usage_for_test();
+    usage.present = true;
+    usage.snapshot = Some(key);
+    let starts = |app: &crate::app::Cagents| {
+        app.account_ui
+            .new_work_account(provider, app.account_ui.now_ms)
+            .id()
+    };
+    app.account_ui.set_session_usage_fixture(&plan, Some(1.0));
+    assert_eq!(starts(&app), system.id(), "nothing waits for a spent plan");
+    // One that was read too long ago, or never, is tried before the key.
+    app.account_ui.set_session_usage_fixture(&plan, Some(0.1));
+    let state = app.account_ui.account_mut(&plan).unwrap();
+    let read = state.usage_for_test().snapshot.as_mut().unwrap();
+    read.observed_at -= 25 * 60_000;
+    assert_eq!(starts(&app), plan);
+    let state = app.account_ui.account_mut(&plan).unwrap();
+    state.usage_for_test().snapshot = None;
+    assert_eq!(starts(&app), plan);
+    // One that was never set up takes none.
+    let state = app.account_ui.account_mut(&plan).unwrap();
+    state.usage_for_test().present = false;
+    assert_eq!(starts(&app), system.id());
+    let state = app.account_ui.account_mut(&plan).unwrap();
+    state.usage_for_test().present = true;
+    app.account_ui.set_session_usage_fixture(&plan, Some(0.4));
+    assert_eq!(starts(&app), plan);
+    app.choose_accounts_for_test(|registry| registry.set_default(&system));
+    assert_eq!(starts(&app), system.id());
+}
+
+/// New work starts on an added account's own key where the provider's own login
+/// was never set up or is signed out, whether it is left to cagents or that
+/// login is the default. It waits for one that is only spent.
+#[test]
+fn new_work_starts_on_an_added_key_where_the_own_login_is_missing() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.account_ui.now_ms = now_ms();
+    let provider = Provider::Claude;
+    let now = app.account_ui.now_ms;
+    let system = Account::system(provider).id();
+    let added = app.account_ui.add_managed_fixture(provider, 441);
+    let mut key = UsageSnapshot::state(UsageStatus::Ok, "", now);
+    key.charge_to_setting("ANTHROPIC_API_KEY");
+    let state = app.account_ui.account_mut(&added).unwrap();
+    state.usage_for_test().snapshot = Some(key);
+    for (status, starts) in [
+        (None, &added),
+        (Some(UsageStatus::NeedsLogin), &added),
+        (Some(UsageStatus::Limited), &system),
+    ] {
+        match status {
+            None => app.account_ui.never_set_up_for_test(provider),
+            Some(status) => app.account_ui.set_answer_for_test(provider, status, None),
+        }
+        for chosen in [false, true] {
+            app.choose_accounts_for_test(|registry| match chosen {
+                true => registry.set_default(&Account::system(provider)),
+                false => registry.set_automatic(provider),
+            });
+            let account = app.account_ui.new_work_account(provider, now);
+            assert_eq!(account.id(), *starts, "{status:?} {chosen}");
+        }
+    }
 }
 
 /// While the reader's default is out, new chats start on another account.

@@ -61,6 +61,8 @@ pub mod routing;
 pub mod schedule;
 #[cfg(feature = "host")]
 pub mod scope;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub mod shell_route;
 pub mod workload;
 
 /// A used fraction past which an account is reported as approaching its
@@ -562,10 +564,20 @@ pub unsafe fn detach_inherited_selections() {
 
 /// Effective spawn policy also protects recipes saved before explicit removals
 /// existed. Do not rewrite a live descriptor: its identity is daemon evidence.
+/// Where an added account's process would follow a [route](shell_route) in the
+/// environment, it goes without that too, which reads a small file.
 #[cfg(any(feature = "host", feature = "ui"))]
 pub fn launch_credential_overrides(
     recipe: &crate::model::LaunchRecipe,
 ) -> std::collections::BTreeSet<String> {
+    let mut names = login_overrides(recipe);
+    shell_route::withhold(recipe, &mut names);
+    names
+}
+
+/// Those that would take the place of the login that `recipe` selects.
+#[cfg(any(feature = "host", feature = "ui"))]
+fn login_overrides(recipe: &crate::model::LaunchRecipe) -> std::collections::BTreeSet<String> {
     let mut names = recipe.unset_environment.clone();
     if Provider::from_program(&recipe.program) == Some(Provider::Antigravity)
         && crate::agent::antigravity::selected_home(&recipe.arguments)
@@ -795,6 +807,12 @@ impl Account {
     /// The home in the running process's own environment.
     pub fn resolved_home(&self) -> Option<PathBuf> {
         self.home_directory(&|name| std::env::var(name).ok())
+    }
+
+    /// Whether its home exists. One that was never created was never signed
+    /// in to.
+    pub fn is_set_up(&self) -> bool {
+        self.resolved_home().is_some_and(|home| home.is_dir())
     }
 
     /// The home a conversation, terminal or sign-in on this account exports
@@ -1359,6 +1377,56 @@ pub struct UsageSnapshot {
     /// time, any other as unknown. The reason names no credential or login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_unread: Option<String>,
+    /// The setting in the account's own settings file, or the variable that
+    /// [`Self::shell_key`] tells of, by name alone, that stands between its
+    /// work and the login stored there. One that the work is charged to leaves
+    /// no figures. One that only sends requests elsewhere keeps them, as the
+    /// login may still pay: see [`Self::payer_unknown`]. `None` also from a
+    /// cagents that didn't look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_setting: Option<String>,
+    /// The provider said that its sign-in here is no plan's: a key, or
+    /// another service that takes the work. False also from a cagents that
+    /// didn't record it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off_plan: bool,
+    /// What became of the credentials in the environment that the cagents
+    /// which read this was started with, where it set any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_key: Option<ShellKey>,
+}
+
+/// What a Claude account's work does with the credentials cagents was started
+/// with. Names of variables alone, never a value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellKey {
+    /// Its chats start without these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld: Vec<String>,
+    /// Whether the reader told Claude to use the key could not be read.
+    #[serde(default)]
+    pub approval_unread: bool,
+    /// The one that says where its requests go: another address, or a cloud
+    /// provider's switch. What belongs to it is kept with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    /// The account was added, for its own sign-in, so it goes without the
+    /// route.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub added: bool,
+    /// The plan's own token that its chats use ahead of a stored sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<String>,
+    /// [`UsageSnapshot::key_setting`] is in the account's own settings, rather
+    /// than one of these.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_key: bool,
+}
+
+/// Whether `setting` sends an account's requests elsewhere, or other
+/// credentials with them, rather than saying what its work is charged to.
+pub fn redirects(setting: &str) -> bool {
+    codex_settings::sends_elsewhere(setting) || claude_settings::redirects(setting)
 }
 
 /// How far apart, in seconds, two reports of one weekly allowance may place
@@ -1383,7 +1451,74 @@ impl UsageSnapshot {
             rate_limit_tier: None,
             detail: Some(detail.into()),
             resets_unread: None,
+            key_setting: None,
+            off_plan: false,
+            shell_key: None,
         }
+    }
+
+    /// The setting Claude charges the account's work to, if any.
+    fn charged_setting(&self) -> Option<&str> {
+        self.key_setting
+            .as_deref()
+            .filter(|setting| !redirects(setting))
+    }
+
+    /// Whether the account's own settings, or the environment, send its
+    /// requests elsewhere, or other credentials with them, so that nothing
+    /// here says who pays. What its login has left still shows, as that may be
+    /// what pays.
+    pub fn payer_unknown(&self) -> bool {
+        !self.off_plan && self.key_setting.as_deref().is_some_and(redirects)
+    }
+
+    /// Whether the account's work doesn't draw on a plan it is signed in to,
+    /// so that no plan limit says anything of it.
+    pub fn plan_unused(&self) -> bool {
+        self.off_plan || self.charged_setting().is_some()
+    }
+
+    /// Whether each use of the account is billed. Claude's long-lived token
+    /// isn't: it draws on a plan, though not on the one signed in to here.
+    pub fn pays_by_use(&self) -> bool {
+        self.off_plan
+            || self
+                .charged_setting()
+                .is_some_and(|setting| setting != claude_settings::PLAN_TOKEN)
+    }
+
+    /// What an account with its [plan unused](Self::plan_unused) says in place
+    /// of its figures, and one with its [payer unknown](Self::payer_unknown)
+    /// beside them.
+    pub fn off_plan_label(&self) -> &'static str {
+        let route = self.shell_key.as_ref().and_then(|key| key.route.as_deref());
+        match route.or(self.key_setting.as_deref()) {
+            Some(setting) if codex_settings::sends_elsewhere(setting) => {
+                codex_settings::label(setting)
+            }
+            Some(setting) => claude_settings::label(setting),
+            None => "Not on a plan",
+        }
+    }
+
+    /// Has this reading say that the account's work is charged to `setting`
+    /// in its own settings, in place of the figures of the login they
+    /// outrank. The plan stays: it is what the account is signed in to.
+    pub fn charge_to_setting(&mut self, setting: &str) {
+        *self = Self {
+            plan: self.plan.take(),
+            plan_display_name: self.plan_display_name.take(),
+            rate_limit_tier: self.rate_limit_tier.take(),
+            key_setting: Some(setting.to_owned()),
+            ..Self::state(
+                UsageStatus::Unavailable,
+                format!(
+                    "This account's {} sets {setting}. Claude uses that, so plan limits don't apply.",
+                    claude_settings::FILE
+                ),
+                self.observed_at,
+            )
+        };
     }
 
     /// When the provider supplied this window's occupancy.
@@ -1600,6 +1735,11 @@ impl LiveReport {
         now: u64,
         inventory_observed_at: Option<u64>,
     ) -> bool {
+        // Whatever a conversation streams, its account has no plan limits
+        // until a check finds it on its plan again.
+        if current.plan_unused() {
+            return false;
+        }
         match self {
             Self::Claude(mut update) => {
                 let inventory_at = inventory_observed_at
@@ -2293,6 +2433,9 @@ mod tests {
             rate_limit_tier: None,
             detail: None,
             resets_unread: None,
+            key_setting: None,
+            off_plan: false,
+            shell_key: None,
         }
     }
 
@@ -2999,6 +3142,45 @@ mod tests {
         assert!(format_local_moment(now - 365 * 86_400, now).ends_with(", 2025"));
     }
 
+    #[test]
+    fn a_reading_on_a_key_keeps_only_its_settings_name_and_the_plan() {
+        let mut usage = snapshot(vec![window("five_hour", WindowKind::Session, 1.0, None)]);
+        assert!(
+            serde_json::to_value(&usage)
+                .unwrap()
+                .get("key_setting")
+                .is_none(),
+            "an account without a key is saved as it was before"
+        );
+        usage.plan = Some("max".into());
+        usage.status = UsageStatus::Limited;
+        usage.observed_at = 5;
+        usage.charge_to_setting("ANTHROPIC_API_KEY");
+        assert_eq!(usage.status, UsageStatus::Unavailable);
+        assert_eq!(usage.observed_at, 5);
+        assert_eq!(usage.plan.as_deref(), Some("max"));
+        assert!(usage.windows.is_empty());
+
+        let mut stored = serde_json::to_value(&usage).unwrap();
+        assert_eq!(
+            serde_json::from_value::<UsageSnapshot>(stored.clone()).unwrap(),
+            usage
+        );
+        // One that an older cagents saved says nothing about a key.
+        stored.as_object_mut().unwrap().remove("key_setting");
+        let older: UsageSnapshot = serde_json::from_value(stored).unwrap();
+        assert_eq!(older.key_setting, None);
+
+        // A conversation's figures don't bring the plan's limits back.
+        let before = usage.clone();
+        let report = LiveReport::Claude(claude::LiveUpdate {
+            windows: vec![window("five_hour", WindowKind::Session, 0.4, None)],
+            status: None,
+        });
+        assert!(!report.apply(&mut usage, 10, 10));
+        assert_eq!(usage, before);
+    }
+
     /// A report older than the reading is dropped, however slightly - unless
     /// the reading is stamped past any drift of the present, which only a
     /// clock set back leaves behind.
@@ -3026,6 +3208,9 @@ mod tests {
             rate_limit_tier: None,
             detail: None,
             resets_unread: None,
+            key_setting: None,
+            off_plan: false,
+            shell_key: None,
         };
 
         let mut newer = reading(NOW);

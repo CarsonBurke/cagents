@@ -7,7 +7,8 @@
 use super::*;
 use std::os::unix::fs::MetadataExt;
 
-const BASE: &str = "https://api.anthropic.com";
+/// Where Claude's requests go unless told otherwise.
+pub(in crate::account) const BASE: &str = "https://api.anthropic.com";
 /// Bounds a runaway file only. Both files hold state that Claude Code grows
 /// without limit, beside the one entry read here, and parsing keeps only that
 /// entry in memory.
@@ -27,6 +28,60 @@ struct StoredLogin {
 struct StoredAccount {
     #[serde(rename = "oauthAccount", default)]
     account: Value,
+}
+
+/// What a home's files say of its sign-in, without the sign-in itself. Not
+/// `Debug`: the answers hold the ends of keys.
+pub(super) struct SignIn {
+    /// Whether a login is stored, expired or not: an expired plan is signed
+    /// out, and never a reason to go on with a key. So is one that can't be
+    /// read, as a key isn't known to be all there is.
+    pub(super) stored: bool,
+    /// What the reader answered when Claude asked whether to use a key, or
+    /// `None` where that can't be read.
+    pub(super) key_answers: Option<Value>,
+}
+
+/// Reads the sign-in stored in `home`, whose global configuration is at
+/// `config`.
+pub(super) fn sign_in(home: &Path, config: &Path) -> SignIn {
+    #[derive(serde::Deserialize)]
+    struct Config {
+        #[serde(rename = "oauthAccount", default)]
+        owner: Value,
+        #[serde(rename = "customApiKeyResponses", default)]
+        key_answers: Value,
+    }
+
+    let token = match read_json_within(&home.join(".credentials.json"), FILE_LIMIT) {
+        Ok(StoredLogin { oauth }) => ["accessToken", "refreshToken"].iter().any(|token| {
+            oauth[*token]
+                .as_str()
+                .is_some_and(|token| !token.trim().is_empty())
+        }),
+        Err(error) => error != FileError::Missing,
+    };
+    let (owner, key_answers) = match read_json_within::<Config>(config, FILE_LIMIT) {
+        Ok(Config { owner, key_answers }) => (
+            owner.as_object().is_some_and(|owner| !owner.is_empty()),
+            Some(key_answers),
+        ),
+        Err(FileError::Missing) => (false, Some(Value::Null)),
+        // macOS keeps the login in the keychain, so this was the only file
+        // to tell of it.
+        Err(_) => (cfg!(target_os = "macos"), None),
+    };
+    SignIn {
+        stored: token || owner,
+        key_answers,
+    }
+}
+
+/// Leaves a made-up, expired login in `home`, for tests.
+#[cfg(any(test, feature = "test-support"))]
+pub fn store_fake_sign_in(home: &Path) {
+    let login = json!({"claudeAiOauth": {"accessToken": "fake-token", "expiresAt": 1}});
+    std::fs::write(home.join(".credentials.json"), login.to_string()).unwrap();
 }
 
 /// Why a request to Claude has no usable answer. It is shown and logged, so
@@ -355,10 +410,10 @@ impl Client {
         }
         // API-key, cloud and externally injected logins have no subscription
         // grants belonging to this on-disk login. Never mix those identities.
-        if account.credential_overrides().is_empty()
-            && super::super::credential_overrides(Provider::Claude)
-                .iter()
-                .any(|name| std::env::var_os(name).is_some())
+        // One the account's commands go without leaves them this login.
+        if prepared_command(account, program, search_path)
+            .1
+            .keeps_credential()
         {
             return Err("Reset credits require the account's stored subscription login".into());
         }
@@ -1654,6 +1709,55 @@ mod unread_tests {
         let inventory =
             settle_inventory(Ok(body(false, false)), Err(RequestError::TimedOut), NOW).unwrap();
         assert!(inventory.unread.unwrap().resets.granted);
+    }
+
+    /// The login's owner is on record where the login itself is in a
+    /// keychain.
+    #[test]
+    fn a_stored_sign_in_is_known_without_its_values() {
+        let read = |login: Option<&str>, config: Option<&str>| {
+            let directory = tempfile::tempdir().unwrap();
+            let [home, path] =
+                [".credentials.json", ".claude.json"].map(|file| directory.path().join(file));
+            if let Some(login) = login {
+                std::fs::write(&home, login).unwrap();
+            }
+            if let Some(config) = config {
+                std::fs::write(&path, config).unwrap();
+            }
+            sign_in(directory.path(), &path)
+        };
+        for (login, config) in [
+            (None, None),
+            (None, Some("{}")),
+            (Some(r#"{"mcpOAuth":{}}"#), Some(r#"{"oauthAccount":null}"#)),
+            (Some(r#"{"claudeAiOauth":{"accessToken":" "}}"#), None),
+        ] {
+            let sign_in = read(login, config);
+            assert!(!sign_in.stored, "{login:?} {config:?}");
+            assert_eq!(sign_in.key_answers, Some(Value::Null));
+        }
+        for (login, config) in [
+            (
+                Some(r#"{"claudeAiOauth":{"accessToken":"fake-token","expiresAt":1}}"#),
+                None,
+            ),
+            (
+                Some(r#"{"claudeAiOauth":{"refreshToken":"fake-token"}}"#),
+                None,
+            ),
+            (Some("not json"), None),
+            (None, Some(r#"{"oauthAccount":{"emailAddress":"fake"}}"#)),
+        ] {
+            let sign_in = read(login, config);
+            assert!(sign_in.stored, "{login:?} {config:?}");
+        }
+        let answers = read(
+            None,
+            Some(r#"{"customApiKeyResponses":{"approved":["tail"]}}"#),
+        );
+        assert_eq!(answers.key_answers, Some(json!({"approved": ["tail"]})));
+        assert_eq!(read(None, Some("not json")).key_answers, None);
     }
 
     #[test]

@@ -6185,7 +6185,8 @@ fn committed_dispatch_claim_is_once_only_and_restart_never_reauthorizes_it() {
         ClaimCas::Superseded
     );
 
-    // 3. Past mark_agent_launch_spawning (unadopted): restart fails closed.
+    // 3. Past mark_agent_launch_spawning, with a helper on disk that nobody
+    //    adopted: restart fails closed.
     let refreshed = Accepted {
         agent: registry.agent(staged.agent.id).unwrap(),
         run: retracted,
@@ -6224,6 +6225,7 @@ fn committed_dispatch_claim_is_once_only_and_restart_never_reauthorizes_it() {
                 current_proof: Some(new_proof.clone()),
                 allow_claim_recovery: true,
                 holder_scan_ok: true,
+                occupied_sessions: BTreeSet::from([spawning_session.id()]),
                 ..Retained::default()
             },
         )
@@ -8622,6 +8624,62 @@ fn conversations_ran_names_open_panes_and_dates_agents() {
     );
 }
 
+/// Every place a Claude chat may have run in is found, however many agents
+/// came after it, and also where the project is closed or has no agent.
+#[test]
+fn claude_directories_reach_past_the_newest_agents() {
+    use crate::workspace_model::views::Scope;
+    let (mut registry, directory, mut request) = fixture();
+    let project = directory.path().to_owned();
+    let old = project.join("old");
+    std::fs::create_dir(&old).unwrap();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.target.directory = old.clone();
+    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    registry
+        .db
+        .execute(
+            "WITH RECURSIVE newer(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM newer WHERE n < 1100)
+             INSERT INTO agents(id, origin, record, closed)
+             SELECT 'newer-' || n, origin,
+                 json_set(record, '$.spec.target.directory', iif(n % 2, '/newer', '/codex'),
+                     '$.spec.provider', iif(n % 2, 'Claude', 'Codex')), 1
+             FROM newer, agents",
+            [],
+        )
+        .unwrap();
+    let closed = directory.path().join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: closed.clone(),
+            name: "Closed".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    registry
+        .apply(&ModelEdit::CloseProject {
+            repository: closed.clone(),
+        })
+        .unwrap();
+    let HostedSession::Chat(open) = source() else {
+        unreachable!()
+    };
+    registry
+        .apply(&ModelEdit::SeedView {
+            scope: Scope::Channel(accepted.agent.channel().unwrap()),
+            panes: vec![chat_pane(crate::model::CardId::new(), &open)],
+            closed: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        registry.claude_directories().unwrap(),
+        BTreeSet::from([project, old, closed, "/newer".into(), "/fixture".into()])
+    );
+}
+
 /// `request` as one that goes on with `conversation` from the provider's
 /// history, under `key`.
 fn going_on(request: &Submit, conversation: &str, key: &str) -> Submit {
@@ -9131,7 +9189,7 @@ fn pre_launch_refuses_retraction_when_disk_holder_or_ownership_exists_or_scan_fa
 }
 
 #[test]
-fn spawning_with_adopted_helper_binds_and_requeues_while_unadopted_stays_interrupted() {
+fn spawning_binds_an_adopted_helper_and_starts_anew_only_where_none_is_left() {
     let old_proof = HostSessionProof {
         host_session_id: HostSessionId::new("host"),
         boot_id: BootId::new("boot"),
@@ -9400,9 +9458,21 @@ fn spawning_with_adopted_helper_binds_and_requeues_while_unadopted_stays_interru
         assert!(registry.agent(accepted.agent.id).unwrap().session.is_none());
     }
 
-    // Case 3: Unadopted helper stays Interrupted and preserves agent_launches.
-    {
-        let (mut registry, _dir, request) = fixture();
+    // Case 3: With no helper adopted, the run goes back to its queue where
+    // nothing is left of the launch. It stays Interrupted, and its launch
+    // recorded, where a helper may be left or Codex can't say.
+    for (left, provider, goes_on) in [
+        ("nothing", Provider::Claude, true),
+        ("a helper on disk", Provider::Claude, false),
+        ("a helper on its way back", Provider::Claude, false),
+        ("an unreadable folder", Provider::Claude, false),
+        ("an owned helper", Provider::Claude, false),
+        ("nothing", Provider::Codex, false),
+    ] {
+        let (mut registry, _dir, mut request) = fixture();
+        if let Destination::New(spec) = &mut request.destination {
+            spec.provider = provider;
+        }
         let accepted = registry.submit_agent(&Origin::User, &request, 10).unwrap();
         let mut claim = registry
             .claim_agent_dispatch_staged(&accepted, &old_proof, 11)
@@ -9410,6 +9480,7 @@ fn spawning_with_adopted_helper_binds_and_requeues_while_unadopted_stays_interru
             .unwrap();
         let mut old_launch = source();
         if let HostedSession::Chat(chat) = &mut old_launch {
+            chat.launch.provider = provider;
             chat.proof = Some(old_proof.clone());
         }
         assert_eq!(
@@ -9429,27 +9500,73 @@ fn spawning_with_adopted_helper_binds_and_requeues_while_unadopted_stays_interru
                 .unwrap(),
             ClaimCas::Applied
         );
+        let mut retained = Retained {
+            current_proof: Some(new_proof.clone()),
+            allow_claim_recovery: true,
+            holder_scan_ok: left != "an unreadable folder",
+            ..Retained::default()
+        };
+        let launched = BTreeSet::from([old_launch.id()]);
+        match left {
+            "a helper on disk" => retained.occupied_sessions = launched,
+            "a helper on its way back" => retained.returning = launched,
+            "an owned helper" => {
+                let HostedSession::Chat(mut chat) = old_launch.clone() else {
+                    unreachable!()
+                };
+                chat.native_continuity =
+                    crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+                let owner = crate::daemon::holder_registry::Record {
+                    version: 4,
+                    build: None,
+                    kind: crate::daemon::holder_registry::Kind::Native,
+                    application: crate::instance::APPLICATION_ID.into(),
+                    boot: old_proof.boot_id.clone(),
+                    terminal: chat.id,
+                    holder: crate::daemon::holder_registry::Process { pid: 50, start: 1 },
+                    root: crate::daemon::holder_registry::Process { pid: 51, start: 2 },
+                };
+                registry
+                    .register_pending_native_actor_ownership(
+                        Uuid::new_v4(),
+                        &owner,
+                        &chat,
+                        Err("fixture"),
+                    )
+                    .unwrap();
+            }
+            _ => {}
+        }
         registry
-            .interrupt_unproven_agent_runs_except(
-                20,
-                &Retained {
-                    current_proof: Some(new_proof.clone()),
-                    allow_claim_recovery: true,
-                    holder_scan_ok: true,
-                    ..Retained::default()
-                },
-            )
+            .interrupt_unproven_agent_runs_except(20, &retained)
             .unwrap();
-        assert_eq!(
-            registry.agent_run(accepted.run.id).unwrap().state,
+        let run = registry.agent_run(accepted.run.id).unwrap();
+        let expected = if goes_on {
+            State::Accepted
+        } else {
             State::Interrupted
+        };
+        assert_eq!(run.state, expected, "{left}, {provider:?}");
+        assert_eq!(
+            registry.agent_run_is_queued(accepted.run.id).unwrap(),
+            goes_on,
+            "{left}, {provider:?}"
         );
         assert!(registry.agent(accepted.agent.id).unwrap().session.is_none());
-        assert!(
+        assert_eq!(
             registry
                 .pending_agent_launch(accepted.agent.id)
                 .unwrap()
-                .is_some()
+                .is_none(),
+            goes_on,
+            "{left}, {provider:?}"
+        );
+        // The daemon that ended can't go on with a run that was taken back.
+        assert_eq!(
+            registry
+                .bind_agent_for_claim(accepted.agent.id, accepted.run.id, &mut claim, old_launch)
+                .unwrap(),
+            ClaimCas::Superseded
         );
     }
 
@@ -9778,7 +9895,7 @@ fn pre_send_retracts_on_adopted_helper_and_fails_closed_on_same_boot_dead_provid
 }
 
 #[test]
-fn pre_launch_retraction_keeps_automation_firing_accepted_and_enabled() {
+fn a_schedules_run_cut_before_its_chat_began_goes_on_and_keeps_the_schedule_on() {
     let (mut registry, _directory, request) = fixture();
     let Destination::New(spec) = request.destination else {
         unreachable!()
@@ -9828,7 +9945,7 @@ fn pre_launch_retraction_keeps_automation_firing_accepted_and_enabled() {
             200,
         )
         .unwrap();
-    let accepted = claimed.accepted.expect("accepted automation run");
+    let mut accepted = claimed.accepted.expect("accepted automation run");
     let old_proof = HostSessionProof {
         host_session_id: HostSessionId::new("host"),
         boot_id: BootId::new("boot"),
@@ -9839,40 +9956,62 @@ fn pre_launch_retraction_keeps_automation_firing_accepted_and_enabled() {
         boot_id: BootId::new("boot"),
         host_incarnation: HostIncarnation::new("new"),
     };
-    let _staged = registry
-        .claim_agent_dispatch_staged(&accepted, &old_proof, 210)
-        .unwrap()
-        .expect("staged automation claim");
-
-    registry
-        .interrupt_unproven_agent_runs_except(
-            220,
-            &Retained {
-                current_proof: Some(new_proof),
-                allow_claim_recovery: true,
-                holder_scan_ok: true,
-                ..Retained::default()
-            },
-        )
-        .unwrap();
-    let reconciled = registry
-        .reconcile_automation_run(accepted.run.id, 225)
-        .unwrap()
-        .expect("firing reconciled");
-    assert_eq!(reconciled.state, crate::automations::FiringState::Accepted);
-    assert_eq!(reconciled.waits_for(), None);
-    assert!(registry.agent_run_is_queued(accepted.run.id).unwrap());
-
-    let saved = registry.automation(automation.id).unwrap();
-    assert!(saved.enabled);
-    assert_eq!(saved.blocked, None);
-    assert_eq!(saved.active_firing, Some(claimed.firing.id));
-    assert!(
-        registry
-            .unsent_automation_run(&reconciled)
+    for (spawning, at) in [(false, 210), (true, 230)] {
+        let mut claim = registry
+            .claim_agent_dispatch_staged(&accepted, &old_proof, at)
             .unwrap()
-            .is_some()
-    );
+            .expect("staged automation claim");
+        if spawning {
+            let mut launch = source();
+            if let HostedSession::Chat(chat) = &mut launch {
+                chat.proof = Some(old_proof.clone());
+            }
+            let (agent, run) = (accepted.agent.id, accepted.run.id);
+            assert_eq!(
+                registry
+                    .reserve_agent_launch_for_claim(agent, run, &mut claim, &launch)
+                    .unwrap(),
+                ClaimCas::Applied
+            );
+            assert_eq!(
+                registry
+                    .mark_agent_launch_spawning(agent, run, &mut claim)
+                    .unwrap(),
+                ClaimCas::Applied
+            );
+        }
+
+        registry
+            .interrupt_unproven_agent_runs_except(
+                at + 10,
+                &Retained {
+                    current_proof: Some(new_proof.clone()),
+                    allow_claim_recovery: true,
+                    holder_scan_ok: true,
+                    ..Retained::default()
+                },
+            )
+            .unwrap();
+        let reconciled = registry
+            .reconcile_automation_run(accepted.run.id, at + 15)
+            .unwrap()
+            .expect("firing reconciled");
+        assert_eq!(reconciled.state, crate::automations::FiringState::Accepted);
+        assert_eq!(reconciled.waits_for(), None);
+        assert!(registry.agent_run_is_queued(accepted.run.id).unwrap());
+
+        let saved = registry.automation(automation.id).unwrap();
+        assert!(saved.enabled);
+        assert_eq!(saved.blocked, None);
+        assert_eq!(saved.active_firing, Some(claimed.firing.id));
+        assert!(
+            registry
+                .unsent_automation_run(&reconciled)
+                .unwrap()
+                .is_some()
+        );
+        accepted.run = registry.agent_run(accepted.run.id).unwrap();
+    }
 }
 
 #[test]

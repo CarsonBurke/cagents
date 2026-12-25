@@ -1218,6 +1218,13 @@ impl Cagents {
             Action::AnswerProjectTrust(target, trusted) => {
                 return self.answer_project_trust(target, trusted);
             }
+            Action::UseProjectPayer(project, entry) => {
+                return super::project_trust::use_payer(project, entry);
+            }
+            Action::ProjectPayerKept(kept) => {
+                self.project_payer_kept(kept);
+                return Task::none();
+            }
             Action::ReadyAfterExitedQueue(target, source, messages, ready) => {
                 if matches!(self.chat_ui.phases.get(&target.card),
                     Some(Phase::Starting(attempt)) if attempt.target == target)

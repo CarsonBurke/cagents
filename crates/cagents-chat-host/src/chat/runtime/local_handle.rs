@@ -167,6 +167,11 @@ impl LocalHandle {
         notify: impl Fn(Update, Option<u64>) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         spec.withhold_environment();
+        if matches!(spec.transport, TransportSpec::JsonLines) {
+            super::super::protocol::claude::hide_settings(&mut spec, || {
+                store.retained_directory().map(Into::into)
+            })?;
+        }
         // Compare the reconstructible launch context, before the daemon adds
         // its transient capability and matched CLI path. Never persist those
         // additions or weaken comparisons of the user's selected environment.
