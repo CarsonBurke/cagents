@@ -6551,7 +6551,7 @@ fn a_shell_starts_again_in_the_folder_it_was_in_last() {
     assert_eq!(prior_output::last_directory(&again), Some(last.join("")));
     // One another user owns, as after `sudo -s`, would not start at all.
     if unsafe { libc::geteuid() } != 0 {
-        fs::set_permissions(&last, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&last, fs::Permissions::from_mode(0o000)).unwrap();
         assert_eq!(prior_output::last_directory(&again), None);
     }
     fs::remove_dir(&last).unwrap();
