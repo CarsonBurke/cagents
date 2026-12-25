@@ -3973,6 +3973,49 @@ fn an_answer_ranks_the_chats_around_the_one_highlighted() {
     assert_eq!(chosen(&app), titles[1]);
 }
 
+/// Transcripts are read, and agents list their chats, on their own time. Once
+/// the reader can have looked at the list, a better match among those comes
+/// after the row they see highlighted, though they chose none.
+#[test]
+fn a_chat_read_later_leaves_the_highlighted_one_on_top() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Port a rewrite"]);
+    app.resume_ui.seeds = vec![saved(directory.path()).session];
+    app.resume_ui.seed_accounts = vec![String::new()];
+    let generation = app.resume_ui.generation;
+    let read = |app: &mut Cagents, title: &str, at| {
+        let _ = app.update_resume(Action::Indexed(
+            generation,
+            Progress::Found {
+                conversations: vec![found(directory.path(), title, at)],
+                titles: Vec::new(),
+                matched: Vec::new(),
+                read: 1,
+            },
+        ));
+    };
+    for query in ["claude", "c"] {
+        let _ = app.update_resume(Action::Query(query.into()));
+        assert!(app.resume_ui.listening.typed.is_some());
+    }
+    let _ = app.update_resume(Action::Query("claude".into()));
+    // At once, however slow the test runs.
+    app.resume_ui.listening.typed = Some(Instant::now() + std::time::Duration::from_secs(60));
+    read(&mut app, "Claude's settings", 200);
+    assert_eq!(listed(&app), ["Claude's settings", "Port a rewrite"]);
+
+    app.resume_ui.listening.typed = None;
+    read(&mut app, "Claude", 300);
+    assert_eq!(
+        listed(&app),
+        ["Claude's settings", "Claude", "Port a rewrite"]
+    );
+    assert_eq!(
+        app.resume_ui.selected_row().unwrap().title,
+        "Claude's settings"
+    );
+}
+
 /// What was found stays listed while the daemon can't be asked.
 #[test]
 fn a_question_that_failed_keeps_what_was_heard() {

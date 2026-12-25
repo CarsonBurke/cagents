@@ -1917,6 +1917,7 @@ impl Cagents {
             }
         }
         if std::mem::take(&mut self.resume_ui.ask_agents_when_writable) && self.resume_ui.open {
+            self.resume_ui.keep_highlight();
             let selected = self.resume_ui.selection_to_keep();
             tasks.push(self.ask_agents());
             self.resume_rows_changed(selected);
@@ -1949,6 +1950,7 @@ impl Cagents {
     }
 
     fn resume_indexed(&mut self, progress: Progress) -> Task<Message> {
+        self.resume_ui.keep_highlight();
         let selected = self.resume_ui.selection_to_keep();
         let mut asking = Task::none();
         match progress {
@@ -2266,6 +2268,7 @@ impl Cagents {
             return Task::none();
         };
         state.asking.retain(|asking| *asking != seed);
+        state.keep_highlight();
         let selected = state.selection_to_keep();
         self.apply_listing(seed, &listing);
         self.resume_rows_changed(selected);
