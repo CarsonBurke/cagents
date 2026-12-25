@@ -34,6 +34,28 @@ pub enum AutomationCommand {
         #[arg(help = "Maximum seconds to wait (1 through 3600).")]
         wait_seconds: u64,
     },
+    /// List what agents ask to schedule, or show all that one request would run.
+    #[command(after_help = "Lists the unanswered requests of every open project.")]
+    Proposals {
+        /// Show this request.
+        id: Option<Uuid>,
+    },
+    /// Approve a request to schedule work, and turn its schedule on.
+    Approve {
+        /// Request UUID from automation proposals.
+        id: Uuid,
+        /// Exact revision from automation proposals.
+        #[arg(long)]
+        revision: u64,
+    },
+    /// Decline a request to schedule work.
+    Decline {
+        /// Request UUID from automation proposals.
+        id: Uuid,
+        /// Exact revision from automation proposals.
+        #[arg(long)]
+        revision: u64,
+    },
     /// Create a disabled automation from a JSON definition.
     Create {
         #[arg(long)]

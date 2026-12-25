@@ -1,8 +1,5 @@
 //! Cron matches civil time; cagents owns the explicit gap/fold policy.
 
-mod cadence;
-pub use cadence::cadence;
-
 use croner::{
     Cron,
     parser::{CronParser, Seconds},
@@ -14,7 +11,21 @@ use jiff::{
 
 #[cfg(feature = "host")]
 use crate::automations::MISFIRE_GRACE_MS;
-use crate::automations::{Occurrence, Schedule};
+use crate::automations::{
+    Occurrence, Schedule,
+    cadence::{expanded, words},
+};
+
+/// How often `expression` runs, as [`words`] says it; `None` for one the
+/// scheduler would refuse.
+pub fn cadence(expression: &str) -> Option<String> {
+    CronParser::builder()
+        .seconds(Seconds::Disallowed)
+        .build()
+        .parse(expanded(expression))
+        .ok()?;
+    words(expression)
+}
 
 pub struct Compiled {
     cron: Cron,

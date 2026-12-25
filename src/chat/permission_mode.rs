@@ -148,6 +148,34 @@ pub fn label(provider: Provider, mode: &str) -> &str {
     }
 }
 
+/// What a launch spec's permission `mode` of `provider` is called: besides
+/// what [`label`] knows, a Codex approval policy named alone, which leaves
+/// the sandbox to Codex's settings, and Oh My Pi's own modes.
+pub fn spec_label(provider: Provider, mode: &str) -> &str {
+    match (provider, mode) {
+        (Provider::Codex, "never") => "Never ask",
+        (Provider::Codex, "on-request") => "Ask when the agent requests it",
+        (Provider::Codex, "on-failure") => "Ask on failure",
+        (Provider::Codex, "untrusted") => "Ask before unknown commands",
+        (Provider::Omp, "always-ask") => "Always ask",
+        (Provider::Omp, "write") => "Allow writes",
+        _ => label(provider, meaning(provider, mode)),
+    }
+}
+
+/// What a launch spec's permission `mode` of `provider`, as [`spec_label`]
+/// names it, lets the agent do.
+pub fn spec_description(provider: Provider, mode: &str) -> &str {
+    match (provider, mode) {
+        (Provider::Codex, "never" | "on-request" | "on-failure" | "untrusted") => {
+            "What Codex's own sandbox setting allows"
+        }
+        (Provider::Omp, "always-ask") => "Review every tool request",
+        (Provider::Omp, "write") => "Allow file changes; review other tool requests",
+        _ => description(provider, meaning(provider, mode)),
+    }
+}
+
 /// What stands for a mode `provider` runs in that cagents can't tell.
 pub fn own(provider: Provider) -> String {
     format!("{}’s own permissions", provider.label())

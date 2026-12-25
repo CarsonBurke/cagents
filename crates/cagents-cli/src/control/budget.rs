@@ -188,6 +188,40 @@ pub(super) fn hint<S: AsRef<str>>(steps: &[(S, &str)], width: usize) -> String {
     lines.join("\n")
 }
 
+/// `line`, broken onto lines of at most `width` columns, at a space or tab where it
+/// has one, which stays at the end of its line. Each after the first is
+/// indented, so text that runs past the width can't pass for a line of its own.
+/// A tab counts up to the terminal's next stop.
+pub(super) fn folded(line: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    const INDENT: &str = "  ";
+    const TAB_STOP: usize = 8;
+    let after = |columns: usize, character: char| match character {
+        '\t' => (columns / TAB_STOP + 1) * TAB_STOP,
+        // Many terminals draw what it follows as an emoji, a column wider.
+        '\u{fe0f}' => columns + 1,
+        character => columns + character.width().unwrap_or(0),
+    };
+    let mut folded = String::with_capacity(line.len());
+    let mut row = String::new();
+    let mut columns = 0;
+    for character in line.chars() {
+        if after(columns, character) > width {
+            let rest = match row.rfind([' ', '\t']) {
+                Some(blank) if blank > INDENT.len() => row.split_off(blank + 1),
+                _ => String::new(),
+            };
+            folded.push_str(&row);
+            folded.push('\n');
+            row = format!("{INDENT}{rest}");
+            columns = row.chars().fold(0, after);
+        }
+        row.push(character);
+        columns = after(columns, character);
+    }
+    folded + &row
+}
+
 /// How many of `counts` a summary names before it gives the rest as a
 /// number: "repositories 22, notes 21, … and 3 more projects".
 const NAMED: usize = 4;
@@ -240,6 +274,25 @@ pub(super) fn ending(omitted: usize, what: [&str; 2], again: &str) -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folded_line_stays_within_its_width_and_indented() {
+        assert_eq!(folded("Name: short", 20), "Name: short");
+        assert_eq!(
+            folded("Name: one two three four", 14),
+            "Name: one two \n  three four"
+        );
+        assert_eq!(folded("  abcdefgh", 6), "  abcd\n  efgh");
+        assert_eq!(folded("  a\tb\tc", 10), "  a\t\n  b\tc");
+        let hearts = folded(&"❤\u{fe0f}".repeat(20), 10);
+        assert!(
+            hearts.lines().all(|line| line.matches('❤').count() <= 5),
+            "{hearts}"
+        );
+        let padded = folded(&format!("  a{}Account: b", " ".repeat(50)), 20);
+        assert!(padded.lines().skip(1).all(|line| line.starts_with("  ")));
+        assert!(padded.ends_with("  Account: b"), "{padded}");
+    }
 
     #[test]
     fn the_help_states_the_default_limit() {
