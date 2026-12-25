@@ -1839,9 +1839,12 @@ impl Cagents {
         let update = self.workspace.restore_viewport_anchor(anchor);
         // Most snapshots leave the strip and its focus alone and need no
         // viewport pass; the sweep still settles descriptors they replaced.
-        let viewport = if update == ViewportUpdate::unchanged()
-            && self.workspace.focused() == self.durable.focused
-        {
+        let front = self.durable.focused;
+        let viewport = if self.workspace.focused() != front {
+            self.unasked_after(front, |app| {
+                app.apply_viewport(update, true, DurableChange::None)
+            })
+        } else if update == ViewportUpdate::unchanged() {
             Task::none()
         } else {
             self.apply_viewport(update, true, DurableChange::None)

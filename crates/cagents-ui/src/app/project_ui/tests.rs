@@ -1345,6 +1345,168 @@ fn a_finished_deletion_leaves_the_keyboard_where_it_is() {
     }
 }
 
+/// The chat being typed in goes with its worktree. The next letters and Enter
+/// were meant for it, so they do nothing in the chat that takes its place.
+#[test]
+fn typing_ends_with_the_chat_it_was_for() {
+    use super::super::tests::{KeyPress, Keyboard};
+    use keyboard::key::Named;
+
+    fn type_x(window: &mut Keyboard<'_>) {
+        let mut event = KeyPress::character("x").event();
+        if let keyboard::Event::KeyPressed { text, .. } = &mut event {
+            *text = Some("x".into());
+        }
+        let (messages, heard) = window.deliver_event(event);
+        for message in messages.into_iter().chain([heard]) {
+            window.update(message);
+        }
+    }
+
+    let (mut app, _root, target) = removal_lsp_app();
+    let (_, gone) = channel_of_chats(
+        &mut app,
+        target.project,
+        &[&target.path, &target.repository],
+    );
+    let next = app.workspace.order().find(|card| *card != gone).unwrap();
+    let capture = Box::new(app.capture_worktree_removal(&target));
+    std::fs::remove_dir(&target.path).unwrap();
+    let composer = app.card_keyboard_focus(gone);
+    let mut window = Keyboard::new(&mut app);
+    window.press(Named::Shift);
+    window.focus(&composer);
+    window.update(Message::ProjectUi(Action::Deleted {
+        target,
+        capture,
+        result: Ok(Box::default()),
+    }));
+    assert_eq!(window.app.workspace.focused(), Some(next));
+
+    let tab = window.app.card_header_widget_id(next);
+    let draft = window.app.chat_composer_text(next);
+    assert_eq!(window.focused(), Some(tab.clone()));
+    type_x(&mut window);
+    window.press(Named::Enter);
+    type_x(&mut window);
+    assert_eq!(window.app.chat_composer_text(next), draft);
+    assert_eq!(window.focused(), Some(tab));
+
+    window.app.pause_typing();
+    type_x(&mut window);
+    assert_ne!(window.app.chat_composer_text(next), draft);
+    assert_eq!(
+        window.focused(),
+        Some(window.app.card_keyboard_focus(next)),
+        "typing after a pause is for the chat in front"
+    );
+}
+
+/// Each way another window or the daemon takes away the channel in front.
+#[test]
+fn a_channel_removed_elsewhere_leaves_the_keyboard_where_it_is() {
+    use super::super::channel_ui::Removal;
+    type Change = fn(&mut Cagents, crate::model::ChannelId) -> Task<Message>;
+
+    let ways: [(&str, Change); 3] = [
+        ("its project was closed", |app, channel| {
+            app.delete_project_channels(vec![channel])
+        }),
+        ("it was empty in another window", |app, channel| {
+            app.retire_peer_channel(channel, Vec::new(), Removal::Unused)
+        }),
+        ("it became internal", |app, id| {
+            app.workspace_model
+                .channels
+                .push(crate::workspace_model::ModelChannel {
+                    id,
+                    repository: "/repo".into(),
+                    title: "Channel".into(),
+                    title_source: Default::default(),
+                    ordinal: 0,
+                    checkout: None,
+                    internal: true,
+                    agent_title: None,
+                });
+            app.leave_internal_channel()
+        }),
+    ];
+    for (way, change) in ways {
+        let (mut app, _root, target) = removal_lsp_app();
+        let directories: &[&Path] = &[&target.repository];
+        channel_of_chats(&mut app, target.project, directories);
+        let (shown, chat) = channel_of_chats(&mut app, target.project, directories);
+        // Started in the first channel, it is only in the second.
+        for channel in &mut Arc::make_mut(&mut app.durable).channels {
+            channel
+                .cards
+                .retain(|card| channel.id == shown || *card != chat);
+        }
+        let mut window = super::super::tests::Keyboard::new(&mut app);
+        window.update(Message::FocusProjectSearch);
+        let changed = change(window.app, shown);
+        window.run_operations(changed);
+        assert_ne!(window.app.durable.active_channel, Some(shown), "{way}");
+        assert_eq!(window.focused(), Some(sidebar::search_focus_id()), "{way}");
+    }
+}
+
+/// Nobody asked for the pane in front, and it is out of view. Scrolled to, it
+/// takes the keyboard if nothing else has it by then.
+#[test]
+fn a_pane_out_of_view_takes_only_a_keyboard_that_is_free() {
+    for held in [true, false] {
+        let (mut app, _root, target) = removal_lsp_app();
+        let directories: [&Path; 8] = [&target.repository; 8];
+        let (channel, _) = channel_of_chats(&mut app, target.project, &directories);
+        let far = app.workspace.order().last().unwrap();
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.active_channel = None;
+        durable.channels[0].focused = Some(far);
+        app.channel_offsets.insert(channel, 0.0);
+        let shown = app.unasked(|app| app.select_channel(channel));
+        assert_eq!(app.workspace.focused(), Some(far));
+        let in_view = |app: &Cagents| {
+            app.workspace
+                .visibility(far)
+                .is_some_and(VisibilityClass::is_mounted)
+        };
+        assert!(!in_view(&app));
+
+        let mut window = super::super::tests::Keyboard::new(&mut app);
+        window.run(shown);
+        if held {
+            window.update(Message::FocusProjectSearch);
+        }
+        let place = window.app.workspace.card_geometry(far).unwrap();
+        let scrolled = window.app.workspace.native_scroll(place.start, 1600.0);
+        let scrolled = window
+            .app
+            .apply_viewport(scrolled, false, DurableChange::None);
+        assert!(in_view(window.app));
+        window.run(scrolled);
+        let expected = if held {
+            sidebar::search_focus_id()
+        } else {
+            window.app.card_header_widget_id(far)
+        };
+        assert_eq!(window.focused(), Some(expected), "held: {held}");
+    }
+}
+
+/// Settling the channel in front again changes nothing on screen, and gives
+/// its chat a keyboard that nothing has.
+#[test]
+fn a_channel_settled_again_takes_a_keyboard_that_is_free() {
+    let (mut app, _root, target) = removal_lsp_app();
+    let (channel, chat) = channel_of_chats(&mut app, target.project, &[&target.repository]);
+    let mut window = super::super::tests::Keyboard::new(&mut app);
+    assert_eq!(window.focused(), None);
+    let settled = window.app.unasked(|app| app.select_channel(channel));
+    window.run(settled);
+    assert_eq!(window.focused(), Some(window.app.card_keyboard_focus(chat)));
+}
+
 #[test]
 fn a_project_read_in_the_background_leaves_the_keyboard_where_it_is() {
     let directory = tempfile::tempdir().unwrap();

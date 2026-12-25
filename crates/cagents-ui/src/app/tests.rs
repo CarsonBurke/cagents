@@ -16037,6 +16037,16 @@ impl<'a> Keyboard<'a> {
     /// Runs what `task` does at once to the window, and applies what it
     /// answers at once. What it waits for is left out.
     pub(super) fn run(&mut self, task: Task<Message>) {
+        self.run_task(task, true);
+    }
+
+    /// As [`Self::run`], without applying what the task answers, which may
+    /// start a session or a page.
+    pub(super) fn run_operations(&mut self, task: Task<Message>) {
+        self.run_task(task, false);
+    }
+
+    fn run_task(&mut self, task: Task<Message>, answers: bool) {
         use cosmic::iced::advanced::widget::operation::Outcome;
         use cosmic::iced::futures::FutureExt;
         use cosmic::iced::runtime::Action;
@@ -16061,7 +16071,7 @@ impl<'a> Keyboard<'a> {
                         }
                     }
                 }),
-                Action::Output(cosmic::Action::App(message)) => self.update(message),
+                Action::Output(cosmic::Action::App(message)) if answers => self.update(message),
                 _ => {}
             }
         }

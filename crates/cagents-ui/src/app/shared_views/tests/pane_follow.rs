@@ -192,6 +192,40 @@ fn a_window_follows_the_pane_it_was_showing_and_can_go_back() {
     assert_eq!(notice(&app), None);
 }
 
+/// Another client moves or closes the pane in front while someone types in the
+/// sidebar's search, and what they type goes on there.
+#[test]
+fn a_pane_moved_or_closed_elsewhere_leaves_the_keyboard_where_it_is() {
+    use crate::app::tests::Keyboard;
+
+    for closed in [false, true] {
+        let (mut app, source, destination, [moved, stays]) = two_panes(0);
+        let edge = transfer_edge(&app, moved.id, source, destination, uuid::Uuid::new_v4());
+        let mut window = Keyboard::new(&mut app);
+        window.update(Message::FocusProjectSearch);
+        let changed = if closed {
+            let view = &mut window.app.workspace_model.views[0];
+            view.revision += 1;
+            view.panes.remove(0);
+            window.app.reconcile_shared_views()
+        } else {
+            window
+                .app
+                .update(Message::WorkspaceModelObserved(Box::new(edge)))
+        };
+        window.run_operations(changed);
+        assert_eq!(
+            window.app.workspace.focused(),
+            Some(if closed { stays.id } else { moved.id })
+        );
+        assert_eq!(
+            window.focused(),
+            Some(crate::sidebar::search_focus_id()),
+            "closed: {closed}"
+        );
+    }
+}
+
 /// A terminal and a browser in "Drafts", the terminal shown by this window
 /// alone in a pane it named, with `focus` focused.
 fn a_terminal_of_this_windows_own(focus: usize) -> (Cagents, ChannelId, ChannelId, [Pane; 2]) {

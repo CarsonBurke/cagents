@@ -3135,7 +3135,12 @@ impl Cagents {
         .map(|next| sidebar::hand_on_from_channels(started.iter().map(|(id, ..)| *id), next));
         self.refresh_sidebar_channels();
         let leave = match successor {
-            Some((project_id, successor)) => self.land_after_channel(project_id, successor),
+            Some((project_id, successor)) if requested_here => {
+                self.land_after_channel(project_id, successor)
+            }
+            Some((project_id, successor)) => {
+                self.unasked(|app| app.land_after_channel(project_id, successor))
+            }
             None => Task::none(),
         };
         let mut tasks = Vec::with_capacity(started.len() + 2);
@@ -3430,13 +3435,12 @@ impl Cagents {
         removal: Removal,
     ) -> Task<Message> {
         let taken_by = self.release_outliving_panes(id, &outliving);
-        match removal {
-            // It went with the last pane closed here, whose closing decides
-            // where the keyboard goes.
-            Removal::Here | Removal::Unused => self.retire_channels(&[id], removal, taken_by),
-            Removal::Elsewhere | Removal::Missing => {
-                self.unasked(|app| app.retire_channels(&[id], removal, taken_by))
-            }
+        // It went with the last pane closed here, whose closing decides where
+        // the keyboard goes.
+        if removal == Removal::Here || (removal == Removal::Unused && self.channel_retiring(id)) {
+            self.retire_channels(&[id], removal, taken_by)
+        } else {
+            self.unasked(|app| app.retire_channels(&[id], removal, taken_by))
         }
     }
 
@@ -3940,7 +3944,7 @@ impl Cagents {
             return Task::none();
         };
         let (project_id, successor) = self.channel_successor(index);
-        self.land_after_channel(project_id, successor)
+        self.unasked(|app| app.land_after_channel(project_id, successor))
     }
 
     /// A scope that is going away cannot stay selected, and the workspace has

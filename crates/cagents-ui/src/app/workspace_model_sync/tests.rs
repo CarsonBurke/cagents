@@ -4701,6 +4701,22 @@ fn managed_display_fixture() -> (
     (app, agent, pane, destination)
 }
 
+/// An agent started elsewhere fills the empty channel in front while someone
+/// types in the sidebar's search, and what they type goes on there.
+#[test]
+fn an_agent_arriving_in_an_empty_channel_leaves_the_keyboard_where_it_is() {
+    let (mut app, agent, pane, destination) = managed_display_fixture();
+    app.workspace = Workspace::default();
+    app.workspace.resize_viewport(1100.0);
+    Arc::make_mut(&mut app.durable).active_channel = Some(destination);
+    let mut window = super::super::tests::Keyboard::new(&mut app);
+    window.update(Message::FocusProjectSearch);
+    let arrived = window.app.adopt_execution_agent(&agent).unwrap();
+    window.run_operations(arrived);
+    assert_eq!(window.app.workspace.focused(), Some(pane.id));
+    assert_eq!(window.focused(), Some(crate::sidebar::search_focus_id()));
+}
+
 fn unloaded_chat_label_fixture() -> (
     Cagents,
     crate::agent_execution::Agent,
