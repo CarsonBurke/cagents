@@ -12,7 +12,9 @@ pub enum DeviceCommand {
         name: String,
         /// What you'd type after ssh: user@host, or a name from ~/.ssh/config.
         host: String,
-        /// Where cagents is on that computer.
+        /// Where cagents is on that computer. Quote a path in its home folder,
+        /// as in '~/bin/cagents': unquoted, this computer's home takes the
+        /// place of ~.
         #[arg(long, value_name = "PATH", default_value = crate::device::INSTALLED_EXECUTABLE)]
         executable: String,
     },

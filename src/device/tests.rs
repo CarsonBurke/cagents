@@ -1991,6 +1991,24 @@ fn device_save_refuses_to_repoint_a_name_and_accepts_the_same_profile() {
 }
 
 #[test]
+fn a_device_nobody_saved_is_named_with_how_to_add_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let error = DeviceRegistry::new()
+        .connect_saved_from(path, "studio")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`cagents device add studio HOST`"),
+        "{error}"
+    );
+    // One that can't be added is not offered.
+    let unusable = not_saved("my studio").to_string();
+    assert!(!unusable.contains("device add"), "{unusable}");
+}
+
+#[test]
 fn adding_a_device_refuses_any_name_in_use() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("devices.json");

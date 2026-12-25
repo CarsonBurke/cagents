@@ -55,7 +55,9 @@ exceed either is refused. Windows saving at the same time each keep their device
 
 From a system terminal, `cagents device add NAME HOST` saves a device as
 **Connect** does, with `--executable PATH` when cagents is somewhere else there.
-It refuses a name you already use and doesn't connect; `cagents --device NAME ui`
+Quote a path in the device user's home, as in `--executable '~/bin/cagents'`:
+unquoted, your shell puts this computer's home in place of `~`. The command
+refuses a name you already use and doesn't connect; `cagents --device NAME ui`
 does.
 
 A profile can also have a `carrier`, whose `kind` says what the connection runs

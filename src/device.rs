@@ -568,7 +568,7 @@ impl DeviceRegistry {
             .devices
             .into_iter()
             .find(|saved| saved.device.name == name)
-            .ok_or_else(|| io::Error::other(format!("unknown device {name:?}")))?;
+            .ok_or_else(|| not_saved(name))?;
         let mirrored = saved.device_id.is_some()
             && loaded.bindings.bindings.get(&saved.device.name).copied() == saved.device_id;
         let binding =
@@ -1501,6 +1501,14 @@ fn validate(device: &Device) -> io::Result<()> {
     }
     Ok(())
 }
+/// Why there is no device `name`: nobody saved it, or nobody could.
+pub fn not_saved(name: &str) -> io::Error {
+    validate_name(name).err().unwrap_or_else(|| {
+        io::Error::other(format!(
+            "No saved device is named {name}. Add it with `cagents device add {name} HOST`, or with Connect to a device… in the app."
+        ))
+    })
+}
 pub fn select(name: Option<&str>) -> io::Result<()> {
     if name == Some("local") {
         LOCAL_CHOSEN.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1515,12 +1523,7 @@ pub fn select(name: Option<&str>) -> io::Result<()> {
         .devices
         .into_iter()
         .find(|saved| saved.device.name == name)
-        .ok_or_else(|| {
-            io::Error::other(format!(
-                "unknown device {name:?}; configure {}",
-                configuration.display()
-            ))
-        })?;
+        .ok_or_else(|| not_saved(name))?;
     let mirrored = saved.device_id.is_some()
         && loaded.bindings.bindings.get(&saved.device.name).copied() == saved.device_id;
     let binding = identity::Binding::with_mirror_state(configuration, saved.device_id, mirrored);
