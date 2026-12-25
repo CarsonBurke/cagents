@@ -272,7 +272,7 @@ add_android() {
 # as they do in Actions, and check them again on publication.
 add_file_lists() (
     directory=$1 archive='' scripts=''
-    archives=() source=(--source-commit "$2" --protocol "$3")
+    archives=() source=(--repository "$ROOT_DIR" --source-commit "$2" --protocol "$3")
     [[ $(printf '%s\n%s\n' "$VERSION" 0.2.20 | sort -V | head -n1) == 0.2.20 ]] || return 0
     for archive in "$directory/cagents-$VERSION-"{x86_64-unknown-linux-gnu,aarch64-apple-darwin}.tar.gz; do
         [[ ! -f $archive ]] || archives+=("$archive")

@@ -729,8 +729,8 @@ check_file_lists() {
     mkdir "$scripts"
     checkout_git archive "$SOURCE_COMMIT" scripts | tar -xf - -C "$scripts" \
         || fail "cannot read the scripts of $TAG"
-    "$scripts/scripts/release-files" check --source-commit "$SOURCE_COMMIT" --protocol "$protocol" \
-        --files "$directory" "${archives[@]}" \
+    "$scripts/scripts/release-files" check --repository "$ROOT_DIR" --source-commit "$SOURCE_COMMIT" \
+        --protocol "$protocol" --files "$directory" "${archives[@]}" \
         || fail 'the file lists and pieces do not match the archives'
 }
 
