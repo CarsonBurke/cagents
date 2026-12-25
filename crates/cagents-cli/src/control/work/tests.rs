@@ -973,6 +973,66 @@ fn a_removal_says_where_its_snapshot_can_be_restored() {
     assert_eq!(removed_human(&removed("/repo/.git")), restore);
 }
 
+/// The plan names the open candidates filed from the worktree it would remove,
+/// and says nothing where there are none.
+#[test]
+fn a_removal_plan_names_the_open_candidates_of_its_worktree() {
+    use cagents::{
+        candidates::{Candidate, CandidateId, State},
+        worktree_content::{Inspection, Verdict},
+    };
+    let plan = RemovalPlan {
+        project: "/repo/.git".into(),
+        project_name: "repo".into(),
+        item: "login".into(),
+        inspection: Inspection {
+            path: "/repo/.worktrees/login".into(),
+            branch: Some("login".into()),
+            head: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            verdict: Verdict::CommitsKept,
+            landed_in: None,
+            staged: 0,
+            modified: 0,
+            untracked: 0,
+            untracked_bytes: 0,
+            filtered: Vec::new(),
+            nested: Vec::new(),
+            ignored: Vec::new(),
+            ignored_total: 0,
+            token: Some("token".into()),
+        },
+        merged_pull_request: None,
+    };
+    let candidate = |title: &str, worktree: &str| Candidate {
+        id: CandidateId::new_v4(),
+        title: title.into(),
+        description: String::new(),
+        project: "/repo/.git".into(),
+        worktree: worktree.into(),
+        branch: "login".into(),
+        base_branch: "refs/heads/main".into(),
+        author: None,
+        created_ms: NOW,
+        updated_ms: NOW,
+        state: State::Open,
+        channel: None,
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    };
+    let open = vec![
+        candidate("Fix the login", "/repo/.worktrees/login"),
+        candidate("Elsewhere", "/repo/.worktrees/login-2"),
+    ];
+    let titles = filed_from(open, &plan.inspection.path);
+    let described = plan_human(&plan, &titles);
+    assert!(
+        described.contains("The candidate “Fix the login” is still open in this worktree."),
+        "{described}"
+    );
+    assert!(!plan_human(&plan, &[]).contains("candidate"));
+}
+
 #[test]
 fn non_utf8_card_json_preserves_the_action_identifier_and_escaped_label() {
     let mut invalid = card(r"legacy-\xFF", Column::InProgress);

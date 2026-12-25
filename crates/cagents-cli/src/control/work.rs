@@ -626,13 +626,21 @@ fn remove(
     let Response::RemovalPlan(plan) = daemon.send(request, timeout)? else {
         return Err(AppError::new("work", "Unexpected Work board response"));
     };
+    // Something to know, not to stop for, so a daemon that can't say leaves
+    // it out.
+    let open_candidates = daemon
+        .client
+        .open_candidates(plan.project.clone())
+        .ok()
+        .flatten()
+        .map(|open| filed_from(open, &plan.inspection.path));
     // The removal, which may take minutes, asks on a connection of its own.
     drop(daemon);
-    let described = plan_human(&plan);
+    let described = plan_human(&plan, open_candidates.as_deref().unwrap_or_default());
     if arguments.dry_run {
         return Ok(CommandOutput {
             command: "work.rm",
-            data: json!({ "plan": plan, "removed": null }),
+            data: json!({ "plan": plan, "open_candidates": open_candidates, "removed": null }),
             human: described,
         });
     }
@@ -687,7 +695,7 @@ fn remove(
     Ok(CommandOutput {
         command: "work.rm",
         human: removed_human(&removed),
-        data: json!({ "plan": plan, "removed": removed }),
+        data: json!({ "plan": plan, "open_candidates": open_candidates, "removed": removed }),
     })
 }
 
@@ -762,8 +770,17 @@ fn snapshots_output(
     }
 }
 
-/// The plan's verdict, then what it counted and what removal deletes.
-fn plan_human(plan: &RemovalPlan) -> String {
+/// The titles of the candidates in `open` that were filed from `worktree`.
+fn filed_from(open: Vec<cagents::candidates::Candidate>, worktree: &Path) -> Vec<String> {
+    open.into_iter()
+        .filter(|candidate| candidate.worktree.starts_with(worktree))
+        .map(|candidate| candidate.title)
+        .collect()
+}
+
+/// The plan's verdict, then the open candidates filed from the worktree, what
+/// it counted and what removal deletes.
+fn plan_human(plan: &RemovalPlan, open_candidates: &[String]) -> String {
     let inspection = &plan.inspection;
     let mut lines = vec![
         format!(
@@ -774,6 +791,10 @@ fn plan_human(plan: &RemovalPlan) -> String {
         ),
         plan.summary(),
     ];
+    lines.extend(
+        cagents::candidates::losing_checkout(open_candidates)
+            .map(|told| super::format::visible(&told)),
+    );
     if let Some(number) = plan.merged_pull_request {
         lines.push(format!("Pull request #{number} merged at this commit."));
     }

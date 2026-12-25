@@ -3173,6 +3173,32 @@ impl ControlClient {
         )
     }
 
+    /// The open candidates of `project`, newest first; `None` from a peer
+    /// that can't filter its list.
+    pub fn open_candidates(
+        &mut self,
+        project: PathBuf,
+    ) -> Result<Option<Vec<crate::candidates::Candidate>>, ControlError> {
+        let filter = crate::candidates::ListFilter {
+            project: Some(project),
+            state: Some(crate::candidates::ListState::Active),
+            has_pull_request: None,
+        };
+        let mut open = Vec::new();
+        let mut before = None;
+        loop {
+            let limit = crate::candidates::MAX_LIMIT;
+            let Some(page) = self.list_candidates(filter.clone(), before, limit)? else {
+                return Ok(None);
+            };
+            open.extend(page.rows.into_iter().map(|row| row.candidate));
+            before = page.earlier;
+            if before.is_none() {
+                return Ok(Some(open));
+            }
+        }
+    }
+
     pub fn shutdown_with_policy(
         &mut self,
         require_empty: bool,

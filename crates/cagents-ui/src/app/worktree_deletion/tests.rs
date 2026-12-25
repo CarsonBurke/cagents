@@ -536,7 +536,7 @@ fn a_group_totals_what_each_member_loses() {
         },
         ..ignoring.clone()
     };
-    let total = |reviews: &[Review]| group_consequences(reviews.iter());
+    let total = |reviews: &[Review]| group_consequences(reviews.iter(), 0);
     assert_eq!(
         total(&[unpushed(Some("feature")), unpushed(None), ignoring]),
         Consequences {
@@ -555,6 +555,10 @@ fn a_group_totals_what_each_member_loses() {
             "The folders of 2 of these worktrees aren't there. If you moved one or its disk isn't \
              connected, cancel."
         ]
+    );
+    assert_eq!(
+        group_consequences([].into_iter(), 2).lost,
+        ["2 of these worktrees have work still open as a candidate, named above."]
     );
     assert!(
         consequences(&missing, Telling::Listed)
@@ -703,9 +707,9 @@ fn only_a_lock_an_interrupted_creation_left_is_cleared_for_a_deletion() {
 }
 
 /// Two candidates filed from one worktree: it can go with both, and not with
-/// one alone.
+/// one alone, while a person who chose the worktree itself is told of them.
 #[test]
-fn a_worktree_stays_for_an_open_candidate_that_is_not_being_dismissed() {
+fn an_open_candidate_keeps_its_worktree_from_the_dismissal_of_another() {
     use crate::candidates::State;
     let candidate = |title: &str, worktree: &str| Candidate {
         id: CandidateId::new_v4(),
@@ -730,29 +734,60 @@ fn a_worktree_stays_for_an_open_candidate_that_is_not_being_dismissed() {
         candidate("Drop the cache", "/repo/feature"),
         candidate("Elsewhere", "/repo/feature-2"),
     ];
-    let judged = |answer, dismissing: &[CandidateId]| {
-        unless_kept(answer, &subject(), dismissing, |project| {
+    let judged = |answer, cause: &Cause| {
+        beside_candidates(answer, &subject(), cause, |project| {
             assert_eq!(project, Path::new("/repo/.git"));
             Ok(open.to_vec())
         })
     };
     let [first, second, _] = open.each_ref().map(|candidate| candidate.id);
 
-    let kept = judged(Answer::clean(), &[first]);
+    let (kept, _) = judged(Answer::clean(), &Cause::Dismissal(vec![first]));
     assert_eq!(kept.consent(false), None);
     let refusal = kept.refusal().unwrap();
     assert!(
         refusal.contains("“Drop the cache” is still open"),
         "{refusal}"
     );
-    let refusal = judged(Answer::clean(), &[]).refusal().unwrap();
-    assert!(refusal.contains("“Use a cache” and 1 more"), "{refusal}");
-    assert_eq!(judged(Answer::clean(), &[first, second]), Answer::clean());
+    let both = Cause::Dismissal(vec![first, second]);
+    assert_eq!(judged(Answer::clean(), &both), (Answer::clean(), None));
 
-    // What already refuses is said as it is, and the daemon still refuses
-    // what couldn't be asked about here.
+    let (answer, told) = judged(Answer::clean(), &Cause::Chosen);
+    assert_eq!(answer, Answer::clean(), "the person decides");
+    let told = told.unwrap();
+    assert!(told.contains("“Use a cache” and 1 more"), "{told}");
+    assert!(!told.contains("Dismiss"), "{told}");
+
+    // What already refuses is said as it is.
     let refused = Answer::Refused("It is locked.".into());
-    assert_eq!(judged(refused.clone(), &[]), refused);
-    let unknown = unless_kept(Answer::clean(), &subject(), &[], |_| Err("offline".into()));
-    assert_eq!(unknown, Answer::clean());
+    assert_eq!(judged(refused.clone(), &both), (refused, None));
+    // What can't be ruled out keeps it from a dismissal alone.
+    let unknown = |cause| {
+        beside_candidates(
+            Answer::clean(),
+            &subject(),
+            cause,
+            |_| Err("offline".into()),
+        )
+        .0
+    };
+    assert_eq!(unknown(&Cause::Chosen), Answer::clean());
+    assert!(matches!(unknown(&both), Answer::Kept(reason) if reason.contains("offline")));
+
+    // Right before the deletion those dismissed are closed, so whatever is
+    // open then counts, whether it was filed since the review or its own
+    // dismissal failed.
+    let consent = Answer::clean().consent(false).unwrap();
+    let ensure =
+        |cause, open: Vec<Candidate>| ensure_unshared(&subject(), &consent, cause, |_| Ok(open));
+    assert_eq!(ensure(&both, vec![open[2].clone()]), Ok(()));
+    let failure = ensure(&both, vec![open[1].clone()]).unwrap_err();
+    assert!(
+        failure.reason.contains("“Drop the cache” is still open"),
+        "{failure:?}"
+    );
+    assert_eq!(ensure(&Cause::Chosen, open.to_vec()), Ok(()));
+    let failure =
+        ensure_unshared(&subject(), &consent, &both, |_| Err("offline".into())).unwrap_err();
+    assert!(failure.reason.contains("offline"), "{failure:?}");
 }

@@ -355,8 +355,8 @@ impl Scope {
 
     /// Refuses while something no session's closing ends will use the
     /// worktree: an agent still to start there, an automation run with no
-    /// session there, an open candidate, or an account operation on a
-    /// credential directory inside it.
+    /// session there, or an account operation on a credential directory
+    /// inside it.
     pub(super) fn ensure_unclaimed(&self, host: &SharedHost) -> Result<(), String> {
         let registry = super::agent_execution::registry(host)?;
         let (agents, automations) = {
@@ -394,19 +394,8 @@ impl Scope {
                 );
             }
         }
-        self.ensure_no_open_candidate(host)?;
         super::account_lifecycle::ensure_paths(host, [self.path.clone()])
             .map_err(|error| error.message)
-    }
-
-    /// Refuses while a candidate filed from the worktree is open: it could no
-    /// longer become a pull request.
-    pub(super) fn ensure_no_open_candidate(&self, host: &SharedHost) -> Result<(), String> {
-        let Some(candidates) = host.services().candidates() else {
-            return Ok(());
-        };
-        let open = candidates.open_in(|worktree| self.contains(worktree))?;
-        crate::candidates::keeping(&open).map_or(Ok(()), Err)
     }
 
     /// Gives the automations whose agents a deletion just closed a while to

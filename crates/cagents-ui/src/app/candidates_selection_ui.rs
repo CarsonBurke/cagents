@@ -193,7 +193,7 @@ impl Cagents {
             .iter()
             .map(|member| member.id)
             .collect::<Vec<_>>();
-        self.check_worktree_deletions(worktrees, &dismissing)
+        self.check_worktree_deletions(worktrees, &worktree_deletion::Cause::Dismissal(dismissing))
     }
 
     /// Whether a worktree's review is still due or refused, so there is
@@ -328,7 +328,12 @@ impl Cagents {
             };
             match blocker {
                 Some(blocker) => kept.push(blocker),
-                None => tasks.push(self.delete_selected_worktree(project, worktree, consent)),
+                None => tasks.push(self.delete_selected_worktree(
+                    project,
+                    worktree,
+                    consent,
+                    worktree_deletion::Cause::Dismissal(Vec::new()),
+                )),
             }
         }
         // The dismissal's summary leads, with any worktree kept after it.

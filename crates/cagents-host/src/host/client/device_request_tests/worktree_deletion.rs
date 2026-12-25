@@ -264,41 +264,28 @@ fn an_agent_still_starting_keeps_the_worktree_and_its_sessions() {
     });
 }
 
-/// Two candidates filed from one worktree: dismissing one leaves the other
-/// needing it, whichever way the worktree would go.
+/// The dialog and the plan name the open candidate, so whoever confirms has
+/// decided: the worktree goes, and the candidate stays open to read.
 #[test]
-fn an_open_candidate_keeps_the_worktree_another_was_dismissed_from() {
-    use crate::host::{
-        candidates::tests::{dismiss, file},
-        worktree_removal::ensure_removable_now,
-    };
+fn a_confirmed_deletion_takes_a_worktree_an_open_candidate_uses() {
+    use crate::host::candidates::tests::file;
     isolated(|fixture| {
-        let file = |title| file(&fixture.host, &fixture.root, &fixture.worktree, title);
-        let (first, second) = (file("Use a cache"), file("Drop the cache"));
-        // What `cagents work rm` and the finished worktrees' removal ask.
-        let error = ensure_removable_now(&fixture.host, &fixture.worktree).unwrap_err();
-        assert!(error.contains("still open"), "{error}");
-
-        let terminal = spawn(&fixture.host, &fixture.worktree).id;
-        let confirmed = fixture.confirm(&fixture.review());
-        let error = fixture.delete(&confirmed).unwrap_err();
-        assert!(error.contains("and 1 more are still open"), "{error}");
-
-        dismiss(&fixture.host, first);
-        let error = fixture.delete(&confirmed).unwrap_err();
-        assert!(error.contains("“Drop the cache” is still open"), "{error}");
-        let error =
-            process_request(&fixture.host, USER, remove_request(&fixture.root, true)).unwrap_err();
-        assert!(error.message.contains("“Drop the cache”"), "{error:?}");
-        assert!(fixture.worktree.exists() && fixture.registered());
-        assert!(
-            fixture.hosts(terminal),
-            "nothing closes for a deletion that can't be"
+        file(
+            &fixture.host,
+            &fixture.root,
+            &fixture.worktree,
+            "Use a cache",
         );
-
-        dismiss(&fixture.host, second);
         fixture.deleted(&fixture.confirm(&fixture.review()));
         assert!(!fixture.worktree.exists());
+
+        let candidates = fixture.host.services().candidates().unwrap();
+        let page = candidates
+            .list_filtered(&fixture.host, Default::default(), None, 10)
+            .unwrap();
+        let candidate = &page.rows[0].candidate;
+        assert_eq!(candidate.state, crate::candidates::State::Open);
+        assert!(candidate.worktree_gone);
     });
 }
 

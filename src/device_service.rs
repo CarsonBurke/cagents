@@ -2339,31 +2339,15 @@ pub fn request_worktree_deletion(
 }
 
 /// The open candidates of `project` on the computer this window shows, newest
-/// first. None from a daemon that can't list them.
+/// first.
 #[cfg(feature = "ui")]
 pub fn request_open_candidates(
     project: PathBuf,
 ) -> Result<Vec<crate::candidates::Candidate>, String> {
-    use crate::candidates::{ListFilter, ListState, MAX_LIMIT};
-    let mut client = editor_client()?;
-    let filter = ListFilter {
-        project: Some(project),
-        state: Some(ListState::Active),
-        has_pull_request: None,
-    };
-    let mut open = Vec::new();
-    let mut before = None;
-    while let Some(page) = client
-        .list_candidates(filter.clone(), before, MAX_LIMIT)
+    editor_client()?
+        .open_candidates(project)
         .map_err(reader_message)?
-    {
-        open.extend(page.rows.into_iter().map(|row| row.candidate));
-        before = page.earlier;
-        if before.is_none() {
-            break;
-        }
-    }
-    Ok(open)
+        .ok_or_else(|| "cagents' background service is too old to say".into())
 }
 
 #[cfg(feature = "ui")]

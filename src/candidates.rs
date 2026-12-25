@@ -40,15 +40,29 @@ pub struct Candidate {
     pub session_ended: bool,
 }
 
-/// Why a worktree stays: the candidates titled `open` were filed from it.
+/// Why a dismissal leaves a worktree: the candidates titled `open` were filed
+/// from it.
 pub fn keeping(open: &[String]) -> Option<String> {
+    still_open(open, "Dismiss it first.", "Dismiss them first.")
+}
+
+/// What someone who deletes a worktree should know: the candidates titled
+/// `open` were filed from it.
+pub fn losing_checkout(open: &[String]) -> Option<String> {
+    still_open(
+        open,
+        "Once the worktree is gone, its page can't open a pull request.",
+        "Once the worktree is gone, their pages can't open pull requests.",
+    )
+}
+
+fn still_open(open: &[String], one: &str, several: &str) -> Option<String> {
     let (first, more) = open.split_first()?;
     Some(if more.is_empty() {
-        format!("The candidate “{first}” is still open in this worktree. Dismiss it first.")
+        format!("The candidate “{first}” is still open in this worktree. {one}")
     } else {
         format!(
-            "The candidate “{first}” and {} more are still open in this worktree. Dismiss them \
-             first.",
+            "The candidate “{first}” and {} more are still open in this worktree. {several}",
             more.len()
         )
     })

@@ -346,19 +346,11 @@ pub(in crate::host) fn file(
         directory: Some(worktree.to_owned()),
         base_branch: Some("main".into()),
     };
-    answer(host, request);
-    id
-}
-
-pub(in crate::host) fn dismiss(host: &SharedHost, id: CandidateId) {
-    answer(host, Request::Discard { id });
-}
-
-fn answer(host: &SharedHost, request: Request) {
     let candidates = host.services().candidates().unwrap();
     candidates
         .process(host, Authority::default(), request)
         .unwrap();
+    id
 }
 
 #[test]

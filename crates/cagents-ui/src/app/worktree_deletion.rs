@@ -31,34 +31,43 @@ async fn in_turn<T: Send + 'static>(
 
 /// [`review`], in its turn. `creations` holds this window's worktree
 /// creations, one of which may have stopped before unlocking its worktree.
-/// The candidates in `dismissing` close before the deletion.
+/// Beside the answer is what the person should know of the open candidates
+/// filed from the worktree.
 pub(super) async fn reviewed(
     subject: Subject,
     creations: Option<Arc<StateStore>>,
-    dismissing: Vec<CandidateId>,
-) -> Answer {
+    cause: Cause,
+) -> (Answer, Option<String>) {
     in_turn(&REVIEWS, move || {
         let answer = review_unlocked(&subject, review, |subject| {
             creations.is_some_and(|store| clear_abandoned_lock(subject, &store))
         });
-        unless_kept(
+        beside_candidates(
             answer,
             &subject,
-            &dismissing,
+            &cause,
             crate::device_service::request_open_candidates,
         )
     })
     .await
-    .unwrap_or_else(|error| Answer::unknown(&error.to_string()))
+    .unwrap_or_else(|error| (Answer::unknown(&error.to_string()), None))
 }
 
 /// [`delete`], in its turn, with `after` on what it deleted.
 pub(super) async fn deleted(
     subject: Subject,
     consent: Consent,
+    cause: Cause,
     after: impl FnOnce(&Subject, &Done) + Send + 'static,
 ) -> Result<Box<Done>, Failure> {
     in_turn(&DELETIONS, move || {
+        // Another candidate may have been filed since the review.
+        ensure_unshared(
+            &subject,
+            &consent,
+            &cause,
+            crate::device_service::request_open_candidates,
+        )?;
         let done = delete(&subject, &consent)?;
         after(&subject, &done);
         Ok(Box::new(done))
@@ -80,6 +89,17 @@ pub(super) struct Subject {
     pub(super) device_main: Option<PathBuf>,
 }
 
+/// Why a worktree is to go, which decides what an open candidate filed from
+/// it changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Cause {
+    /// The person chose the worktree. They are told of the candidate.
+    Chosen,
+    /// The person dismissed candidates, or is about to dismiss these.
+    /// Another one keeps the worktree.
+    Dismissal(Vec<CandidateId>),
+}
+
 /// The daemon's answer about one worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
@@ -87,7 +107,8 @@ pub enum Answer {
     /// A device from before reviews would remove it: it is clean. The
     /// identity binds the removal where the device supports that.
     DeviceRemovable(Option<Box<CheckoutIdentity>>),
-    /// An open candidate keeps it, as this says.
+    /// It stays when its candidate is dismissed: another open one uses it, as
+    /// this says, or none could be ruled out.
     Kept(String),
     /// Why there is nothing to confirm, as sentences.
     Refused(String),
@@ -102,6 +123,18 @@ pub enum Consent {
         delete_branch: bool,
     },
     Device(Option<Box<CheckoutIdentity>>),
+}
+
+impl Consent {
+    /// The folder to delete, named as candidates name it where the daemon
+    /// resolved it; `None` if it is gone, and with it what a candidate could
+    /// use.
+    fn folder<'a>(&'a self, subject: &'a Subject) -> Option<&'a Path> {
+        match self {
+            Self::Review { review, .. } => Some(review.inspection()?.path.as_path()),
+            Self::Device(_) => Some(&subject.path),
+        }
+    }
 }
 
 impl Answer {
@@ -171,26 +204,46 @@ impl Answer {
     }
 }
 
+#[derive(Debug)]
+struct Check {
+    number: u64,
+    answer: Option<Answer>,
+    /// What the person should know of the open candidates filed from it.
+    candidates: Option<String>,
+}
+
 /// The answers the open confirmations wait for or show, by worktree.
 #[derive(Debug, Default)]
 pub(super) struct Checks {
     /// Numbers each question, so an answer to an earlier one is dropped.
     next: u64,
-    checks: HashMap<WorktreeId, (u64, Option<Answer>)>,
+    checks: HashMap<WorktreeId, Check>,
 }
 
 impl Checks {
     pub(super) fn ask(&mut self, worktree: WorktreeId) -> u64 {
         self.next += 1;
-        self.checks.insert(worktree, (self.next, None));
+        let check = Check {
+            number: self.next,
+            answer: None,
+            candidates: None,
+        };
+        self.checks.insert(worktree, check);
         self.next
     }
 
     /// Whether `answer` was to the latest question about `worktree`.
-    pub(super) fn answered(&mut self, worktree: WorktreeId, check: u64, answer: Answer) -> bool {
+    pub(super) fn answered(
+        &mut self,
+        worktree: WorktreeId,
+        number: u64,
+        answer: Answer,
+        candidates: Option<String>,
+    ) -> bool {
         match self.checks.get_mut(&worktree) {
-            Some((number, slot)) if *number == check => {
-                *slot = Some(answer);
+            Some(check) if check.number == number => {
+                check.answer = Some(answer);
+                check.candidates = candidates;
                 true
             }
             _ => false,
@@ -198,7 +251,11 @@ impl Checks {
     }
 
     pub(super) fn answer(&self, worktree: WorktreeId) -> Option<&Answer> {
-        self.checks.get(&worktree)?.1.as_ref()
+        self.checks.get(&worktree)?.answer.as_ref()
+    }
+
+    pub(super) fn candidates(&self, worktree: WorktreeId) -> Option<&str> {
+        self.checks.get(&worktree)?.candidates.as_deref()
     }
 }
 
@@ -293,36 +350,77 @@ fn review_unlocked(
     }
 }
 
-/// [`Answer::Kept`] in place of an `answer` that lets the worktree go while an
-/// open candidate outside `dismissing` was filed from it. The daemon refuses
-/// that deletion; this says so before anything is confirmed, so not knowing
-/// is no reason to refuse here.
-fn unless_kept(
+/// What the open candidates filed from the worktree make of an `answer` that
+/// lets it go: they keep it from a dismissal of others, and are something to
+/// know of for a person who chose to delete it.
+fn beside_candidates(
     answer: Answer,
     subject: &Subject,
-    dismissing: &[CandidateId],
+    cause: &Cause,
     open: impl FnOnce(PathBuf) -> Result<Vec<Candidate>, String>,
-) -> Answer {
-    let folder = match &answer {
-        Answer::Reviewed(review) if review.refusal().is_none() => match review.inspection() {
-            // As the daemon resolved it, which is how candidates name it.
-            Some(inspection) => inspection.path.as_path(),
-            // Its folder is gone, and with it what a candidate could use.
-            None => return answer,
-        },
-        Answer::DeviceRemovable(_) => subject.path.as_path(),
-        _ => return answer,
+) -> (Answer, Option<String>) {
+    let Some(consent) = answer.consent(false) else {
+        return (answer, None);
     };
-    let titles = open(subject.repository.clone())
-        .inspect_err(|error| tracing::warn!(%error, "could not read the open candidates"))
-        .unwrap_or_default()
+    match cause {
+        Cause::Chosen => {
+            let titles = filed_from(subject, &consent, &[], open)
+                .inspect_err(|error| tracing::warn!(%error, "could not read the open candidates"))
+                .unwrap_or_default();
+            (answer, crate::candidates::losing_checkout(&titles))
+        }
+        Cause::Dismissal(closing) => match filed_from(subject, &consent, closing, open) {
+            Ok(titles) => (
+                crate::candidates::keeping(&titles).map_or(answer, Answer::Kept),
+                None,
+            ),
+            Err(error) => (Answer::Kept(unknown_candidates(&error)), None),
+        },
+    }
+}
+
+/// Stops the deletion a dismissal leads to while an open candidate was filed
+/// from the worktree. Those dismissed are closed by now, so one that is open
+/// is another, or one whose dismissal failed.
+fn ensure_unshared(
+    subject: &Subject,
+    consent: &Consent,
+    cause: &Cause,
+    open: impl FnOnce(PathBuf) -> Result<Vec<Candidate>, String>,
+) -> Result<(), Failure> {
+    if *cause == Cause::Chosen {
+        return Ok(());
+    }
+    let titles = filed_from(subject, consent, &[], open)
+        .map_err(|error| Failure::retry(unknown_candidates(&error)))?;
+    crate::candidates::keeping(&titles).map_or(Ok(()), |reason| Err(Failure::retry(reason)))
+}
+
+fn unknown_candidates(error: &str) -> String {
+    format!(
+        "Couldn't check whether another open candidate uses it: {}.",
+        error.trim_end_matches('.')
+    )
+}
+
+/// The titles of the open candidates filed from the folder `consent` deletes,
+/// without those in `closing`.
+fn filed_from(
+    subject: &Subject,
+    consent: &Consent,
+    closing: &[CandidateId],
+    open: impl FnOnce(PathBuf) -> Result<Vec<Candidate>, String>,
+) -> Result<Vec<String>, String> {
+    let Some(folder) = consent.folder(subject) else {
+        return Ok(Vec::new());
+    };
+    Ok(open(subject.repository.clone())?
         .into_iter()
         .filter(|candidate| {
-            candidate.worktree.starts_with(folder) && !dismissing.contains(&candidate.id)
+            candidate.worktree.starts_with(folder) && !closing.contains(&candidate.id)
         })
         .map(|candidate| candidate.title)
-        .collect::<Vec<_>>();
-    crate::candidates::keeping(&titles).map_or(answer, Answer::Kept)
+        .collect())
 }
 
 /// Unlocks the worktree if a creation in `store` locked it and stopped
@@ -721,9 +819,13 @@ fn short_ref(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-/// What deleting several worktrees together saves and loses, in total. The
-/// group's list says it of each.
-pub(super) fn group_consequences<'a>(reviews: impl Iterator<Item = &'a Review>) -> Consequences {
+/// What deleting several worktrees together saves and loses, in total, when
+/// open candidates were filed from `shared` of them. The group's list says it
+/// of each.
+pub(super) fn group_consequences<'a>(
+    reviews: impl Iterator<Item = &'a Review>,
+    shared: usize,
+) -> Consequences {
     let (mut saved, mut unpushed, mut ignored, mut missing) = (0, 0, 0, 0);
     for review in reviews {
         let Some(inspection) = review.inspection() else {
@@ -760,6 +862,12 @@ pub(super) fn group_consequences<'a>(reviews: impl Iterator<Item = &'a Review>) 
         said.lost.push(format!(
             "{} that will be lost, named above.",
             has(ignored, "ignored files")
+        ));
+    }
+    if shared > 0 {
+        said.lost.push(format!(
+            "{}, named above.",
+            has(shared, "work still open as a candidate")
         ));
     }
     if unpushed > 0 {
