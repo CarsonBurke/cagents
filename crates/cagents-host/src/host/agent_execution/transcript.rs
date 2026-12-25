@@ -21,7 +21,7 @@ use crate::{
         self, Item, ItemContent, Launch, Phase, Role,
         protocol::codex::rollout::{Batch, CursorHints, Ending, IdHint, IdHints, Rollout},
     },
-    model::TerminalId,
+    model::{MIN_ID_PREFIX, TerminalId},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -33,8 +33,6 @@ mod antigravity;
 mod json_lines;
 mod muse;
 
-/// The shortest handle accepted, as for messages.
-const MIN_HANDLE: usize = 4;
 /// Provider history pages read for one reply before it stops with a cursor.
 const MAX_PAGES: usize = 4_096;
 
@@ -417,9 +415,9 @@ fn resolve(
         };
     }
     let handle = handle.to_ascii_lowercase();
-    if handle.len() < MIN_HANDLE {
+    if handle.len() < MIN_ID_PREFIX {
         return Err(format!(
-            "Name the session by at least {MIN_HANDLE} characters of its ID"
+            "Name the session by at least {MIN_ID_PREFIX} characters of its ID"
         ));
     }
     let matches = |id: &dyn std::fmt::Display| id.to_string().starts_with(&handle);
@@ -501,7 +499,7 @@ fn add_saved_consoles(
 ) -> Result<HashSet<TerminalId>, String> {
     let mut durable_consoles = HashSet::new();
     let prefix = handle.to_ascii_lowercase();
-    if handle == "parent" || prefix.len() < MIN_HANDLE {
+    if handle == "parent" || prefix.len() < MIN_ID_PREFIX {
         return Ok(durable_consoles);
     }
     let (origin, _) = match super::checked_caller(host, authority) {
@@ -1013,10 +1011,8 @@ impl Source {
     /// Reads a Claude conversation from its end, indexing more of it only
     /// when `read` needs what came before. The last read has all of it.
     fn read_claude<T>(&self, read: impl Fn(&mut Claude) -> Result<T, String>) -> Result<T, String> {
-        const ENDINGS: [u64; 2] = [8 * 1024 * 1024, 64 * 1024 * 1024];
         let length = std::fs::metadata(self.path()?).map_or(0, |metadata| metadata.len());
-        // One that is most of the file saves too little to be tried first.
-        for bytes in ENDINGS.into_iter().filter(|bytes| *bytes < length / 2) {
+        for bytes in chat::protocol::claude_history_endings(length) {
             let ending = chat::protocol::create_claude_history_ending(&self.launch, bytes)
                 .and_then(Claude::new)
                 .and_then(|mut history| read(&mut history));

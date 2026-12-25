@@ -71,8 +71,8 @@ mod lineage;
 mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
-    AgentRunUpdateRisk, Cause, EARLIER_MESSAGES, Forgone, HeldRun, RESUMED_SIGN_IN_KEY, Selection,
-    UNVERIFIED_BEHIND, UpdateSuspension,
+    AgentRunUpdateRisk, Cause, CutRun, EARLIER_MESSAGES, Forgone, HeldRun, RESUMED_SIGN_IN_KEY,
+    Selection, UNVERIFIED_BEHIND, UpdateSuspension,
 };
 pub(in crate::host) use late_sync::LateSync;
 pub(super) use limit_waits::{AutomationWait, KeptSettings, LimitWait, WaitPhase, WaitsFor};
@@ -772,7 +772,11 @@ impl Registry {
         &self,
         id: crate::model::TerminalId,
     ) -> Result<Option<ChannelId>, String> {
-        self.title_channel(views::store::chat_pane(&self.db, id)?)
+        let card = match views::store::chat_pane(&self.db, id)? {
+            Some(card) => Some(card),
+            None => views::store::terminal_pane(&self.db, id)?,
+        };
+        self.title_channel(card)
     }
 
     pub(crate) fn title_channel_for_terminal(

@@ -154,7 +154,7 @@ provider_cli_storage_limit_mib = 8192
 work_stale_after_days = 7
 candidates_enabled = true
 terminal_keeps_shell_keys = true
-shortcut_defaults_revision = 11
+shortcut_defaults_revision = 12
 preference_defaults_revision = 5
 
 [keyboard_shortcuts]
@@ -183,8 +183,8 @@ review_toggle_viewed = ["Alt+V"]
 review_next_file = ["Alt+Down"]
 review_previous_file = ["Alt+Up"]
 review_next_unviewed = ["Alt+Shift+Down"]
-review_next_change = ["Alt+J"]
-review_previous_change = ["Alt+K"]
+review_next_change = ["Alt+J", "F7"]
+review_previous_change = ["Alt+K", "Shift+F7"]
 toggle_tab_focus = ["Ctrl+Shift+M"]
 next_decision = ["Alt+Shift+A"]
 end_chat = []
@@ -306,7 +306,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `lsp_idle_timeout_seconds` | integer | `600` | Idle language-server lifetime after its final document closes (1 second to 7 days) |
 | `lsp_max_sessions` | integer | `8` | Global language-server limit (1–64); idle servers are evicted in least recently used order, active documents are preserved |
 | `language_servers` | array of tables | built-in list | See [Language servers](#language-servers). An empty list turns off language servers |
-| `shortcut_defaults_revision` | integer | `11` | The revision of the built-in shortcut defaults the file's `[keyboard_shortcuts]` has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
+| `shortcut_defaults_revision` | integer | `12` | The revision of the built-in shortcut defaults the file's `[keyboard_shortcuts]` has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `palette_recents` | array of strings | `[]` | What was last run from the command palette. Written by cagents |
 | `preference_defaults_revision` | integer | `5` | The revision of the built-in preference defaults the file has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `keyboard_shortcuts.*` | array of strings | shown above | See [Keyboard shortcuts](#keyboard-shortcuts) |
@@ -380,7 +380,7 @@ modifiers, joined by `+`. Names are case-insensitive.
   width, **Alt+I** to toggle the inspector, **Alt+Shift+I** to show or hide every
   pane's inspector at once, **Alt+A** to show only projects
   needing attention, **Alt+Shift+A** and **Alt+Shift+Z** to go to the next and
-  previous agent waiting, failed or unread, and **Ctrl+T** to create a native
+  previous agent waiting, failed, out of usage, unknown outcome or unread, and **Ctrl+T** to create a native
   thread tab.
 - `find_in_pane` (**Ctrl+F**) finds in the focused editor, chat transcript or
   terminal scrollback, and searches projects from a pane without Find.
@@ -599,6 +599,8 @@ them back as version 3 the next time it saves.
   | `chat_account` | `Ctrl+Shift+A` (revisions 1–7), `Ctrl+U` (revision 8), `Ctrl+A` (revision 9) | `Ctrl+E` |
   | `toggle_inspector` | `Ctrl+Shift+I` (revisions 1–7) | `Alt+I` |
   | `new_native_thread` | `Ctrl+Shift+N` | `Ctrl+T`, `Ctrl+Shift+N` |
+  | `review_next_change` | `Alt+J` (revisions 1–11) | `Alt+J`, `F7` |
+  | `review_previous_change` | `Alt+K` (revisions 1–11) | `Alt+K`, `Shift+F7` |
 
   An action the table leaves out counts as on its old default. A version-2
   file that spells `previous_column` as `"Alt+Q"` or `next_column` as
@@ -606,7 +608,7 @@ them back as version 3 the next time it saves.
   changed, extended, or emptied keeps your chords. A new chord
   another action already uses is not taken from it; if that leaves an action
   with no new chord, it keeps its old default. The next save records
-  `shortcut_defaults_revision = 11`, after which an old default you choose
+  `shortcut_defaults_revision = 12`, after which an old default you choose
   again is kept.
 - **New preference defaults:** a file at an older `preference_defaults_revision`
   (one without it is at revision 1) may hold a preference cagents wrote out
@@ -626,7 +628,7 @@ them back as version 3 the next time it saves.
   `previous_workspace` (Alt+Shift+Tab), `next_workspace` (Alt+Tab),
   `review_toggle_viewed` (Alt+V), `review_next_file` (Alt+Down),
   `review_previous_file` (Alt+Up), `review_next_unviewed` (Alt+Shift+Down),
-  `review_next_change` (Alt+J), `review_previous_change` (Alt+K),
+  `review_next_change` (Alt+J, F7), `review_previous_change` (Alt+K, Shift+F7),
   `fit_panes` (Alt+Shift+W), `toggle_tab_focus` (Ctrl+Shift+M),
   `next_decision` (Alt+Shift+A), `previous_decision` (Alt+Shift+Z),
   `quick_chat` (Ctrl+Shift+A), `go_back` (Alt+Left), `go_forward` (Alt+Right),

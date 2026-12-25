@@ -61,7 +61,7 @@ impl Action {
             Self::Quote(..) | Self::QuoteWords(..) => "nothing was quoted",
             Self::Interrupt(_) => "nothing was stopped",
             Self::TakeBackQueued(..) | Self::TakeBackAllQueued(_) => "nothing was taken back",
-            Self::RemoveQueued(..) => "the message wasn't removed",
+            Self::RemoveQueued(..) | Self::RemoveWaitingWork(..) => "the message wasn't removed",
             Self::SendQueuedNow(_) | Self::SendQueueByKey(..) => {
                 "the waiting messages weren't sent"
             }

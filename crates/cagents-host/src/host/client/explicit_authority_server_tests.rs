@@ -853,10 +853,11 @@ fn hosted_socket_peer_needs_session_authority_for_user_scoped_requests() {
     server.finish();
 }
 
-/// An agent opens connections to the daemon as itself, and as if it were the
-/// person by leaving out who it is. Neither may merge, or ask about it.
+/// An agent whose approvals are limited opens connections to the daemon as
+/// itself, and as if it were the person by leaving out who it is. Neither may
+/// merge, or ask about it. An agent with Full approvals may, as itself.
 #[test]
-fn no_connection_an_agent_opens_can_merge_a_pull_request() {
+fn only_the_person_and_an_agent_with_full_approvals_can_merge_a_pull_request() {
     use crate::{
         github::merging::{Asked, Confirmed, MergeMessage, MergeMethod, Request},
         github_identity::{GitHubRepoKey, PullRequestKey},
@@ -901,7 +902,10 @@ fn no_connection_an_agent_opens_can_merge_a_pull_request() {
             assert_eq!(code, ProtocolErrorCode::PermissionDenied, "{message}");
             let (code, message) = refusal(&mut itself, request);
             assert_eq!(code, ProtocolErrorCode::PermissionDenied, "{message}");
-            assert!(message.contains("Only the person merges"), "{message}");
+            assert!(
+                message.contains("because its approvals are limited"),
+                "{message}"
+            );
         }
         fs::write("merging-checked", b"ok").unwrap();
         return;
@@ -927,12 +931,21 @@ fn no_connection_an_agent_opens_can_merge_a_pull_request() {
     wait_until("the agent is refused on each connection", || {
         marker.exists()
     });
-    // The person is let in, as far as the service this host doesn't run.
-    for request in &requests {
-        let (code, message) = refusal(&mut bootstrap, request);
-        assert_eq!(code, ProtocolErrorCode::Internal, "{message}");
-        assert!(message.contains("Work service"), "{message}");
+    let caller = full_caller(&root);
+    bootstrap.spawn(caller.clone(), Default::default()).unwrap();
+    let mut full = ControlClient::connect(&server.socket).unwrap();
+    full.authenticate(server.issued_authority(caller.id))
+        .unwrap();
+    // The person and the agent with Full approvals are let in, as far as the
+    // service this host doesn't run.
+    for client in [&mut bootstrap, &mut full] {
+        for request in &requests {
+            let (code, message) = refusal(client, request);
+            assert_eq!(code, ProtocolErrorCode::Internal, "{message}");
+            assert!(message.contains("Work service"), "{message}");
+        }
     }
+    drop(full);
     drop(bootstrap);
     server.finish();
 }

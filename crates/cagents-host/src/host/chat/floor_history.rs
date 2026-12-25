@@ -230,8 +230,7 @@ fn install(
         session.native_continuity = chat::NativeContinuity::ReconnectOnly;
         session.terminal = None;
         session.owned_codex_listener = None;
-        let mut admission = None;
-        {
+        let admission = {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             if state.chats.contains_key(&id) {
                 return Ok(());
@@ -244,10 +243,9 @@ fn install(
             {
                 return Err("The conversation is changing; its saved history was kept".into());
             }
-            capacity::Reservation::install(&mut admission, host, &mut state, &session)
-                .map_err(|error| error.message)?;
-            state.inventory_changed();
-        }
+            capacity::Reservation::reading(host, &mut state, &session)
+                .map_err(|error| error.message)?
+        };
         let (spec, initial, store) = projection(host, saved, &session)?;
         let environment = spec.environment.clone();
         let weak = Arc::downgrade(host);
@@ -262,12 +260,7 @@ fn install(
             move |update| changed(&weak, id, update),
         )?;
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down()
-            || state.chats.contains_key(&id)
-            || !admission
-                .as_ref()
-                .is_some_and(|admission| admission.holds(&state, id))
-        {
+        if state.shutting_down() || state.chats.contains_key(&id) || !admission.holds(&state, id) {
             drop(state);
             handle.close()?;
             return Err("The conversation changed while its saved history opened".into());

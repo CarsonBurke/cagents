@@ -714,8 +714,7 @@ impl Cagents {
                 self.device_github_read(project_id, result)
             }
             Message::DeviceStatusesRead { project_id, result } => {
-                self.device_statuses_read(project_id, result);
-                Task::none()
+                self.device_statuses_read(project_id, result)
             }
             Message::RepositoryIdentified {
                 project_id,
@@ -3298,6 +3297,9 @@ impl Cagents {
                 self.start_git_reads()
             }
             Message::GitUi(action) => self.update_git(action),
+            Message::NotificationUi(notification_ui::Action::Activated(target)) => {
+                self.open_clicked_notice(target)
+            }
             Message::NotificationUi(action) => self.update_notifications(action),
             Message::ReviewRequests(action) => self.update_review_requests(action),
             Message::RefreshUi(action) => {
@@ -3532,8 +3534,17 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
+                let device_load = self.device_load_daemon_health_changed(answered_again);
                 let release = self.check_device_release();
-                Task::batch([inspection, confirmation, reattach, rejoin, panes, release])
+                Task::batch([
+                    inspection,
+                    confirmation,
+                    reattach,
+                    rejoin,
+                    panes,
+                    device_load,
+                    release,
+                ])
             }
             Message::AcknowledgeSessionRecovery => {
                 if let Some(health) = &mut self.save_health {
@@ -3757,15 +3768,16 @@ impl Cagents {
                 paths,
             } => {
                 // The question is asked only where it can be answered: in
-                // the worktree the panel still shows, with no other dialog
-                // over it. Otherwise the refusal is reported like any other,
-                // rather than vanishing with the question nobody saw. A stale
-                // answer, for a mutation the panel has moved on from, is
-                // neither.
+                // the worktree the panel still shows, with no other dialog,
+                // menu or rename open. Otherwise the refusal is reported like
+                // any other, rather than vanishing with the question nobody
+                // saw. A stale answer, for a mutation the panel has moved on
+                // from, is neither.
                 // Nor is it asked long after the click, when a push or fetch
                 // held the stage back: the dialog would take the keyboard
                 // from whatever the person went on to.
                 let askable = !self.modal_is_open()
+                    && !self.chrome_ui.is_open()
                     && self.source_control_is_active(&key)
                     && !self.waited_on_remote(&key);
                 if askable {

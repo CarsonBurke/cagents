@@ -7,6 +7,8 @@ pub enum Destination {
     Window(String, TerminalId),
 }
 
+const MORE_THAN_ONE_AGENT: &str = "More than one agent matches this link.";
+
 /// How long the background service has to say which sessions it runs.
 const RUNNING_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -202,7 +204,9 @@ fn unique_destination(
 impl Cagents {
     /// Brings forward the tab of the open agent whose ID starts with
     /// `prefix`, wherever its channel is. An agent whose session has not
-    /// started yet has no tab to show, so its channel opens instead.
+    /// started yet has no tab to show, so its channel opens instead. With
+    /// none open, one closed since is reopened from the pane this window
+    /// closed, as long as no other agent or pane goes by `prefix`.
     pub(in crate::app) fn open_agent_tab(&mut self, prefix: &str) -> Task<Message> {
         let mut agents = self
             .workspace_model
@@ -210,13 +214,33 @@ impl Cagents {
             .iter()
             .filter(|agent| !agent.closed && agent.id.to_string().starts_with(prefix));
         let (agent, None) = (agents.next(), agents.next()) else {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "More than one open agent matches this link.",
-            ));
+            self.status = Some(TransientNotice::warning(Raised::Asked, MORE_THAN_ONE_AGENT));
             return Task::none();
         };
         let Some(agent) = agent else {
+            let known: std::collections::HashSet<CardId> = self
+                .workspace_model
+                .agents
+                .iter()
+                .map(|agent| CardId::from_uuid(agent.id.as_uuid()))
+                .chain(self.durable.cards.iter().map(|card| card.id))
+                .chain(self.recently_closed.iter().map(|(card, _)| card.id))
+                .filter(|card| card.to_string().starts_with(prefix))
+                .collect();
+            if known.len() > 1 {
+                self.status = Some(TransientNotice::warning(Raised::Asked, MORE_THAN_ONE_AGENT));
+                return Task::none();
+            }
+            let closed = known.into_iter().next();
+            if let Some(closed) = closed.and_then(|card| self.closed_pane(card)).cloned() {
+                if let Some(why) = self.session_link_held() {
+                    self.status = Some(TransientNotice::warning(Raised::Asked, why));
+                    return Task::none();
+                }
+                return self
+                    .reopen_closed_chat(&closed, "")
+                    .unwrap_or_else(Task::none);
+            }
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 "This agent is closed or not open on this device.",
@@ -353,6 +377,28 @@ impl Cagents {
         })
     }
 
+    /// Whether something open since the click keeps a link from going on,
+    /// and says why. The lookup and each step to another window can end
+    /// long after the click, and what the link opens would take the keyboard
+    /// from what was opened meanwhile.
+    fn session_link_held(&self) -> Option<&'static str> {
+        Some(if self.window_exit.update_prepared {
+            "An update is being prepared. Open the session link again if it doesn't go ahead."
+        } else if self.modal_is_open() {
+            "Finish the open dialog, then open the session link again."
+        } else if self.chrome_ui.is_renaming() {
+            "Finish or cancel the rename, then open the session link again."
+        } else if self.chrome_ui.is_open() {
+            "Close the open menu, then open the session link again."
+        } else if self.palette.is_open() {
+            "Close the command palette, then open the session link again."
+        } else if self.quick_chat.is_shown() {
+            "Close the new chat box, then open the session link again."
+        } else {
+            return None;
+        })
+    }
+
     /// Goes where `result` says the session is that the link to `prefix` names.
     pub(super) fn session_link_resolved(
         &mut self,
@@ -362,28 +408,23 @@ impl Cagents {
         self.chat_ui.session_links_sought.remove(prefix);
         let notice = NoticeKey::SessionLink(prefix.to_owned());
         self.resolve_notice(notice.clone());
+        if result.is_ok()
+            && let Some(why) = self.session_link_held()
+        {
+            self.chat_ui.filed_turn.forget(prefix);
+            self.status = Some(TransientNotice::warning(Raised::Asked, why).with_key(notice));
+            return Task::none();
+        }
         match result {
             Ok(Destination::Local(session)) => self.update_notifications(
                 notification_ui::Action::Activated(crate::notifications::Target::Session(session)),
             ),
             Ok(Destination::Saved(entry)) => {
-                if self.modal_is_open() {
-                    self.chat_ui.filed_turn.forget(prefix);
-                    self.status = Some(
-                        TransientNotice::warning(
-                            Raised::Asked,
-                            "Finish the open dialog, then open the session link again.",
-                        )
-                        .with_key(notice),
-                    );
-                    self.activate_main_window(None)
-                } else {
-                    self.filed_turn_reopens(&entry.session);
-                    Task::batch([
-                        self.resume_saved_conversation(*entry),
-                        self.activate_main_window(None),
-                    ])
-                }
+                self.filed_turn_reopens(&entry.session);
+                Task::batch([
+                    self.resume_saved_conversation(*entry),
+                    self.activate_main_window(None),
+                ])
             }
             Ok(Destination::Window(slot, session)) => {
                 self.chat_ui.filed_turn.forget(prefix);
@@ -411,16 +452,34 @@ impl Cagents {
             }
         }
     }
+
     pub(super) fn session_window_backend(
-        &self,
+        &mut self,
         slot: String,
         session: TerminalId,
         wayland: bool,
     ) -> Task<Message> {
+        if let Some(why) = self.session_link_held() {
+            self.status = Some(TransientNotice::warning(Raised::Asked, why));
+            return Task::none();
+        }
         if !wayland {
             return handoff_session_window(slot, session, None);
         }
         self.request_activation_token(slot, session)
+    }
+
+    pub(super) fn session_window_token(
+        &mut self,
+        slot: String,
+        session: TerminalId,
+        token: Option<String>,
+    ) -> Task<Message> {
+        if let Some(why) = self.session_link_held() {
+            self.status = Some(TransientNotice::warning(Raised::Asked, why));
+            return Task::none();
+        }
+        handoff_session_window(slot, session, token)
     }
 
     /// Asks the compositor for a token that lets the session's window take
@@ -459,7 +518,7 @@ impl Cagents {
     }
 }
 
-pub(super) fn handoff_session_window(
+fn handoff_session_window(
     slot: String,
     session: TerminalId,
     token: Option<String>,
@@ -643,6 +702,91 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(destination, Destination::Local(id) if id == session));
+    }
+
+    /// A link is looked up on every device, and another window is reached in
+    /// steps, so each can find something opened since. It leaves that alone,
+    /// and says what to do.
+    #[test]
+    fn a_link_that_finds_something_open_says_so_and_goes_no_further() {
+        use super::super::{
+            new_chat_scope_tests::add_project,
+            tests::{chat_runtime, live_chat},
+        };
+        let open: [(fn(&mut Cagents, CardId), &str); 6] = [
+            (
+                |app, _| app.window_exit.update_prepared = true,
+                "An update is being prepared. Open the session link again if it doesn't go ahead.",
+            ),
+            (
+                |app, _| app.settings_ui.reset_confirm = true,
+                "Finish the open dialog, then open the session link again.",
+            ),
+            (
+                |app, card| drop(app.update_chrome(chrome_ui::Action::Rename(card))),
+                "Finish or cancel the rename, then open the session link again.",
+            ),
+            (
+                |app, _| drop(app.update_chrome(chrome_ui::Action::ToggleNewTab)),
+                "Close the open menu, then open the session link again.",
+            ),
+            (
+                |app, _| drop(app.update_palette(palette_ui::Action::Open)),
+                "Close the command palette, then open the session link again.",
+            ),
+            (
+                |app, _| {
+                    let _ = add_project(app, "acme-api", "/workspace/acme-api");
+                    drop(app.open_quick_chat());
+                    assert!(app.quick_chat.is_shown());
+                },
+                "Close the new chat box, then open the session link again.",
+            ),
+        ];
+        let steps: [fn(chat::Session) -> Action; 5] = [
+            |session| {
+                Action::SessionResolved(session.id.to_string(), Ok(Destination::Local(session.id)))
+            },
+            |mut session| {
+                session.id = TerminalId::new();
+                Action::SessionResolved(
+                    session.id.to_string(),
+                    Ok(Destination::Saved(Box::new(
+                        crate::persistence::SavedConversation {
+                            card: CardId::new(),
+                            title: String::new(),
+                            session,
+                            open: false,
+                            updated_at_unix_ms: 0,
+                        },
+                    ))),
+                )
+            },
+            |_| {
+                Action::SessionResolved(
+                    "peer".into(),
+                    Ok(Destination::Window("peer".into(), TerminalId::new())),
+                )
+            },
+            |_| Action::SessionLinkWindowBackend("peer".into(), TerminalId::new(), true),
+            |_| Action::SessionLinkToken("peer".into(), TerminalId::new(), None),
+        ];
+        for (open, says) in open {
+            for step in steps {
+                let mut app = crate::app::tests::context_inspector_test_app(false);
+                let card = live_chat(&mut app, Some("link"));
+                let session = chat_runtime(&app, card).session.clone();
+                open(&mut app, card);
+                let covered = app.workspace_inputs_blocked();
+                let cards = app.durable.cards.len();
+                drop(app.update(Message::ChatUi(step(session))));
+                assert_eq!(app.notices.recent().next().unwrap().notice.message, says);
+                assert_eq!(app.durable.cards.len(), cards);
+                assert_eq!(app.workspace_inputs_blocked(), covered);
+                // Nothing is left to jump there once that closes.
+                assert!(!app.notification_ui.awaits_session());
+            }
+        }
     }
 
     /// The computer that has to say can take seconds, during which the person

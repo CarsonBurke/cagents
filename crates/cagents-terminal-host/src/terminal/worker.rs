@@ -1597,6 +1597,17 @@ impl RenderStreamFixture {
         self.handle.inner.published.set_agent_activity(activity);
     }
 
+    /// Reports when the terminal last received output.
+    pub fn set_activity(&self, activity: Option<TerminalOutputActivity>) {
+        *self
+            .handle
+            .inner
+            .published
+            .activity
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = activity;
+    }
+
     pub fn acknowledged_generation(&self) -> u64 {
         self.handle
             .inner

@@ -372,7 +372,7 @@ pub enum TopCommand {
         after_help = "A busy chat compacts after its turn and any queued follow-ups. Submitted means the background service handed off the command. Use --wait to report provider-confirmed outcomes. A wait timeout leaves requests queued or running."
     )]
     Compact(compact::CompactArgs),
-    /// See who holds a pull request; list, pin, comment on or remove this project's worktrees and branches in progress.
+    /// See who holds a pull request; list, pin, comment on, merge or remove this project's worktrees and branches in progress.
     #[command(
         after_help = "`cagents work show 123` says how pull request 123 stands and which chat holds it. Alone, `cagents work` lists this project's cards, newest activity first, and takes the list options above."
     )]
@@ -679,6 +679,24 @@ pub enum DaemonCommand {
         #[arg(long)]
         census: Option<PathBuf>,
     },
+    /// Ask in the terminal whether to set an interrupted update aside, for an
+    /// installer that hasn't changed anything yet.
+    #[command(hide = true)]
+    SettleInterruptedUpdate {
+        /// The installation to replace.
+        #[arg(long)]
+        prefix: PathBuf,
+        /// Set it aside without asking, also if this version would finish it
+        /// itself. Ending the background service that still holds it after a
+        /// restart of the computer is asked about all the same.
+        #[arg(long)]
+        yes: bool,
+        /// After a restart of this computer, go on past programs that may be
+        /// agents in a chat and past a check for them that failed, but never
+        /// past an agent known to be in one.
+        #[arg(long, requires = "yes")]
+        ignore_running_agents: bool,
+    },
     /// Recover retained owners from this candidate's exact Prepared checkpoint.
     RecoverUpdate {
         /// SHA256 of the checkpoint named by the failed update.
@@ -776,7 +794,8 @@ pub enum DaemonCommand {
     /// Set an interrupted update aside, so that cagents starts without it.
     ///
     /// Its checkpoint is archived, and opening a chat continues it. Changes nothing
-    /// while an agent left running in a chat is found, and names it.
+    /// while it finds an agent in a chat that the next service can't take over, and
+    /// names it.
     AbandonUpgrade {
         /// Confirm that the update's chats and terminals aren't reopened for you.
         #[arg(long)]

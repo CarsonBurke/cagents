@@ -48,6 +48,7 @@ pub mod tool_title;
 pub mod turn_outcome;
 pub mod unanswered;
 pub mod unfinished;
+pub mod waiting_work;
 pub use read_only::ReadOnlyReason;
 pub use request_answer::{AnswerError, PlainAnswer, QUICK_CHOICES, QUICK_LABEL_CHARS, QuickAnswer};
 pub use request_summary::{
@@ -3298,6 +3299,11 @@ pub const TURN_OUTCOME_UNKNOWN: &str = "Turn outcome unknown";
 /// with a failure, whichever provider ran it. Clients read it from a
 /// snapshot's `detail`, as they read [`TURN_INTERRUPTED`].
 pub const TURN_FAILED: &str = "Turn failed";
+
+/// The status detail of a Codex conversation that came to rest on an error,
+/// in the words the daemon's Codex adapter gives it. Codex says how the turn
+/// ended right after, as [`TURN_FAILED`] does.
+pub const CODEX_SYSTEM_ERROR: &str = "Codex reported a system error";
 
 /// Evidence kept when a turn settled without a confirmed provider outcome.
 #[cfg(feature = "host")]

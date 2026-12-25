@@ -43,6 +43,15 @@ Options:
   --version VERSION  Install a release version (default: the latest release)
   --prefix PATH      Installation root (default: ~/Library/Application Support/cagents-install)
   --no-start         Install the login item without starting the daemon now
+  --set-aside-interrupted-update  Set aside an earlier update that was interrupted
+                     and go on, without asking; also one that the new
+                     version would finish itself; refuses while an agent
+                     that the new version can't take over may still be running;
+                     to end the background service of such an update after a
+                     restart, the installer still asks in a terminal
+  --ignore-running-agents  With --set-aside-interrupted-update, after a restart of this
+                     computer, also go on past programs that may be agents, and
+                     when the check for running agents fails
   --uninstall        Remove the program, keeping your cagents data
   --purge            Uninstall and also remove your cagents data
   --help             Show this help
@@ -73,6 +82,8 @@ PUBLISH_TREE=
 PUBLISHER=
 PUBLISH_REMOVAL=0
 EXTRACT_DIR=
+SET_ASIDE_UPDATE=0
+IGNORE_RUNNING_AGENTS=0
 while [ "$#" -gt 0 ]; do
     case $1 in
         --version|--prefix|--publish-tree|--publisher|--extract-update)
@@ -88,6 +99,8 @@ while [ "$#" -gt 0 ]; do
             ;;
         --no-start) START=0; shift ;;
         --bootstrap) BOOTSTRAP=1; shift ;;
+        --set-aside-interrupted-update) SET_ASIDE_UPDATE=1; shift ;;
+        --ignore-running-agents) IGNORE_RUNNING_AGENTS=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
         --purge) UNINSTALL=1; PURGE=1; shift ;;
         --publish-removal) PUBLISH_REMOVAL=1; shift ;;
@@ -102,6 +115,10 @@ fi
 [ "$(id -u)" -ne 0 ] || fail 'refusing to run as root; install cagents from your user account'
 [ "$(uname -s)" = Darwin ] || fail 'this installer is for macOS; on Linux use install.sh'
 [ "$(uname -m)" = arm64 ] || fail 'only Apple Silicon Macs are supported'
+[ "$SET_ASIDE_UPDATE" -eq 0 ] || [ "$UNINSTALL" -eq 0 ] \
+    || fail '--set-aside-interrupted-update cannot be combined with removal'
+[ "$IGNORE_RUNNING_AGENTS" -eq 0 ] || [ "$SET_ASIDE_UPDATE" -eq 1 ] \
+    || fail '--ignore-running-agents requires --set-aside-interrupted-update'
 if [ "$UNINSTALL" -eq 0 ]; then
     macos_version=$(sw_vers -productVersion) || fail 'could not determine the macOS version'
     macos_major=${macos_version%%.*}
@@ -498,10 +515,28 @@ if [ -z "$PUBLISH_TREE" ]; then
         owned_prefix && [ -x "$publisher" ] && can_coordinate_publication "$publisher" \
             || fail 'use the release installer published with this archive'
     fi
+    # Nothing has been changed yet. This release's own CLI asks in the
+    # terminal, and refuses while anything could still use the interrupted
+    # update. Opening the disk image has no terminal, and replaces no release.
+    interrupted_update=
+    if [ "$BOOTSTRAP" -eq 0 ] \
+        && "$NEW/bin/cagents" --no-start daemon settle-interrupted-update --help >/dev/null 2>&1; then
+        set -- daemon settle-interrupted-update --prefix "$PREFIX"
+        [ "$SET_ASIDE_UPDATE" -eq 0 ] || set -- "$@" --yes
+        [ "$IGNORE_RUNNING_AGENTS" -eq 0 ] || set -- "$@" --ignore-running-agents
+        interrupted_update=$("$NEW/bin/cagents" --no-start "$@") || exit 1
+    elif [ "$SET_ASIDE_UPDATE" -eq 1 ]; then
+        fail 'this release cannot set an interrupted update aside; installation was not changed'
+    fi
     set -- --prefix "$PREFIX" --version "$VERSION" --publish-tree "$NEW" --publisher "$publisher"
     [ "$BOOTSTRAP" -eq 0 ] || set -- "$@" --bootstrap
     "$publisher" --no-start coordinate-install --prefix "$PREFIX" \
-        --installer "$0" --publish-only -- "$@"
+        --installer "$0" --publish-only -- "$@" || {
+        publication_status=$?
+        [ "$interrupted_update" != set-aside ] \
+            || note 'the update that was interrupted before stays set aside; your chats are kept'
+        exit "$publication_status"
+    }
 
     # Start the selected version through normal daemon admission after the
     # coordinator and publisher have released both fences. The plist is for

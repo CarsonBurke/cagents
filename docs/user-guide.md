@@ -261,7 +261,7 @@ last column.
 | Previous / next message you sent, in a chat | `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` | `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` |
 | Find in the focused pane | `Ctrl+F` (in a terminal, `Ctrl+Shift+F`) | `Cmd+F` |
 | Copy / paste in a terminal | `Ctrl+Shift+C` / `Ctrl+Shift+V` | `Cmd+C` / `Cmd+V` |
-| Bigger / smaller / normal text in an editor or terminal | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | `Cmd+=` / `Cmd+-` / `Cmd+0` |
+| Bigger / smaller / normal text in an editor, diff, or terminal | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | `Cmd+=` / `Cmd+-` / `Cmd+0` |
 | Search projects | `Ctrl+Shift+F` (outside a terminal) | `Cmd+Shift+F` |
 | Choose the chat's account | `Ctrl+E` | `Cmd+E` |
 | Choose the chat's model | `Ctrl+M` | `Cmd+Shift+M` |
@@ -279,7 +279,7 @@ last column.
 | Show or hide every pane's inspector (also the inspectors button at the top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
 | Show projects needing attention / all projects | `Alt+A` | `Cmd+Option+A` |
 | Move from a chat's message box to the request or question waiting for you; `Escape` leaves a question unanswered | `Shift+Tab` | `Shift+Tab` |
-| Next / previous agent to look at: waiting for you, failed, then unread | `Alt+Shift+A` / `Alt+Shift+Z` | `Cmd+Option+Shift+A` / `Cmd+Option+Shift+Z` |
+| Next / previous agent to look at: waiting for you, failed, out of usage, unknown outcome, then unread | `Alt+Shift+A` / `Alt+Shift+Z` | `Cmd+Option+Shift+A` / `Cmd+Option+Shift+Z` |
 | Open worktrees | `Ctrl+Shift+E` | `Cmd+Shift+E` |
 | Open candidates (while **Show candidates** is on) | `Ctrl+Shift+K` | `Cmd+Shift+K` |
 | Open settings | `Ctrl+Comma` | `Cmd+Comma` |
@@ -287,7 +287,7 @@ last column.
 | Next / previous review file | `Alt+Down` / `Alt+Up` | `Cmd+Option+Down` / `Cmd+Option+Up` |
 | Next / previous pull request, in the list the open one was opened from | `Alt+PageDown` / `Alt+PageUp` | `Cmd+Option+Shift+PageDown` / `Cmd+Option+Shift+PageUp` |
 | Next unviewed review file | `Alt+Shift+Down` | `Cmd+Option+Shift+Down` |
-| Next / previous change in a diff, going on to the next file's | `Alt+J` / `Alt+K` | `Cmd+Option+J` / `Cmd+Option+K` |
+| Next / previous change in a diff, going on to the next file's | `Alt+J` / `Alt+K`, or `F7` / `Shift+F7` | `Cmd+Option+J` / `Cmd+Option+K`, or `F7` / `Shift+F7` |
 | Stage / unstage the open file | `Ctrl+Shift+S` | `Cmd+Shift+S` |
 | Save file | `Ctrl+S` | `Cmd+S` |
 | Make Tab move focus out of file editors, or indent again | `Ctrl+Shift+M` | `Cmd+Ctrl+M` |
@@ -519,9 +519,9 @@ you keep one side's lines or both for the conflict the caret is in, and `Alt+J` 
 `Alt+K` go to the next and previous one. Each choice is an ordinary edit, so Undo
 takes it back. When no conflict is left, choose **Save** and then **Mark resolved**.
 
-`Alt+J` and `Alt+K` go to the next and previous change, and past a file's last or
-first change to the file after or before it. With no file open, `Alt+Down` opens
-the first one there is to review.
+`Alt+J` and `Alt+K` (or `F7` and `Shift+F7`) go to the next and previous change,
+and past a file's last or first change to the file after or before it. With no file
+open, `Alt+Down` opens the first one there is to review.
 
 What you are reading stays where it is while agents work. If one stages or
 commits the change, its diff goes on as **Staged** or **Committed**, on the line
@@ -670,9 +670,9 @@ or submit a review until GitHub answers again.
   it says so and shows all of its changes, as it does for a file renamed since.
   Comments go on the new lines there.
 - **Alt+V** marks the open file viewed and goes to the next one that isn't; **Alt+Down** and
-  **Alt+Up** step through files. **Alt+J** and **Alt+K** go to the next and
-  previous change, and past a file's last or first change to the file after or
-  before it. A comment you are still writing stays with its file, and **Go to it**
+  **Alt+Up** step through files. **Alt+J** and **Alt+K** (or **F7** and **Shift+F7**)
+  go to the next and previous change, and past a file's last or first change to the
+  file after or before it. A comment you are still writing stays with its file, and **Go to it**
   beneath the files leads back.
 - In the list, the up and down arrow keys move between files. **Enter** opens one
   and goes to its diff, and **Escape** there comes back to its row.
@@ -765,9 +765,24 @@ isn't met, or a repository your account can't merge in holds it back, and the
 question says what to do. Rules an administrator could pass over are left to
 GitHub.
 
-Only you can merge this way: cagents refuses agents, whatever their permissions,
-on this computer and on linked ones. That covers merging from cagents only. An
-agent that may run `gh` can still merge with it, as one can for work you marked
+`cagents work merge` does the same from a shell:
+
+```sh
+cagents work merge 123 --dry-run        # what merging it would do; merges nothing
+cagents work merge 123 --yes            # merge when nothing stands against it
+cagents work merge 123 --anyway --yes   # merge despite a failed check or a request for changes
+```
+
+It takes a pull request's number, its URL, or a card's branch or worktree. What
+holds a merge back here holds it back there too. `--head COMMIT` merges only if
+the pull request is still at that commit, and `--title` and `--body` change what
+the merge's commit says.
+
+An agent with **Full approvals** on this computer can merge with that command,
+by the same rules, and the background service's log says which agent merged
+what, and what came of it. cagents refuses other agents, and every agent on a
+linked computer. That covers merging from cagents only. An agent that may run
+`gh` can still merge with it, as one can for work you marked
 [**Steward and merge**](#automations-that-work-through-the-steward-queue).
 
 From your phone, open the pull request under **Work** and press **Merge…**. It
@@ -881,6 +896,10 @@ starts without your shell's environment. It needs `secret-tool`
 (libsecret-tools); on a Mac, set `LINEAR_API_KEY` instead. `cagents linear key remove` removes it. A key in
 `LINEAR_API_KEY` is used before a saved one. Cagents keeps the key nowhere else
 and never puts it in command arguments.
+
+An agent with **Full approvals** on this computer can run both commands, for
+example to save a key from a file it pipes in. Other agents are refused. Don't
+paste the key in a conversation, where it would be kept with the transcript.
 
 For multiple workspaces, save each key under a name, with
 `cagents linear --workspace WORK key set` or in `CAGENTS_LINEAR_API_KEY_WORK`,
@@ -1307,13 +1326,14 @@ approve, and apply it from the CLI:
 
 ```sh
 cagents work setup show                           # show copy patterns, commands, fingerprint, and trust
-cagents work setup trust --fingerprint SHA256     # explicitly trust setup commands (user CLI only)
+cagents work setup trust --fingerprint SHA256     # approve the setup commands
 cagents work setup prepare .worktrees/fix-login   # copy approved files and print the prepared command
 ```
 
-Copy-only configurations need no trust; setup commands require explicit user
+Copy-only configurations need no trust; setup commands require explicit
 approval tied to the file's SHA-256 fingerprint and are never executed
-implicitly. See [Worktree setup](worktree-setup.md) for the full configuration
+implicitly. An agent with **Full approvals** on this computer can approve them
+too. See [Worktree setup](worktree-setup.md) for the full configuration
 format and safety guarantees.
 
 ## Removing a worktree
@@ -1496,7 +1516,8 @@ such as `.env`, aren't in a snapshot, and the snapshot stays. The worktree
 appears once all of it is back: if that fails or is interrupted, nothing is left
 behind and you can try again. The repository's
 `post-checkout` hook doesn't run, since it could get in the way of your files.
-Only you can restore a worktree, not an agent.
+An agent with **Full approvals** on this computer can restore one too; other
+agents can't.
 
 In the app, **Restore** in the notice after a deletion does the same. The result
 names the ignored files that didn't come back.
@@ -1513,7 +1534,9 @@ there, or any process of yours has its working directory, an open file or a
 mapped file inside it, the shell running `cagents work rm` included. Processes in
 containers are not seen; stop them first. Sessions in other worktrees keep
 running, and the daemon refuses to upgrade or shut down until the removal
-finishes. Agents may read plans, but only you can remove a worktree.
+finishes. Agents may read plans. One with **Full approvals** on this computer may
+also remove a worktree, under the same checks, and the background service's log
+says which agent did, and what came of it.
 
 ## Windows
 
@@ -1744,7 +1767,8 @@ When an automation is paused because of its folder, `show` says so, and with
 `cagents automation enable` then turns it on.
 
 Read both revisions from `show`. Use the same request UUID when you retry a run
-whose answer was lost; a new one means a new run.
+whose answer was lost; a new one means a new run. `run-now` exits 4 if the run
+fails, is cancelled, or its outcome is unknown.
 [Automations for scripts](agent-execution.md#automations) has the definition file,
 pages and JSON.
 
@@ -2115,7 +2139,7 @@ the moment an alert is sent can lose or repeat it.
   you turn off **Wrap Markdown and text**. Editor and terminal text default to 14
   logical pixels; a terminal font size you already saved is kept.
 - Editor settings can override the terminal font family and size. **Ctrl+=**,
-  **Ctrl+-**, and **Ctrl+0** zoom or reset the focused editor or terminal.
+  **Ctrl+-**, and **Ctrl+0** zoom or reset the focused editor, diff, or terminal.
 
 ### Typing
 
@@ -2517,6 +2541,12 @@ after the stop** while it stops and **Waiting for you** once it has. **Send
 now** sends them then, and so does the next message you send, also one written
 while the turn is stopping. A command such as `/compact` leaves them waiting. A
 turn that ends by itself sends the queue as usual.
+What another agent or the command line queued for this chat's agent is listed
+there too, with who sent it and what it waits for, and stays queued after
+**Stop**. **Remove from the queue** drops it before the agent gets it, and
+whoever sent it can see that you did. Messages cagents has yet to hand to the
+agent aren't listed, nor is anything for agents in terminals or chats on another
+device.
 
 If Oh My Pi moves to another conversation before it has read a message, the chat
 says so and offers the message again. An empty message box takes it. If it isn't
@@ -3049,9 +3079,10 @@ dropped, a notice says how many. Closing the terminal deletes its output.
   and around again. While the pointer is over the list they hold still, so no
   row moves as you press it, and the bell counts what arrived meanwhile.
 - `Alt+Shift+A` goes through every agent to look at, in any project: those
-  waiting for you first, then the failed ones, then the finished ones you
-  haven't read, and around again. `Alt+Shift+Z` goes the other way. To return to
-  where you were, press `Alt+Tab`, or `Ctrl+Tab` for a tab of the same channel. The
+  waiting for you first, then the failed ones, then those out of usage, then
+  unread runs with an unknown outcome, then the finished ones you haven't read,
+  and around again. `Alt+Shift+Z` goes the other way. To return to where you
+  were, press `Alt+Tab`, or `Ctrl+Tab` for a tab of the same channel. The
   command palette has both, as **Next agent to look at** and **Previous agent to look
   at**.
 - **Mark as read** in a channel's or worktree's menu clears what is unread

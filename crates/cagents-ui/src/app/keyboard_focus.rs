@@ -958,7 +958,7 @@ impl Cagents {
 
     /// The control of `card` that takes the keyboard when the pane is given it
     /// other than by the pointer.
-    fn pane_control_for_keys(&self, card: CardId) -> widget::Id {
+    pub(super) fn pane_control_for_keys(&self, card: CardId) -> widget::Id {
         self.candidates_row_for_keys(card)
             .unwrap_or_else(|| self.card_keyboard_focus(card))
     }
@@ -1942,6 +1942,43 @@ impl Cagents {
                 Projection::Full,
             );
         }
+        // The file editor handles font zoom through its own key binding and
+        // captures it; diffs, previews, and other non-editor surfaces of a
+        // repository or pull-request review pane handle the same chord here,
+        // leaving editable inputs (Find, comment boxes, commit boxes) alone.
+        if !captured
+            && let keyboard::Event::KeyPressed {
+                key,
+                physical_key,
+                modifiers,
+                ..
+            } = &event
+            && let Some(delta) = crate::interaction::font_zoom_chord(key, *physical_key, *modifiers)
+            && !self.input_focus.input_trace.keyboard(&event).in_field()
+            && !self.input_focus.input_trace.in_text_field(&event)
+            && let Some(card) = self.workspace.focused()
+            && !self.pane_content_inputs_blocked(card)
+            && match self.cards.get(&card) {
+                Some(CardRuntime::Repository(runtime)) => {
+                    runtime.find_available() && !runtime.find_input_is_focused()
+                }
+                Some(CardRuntime::PullRequests(pane)) => {
+                    pane.review.selected().is_some()
+                        && pane.runtime.find_available()
+                        && !pane.runtime.find_input_is_focused()
+                }
+                _ => false,
+            }
+        {
+            return (
+                self.dispatch(Message::ZoomFont {
+                    card,
+                    delta,
+                    editor: true,
+                }),
+                Projection::Full,
+            );
+        }
         let focused = self.pressed_pane(&event);
         let keyboard = self.input_focus.input_trace.keyboard(&event);
         match self.offered_global_shortcut(&event).filter(|_| {
@@ -1958,14 +1995,7 @@ impl Cagents {
                     keyboard::Event::KeyPressed { physical_key, .. } => Some(physical_key),
                     _ => None,
                 };
-                let task = if self.dialogs.pull_request.is_some() {
-                    self.pull_request_dictation_toggle(held)
-                } else if self.workspace_inputs_blocked() {
-                    Task::none()
-                } else {
-                    self.dictate_focused(held)
-                };
-                (task, Projection::Full)
+                (self.dictate_focused(held), Projection::Full)
             }
             Some(
                 command @ (workspace_widget::GlobalShortcut::CommandPalette
