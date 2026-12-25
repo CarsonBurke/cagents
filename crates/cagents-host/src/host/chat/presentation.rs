@@ -55,6 +55,9 @@ pub(in crate::host) struct ChatStream {
     /// The terminal such a chat still waits for: one that started, but
     /// couldn't be shown in the chat's place.
     pub(in crate::host) returning_to: Option<crate::model::TerminalId>,
+    /// Whether this attachment has already queued a `provider_ended` update
+    /// for its confirmed provider exit or retirement.
+    pub(in crate::host) provider_end_noted: bool,
 }
 
 impl ChatStream {
@@ -75,6 +78,7 @@ impl ChatStream {
             observations,
             returning_terminal: false,
             returning_to: None,
+            provider_end_noted: false,
         }
     }
 
@@ -1229,7 +1233,9 @@ impl Record {
 
     #[cfg(test)]
     pub(in crate::host) fn set_handle_for_test(&mut self, handle: Handle) {
-        self.stream().handle = handle;
+        let mut stream = self.stream();
+        stream.handle = handle;
+        stream.provider_end_noted = false;
     }
 
     #[cfg(test)]

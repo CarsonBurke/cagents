@@ -543,23 +543,26 @@ fn drain(host: &SharedHost, id: TerminalId) -> Result<bool, String> {
             &mut execution_owner,
         )?;
         let required = target.required_identity(execution, None);
-        let changed = {
+        let (changed, freed) = {
             let mut registry = lock_for_owner_check(&registry);
             require_execution_owner(&registry, owner, execution, || {
                 target.confirmed_projection()
             })?;
             require_published_identity(&registry, identity.instance, required.as_deref())?;
-            registry.commit_native_actor_loss(
+            registry.commit_native_actor_loss_with_provider_end(
                 identity.instance,
                 &identity.record,
                 source,
                 &loss.affected_runs,
                 &loss.reason,
                 chat::now_ms().unwrap_or(0),
+                handle.provider_confirmed_stopped(),
             )?
         };
         if changed {
             super::super::agent_execution::announce(host, &registry);
+        } else if freed {
+            super::super::agent_execution::wake_slot_waiters(host);
         }
         let current = host
             .lock()
@@ -601,6 +604,9 @@ fn drain(host: &SharedHost, id: TerminalId) -> Result<bool, String> {
         // fence after admission, so its journal cannot stall unrelated actors.
         drop(enqueue_retained_turn(host, &target, None)?);
         reconcile_waiting(host, &target, None)?;
+        if target.handle.provider_confirmed_stopped() {
+            super::super::agent_execution::note_interrupted_provider_ended(host, &target.source);
+        }
     }
     // One bounded page per actor per pass. A detached actor can have many
     // pages without another latest-sequence edge; explicitly revisit it until
@@ -889,19 +895,20 @@ fn commit_semantic_entry(
         execution_owner,
     )?;
     let authenticated = execution || execution_owner.is_some();
-    let (changed, automation) = {
+    let (changed, freed, automation) = {
         let mut registry = lock_for_owner_check(registry);
         require_execution_owner(&registry, execution_owner.as_ref(), authenticated, || {
             target.required_projection(required.as_ref())
         })?;
         require_published_identity(&registry, target.identity.instance, required.as_deref())?;
-        let changed = registry.commit_native_actor_event(
+        let (changed, freed) = registry.commit_native_actor_event_with_provider_end(
             target.identity.instance,
             &target.identity.record,
             &target.source,
             sequence,
             &semantic,
             chat::now_ms().unwrap_or(0),
+            target.handle.provider_confirmed_stopped(),
         )?;
         if changed && let NativeActorEvent::Execution { run, update } = &semantic {
             continuation::reported(
@@ -925,10 +932,12 @@ fn commit_semantic_entry(
                     crate::agent_execution::Origin::Automation { .. }
                 )
             });
-        (changed, automation)
+        (changed, freed, automation)
     };
     if changed {
         super::super::agent_execution::announce(host, registry);
+    } else if freed {
+        super::super::agent_execution::wake_slot_waiters(host);
     }
     if let Some((evidence, content)) = semantic.attention()
         && !automation
@@ -4395,23 +4404,26 @@ fn finish_close_inner(
             &mut execution_owner,
         )?;
         let required = target.required_identity(execution, None);
-        let changed = {
+        let (changed, freed) = {
             let mut registry = lock_for_owner_check(&registry);
             require_execution_owner(&registry, owner, execution, || {
                 target.confirmed_projection()
             })?;
             require_published_identity(&registry, identity.instance, required.as_deref())?;
-            registry.commit_native_actor_loss(
+            registry.commit_native_actor_loss_with_provider_end(
                 identity.instance,
                 &identity.record,
                 &source,
                 &loss.affected_runs,
                 &loss.reason,
                 chat::now_ms().unwrap_or(0),
+                handle.provider_confirmed_stopped(),
             )?
         };
         if changed {
             super::super::agent_execution::announce(host, &registry);
+        } else if freed {
+            super::super::agent_execution::wake_slot_waiters(host);
         }
         let current = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -4462,19 +4474,20 @@ fn finish_close_inner(
                 execution,
                 &mut execution_owner,
             )?;
-            let (changed, automation) = {
+            let (changed, freed, automation) = {
                 let mut registry = lock_for_owner_check(&registry);
                 require_execution_owner(&registry, owner, execution, || {
                     target.required_projection(required.as_ref())
                 })?;
                 require_published_identity(&registry, identity.instance, required.as_deref())?;
-                let changed = registry.commit_native_actor_event(
+                let (changed, freed) = registry.commit_native_actor_event_with_provider_end(
                     identity.instance,
                     &identity.record,
                     &source,
                     entry.sequence,
                     &event,
                     chat::now_ms().unwrap_or(0),
+                    handle.provider_confirmed_stopped(),
                 )?;
                 let automation = registry.agent_for_session(source.id)?.is_some_and(|agent| {
                     matches!(
@@ -4482,10 +4495,12 @@ fn finish_close_inner(
                         crate::agent_execution::Origin::Automation { .. }
                     )
                 });
-                (changed, automation)
+                (changed, freed, automation)
             };
             if changed {
                 super::super::agent_execution::announce(host, &registry);
+            } else if freed {
+                super::super::agent_execution::wake_slot_waiters(host);
             }
             if let Some((evidence, content)) = event.attention()
                 && !automation

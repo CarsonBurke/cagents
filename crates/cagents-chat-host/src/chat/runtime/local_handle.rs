@@ -37,6 +37,7 @@ impl LocalHandle {
         assert!(retained.is_none());
         *retained = Some(holder);
         *self.0.failure.lock().unwrap() = Some(reason);
+        self.0.provider_stopped.store(false, Ordering::Release);
         self.0.completed.store(false, Ordering::Release);
     }
 
@@ -328,6 +329,7 @@ impl LocalHandle {
         let release_native = Arc::new(AtomicBool::new(false));
         let retain_cleanup_receipt = Arc::new(AtomicBool::new(false));
         let provider_parked = Arc::new(AtomicBool::new(false));
+        let provider_stopped = Arc::new(AtomicBool::new(false));
         let detached_work = Arc::new(DetachedDecision::default());
         let codex_parked_launch = captured_scope
             .as_ref()
@@ -393,6 +395,7 @@ impl LocalHandle {
             release_native: release_native.clone(),
             retain_cleanup_receipt: retain_cleanup_receipt.clone(),
             provider_parked: provider_parked.clone(),
+            provider_stopped: provider_stopped.clone(),
             detached_work: detached_work.clone(),
             #[cfg(target_os = "macos")]
             completed_descendants: completed_descendants.clone(),
@@ -908,6 +911,9 @@ impl LocalHandle {
                 let without_usage = actor.adapter.execution_without_usage_at_exit();
                 let last_error =
                     super::execution::last_error_line(actor.stderr.make_contiguous());
+                if closed {
+                    provider_stopped.store(true, Ordering::Release);
+                }
                 for (run, update) in actor.execution.ended(
                     cancelled,
                     exit,
@@ -2112,6 +2118,10 @@ impl LocalHandle {
         self.0.completed.load(Ordering::Acquire)
     }
 
+    pub(crate) fn provider_confirmed_stopped(&self) -> bool {
+        !self.is_read_only_history() && self.0.provider_stopped.load(Ordering::Acquire)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn native_exit_pending(&self) -> bool {
         self.0.native_installed.load(Ordering::Acquire)
@@ -2223,6 +2233,7 @@ impl LocalHandle {
         };
         // A provider that outlived its worker might have consumed its queue.
         // Do not recover the actor's last unconfirmed copy of that input.
+        self.0.provider_stopped.store(true, Ordering::Release);
         self.0.completed.store(true, Ordering::Release);
         self.0.native_exit_pending.store(false, Ordering::Release);
         drop(worker);
@@ -2793,6 +2804,7 @@ impl LocalHandle {
                     .to_owned();
             // Even if the panic happened after the completion publication,
             // repeated closes must preserve the uncertain teardown outcome.
+            self.0.provider_stopped.store(false, Ordering::Release);
             self.0.completed.store(false, Ordering::Release);
             *self.0.failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.clone());
             return Err(error);
@@ -2825,6 +2837,7 @@ impl LocalHandle {
                     state.generation += 1;
                     state.generation
                 });
+                self.0.provider_stopped.store(true, Ordering::Release);
                 self.0.completed.store(true, Ordering::Release);
                 generation
             } else {
@@ -2843,6 +2856,7 @@ impl LocalHandle {
                     self.0.detached_work.holder(),
                 )?;
                 detached.take();
+                self.0.provider_stopped.store(true, Ordering::Release);
             }
         }
         if let Some(generation) = parked_generation {
