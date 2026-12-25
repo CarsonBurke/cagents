@@ -394,6 +394,28 @@ fn referenced_image_array_mapping_restores_only_verified_retained_history() {
     });
 }
 
+/// Oh My Pi would hold a steered or queued message until something else
+/// started a turn, so one that arrives after its turn ended starts the next.
+#[test]
+fn a_message_for_a_turn_that_has_ended_starts_the_next_one() {
+    for mode in [PromptMode::Steer, PromptMode::Queue] {
+        let mut adapter = Omp {
+            ready: true,
+            session_id: Some("original".into()),
+            ..Default::default()
+        };
+        let sent = adapter
+            .command(Command::Prompt {
+                text: "next".into(),
+                attachments: Vec::new(),
+                mode,
+            })
+            .unwrap();
+        assert_eq!(sent.writes[0]["type"], "prompt", "{mode:?}");
+        assert!(adapter.follow_ups.is_empty(), "{mode:?}");
+    }
+}
+
 #[test]
 fn branching_restores_the_selected_prompt_after_the_confirmed_session_reset() {
     let mut adapter = Omp {
