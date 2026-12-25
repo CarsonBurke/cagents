@@ -372,6 +372,28 @@ impl MissingWorktree {
         ))
     }
 
+    /// How to make a worktree on `branch` at `destination` some other way, which
+    /// leaves the missing one of `record` as it is, for [`Self::check`].
+    pub(super) fn elsewhere(
+        record: &WorktreeRecord,
+        destination: &Path,
+        branch: &ValidatedBranchName,
+    ) -> String {
+        let holds = record.branch.as_deref() == Some(branch.full_ref().as_str());
+        let other = match (holds, record.path == destination) {
+            (true, true) => "another branch name and another destination",
+            (true, false) => "another branch name",
+            (false, _) => "another destination",
+        };
+        // Git keeps a branch to the worktree that has it.
+        let held = if holds {
+            format!("{} is checked out there. ", branch.as_str())
+        } else {
+            String::new()
+        };
+        format!("{held}To leave it as it is, choose {other}.")
+    }
+
     /// Saves the commits that only its log still reaches, before the record
     /// goes.
     pub fn save(&self) -> Result<KeptCommits, String> {
