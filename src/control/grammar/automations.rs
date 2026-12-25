@@ -76,7 +76,10 @@ pub enum AutomationCommand {
         #[arg(help = "The stable resource ID.")]
         id: Uuid,
     },
-    /// Replace a definition at the exact revision shown by `show`.
+    /// Replace a definition at the exact revision shown by `show`, or save it unchanged.
+    #[command(
+        after_help = "Without --definition, saves the automation as it is with the folder now at its path, which confirms that folder. If the folder is not the one saved before, the automation is paused until you enable it."
+    )]
     Edit {
         #[arg(help = "The stable resource ID.")]
         id: Uuid,
@@ -84,8 +87,10 @@ pub enum AutomationCommand {
         #[arg(help = "Exact revision returned by show; stale edits are refused.")]
         revision: u64,
         #[arg(long)]
-        #[arg(help = "JSON definition file; use - for standard input.")]
-        definition: PathBuf,
+        #[arg(
+            help = "JSON definition file; use - for standard input. Omit to keep the saved one."
+        )]
+        definition: Option<PathBuf>,
     },
     /// Enable an automation at its exact revision.
     #[command(after_help = "Confirms unattended execution of the displayed definition revision.")]
@@ -215,7 +220,10 @@ impl AutomationCommand {
         match self {
             Self::Propose { definition, .. }
             | Self::Create { definition }
-            | Self::Edit { definition, .. } => standard_input(definition),
+            | Self::Edit {
+                definition: Some(definition),
+                ..
+            } => standard_input(definition),
             _ => false,
         }
     }

@@ -10,11 +10,13 @@ use crate::{
     chat,
     conversation_search::{self as wire, Hit, Search},
     model::TerminalId,
+    wire::{Heard, Passage},
 };
 use memchr::memmem;
 use std::path::Path;
 #[cfg(feature = "host")]
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -260,6 +262,16 @@ pub struct Told {
     pub together: bool,
 }
 
+impl From<&crate::wire::Heard> for Told {
+    fn from(heard: &crate::wire::Heard) -> Self {
+        Self {
+            words: heard.words,
+            whole: heard.whole,
+            together: heard.together,
+        }
+    }
+}
+
 impl Told {
     fn has(self, word: usize) -> bool {
         word < 64 && (self.words >> word) & 1 == 1
@@ -418,8 +430,17 @@ impl Index {
         }
     }
 
-    fn search(&self, search: &Search) -> wire::Found {
+    /// `heard` is what was said of this search beyond what the listing keeps.
+    fn search(&self, search: &Search, heard: &[Heard]) -> wire::Found {
         let query = Query::new(&search.query);
+        let heard: HashMap<_, _> = heard
+            .iter()
+            .map(|heard| ((heard.provider, heard.conversation.as_str()), heard))
+            .collect();
+        let heard = |found: &Found| {
+            let provider = self.accounts.get(found.seed)?.provider;
+            heard.get(&(provider, found.id())).copied()
+        };
         let mut ranked: Vec<(Fit, &Found, Option<usize>, Keys)> = self
             .found
             .iter()
@@ -442,7 +463,8 @@ impl Index {
                     found.directory(),
                     Some(&found.summary),
                 );
-                Some((query.fit(&keys)?, found, place, keys))
+                let told = heard(found).map(Told::from).unwrap_or_default();
+                Some((query.fit_told(&keys, told)?, found, place, keys))
             })
             .collect();
         keep_written(&mut ranked, |(fit, ..)| *fit);
@@ -453,7 +475,10 @@ impl Index {
             .iter()
             .skip(search.from)
             .take(search.limit.min(wire::MAX_HITS))
-            .map(|(_, found, place, keys)| self.hit(found, *place, keys, &query))
+            .map(|(_, found, place, keys)| {
+                let passages = heard(found).map_or(&[][..], |heard| heard.passages.as_slice());
+                self.hit(found, *place, keys, &query, passages)
+            })
             .collect();
         wire::Found {
             hits,
@@ -462,10 +487,19 @@ impl Index {
         }
     }
 
-    fn hit(&self, found: &Found, place: Option<usize>, keys: &Keys, query: &Query) -> Hit {
+    fn hit(
+        &self,
+        found: &Found,
+        place: Option<usize>,
+        keys: &Keys,
+        query: &Query,
+        heard: &[Passage],
+    ) -> Hit {
         let account = &self.accounts[found.seed];
         let summary = &found.summary;
-        let said: Vec<_> = said(summary).collect();
+        let said: Vec<_> = said(summary)
+            .chain(heard.iter().map(|passage| passage.text.as_str()))
+            .collect();
         Hit {
             provider: account.provider,
             account: account.id(),
@@ -570,6 +604,13 @@ pub(crate) fn installation(search: Search, store: Option<PathBuf>) -> Result<wir
         index: Mutex::new(None),
         expiring: AtomicBool::new(false),
     };
+    // What was said is searched as far as it was read: a client takes
+    // `reading` to mean the listing, and waits for that.
+    let heard = match &search.exact {
+        Some(_) => Vec::new(),
+        None => crate::messages::installation(&search.query, store.as_deref())
+            .map_or_else(|_| Vec::new(), |messages| messages.heard),
+    };
     let mut index = KEPT
         .index
         .lock()
@@ -603,7 +644,7 @@ pub(crate) fn installation(search: Search, store: Option<PathBuf>) -> Result<wir
     index.used = now;
     KEPT.expire(IDLE);
     index.read_on(now + READING);
-    Ok(index.search(&search))
+    Ok(index.search(&search, &heard))
 }
 
 #[cfg(all(test, feature = "host"))]
@@ -885,7 +926,7 @@ mod tests {
             limit: 10,
             ..Default::default()
         };
-        let found = index.search(&search("invoice", false));
+        let found = index.search(&search("invoice", false), &[]);
         let mut hits: Vec<_> = found
             .hits
             .iter()
@@ -896,14 +937,14 @@ mod tests {
         assert_eq!(found.matched, 2);
 
         // "Rename the invoice module" has the letters of "rele" in order.
-        let written = index.search(&search("rele", false));
+        let written = index.search(&search("rele", false), &[]);
         assert_eq!(written.matched, 1);
         assert_eq!(written.hits[0].conversation, ids[1]);
-        let loose = index.search(&search("rnme", false));
+        let loose = index.search(&search("rnme", false), &[]);
         assert_eq!(loose.matched, 1);
         assert_eq!(loose.hits[0].conversation, ids[2]);
 
-        let placed = index.search(&search("", true));
+        let placed = index.search(&search("", true), &[]);
         assert_eq!(placed.matched, 2);
         let linked = placed
             .hits
@@ -915,12 +956,13 @@ mod tests {
         // Leaving the inner project out doesn't make its conversations the
         // outer one's, while a directory that is both is still searched.
         let outer = |elsewhere: PathBuf, exact: Option<&str>| {
-            let found = index.search(&Search {
+            let outer = Search {
                 places: places[..1].to_vec(),
                 elsewhere: vec![elsewhere],
                 exact: exact.map(|exact| (id.clone(), exact.into())),
                 ..search("", true)
-            });
+            };
+            let found = index.search(&outer, &[]);
             assert_eq!(found.matched, found.hits.len());
             found
                 .hits
@@ -932,12 +974,33 @@ mod tests {
         assert!(outer(project.join("linked"), Some(ids[1])).is_empty());
         assert_eq!(outer(project.clone(), None).len(), 2);
 
-        let exact = index.search(&Search {
+        let exact = Search {
             exact: Some((id.clone(), ids[2].into())),
             ..search("", false)
-        });
+        };
+        let exact = index.search(&exact, &[]);
         assert_eq!(exact.hits.len(), 1);
         assert!(exact.hits[0].directory_gone);
         assert_eq!(exact.hits[0].account, id);
+
+        // Said in the middle, where the listing keeps nothing of it.
+        let heard = [Heard {
+            provider: Provider::Claude,
+            conversation: ids[1].into(),
+            words: 0b1,
+            whole: true,
+            together: true,
+            passages: vec![Passage {
+                by_reader: false,
+                text: "It is the marmalade clause".into(),
+            }],
+        }];
+        let found = index.search(&search("marmalade", true), &heard);
+        assert_eq!(found.matched, 1);
+        assert_eq!(found.hits[0].conversation, ids[1]);
+        assert_eq!(
+            found.hits[0].passage.as_deref(),
+            Some("It is the marmalade clause")
+        );
     }
 }

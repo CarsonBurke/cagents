@@ -380,11 +380,6 @@ impl CellIteration<'_> {
             }
         }
     }
-
-    /// Whether the cell is in the terminal's selection.
-    pub fn is_selected(&self) -> Result<bool> {
-        self.get(ffi::RenderStateRowCellsData::SELECTED)
-    }
 }
 
 /// Where the cursor is in the viewport.

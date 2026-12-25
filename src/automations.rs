@@ -211,7 +211,15 @@ pub enum LifecycleCause {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StartProblem {
+    /// Its folder can't be used, as when it was moved or deleted. Versions
+    /// before [`Self::FolderUnconfirmed`] and [`Self::FolderDifferent`] record
+    /// those as this too.
     Folder,
+    /// Nothing says that another folder is at its path, but what was saved
+    /// can't show that it is the same one: a restart may number disks anew.
+    FolderUnconfirmed,
+    /// Another folder is at its path.
+    FolderDifferent,
     Account,
     Permission,
     Schedule,
@@ -221,11 +229,51 @@ pub enum StartProblem {
     Other,
 }
 
+/// What versions before [`StartProblem::FolderUnconfirmed`] said of a folder
+/// they couldn't take for the one saved, without telling the two doubts apart.
+const TARGET_REPLACED: &str =
+    "Automation target was replaced; review and save its target again before running";
+
+/// The refusal to turn an automation on without the person's confirmation. It
+/// comes after its folder was looked at, so it also says that the folder is
+/// the one the automation was saved with.
+pub const CONFIRM_ENABLING: &str = "Confirm unattended execution before enabling this automation";
+
 impl StartProblem {
-    fn why_paused(self) -> &'static str {
+    /// The doubts about a folder that the person settles by confirming it.
+    const FOLDER_DOUBTS: [Self; 2] = [Self::FolderUnconfirmed, Self::FolderDifferent];
+
+    /// The doubt about its folder that a daemon's `refusal` tells, which
+    /// clients put words of their own around.
+    pub fn folder_doubt(refusal: &str) -> Option<Self> {
+        Self::FOLDER_DOUBTS
+            .into_iter()
+            .find(|doubt| refusal.contains(doubt.why_paused()))
+            .or_else(|| Self::was_folder_doubt(refusal).then_some(Self::FolderUnconfirmed))
+    }
+
+    /// Whether `refusal` is an earlier version's, which names its own remedy.
+    pub fn was_folder_doubt(refusal: &str) -> bool {
+        refusal.contains(TARGET_REPLACED)
+    }
+
+    /// Whether `why`, as [`LifecycleCause::why_paused`] gives it, is about the
+    /// automation's folder.
+    pub fn blames_folder(why: &str) -> bool {
+        why == Self::Folder.why_paused() || Self::folder_doubt(why).is_some()
+    }
+
+    /// Why it paused the automation, or refuses to start it, and what to do.
+    pub fn why_paused(self) -> &'static str {
         match self {
             Self::Folder => {
                 "cagents couldn't use its folder: it may have been moved, deleted or replaced. Check it under Edit and save it again, then enable the automation."
+            }
+            Self::FolderUnconfirmed => {
+                "cagents can't tell whether its folder is still the same one, which can happen after a restart. If it's the right folder, confirm it to let the automation run."
+            }
+            Self::FolderDifferent => {
+                "A different folder is now where its folder was. If it's the right folder, confirm it to let the automation run."
             }
             Self::Account => {
                 "cagents couldn't use its account. Check the account under Edit, then enable the automation again."
@@ -1545,6 +1593,21 @@ impl Firing {
     /// for, rather than reading as queued to start.
     pub fn state_label(&self) -> &'static str {
         self.waits_for().unwrap_or_else(|| self.state.label())
+    }
+
+    /// The doubt about its automation's folder that kept it from starting. It
+    /// must be the whole diagnostic, which may also quote what a precheck
+    /// printed.
+    pub fn folder_doubt(&self) -> Option<StartProblem> {
+        let diagnostic = self.diagnostic.as_deref()?;
+        StartProblem::folder_doubt(diagnostic)
+            .filter(|doubt| diagnostic == doubt.why_paused() || diagnostic == TARGET_REPLACED)
+    }
+
+    /// What kept it from starting, when that paused the automation, told from
+    /// its diagnostic where the version that saved it recorded less.
+    pub fn start_problem(&self) -> Option<StartProblem> {
+        self.folder_doubt().or(self.stopped_by)
     }
 }
 

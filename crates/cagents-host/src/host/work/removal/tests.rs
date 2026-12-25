@@ -255,6 +255,17 @@ fn a_clearing_plan_leaves_what_a_person_might_miss() {
         &["config", "--local", "--unset", DISPOSABLE],
     );
 
+    std::fs::write(landed.join("readme"), "half done\n").unwrap();
+    git(&landed, &["stash", "push", "-q"]);
+    assert_eq!(
+        stays("landed").as_deref(),
+        Some("it has changes stashed on its branch")
+    );
+    git(&landed, &["stash", "drop", "-q"]);
+    // A scan may have seen the unsaved file, which counts as recent work.
+    fixture.refresh();
+    assert_eq!(stays("landed"), None);
+
     let mut resident = Command::new("sleep")
         .arg("30")
         .current_dir(&landed)

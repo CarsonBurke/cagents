@@ -265,6 +265,8 @@ impl cosmic::Application for Reconnect {
     const APP_ID: &'static str = "dev.cagents.Cagents.DeviceReconnect";
 
     fn init(core: Core, request: Request) -> (Self, Task<ReconnectMessage>) {
+        // The spinner is all that moves here; let it turn at full rate.
+        crate::ui_controls::animate_activity(true);
         let reason = request.reason.clone();
         let reachability = request.reachability;
         let mut screen = Self {
@@ -643,6 +645,14 @@ mod tests {
             retries: 0,
             last_retry: None,
         }
+    }
+
+    #[test]
+    fn its_spinner_turns_at_full_rate() {
+        assert!(!crate::ui_controls::activity_animates());
+        let request = screen(Phase::Checking).request;
+        let _ = <Reconnect as cosmic::Application>::init(Core::default(), request);
+        assert!(crate::ui_controls::activity_animates());
     }
 
     #[test]

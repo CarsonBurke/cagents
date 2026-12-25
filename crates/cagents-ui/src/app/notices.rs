@@ -184,6 +184,8 @@ pub(super) enum NoticeKey {
     DiskNearlyFull,
     /// Preparing to check out the pull request reviewed in this card.
     PrCheckout(CardId),
+    /// Finding the chat to ask about the lines selected in this card.
+    AskedLines(CardId),
     /// Queuing the work of the worktree at this path for stewarding.
     StewardWorktree(PathBuf),
     /// The pane that last left the channel this window shows, and the way to
@@ -208,7 +210,8 @@ impl NoticeKey {
             | Self::SharedEditorChange(card)
             | Self::SharedWorktreeClose(card)
             | Self::CloseWaiting(card)
-            | Self::PrCheckout(card) => Some(*card),
+            | Self::PrCheckout(card)
+            | Self::AskedLines(card) => Some(*card),
             _ => None,
         }
     }

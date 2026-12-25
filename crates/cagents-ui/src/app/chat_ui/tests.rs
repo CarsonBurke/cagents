@@ -29472,8 +29472,19 @@ fn reasoning_action_draft_default_is_sent_when_startup_reports_an_override() {
 
 /// A draft with "hello" written on `model` of the Codex catalog, which
 /// lists `gpt-a` and `gpt-b`, sent and started on a conversation that
-/// lists `listed`; returns the card once the conversation is ready.
+/// lists `listed`; returns the card once the conversation is ready. The
+/// model is chosen for this draft.
 fn queued_on(app: &mut Cagents, model: &str, listed: Vec<chat::Model>) -> CardId {
+    queued_with(app, model, true, listed)
+}
+
+/// [`queued_on`], with `model` only remembered from an earlier chat.
+fn queued_on_remembered(app: &mut Cagents, model: &str, listed: Vec<chat::Model>) -> CardId {
+    drop(app.remember_chat_model(Provider::Codex, Some(model.into()), None));
+    queued_with(app, model, false, listed)
+}
+
+fn queued_with(app: &mut Cagents, model: &str, chosen: bool, listed: Vec<chat::Model>) -> CardId {
     let _ = app.observe_listed_models(
         Provider::Codex,
         vec![
@@ -29483,15 +29494,18 @@ fn queued_on(app: &mut Cagents, model: &str, listed: Vec<chat::Model>) -> CardId
         None,
     );
     let card = draft_chat(app);
-    let target = chat_runtime(app, card).target;
-    let _ = app.update(Message::ChatUi(Action::DraftModel(
-        target,
-        Provider::Codex,
-        Some(model.into()),
-    )));
+    if chosen {
+        let target = chat_runtime(app, card).target;
+        let _ = app.update(Message::ChatUi(Action::DraftModel(
+            target,
+            Provider::Codex,
+            Some(model.into()),
+        )));
+    }
     write(app, card, "hello");
     submit(app, card);
     let runtime = chat_runtime(app, card);
+    assert_eq!(runtime.draft_model_chosen, chosen);
     assert_eq!(
         runtime
             .queued
@@ -29804,17 +29818,68 @@ fn a_new_acp_draft_filters_remembered_effort_only_after_a_reasoning_report() {
     assert_eq!(new_draft_snapshot(&app, Provider::Muse).reasoning, None);
 }
 
-/// A model the conversation turns out not to offer is not waited for:
-/// the message goes to its default, and the transcript says so.
+/// The message is back in the composer of a draft that still has the model
+/// chosen for it, and nothing was sent; returns what the draft says.
+fn unsent_on_chosen_model(app: &mut Cagents, card: CardId, model: &str) -> String {
+    let runtime = chat_runtime(app, card);
+    assert!(runtime.choosing());
+    assert!(runtime.queued.is_none());
+    assert_eq!(pending_step(app, card), None);
+    assert_eq!(runtime.composer.text().trim(), "hello");
+    assert_eq!(runtime.snapshot.selected_model.as_deref(), Some(model));
+    assert!(runtime.draft_model_chosen);
+    let said = runtime.error.clone().expect("the draft says why");
+    retired(app, card);
+    said
+}
+
+/// A model chosen for the draft that the conversation turns out not to
+/// offer sends nothing: another one would answer unseen.
 #[test]
-fn a_first_message_on_a_model_the_conversation_lacks_goes_to_its_default() {
+fn a_first_message_on_a_chosen_model_the_conversation_lacks_is_not_sent() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let card = queued_on(&mut app, "gpt-b", vec![fixture_model("gpt-a", &[])]);
+    assert_eq!(
+        unsent_on_chosen_model(&mut app, card, "gpt-b"),
+        "This chat doesn't offer gpt-b, so your message wasn't sent. Choose another model."
+    );
+}
+
+/// An effort chosen with a model whose list here lacks it is dropped, and
+/// the transcript says so.
+#[test]
+fn a_chosen_effort_the_conversation_lacks_is_said() {
+    let (mut app, card, _) = reasoning_app(Provider::Codex);
+    write(&mut app, card, "hello");
+    submit(&mut app, card);
+    let target = chat_runtime_attempt(&app, card);
+    let handle = fixture_handle(&app, card, None);
+    handle.replace_snapshot_for_test(Snapshot {
+        models: vec![fixture_model("fixture-model", &["low"])],
+        ready: true,
+        ..Snapshot::default()
+    });
+    answer_start(&mut app, target, Ok(handle));
+    assert_eq!(pending_step(&app, card), Some(QueuedStep::Model));
+    let notes = &chat_runtime(&app, card).failures;
+    assert!(
+        notes.iter().any(|note| note.text
+            == "This chat doesn't offer high effort for fixture-model, so this message will use its default effort."),
+        "{notes:?}"
+    );
+}
+
+/// A remembered model the conversation turns out not to offer is not
+/// waited for: the message goes to its default, and the transcript says so.
+#[test]
+fn a_first_message_on_a_remembered_model_the_conversation_lacks_goes_to_its_default() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = queued_on_remembered(&mut app, "gpt-b", vec![fixture_model("gpt-a", &[])]);
     assert_eq!(pending_step(&app, card), Some(QueuedStep::Prompt));
     let runtime = chat_runtime(&app, card);
     assert!(
         runtime.failures.iter().any(|note| note.text
-            == "This chat does not offer gpt-b, so this message will use its default model."),
+            == "This chat doesn't offer gpt-b, so this message will use its default model."),
         "{:?}",
         runtime.failures
     );
@@ -29828,7 +29893,7 @@ fn a_first_message_on_a_model_the_conversation_lacks_goes_to_its_default() {
 /// A model switch that Claude did not take, or has not confirmed, says
 /// so, and the model stays remembered: delivery failed, not the model.
 #[test]
-fn an_undelivered_model_switch_is_reported_and_the_model_kept() {
+fn an_undelivered_switch_to_a_remembered_model_is_reported_and_the_model_kept() {
     for (outcome, said) in [
         (
             chat::failure::delivery::UNACKNOWLEDGED_INPUT,
@@ -29841,7 +29906,7 @@ fn an_undelivered_model_switch_is_reported_and_the_model_kept() {
     ] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let listed = vec![fixture_model("gpt-a", &[]), fixture_model("gpt-b", &[])];
-        let card = queued_on(&mut app, "gpt-b", listed);
+        let card = queued_on_remembered(&mut app, "gpt-b", listed);
         assert_eq!(pending_step(&app, card), Some(QueuedStep::Model));
         assert_eq!(
             app.settings.chat_model_preference(Provider::Codex),
@@ -29875,7 +29940,7 @@ fn an_undelivered_model_switch_is_reported_and_the_model_kept() {
     // log rather than the transcript.
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let listed = vec![fixture_model("gpt-a", &[]), fixture_model("gpt-b", &[])];
-    let card = queued_on(&mut app, "gpt-b", listed);
+    let card = queued_on_remembered(&mut app, "gpt-b", listed);
     assert_eq!(pending_step(&app, card), Some(QueuedStep::Model));
     settle(
         &mut app,
@@ -29911,6 +29976,43 @@ fn an_undelivered_model_switch_is_reported_and_the_model_kept() {
             .map(|queued| queued.chosen.clone()),
         Some((None, None))
     );
+}
+
+/// The message goes out only on the model chosen for it: a switch that wasn't
+/// confirmed, wasn't taken or was refused puts it back in the composer.
+#[test]
+fn a_failed_switch_to_the_chosen_model_sends_nothing() {
+    for (error, said, kept) in [
+        (
+            chat::failure::delivery::UNACKNOWLEDGED_INPUT,
+            "gpt-b isn't confirmed as this chat's model, so your message wasn't sent. Send it again, or choose another model.",
+            true,
+        ),
+        (
+            chat::failure::delivery::UNCONFIRMED_INPUT,
+            "The switch to gpt-b didn't go through, so your message wasn't sent. Send it again, or choose another model.",
+            true,
+        ),
+        (
+            "model gpt-b requires another plan",
+            "gpt-b couldn't be chosen, so your message wasn't sent. Choose another model.",
+            false,
+        ),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let listed = vec![fixture_model("gpt-a", &[]), fixture_model("gpt-b", &[])];
+        let card = queued_on(&mut app, "gpt-b", listed);
+        assert_eq!(pending_step(&app, card), Some(QueuedStep::Model));
+        settle(&mut app, card, Err(error.into()));
+        assert_eq!(unsent_on_chosen_model(&mut app, card, "gpt-b"), said);
+        // Only an outright refusal keeps the model from later drafts.
+        assert_eq!(
+            new_draft_snapshot(&app, Provider::Codex)
+                .selected_model
+                .is_some(),
+            kept
+        );
+    }
 }
 
 /// A conversation that has not listed its models yet is given time to,
@@ -30188,7 +30290,7 @@ fn a_provider_that_cannot_start_returns_the_card_to_its_draft() {
 #[test]
 fn a_card_back_to_its_draft_keeps_nothing_of_its_conversation() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = queued_on(&mut app, "gpt-b", vec![fixture_model("gpt-a", &[])]);
+    let card = queued_on_remembered(&mut app, "gpt-b", vec![fixture_model("gpt-a", &[])]);
     assert!(!chat_runtime(&app, card).failures.is_empty());
     settle(&mut app, card, Err("fixture: refused".into()));
     let runtime = chat_runtime(&app, card);
@@ -34254,7 +34356,7 @@ fn hidden_selected_child_resumes_actual_appended_body_after_scratch_release() {
         end: Some(end),
         anchor_prefix: catalog.fingerprint(anchor),
         end_prefix: catalog.fingerprint(end),
-        document: None,
+        ..Default::default()
     };
     drop(catalog);
     runtime.set_visible(false).unwrap();
@@ -39567,7 +39669,7 @@ fn hidden_chat_releases_all_transcript_owners_and_rehydrates_reader_state() {
         end: Some(end),
         anchor_prefix: document.fingerprint(anchor),
         end_prefix: document.fingerprint(end),
-        document: None,
+        ..Default::default()
     }));
     let key = runtime.selection_key();
     runtime.selection_document.get_mut().install(key, document);

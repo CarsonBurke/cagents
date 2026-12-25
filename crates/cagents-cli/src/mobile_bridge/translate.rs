@@ -17,7 +17,11 @@ use cagents_mobile_api as api;
 
 use super::pictures::Known;
 use cagents::{
-    agent::{ActivityState, Provider, background::Background},
+    agent::{
+        ActivityState, Provider,
+        background::Background,
+        standing::{Failure, Standing},
+    },
     agent_execution::{State, directory},
     chat::{
         self,
@@ -118,13 +122,14 @@ pub fn session(member: &directory::Member, name: &mut NameWorktree<'_>) -> api::
         activity: activity(entry.state),
         waiting_for: waiting_for(entry.state),
         background: background(entry.state, member.background.as_ref()),
+        standing: standing(member),
         request: member
             .request
             .as_ref()
             .filter(|_| entry.state.waits_on_user() && !member.exited)
             .map(request_summary),
         exited: member.exited,
-        failure: member.failure.clone(),
+        failure: member.failure.clone().filter(|_| !failure_over(member)),
         limit: member.limit.as_ref().map(|limit| api::SessionLimit {
             resets_at: limit
                 .resets_at
@@ -148,6 +153,22 @@ pub fn session(member: &directory::Member, name: &mut NameWorktree<'_>) -> api::
         }),
         watchable: entry.surface == directory::Surface::Chat && !member.exited,
         terminal_watchable: terminal_provider(member).is_some(),
+    }
+}
+
+/// Whether what went wrong is behind it: the person settled it, or a lifted
+/// limit left it there. A lost connection is no failure of the agent's. The
+/// daemon keeps no record of an automation's failures, so they stay said.
+fn failure_over(member: &directory::Member) -> bool {
+    let automation = member
+        .session
+        .delegation
+        .as_ref()
+        .is_some_and(|agent| matches!(agent.owner, directory::Owner::Automation(_)));
+    match member.standing {
+        Some(Standing::NotConnected) => true,
+        Some(Standing::Idle | Standing::Background) => !automation,
+        _ => false,
     }
 }
 
@@ -192,6 +213,63 @@ pub fn activity(state: ActivityState) -> api::Activity {
         | ActivityState::Approval
         | ActivityState::Question
         | ActivityState::Plan => api::Activity::Waiting,
+    }
+}
+
+/// What a session is doing where [`activity`] alone would mislead. What waits
+/// for the person comes first, and an exit is said by itself.
+fn standing(member: &directory::Member) -> Option<api::Standing> {
+    let state = member.session.state;
+    if state.waits_on_user() {
+        return None;
+    }
+    match member.shown()? {
+        directory::Shown::Exited => None,
+        directory::Shown::Limited => Some(api::Standing::Limited),
+        directory::Shown::Failed(failure) => Some(match failure {
+            Failure::Failed => api::Standing::Failed,
+            Failure::Crashed => api::Standing::Crashed,
+            Failure::CutOff => api::Standing::CutOff,
+        }),
+        directory::Shown::Starting => Some(api::Standing::Starting),
+        directory::Shown::Stopping => Some(api::Standing::Stopping),
+        directory::Shown::Reported(ActivityState::Unknown) => {
+            (member.standing == Some(Standing::NotConnected)).then_some(api::Standing::NotConnected)
+        }
+        directory::Shown::Reported(state) => in_background(state),
+    }
+}
+
+fn in_background(state: ActivityState) -> Option<api::Standing> {
+    match state {
+        ActivityState::Background => Some(api::Standing::Background),
+        ActivityState::LeftRunning => Some(api::Standing::LeftRunning),
+        ActivityState::Scheduled => Some(api::Standing::Scheduled),
+        ActivityState::Unknown
+        | ActivityState::Idle
+        | ActivityState::Working
+        | ActivityState::Waiting
+        | ActivityState::Approval
+        | ActivityState::Question
+        | ActivityState::Plan => None,
+    }
+}
+
+/// What a watched conversation itself shows of [`standing`].
+fn conversation_standing(snapshot: &chat::Snapshot, state: ActivityState) -> Option<api::Standing> {
+    let coming_up = !snapshot.ready
+        && !snapshot.busy
+        && !snapshot.exited
+        && snapshot.error.is_none()
+        && snapshot.read_only_reason.is_none();
+    if state.waits_on_user() {
+        None
+    } else if snapshot.stopping() {
+        Some(api::Standing::Stopping)
+    } else if coming_up {
+        Some(api::Standing::Starting)
+    } else {
+        in_background(state)
     }
 }
 
@@ -250,6 +328,7 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
         title: None,
         activity: activity(state),
         background: background(state, left.as_ref()),
+        standing: conversation_standing(snapshot, state),
         busy: snapshot.busy,
         ready: snapshot.ready || parked,
         can_attach_image: snapshot.capabilities.attachments,

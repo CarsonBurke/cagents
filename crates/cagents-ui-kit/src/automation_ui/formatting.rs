@@ -197,7 +197,6 @@ pub(super) fn folder_name(path: &std::path::Path) -> String {
         .into_owned()
 }
 
-/// What the header's progress says a command in flight is doing.
 /// What was read of why the system paused an automation; see
 /// [`State::pause_cause`].
 #[derive(Clone, Copy, Debug)]
@@ -224,13 +223,17 @@ pub(super) fn last_system_pause(
     })
 }
 
+/// What the header's progress says a command in flight is doing.
 pub(super) fn progress_label(pending: Pending) -> &'static str {
     match pending {
         Pending::List { .. } => "Loading automations…",
         Pending::Show { .. } => "Loading automation…",
         Pending::Reload => "Loading automation…",
         Pending::Save | Pending::Resave => "Saving automation…",
-        Pending::Mutate => "Updating automation…",
+        Pending::Mutate
+        | Pending::CheckFolder(_)
+        | Pending::SaveFolder(_)
+        | Pending::ResumeFolder(_) => "Updating automation…",
         Pending::History { .. } => "Loading run history…",
         Pending::Lifecycle { .. } => "Loading lifecycle…",
         Pending::ViewRun | Pending::RefreshRun { background: false } => "Loading run…",
