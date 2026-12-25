@@ -2521,7 +2521,7 @@ impl HostState {
             claim_epoch: uuid::Uuid::new_v4(),
             device_id: SharedDeviceId::new(Arc::clone(&leaf_watch)),
             codex_listeners: super::chat::SharedCodexListenerRoots::new(
-                super::chat::CodexListenerRoots::at(std::env::temp_dir()),
+                super::chat::CodexListenerRoots::in_temporary_directory(),
             ),
             terminals: presentation::TerminalRecords::new(presentation.clone()),
             terminal_completions: retention::Completions::default(),

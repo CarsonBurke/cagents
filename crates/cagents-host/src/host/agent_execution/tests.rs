@@ -131,7 +131,13 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
         return None;
     }
     use crate::{host::fixture_test, process::CommandSpec};
-    let directory = fixture_test::root(".tmp", &std::env::temp_dir());
+    // Darwin's usual per-user TMPDIR can exceed Unix socket address limits
+    // once runtime and Codex listener paths are appended.
+    #[cfg(target_os = "macos")]
+    let base = std::path::PathBuf::from("/var/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = std::env::temp_dir();
+    let directory = fixture_test::root(".tmp", &base);
     let root = directory.path();
     for path in [
         "bin",
