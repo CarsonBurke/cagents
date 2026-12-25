@@ -2529,6 +2529,42 @@ impl Registry {
             .transpose()
     }
 
+    /// What the process that runs or last ran `session` was given to act for
+    /// it, and no other process was.
+    pub(in crate::host) fn authority_given_to(
+        &self,
+        session: &crate::chat::Session,
+    ) -> Result<Option<Authority>, String> {
+        let given: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT token, source FROM agent_authorities WHERE session_id = ?1",
+                [session.id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some((token, source)) = given else {
+            return Ok(None);
+        };
+        let same = HostedSession::Chat(session.clone()).same_process(&decode(&source)?);
+        Ok(same.then(|| Authority::session(token)))
+    }
+
+    /// The provider that an earlier daemon ran `session` in has ended. It is
+    /// kept here because the next start replaces what told, even one that
+    /// fails, and the session then still names that daemon.
+    pub(in crate::host) fn provider_ended(&mut self, session: &crate::chat::Session) {
+        if let Some(proof) = &session.proof {
+            self.ended_providers.insert(session.id, proof.clone());
+        }
+    }
+
+    /// Whether [`Self::provider_ended`] was told of `session`'s provider.
+    pub(in crate::host) fn has_provider_ended(&self, session: &crate::chat::Session) -> bool {
+        session.proof.is_some() && self.ended_providers.get(&session.id) == session.proof.as_ref()
+    }
+
     /// Retirement is exact-source fenced: a late close from the old daemon
     /// incarnation cannot revoke the authority of its authenticated successor.
     pub(crate) fn retire_agent_authority(&mut self, source: &HostedSession) -> Result<(), String> {

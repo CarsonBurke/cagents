@@ -2437,13 +2437,30 @@ fn resume_stranded_exchange(
 }
 
 fn stranded_claude(session_id: Option<&str>) -> Session {
+    stranded(crate::agent::Provider::Claude, session_id)
+}
+
+/// A card whose conversation ran in a helper under an earlier daemon.
+fn stranded(provider: crate::agent::Provider, session_id: Option<&str>) -> Session {
     let mut source = omp_card(session_id, Some(host_proof("previous")));
-    source.launch.provider = crate::agent::Provider::Claude;
-    source.launch.recipe.program = "claude".into();
+    source.launch.provider = provider;
+    source.launch.recipe.program = provider.executable().into();
     source.launch.recipe.arguments = vec!["--model".into(), "haiku".into()];
     source.native_continuity = super::super::NativeContinuity::RetainedClaudeActor { protocol: 2 };
     assert!(source.has_valid_native_continuity());
     source
+}
+
+/// Each provider whose conversations run in helpers, and one it can name.
+fn retained_conversations() -> [(crate::agent::Provider, &'static str); 4] {
+    use crate::agent::Provider::{Antigravity, Claude, Muse, Omp};
+    const NAMED: &str = "6f1f6f1e-4a4b-4c4d-8e8f-909192939495";
+    [
+        (Claude, NAMED),
+        (Omp, NAMED),
+        (Antigravity, NAMED),
+        (Muse, "a-name-of-muse"),
+    ]
 }
 
 #[test]
@@ -3302,11 +3319,37 @@ fn stranded_retained_claude_card_never_replaces_a_live_or_unproved_owner() {
 }
 
 #[test]
-fn stranded_retained_claude_card_without_a_conversation_id_asks_the_daemon() {
+fn a_stranded_card_of_any_helper_resumes_its_exact_conversation() {
+    for (provider, named) in retained_conversations() {
+        let source = stranded(provider, Some(named));
+        let (result, resumed, asked) = resume_stranded(source.clone(), |source| {
+            let mut successor = source.clone();
+            successor.id = TerminalId::new();
+            successor.proof = None;
+            successor.native_continuity = Default::default();
+            ServerMessage::Response {
+                response: ServerResponse::ChatResumePrepared { session: successor },
+            }
+        });
+        let Ok(ClientRequest::ChatStart { session, .. }) = result else {
+            panic!("the prepared {provider:?} successor must be started: {result:?}");
+        };
+        assert_eq!(asked, 2, "upgrade lineage, then resume preparation");
+        assert_ne!(session.id, source.id);
+        assert_eq!(session.launch, source.launch);
+        assert_eq!(resumed, Some(source));
+    }
+}
+
+#[test]
+fn stranded_retained_card_without_a_conversation_id_asks_the_daemon() {
     // The daemon names what the ended actor confirmed, or proves it
     // confirmed nothing; the card starts that successor either way.
-    for learned in [Some("6f1f6f1e-4a4b-4c4d-8e8f-909192939495"), None] {
-        let source = stranded_claude(None);
+    for (provider, learned) in retained_conversations()
+        .into_iter()
+        .flat_map(|(provider, named)| [(provider, Some(named)), (provider, None)])
+    {
+        let source = stranded(provider, None);
         let (result, resumed, asked) = resume_stranded(source.clone(), move |source| {
             let mut successor = source.clone();
             successor.id = TerminalId::new();

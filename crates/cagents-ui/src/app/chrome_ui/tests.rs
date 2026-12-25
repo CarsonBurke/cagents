@@ -4055,15 +4055,14 @@ fn settings_reset_opened_over_palette_or_popup_restores_keyboard_nav() {
     let _ = app.update(Message::Palette(palette_ui::Action::Dismiss));
     assert!(app.core.keyboard_nav());
 
-    // Opened over an open chrome popup that closes before the dialog ends.
+    // An open menu takes the press aimed past it, so nothing is asked under it.
     let _ = app.update(Message::ChromeUi(Action::ToggleNewTab));
     assert_eq!(app.chrome_ui.popup, Some(Popup::NewTab));
     assert!(!app.core.keyboard_nav());
     let _ = app.update(Message::ResetSettings);
-    assert!(!app.core.keyboard_nav());
-    assert_eq!(app.settings_ui.reset_keyboard_nav, Some(true));
+    assert!(!app.settings_ui.reset_confirm);
+    assert_eq!(app.settings_ui.reset_keyboard_nav, None);
     let _ = app.update(Message::ChromeUi(Action::Close));
-    let _ = app.update(Message::CancelResetSettings);
     assert!(app.core.keyboard_nav());
 
     // A shell that had keyboard navigation off keeps it off.

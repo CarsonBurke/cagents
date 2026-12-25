@@ -581,16 +581,23 @@ impl State {
         Some(Some(Effect::Focus(keep_editing_id())))
     }
 
+    /// Why even a window that comes back can't go yet: a form is being saved,
+    /// and would come back as if it weren't. What is written in one and not
+    /// saved is kept with the window ([`Self::unsent`]).
+    pub fn save_blocker(&self) -> Option<&'static str> {
+        (self.draft.is_some() && matches!(self.pending, Some((_, Pending::Save))))
+            .then_some("Wait for the command save to finish.")
+    }
+
     /// Whether the window's close waits for this pane: a save in flight, or
     /// a changed draft to save or discard.
     pub fn draft_close_blocker(&self) -> Option<&'static str> {
-        if self.draft.is_some() && matches!(self.pending, Some((_, Pending::Save))) {
-            Some("Wait for the command save to finish.")
-        } else if self.draft.as_ref().is_some_and(Draft::dirty) {
-            Some("The command has unsaved changes. Save your changes or discard them.")
-        } else {
-            None
-        }
+        self.save_blocker().or_else(|| {
+            self.draft
+                .as_ref()
+                .is_some_and(Draft::dirty)
+                .then_some("The command has unsaved changes. Save your changes or discard them.")
+        })
     }
 
     /// Whether the draft can be dropped now: it isn't being saved.
