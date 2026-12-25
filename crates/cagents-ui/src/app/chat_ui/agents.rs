@@ -126,6 +126,20 @@ fn started_agent_icon(child: &Child) -> Icon {
     }
 }
 
+/// An agent's `name` in its row, followed by the `model` to tell, if any.
+/// A long model ID gives way before the name does.
+fn with_model<'a>(name: Element<'a, Message>, model: Option<&str>) -> Element<'a, Message> {
+    match model {
+        Some(model) => crate::ui_controls::trailing_keeping(
+            name,
+            crate::ui_controls::FadeText::caption(model.to_owned()),
+            space::S,
+            NAME_KEEPS,
+        ),
+        None => name,
+    }
+}
+
 /// The control ID of the row of an agent the conversation started.
 pub(super) fn started_control(child: &Child) -> String {
     format!("chat-started-agent-{}", child.agent)
@@ -1023,14 +1037,7 @@ impl Runtime {
         let label = self.child_label(child, CHILD_LABEL_CHARS);
         let description = self.child_description(child, &label);
         let name = self.agent_name(self.session.launch.provider, label, description.clone());
-        let label = match self.other_model(child.model.as_deref()) {
-            Some(model) => crate::ui_controls::trailing(
-                name,
-                crate::ui_controls::FadeText::caption(model.to_owned()),
-                space::S,
-            ),
-            None => name,
-        };
+        let label = with_model(name, self.other_model(child.model.as_deref()));
         let mut row = crate::ui_controls::list_row(None, "")
             .label(label)
             .icon_element(crate::sidebar::status_glyph(
@@ -1123,11 +1130,21 @@ impl Runtime {
         );
         let label = Self::short_description(&label, CHILD_LABEL_CHARS);
         let state = coordination::state_phrase(child.run.state);
-        let model = self.other_model(child.model.as_deref());
+        let elsewhere = child.provider != self.session.launch.provider;
+        // Another provider's agent is not on the conversation's model, even
+        // where both run a model of the same name.
+        let model = if elsewhere {
+            child
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+        } else {
+            self.other_model(child.model.as_deref())
+        };
         // The mark says it to the eye; the tooltip and a screen reader need
         // the provider's name.
-        let provider =
-            (child.provider != self.session.launch.provider).then(|| child.provider.label());
+        let provider = elsewhere.then(|| child.provider.label());
         let mut description = format!("{label} · {state}");
         if child.closed {
             description.push_str(" · closed");
@@ -1155,14 +1172,7 @@ impl Runtime {
             tip.push_str("\nOpens its pane");
         }
         let name = self.agent_name(child.provider, label, tip);
-        let label = match model {
-            Some(model) => crate::ui_controls::trailing(
-                name,
-                crate::ui_controls::FadeText::caption(model.to_owned()),
-                space::S,
-            ),
-            None => name,
-        };
+        let label = with_model(name, model);
         let row = crate::ui_controls::list_row(None, "")
             .label(label)
             .icon_element(crate::sidebar::status_glyph(

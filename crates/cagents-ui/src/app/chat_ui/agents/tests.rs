@@ -1116,16 +1116,20 @@ fn rows_show_whose_each_agent_is_once_the_list_holds_started_agents() {
     let (mut runtime, _handle) =
         runtime_with(vec![active(child("sub", Running, false), 2_000, 2_500)]);
     assert!(!runtime.marks_providers());
+    // The conversation's own model, which an agent of its provider needn't
+    // name, and one of another provider's by the same name must.
+    Arc::make_mut(&mut runtime.snapshot).selected_model = Some("shared-model".into());
     let own = runtime.session.launch.provider;
     let mut same = started("Same", State::Running, false, 3_000, None);
     same.provider = own;
+    same.model = Some("shared-model".into());
     let other = Provider::ALL
         .into_iter()
         .find(|provider| *provider != own)
         .unwrap();
     let mut elsewhere = started("Elsewhere", State::Running, false, 1_000, None);
     elsewhere.provider = other;
-    elsewhere.model = Some("another-model".into());
+    elsewhere.model = Some("shared-model".into());
     let mut by_default = started("Default", State::Running, false, 500, None);
     by_default.provider = other;
     with_started(&mut runtime, vec![same, elsewhere, by_default]);
@@ -1147,7 +1151,7 @@ fn rows_show_whose_each_agent_is_once_the_list_holds_started_agents() {
         names,
         [
             "Same · Running, opens its pane".to_owned(),
-            format!("Elsewhere · Running · {label} · another-model, opens its pane"),
+            format!("Elsewhere · Running · {label} · shared-model, opens its pane"),
             format!("Default · Running · {label}, opens its pane"),
         ]
     );
