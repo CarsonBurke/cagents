@@ -1073,6 +1073,18 @@ impl Cagents {
                 }
             }
         }
+        let progress = state.pairing.as_ref().map(|pairing| &pairing.progress);
+        if blocker.is_none()
+            && let Some(caution) = pairing_caution(status, progress)
+        {
+            rows.push(
+                inset(
+                    design::caption(caution)
+                        .class(cosmic::theme::Text::Custom(design::warning_text)),
+                )
+                .into(),
+            );
+        }
         if let Some(network) = &status.network {
             // Details are for when something is wrong, or for whoever asks.
             let shown = state.details.unwrap_or_else(|| unreachable(network));
@@ -1357,6 +1369,28 @@ fn pairing_blocker(status: &host::Status) -> Option<String> {
         }
         Some(_) => status.unwritable.clone(),
     }
+}
+
+/// What may keep a phone from connecting though it can pair, which only its
+/// connecting tells. It is said while a code waits to be scanned, or while
+/// there is no phone yet: beside one that is paired or connected it would read
+/// as being about that one.
+fn pairing_caution(status: &host::Status, pairing: Option<&Progress>) -> Option<&'static str> {
+    let pairs = match pairing {
+        Some(progress) => matches!(progress, Progress::Waiting),
+        None => {
+            status.connections.is_empty()
+                && status.phones.as_ref().is_ok_and(|phones| phones.is_empty())
+        }
+    };
+    let may_be_blocked = status
+        .network
+        .as_ref()
+        .is_some_and(host::Network::may_be_blocked);
+    (pairs && may_be_blocked)
+        .then_some(
+            "This computer's firewall blocks SSH from some addresses. Whether it lets your phone in can't be told until the phone connects.",
+        )
 }
 
 fn column(rows: Vec<Element<'_, Message>>) -> Element<'_, Message> {
@@ -1724,7 +1758,20 @@ fn connect_section(network: &host::Network) -> Element<'_, Message> {
                 network
                     .lan
                     .iter()
-                    .map(|address| value(address.clone()))
+                    .map(|address| {
+                        if !network.maybe_blocked.contains(address) {
+                            return value(address.clone());
+                        }
+                        let note = format!("{address} · firewall may block SSH");
+                        // Only a note while another way in works.
+                        if network.may_be_blocked() {
+                            design::caption(note)
+                                .class(cosmic::theme::Text::Custom(design::warning_text))
+                                .into()
+                        } else {
+                            muted(note)
+                        }
+                    })
                     .chain(network.blocked.iter().map(|address| {
                         let note = format!("{address} · firewall blocks SSH");
                         // Only a note while another way in works.
@@ -1836,9 +1883,52 @@ mod tests {
                 addresses: vec!["100.1.2.3".into()],
             },
             lan: Vec::new(),
+            maybe_blocked: Vec::new(),
             blocked: vec!["192.168.1.20".into()],
             only_tailscale: true,
         }
+    }
+
+    /// Pairing is offered where only some phones may get in, with a word that
+    /// this one may not.
+    #[test]
+    fn a_firewall_that_may_block_the_phone_cautions_and_does_not_refuse() {
+        let status = |network| host::Status {
+            phones: Ok(Vec::new()),
+            unknown: None,
+            unwritable: None,
+            connections: Vec::new(),
+            network: Some(network),
+            devices: devices::Devices::default(),
+        };
+        let mut lan = network();
+        lan.tailscale = host::Tailscale::NotInstalled;
+        lan.lan = vec!["192.168.1.20".into()];
+        lan.blocked.clear();
+        let open = status(lan.clone());
+        assert_eq!(pairing_blocker(&open), None);
+        assert_eq!(pairing_caution(&open, None), None);
+        assert_eq!(pairing_caution(&open, Some(&Progress::Waiting)), None);
+        lan.maybe_blocked = lan.lan.clone();
+        let mut unsure = status(lan);
+        assert_eq!(pairing_blocker(&unsure), None);
+        assert!(pairing_caution(&unsure, None).is_some());
+
+        // A phone that is connected, or paired, isn't told it may not get in;
+        // one that is to scan the code is.
+        let cautions_only_beside_the_code = |status: &host::Status| {
+            assert_eq!(pairing_caution(status, None), None);
+            assert!(pairing_caution(status, Some(&Progress::Waiting)).is_some());
+            assert_eq!(pairing_caution(status, Some(&Progress::Expired)), None);
+        };
+        unsure.connections = vec![host::Connection {
+            from: "192.168.1.50".into(),
+            route: host::Route::Lan,
+        }];
+        cautions_only_beside_the_code(&unsure);
+        unsure.connections.clear();
+        unsure.phones = two_devices(&pairing::PublicKey::ed25519(&[1; 32])).phones;
+        cautions_only_beside_the_code(&unsure);
     }
 
     #[test]

@@ -235,7 +235,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `sidebar_width` | float | `260.0` | `180.0` through `420.0` |
 | `inspector_width` | float | `380.0` | `200.0` through `480.0`. The widest an inspector gets, in a pane with room for it; see [Inspector width](#inspector-width) |
 | `inspector_fit` | table | empty | Widths chosen by dragging an inspector in a narrower pane; see [Inspector width](#inspector-width) |
-| `inspector_open_by_default` | boolean | `true` | Opens each new pane's inspector with it |
+| `inspector_open_by_default` | boolean | `true` | Opens each new pane's inspector with it, except beside a pane whose open inspector shows the same worktree |
 | `inspector_show_work` | boolean | `true` | Lists the pull requests and worktrees a chat worked on in its inspector |
 | `inspector_show_activity` | boolean | `true` | No longer used; kept for older versions sharing the file |
 | `default_column_fraction` | float | `0.5` | `0.25` through `1.0`. The share of the workspace every new pane takes beside others (Settings → Appearance → **New panes take**) |
@@ -723,6 +723,13 @@ clone-local Git configuration, which its linked worktrees share:
 ```sh
 git config --local cagents.cleanupDisposableDirectories '["node_modules","target"]'
 ```
+
+While a clone has no list of its own, the automatic
+[deletion of finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves)
+also wants to see that a tool made each `build`, `coverage`, `dist` and `target`
+folder. Once you set the list, the names in it are enough. It replaces the whole
+default list: with only `dist` in it, `node_modules` counts as your own files and
+keeps the worktree.
 
 An empty array treats every ignored directory as user data. Values must be
 simple directory names, with no slashes, traversal components or control
