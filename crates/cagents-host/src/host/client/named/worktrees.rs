@@ -184,6 +184,38 @@ pub(super) fn plan_clearing(
     reply::<crate::work::PlanClearing>(frame, proof, plan, Vec::new())
 }
 
+pub(super) fn fetch(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let WorkFetch { scope } = payload::<WorkFetch>(frame)?;
+    {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        admit_shared_request(
+            host,
+            client_id,
+            &ClientRequest::Work(crate::work::Request::RemovalPlan {
+                scope: scope.clone(),
+                item: String::new(),
+                fetch: true,
+            }),
+        )?;
+    }
+    // Fetching can take up to a minute, which must not hold the fence that
+    // shutdown and upgrades take.
+    let invalid =
+        |message: String| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
+    host.services()
+        .work()
+        .ok_or_else(|| invalid("The Work board is unavailable".into()))?
+        .fetch_scope(host, &scope)
+        .map_err(invalid)?;
+    reply::<WorkFetch>(frame, proof, (), Vec::new())
+}
+
 /// Admitted as a removal is: it writes outside every checkout there is, which
 /// takes the person or an agent with Full approvals.
 pub(super) fn restore(

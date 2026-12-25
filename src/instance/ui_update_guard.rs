@@ -171,6 +171,8 @@ fn ask_window(
 
 /// How often a window that isn't ready to be saved for an update is asked again.
 const WINDOW_READY_POLL: Duration = Duration::from_millis(500);
+/// How often one that is just opening is.
+const WINDOW_OPENING_POLL: Duration = Duration::from_millis(25);
 /// The least time a window has for its first answer, however little of the
 /// wait the windows before it left.
 const WINDOW_FIRST_ANSWER: Duration = Duration::from_secs(5);
@@ -689,6 +691,43 @@ impl UiUpdateGuard {
         Ok(guard)
     }
 
+    /// Lets go of the launch fence for `work`, which changes nothing that is in
+    /// use, and takes it back. Windows open and agents start meanwhile, so what
+    /// was seen under the fence before has to be looked at again. Why `work`
+    /// failed comes before why the fence couldn't be had again.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn while_free<T, E: From<io::Error>>(
+        &self,
+        timeout: Duration,
+        work: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let lock = self
+            .lock
+            .as_ref()
+            .ok_or_else(|| io::Error::other("update launch fence was released"))?;
+        lock.unlock()?;
+        let done = work();
+        let deadline = Instant::now() + timeout;
+        let taken_back = loop {
+            match lock.try_lock() {
+                Ok(()) => break Ok(()),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    break Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "cagents is starting or being installed elsewhere; try again in a moment",
+                    ));
+                }
+                Err(fs::TryLockError::Error(error)) => break Err(error),
+            }
+        };
+        let done = done?;
+        taken_back?;
+        Ok(done)
+    }
+
     /// Wait on a fresh description for the installer or successor to release
     /// its inherited launch fence. A timed-out waiter owns no queued flock.
     #[cfg(target_os = "linux")]
@@ -872,6 +911,7 @@ impl UiUpdateGuard {
         for slot in slots {
             self.prepared.push(slot.clone());
             let mut refused: Option<String> = None;
+            let listens_by = std::time::Instant::now() + WINDOW_FIRST_ANSWER;
             loop {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
                 let patience = if refused.is_none() {
@@ -898,6 +938,20 @@ impl UiUpdateGuard {
                     {
                         self.prepared.pop();
                         break;
+                    }
+                    // One that is opening has its slot before it listens.
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                        ) && std::time::Instant::now() < listens_by =>
+                    {
+                        if !running_window_slots(&self.runtime)?.contains(&slot) {
+                            self.prepared.pop();
+                            break;
+                        }
+                        std::thread::sleep(WINDOW_OPENING_POLL);
+                        continue;
                     }
                     Err(error) => match &refused {
                         // Out of time, what it last said is still why.

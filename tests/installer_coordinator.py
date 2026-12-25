@@ -2825,10 +2825,18 @@ esac
     def test_messages_are_taken_while_the_new_version_is_unpacked(self):
         self.environment['FIXTURE_TAKE_OVER'] = 'updated'
         self.installed_cli(guarded=True)
+        fence, synced = self.directory / 'launch-fence', self.directory / 'synced'
+        self.executable(self.tools / 'sync',
+                        f'#!/bin/sh\nif /usr/bin/flock -n -s {fence} true; then echo "free $*"; else echo "held $*"; fi >> {synced}\n'
+                        'exec /usr/bin/sync "$@"\n')
         with self.worker_with_launch_fence() as (held, while_unpacking):
             result = self.install('--prepare-candidate', JOB, pass_fds=(held.fileno(),))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(while_unpacking(), {'free'})
+            versions = self.prefix / 'versions'
+            whole, moved = synced.read_text().splitlines()
+            self.assertRegex(whole, r'^free -f ')
+            self.assertEqual(moved, f'held {versions / VERSION} {versions}')
             self.assertEqual([(e['event'], e.get('versions')) for e in self.events()],
                              [('verify', ['old']), ('take-over', None)],
                              'the fence is held again before the new version is put in place')

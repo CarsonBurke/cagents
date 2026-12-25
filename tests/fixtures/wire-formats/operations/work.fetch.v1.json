@@ -1,0 +1,32 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::WorkFetch"
+  },
+  "server": "Unit",
+  "containers": {
+    "cagents::terminal::ipc::named::WorkFetch": {
+      "Struct": [
+        [
+          "scope",
+          {
+            "Container": "cagents::work::Scope"
+          }
+        ]
+      ]
+    },
+    "cagents::work::Scope": {
+      "Enum": [
+        [
+          "All",
+          "Unit"
+        ],
+        [
+          "Project",
+          {
+            "Newtype": "Str"
+          }
+        ]
+      ]
+    }
+  }
+}

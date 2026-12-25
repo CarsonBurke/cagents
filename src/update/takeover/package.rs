@@ -9,8 +9,7 @@
 //! program goes on from what is written down.
 
 use super::*;
-use crate::{companion::Product, instance::WindowDisplays};
-use std::collections::BTreeSet;
+use crate::companion::Product;
 
 /// How long this may take, and so how long another program waits for it.
 pub const PACKAGE_UPGRADE_LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -195,7 +194,13 @@ impl Package {
             create_directory(&service.kept.directory)?;
             // Its stores have changed since an earlier try.
             service.kept.forget_stores()?;
-            service.kept.reserve().map_err(in_plain_words)?;
+            service.kept.reserve().map_err(|error| {
+                invalid(format!(
+                    "cagents {} is installed, but the version before still runs. {}",
+                    crate::version(),
+                    in_plain_words(error)
+                ))
+            })?;
             self.close_windows(guard)?;
             parked.check_running()?;
             service.end(running, false)?;
