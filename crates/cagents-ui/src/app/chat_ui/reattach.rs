@@ -548,6 +548,7 @@ impl Cagents {
                 step: Step::Waiting(now),
                 waiting_for_workspace: None,
                 attach_only: false,
+                coming_up: false,
                 away: false,
                 stopped: false,
                 returning: false,
