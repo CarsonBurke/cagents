@@ -957,7 +957,9 @@ or an agent's work. A card's column is the first of these that applies:
 `cagents work pin BRANCH in-review` keeps a card in a column of your choice until
 `cagents work unpin BRANCH`; a worktree's path names a card too. A branch's
 pin outlasts its worktree, and goes once the branch is gone or its pull request has
-merged or closed. A worktree's goes with the worktree.
+merged or closed. A worktree's goes with the worktree. Where several pull
+requests come from branches of one name, a card the list shows as `branch:number`,
+such as `fix/login:21`, is named that way here too.
 
 ### Notes to yourself about a branch
 
@@ -974,7 +976,9 @@ cagents work comments remove 3f2a
 
 A comment on a branch goes with it into its pull request, and stays listed after
 both are finished and off the board. One on a worktree without a branch stays
-with that worktree. Agents can read your comments, and only you can write them.
+with that worktree. A card the board shows as `branch:number` is named that way
+here too, and the branch's name alone means the branch's own card. Agents can
+read your comments, and only you can write them.
 
 ### Who holds a card
 
@@ -1096,7 +1100,10 @@ A card shows the Linear ticket its worktree is
 [linked to](#link-a-ticket-to-a-worktree). Otherwise a branch such as
 `fix/main-123-title` shows the ticket it names, once Linear confirms that there is
 one. This needs a [Linear key](#linear-tickets-from-the-cli); without one, the
-board says so under its cards.
+board says so under its cards. After you save a key or unlock your keyring, run
+`cagents work --fresh` yourself to have Linear asked again right away; otherwise
+that happens within the hour. It asks again at most every three minutes, since a
+locked keyring may ask for your password each time, and an agent's refresh doesn't.
 
 ### Worktrees
 
