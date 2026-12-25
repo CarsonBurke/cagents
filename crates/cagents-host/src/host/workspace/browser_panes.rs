@@ -428,16 +428,17 @@ fn close(
     let mut conflicts = 0;
     loop {
         let Some(owner) = with_registry(host, |registry| registry.browser_owner(browser))? else {
-            return closed_before(host, caller, browser);
+            return closed_before(host, origin, caller, browser);
         };
         let closer = if caller.is_some() {
             Closer::Agent
         } else {
             Closer::Person
         };
-        if let Some(lineage) = caller {
-            authorize(host, lineage, &owner)?;
-        }
+        let stranger = match caller {
+            Some(lineage) => authorize(host, origin, lineage, &owner)?.then_some(lineage),
+            None => None,
+        };
         let model = snapshot(host, None)?;
         let (view, index) =
             locate(&model, |pane| pane.id == owner.pane).ok_or_else(|| unknown(browser))?;
@@ -466,7 +467,13 @@ fn close(
             {
                 conflicts += 1;
             }
-            result => return result.map(|_| closing),
+            result => {
+                result?;
+                if let Some(lineage) = stranger {
+                    terminals::attribute(lineage, "browser close", None);
+                }
+                return Ok(closing);
+            }
         }
     }
 }
@@ -476,6 +483,7 @@ fn close(
 /// closed it. An agent is told plainly when the person closed it.
 fn closed_before(
     host: &SharedHost,
+    origin: ClientId,
     caller: Option<Lineage>,
     browser: BrowserId,
 ) -> Result<BrowserPane, ProtocolError> {
@@ -491,7 +499,8 @@ fn closed_before(
     if let Some(lineage) = caller {
         if !with_execution(host, |registry| {
             terminals::controls_lineage(registry, lineage, owner)
-        })? {
+        })? && !closes_any(host, origin)
+        {
             return Err(unknown(browser));
         }
         if closer == Closer::Person {
@@ -504,43 +513,81 @@ fn closed_before(
     pane.ok_or_else(|| unknown(browser))
 }
 
-/// Validates that `lineage` is authorized to close `browser` right now,
-/// returning its current URL only when authorized (never disclosing another
-/// session's or person's pane URL) so a sandboxed close prompt only appears
-/// for panes the caller actually controls.
+/// Validates that `origin`, acting for `lineage`, is authorized to close
+/// `browser` right now, returning its current URL only when authorized (never
+/// disclosing another session's or person's pane URL) so a sandboxed close
+/// prompt only appears for panes the caller may close.
 pub(in crate::host) fn preflight_agent_close(
     host: &SharedHost,
+    origin: ClientId,
     lineage: Lineage,
     browser: BrowserId,
 ) -> Result<Option<String>, ProtocolError> {
     let Some(owner) = with_registry(host, |registry| registry.browser_owner(browser))? else {
-        let pane = closed_before(host, Some(lineage), browser)?;
+        let pane = closed_before(host, origin, Some(lineage), browser)?;
         return Ok(Some(pane.url.as_str().to_owned()));
     };
-    authorize(host, lineage, &owner)?;
+    authorize(host, origin, lineage, &owner)?;
     let model = snapshot(host, None)?;
     let closing = describe(&model, &owner).ok_or_else(|| unknown(browser))?;
     Ok(Some(closing.url.as_str().to_owned()))
 }
 
-/// Refuses an agent's close of a pane it does not control now.
-fn authorize(host: &SharedHost, lineage: Lineage, owner: &Owner) -> Result<(), ProtocolError> {
+/// Refuses an agent's close of a pane it does not control now, unless its
+/// approvals are Full: like the person, it may close any. Returns whether
+/// that is why this one may be closed.
+fn authorize(
+    host: &SharedHost,
+    origin: ClientId,
+    lineage: Lineage,
+    owner: &Owner,
+) -> Result<bool, ProtocolError> {
     let browser = owner.agent.browser;
-    if !with_execution(host, |registry| {
+    let controls = with_execution(host, |registry| {
         terminals::controls_lineage(registry, lineage, owner.agent.lineage)
-    })? {
+    })?;
+    if controls && owner.agent.control == BrowserControl::Agent {
+        return Ok(false);
+    }
+    if closes_any(host, origin) {
+        return Ok(true);
+    }
+    if !controls {
         return Err(denied(format!(
             "Browser pane {browser} belongs to another session. An agent closes only the panes it, the terminals it started and the agents it started opened"
         )));
     }
-    match owner.agent.control {
-        BrowserControl::Agent => Ok(()),
-        BrowserControl::Person => Err(denied(format!(
-            "The person took over browser pane {browser}; leave it to them until they return it"
-        ))),
-        BrowserControl::Ended => Err(denied(format!(
+    Err(denied(match owner.agent.control {
+        BrowserControl::Ended => format!(
             "Browser pane {browser} is the person's now that the session that opened it closed"
-        ))),
+        ),
+        _ => format!(
+            "The person took over browser pane {browser}; leave it to them until they return it"
+        ),
+    }))
+}
+
+/// Whether the agent connection `origin` may close any browser pane: only a
+/// session on this computer with Full approvals, as they are now.
+fn closes_any(host: &SharedHost, origin: ClientId) -> bool {
+    terminals::reach(host, origin).is_ok_and(|reach| reach == terminals::Reach::Full)
+}
+
+/// Detaches the agents driving `browser` when dropped, so that no way out of
+/// a take-over, a failure included, leaves one driving the page. Who controls
+/// the pane is then read again, which returns it to them only if the record
+/// still says it is theirs.
+struct TakeOver<'a> {
+    host: &'a SharedHost,
+    browser: BrowserId,
+}
+
+impl Drop for TakeOver<'_> {
+    fn drop(&mut self) {
+        if let Some(bridge) = self.host.services().browser_cdp() {
+            bridge.taken_over(self.browser);
+            bridge.owners_changed();
+        }
     }
 }
 
@@ -554,6 +601,11 @@ fn set_control(
             "A browser pane ends when the session that opened it closes; take it over or return it instead",
         ));
     }
+    let taking = if control == BrowserControl::Person {
+        Some(TakeOver { host, browser })
+    } else {
+        None
+    };
     let registry = execution::registry(host).map_err(unavailable)?;
     let before = registry
         .lock()
@@ -566,22 +618,16 @@ fn set_control(
             "The session that opened browser pane {browser} closed, so it is yours for good"
         )));
     }
+    // The agents are detached before anyone is told whose the page is, and
+    // before any read that can fail.
+    drop(taking);
+    // Publishes the new control, also one an earlier request saved but
+    // reported as failed.
+    execution::announce(host, &registry);
     let model = snapshot(host, None)?;
-    let mut after = before.clone();
+    let mut after = before;
     after.agent.control = control;
-    let pane = describe(&model, &after).ok_or_else(|| unknown(browser))?;
-    if before.agent.control != control {
-        // The agents driving a pane the person took over are detached before
-        // the person is told it is theirs.
-        if control == BrowserControl::Person
-            && let Some(bridge) = host.services().browser_cdp()
-        {
-            bridge.taken_over(browser);
-        }
-        // Publishes the new control.
-        execution::announce(host, &registry);
-    }
-    Ok(pane)
+    describe(&model, &after).ok_or_else(|| unknown(browser))
 }
 
 /// The view holding the first pane that `matches`, and its index there.

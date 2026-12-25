@@ -404,7 +404,15 @@ pub(in crate::host) fn collect_ended_actors(
     }
     let sequence = model.saved_session_inventory_sequence()?;
     let mut saved = model.retained_session_inventory()?;
-    crate::host::notifications::orphaned::include_update_records(&evidence, &mut saved)?;
+    if !crate::host::notifications::orphaned::include_update_records(&evidence, &mut saved)? {
+        // An archive that can't be decoded may name any of these, and what
+        // goes with one can be the last record of its conversation's ID or of
+        // input it never sent.
+        pass.referenced = ended.iter().map(|actor| actor.actor).collect();
+        pass.unreferenced.clear();
+        pass.read_at = Some(Instant::now());
+        return Ok(0);
+    }
     pass.referenced = ended
         .iter()
         .filter(|actor| saved.contains(&actor.allocation))
@@ -636,21 +644,35 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                         .into(),
                 );
             }
-            {
+            let attached = {
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                if state.shutting_down()
-                    || state.proof() != &proof
-                    || state.chats.values().any(|record| {
-                        record
-                            .handle()
-                            .actor_identity()
-                            .is_some_and(|identity| identity.instance == ownership.actor())
-                    })
-                {
+                if state.shutting_down() || state.proof() != &proof {
                     return Err(
                         "Daemon ownership changed while reconciling a retired helper".into(),
                     );
                 }
+                state.chats.values().any(|record| {
+                    record
+                        .handle()
+                        .actor_identity()
+                        .is_some_and(|identity| identity.instance == ownership.actor())
+                })
+            };
+            if attached {
+                // Startup attached this helper to finish its exit and gave up
+                // before the helper did. Finish it through its attachment.
+                // One that still fails holds back only its own conversation,
+                // whose resume tries again.
+                match finish_retired_cleanup(host, ownership.owner().terminal) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(actor=%ownership.actor(), "A retired helper is still attached; its retirement was left uncommitted");
+                    }
+                    Err(error) => {
+                        tracing::warn!(actor=%ownership.actor(), %error, "A retired helper's exit could not be finished; its pane retries it");
+                    }
+                }
+                continue;
             }
             registry
                 .lock()

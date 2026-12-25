@@ -137,6 +137,8 @@ pub enum FeedbackDelivery {
     Sent {
         message: MessageId,
     },
+    /// Accepted for a new agent, which has no session until it starts. Read
+    /// replies say what has become of it since.
     Started {
         agent: AgentId,
         session: Option<TerminalId>,

@@ -931,7 +931,7 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                 if crate::interaction::types(event)
                     || (modifiers.is_empty() && *key == keyboard::Key::Named(Named::Escape))
                 {
-                    crate::interaction::note_menu_key(event);
+                    crate::interaction::rest_menu_key(event);
                 }
                 if !modifiers.is_empty() {
                     return;

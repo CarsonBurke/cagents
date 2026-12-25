@@ -8076,6 +8076,12 @@
           {
             "Container": "cagents::agent::background::Tasks"
           }
+        ],
+        [
+          "returned_draft",
+          {
+            "Option": "Str"
+          }
         ]
       ]
     },

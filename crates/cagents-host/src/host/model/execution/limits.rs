@@ -85,12 +85,22 @@ pub(in crate::host) enum Cause {
     Connection,
 }
 
+/// Whether the daemon carries on a run of `provider` that its account, model or
+/// network stopped.
+fn carries_on(provider: Provider) -> bool {
+    matches!(provider, Provider::Claude | Provider::Codex)
+}
+
 impl Cause {
     fn of(provider: Provider, result: &ResultSummary) -> Option<Self> {
-        if !matches!(provider, Provider::Claude | Provider::Codex) {
+        Self::of_failure(provider, result.diagnostic.as_deref()?)
+    }
+
+    /// What of these made a provider end a turn with `diagnostic`, if any did.
+    pub(in crate::host) fn of_failure(provider: Provider, diagnostic: &str) -> Option<Self> {
+        if !carries_on(provider) {
             return None;
         }
-        let diagnostic = result.diagnostic.as_deref()?;
         match Failure::parse(provider, diagnostic)?.kind {
             FailureKind::AccountLimit => Some(Self::Usage),
             FailureKind::Authentication => Some(Self::SignIn),
@@ -112,6 +122,14 @@ impl Cause {
             Self::Usage | Self::SignIn => None,
             Self::Capacity | Self::Connection => Some(wait_ms(stops)),
         }
+    }
+
+    /// How long after the `stops`th such stop in a row its provider is asked
+    /// again, in milliseconds. `None` once that has been tried through a
+    /// night, or where what is known of the account says when.
+    pub(in crate::host) fn tried_again_after(self, stops: u32) -> Option<u64> {
+        self.asks_again_after(stops)
+            .filter(|_| stops <= self.most_stops())
     }
 
     /// Whether such a stop at `now_ms` is one trouble with the `last` one:
@@ -623,6 +641,9 @@ pub(super) fn keep_over_update(
 /// stops, the conversation must have the work and nobody else may be deciding
 /// what its agent does next. Where someone chose the account of the agent, the
 /// run waits for that one.
+///
+/// Where someone had asked it to stop before its provider said so, their stop
+/// stands: it ends as one does that they stop while it is held.
 pub(super) fn hold(
     tx: &Transaction<'_>,
     run: &Run,
@@ -677,6 +698,7 @@ pub(super) fn hold(
         run.provider_key = None;
         run.started_ms = None;
     }
+    let stopped = stopped_by_someone(tx, run.id)?;
     let run = take_back_in(tx, run, !unsent)?;
     tx.execute(
         "INSERT OR REPLACE INTO agent_run_limits(run, session, stopped_ms, stops, result, prompt)
@@ -689,7 +711,27 @@ pub(super) fn hold(
             encode_left(result, trouble)?
         ],
     )?;
-    Ok(Some(run))
+    if !stopped {
+        return Ok(Some(run));
+    }
+    let cancelled = Update::Finished {
+        state: State::Cancelled,
+        result: ResultSummary::default(),
+    };
+    super::apply_run_update(tx, run, cancelled, now_ms, Settler::Daemon).map(Some)
+}
+
+/// Whether someone is known to have asked that `run` stop, rather than only an
+/// update, which has it go on.
+fn stopped_by_someone(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+    Ok(db.query_row(
+        "SELECT stop_asked = 1
+                AND NOT EXISTS(SELECT 1 FROM agent_run_update_suspensions s
+                               WHERE s.run = r.id AND s.stopped = 1)
+         FROM agent_runs r WHERE id = ?1",
+        [run.to_string()],
+        |row| row.get(0),
+    )?)
 }
 
 /// Takes `run`, whose turn ended with its process and no word of how, back to
@@ -1054,6 +1096,12 @@ impl Registry {
         }
         let agent = read_agent(&self.db, super::read_agent_run(&self.db, run)?.agent)?;
         may_go_on(&self.db, &agent).map_err(Into::into)
+    }
+
+    /// Whether a run of `agent` that a usage limit refuses is
+    /// [held](Self::agent_run_is_held), to go on later, rather than failed.
+    pub(in crate::host) fn carries_on_past_limits(&self, agent: &Agent) -> Result<bool, String> {
+        Ok(carries_on(agent.spec.provider) && may_go_on(&self.db, agent)?)
     }
 
     /// Whether `agent` has a [held](Self::agent_run_is_held) run.
