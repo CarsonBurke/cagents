@@ -4526,7 +4526,7 @@ impl Cagents {
                 ))
                 .height(Length::Shrink),
                 // The chooser is a popover, on the elevated surface.
-                design::component_base,
+                design::floating_fill,
             ))
             .max_height(280)
             .into(),

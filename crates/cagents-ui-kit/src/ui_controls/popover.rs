@@ -1089,7 +1089,7 @@ fn popover_surface_style(theme: &cosmic::Theme) -> widget::container::Style {
         text_color: Some(component.on.into()),
         icon_color: Some(component.on.into()),
         border: iced::Border {
-            color: design::component_rule(theme),
+            color: design::elevated_border(theme),
             width: design::BORDER_WIDTH,
             radius: design::RADIUS_M.into(),
         },
@@ -2159,7 +2159,7 @@ pub fn popover_scroll<'a, Message: 'a>(
             design::scrollbar(),
         ))
         .height(Length::Shrink),
-        design::component_base,
+        design::floating_fill,
     ))
     .max_height(max_height)
     .into()

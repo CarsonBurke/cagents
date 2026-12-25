@@ -6042,7 +6042,7 @@ fn draw_tip<Message>(
             renderer::Quad {
                 bounds: layout.bounds(),
                 border: cosmic::iced::Border {
-                    color: fade(crate::design::component_rule(theme)),
+                    color: fade(crate::design::elevated_border(theme)),
                     width: crate::design::BORDER_WIDTH,
                     radius: crate::design::RADIUS_S.into(),
                 },
