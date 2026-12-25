@@ -382,6 +382,7 @@ impl Cagents {
         if runtime.side_question.take().is_none() {
             return Task::none();
         }
+        self.rest_after_answer_key(target.card);
         iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
             .map(cosmic::Action::App)
     }
@@ -470,6 +471,8 @@ impl Runtime {
                     )
                     .map(move |uri| action(Action::OpenSharedUrl(target, uri.as_str().into()))),
                 )
+                // A link at its edge keeps all of its outline.
+                .overhang(design::BORDER_WIDTH)
                 .width(Length::Fill),
             )
             .max_height(ANSWER_HEIGHT)
@@ -691,6 +694,39 @@ mod tests {
         assert!(
             matches!(&thread.current.state, State::Failed(reason) if reason.contains("Overloaded"))
         );
+    }
+
+    /// Escape in the message box puts the card away before it stops the turn
+    /// the question was asked beside. Pressed twice, it doesn't do both.
+    #[test]
+    fn an_escape_that_dismissed_the_card_stops_nothing_pressed_again() {
+        use super::super::tests::{chat_runtime, chat_runtime_mut, live_chat_for_provider};
+        use crate::agent::Provider;
+        use crate::app::tests::Keyboard;
+        use keyboard::key::Named;
+
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("btw-escape"));
+        let runtime = chat_runtime_mut(&mut app, card);
+        Arc::make_mut(&mut runtime.snapshot).busy = true;
+        runtime.side_question = Some(Thread::ask(None, "why?".into()).0);
+        drop(app.workspace.resize_viewport(1600.0));
+        let composer = card_control_id(card, "chat-composer");
+        let asks_for_a_stop = |window: &mut Keyboard<'_>| {
+            let (messages, _) = window.deliver(Named::Escape);
+            messages
+                .iter()
+                .any(|message| matches!(message, Message::ChatUi(Action::Interrupt(..))))
+        };
+        let mut window = Keyboard::new(&mut app);
+        window.focus(&composer);
+        window.press(Named::Escape);
+        assert!(chat_runtime(window.app, card).side_question.is_none());
+        assert_eq!(window.focused(), Some(composer));
+        assert!(!asks_for_a_stop(&mut window), "it put the card away");
+
+        chat_runtime(window.app, card).composer_rests.set(None);
+        assert!(asks_for_a_stop(&mut window), "the next is one of its own");
     }
 
     /// Every reason a `/btw` can't be asked reaches the composer, those

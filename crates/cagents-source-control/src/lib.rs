@@ -11,6 +11,7 @@ mod discard_recovery;
 mod files;
 mod history_mutations;
 mod index;
+mod replaced_folders;
 mod stash;
 pub mod upstream;
 
@@ -26,16 +27,21 @@ mod scale_support;
 #[cfg(feature = "ui")]
 pub use commit_all::{CommitAll, commit_all};
 #[cfg(feature = "ui")]
-pub use device_review::{DeviceReview, device_polling_scope, review_outdated, window_review};
+pub use device_review::{
+    DeviceReview, device_polling_scope, review_outdated, window_picture, window_review,
+};
 pub use history_mutations::HistoryMutations;
 pub use index::Index;
 
-use cagents::github::{GitHubAvailability, GitHubService};
+use cagents::github::{
+    BranchHead, BranchPullRequest, GitHubAvailability, GitHubRepoKey, GitHubService, PullRequest,
+};
 use cagents::repository::{
     CancellationToken, GitHubRead, ProcessExecutor, RepositoryError, RepositoryReply,
     RepositoryRequest, RepositoryService, SnapshotRead, StatusSnapshot, ValidationError,
     WorkingFiles,
 };
+use cagents::work::PullRequestState;
 
 /// How many saved discards one answer lists, each with all its paths.
 const OFFERED_DISCARDS: usize = 8;
@@ -299,7 +305,7 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
     branches: &[(std::path::PathBuf, String)],
     cancellation: &CancellationToken,
 ) -> GitHubRead {
-    let availability = match service.remotes(worktree, cancellation) {
+    let mut availability = match service.remotes(worktree, cancellation) {
         Ok(remotes) => {
             github
                 .read_repository(worktree, &remotes, revalidate, cancellation)
@@ -309,17 +315,146 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
             detail: error.to_string(),
         },
     };
-    let head_repositories = branches
+    let sources = branches
         .iter()
         .filter_map(|(checkout, branch)| {
             let key = cagents::github::worktree_head_repository(checkout, branch, cancellation)?;
-            Some((checkout.clone(), key))
+            Some((checkout, branch, key))
         })
+        .collect::<Vec<_>>();
+    if let GitHubAvailability::Ready {
+        repository_key,
+        pull_requests,
+        ..
+    } = &mut availability
+    {
+        let unlisted = unlisted_pull_requests(
+            service,
+            github,
+            worktree,
+            repository_key,
+            pull_requests.iter().map(|(pull_request, _)| pull_request),
+            sources
+                .iter()
+                .map(|(_, branch, source)| (branch.as_str(), source)),
+            cancellation,
+        );
+        pull_requests.extend(unlisted.into_iter().map(|pull_request| {
+            let checks = pull_request.check_summaries();
+            (pull_request, checks)
+        }));
+    }
+    let head_repositories = sources
+        .into_iter()
+        .map(|(checkout, _, source)| (checkout.clone(), source))
         .collect();
     GitHubRead {
         availability,
         head_repositories,
     }
+}
+
+/// The pull request last found for a branch: the repository asked, the one the
+/// branch pushes to and its name.
+type FoundPullRequests =
+    std::collections::HashMap<(GitHubRepoKey, GitHubRepoKey, String), PullRequest>;
+
+/// What GitHub last found for branches its listings left out. A read it
+/// doesn't answer shows these, as a pull request doesn't end because GitHub
+/// is out of reach.
+static LAST_FOUND: std::sync::LazyLock<std::sync::Mutex<FoundPullRequests>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// How many of those are kept. A computer with more branches forgets them all,
+/// and learns them again with the next answer.
+const LAST_FOUND_LIMIT: usize = 1024;
+
+/// How long GitHub has to answer for the branches a listing left out. The
+/// listing is already read, and waits no longer than this for them.
+const UNLISTED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The pull requests of checked-out branches that `listed`, a page of the
+/// repository's latest, doesn't show: each branch's open one, or one that
+/// ended at exactly the branch's commit. One that ended elsewhere says nothing
+/// of the commits since. A branch GitHub doesn't answer for keeps what it last
+/// said of it.
+fn unlisted_pull_requests<'a, E: ProcessExecutor, G: ProcessExecutor>(
+    service: &RepositoryService<E>,
+    github: &GitHubService<G>,
+    worktree: &std::path::Path,
+    repository: &GitHubRepoKey,
+    listed: impl Iterator<Item = &'a PullRequest> + Clone,
+    branches: impl Iterator<Item = (&'a str, &'a GitHubRepoKey)>,
+    cancellation: &CancellationToken,
+) -> Vec<PullRequest> {
+    let mut branches = branches.peekable();
+    if branches.peek().is_none() {
+        return Vec::new();
+    }
+    let Ok(refs) = service.ref_listing(worktree, cancellation) else {
+        return Vec::new();
+    };
+    let tips = refs
+        .local
+        .iter()
+        .map(|branch| (branch.name.short_name(), branch.oid.as_str()))
+        .collect::<std::collections::HashMap<_, _>>();
+    let describes = |pull_request: &PullRequest, head: &BranchHead| {
+        pull_request.head_ref_name == head.branch
+            && pull_request.belongs_to_head(&head.head_repository)
+            && (pull_request.work_state() == PullRequestState::Open
+                || pull_request.head_ref_oid == head.head_oid)
+    };
+    let mut heads = Vec::<BranchHead>::new();
+    for (branch, source) in branches {
+        // A branch without a commit yet has no pull request.
+        let Some(tip) = tips.get(branch) else {
+            continue;
+        };
+        let head = BranchHead {
+            head_repository: source.clone(),
+            branch: branch.to_owned(),
+            head_oid: (*tip).to_owned(),
+        };
+        if !heads.contains(&head) && !listed.clone().any(|listed| describes(listed, &head)) {
+            heads.push(head);
+        }
+    }
+    let (answers, _) =
+        github.read_branch_heads(repository, &heads, Some(UNLISTED_TIMEOUT), cancellation);
+    let mut unlisted = Vec::<PullRequest>::new();
+    let mut last_found = LAST_FOUND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (head, answer) in heads.iter().zip(answers) {
+        let key = (
+            repository.clone(),
+            head.head_repository.clone(),
+            head.branch.clone(),
+        );
+        let found = match answer {
+            BranchPullRequest::Found(found) => {
+                if last_found.len() >= LAST_FOUND_LIMIT && !last_found.contains_key(&key) {
+                    last_found.clear();
+                }
+                last_found.insert(key, (*found).clone());
+                Some(*found)
+            }
+            BranchPullRequest::Missing => {
+                last_found.remove(&key);
+                None
+            }
+            BranchPullRequest::Unanswered => last_found.get(&key).cloned(),
+        };
+        if let Some(found) = found
+            && describes(&found, head)
+            && !listed.clone().any(|known| known.number == found.number)
+            && !unlisted.iter().any(|known| known.number == found.number)
+        {
+            unlisted.push(found);
+        }
+    }
+    unlisted
 }
 
 /// Learns where the tools are that hooks and filters may run for `request`.

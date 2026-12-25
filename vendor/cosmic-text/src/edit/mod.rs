@@ -152,6 +152,18 @@ pub enum Selection {
     //TODO: Select block
 }
 
+/// Whether a word of `text` starts at `index`, and whether one ends there.
+fn word_edges(text: &str, index: usize) -> (bool, bool) {
+    text.unicode_word_indices()
+        .take_while(|&(start, _)| start <= index)
+        .fold((false, false), |(starts, ends), (start, word)| {
+            (
+                starts || start == index,
+                ends || start + word.len() == index,
+            )
+        })
+}
+
 /// A trait to allow easy replacements of [`Editor`], like `SyntaxEditor`
 pub trait Edit<'buffer> {
     /// Mutably borrows `self` together with an [`FontSystem`] for more convenient methods
@@ -258,24 +270,28 @@ pub trait Edit<'buffer> {
                     // Move start to beginning of word
                     {
                         let line = &buffer.lines[start.line];
-                        start.index = line
-                            .text()
-                            .unicode_word_indices()
-                            .rev()
-                            .map(|(i, _)| i)
-                            .find(|&i| i < start.index)
-                            .unwrap_or(0);
+                        if word_edges(line.text(), start.index) != (true, false) {
+                            start.index = line
+                                .text()
+                                .unicode_word_indices()
+                                .rev()
+                                .map(|(i, _)| i)
+                                .find(|&i| i < start.index)
+                                .unwrap_or(0);
+                        }
                     }
 
                     // Move end to end of word
                     {
                         let line = &buffer.lines[end.line];
-                        end.index = line
-                            .text()
-                            .unicode_word_indices()
-                            .map(|(i, word)| i + word.len())
-                            .find(|&i| i > end.index)
-                            .unwrap_or_else(|| line.text().len());
+                        if word_edges(line.text(), end.index) != (false, true) {
+                            end.index = line
+                                .text()
+                                .unicode_word_indices()
+                                .map(|(i, word)| i + word.len())
+                                .find(|&i| i > end.index)
+                                .unwrap_or_else(|| line.text().len());
+                        }
                     }
 
                     Some((start, end))

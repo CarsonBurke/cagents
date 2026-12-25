@@ -1039,7 +1039,7 @@ impl Runtime {
                 crate::app::pane_inspector::inspector_ground,
             );
         }
-        let row: Element<'a, Message> = row.into();
+        let row = self.with_keys_resting(row);
         if stoppable {
             crate::ui_controls::hover_reveal::region(row, &region)
         } else {
@@ -1101,14 +1101,16 @@ impl Runtime {
             description.push_str(" · ");
             description.push_str(other);
         }
-        // What it said last: why it failed, else the start of its report,
-        // each cut to what the hover shows when it was read.
-        let said = child
-            .run
-            .diagnostic
-            .as_deref()
-            .filter(|diagnostic| !diagnostic.is_empty())
-            .unwrap_or(&child.run.report);
+        // What it said last: its report once it succeeded, else why it
+        // didn't, each cut to what the hover shows when it was read.
+        let diagnostic = child.run.diagnostic.as_deref().unwrap_or_default();
+        let report = &*child.run.report;
+        let succeeded = child.run.state == crate::agent_execution::State::Succeeded;
+        let said = if diagnostic.is_empty() || (succeeded && !report.is_empty()) {
+            report
+        } else {
+            diagnostic
+        };
         let mut tip = description.clone();
         if !said.is_empty() {
             tip.push('\n');

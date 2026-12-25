@@ -232,6 +232,8 @@ mod tests {
     fn opening_an_automation_leaves_unsaved_work_to_the_pane() {
         use crate::automation_ui::{Action, Field};
         let mut app = crate::app::tests::context_inspector_test_app(false);
+        // The list a restored pane reads first is still on its way.
+        drop(app.automation_ui.update(Action::Refresh));
         drop(app.open_automation(uuid::Uuid::new_v4()));
         assert!(
             app.automation_ui.showing_for_test(),

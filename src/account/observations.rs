@@ -72,13 +72,19 @@ impl CatalogObservation {
             && other.observed_at.saturating_sub(self.observed_at) < PROBED_HOLDS
     }
 
-    /// Whether the account this list was read from offers `model`, as far as
-    /// the list can tell at `now`: only a probe's list, renewed as recently
-    /// as a working probe would have, says anything about an account.
-    pub fn offers(&self, model: &str, now: u64) -> Option<bool> {
-        (self.probed
+    /// Whether this list says at `now` what the account it was read from
+    /// offers: only a probe's list does, renewed as recently as a working
+    /// probe would have.
+    pub fn is_current(&self, now: u64) -> bool {
+        self.probed
             && !self.models.is_empty()
-            && now.saturating_sub(self.observed_at) < PROBED_HOLDS)
+            && now.saturating_sub(self.observed_at) < PROBED_HOLDS
+    }
+
+    /// Whether the account this list was read from offers `model`, as far as
+    /// the list [can tell](Self::is_current) at `now`.
+    pub fn offers(&self, model: &str, now: u64) -> Option<bool> {
+        self.is_current(now)
             .then(|| self.models.iter().any(|listed| listed.id == model))
     }
 }

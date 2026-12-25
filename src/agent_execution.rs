@@ -964,6 +964,46 @@ pub struct Run {
     pub result: ResultSummary,
 }
 
+/// How many times a run that was cut off goes on by itself, where each cut
+/// came within a day of the last.
+pub const MOST_CUTS: u32 = 3;
+
+/// A run whose turn ended with its process, because cagents or the computer
+/// stopped, and that cagents has go on without anyone asking. It is kept with
+/// what the run left, not sent: [`Run`] reaches older programs in a form that
+/// takes no new fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CutOff {
+    /// Which time this is, of [`MOST_CUTS`].
+    pub times: u32,
+    /// When it went on. `None` while it has yet to.
+    pub went_on_ms: Option<u64>,
+    /// Whether the computer went down under it, without being shut down.
+    pub went_down: bool,
+}
+
+#[cfg(feature = "host")]
+impl CutOff {
+    /// Whether the run has yet to go on.
+    pub fn is_pending(&self) -> bool {
+        self.went_on_ms.is_none()
+    }
+
+    /// That the run was cut off and cagents had it go on without being asked.
+    pub fn said(&self, calendar: &crate::moment::Calendar) -> String {
+        let attempt = format!("attempt {} of {MOST_CUTS}", self.times);
+        match self.went_on_ms.and_then(crate::moment::timestamp_ms) {
+            Some(at) => format!(
+                "It was cut off, and cagents had it go on by itself at {} ({attempt}).",
+                calendar.dated(at)
+            ),
+            None => format!(
+                "It was cut off, and cagents has it go on by itself as soon as it can ({attempt})."
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Accepted {
     pub agent: Agent,
@@ -1152,9 +1192,9 @@ pub struct Interrupted {
     pub next: Option<RunId>,
 }
 
-/// The diagnostic of a follow-up accepted while its owner could have no agent
-/// slot more. It waits, unsent, holding none, and the diagnostic goes once it
-/// takes one. The daemon knows such a run by exactly this text.
+/// The diagnostic of a run accepted while every agent slot was taken. It
+/// waits, unsent, holding none, and the diagnostic goes once it takes one. The
+/// daemon knows such a run by exactly this text.
 pub const WAITS_FOR_SLOT: &str =
     "Not sent yet: no agent slot is free for its owner. It starts once one is.";
 

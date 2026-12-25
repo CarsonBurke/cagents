@@ -28,14 +28,15 @@ use url::Url;
 use crate::{
     design::{self, NavigationLayout, STATUS_ICON_SIZE, space},
     github::PullRequest,
-    model::{CardId, ChannelId, ProjectId, ProjectKind, ProjectState, UnsentCommit, WorktreeId},
+    model::{CardId, ChannelId, ProjectId, ProjectKind, UnsentCommit, WorktreeId},
     repository::{
         BranchComparison, ChangeArea, ChangeKind, ChangedPath, CommitIdentity, CommitSummary,
         ConflictKind, DiffBasis, DirtyState, DiscardRequest, Discarded, HISTORY_PAGE_SIZE,
         HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget,
-        RemoteRecord, RepoPath, RepositoryId, RepositoryInfo, RepositorySnapshot, SavedDiscard,
-        SnapshotDigest, Stash, StatusSnapshot, TrackingState, ValidatedBranchName,
-        ValidatedRefName, WorktreeRecord, build_change_tree, build_file_tree_with_directories,
+        RemoteRecord, RepoPath, RepositoryId, RepositorySnapshot, SavedDiscard, SnapshotDigest,
+        Stash, StatusSnapshot, TrackingState, UpstreamOthers, ValidatedBranchName,
+        ValidatedRefName, WorktreeRecord, bring_over_command, build_change_tree,
+        build_file_tree_with_directories, force_push_command, upstream_log_command,
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
@@ -117,17 +118,17 @@ pub use worktree_panel::{
     focus_review_row, folded_git_inspector_panel, folded_git_inspector_panel_for,
     git_confirmation_cancel_id, git_confirmation_confirm_id, git_confirmation_dialog,
     git_inspector_panel, git_inspector_panel_for, git_panel, new_entry_control_id, offers_commit,
-    resolve_group_command, worktree_sidebar, worktree_sidebar_with_body,
-    worktree_sidebar_with_footer,
+    resolve_group_command, summarized_git_inspector_panel_for, worktree_sidebar,
+    worktree_sidebar_with_body, worktree_sidebar_with_footer,
+};
+use worktree_panel::{
+    PanelView, compose_commit_message, fill_commit_draft_entry, grouped_count, tab_count_label,
 };
 #[cfg(test)]
 use worktree_panel::{
-    PanelView, change_row_mark, change_row_page, file_row_page, group_commands, history_notice,
+    change_row_mark, change_row_page, file_row_page, group_commands, history_notice,
     history_section, push_label, row_commands, source_control_header, source_control_header_parts,
     tree_git_mark, upload_control, visible_change_rows, visible_file_rows,
-};
-use worktree_panel::{
-    compose_commit_message, fill_commit_draft_entry, grouped_count, tab_count_label,
 };
 pub(crate) use worktree_panel::{is_folded, toggle_folded};
 
@@ -1533,22 +1534,6 @@ impl SidebarProject {
             pull_request_holds: crate::ui_controls::Holds::default(),
             chrome,
         }
-    }
-
-    pub fn from_repository(
-        project: &ProjectState,
-        repository: &RepositoryInfo,
-        worktrees: Vec<SidebarWorktree>,
-        pull_requests: Vec<SidebarPullRequest>,
-    ) -> Self {
-        Self::new(
-            project.id,
-            repository.id,
-            project.name.clone(),
-            project.repository.clone(),
-            worktrees,
-            pull_requests,
-        )
     }
 
     pub fn with_kind(mut self, kind: ProjectKind) -> Self {
@@ -3823,6 +3808,20 @@ impl NavigationListState {
         self.worktree_display(project).shows_checkouts()
     }
 
+    /// What the list draws under `project`'s heading besides its channels,
+    /// and so whether pressing the heading has anything to fold. A
+    /// repository's open pane always has a row there, its own or its
+    /// checkout's. A folder's has one only where the Attention list names it.
+    fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
+        navigation::Listed {
+            search: self.has_search_query(),
+            checkouts: self.shows_checkouts(project.id),
+            panes: project.kind == ProjectKind::Git
+                || (self.filter == SidebarFilter::Attention
+                    && project.panes.iter().any(|card| self.lists_card(card))),
+        }
+    }
+
     /// Whether any project's pane rows may be drawn, and so which of them
     /// is current matters to the list.
     fn draws_pane_rows(&self) -> bool {
@@ -4235,6 +4234,8 @@ pub struct SidebarState {
     /// The background service keeps the wait, so it outlasts the process that
     /// met the limit.
     usage_waits: BTreeSet<CardId>,
+    /// Cards whose agent was asked to stop the turn it works on.
+    stopping: BTreeSet<CardId>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
     decisions: DecisionSummary,
     /// Whether the pointer is over the list, as the list last heard. Outside
@@ -4839,6 +4840,11 @@ pub enum SidebarAction {
     },
     CopyGitOutput {
         key: ActiveWorktreeKey,
+    },
+    /// Copies a command the panel gives to run in a terminal.
+    CopyCommand {
+        key: ActiveWorktreeKey,
+        command: String,
     },
     /// Opens the remote picker for a branch with no upstream.
     ///
