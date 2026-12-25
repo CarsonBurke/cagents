@@ -189,10 +189,11 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   it, while changes are stashed on the branch, when the work landed in another
   branch, while an open pull request merges into it, and when pull requests
   couldn't be read; you can still tick it. A background service older than the
-  window can't tell, so then it stays unticked too. A tick of yours is dropped if
-  a new reason turns up before the branch is gone. You can press **Delete worktree** while the check runs: the
-  worktree is then deleted only if there is nothing to tell you, and otherwise
-  the dialog shows what it found and waits for another press. The primary
+  window can't tell, so then it stays unticked too. If a deletion fails and the
+  dialog asks again, your tick is kept unless there is a new reason. You can press
+  **Delete worktree** while the check runs: the worktree is then deleted only if
+  there is nothing to tell you, and otherwise the dialog shows what it found and
+  waits for another press. The primary
   worktree cannot be deleted, nor one locked with `git worktree lock`; a lock
   that an interrupted creation left behind is cleared for you. Pending editor
   saves must finish first. **Delete worktree** in a device's own worktree tools
