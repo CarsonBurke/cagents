@@ -864,6 +864,7 @@ mod tests {
             original.reserve_input().unwrap(),
             TransferSource::PastedImage,
         );
+        assert!(app.holds_local_files());
         let cancellation = app.terminal_ui.transfers[&id].cancellation.clone();
         let (replacement, _replacement_receiver) = surface();
         app.cards.insert(card, CardRuntime::Terminal(replacement));
@@ -876,6 +877,7 @@ mod tests {
         }));
         assert!(app.terminal_ui.paste.is_none());
         assert!(app.terminal_ui.transfers.is_empty());
+        assert!(!app.holds_local_files());
         assert!(cancellation.check().is_err());
     }
 }

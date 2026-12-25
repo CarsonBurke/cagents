@@ -87,6 +87,9 @@ pub(super) enum NoticeKey {
     GitCommit(ActiveWorktreeKey),
     /// Pushing from this exact worktree identity.
     GitPush(ActiveWorktreeKey),
+    /// Creating a worktree, which ended without one. Dismissing its row, and
+    /// creating it again from what was typed, withdraw this.
+    WorktreeCreate(crate::model::OperationId),
     /// Deleting this worktree, which is still there. Deleting it again, and
     /// keeping it, withdraw this.
     WorktreeDelete(crate::model::WorktreeId),
@@ -176,7 +179,10 @@ pub(super) enum NoticeKey {
     /// Opening the image the app stores itself with this digest, read
     /// from the device, in another app.
     StoredImageOpen(String),
-    /// Worktrees whose deletion saved unsaved work, and bringing them back.
+    /// Worktrees deleted with nothing left to bring back. The report of the
+    /// next one names them all, so it takes this one's place.
+    WorktreesDeleted,
+    /// Worktrees whose deletion saved what they held, and bringing them back.
     WorktreeRestore(uuid::Uuid),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
@@ -1325,7 +1331,7 @@ pub(super) fn save_lane_view(
         _,
         String,
         String,
-        &'static str,
+        Cow<'static, str>,
         Option<Element<'_, Message>>,
     ) = match &health.health {
         SessionSaveHealth::Healthy => return None,
@@ -1343,7 +1349,7 @@ pub(super) fn save_lane_view(
                 "Database: {path}\nFirst failure: {} · Attempts: {attempts}\nLast saved: {last_success}",
                 unix_time_label(*first_failed_at_unix_ms),
             ),
-            "Automatic retries are still running; cagents remains usable.",
+            "Automatic retries are still running; cagents remains usable.".into(),
             None,
         ),
         SessionSaveHealth::RetryExhausted {
@@ -1354,7 +1360,15 @@ pub(super) fn save_lane_view(
             // A requested retry keeps its button, busy, so the notice
             // doesn't jump while the writer works, and the button says
             // the retry is under way.
-            let guidance = category.guidance();
+            let guidance = if category.clears_by_itself() {
+                format!(
+                    "{} cagents also keeps trying on its own.",
+                    category.guidance()
+                )
+                .into()
+            } else {
+                category.guidance().into()
+            };
             let action = Some(notice_surface_busy_action(
                 "Retry save",
                 "Retrying save…",
@@ -1386,7 +1400,7 @@ pub(super) fn save_lane_view(
                 "Database: {path}\nRecovered: {}\nLast saved: {last_success}",
                 unix_time_label(*recovered_at_unix_ms),
             ),
-            "Changes are being saved again.",
+            "Changes are being saved again.".into(),
             Some(
                 crate::ui_controls::icon_button(Icon::Close, "Dismiss")
                     .id(widget::Id::new("session-save.acknowledge-recovery"))
@@ -1399,7 +1413,8 @@ pub(super) fn save_lane_view(
             NoticeSeverity::Error,
             "Changes in this window can't be saved".to_owned(),
             format!("Database: {path}\nLast saved: {last_success}"),
-            "Keep cagents open if you need the running terminals, then restart it to save again.",
+            "Keep cagents open if you need the running terminals, then restart it to save again."
+                .into(),
             None,
         ),
     };

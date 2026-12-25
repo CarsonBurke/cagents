@@ -904,8 +904,7 @@ fn invalid_removal(root: &Path) -> ClientRequest {
                 repository: root.join("repository"),
                 path: root.join("worktree"),
                 branch: "feature".into(),
-                // checked_record rejects this before filesystem/Git/GitHub work.
-                // The old early dispatch swallowed that error into Ok(None).
+                // Whatever an older window names, nothing is read or removed.
                 head_oid: "not-an-object-id".into(),
                 source_repository: source.clone(),
                 pull_request: PullRequestKey {

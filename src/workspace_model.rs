@@ -1392,18 +1392,22 @@ pub fn checkout_branch(repository: &Path, checkout: &Path) -> Option<String> {
 /// A linked checkout can be absent while Git still holds its administrative
 /// directory. The back pointer identifies its exact location until Git prunes it.
 pub fn registered_linked_worktree(repository: &Path, checkout: &Path) -> Option<PathBuf> {
-    let marker = checkout.join(".git");
     std::fs::read_dir(repository.join("worktrees"))
         .ok()?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .find(|administrative| {
-            gitdir_line(&administrative.join("gitdir")).is_some_and(|named| {
-                named == marker
-                    || crate::project_location::canonicalize_with_missing_tail(&named)
-                        .is_ok_and(|path| path == marker)
-            })
-        })
+        .find(|administrative| names_checkout(administrative, checkout))
+}
+
+/// Whether the back pointer in the `administrative` directory of a linked
+/// worktree names `checkout`, which can be absent.
+pub(crate) fn names_checkout(administrative: &Path, checkout: &Path) -> bool {
+    let marker = checkout.join(".git");
+    gitdir_line(&administrative.join("gitdir")).is_some_and(|named| {
+        named == marker
+            || crate::project_location::canonicalize_with_missing_tail(&named)
+                .is_ok_and(|path| path == marker)
+    })
 }
 
 /// The linked worktrees of `repository` (a project's common Git directory)

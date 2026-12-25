@@ -12,7 +12,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::scan::ForgeHints;
+use super::{removal::several_repositories, scan::ForgeHints};
 use crate::{
     github::{
         GitHubError, GitHubRepoKey, GitHubService, ProbeOutcome, ProbeState as Probe, PullRequest,
@@ -260,6 +260,9 @@ pub(super) struct Memory {
     /// many. Each waits its turn again in a batch half that size, so one it
     /// never answers ends up asked about alone and holds up no other.
     unanswered: BTreeMap<String, (Instant, String, usize)>,
+    /// Branches whose merged pull request was asked about again for the
+    /// repository it merged into, at which head. An older GitHub never says.
+    asked_where_merged: BTreeMap<String, String>,
     /// Which of those pull requests' checks went unread, and when.
     unread: BTreeMap<u64, Instant>,
     /// Those GitHub was still working out the merging of. Asking is what sets
@@ -281,6 +284,7 @@ impl Memory {
             repository: None,
             others: BTreeMap::new(),
             unanswered: BTreeMap::new(),
+            asked_where_merged: BTreeMap::new(),
             unread: BTreeMap::new(),
             unsettled: BTreeMap::new(),
             restored_for: None,
@@ -311,6 +315,7 @@ impl Memory {
         {
             self.others.clear();
             self.unanswered.clear();
+            self.asked_where_merged.clear();
             self.unread.clear();
             self.unsettled.clear();
             self.listing = None;
@@ -829,7 +834,9 @@ fn read(
 /// Looks up the pull request of each checked-out branch the listing doesn't
 /// cover, which someone else opened, a batch of branches per poll. A merged
 /// or closed one stands while its branch stays at the commit it was found
-/// for, so a project's finished branches cost one lookup each, ever. Branches
+/// for, so a project's finished branches cost one lookup each, ever. Where the
+/// remotes name several repositories, a merged one that doesn't say whether it
+/// merged into a fork costs one more, after all others had their turn. Branches
 /// never asked about at their commit go first, then those asked longest ago:
 /// a project with more branches without a pull request than a few polls can
 /// ask about would otherwise ask about the first of them forever.
@@ -848,6 +855,18 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
         checked_out
             .iter()
             .any(|(_, name, oid)| name == branch && oid == head)
+    });
+    memory.asked_where_merged.retain(|branch, head| {
+        checked_out
+            .iter()
+            .any(|(_, name, oid)| name == branch && oid == head)
+    });
+    let several = memory.repository.as_ref().is_some_and(|(_, remotes, _)| {
+        several_repositories(
+            remotes
+                .iter()
+                .filter_map(|remote| remote.fetch_url.as_deref()),
+        )
     });
     let mut unsettled = std::mem::take(&mut memory.unsettled);
     // Branches the listing doesn't cover and no standing lookup answers, a
@@ -879,9 +898,17 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
         }
         let fresh = memory.others.get(branch).filter(|(at, head, found)| {
             head == oid
-                && match found.as_ref().map(|(found, _)| found.state.0.as_str()) {
-                    Some("MERGED") => true,
-                    Some("CLOSED") => at.elapsed() < OTHERS_CLOSED_FOR,
+                && match found
+                    .as_ref()
+                    .map(|(found, _)| (found.state.0.as_str(), found))
+                {
+                    Some(("MERGED", found)) => {
+                        !several
+                            || found.base_repository.is_some()
+                            || memory.asked_where_merged.contains_key(branch)
+                            || at.elapsed() < OTHERS_CLOSED_FOR
+                    }
+                    Some(("CLOSED", _)) => at.elapsed() < OTHERS_CLOSED_FOR,
                     Some(_) => at.elapsed() < OTHERS_FOUND_FOR,
                     None => at.elapsed() < OTHERS_MISSING_FOR,
                 }
@@ -898,15 +925,17 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
                 let unanswered = memory.unanswered.get(branch).map(|(at, ..)| *at);
                 // What was found stands until it is asked about again, with
                 // the time it was read.
+                let mut merged = false;
                 if let Some((_, _, Some((found, read)))) = held {
+                    merged = found.state.0 == "MERGED";
                     snapshot.insert_other(branch, found.clone(), *read);
                 }
-                due.push((asked.max(unanswered), worktree, branch, oid));
+                due.push((merged, asked.max(unanswered), worktree, branch, oid));
             }
         }
     }
     // Stable, so branches alike keep the order of their worktrees.
-    due.sort_by_key(|(asked, ..)| *asked);
+    due.sort_by_key(|(merged, asked, ..)| (*merged, *asked));
     let mut ask = Vec::new();
     let mut waiting = false;
     // One branch GitHub can't answer fails its whole batch, so those it left
@@ -914,7 +943,7 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
     // batches.
     let mut again = None;
     let mut room = crate::github::BRANCH_HEAD_BATCH;
-    for (asked, worktree, branch, oid) in due {
+    for (merged, asked, worktree, branch, oid) in due {
         let among = memory.unanswered.get(branch).map(|(.., among)| *among);
         let unanswered = among.is_some();
         room = room.min(among.map_or(room, |among| (among / 2).max(1)));
@@ -923,6 +952,12 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
             break;
         }
         let Some(head_repository) = head_repository(worktree, branch) else {
+            if merged {
+                memory
+                    .asked_where_merged
+                    .insert(branch.clone(), oid.clone());
+                continue;
+            }
             memory
                 .others
                 .insert(branch.clone(), (Instant::now(), oid.clone(), None));
@@ -941,6 +976,28 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
         let answers = gh.resolve_branch_heads(&snapshot.repository, &ask, cancellation);
         let read = reading.finish();
         for (head, answer) in ask.into_iter().zip(answers) {
+            let merged = memory
+                .others
+                .get(&head.branch)
+                .filter(|(_, oid, _)| *oid == head.head_oid)
+                .and_then(|(_, _, found)| found.as_ref())
+                .filter(|(found, _)| found.state.0 == "MERGED")
+                .map(|(found, _)| found.number);
+            if let Some(merged) = merged
+                && !matches!(answer, crate::github::BranchPullRequest::Unanswered)
+            {
+                memory
+                    .asked_where_merged
+                    .insert(head.branch.clone(), head.head_oid.clone());
+                // Nothing undoes a merge, so any other answer changes nothing.
+                if !matches!(
+                    &answer,
+                    crate::github::BranchPullRequest::Found(found) if found.number == merged
+                ) {
+                    memory.unanswered.remove(&head.branch);
+                    continue;
+                }
+            }
             let found = match answer {
                 crate::github::BranchPullRequest::Found(mut found) => {
                     found.summarize();
@@ -1425,6 +1482,8 @@ mod tests {
         mergeable: Mutex<Option<&'static str>>,
         /// Whether reads by number fail.
         unreadable: Mutex<bool>,
+        /// Whether lookups say what each merged into.
+        placed: Mutex<bool>,
     }
 
     impl ProcessExecutor for Others {
@@ -1447,6 +1506,9 @@ mod tests {
                     "url": format!("https://github.com/me/repo/pull/{number}"),
                     "headRepository": {"name": "repo", "owner": {"login": "me"}},
                     "mergeable": *self.mergeable.lock().unwrap(),
+                    "baseRepository": self.placed.lock().unwrap().then(|| serde_json::json!({
+                        "isFork": false, "defaultBranchRef": {"name": "main"},
+                    })),
                 })
             };
             let checks = arguments
@@ -1615,6 +1677,88 @@ mod tests {
             .into_iter()
             .map(|branch| (format!("/w/{branch}").into(), branch, "a".to_owned()))
             .collect()
+    }
+
+    /// Where a clone's remotes name several repositories, whether a merge went
+    /// into a fork decides what may go with its worktree.
+    #[test]
+    fn a_merged_one_that_does_not_say_where_is_asked_about_once_more() {
+        let executor = Arc::new(Others::default());
+        let gh = GitHubService::new("gh", executor.clone());
+        let requests = || std::mem::take(&mut *executor.requests.lock().unwrap());
+        let remote = |name: &str, owner: &str| RemoteRecord {
+            name: name.into(),
+            fetch_url: Some(format!("https://github.com/{owner}/repo.git")),
+            push_url: None,
+            gh_resolved: None,
+        };
+        let several = || vec![remote("origin", "me"), remote("upstream", "acme")];
+        let age = |memory: &mut Memory| {
+            for (at, ..) in memory.others.values_mut() {
+                *at = at.checked_sub(OTHERS_CLOSED_FOR).unwrap();
+            }
+        };
+        let checked_out = checkouts((0..60).map(|index| format!("merged-{index}")));
+        let known = |remotes| {
+            let mut memory = Memory::default();
+            memory.remember_repository(key("me"), remotes);
+            for _ in 0..2 {
+                look_up(&gh, &checked_out, &mut memory, vec![]);
+            }
+            requests();
+            age(&mut memory);
+            memory
+        };
+
+        // One repository leaves nothing to ask.
+        let mut memory = known(vec![remote("origin", "me")]);
+        look_up(&gh, &checked_out, &mut memory, vec![]);
+        assert!(requests().is_empty());
+
+        // An older GitHub doesn't say, however often it is asked.
+        let mut memory = known(several());
+        for expected in [&["lookup 50"] as &[&str], &["lookup 10"], &[]] {
+            let snapshot = look_up(&gh, &checked_out, &mut memory, vec![]);
+            assert_eq!(snapshot.others.len(), 60);
+            assert!(!memory.catching_up(), "nothing waits for these");
+            assert_eq!(requests(), expected);
+        }
+        age(&mut memory);
+        look_up(&gh, &checked_out, &mut memory, vec![]);
+        assert!(requests().is_empty());
+
+        // Others that are due go first.
+        let mut memory = known(several());
+        *executor.placed.lock().unwrap() = true;
+        let mut crowded = checked_out.clone();
+        crowded.extend(checkouts(["open-2".to_owned()]));
+        let snapshot = look_up(&gh, &crowded, &mut memory, vec![]);
+        assert!(snapshot.others.contains_key("open-2"));
+        let placed = |snapshot: &Snapshot| {
+            let found = snapshot.others.values();
+            found
+                .filter(|found| found.base_repository.is_some())
+                .count()
+        };
+        assert_eq!(placed(&snapshot), crate::github::BRANCH_HEAD_BATCH);
+        let snapshot = look_up(&gh, &crowded, &mut memory, vec![]);
+        assert_eq!(placed(&snapshot), 61);
+        age(&mut memory);
+        requests();
+        look_up(&gh, &checked_out, &mut memory, vec![]);
+        assert!(requests().is_empty());
+
+        // It stands though GitHub finds none for the branch any more.
+        *executor.placed.lock().unwrap() = false;
+        let mut memory = known(several());
+        let merged = memory.others.remove("merged-0").unwrap();
+        memory.others.insert("none-0".into(), merged);
+        for expected in [&["lookup 1"] as &[&str], &[]] {
+            let gone = checkouts(["none-0".to_owned()]);
+            let snapshot = look_up(&gh, &gone, &mut memory, vec![]);
+            assert!(snapshot.others.contains_key("none-0"));
+            assert_eq!(requests(), expected);
+        }
     }
 
     /// Lookups of branches without a pull request expire before a project

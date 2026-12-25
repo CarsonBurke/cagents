@@ -1854,6 +1854,31 @@ fn device_window_relaunch_retains_target_and_missing_identity_fails_closed() {
 }
 
 #[test]
+fn a_running_window_tells_which_device_it_shows() {
+    let runtime = tempdir().unwrap();
+    let lease = |slot: &str| runtime.path().join(slot_lock_name(slot));
+    let slot = crate::device::scoped_window_slot("build-host", "primary");
+    assert_eq!(device_shown_by(&lease("primary")), None);
+    assert_eq!(
+        device_shown_by(&lease(&slot)).as_deref(),
+        Some("another computer"),
+        "a name that can't be read doesn't make it a window of this computer"
+    );
+    owned_lock(
+        &runtime.path().join(device_identity_file_name(&slot)),
+        libc::LOCK_EX,
+    )
+    .unwrap()
+    .file_mut()
+    .write_all(b"build-host")
+    .unwrap();
+    assert_eq!(
+        device_shown_by(&lease(&slot)).as_deref(),
+        Some("build-host")
+    );
+}
+
+#[test]
 fn saved_window_enumeration_retains_inactive_stores_and_refuses_excess() {
     let root = tempdir().unwrap();
     let primary = root.path().join("sessions.sqlite3");
