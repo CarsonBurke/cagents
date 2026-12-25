@@ -13,19 +13,24 @@ use crate::{
 impl Install {
     /// Selects the running version `tree`, which has proven itself. The one
     /// selected before it becomes [`Install::previous`], unless it is one
-    /// that did not work here. Cut off anywhere, it can be done again.
+    /// that did not work here, or `tree` is the one from before it. Cut off
+    /// anywhere, it can be done again.
     pub fn keep(&self, lock: &Lock, tree: &Tree) -> Result<()> {
         self.check(lock)?;
         self.owns(tree)?;
         has_programs(tree.root())?;
-        let before = self.link(CURRENT)?;
-        if before.as_deref() != Some(tree.name()) {
+        let state = self.read_state()?;
+        if !self.leads_to(CURRENT, tree) {
             // What waits was tried out together with the one before.
             self.remove(NEXT)?;
-            // Its list may be damaged, or all of it gone.
-            if let Some(before) = before.and_then(|name| self.tree(&name).ok())
+            // After going back, the version that was left is no way back, and
+            // naming it first would leave no link to `tree` for a moment. The
+            // one before may also have a damaged list, or be gone.
+            if !self.leads_to(PREVIOUS, tree)
+                && let Ok(Some(before)) = self.link(CURRENT)
+                && let Ok(before) = self.tree(&before)
                 && has_programs(before.root()).is_ok()
-                && !self.state().refuses(before.name(), before.version())
+                && !state.refuses(before.name(), before.version())
             {
                 self.point(PREVIOUS, &before)?;
                 // The way back is on disk before the way forward.
@@ -33,8 +38,8 @@ impl Install {
             }
             self.point(CURRENT, tree)?;
         }
-        // After going back, it names the version that is selected again.
-        if self.link(PREVIOUS)?.as_deref() == Some(tree.name()) {
+        if self.leads_to(PREVIOUS, tree) {
+            self.sync()?;
             self.remove(PREVIOUS)?;
         }
         self.sync()?;
@@ -53,7 +58,7 @@ impl Install {
         self.owns(tree)?;
         tree.complete()?;
         // The one before may be older than what runs, or unable to follow it.
-        if self.link(CURRENT)?.as_deref() != Some(tree.name()) {
+        if !self.leads_to(CURRENT, tree) {
             self.remove(NEXT)?;
             self.remove(PREVIOUS)?;
             self.point(CURRENT, tree)?;
@@ -104,9 +109,32 @@ mod tests {
         install.set_next(&lock, Some(&trees[0])).unwrap();
         install.keep(&lock, &trees[2]).unwrap();
         assert!(install.next().unwrap().is_some());
-        // With another one it was not tried out.
+        // With another one it was not tried out. And whoever goes back to a
+        // version does not come forward again when that one cannot run.
         install.keep(&lock, &trees[1]).unwrap();
         assert!(install.next().unwrap().is_none());
+        assert_eq!(versions(install), are("0.2.21", None));
+    }
+
+    #[test]
+    fn a_damaged_link_is_replaced() {
+        let (fixture, trees) = Fixture::new(&["0.2.20", "0.2.21"]);
+        let (install, lock) = (&fixture.install, fixture.lock());
+        let damage = |link: &str| {
+            let path = install.prefix().join(link);
+            let _ = fs::remove_file(&path);
+            std::os::unix::fs::symlink("elsewhere", path).unwrap();
+        };
+        damage(CURRENT);
+        assert!(install.current().is_err());
+        install.keep(&lock, &trees[0]).unwrap();
+        assert_eq!(versions(install), are("0.2.20", None));
+        damage(PREVIOUS);
+        install.keep(&lock, &trees[1]).unwrap();
+        assert_eq!(versions(install), are("0.2.21", Some("0.2.20")));
+        damage(CURRENT);
+        install.select(&lock, &trees[0]).unwrap();
+        assert_eq!(versions(install), are("0.2.20", None));
     }
 
     #[test]
@@ -127,6 +155,8 @@ mod tests {
         assert!(install.state().failed.is_empty());
         // The older one that works stays the way back.
         install.refuse(&lock, &trees[1], "it died", None).unwrap();
+        let before = install.before(&trees[2]).unwrap().unwrap();
+        assert_eq!(before.version(), "0.2.20");
         install.keep(&lock, &trees[2]).unwrap();
         assert_eq!(versions(install), are("0.2.22", Some("0.2.20")));
         // One that is gone cannot be kept, nor be a way back.
@@ -151,14 +181,17 @@ mod tests {
 
     #[test]
     fn cut_off_anywhere_it_can_be_done_again() {
-        // Forward, and back to a version that is still the way back.
-        for back in [false, true] {
+        // Forward, and back to a version that is still the way back, which
+        // may also have started because the other could not.
+        for (back, refused) in [(false, false), (true, true), (true, false)] {
             for changes in 0.. {
                 let (fixture, trees) = Fixture::new(&["0.2.20", "0.2.21"]);
                 let (install, lock) = (&fixture.install, fixture.lock());
                 let to = if back {
                     install.keep(&lock, &trees[1]).unwrap();
-                    install.refuse(&lock, &trees[1], "it died", None).unwrap();
+                    if refused {
+                        install.refuse(&lock, &trees[1], "it died", None).unwrap();
+                    }
                     &trees[0]
                 } else {
                     install.set_next(&lock, Some(&trees[1])).unwrap();
@@ -172,10 +205,8 @@ mod tests {
                 let (current, previous) = versions(install);
                 assert!(current == to.version() || kept.is_err());
                 install.current().unwrap().complete().unwrap();
-                if !back {
-                    // The older one is the way back before it is needed.
-                    assert!(current == "0.2.20" || previous.as_deref() == Some("0.2.20"));
-                }
+                // The older one can be started at any time.
+                assert!(current == "0.2.20" || previous.as_deref() == Some("0.2.20"));
                 install.keep(&lock, to).unwrap();
                 let expected = if back {
                     are("0.2.20", None)
@@ -184,7 +215,7 @@ mod tests {
                 };
                 assert_eq!(versions(install), expected);
                 assert!(install.next().unwrap().is_none());
-                assert_eq!(install.state().failed.len(), usize::from(back));
+                assert_eq!(install.state().failed.len(), usize::from(refused));
                 if !stopped {
                     assert!(changes > 2, "nothing was cut off");
                     break;
