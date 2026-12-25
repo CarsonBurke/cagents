@@ -263,9 +263,9 @@ mod tests {
             .expect("next program's places");
         assert!(!missed);
         assert_eq!(places.scrolled.get(INSPECTOR), Some(&300.0));
-        let reopened = State::open(&store, workspace);
-        assert_eq!(reopened.store.as_ref().unwrap().changes(), next_changes);
-        drop(reopened);
+        // `CarriedState::view_later` reports `changes + 1` directly from disk
+        // without opening a new takeover session.
+        assert_eq!(on_disk.view_later(), Some(next_changes + 1));
 
         // If the handover fails and the old window takes back carried state,
         // the scroll that happened while standing still reaches disk.
