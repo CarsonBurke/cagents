@@ -3103,6 +3103,7 @@ impl Cagents {
             Message::SelectSettingsCategory(category) => {
                 self.forget_project_trust_answers();
                 self.palette.clear_pressed_key_filter();
+                self.settings_ui.font_picker.close();
                 self.settings_ui.search.clear();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_ui.category = category;
@@ -3111,12 +3112,14 @@ impl Cagents {
             }
             Message::SettingsSearchChanged(query) => {
                 self.palette.clear_pressed_key_filter();
+                self.settings_ui.font_picker.close();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_ui.search = query;
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SelectConflictLayout(layout) => {
                 self.palette.clear_pressed_key_filter();
+                self.settings_ui.font_picker.close();
                 self.settings_ui.category = SettingsCategory::Keyboard;
                 self.settings_ui.shortcut_conflict_layout = layout;
                 self.settings_ui.search = "conflicts".into();
@@ -3126,7 +3129,19 @@ impl Cagents {
             Message::TrustProject { project, trusted } => self.trust_project(project, trusted),
             Message::DeviceProjectTrust(action) => self.update_device_project_trust(action),
             Message::SettingsDraftChanged { field, value } => {
+                self.settings_ui.font_picker.on_draft_changed(field, &value);
                 self.queue_setting_input(field, value)
+            }
+            Message::SettingsFontPicker(action) => {
+                let effect = self
+                    .settings_ui
+                    .font_picker
+                    .update(action, &self.settings_ui.draft);
+                let mut tasks = vec![effect.task()];
+                if let Some((field, value)) = effect.commit {
+                    tasks.push(self.apply_setting_input(field, value));
+                }
+                Task::batch(tasks)
             }
             Message::SettingsAutosave { field, generation } => {
                 self.autosave_setting(field, generation)
