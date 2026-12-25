@@ -230,6 +230,10 @@ fn pause(missing: Duration) -> Duration {
     }
 }
 
+pub(super) fn serving_hello(socket: &Path) -> Option<Hello> {
+    serving(socket).map(|(service, _)| service)
+}
+
 fn serving(socket: &Path) -> Option<(Hello, PinnedProcess)> {
     let ask = || {
         any_version::hello(socket, Instant::now() + ANSWER)

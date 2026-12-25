@@ -25,19 +25,30 @@ mod swap;
 
 /// How soon a hand that lets go of the old window is noticed.
 const HANDS: Duration = Duration::from_millis(20);
+/// How long a new program that was handed the window before its first picture
+/// may take to show it before the watcher stops waiting.
+const OPENS: Duration = Duration::from_secs(60);
 /// How long a new program that ends unasked is still taken for a bad one.
 const SETTLE: Duration = Duration::from_secs(10);
 /// How long a program may take to end once it has stopped speaking.
 const ENDS: Duration = Duration::from_secs(1);
+/// Set for a watcher that starts before the new program's first picture, so
+/// [`SETTLE`] counts from [`Word::Show`] rather than from the hand-over.
+const UNSHOWN: &str = "CAGENTS_WINDOW_UNSHOWN";
 
 /// A window's own host.
 pub struct OwnHost(JoinHandle<()>);
 
 /// Starts the host of this process's window. `watcher` is the program that
-/// calls [`watch`], and `hands` whether the person drags, presses or composes
-/// something in the window, which a keeper sees for itself. The socket is the
-/// window's end of the words.
-pub fn start(watcher: Program, hands: Arc<AtomicBool>) -> io::Result<(UnixStream, OwnHost)> {
+/// calls [`watch`], `hands` whether the person drags, presses or composes
+/// something in the window, which a keeper sees for itself, and `watched_by`
+/// the watcher of this process itself, which has to hear [`Word::Closing`] if
+/// this host ends the process. The socket is the window's end of the words.
+pub fn start(
+    watcher: Program,
+    hands: Arc<AtomicBool>,
+    watched_by: Option<Speaker>,
+) -> io::Result<(UnixStream, OwnHost)> {
     let (window, host) = window_words::pair()?;
     let (speaker, listener) = window_words::on(host)?;
     let (say, said) = channel();
@@ -49,6 +60,7 @@ pub fn start(watcher: Program, hands: Arc<AtomicBool>) -> io::Result<(UnixStream
         started: Instant::now(),
         let_go: None,
         watcher,
+        watched_by,
         follows: None,
         hands,
         say: say.clone(),
@@ -72,18 +84,38 @@ impl OwnHost {
 /// first moments. One that says it closes is as good as one that lives on.
 /// `tried` is what this process was told, see [`TRIED`].
 pub fn watch(words: UnixStream, again: &Program, tried: Option<u32>) {
-    let until = Instant::now() + SETTLE;
+    let shown = std::env::var_os(UNSHOWN).is_none();
+    watch_for(words, again, tried, shown, OPENS, SETTLE);
+}
+
+fn watch_for(
+    words: UnixStream,
+    again: &Program,
+    tried: Option<u32>,
+    mut shown: bool,
+    opens: Duration,
+    settle: Duration,
+) {
+    let mut until = Instant::now() + if shown { settle } else { opens };
     let Ok((_speaker, mut listener)) = window_words::on(words) else {
         return;
     };
     loop {
         match listener.hear(Some(until)) {
+            Heard::Word(Word::Show, _) => {
+                shown = true;
+                until = Instant::now() + settle;
+            }
             Heard::Word(Word::Closing, _) | Heard::Nothing => return,
             Heard::Word(..) => {}
             Heard::End => break,
         }
     }
-    let crashed = "its window ended right after it opened";
+    let crashed = if shown {
+        "its window ended right after it opened"
+    } else {
+        "its window ended before its first picture"
+    };
     match start_again(again, tried, Some(crashed)) {
         Ok(()) => tracing::warn!("a window's new program ended at once, so the one before it runs"),
         Err(error) => tracing::error!(%error, "could not start a window's program again"),
@@ -95,6 +127,7 @@ pub fn watch(words: UnixStream, again: &Program, tried: Option<u32>) {
 /// how the program ended that should have had the window.
 pub fn start_again(program: &Program, tried: Option<u32>, crashed: Option<&str>) -> io::Result<()> {
     let mut command = crate::control::window_program(program);
+    command.env_remove(UNSHOWN);
     tell_tried(&mut command, tried);
     if let Some(crashed) = crashed {
         command.env(AFTER_CRASH, crashed);
@@ -160,6 +193,8 @@ struct Host {
     started: Instant,
     let_go: Option<Instant>,
     watcher: Program,
+    /// Whoever sees to this process itself, while it is still new.
+    watched_by: Option<Speaker>,
     /// See [`window_words::Window::follows`].
     follows: Option<u32>,
     hands: Arc<AtomicBool>,
@@ -248,9 +283,12 @@ impl Host {
                     }
                 }
                 Act::EndNew => status = self.end_new(ended),
-                Act::Watch => self.watch(),
+                Act::Watch { shown } => self.watch(shown),
                 Act::Leave => {
                     tracing::warn!("this window did not let go in time");
+                    if let Some(watcher) = &self.watched_by {
+                        tell(watcher, Word::Closing);
+                    }
                     // SAFETY: kill takes scalar arguments. Nothing that is
                     // written at an end is waited for: what this window owes
                     // is on disk as after any crash, and its next program
@@ -309,13 +347,18 @@ impl Host {
 
     /// Hands the conversation with the new program to a process that outlives
     /// this one.
-    fn watch(&self) {
+    fn watch(&self, shown: bool) {
         let Some(new) = &self.new else {
             return;
         };
         let started = new.speaker.share().and_then(|words| {
             let mut command = crate::control::window_program(&self.watcher);
             tell_tried(&mut command, self.follows);
+            if shown {
+                command.env_remove(UNSHOWN);
+            } else {
+                command.env(UNSHOWN, "1");
+            }
             window_words::inherit(&mut command, words);
             command.spawn()
         });
@@ -401,6 +444,21 @@ mod tests {
         if part == "watches" {
             return watch(words, &program("again", Path::new(&trace)), tried);
         }
+        if part == "hangs" {
+            let (watched_by, _) = window_words::on(words).unwrap();
+            let (socket, _host) =
+                start(Program::default(), Arc::default(), Some(watched_by)).unwrap();
+            let (speaker, mut listener) = window_words::on(socket).unwrap();
+            speaker
+                .say(Word::Replace(program("inherits", Path::new(&trace)), None))
+                .unwrap();
+            let Heard::Word(Word::LetGo(_), _) = listener.hear(soon()) else {
+                return;
+            };
+            // Never sends `Word::Gone`, so `Act::Leave` ends this process.
+            let _ = listener.hear(Some(Instant::now() + swap::LET_GO * 3));
+            return;
+        }
         let (speaker, mut listener) = window_words::on(words).unwrap();
         if part == "cant" {
             speaker.say(Word::Cant("Not today".into())).unwrap();
@@ -448,7 +506,7 @@ mod tests {
         fn asks_for(part: &str) -> Self {
             let trace = tempfile::tempdir().unwrap();
             let again = trace.path().join("again");
-            let (socket, host) = start(program("watches", &again), Arc::default()).unwrap();
+            let (socket, host) = start(program("watches", &again), Arc::default(), None).unwrap();
             let (speaker, listener) = window_words::on(socket).unwrap();
             let named = Named {
                 follows: Some(5),
@@ -580,7 +638,7 @@ mod tests {
     #[test]
     fn a_hand_on_the_window_is_waited_for() {
         let hands = Arc::new(AtomicBool::new(true));
-        let (socket, host) = start(Program::default(), hands).unwrap();
+        let (socket, host) = start(Program::default(), hands, None).unwrap();
         let (speaker, mut listener) = window_words::on(socket).unwrap();
         let asked = Instant::now();
         speaker
@@ -594,5 +652,128 @@ mod tests {
         speaker.say(Word::Closing).unwrap();
         speaker.hang_up();
         host.wait();
+    }
+
+    #[test]
+    fn the_watchers_settle_time_counts_from_the_first_picture() {
+        let opens = Duration::from_secs(5);
+        let settle = Duration::from_millis(200);
+        let wait_trace = |path: &Path| {
+            let until = Instant::now() + crate::test_timing::EVENTUALLY;
+            while Instant::now() < until {
+                if let Ok(text) = std::fs::read_to_string(path)
+                    && !text.is_empty()
+                {
+                    return Some(text);
+                }
+                std::thread::sleep(HANDS);
+            }
+            None
+        };
+
+        // Slow startup longer than `settle`, then a crash right after `Show`:
+        // the 10-second window starts at `Show`, so the crash is caught.
+        let trace = tempfile::tempdir().unwrap();
+        let again = trace.path().join("again");
+        let (watcher_end, guest_end) = window_words::pair().unwrap();
+        let (guest, _) = window_words::on(guest_end).unwrap();
+        let again_program = program("again", &again);
+        let watching = std::thread::spawn(move || {
+            watch_for(watcher_end, &again_program, Some(5), false, opens, settle)
+        });
+        std::thread::sleep(settle + Duration::from_millis(100));
+        guest.say(Word::Show).unwrap();
+        std::thread::sleep(settle / 4);
+        drop(guest);
+        watching.join().unwrap();
+        assert_eq!(
+            wait_trace(&again).as_deref(),
+            Some(r#"Some(5) Some("its window ended right after it opened")"#)
+        );
+
+        // Slow startup longer than `settle`, then survives past `settle` after
+        // `Show`: watcher waits the full `settle` after `Show` and does not
+        // restart `again`.
+        let trace = tempfile::tempdir().unwrap();
+        let again = trace.path().join("again");
+        let (watcher_end, guest_end) = window_words::pair().unwrap();
+        let (guest, _) = window_words::on(guest_end).unwrap();
+        let again_program = program("again", &again);
+        let watching = std::thread::spawn(move || {
+            watch_for(watcher_end, &again_program, Some(5), false, opens, settle)
+        });
+        std::thread::sleep(settle + Duration::from_millis(100));
+        let shown_at = Instant::now();
+        guest.say(Word::Show).unwrap();
+        watching.join().unwrap();
+        assert!(shown_at.elapsed() >= settle);
+        assert!(!again.exists());
+        drop(guest);
+
+        // Crash before `Show` after more than `settle`: still caught as a crash.
+        let trace = tempfile::tempdir().unwrap();
+        let again = trace.path().join("again");
+        let (watcher_end, guest_end) = window_words::pair().unwrap();
+        let (guest, _) = window_words::on(guest_end).unwrap();
+        let again_program = program("again", &again);
+        let watching = std::thread::spawn(move || {
+            watch_for(watcher_end, &again_program, Some(5), false, opens, settle)
+        });
+        std::thread::sleep(settle + Duration::from_millis(100));
+        drop(guest);
+        watching.join().unwrap();
+        assert_eq!(
+            wait_trace(&again).as_deref(),
+            Some(r#"Some(5) Some("its window ended before its first picture")"#)
+        );
+
+        // Clean `Closing` before `Show`: does not restart `again`.
+        let trace = tempfile::tempdir().unwrap();
+        let again = trace.path().join("again");
+        let (watcher_end, guest_end) = window_words::pair().unwrap();
+        let (guest, _) = window_words::on(guest_end).unwrap();
+        let again_program = program("again", &again);
+        let watching = std::thread::spawn(move || {
+            watch_for(watcher_end, &again_program, Some(5), false, opens, settle)
+        });
+        guest.say(Word::Closing).unwrap();
+        drop(guest);
+        watching.join().unwrap();
+        assert!(!again.exists());
+    }
+
+    #[test]
+    fn a_program_ended_by_leave_tells_its_watcher_it_closes() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let trace = tempfile::tempdir().unwrap();
+        let inherited_trace = trace.path().join("inherits");
+        let (watcher_end, child_end) = window_words::pair().unwrap();
+        let mut command = crate::control::window_program(&program("hangs", &inherited_trace));
+        window_words::inherit(&mut command, child_end);
+        let mut child = command.spawn().unwrap();
+        drop(command);
+
+        let (_, mut watcher) = window_words::on(watcher_end).unwrap();
+        let deadline = Instant::now() + swap::LET_GO + crate::test_timing::EVENTUALLY;
+        assert!(matches!(
+            watcher.hear(Some(deadline)),
+            Heard::Word(Word::Closing, _)
+        ));
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+
+        let until = Instant::now() + crate::test_timing::EVENTUALLY;
+        let mut inherited = None;
+        while Instant::now() < until {
+            if let Ok(text) = std::fs::read_to_string(&inherited_trace)
+                && !text.is_empty()
+            {
+                inherited = Some(text);
+                break;
+            }
+            std::thread::sleep(HANDS);
+        }
+        assert_eq!(inherited.as_deref(), Some("inherits"));
     }
 }

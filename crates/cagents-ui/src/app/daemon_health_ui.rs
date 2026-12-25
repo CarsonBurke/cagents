@@ -285,7 +285,18 @@ impl Cagents {
         }
     }
 
-    fn own_daemon_health_banner(&self) -> Option<Element<'_, Message>> {
+    pub(super) fn own_daemon_health_banner(&self) -> Option<Element<'_, Message>> {
+        // While this window is going to the new service's version on its own,
+        // don't ask the person to close and reopen it in the seconds before
+        // it changes by itself.
+        if matches!(
+            self.daemon_health_ui.health,
+            daemon_health::State::Incompatible { .. }
+        ) && crate::device::selected().is_none()
+            && self.succession.changing()
+        {
+            return None;
+        }
         let (detail, alike) = health_details(&self.daemon_health_ui.health)?;
         let restart = crate::ui_controls::button::secondary("Restart background service")
             .instead(
