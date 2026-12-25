@@ -37,6 +37,8 @@ enum Operation {
     Attach(TerminalId),
     Visibility(TerminalId),
     OutputAck(TerminalId),
+    /// Asks what the daemon has of the things typed before.
+    MeetTypist(TerminalId),
     Input(TerminalId, Vec<u8>),
     Other,
 }
@@ -114,25 +116,49 @@ fn observed_request(
             .recv_timeout(Duration::from_secs(5))
             .expect("release exact source descriptor");
     }
-    if matches!(&operation, Operation::Input(_, bytes) if bytes == FIRST)
-        && result.is_ok()
-        && hooks.lose_first_reply.swap(false, Ordering::AcqRel)
-    {
-        // The real PTY input owner accepted this request; the later file witness
-        // proves its effect. Lose only the reply on this exact accepted stream,
-        // before serve_with can queue it.
-        hooks.lost_reply.store(true, Ordering::Release);
-        CONNECTION.with(|value| {
-            value
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .1
-                .shutdown(Shutdown::Both)
-                .unwrap()
-        });
-    }
     result
+}
+
+/// Sees what is typed, which goes past [`observed_request`] as a named request.
+/// Connections of other tests are not observed.
+pub(super) fn observe_named<T>(
+    client: ClientId,
+    frame: &crate::terminal_ipc::named::NamedEnvelope,
+    result: &Result<T, ProtocolError>,
+) {
+    use crate::{
+        terminal::typing::{TypedInput, Typing},
+        terminal_ipc::named::Operation as _,
+    };
+
+    if frame.capability() != Some(Typing::CAPABILITY) {
+        return;
+    }
+    CONNECTION.with(|value| {
+        let value = value.borrow();
+        let Some((hooks, stream)) = value.as_ref() else {
+            return;
+        };
+        let typing = frame.decode_payload::<Typing>().unwrap();
+        let operation = match typing.input.map(|input| input.input) {
+            None => Operation::MeetTypist(typing.terminal),
+            Some(TypedInput::Bytes(bytes)) => Operation::Input(typing.terminal, bytes),
+            Some(_) => Operation::Other,
+        };
+        let first = matches!(&operation, Operation::Input(_, bytes) if bytes == FIRST);
+        hooks.observed.lock().unwrap().push(Observed {
+            client,
+            operation,
+            refused: result.as_ref().err().map(|error| error.code),
+        });
+        if first && result.is_ok() && hooks.lose_first_reply.swap(false, Ordering::AcqRel) {
+            // The real PTY input owner accepted this request; the later file
+            // witness proves its effect. Lose only the reply on this exact
+            // accepted stream, before it is queued.
+            hooks.lost_reply.store(true, Ordering::Release);
+            stream.shutdown(Shutdown::Both).unwrap();
+        }
+    });
 }
 
 struct PrivateServer {
@@ -569,15 +595,8 @@ fn actual_server_reauthenticates_the_issued_caller_and_never_replays_accepted_pt
     );
     server.source_release.send(()).unwrap();
     handle.wait_until_attached(Duration::from_secs(5)).unwrap();
-    // Whether the first input arrived was never answered, so what was typed
-    // before the reader could look is not sent after it.
-    thread::sleep(Duration::from_millis(1_200));
-    assert!(handle.take_typing_lost());
-    assert_eq!(
-        fs::read(child.launch.working_directory.join("input")).unwrap(),
-        FIRST
-    );
-    handle.input(SECOND).unwrap();
+    // The daemon recorded that it has the first input, so that isn't sent again
+    // and what was typed after it follows.
     let expected = [FIRST, SECOND].concat();
     wait_until("input after real reauthentication", || {
         fs::read(child.launch.working_directory.join("input"))
@@ -585,6 +604,7 @@ fn actual_server_reauthenticates_the_issued_caller_and_never_replays_accepted_pt
             .as_deref()
             == Some(expected.as_slice())
     });
+    assert!(!handle.take_typing_lost());
     assert!(server.worker(child.id).same_worker(&original));
     assert_eq!(
         server.host.client_standing().acting_for(reconnect),
