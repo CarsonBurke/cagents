@@ -9093,6 +9093,22 @@ fn a_streaming_tool_call_keeps_its_verb_while_its_input_arrives() {
                 command("git status", "Show status", CommandAction::Run),
             ],
         ),
+        // One described first shows that only once the command is whole.
+        (
+            "Bash",
+            vec![
+                "",
+                "{\"description\":\"Show status\",\"comm",
+                "and\":\"git st",
+                "atus\"}",
+            ],
+            vec![
+                command("", "", CommandAction::Run),
+                command("", "", CommandAction::Run),
+                command("git st", "", CommandAction::Run),
+                command("git status", "Show status", CommandAction::Run),
+            ],
+        ),
         (
             "Read",
             vec!["", "{\"file_path\":\"src/li", "b.rs\"}"],

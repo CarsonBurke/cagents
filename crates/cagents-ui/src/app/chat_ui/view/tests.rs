@@ -18911,19 +18911,19 @@ fn flat_single_step_with_thought_carries_open_state_when_second_step_arrives() {
     assert!(runtime.item_expanded("c1"));
 }
 
-/// A command that starts by looking stays with the edit before it until it
-/// has finished, and only then stands beneath the edit's card. What the
-/// reader opened goes with it.
+/// A command Claude is still writing after an edit has no row until its
+/// place is known. The closing line says work is under way meanwhile, and
+/// leaves that to the row once there is one.
 #[test]
-fn a_command_that_leaves_for_beneath_an_edit_stays_open() {
-    let at = |id: &str, content, started_at: u64| chat::Item {
+fn the_closing_line_spins_for_a_command_with_no_row_yet() {
+    let item = |id: &str, content| chat::Item {
         id: id.into(),
         role: chat::Role::Assistant,
         content,
-        started_at: Some(started_at),
-        at: Some(started_at + 500),
+        started_at: None,
+        at: None,
     };
-    let edit = at(
+    let edit = item(
         "e1",
         ItemContent::Changes {
             changes: vec![chat::FileChange {
@@ -18935,46 +18935,39 @@ fn a_command_that_leaves_for_beneath_an_edit_stays_open() {
             }],
             status: chat::ToolStatus::Succeeded,
         },
-        1_000,
     );
-    let command = |status| {
-        at(
+    let (mut runtime, handle) = frame_cost::live_runtime(&[edit]);
+    for (written, groups) in [("", 1), ("cd src && car", 1), ("cd src && cargo t", 2)] {
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        snapshot.busy = true;
+        snapshot.items.truncate(1);
+        snapshot.items.push(Arc::new(item(
             "c1",
             ItemContent::Command {
                 label: String::new(),
-                command: "cat src/a.rs && cargo test".into(),
+                command: written.into(),
                 working_directory: "/project".into(),
                 action: chat::CommandAction::Run,
-                status,
+                status: chat::ToolStatus::Running,
                 exit_code: None,
                 duration_ms: None,
-                output: "running 1 test".into(),
+                output: String::new(),
             },
-            2_000,
-        )
-    };
-    let (runtime, handle) = frame_cost::live_runtime(&[edit, command(chat::ToolStatus::Running)]);
-    let target = runtime.target;
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    app.cards
-        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
-    assert_eq!(app.chat_runtime(target).unwrap().turns.len(), 1);
-    drop(app.handle_chat_ui(Action::Toggle(target, "c1".into())));
-
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.items[1] = Arc::new(command(chat::ToolStatus::Failed));
-    handle.publish_delta_snapshot_for_test(snapshot);
-    let runtime = app.chat_runtime_mut(target).unwrap();
-    runtime.refresh();
-    preparation::drain_fixture(runtime);
-    assert_eq!(runtime.turns.len(), 2);
-    assert_eq!(runtime.turns[1].key, "c1");
-    assert!(runtime.item_expanded("c1"));
-    assert!(
-        runtime.group_open(&runtime.turns[1]),
-        "a step joining it opens the strip they share over the open row"
-    );
+        )));
+        handle.publish_delta_snapshot_for_test(snapshot);
+        runtime.refresh();
+        preparation::drain_fixture(&mut runtime);
+        assert_eq!(runtime.turns.len(), groups, "{written}");
+        assert_eq!(runtime.work_shown(None), groups == 2, "{written}");
+        let (glyph, label) = runtime
+            .timeline_activity(false, None)
+            .expect("the agent is working");
+        let spins = runtime
+            .closing_line(glyph, label, false, None)
+            .is_some_and(|(lead, _)| lead == TurnStateGlyph::Spinner);
+        assert_eq!(spins, groups == 1, "{written}");
+    }
 }
 
 #[test]

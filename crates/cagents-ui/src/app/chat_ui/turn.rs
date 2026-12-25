@@ -101,6 +101,10 @@ pub(super) struct Turn {
     /// nothing said between them: a command ran after that group's edits,
     /// so it stands beneath their cards.
     continues: bool,
+    /// Whether the agent is writing a command after this group's edits, and
+    /// what is written does not yet say whether its row belongs with them or
+    /// beneath their cards. It has no row until that is known.
+    pub(super) writing: bool,
     /// A failure anywhere in the group, or its last resolved state otherwise.
     /// Collapsing the group must not hide a failed step behind later success.
     pub(super) outcome: Option<ToolStatus>,
@@ -279,6 +283,7 @@ impl Turn {
             live: false,
             handed_back: false,
             continues: false,
+            writing: false,
             outcome: None,
             failed: 0,
             denied: 0,
@@ -697,18 +702,18 @@ pub(super) fn is_carded_edit(item: &Item) -> bool {
     )
 }
 
-/// Whether `item` changes files, so that a card shows it once it succeeds:
-/// an edit, or one that failed, which Claude's adapter turns back into the
-/// tool call it was. A plan's draft has no card; see [`is_carded_edit`].
+/// Whether `item` changes files, so that a card may show it once it
+/// succeeds. Claude's adapter turns an edit that failed back into the tool
+/// call it was, and Oh My Pi's edits are their tool calls until they end. A
+/// plan's draft has no card; see [`is_carded_edit`].
 fn edits_files(item: &Item) -> bool {
     match &item.content {
         ItemContent::Changes { changes, .. } => !changes
             .iter()
             .all(|change| chat::plan::is_draft(&change.path)),
-        ItemContent::Tool { name, status, .. } => {
-            matches!(name.as_str(), "Edit" | "MultiEdit" | "Write")
-                && !matches!(status, ToolStatus::Running | ToolStatus::Succeeded)
-        }
+        ItemContent::Tool { name, .. } => ["edit", "multiedit", "write"]
+            .iter()
+            .any(|edit| name.eq_ignore_ascii_case(edit)),
         _ => false,
     }
 }
@@ -717,45 +722,55 @@ fn edits_files(item: &Item) -> bool {
 ///
 /// It does so while the edit is still under way, as when the agent asked
 /// for both at once, so that the edit succeeding does not move it. An edit
-/// that failed has no card and does not part the work, unless the command
-/// was already there beneath it: it then stays where the reader saw it.
+/// that ended without a card does not part the work, unless the command was
+/// already there beneath it: it then stays where the reader saw it.
 fn stands_beneath(edit: &Item, command: &Item) -> bool {
     edits_files(edit)
-        && match edit.content.status() {
-            Some(ToolStatus::Succeeded | ToolStatus::Running) => true,
-            _ => edit
+        && (is_carded_edit(edit)
+            || edit.content.status() == Some(ToolStatus::Running)
+            || edit
                 .at
                 .zip(command.started_at)
-                .is_some_and(|(ended, listed)| listed < ended),
-        }
+                .is_some_and(|(ended, listed)| listed < ended))
 }
 
-/// Whether `item` is a command that did more than read, search or list,
-/// such as a test.
-///
-/// A command is told a few characters at a time while the agent writes it,
-/// and what it does reads differently as it grows. So one that starts as
-/// looking does is taken to look until it has finished: its row moves once
-/// at most after its first words, rather than with every other word.
-fn runs_something<'c>(item: &Item, presented: &impl Presented<'c>) -> bool {
+/// Whether the shell command `item` does more than read, search or list, as
+/// a test does. `None` while that is not known: the agent is still writing
+/// it, as it may be when `newest`, and what it wrote so far may yet become
+/// either.
+fn runs_something<'c>(item: &Item, newest: bool, presented: &impl Presented<'c>) -> Option<bool> {
     let ItemContent::Command {
-        action: chat::CommandAction::Run,
         command,
-        status,
+        label,
+        output,
+        status: ToolStatus::Running,
         ..
     } = &item.content
     else {
-        return false;
+        return Some(reads_as_run(item, presented));
     };
-    if !command_reading::starts_by_looking(command) {
-        return true;
+    // Claude's description of a command follows it, so a command with one,
+    // or with output, is whole.
+    let whole = !newest
+        || !presented.working()
+        || !label.is_empty()
+        || !output.is_empty()
+        || !(command.trim().is_empty() || presented.commands_arrive_in_parts());
+    if whole {
+        Some(reads_as_run(item, presented))
+    } else {
+        command_reading::surely_runs(command).then_some(true)
     }
-    if *status == ToolStatus::Running {
-        return false;
-    }
-    match presented.reading(item) {
-        Some(reading) => reading.kind == Kind::Run,
-        None => command_reading::read(command).kind == Kind::Run,
+}
+
+/// Whether the whole shell command `item` reads as one that ran something.
+fn reads_as_run<'c>(item: &Item, presented: &impl Presented<'c>) -> bool {
+    match (&item.content, presented.reading(item)) {
+        (_, Some(reading)) => reading.kind == Kind::Run,
+        (ItemContent::Command { command, .. }, None) => {
+            command_reading::read(command).kind == Kind::Run
+        }
+        _ => false,
     }
 }
 
@@ -908,7 +923,9 @@ enum Open {
 /// So does a command that runs something after an edit: a group's edits are
 /// drawn as cards beneath its other steps, and a test in that group would
 /// read as having run before the edit it tested. Reads, searches and more
-/// edits stay in the edit's group, so ordinary editing is not cut up.
+/// edits stay in the edit's group, so ordinary editing is not cut up. While
+/// the agent writes a command that could yet be either, it is left out, so
+/// that its row is first drawn where it stays.
 ///
 /// The item that closes a group is the last item *in* that group rather than
 /// the first item of the next one, because that is the order the view draws:
@@ -1056,6 +1073,41 @@ pub(super) fn group<'c, T: Borrow<Item>>(
             worked_on = true;
             continue;
         }
+        let asked = asked_after.contains(item.id.as_str());
+        // Whether this is a command that goes beneath the edits before it.
+        let after_edit = state == Open::Taking
+            && edited.is_some_and(|at| at + 1 == turns.len())
+            && matches!(
+                item.content,
+                ItemContent::Command {
+                    action: chat::CommandAction::Run,
+                    ..
+                }
+            )
+            && !coordinated(item).is_some_and(Coordinated::is_card)
+            && turns.last().is_some_and(|turn| {
+                !said(turn, items)
+                    && turn
+                        .steps
+                        .iter()
+                        .any(|step| stands_beneath(items[step.index].borrow(), item))
+            });
+        let follows_edit = if after_edit {
+            // The reader is asked about a command only once it is whole.
+            let newest = index + 1 == items.len() && !asked;
+            match runs_something(item, newest, &presented) {
+                Some(runs) => runs,
+                // The newest item, so nothing after it is left out too.
+                None => {
+                    if let Some(turn) = turns.last_mut() {
+                        turn.writing = true;
+                    }
+                    break;
+                }
+            }
+        } else {
+            false
+        };
         thinking_in = None;
         if !renders(&item.content) {
             if matches!(item.content, ItemContent::Text { thinking: true, .. }) {
@@ -1094,7 +1146,7 @@ pub(super) fn group<'c, T: Borrow<Item>>(
             // A question asked after it still ends the group, though the
             // item draws nothing, and ends the thinking listed in it: the
             // reader's answer was not.
-            if asked_after.contains(item.id.as_str()) {
+            if asked {
                 state = Open::Closed;
                 if let Some(Thinking {
                     lies: Lies::Among(at),
@@ -1112,7 +1164,6 @@ pub(super) fn group<'c, T: Borrow<Item>>(
             }
             continue;
         }
-        let asked = asked_after.contains(item.id.as_str());
         // Thinking among a group's steps lies where it fell, whatever group
         // this item goes on to join.
         let ahead = thinking.take().and_then(|run| match run.lies {
@@ -1231,16 +1282,6 @@ pub(super) fn group<'c, T: Borrow<Item>>(
         // one per thought.
         let resumes_tools =
             slot == Slot::Step && turns.last().is_some_and(|turn| said(turn, items));
-        let follows_edit = slot == Slot::Step
-            && state == Open::Taking
-            && !resumes_tools
-            && edited.is_some_and(|at| at + 1 == turns.len())
-            && runs_something(item, &presented)
-            && turns.last().is_some_and(|turn| {
-                turn.steps
-                    .iter()
-                    .any(|step| stands_beneath(items[step.index].borrow(), item))
-            });
         if follows_edit && let Some(turn) = turns.last_mut() {
             let opened = turn.continued_by(items, index);
             turns.push(opened);
@@ -1837,6 +1878,11 @@ pub(super) trait Presented<'c> {
     /// Whether the agent is still at work on the newest of these items, so a
     /// thought with nothing to read at the end is thinking still going on.
     fn working(&self) -> bool {
+        false
+    }
+    /// Whether a command is listed as soon as the agent begins to write it,
+    /// and grows as it does, rather than only once it is whole.
+    fn commands_arrive_in_parts(&self) -> bool {
         false
     }
     /// Whether the exchange whose fold is stored under `key` was already

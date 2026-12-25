@@ -318,6 +318,15 @@ fn streamed(item: &Item, input: &StreamedInput, cwd: &Path) -> Item {
         ToolProjection::Raw => return item.clone(),
     };
     let content = match tool_content(name, input.value(), cwd) {
+        // A shell command is described only once it is whole, whichever
+        // Claude wrote first: the transcript takes one with a description
+        // to be all of the command.
+        ItemContent::Command { command, .. } if input.is_writing("command") => command_content(
+            String::new(),
+            command,
+            cwd.to_string_lossy().into_owned(),
+            action,
+        ),
         content @ ItemContent::Command { .. } => content,
         _ => command_content(
             String::new(),

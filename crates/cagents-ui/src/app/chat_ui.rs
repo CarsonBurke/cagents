@@ -2395,6 +2395,9 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
     fn working(&self) -> bool {
         self.working
     }
+    fn commands_arrive_in_parts(&self) -> bool {
+        self.provider == Provider::Claude
+    }
     fn settled(&self, key: &str) -> bool {
         self.settled_folds.contains(key)
     }

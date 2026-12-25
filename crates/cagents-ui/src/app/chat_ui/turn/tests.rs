@@ -2835,28 +2835,121 @@ fn looking_and_more_edits_stay_with_an_edit() {
     assert_eq!(grouped(&items), [("u1".to_owned(), vec![1, 2, 3, 4, 5, 6])]);
 }
 
-/// Claude's commands arrive a few characters at a time.
+/// A conversation with Claude, at work, whose commands arrive a few
+/// characters at a time.
+struct Writing;
+
+impl<'c> Presented<'c> for Writing {
+    fn coordinated(&self, _item: &Item) -> Option<&'c Coordinated> {
+        None
+    }
+    fn working(&self) -> bool {
+        true
+    }
+    fn commands_arrive_in_parts(&self) -> bool {
+        true
+    }
+}
+
+/// The group that draws `item`, a command after an edit: 0 is the edit's
+/// own, 1 the one beneath its card, and `None` where it has no row yet.
+fn place<'c>(item: Item, presented: impl Presented<'c>) -> Option<usize> {
+    let items = [
+        text("u1", Role::User, Phase::Final, false),
+        edited("e1", ToolStatus::Succeeded),
+        item,
+    ];
+    let turns = group(&items, &unasked(), presented);
+    let place = turns.iter().position(|turn| steps(turn).contains(&2));
+    let last = turns.last().expect("a group");
+    assert_eq!(last.writing, place.is_none(), "{turns:#?}");
+    assert!(last.live, "the agent is at work there");
+    place
+}
+
+/// Claude's commands arrive a few characters at a time, then a description.
+/// A row is drawn once where it belongs is known, and stays there.
 #[test]
-fn a_command_being_written_does_not_jump_about() {
-    let groups = |line: &str, status| {
-        grouped(&[
-            text("u1", Role::User, Phase::Final, false),
-            edited("e1", ToolStatus::Succeeded),
-            shell("c1", line, status),
-        ])
-        .len()
-    };
-    for line in ["", "car", "cargo test", "cargo test 'a", "cargo test 'a'"] {
-        assert_eq!(groups(line, ToolStatus::Running), 2, "{line}");
+fn a_command_being_written_is_drawn_once_where_it_stays() {
+    for (line, drawn_from, stays) in [
+        // A read, once Claude starts to describe it.
+        ("cd /project && sed -n 1,80p src/a.rs", None, 0),
+        ("echo '--- a; b'; cat a.rs 2>&1 | wc -l", None, 0),
+        // A test, once its program is known.
+        ("cargo test 'a b'", Some("cargo "), 1),
+        (
+            "cd /project && cargo test",
+            Some("cd /project && cargo "),
+            1,
+        ),
+        // One that only starts by looking.
+        (
+            "echo '== tests'; cargo test",
+            Some("echo '== tests'; cargo "),
+            1,
+        ),
+        ("cat a.rs && cargo test", Some("cat a.rs && cargo "), 1),
+        (
+            "cat > t.py <<'EOF'\nprint(1)\nEOF\npython t.py",
+            Some("cat > t.py <<'EOF'\n"),
+            1,
+        ),
+        // One whose program ends with the line.
+        ("make", None, 1),
+    ] {
+        for end in 0..=line.len() {
+            let written = &line[..end];
+            let drawn = drawn_from.is_some_and(|from: &str| written.starts_with(from));
+            assert_eq!(
+                place(shell("c1", written, ToolStatus::Running), Writing),
+                drawn.then_some(stays),
+                "{written}"
+            );
+        }
+        for described in ["R", "Run it"] {
+            let whole = launched("c1", line, described, ToolStatus::Running);
+            assert_eq!(place(whole, Writing), Some(stays), "{line}");
+        }
+        for status in [ToolStatus::Succeeded, ToolStatus::Failed] {
+            assert_eq!(
+                place(shell("c1", line, status), Writing),
+                Some(stays),
+                "{line}"
+            );
+        }
     }
-    // One that starts by looking stays with the edit until it has finished
-    // and what it did is known.
-    let line = "cat 'a.rs' && cargo test 'a'";
-    for end in "cat".len()..=line.len() {
-        assert_eq!(groups(&line[..end], ToolStatus::Running), 1, "{end}");
+}
+
+/// Claude need not describe a command. Its output, or a question about it,
+/// says it is whole as well.
+#[test]
+fn output_or_a_question_shows_a_command_is_whole() {
+    let mut read = shell("c1", "cat a.rs", ToolStatus::Running);
+    assert_eq!(place(read.clone(), Writing), None);
+    let items = [
+        text("u1", Role::User, Phase::Final, false),
+        edited("e1", ToolStatus::Succeeded),
+        read.clone(),
+    ];
+    let turns = group(&items, &HashSet::from(["c1".to_owned()]), Writing);
+    assert_eq!(steps(&turns[0]), [1, 2]);
+    if let ItemContent::Command { output, .. } = &mut read.content {
+        *output = "fn a() {}".into();
     }
-    assert_eq!(groups(line, ToolStatus::Failed), 2);
-    assert_eq!(groups("cat 'a.rs'", ToolStatus::Succeeded), 1);
+    assert_eq!(place(read, Writing), Some(0));
+}
+
+/// Other agents send a command whole, so it is placed as it arrives.
+#[test]
+fn a_command_sent_whole_is_placed_at_once() {
+    for (line, stays) in [
+        ("sed -n 1,80p a.rs", 0),
+        ("cat a.rs && cargo test", 1),
+        ("echo '== tests'; cargo test", 1),
+    ] {
+        let sent = shell("c1", line, ToolStatus::Running);
+        assert_eq!(place(sent, Working), Some(stays), "{line}");
+    }
 }
 
 /// An agent can ask for an edit and a command at once. How the edit then
@@ -2871,30 +2964,37 @@ fn an_edit_ending_leaves_the_command_beneath_it_in_place() {
         ])
     };
     let apart = [("u1".to_owned(), vec![1]), ("c1".to_owned(), vec![2])];
-    // What Claude's adapter makes of an edit that failed.
-    let failed = || Item {
+    let call = |name: &str, status| Item {
         content: ItemContent::Tool {
-            name: "Edit".into(),
+            name: name.into(),
             input: "{}".into(),
-            output: "String to replace not found".into(),
-            status: ToolStatus::Failed,
+            output: String::new(),
+            status,
         },
-        ..edited("e1", ToolStatus::Failed)
+        ..edited("e1", status)
     };
+    // What Claude's adapter makes of an edit that failed.
+    let failed = || call("Edit", ToolStatus::Failed);
     for edit in [
         edited("e1", ToolStatus::Running),
         edited("e1", ToolStatus::Succeeded),
         edited("e1", ToolStatus::Failed),
         edited("e1", ToolStatus::Denied),
         failed(),
+        // Oh My Pi's is a call of its tool until it ends, and stays one if
+        // it changed nothing.
+        call("edit", ToolStatus::Running),
+        call("edit", ToolStatus::Succeeded),
     ] {
         assert_eq!(groups(timed(edit.clone(), 1_000, 3_000)), apart, "{edit:?}");
     }
-    // One that had failed by then has no card for the command to follow.
-    assert_eq!(
-        groups(timed(failed(), 1_000, 1_500)),
-        [("u1".to_owned(), vec![1, 2])]
-    );
+    // One that had ended by then has no card for the command to follow.
+    for edit in [failed(), call("edit", ToolStatus::Succeeded)] {
+        assert_eq!(
+            groups(timed(edit, 1_000, 1_500)),
+            [("u1".to_owned(), vec![1, 2])]
+        );
+    }
 }
 
 #[test]
