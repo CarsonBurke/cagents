@@ -34,6 +34,8 @@ pub(super) struct Server {
     pub(super) socket_identity: (u64, u64),
     pub(super) _directory: Option<Arc<File>>,
     pub(super) closed_snapshot: Option<Arc<Snapshot>>,
+    /// The newest messages, published beside it where it ends before them.
+    pub(super) closed_newest: Option<Arc<final_snapshot::Newest>>,
     pub(super) published_exit_queue: Option<[u8; 32]>,
     pub(super) session_stopping: bool,
     // A successful ownership handoff fences authorizing commands from the old
@@ -281,6 +283,7 @@ impl Server {
                 socket_identity,
                 _directory: directory,
                 closed_snapshot: None,
+                closed_newest: None,
                 retirement_published: false,
                 published_exit_queue: None,
                 session_stopping: false,
@@ -299,11 +302,7 @@ impl Server {
         }
         registered
     }
-    pub(super) fn presentation_response(
-        &mut self,
-        id: crate::model::TerminalId,
-        after: Option<u64>,
-    ) -> Result<Option<crate::terminal_ipc::ServerResponse>, String> {
+    fn check_presentable(&self, id: crate::model::TerminalId) -> Result<(), String> {
         if id != self.source.id {
             return Err("Retained presentation names another chat".into());
         }
@@ -318,6 +317,27 @@ impl Server {
         {
             return Err(loss.reason);
         }
+        Ok(())
+    }
+    /// What `ask` wants to be shown. Unlike a presentation of the shared
+    /// window, it is not kept for other readers.
+    pub(super) fn own_window(
+        &mut self,
+        ask: &chat::own_window::Ask,
+    ) -> Result<(chat::own_window::Scope, crate::terminal_ipc::ServerResponse), String> {
+        self.check_presentable(ask.chat)?;
+        let (scope, response) = self.actor.own_window(ask)?;
+        if let Some(snapshot) = presentation_metadata(&response) {
+            self.remember_publication(snapshot.session_id.as_deref(), &snapshot.native_continuity)?;
+        }
+        Ok((scope, response))
+    }
+    pub(super) fn presentation_response(
+        &mut self,
+        id: crate::model::TerminalId,
+        after: Option<u64>,
+    ) -> Result<Option<crate::terminal_ipc::ServerResponse>, String> {
+        self.check_presentable(id)?;
         let reset = self.actor.0.cache_reader.epoch();
         let response = self.actor.presentation(id, after);
         if let Some(snapshot) = response.as_ref().and_then(presentation_metadata) {
@@ -794,7 +814,7 @@ impl Server {
                     .transpose()?;
                 value!(digest)
             }
-            "presentation_codec" => {
+            "presentation_codec" | "own_window_codec" => {
                 let (version,) = decode!((u16,));
                 value!(version == crate::terminal_ipc::PROTOCOL_VERSION)
             }
@@ -1162,31 +1182,29 @@ impl Server {
                 let (after,) = decode!((Option<u64>,));
                 let reset = self.actor.0.cache_reader.epoch();
                 let mut snapshot = self.actor.snapshot(after);
-                if let Some(snapshot) = &mut snapshot
-                    && let Some(loss) = self
-                        .journal
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .continuity_loss()?
-                {
-                    snapshot.error = Some(loss.reason.clone());
-                    snapshot.ready = false;
-                }
-                if let Some(snapshot) = &snapshot {
-                    self.remember_publication(
-                        snapshot.session_id.as_deref(),
-                        &snapshot.native_continuity,
-                    )?;
+                if let Some(snapshot) = &mut snapshot {
+                    self.prepare_snapshot(snapshot)?;
                 }
                 if let (Some(reads), Some(snapshot)) = (&self.reads, &snapshot) {
                     reads.cache_serial_snapshot(snapshot.clone(), reset);
                 }
                 value!(snapshot)
             }
+            // Not kept for other readers, as a snapshot is: they are shown
+            // the window they share.
+            "newest" => {
+                let mut snapshot = self.actor.newest()?;
+                self.prepare_snapshot(&mut snapshot)?;
+                value!(snapshot)
+            }
             "presentation" => {
                 let (id, after) = decode!((crate::model::TerminalId, Option<u64>));
                 let response = self.presentation_response(id, after)?;
                 value!(response)
+            }
+            "own_window" => {
+                let (ask,) = decode!((chat::own_window::Ask,));
+                value!(self.own_window(&ask)?)
             }
             "text_copy" => {
                 let (source, offset) = decode!((chat::TextCopySource, u64));
@@ -1573,6 +1591,22 @@ impl Server {
         reap_orphans(self.detached, self.actor.detached_cleanup_proved())
     }
 
+    /// Makes a snapshot of the actor ready to leave this helper: it says that
+    /// continuity was lost, and the alias it names is committed first.
+    fn prepare_snapshot(&self, snapshot: &mut Snapshot) -> Result<(), String> {
+        let loss = self
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .continuity_loss()?;
+        if let Some(loss) = loss {
+            snapshot.error = Some(loss.reason);
+            snapshot.ready = false;
+        }
+        self.remember_publication(snapshot.session_id.as_deref(), &snapshot.native_continuity)?;
+        Ok(())
+    }
+
     pub(super) fn publish_exit_queue(
         &mut self,
         queue: &[chat::QueuedMessage],
@@ -1585,24 +1619,43 @@ impl Server {
         Ok(digest)
     }
 
+    /// What the closed actor leaves: the window its readers share, and the
+    /// newest messages where that ends before them.
+    pub(super) fn final_windows(
+        &self,
+    ) -> Result<(Snapshot, Option<final_snapshot::Newest>), String> {
+        if let Some(snapshot) = &self.closed_snapshot {
+            return Ok((
+                snapshot.as_ref().clone(),
+                self.closed_newest.as_deref().cloned(),
+            ));
+        }
+        let mut snapshot = self
+            .actor
+            .snapshot(None)
+            .ok_or("The actor has no final publication")?;
+        if let Some(loss) = self
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .continuity_loss()?
+        {
+            snapshot.error = Some(loss.reason.clone());
+        }
+        let newest = snapshot
+            .has_later
+            .then(|| self.actor.newest())
+            .transpose()
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not read the newest messages of a chat that ended");
+                None
+            })
+            .map(final_snapshot::Newest::of);
+        Ok((snapshot, newest))
+    }
+
     pub(super) fn publish_close(&mut self) -> Result<ClosePublication, String> {
-        let snapshot = if let Some(snapshot) = &self.closed_snapshot {
-            snapshot.as_ref().clone()
-        } else {
-            let mut snapshot = self
-                .actor
-                .snapshot(None)
-                .ok_or("The actor has no final publication")?;
-            if let Some(loss) = self
-                .journal
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .continuity_loss()?
-            {
-                snapshot.error = Some(loss.reason.clone());
-            }
-            snapshot
-        };
+        let (snapshot, newest) = self.final_windows()?;
         self.remember_publication(snapshot.session_id.as_deref(), &snapshot.native_continuity)?;
         // A closing actor may be adopted by a new authenticated daemon before
         // its last semantic ACK. Refresh receipt authority without changing
@@ -1614,7 +1667,7 @@ impl Server {
         {
             self.publish_exit_queue(recovery)?;
         }
-        final_snapshot::save(
+        let newest = final_snapshot::save(
             self.installed,
             &self.identity,
             &self.proof,
@@ -1624,6 +1677,7 @@ impl Server {
             self.actor.launch_account_scope(),
             self.actor.confirmed_session_id().as_deref(),
             &snapshot,
+            newest,
             self.published_exit_queue,
             recovery.as_deref() == Some(snapshot.queued_messages.as_slice()),
             self.actor.stopped_claude_settings(),
@@ -1631,8 +1685,10 @@ impl Server {
             self.actor.detached_cleanup_proved(),
         )?;
         self.closed_snapshot = Some(Arc::new(snapshot.clone()));
+        self.closed_newest = newest.clone().map(Arc::new);
         Ok(ClosePublication {
             snapshot,
+            newest,
             resident: self.resident()?,
             #[cfg(target_os = "macos")]
             detached_cleanup_proved: self.actor.detached_cleanup_proved(),
@@ -1737,6 +1793,12 @@ impl Server {
                 if request.method == "presentation_binary" {
                     let response = self.binary_presentation(request).map(Box::new);
                     reply.send(connections::Answer::Binary(response));
+                    orphans.run();
+                    continue;
+                }
+                if request.method == "own_window_binary" {
+                    let response = self.binary_own_window(request).map(Box::new);
+                    reply.send(connections::Answer::OwnWindow(response));
                     orphans.run();
                     continue;
                 }

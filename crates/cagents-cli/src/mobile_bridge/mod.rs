@@ -30,6 +30,7 @@ mod files;
 mod history;
 mod merge;
 mod overview;
+mod own_window;
 mod partials;
 mod pictures;
 mod presence;
@@ -864,6 +865,8 @@ struct Bridge {
     notifications: Option<overview::Watch>,
     board: Option<overview::Watch>,
     conversations: Conversations,
+    /// Where the phone is in those it followed last.
+    places: own_window::Places,
     next_watch: u64,
     upload_slot: Arc<()>,
     /// The files staged for a message.
@@ -957,6 +960,7 @@ impl Bridge {
             notifications: None,
             board: None,
             conversations: Arc::default(),
+            places: own_window::Places::default(),
             next_watch: 0,
             upload_slot: Arc::new(()),
             files: files::Files::default(),
@@ -1166,9 +1170,9 @@ impl Bridge {
                     .map_err(daemon_lost)?;
                 Ok(Answered::Now)
             }
-            api::Call::WatchConversation { session } => {
+            api::Call::WatchConversation { session, returning } => {
                 let session = parse_session(&session)?;
-                self.watch_conversation(id, session)?;
+                self.watch_conversation(id, session, returning)?;
                 Ok(Answered::Later)
             }
             api::Call::UnwatchConversation { session } => {
@@ -1216,6 +1220,13 @@ impl Bridge {
             api::Call::LoadEarlier { session } => {
                 self.command(id, &session, chat::Command::LoadEarlier)
             }
+            api::Call::ShowLatest { session, following } => self.to_conversation(
+                &session,
+                conversation::Command::Latest {
+                    id,
+                    following: following.unwrap_or(false),
+                },
+            ),
             api::Call::ReadOutput {
                 session,
                 item,
@@ -1447,7 +1458,12 @@ impl Bridge {
         }
     }
 
-    fn watch_conversation(&mut self, id: u64, session: TerminalId) -> Result<(), Failure> {
+    fn watch_conversation(
+        &mut self,
+        id: u64,
+        session: TerminalId,
+        returning: Option<bool>,
+    ) -> Result<(), Failure> {
         self.next_watch += 1;
         let generation = self.next_watch;
         // A second watch of the same conversation starts it over. The first
@@ -1464,6 +1480,10 @@ impl Bridge {
             self.control.proof().clone(),
             self.outbox.clone(),
             self.detail.clone(),
+            conversation::Start {
+                place: self.places.of(session),
+                returning,
+            },
             move |chat_id, unfollowable| {
                 // Forget the watch, unless the phone has already replaced or
                 // stopped it. Telling the phone under the same lock keeps the

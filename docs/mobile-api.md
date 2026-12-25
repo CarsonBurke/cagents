@@ -386,14 +386,15 @@ Detail requests return one page in the request's `ok` reply.
 | `notifications.watch` | | Sends `notifications` now and whenever they change. |
 | `notifications.unwatch` | | Stops those events. |
 | `notification.acknowledge` | `id` | Dismisses a notification everywhere. |
-| `conversation.watch` | `session` | Sends a reset `conversation`, then its changes. Watching again restarts it. |
+| `conversation.watch` | `session`, `returning` | Sends a reset `conversation`, then its changes. Watching again restarts it. `returning` says that the person comes back to the conversation they had open. See [Earlier and newer messages](#earlier-and-newer-messages). |
 | `conversation.unwatch` | `session` | Stops following it. |
 | `terminal.watch` | `session` | Follows a listed terminal agent's live screen. Starting a watch replaces the previous terminal watch on this connection. |
 | `terminal.unwatch` | `session` | Stops following that terminal if it is the current watch. |
 | `terminal.history` | `session`, `above` | Reads the watched terminal's newest rows or, with `above`, those above a page read before. See [What is above the screen](#what-is-above-the-screen). |
 | `conversation.read_checkpoint` | `session` | Captures attention for the current watch and sends a fresh `conversation` reset with its checkpoint. Commands on the watch can continue. |
 | `conversation.read` | `session`, `checkpoint` | Acknowledges attention after the phone displays the conversation. The checkpoint comes from its reset or a refresh on that watch. Older presentations and background watches leave attention unread. |
-| `conversation.load_earlier` | `session` | Extends the window to older items. |
+| `conversation.load_earlier` | `session` | Extends the window to older items, when `has_earlier` is set. Fails when the computer can't read them. See [Earlier and newer messages](#earlier-and-newer-messages). |
+| `conversation.latest` | `session`, `following` | Shows the newest items again, when `has_later` is set. See [Earlier and newer messages](#earlier-and-newer-messages). |
 | `conversation.send` | `session`, `text`, `mode` | Sends a message. `mode` is `send` (default), `steer` (into the running turn) or `queue` (after it). |
 | `conversation.output` | `session`, `item`, `cursor` | Reads saved command or tool output. |
 | `conversation.diff` | `session`, `item`, `path`, `cursor` | Reads the conversation's saved patches for a file listed in that edit item. |
@@ -440,8 +441,9 @@ Detail requests return one page in the request's `ok` reply.
 | `limit.read` | `session` | Answers with `limit`: how a conversation that ran out of usage goes on. Without it, the conversation doesn't wait for usage. |
 | `limit.change` | `session`, `change` | Has it go on now (`start`), stay stopped (`stop`) or go on by itself again (`again`), and answers with its `limit` as it then is. |
 
-The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops, and
-the composing ops after `interrupt`, need the conversation to be watched.
+The `conversation.load_earlier`, `latest`, `send`, `interrupt` and `answer`
+ops, and the composing ops after `interrupt`, need the conversation to be
+watched.
 Several conversations can be watched at once.
 A watched conversation counts as being looked at, so the computer keeps its
 history current; unwatch it when the app goes to the background.
@@ -778,6 +780,38 @@ was clipped. File changes carry paths and line counts. A changed file's
 `path`, and a renamed one's `from`, are relative to the conversation's
 directory where they lie in it, without `.` or repeated separators, so one
 file is always named the same way; a path outside it is sent as written.
+
+#### Earlier and newer messages
+
+A watch starts with a conversation's newest items, whatever the computer's own
+windows show. While `state` has `has_earlier`, `conversation.load_earlier` adds
+older ones, and what was loaded stays. It is answered once they are there, or
+with an error when they can't be read or take longer than 30 seconds. Those
+that come after that still show. `loading_earlier` is set meanwhile.
+
+The window holds about a thousand items. Once it is full, newer items are left
+out: loading earlier ones moves it back, and items that arrive don't push out
+the first ones it shows. `state` then has `has_later`, and the last item in
+`order` is a `system` text item with the ID `cagents:newer-messages` that says
+so. A client can show a button there instead. `conversation.latest` goes back to
+the newest items, and so does sending a message while `has_later` is set.
+
+A message sent from a full window, or its answer, can be what is left out. A
+client whose person is at the end when `has_later` appears, as after sending,
+asks for the newest items itself, with `following` set to true. That is answered
+`ok` and changes nothing where others read the same window or the conversation
+ended.
+
+The computer keeps the loaded items of the last few conversations a connection
+watched. A client that watches one again passes `returning`: true when the
+person comes back to a conversation they had open, such as from the background,
+which goes on where it was; false when they open it, which starts at the
+newest items. A new connection starts at the newest items either way.
+
+A conversation that ended, or whose idle provider the computer stopped, keeps
+the items that were loaded. One whose provider process an older cagents started
+has a single window that all its readers share, so loading earlier items or the
+newest ones moves it for all of them.
 
 #### Steps as the desktop names them
 

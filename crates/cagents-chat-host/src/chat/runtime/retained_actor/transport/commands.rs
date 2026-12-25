@@ -966,21 +966,26 @@ impl RemoteActor {
             None => self.call("snapshot", json!([after])).ok().flatten(),
         };
         if let Some(snapshot) = snapshot.as_mut() {
-            self.0
-                .presented_generation
-                .fetch_max(snapshot.generation, Ordering::AcqRel);
-            if snapshot.exited && !snapshot.provider_parked {
-                let state = self.state();
-                snapshot.provider_parked = state.completed && state.provider_parked;
-            }
-            if let Some(frames) = self.0.frames.get() {
-                frames.recognize_snapshot(snapshot);
-            }
-            if self.shows_internal_prompts_as_users() {
-                crate::agent_execution::mailbox::recognize_internal_prompts(snapshot);
-            }
+            self.received(snapshot);
         }
         snapshot
+    }
+    /// Notes a snapshot the helper gave, and shows the prompts in it that
+    /// cagents or another agent sent as what they are.
+    pub(super) fn received(&self, snapshot: &mut Snapshot) {
+        self.0
+            .presented_generation
+            .fetch_max(snapshot.generation, Ordering::AcqRel);
+        if snapshot.exited && !snapshot.provider_parked {
+            let state = self.state();
+            snapshot.provider_parked = state.completed && state.provider_parked;
+        }
+        if let Some(frames) = self.0.frames.get() {
+            frames.recognize_snapshot(snapshot);
+        }
+        if self.shows_internal_prompts_as_users() {
+            crate::agent_execution::mailbox::recognize_internal_prompts(snapshot);
+        }
     }
     /// The newest generation this daemon has seen, in the published state or
     /// in a snapshot. Text streamed to a chat nobody watches moves the
@@ -1252,12 +1257,15 @@ impl RemoteActor {
         result: Result<ClosePublication, String>,
         require_exact: bool,
     ) -> Result<(), String> {
-        let (snapshot, resident) = match result {
+        let ((snapshot, newest), resident) = match result {
             #[cfg(target_os = "macos")]
             Ok(publication) if require_exact && !publication.detached_cleanup_proved => {
                 return Err("Retained actor did not prove detached provider cleanup".into());
             }
-            Ok(publication) => (publication.snapshot, Some(publication.resident)),
+            Ok(publication) => (
+                (publication.snapshot, publication.newest),
+                Some(publication.resident),
+            ),
             Err(error) => {
                 if !final_snapshot::close_proved_with_scope(
                     &self.0.identity,
@@ -1273,7 +1281,7 @@ impl RemoteActor {
         };
         // Publish the final cursors and stop fence atomically with respect to
         // observer/refresh notifications; no stale live response can intervene.
-        self.publish_closed_inner(snapshot, resident);
+        self.publish_closed_inner(snapshot, newest, resident);
         (self.0.notify)(Update::RetainedOutcomes);
         Ok(())
     }

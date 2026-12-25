@@ -65,6 +65,7 @@ const PROGRESS_SAMPLE: Duration = Duration::from_secs(30);
 const RESTORED_RETENTION_MS: u64 = 30 * SETTLED_RETENTION_MS;
 const STALLED: &str = "The automation's run stopped responding";
 const LOST: &str = "The automation's run could not be read";
+const UNREAD: &str = "The session's latest messages could not be read";
 const TAKEN_OVER: &str = "You took over the automation's session";
 
 pub(in crate::host) fn start(host: &SharedHost) -> Result<Answering, String> {
@@ -656,14 +657,31 @@ impl Handle {
         due: Vec<(Key, chat::Request)>,
         now: u64,
     ) -> Result<Option<Turn>, String> {
+        let by = By {
+            automation: answerer.id,
+            firing: None,
+            agent: None,
+        };
         // A prompt that can't be described, as when its session closed since
-        // it was looked at, drops out alone and is not taken up again.
+        // it was looked at, drops out alone and is not taken up again. One
+        // whose session's latest messages can't be read now waits a while,
+        // as after a failed run.
         let described: Vec<((Key, chat::Request), shared::PromptContext)> = due
             .into_iter()
             .filter_map(|(key, request)| {
                 match context(host, registry, key.0, &request, String::new()) {
                     Ok(context) => Some(((key, request), context)),
-                    Err(error) => {
+                    Err(Undescribed::Unread(error)) => {
+                        tracing::warn!(%error, session = %key.0, "a prompt's session could not be read");
+                        if !work.ledger.retry(&key, &request, now)
+                            && work.ledger.settle(&key, &request, now)
+                        {
+                            record(registry, &failed(&key, &request, UNREAD, by, now));
+                            keep_settled(registry, &[(key, request)], now);
+                        }
+                        None
+                    }
+                    Err(Undescribed::Gone(error)) => {
                         tracing::debug!(%error, session = %key.0, "a prompt can no longer be answered");
                         if work.ledger.settle(&key, &request, now) {
                             keep_settled(registry, &[(key, request)], now);
@@ -1434,14 +1452,35 @@ fn scan(
     Ok((pending, withheld))
 }
 
+/// Why the automation can't be told about a prompt.
+#[derive(Debug)]
+enum Undescribed {
+    /// Its session closed, or nothing says what it is.
+    Gone(String),
+    /// Its session's latest messages can't be read. The automation isn't
+    /// asked to decide on older ones, or on none.
+    Unread(String),
+}
+impl From<String> for Undescribed {
+    fn from(error: String) -> Self {
+        Self::Gone(error)
+    }
+}
+impl From<&str> for Undescribed {
+    fn from(error: &str) -> Self {
+        Self::Gone(error.into())
+    }
+}
+
 /// What the automation is told about `request`, which `session` waits on.
+/// Its conversation is read at its end, wherever a reader has moved to.
 fn context(
     host: &SharedHost,
     registry: &agent_execution::SharedRegistry,
     session: TerminalId,
     request: &chat::Request,
     reference: String,
-) -> Result<shared::PromptContext, String> {
+) -> Result<shared::PromptContext, Undescribed> {
     let (provider, directory, handle) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let record = state
@@ -1454,7 +1493,9 @@ fn context(
             record.handle(),
         )
     };
-    let snapshot = handle.snapshot(None);
+    let snapshot = handle
+        .newest()
+        .map_err(|failure| Undescribed::Unread(failure.message))?;
     let agent_task = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         match registry.agent_for_session(session)? {
@@ -1469,16 +1510,12 @@ fn context(
             None => None,
         }
     };
-    let task = agent_task.or_else(|| {
-        snapshot
-            .as_ref()
-            .and_then(|snapshot| match &snapshot.opening_title {
-                Some(chat::OpeningTitle::Prompt(prompt)) => Some(shared::Task {
-                    text: prompt.clone(),
-                    by_person: true,
-                }),
-                _ => None,
-            })
+    let task = agent_task.or_else(|| match &snapshot.opening_title {
+        Some(chat::OpeningTitle::Prompt(prompt)) => Some(shared::Task {
+            text: prompt.clone(),
+            by_person: true,
+        }),
+        _ => None,
     });
     let mut request = request.clone();
     // A secret's prefilled value is never shown to anyone, the automation
@@ -1491,17 +1528,10 @@ fn context(
         request,
         provider,
         directory,
-        permission_mode: snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.permission_mode.clone()),
-        title: snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.title.clone()),
+        transcript: shared::excerpt(&snapshot.items),
+        permission_mode: snapshot.permission_mode,
+        title: snapshot.title,
         task,
-        transcript: snapshot
-            .as_ref()
-            .map(|snapshot| shared::excerpt(&snapshot.items))
-            .unwrap_or_default(),
     })
 }
 
@@ -1549,10 +1579,157 @@ fn answer_session(
 mod tests {
     use super::{
         super::service::{Moved, Moves},
-        Answerer, PROGRESS_SAMPLE, STALLED_AFTER, TerminalId, Watch, Work, chat,
+        Answerer, PROGRESS_SAMPLE, STALLED_AFTER, SharedHost, TerminalId, Undescribed, Watch, Work,
+        chat, context,
     };
-    use std::time::{Duration, Instant};
+    use crate::chat::{
+        protocol::{Adapter, ProcessSpec, Step},
+        runtime::Handle,
+    };
+    use std::{
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
     use uuid::Uuid;
+
+    fn approval(id: &str) -> chat::Request {
+        chat::Request {
+            kind: chat::RequestKind::Approval,
+            id: id.into(),
+            title: "Push".into(),
+            description: String::new(),
+            fields: Vec::new(),
+            actions: Vec::new(),
+            subject: None,
+        }
+    }
+
+    fn recipe() -> crate::model::LaunchRecipe {
+        crate::model::LaunchRecipe {
+            program: "/bin/cat".into(),
+            arguments: Vec::new(),
+            working_directory: std::env::temp_dir(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        }
+    }
+
+    /// Hosts a conversation that `handle` runs.
+    fn hosted(host: &SharedHost, handle: &Handle) -> TerminalId {
+        let id = TerminalId::new();
+        let session = chat::Session {
+            id,
+            proof: None,
+            terminal: None,
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            launch: chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: recipe(),
+                session_id: None,
+                draft_model: None,
+            },
+        };
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle.clone(),
+            Uuid::new_v4(),
+            &session,
+            Default::default(),
+            Default::default(),
+        );
+        host.lock().unwrap().chats.insert(
+            id,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: false,
+                stream,
+            },
+        );
+        id
+    }
+
+    /// A conversation of 300 messages, its window moved back by a reader.
+    fn read_back() -> Handle {
+        struct Idle;
+        impl Adapter for Idle {
+            fn initialize(&mut self) -> Result<Step, String> {
+                Ok(Step::default())
+            }
+            fn command(&mut self, _: chat::Command) -> Result<Step, String> {
+                Ok(Step::default())
+            }
+            fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
+                Ok(Step::default())
+            }
+        }
+        let spec = ProcessSpec::from(&recipe());
+        let items = (0..300)
+            .map(|n| chat::Item {
+                id: format!("message-{n}"),
+                role: chat::Role::Assistant,
+                content: chat::ItemContent::Text {
+                    text: format!("Message {n}"),
+                    thinking: false,
+                    phase: Default::default(),
+                },
+                started_at: None,
+                at: None,
+            })
+            .collect();
+        let mut initial = Step {
+            events: vec![chat::Event::History {
+                items,
+                has_earlier: false,
+                unfetched: None,
+            }],
+            ..Step::default()
+        };
+        let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
+        let handle = Handle::start(spec, Box::new(Idle), initial, store, None, |_| {}).unwrap();
+        handle.command(chat::Command::Seek { index: 50 }).unwrap();
+        handle
+    }
+
+    #[test]
+    fn a_prompt_is_described_by_the_latest_messages_while_a_reader_is_elsewhere() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = Arc::new(Mutex::new(
+            crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
+        ));
+        let host = crate::host::service::test_host();
+        let handle = read_back();
+        let session = hosted(&host, &handle);
+        assert!(handle.snapshot(None).unwrap().has_later);
+
+        let described = context(&host, &registry, session, &approval("r1"), "P1".into()).unwrap();
+        assert_eq!(
+            described.transcript.lines().last(),
+            Some("agent: Message 299")
+        );
+        assert!(!described.transcript.contains("Message 50"));
+        assert!(
+            handle.snapshot(None).unwrap().has_later,
+            "the reader stays where they are"
+        );
+        handle.close().unwrap();
+    }
+
+    #[test]
+    fn a_prompt_whose_sessions_latest_messages_cannot_be_read_is_not_described() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = Arc::new(Mutex::new(
+            crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
+        ));
+        let host = crate::host::service::test_host();
+        let session = hosted(&host, &Handle::fixture_waiting_remote());
+        let described = context(&host, &registry, session, &approval("r1"), "P1".into());
+        assert!(
+            matches!(described, Err(Undescribed::Unread(_))),
+            "{described:?}"
+        );
+    }
 
     #[test]
     fn a_run_hangs_only_once_its_conversation_stops_changing() {
@@ -1580,15 +1757,6 @@ mod tests {
 
     #[test]
     fn what_waited_is_the_automations_only_if_it_was_on_before_the_daemon_started() {
-        let request = |id: &str| chat::Request {
-            kind: chat::RequestKind::Approval,
-            id: id.into(),
-            title: "Push".into(),
-            description: String::new(),
-            fields: Vec::new(),
-            actions: Vec::new(),
-            subject: None,
-        };
         let mut answerer = Answerer {
             id: Uuid::new_v4(),
             revision: 1,
@@ -1600,7 +1768,7 @@ mod tests {
             active_firing: None,
         };
         let session = TerminalId::new();
-        let waiting = [(answerer.id, session, request("r1"))];
+        let waiting = [(answerer.id, session, approval("r1"))];
         let settled = |work: &mut Work, answerer: &Answerer| {
             work.arm(std::slice::from_ref(answerer), &waiting, 0).len()
         };

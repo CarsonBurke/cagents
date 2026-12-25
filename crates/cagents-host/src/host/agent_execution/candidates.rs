@@ -42,10 +42,7 @@ pub(in crate::host) fn author(
             .get(&session)?
             .handle()
             .clone();
-        let snapshot = handle.snapshot(None)?;
-        if snapshot.has_later {
-            return None;
-        }
+        let snapshot = handle.newest().ok()?;
         snapshot.items.last().map(|item| item.id.clone())
     });
     let live = super::directory::live_session(host, session);
