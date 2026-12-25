@@ -853,7 +853,7 @@ fn unstarted_automation_close_requires_exact_failed_dispatch_and_no_custody() {
     }
 }
 
-fn source() -> HostedSession {
+pub(super) fn source() -> HostedSession {
     HostedSession::Chat(crate::chat::Session {
         native_continuity: Default::default(),
         id: crate::model::TerminalId::new(),
@@ -3491,7 +3491,14 @@ fn an_open_agent_another_started_is_found_by_its_providers_conversation() {
         );
         assert_eq!(registry.open_agent_started_with("another").unwrap(), None);
         assert_eq!(registry.open_agent_started_with("").unwrap(), None);
-        // Once it is closed the conversation is no agent's.
+        let had_it = |registry: &Registry| {
+            registry
+                .open_or_closed_agent_started_with(&conversation)
+                .unwrap()
+                .map(|agent| agent.id)
+        };
+        assert_eq!(had_it(&registry), found.then_some(accepted.agent.id));
+        // Once it is closed the conversation is no open agent's.
         if matches!(kept, Kept::Chat | Kept::Command) {
             let run = registry.agent_run(accepted.run.id).unwrap();
             registry.cancel_agent_run_at_close(&run, 3).unwrap();
@@ -3500,6 +3507,7 @@ fn an_open_agent_another_started_is_found_by_its_providers_conversation() {
                 registry.open_agent_started_with(&conversation).unwrap(),
                 None
             );
+            assert_eq!(had_it(&registry), found.then_some(accepted.agent.id));
         }
     }
 }

@@ -1158,6 +1158,11 @@ impl Handle {
     pub(super) fn idle(host: Weak<crate::host::state::HostLock>) -> Self {
         Self::load(host, None, 7)
     }
+
+    /// The same, for no host, that keeps what it is told at `path`.
+    pub(super) fn kept_at(path: &Path) -> Self {
+        Self::load(Weak::new(), Some(store::Store::open(path).unwrap()), 7)
+    }
 }
 
 impl Drop for Service {

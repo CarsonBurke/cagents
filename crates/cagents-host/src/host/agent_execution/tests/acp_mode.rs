@@ -3,6 +3,7 @@ use serde_json::Value;
 
 #[path = "../../../../tests/support/acp_settings.rs"]
 mod acp_settings;
+mod kept_sandbox;
 
 pub(in crate::host) fn install_fixture_provider(
     root: &Path,
@@ -376,7 +377,10 @@ fn a_sandboxed_antigravity_lead_passes_sandbox_to_its_antigravity_child() {
     // Sandboxed Antigravity ranks as AutoEdit across providers (#7872).
     let lead_ceiling = caller_ceiling(&host, &lead_authority).unwrap().unwrap();
     assert_eq!(lead_ceiling.tier(), Tier::AutoEdit);
-    assert!(lead_ceiling.requires_sandbox(Provider::Antigravity));
+    assert_eq!(
+        lead_ceiling.keeps_sandbox(),
+        crate::agent_execution::permission::KeepsSandbox::Yes
+    );
     assert!(!lead_ceiling.may_approve());
 
     // It cannot start an unsandboxed Claude bypassPermissions child.

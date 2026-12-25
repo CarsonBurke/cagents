@@ -5,6 +5,7 @@ mod browser_panes;
 mod file_opens;
 mod full_access;
 mod late_stop;
+mod lead_mode;
 mod lost_helper;
 mod new_chat_defaults;
 mod observation_retry;
@@ -10203,7 +10204,7 @@ fn ordinary_shutdown_before_first_input_leaves_the_prompt_unsent() {
         }));
     });
     assert!(matches!(
-        dispatch(&host, &accepted, None, false),
+        dispatch(&host, &accepted, None),
         Err((State::Interrupted, _))
     ));
     assert_eq!(prompts(path.parent().unwrap()), 0);
@@ -10342,7 +10343,7 @@ fn requeue_resumed_turn(host: &SharedHost, request: Submit, root: &Path, retaine
     BEFORE_DISPATCH_INPUT.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move || resume_provider_turn(&trigger, &handle)));
     });
-    dispatch(host, &accepted, None, false).unwrap();
+    dispatch(host, &accepted, None).unwrap();
     assert!(
         registry
             .lock()
