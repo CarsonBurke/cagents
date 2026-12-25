@@ -1955,7 +1955,29 @@ impl Cagents {
             .into_iter()
             .map(|candidate| self.palette_entry(candidate, moving, true, &recents))
             .collect();
+        self.follow_selected_workspace();
         self.filter_palette();
+    }
+
+    /// Keeps the highlight on its workspace when a repository read has since
+    /// learned more of the checkout, which changes the result's identity.
+    /// One that is no longer the workspace chosen isn't followed.
+    fn follow_selected_workspace(&mut self) {
+        let Some(EntryIdentity::Workspace(selected)) = &self.palette.selected else {
+            return;
+        };
+        if selected.resolve(&self.sidebar_model).is_none() {
+            return;
+        }
+        let row = selected.row();
+        let current = self.palette.entries.iter().find_map(|entry| {
+            entry.identity.as_ref().filter(|identity| {
+                matches!(identity, EntryIdentity::Workspace(current) if current.row() == row)
+            })
+        });
+        if let Some(current) = current.cloned() {
+            self.palette.selected = Some(current);
+        }
     }
 
     /// Shows the saved commands just read. The first is highlighted if none

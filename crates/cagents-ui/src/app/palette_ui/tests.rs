@@ -2241,6 +2241,37 @@ fn keyboard_selection_refuses_a_removed_pane_and_a_replaced_workspace_path() {
 }
 
 #[test]
+fn a_highlighted_channel_stays_highlighted_when_its_checkout_is_first_read() {
+    use crate::{model::WorktreeId, sidebar::SidebarWorktree};
+
+    let (mut app, _, ids) = super::super::sidebar_selection_ui::tests::fixture();
+    Arc::make_mut(&mut app.durable).channels[0].checkout = Some("/selection-project/work".into());
+    app.refresh_sidebar_channels();
+    drop(app.update(Message::Palette(Action::Query("#Channel 0".into()))));
+    assert!(app.selected_palette_index().is_some());
+
+    app.sidebar_model.projects.last_mut().unwrap().worktrees = [
+        ("/selection-project", "main"),
+        ("/selection-project/work", "work"),
+    ]
+    .map(|(path, branch)| {
+        SidebarWorktree::from_durable(WorktreeId::new(), path.into(), Some(branch.into()))
+    })
+    .into();
+    app.refresh_sidebar_channels();
+    app.refresh_palette();
+
+    let index = app
+        .selected_palette_index()
+        .expect("the channel is still highlighted");
+    assert!(matches!(
+        &app.palette.results().nth(index).unwrap().message,
+        Message::Sidebar(SidebarAction::ActivateRow(activation))
+            if activation.row() == SelectionRow::Channel(ids[0])
+    ));
+}
+
+#[test]
 fn a_queued_palette_workspace_result_refuses_a_retargeted_channel() {
     for keyboard in [false, true] {
         let (mut app, _, ids) = super::super::sidebar_selection_ui::tests::fixture();
