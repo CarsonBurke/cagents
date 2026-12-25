@@ -13,7 +13,11 @@ use cagents::process::{CommandSpec, ProcessFailure, ProcessOutput, SystemProcess
 use cagents::repository::{
     MentionFilesRead, MentionFilesUnavailable, PullHow, ReviewFailure, editor_file::SaveExpectation,
 };
-use std::{os::fd::BorrowedFd, path::PathBuf};
+use std::{
+    os::fd::BorrowedFd,
+    path::PathBuf,
+    sync::{Mutex, MutexGuard, PoisonError, TryLockError},
+};
 
 pub fn execute(request: String) -> Result<Reply, String> {
     execute_for_peer(request, None)
@@ -32,7 +36,21 @@ pub fn execute_request_for_peer(
     request: RepositoryRequest,
     output_peer: Option<BorrowedFd<'_>>,
 ) -> Result<Reply, String> {
-    repository(request, MAX_DEVICE_IMAGE_BYTES, output_peer).map(Reply::Repository)
+    repository(request, MAX_DEVICE_IMAGE_BYTES, output_peer, None).map(Reply::Repository)
+}
+
+/// Makes a change that `cancellation` stops, also while it waits for another
+/// change to the same worktree, and returns the reply as JSON. Refuses one
+/// that stopping could leave half done.
+pub fn change(request: &str, cancellation: &CancellationToken) -> Result<String, String> {
+    let request: RepositoryRequest =
+        serde_json::from_str(request).map_err(|error| format!("{UNREADABLE_REQUEST}: {error}"))?;
+    if !request.stoppable() {
+        return Err(format!(
+            "{UNREADABLE_REQUEST}: this change can't be cancelled"
+        ));
+    }
+    repository(request, MAX_DEVICE_IMAGE_BYTES, None, Some(cancellation))
 }
 
 /// The largest diff side a device sends. Two of them, escaped as JSON, stay
@@ -64,6 +82,7 @@ fn repository(
     mut request: RepositoryRequest,
     reply_limit: usize,
     output_peer: Option<BorrowedFd<'_>>,
+    cancellation: Option<&CancellationToken>,
 ) -> Result<String, String> {
     if matches!(&request, RepositoryRequest::WriteFile(write)
         if !matches!(write.expected, SaveExpectation::Observed { .. }))
@@ -136,9 +155,14 @@ fn repository(
     };
     // The window's wait began before this one's, so its limits do too.
     let limits = DeadlineExecutor::for_request(&request);
-    let _guard = lock
-        .as_ref()
-        .map(|lock| lock.lock().unwrap_or_else(|poison| poison.into_inner()));
+    let _guard = match (&lock, cancellation) {
+        (Some(lock), Some(cancellation)) => match lock_unless(lock, cancellation) {
+            Some(guard) => Some(guard),
+            None => return preflight_failed("It was cancelled before it began.".into()),
+        },
+        (Some(lock), None) => Some(lock.lock().unwrap_or_else(PoisonError::into_inner)),
+        (None, _) => None,
+    };
     if lock.is_some()
         && limits
             .as_ref()
@@ -154,7 +178,7 @@ fn repository(
     {
         return preflight_failed(error.to_string());
     }
-    let cancellation = CancellationToken::new();
+    let cancellation = cancellation.cloned().unwrap_or_default();
     let reply = if let Some(peer) = output_peer.filter(|_| mention) {
         let service = RepositoryService::new("git", std::sync::Arc::new(MentionExecutor(peer)));
         run(request, &service, selected.as_ref(), &cancellation)
@@ -180,6 +204,25 @@ fn repository(
         return Err(too_large.into());
     }
     Ok(encoded)
+}
+
+/// Waits for `lock` unless `cancellation` comes first. A mutex can't be waited
+/// for along with anything else, so this looks at both in turn.
+fn lock_unless<'lock>(
+    lock: &'lock Mutex<()>,
+    cancellation: &CancellationToken,
+) -> Option<MutexGuard<'lock, ()>> {
+    const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(50);
+    loop {
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        match lock.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(poison)) => return Some(poison.into_inner()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(LOOK_AGAIN),
+        }
+    }
 }
 
 /// Once its reply is unreachable, a mention listing has no other effects to finish.

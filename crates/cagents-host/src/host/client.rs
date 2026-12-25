@@ -47,6 +47,7 @@ mod project_sessions;
 pub(in crate::host) use project_sessions::{close_worktree_sessions, worktree_sessions};
 #[cfg(any(test, feature = "development"))]
 mod reply_fixture;
+mod repository_changes;
 #[cfg(feature = "development")]
 pub(super) use reply_fixture::refuse_chat_cache_read;
 mod terminal_recovery;
