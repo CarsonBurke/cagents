@@ -1021,15 +1021,22 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         );
     }
 
+    /// Queues a message behind a turn that is still going when Codex crashes.
     #[cfg(target_os = "linux")]
-    fn queue_message(handle: &Handle) {
-        handle
-            .command(chat::Command::Prompt {
-                text: "Then update the docs".into(),
-                attachments: Vec::new(),
-                mode: chat::PromptMode::Queue,
-            })
-            .unwrap();
+    fn queue_message(handle: &Handle, root: &std::path::Path) {
+        std::fs::write(root.join("home/.codex/fixture-turn-pause"), "60").unwrap();
+        for (text, mode) in [
+            ("Fix the test", chat::PromptMode::Send),
+            ("Then update the docs", chat::PromptMode::Queue),
+        ] {
+            handle
+                .command(chat::Command::Prompt {
+                    text: text.into(),
+                    attachments: Vec::new(),
+                    mode,
+                })
+                .unwrap();
+        }
         agent_execution::tests::eventually(
             || {
                 handle
@@ -1055,7 +1062,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let root = path.parent().unwrap();
         std::fs::write(root.join("home/.codex/fixture-queue.json"), "[]").unwrap();
         let (_, source, handle) = codex_agent(&host, request, root);
-        queue_message(&handle);
+        queue_message(&handle, root);
         // An account move still owes the conversation another mode.
         {
             let registry = agent_execution::registry(&host).unwrap();
@@ -1148,7 +1155,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         std::fs::write(&queue, "[]").unwrap();
         let (agent, source, handle) = codex_agent(&host, request, root);
         let current = || host.lock().unwrap().chats[&source.id].current_session();
-        queue_message(&handle);
+        queue_message(&handle, root);
         crash_codex(&host, &source, &handle, &CrashResume::Queued);
 
         // A message to the agent gives the queued one to nobody.
