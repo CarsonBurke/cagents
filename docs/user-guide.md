@@ -1581,6 +1581,12 @@ before it is done, it ends there instead of waiting. A run you start with
 **Run now…** while the automation is paused still goes on after its wait,
 also when you enable the automation meanwhile.
 
+If the waiting run was cut off in the middle of its work, such as by a restart, it
+may have left something half done. Pausing the automation then ends that run with an
+uncertain outcome, and the automation can't be enabled again until you have ended
+the run's agent. One that answers permission prompts, or works through the steward
+queue, can.
+
 ### Keep one chat across runs
 
 Each run has a chat of its own, which closes when the run is done. With
