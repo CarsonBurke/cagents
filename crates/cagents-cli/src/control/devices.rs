@@ -13,15 +13,19 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
         wait_for_idle,
         interrupt: _,
         check,
+        follow,
+        before,
     } = command
     {
         if check {
             return check_update(&name);
         }
-        return update(
-            &name,
-            cagents::device::provision::Options { yes, wait_for_idle },
-        );
+        let run = if follow {
+            Run::Follow { before }
+        } else {
+            Run::Update(cagents::device::provision::Options { yes, wait_for_idle })
+        };
+        return update(&name, run);
     }
     if let DeviceCommand::RetireWindow {
         slot,
@@ -226,13 +230,19 @@ fn check_update(name: &str) -> Result<CommandOutput, AppError> {
     })
 }
 
+/// What `cagents device update` does about the device's update.
+enum Run {
+    Update(cagents::device::provision::Options),
+    /// Only finds out how the one under way ends.
+    Follow {
+        before: Option<String>,
+    },
+}
+
 /// `cagents device update`: needs no daemon on this computer, only the
 /// device's SSH connection and this computer's installed build.
-fn update(
-    name: &str,
-    options: cagents::device::provision::Options,
-) -> Result<CommandOutput, AppError> {
-    use cagents::device::provision::{Outcome, Step};
+fn update(name: &str, run: Run) -> Result<CommandOutput, AppError> {
+    use cagents::device::provision::{self, Outcome, Step};
     let device = saved(name)?;
     cagents::device::select(Some(name)).map_err(|error| AppError::new("device", error))?;
     let mut version = cagents::version().to_owned();
@@ -246,12 +256,14 @@ fn update(
             Step::Sending { read, total } => {
                 let percent = read.saturating_mul(100) / total.max(1);
                 if terminal {
-                    eprint!("\rSending cagents {version} to {name}: {percent}%");
-                    if percent >= 100 {
-                        eprintln!();
-                    }
+                    let end = if percent >= 100 { "\n" } else { "" };
+                    say(format_args!(
+                        "\rSending cagents {version} to {name}: {percent}%{end}"
+                    ));
                 } else if reported_tenth.replace(percent / 10) != Some(percent / 10) {
-                    eprintln!("Sending cagents {version} to {name}: {percent}%");
+                    say(format_args!(
+                        "Sending cagents {version} to {name}: {percent}%\n"
+                    ));
                 }
                 return;
             }
@@ -259,16 +271,23 @@ fn update(
             Step::Upgrading => {
                 format!("Handing {name}'s background service over to cagents {version}…")
             }
+            Step::LinkLost => {
+                format!("Lost the connection to {name}. It may still be updating; looking again…")
+            }
+            Step::Following => format!("{name} is still updating…"),
             Step::Verifying => format!("Connecting to {name}…"),
             Step::Note(text) => {
                 note = Some(text.to_owned());
                 text.to_owned()
             }
         };
-        eprintln!("{line}");
+        say(format_args!("{line}\n"));
     };
-    let outcome = cagents::device::provision::update(&device, options, &mut progress)
-        .map_err(|error| AppError::new("device", error))?;
+    let outcome = match run {
+        Run::Update(options) => provision::update(&device, options, &mut progress),
+        Run::Follow { before } => provision::follow(&device, before, &mut progress),
+    }
+    .map_err(update_error)?;
     let protocol = cagents::terminal_ipc::PROTOCOL_VERSION;
     let (state, sent, human) = match outcome {
         Outcome::AlreadyCompatible { running: true } => (
@@ -315,6 +334,29 @@ fn update(
         }),
         human,
     })
+}
+
+/// Writes progress, which an update outlives: whoever read it may have gone,
+/// and the device must still be left in order.
+fn say(progress: std::fmt::Arguments) {
+    write_or_drop(io::stderr().lock(), progress);
+}
+
+fn write_or_drop(mut to: impl io::Write, text: std::fmt::Arguments) {
+    let _ = to.write_fmt(text).and_then(|()| to.flush());
+}
+
+/// An update whose end isn't known is a kind of its own, with what a later
+/// `--follow` needs to find out.
+fn update_error(error: io::Error) -> AppError {
+    match error.downcast::<cagents::device::provision::Unsettled>() {
+        Ok(unsettled) => AppError {
+            kind: "device_update_unsettled",
+            message: unsettled.to_string(),
+            details: Some(json!({ "lost": unsettled.lost, "before": unsettled.before })),
+        },
+        Err(error) => AppError::new("device", error),
+    }
 }
 
 fn set_allowed(
@@ -437,18 +479,19 @@ fn list(reply: &Reply, relay: &[DeviceRelayStatus]) -> Result<CommandOutput, App
     let Reply::Links(links) = reply else {
         return Err(AppError::new("device", "unexpected reply to listing links"));
     };
-    let devices = cagents::device::list().map_err(|error| AppError::new("device", error))?;
+    let devices =
+        cagents::device::list_with_problems().map_err(|error| AppError::new("device", error))?;
     Ok(format_device_list(&devices, links, relay))
 }
 
 fn format_device_list(
-    devices: &[cagents::device::Device],
+    devices: &[(cagents::device::Device, Option<String>)],
     links: &[LinkStatus],
     relay: &[DeviceRelayStatus],
 ) -> CommandOutput {
     let rows: Vec<Value> = devices
         .iter()
-        .map(|device| {
+        .map(|(device, problem)| {
             let link = links.iter().find(|link| link.device == device.name);
             let relay_state = link
                 .filter(|link| link.agents_allowed)
@@ -464,6 +507,9 @@ fn format_device_list(
             if let Some(RelayState::BackingOff { reason }) = relay_state {
                 row["relay_error"] = json!(reason);
             }
+            if let Some(reason) = problem {
+                row["problem"] = json!(reason);
+            }
             row
         })
         .collect();
@@ -474,7 +520,7 @@ fn format_device_list(
             "{:<16}  {:<24}  {:<12}  {}",
             "DEVICE", "SSH HOST", "AGENTS", "RELAY"
         )];
-        for device in devices {
+        for (device, problem) in devices {
             let link = links.iter().find(|link| link.device == device.name);
             let relay_state = link
                 .filter(|link| link.agents_allowed)
@@ -483,14 +529,23 @@ fn format_device_list(
             lines.push(format!(
                 "{:<16}  {:<24}  {:<12}  {}",
                 device.name,
-                device.host,
+                printable(&device.host),
                 match link {
                     None => "not linked",
                     Some(link) if link.agents_allowed => "allowed",
                     Some(_) => "not allowed",
                 },
-                relay_state.map_or_else(|| "-".into(), relay_label),
+                // The relay stops for the same reason, which is told in full
+                // beneath the table.
+                match problem {
+                    Some(_) => "can't connect".to_owned(),
+                    None => relay_state
+                        .map_or_else(|| "-".into(), |state| printable(&relay_label(state))),
+                },
             ));
+        }
+        for reason in devices.iter().filter_map(|(_, problem)| problem.as_ref()) {
+            lines.push(format!("\n{}", printable(reason)));
         }
         lines.join("\n")
     };
@@ -521,12 +576,41 @@ mod tests {
     }
 
     #[test]
+    fn progress_nobody_reads_is_dropped() {
+        let (reader, writer) = io::pipe().unwrap();
+        write_or_drop(&writer, format_args!("Sending: 20%\n"));
+        drop(reader);
+        for percent in [30, 100] {
+            write_or_drop(&writer, format_args!("Sending: {percent}%\n"));
+        }
+    }
+
+    #[test]
+    fn an_update_whose_end_is_unknown_says_what_to_follow() {
+        let unsettled = cagents::device::provision::Unsettled {
+            device: "build-host".into(),
+            lost: true,
+            before: Some("earlier".into()),
+        };
+        let error = update_error(unsettled.into());
+        assert_eq!(error.kind, "device_update_unsettled");
+        assert_eq!(
+            error.details,
+            Some(json!({ "lost": true, "before": "earlier" }))
+        );
+        assert!(!error.message.contains("did not"), "{}", error.message);
+        let refused = update_error(io::Error::other("no space left"));
+        assert_eq!((refused.kind, refused.details), ("device", None));
+    }
+
+    #[test]
     fn device_list_formats_relay_states_in_human_and_json_output() {
         let device = |name: &str, host: &str| cagents::device::Device {
             name: name.into(),
             host: host.into(),
             executable: String::new(),
         };
+        let differ = "The saved IDs of split differ.";
         let link = |name: &str, agents_allowed: bool| LinkStatus {
             device: name.into(),
             peer: uuid::Uuid::new_v4(),
@@ -534,17 +618,19 @@ mod tests {
             linked_at: 0,
         };
         let devices = vec![
-            device("buildbox", "build.example"),
-            device("lab", "lab.example"),
-            device("legacy", "legacy.example"),
-            device("denied", "denied.example"),
-            device("plain", "plain.example"),
+            (device("buildbox", "build.example"), None),
+            (device("lab", "lab.example"), None),
+            (device("legacy", "legacy.example"), None),
+            (device("denied", "denied.example"), None),
+            (device("plain", "plain\u{1b}[2J\n.example"), None),
+            (device("split", "split.example"), Some(differ.to_owned())),
         ];
         let links = vec![
             link("buildbox", true),
             link("lab", true),
             link("legacy", true),
             link("denied", false),
+            link("split", true),
         ];
         let relay = vec![
             DeviceRelayStatus {
@@ -565,6 +651,12 @@ mod tests {
                 device: "denied".into(),
                 state: RelayState::Connected,
             },
+            DeviceRelayStatus {
+                device: "split".into(),
+                state: RelayState::BackingOff {
+                    reason: differ.into(),
+                },
+            },
         ];
 
         let out = format_device_list(&devices, &links, &relay);
@@ -576,6 +668,17 @@ mod tests {
             out.human
         );
         assert!(out.human.contains("waiting for update"), "{}", out.human);
+        // A host typed for a connection other than SSH can hold anything.
+        assert!(!out.human.contains('\u{1b}'), "{:?}", out.human);
+        assert!(
+            out.human.contains(r"plain\u{1b}[2J\n.example"),
+            "{}",
+            out.human
+        );
+        // Said once, in full, beneath the table.
+        assert!(out.human.contains("can't connect"), "{}", out.human);
+        assert!(out.human.ends_with(differ), "{}", out.human);
+        assert_eq!(out.human.matches(differ).count(), 1, "{}", out.human);
 
         let rows = out.data["devices"].as_array().unwrap();
         assert_eq!(rows[0]["relay"], "connected");
@@ -585,5 +688,7 @@ mod tests {
         assert_eq!(rows[2]["relay"], "needs_update");
         assert!(rows[3]["relay"].is_null());
         assert!(rows[4]["relay"].is_null());
+        assert!(rows[4].get("problem").is_none());
+        assert_eq!(rows[5]["problem"], differ);
     }
 }

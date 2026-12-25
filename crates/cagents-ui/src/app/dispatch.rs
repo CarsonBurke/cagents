@@ -872,7 +872,7 @@ impl Cagents {
                 if self.modal_is_open() {
                     return Task::none();
                 }
-                let Some(key) = self.staging_worktree(card, stage) else {
+                let Some(key) = self.staging_worktree(card, source_control_binding::stage_refused(stage)) else {
                     return Task::none();
                 };
                 let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
@@ -900,7 +900,7 @@ impl Cagents {
                 if self.modal_is_open() {
                     return Task::none();
                 }
-                let Some(key) = self.staging_worktree(card, stage) else {
+                let Some(key) = self.staging_worktree(card, source_control_binding::stage_refused(stage)) else {
                     return Task::none();
                 };
                 let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
@@ -959,6 +959,21 @@ impl Cagents {
                     }
                     None => Task::none(),
                 }
+            }
+            Message::Repository(RepositoryAction::ResolveConflict { card, shown, keep }) => {
+                if self.modal_is_open() {
+                    return Task::none();
+                }
+                let Some(key) = self.staging_worktree(card, "The conflict wasn’t resolved") else {
+                    return Task::none();
+                };
+                let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+                    return Task::none();
+                };
+                let Some(request) = runtime.conflict_resolution(&shown, keep) else {
+                    return Task::none();
+                };
+                self.resolve_conflict_task(key, request)
             }
             Message::Repository(RepositoryAction::LinesRefused { reason, .. }) => {
                 self.status = Some(TransientNotice::warning(
@@ -2818,12 +2833,15 @@ impl Cagents {
                 self.pull_request_dictation_dismiss();
                 Task::none()
             }
+            Message::PullRequestReadAgain => self.read_pull_request_project(),
             Message::SubmitPullRequest => self.submit_pull_request(crate::device::is_remote()),
             Message::PullRequestCreated {
                 mut dialog,
+                submission,
                 generation,
                 result,
             } => {
+                self.resolve_notice(NoticeKey::PullRequestCreation(submission));
                 let saved = self.pull_request_answered(&dialog, &result);
                 let answered = match result {
                 Ok(PullRequestCreationOutcome::Created { url, pull_request, .. }) => {
@@ -3589,6 +3607,14 @@ impl Cagents {
                 report,
                 undo,
             } => {
+                // Chosen in the file's pane, which needn't have Changes beside
+                // it.
+                let resolved = match &undo {
+                    Ok(Some(undo)) if undo.conflict && report.is_none() => {
+                        undo.paths.first().cloned()
+                    }
+                    _ => None,
+                };
                 match undo {
                     Ok(Some(undo)) => self.sidebar_state.offer_discard_undo(&key, undo),
                     Ok(None) => {}
@@ -3600,7 +3626,14 @@ impl Cagents {
                             .push(*lost);
                     }
                 }
-                handled!(self.index_mutation_settled(key, operation, report, false))
+                let settled = handled!(self.index_mutation_settled(key, operation, report, false));
+                if let Some(path) = resolved {
+                    self.status = Some(TransientNotice::success(
+                        Raised::Asked,
+                        format!("Resolved {path}. You can undo it in Changes."),
+                    ));
+                }
+                settled
             }
             Message::LostDiscardsRead { key, lost, result } => {
                 match result {

@@ -728,6 +728,7 @@ mod tests {
             "The model didn't answer · retry 2 of 5"
         );
         assert_eq!(delivery(&second).4, "529 overloaded");
+        assert!(crate::chat::is_retry_notice(&second));
         assert_eq!(first.id, second.id);
         assert_ne!(first.id, later.id);
         let mut notice = |level: &str| {
