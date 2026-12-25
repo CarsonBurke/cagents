@@ -1062,7 +1062,11 @@ impl AccountSelection {
     }
 
     /// As [`Self::account`], also where that one was archived since.
-    pub(in crate::host) fn known(&self, provider: Provider, id: &AccountId) -> Option<Account> {
+    pub(in crate::host) fn known_account(
+        &self,
+        provider: Provider,
+        id: &AccountId,
+    ) -> Option<Account> {
         self.ever_of(provider).find(|account| account.id() == *id)
     }
 
@@ -1119,7 +1123,7 @@ impl AccountSelection {
 
     /// The name the reader gave the account `id`, if any.
     pub(in crate::host) fn label_of(&self, provider: Provider, id: &AccountId) -> Option<&str> {
-        self.registry.label(&self.known(provider, id)?)
+        self.registry.label(&self.known_account(provider, id)?)
     }
 
     /// Whether `account` was read since `since_ms` and takes this work now.
@@ -1935,7 +1939,10 @@ pub(in crate::host) mod tests {
         });
         let selection = AccountSelection::installation().unwrap();
         assert_eq!(selection.account(provider, &id), None);
-        assert_eq!(selection.known(provider, &id).as_ref(), Some(default));
+        assert_eq!(
+            selection.known_account(provider, &id).as_ref(),
+            Some(default)
+        );
         assert_eq!(selection.label_of(provider, &id), Some("Personal"));
         assert_eq!(selection.kept_for(default).as_ref(), Some(other));
         assert_eq!(selection.kept_for(other), None);
@@ -1943,7 +1950,10 @@ pub(in crate::host) mod tests {
 
         accounts.edit(|registry| registry.record_sign_out_pending(key(default)));
         let selection = AccountSelection::installation().unwrap();
-        assert_eq!(selection.known(provider, &id).as_ref(), Some(default));
+        assert_eq!(
+            selection.known_account(provider, &id).as_ref(),
+            Some(default)
+        );
         assert_eq!(selection.kept_for(default), None);
         assert!(selection.is_removed(default));
         assert!(!selection.is_removed(other));

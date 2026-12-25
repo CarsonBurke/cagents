@@ -364,7 +364,7 @@ impl LimitWait {
     /// or the one that was kept where its own was archived as a duplicate. The
     /// `original` process, while it runs, keeps the login it has.
     pub(super) fn stands_on(&self, accounts: &AccountSelection, original: bool) -> Option<Account> {
-        let own = accounts.known(self.session.launch.provider, self.on.as_ref()?)?;
+        let own = accounts.known_account(self.session.launch.provider, self.on.as_ref()?)?;
         let kept = (!original).then(|| accounts.kept_for(&own)).flatten();
         Some(kept.unwrap_or(own))
     }

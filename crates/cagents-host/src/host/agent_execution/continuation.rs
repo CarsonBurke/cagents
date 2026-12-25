@@ -1604,7 +1604,7 @@ impl<'a> Attempt<'a> {
                     .wait
                     .on
                     .as_ref()
-                    .and_then(|on| accounts.known(provider, on)),
+                    .and_then(|on| accounts.known_account(provider, on)),
             };
             let removed = handle.is_none() && on.as_ref().is_some_and(|on| accounts.is_removed(on));
             let kept_entry = on
