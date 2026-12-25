@@ -540,10 +540,25 @@ fn a_version_is_not_at_fault_for_projects_that_the_one_before_cannot_open_either
     assert!(log.contains("the other version wasn't at fault"), "{log}");
 }
 
+/// Has the service and its supervisor go on when somebody hangs up on them.
+#[cfg(target_os = "linux")]
+fn outlives_its_terminal(daemon: &mut Command) {
+    use std::{io, os::unix::process::CommandExt};
+
+    // SAFETY: the hook only calls signal, which is async-signal-safe.
+    unsafe {
+        daemon.pre_exec(|| match libc::signal(libc::SIGHUP, libc::SIG_IGN) {
+            libc::SIG_ERR => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+}
+
 /// An update in the moment in which another version stands by. The service was
 /// asked to let go, and hears it once it is
-/// [`continued`](Self::continue_service). The supervisor hears nothing any
-/// more.
+/// [`continued`](Self::continue_service). The supervisor hears nothing until
+/// the service has ended. Then the kernel hangs up on it, which ends it, and
+/// has it go on.
 #[cfg(target_os = "linux")]
 struct Between {
     service: Service,
@@ -637,13 +652,13 @@ fn a_version_takes_the_place_when_the_supervisor_is_killed_between_the_two() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_service_that_is_told_to_stop_between_two_versions_stays_away() {
-    let mut between = Between::of(Service::start());
-    between.continue_service();
-    between.wait_until_nobody_serves();
+    // Otherwise the supervisor ends before it hears anything else.
+    let mut between = Between::of(Service::start_with(outlives_its_terminal));
 
-    // Whoever stops the service then stops its supervisor.
+    // Whoever stops the service then stops its supervisor, which hears that
+    // once the service has ended.
     send(between.supervisor, libc::SIGTERM);
-    send(between.supervisor, libc::SIGCONT);
+    between.continue_service();
     between.service.assert_nobody_has_its_place();
     let log = between.service.log();
     assert!(
