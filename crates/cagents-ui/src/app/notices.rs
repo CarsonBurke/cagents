@@ -194,6 +194,9 @@ pub(super) enum NoticeKey {
     /// Opening the image the app stores itself with this digest, read
     /// from the device, in another app.
     StoredImageOpen(String),
+    /// Recreating the worktree at this path, which the device didn't answer.
+    /// Reading its project again says how it went.
+    DeviceRecreate(PathBuf),
     /// Worktrees deleted with nothing left to bring back. The report of the
     /// next one names them all, so it takes this one's place.
     WorktreesDeleted,
