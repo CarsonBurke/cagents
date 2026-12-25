@@ -30,7 +30,7 @@
     "origin": [521, 90]
   },
   "worktrees": {
-    "alt": "Work board and the Projects sidebar.",
+    "alt": "The Work board with cards in Active, Started, In review and Landed. Two agents are working and one waits for its plan to be approved.",
     "themes": ["dark"],
     "mobile": "worktrees-mobile",
     "origin": [517, 90]
