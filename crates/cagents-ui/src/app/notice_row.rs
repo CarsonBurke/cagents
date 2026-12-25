@@ -629,7 +629,7 @@ impl Cagents {
     pub(super) fn answer_takes_figures(&self) -> bool {
         self.window_geometry.width < ROOM_FOR_FIGURES
             && !self.accounts_popup_is_open()
-            && !self.standing_answers().is_empty()
+            && self.shown_answer(&self.standing_answers()).is_some()
     }
 
     /// The status bar's answer, in what room its other contents leave. Always

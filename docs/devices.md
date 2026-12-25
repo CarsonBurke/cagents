@@ -301,7 +301,8 @@ address's real host, with letters from other alphabets in their `xn--` form, and
 the whole address below it in Notices. **Open page** opens it here, like a link
 in that pane; nothing opens by itself, and the program isn't told whether you
 did. Each pane asks about its newest page only. A newer one waits while the
-pointer or the keyboard is on the notice, or Notices is open. Once you hide or
+pointer or the keyboard is on the notice, or Notices is open, and none takes the
+place of one you pressed until the pointer has left it. Once you hide or
 dismiss a pane's page, its next ones go to Notices alone for a minute. While you
 are using the device's own screen, or no window here shows the pane, the page
 opens there as usual.

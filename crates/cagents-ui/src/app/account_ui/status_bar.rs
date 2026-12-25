@@ -162,16 +162,20 @@ impl Cagents {
         if !self.settings.show_status_bar {
             return None;
         }
-        // In a narrow window the accounts make way for an answer.
-        let accounts = (!self.answer_takes_figures()).then(|| self.status_bar_accounts());
-        let lead = widget::row::with_children(
-            accounts
-                .into_iter()
-                .chain([self.notice_row()])
-                .collect::<Vec<_>>(),
-        )
-        .spacing(space::S)
-        .align_y(Alignment::Center);
+        // In a narrow window the accounts make way for an answer. Their place
+        // in the tree stays, or the answer's row would forget the pointer.
+        let accounts: Element<'_, Message> = if self.answer_takes_figures() {
+            iced::widget::Space::new().into()
+        } else {
+            widget::container(self.status_bar_accounts())
+                .padding(Padding {
+                    right: space::S,
+                    ..Padding::ZERO
+                })
+                .into()
+        };
+        let lead = widget::row::with_children(vec![accounts, self.notice_row()])
+            .align_y(Alignment::Center);
         // Its controls keep their place and their words at every width; the
         // accounts say less instead.
         let bar = widget::container(crate::ui_controls::trailing(

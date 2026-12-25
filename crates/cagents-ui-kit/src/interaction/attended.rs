@@ -28,9 +28,12 @@ pub struct Announcement<'a> {
 
 /// `content`, whose owner `on_change` tells when the pointer or the keyboard
 /// comes to it and when both have gone. The owner passes back what it was
-/// last told as `attended`, and hears only of a change from it. The region,
-/// `id`, stays in place while there is nothing to say, so that what appears
-/// in it is a change a screen reader announces.
+/// last told as `attended`, and hears only of a change from it. A pointer
+/// that came to it stays on it until it leaves the place the content had
+/// then, even as that shrinks or goes: a press may still follow. Such a place
+/// takes no press from what is beneath. The region, `id`, stays in the tree
+/// while there is nothing to say, so that what appears in it is a change a
+/// screen reader announces.
 pub fn attended<'a, Message: 'a>(
     id: Id,
     content: impl Into<Element<'a, Message>>,
@@ -94,7 +97,9 @@ struct Attended<'a, Message> {
     on_change: Box<dyn Fn(bool) -> Message + 'a>,
 }
 
-struct AttendedTag;
+/// Where the content was when the pointer was last on it, until it leaves.
+#[derive(Default)]
+struct Place(Option<Rectangle>);
 
 struct HoldsFocus(bool);
 
@@ -130,7 +135,10 @@ fn may_change(event: &Event) -> bool {
 
 impl<Message> Widget<Message, Theme, Renderer> for Attended<'_, Message> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<AttendedTag>()
+        tree::Tag::of::<Place>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(Place::default())
     }
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
@@ -189,7 +197,14 @@ impl<Message> Widget<Message, Theme, Renderer> for Attended<'_, Message> {
         if !may_change(event) {
             return;
         }
-        let attended = cursor.is_over(layout.bounds()) || {
+        let place = &mut tree.state.downcast_mut::<Place>().0;
+        if cursor.is_over(layout.bounds()) {
+            *place = Some(layout.bounds());
+        } else {
+            // Only one who was on it is still there.
+            *place = place.filter(|place| self.attended && cursor.is_over(*place));
+        }
+        let attended = place.is_some() || {
             let mut focus = HoldsFocus(false);
             self.operate(tree, layout, renderer, &mut focus);
             focus.0
@@ -348,6 +363,49 @@ mod tests {
         assert_eq!(told(false, None, Some("inside")), [Some(true)]);
         assert_eq!(told(true, Some(390.0), Some("inside")), []);
         assert_eq!(told(true, None, None), [Some(false)]);
+    }
+
+    /// A press takes the content away, or leaves less of it: the pointer that
+    /// pressed is on the region still, until it moves off that place.
+    #[test]
+    fn the_pointer_stays_on_what_went_from_under_it_until_it_leaves() {
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut cache = Cache::new();
+        let mut told = |size: (f32, f32), held: bool, x: f32| {
+            let mut ui = UserInterface::build(
+                attended(
+                    Id::new("region"),
+                    cosmic::iced::widget::Space::new()
+                        .width(size.0)
+                        .height(size.1),
+                    None,
+                    held,
+                    |attended| attended,
+                ),
+                Size::new(400.0, 40.0),
+                std::mem::take(&mut cache),
+                &mut renderer,
+            );
+            let mut published = Vec::new();
+            let _ = ui.update(
+                &[Event::Window(window::Event::RedrawRequested(
+                    std::time::Instant::now(),
+                ))],
+                mouse::Cursor::Available(cosmic::iced::Point::new(x, 4.0)),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut published,
+            );
+            cache = ui.into_cache();
+            published
+        };
+        assert_eq!(told((200.0, 20.0), false, 150.0), [true]);
+        for less in [(100.0, 20.0), (0.0, 0.0), (400.0, 0.0)] {
+            assert_eq!(told(less, true, 150.0), [], "{less:?}");
+            assert_eq!(told(less, true, 190.0), [], "{less:?}");
+        }
+        assert_eq!(told((0.0, 0.0), true, 210.0), [false]);
+        assert_eq!(told((0.0, 0.0), false, 150.0), [], "it has left");
     }
 
     #[test]
