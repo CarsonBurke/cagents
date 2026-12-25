@@ -1710,6 +1710,32 @@ fn queue_untold(
     }
 }
 
+/// Drops the deliveries that aren't `wanted` any more. The next daemon isn't to
+/// tell of them either, unless it was unreadable settings that refused them.
+fn drop_unwanted(
+    journal: &mut Journal,
+    delivery: &mut BTreeMap<Target, Notice>,
+    settings_known: bool,
+    wanted: impl Fn(&Notice) -> bool,
+) -> Result<(), String> {
+    let mut dropped = Vec::new();
+    delivery.retain(|_, notice| {
+        let wanted = wanted(notice);
+        if !wanted {
+            dropped.push(notice.id);
+        }
+        wanted
+    });
+    if !settings_known {
+        return Ok(());
+    }
+    let mut failure = None;
+    for id in dropped {
+        failure = journal.delivered(id).err().or(failure);
+    }
+    failure.map_or(Ok(()), Err)
+}
+
 fn review_clock() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2739,6 +2765,7 @@ async fn run(
         enabled: false,
         ..Default::default()
     });
+    let mut settings_known = settings_error.is_none();
     let mut presence = BTreeMap::<ClientId, Presence>::new();
     let mut proxy = None;
     let mut activation = Activation::default();
@@ -3079,7 +3106,9 @@ async fn run(
             }
         }
         if pending.reload {
-            match pending.preferences.take().map_or_else(preferences, Ok) {
+            let settings = pending.preferences.take().map_or_else(preferences, Ok);
+            settings_known = settings.is_ok();
+            match settings {
                 Ok(settings) => policy = settings,
                 Err(error) => {
                     policy.enabled = false;
@@ -3439,21 +3468,13 @@ async fn run(
             }
         }
         // A delayed completion stops being a desktop alert once the user has
-        // returned to that pane or disabled its category. The next daemon isn't
-        // to tell of it either.
-        let mut unwanted = Vec::new();
-        delivery.retain(|_, notice| {
+        // returned to that pane or disabled its category.
+        let dropped = drop_unwanted(journal, &mut delivery, settings_known, |notice| {
             let focused = handover.read(&presence, &notice.event);
-            let allowed = handover.allows(&policy, notice, focused);
-            if !allowed {
-                unwanted.push(notice.id);
-            }
-            allowed
+            handover.allows(&policy, notice, focused)
         });
-        for id in unwanted {
-            if let Err(error) = journal.delivered(id) {
-                snapshot.diagnostic = Some(error);
-            }
+        if let Err(error) = dropped {
+            snapshot.diagnostic = Some(error);
         }
         let handed = |notice: &Notice| handover.presenter(notice).is_some();
         if handover.to.is_some()

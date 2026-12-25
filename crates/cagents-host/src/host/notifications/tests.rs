@@ -3662,6 +3662,20 @@ async fn a_notice_nobody_wants_on_the_desktop_any_more_counts_as_told() {
 }
 
 #[test]
+fn a_notice_that_unreadable_settings_held_back_is_left_to_the_next_daemon() {
+    let root = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&root.path().join("attention.sqlite3")).unwrap();
+    let event = attention_event(TerminalId::new(), "finished");
+    let notice = journal.record(event, false).unwrap().unwrap();
+    for settings_known in [false, true] {
+        let mut delivery = BTreeMap::from([(notice.event.target(), notice.clone())]);
+        drop_unwanted(&mut journal, &mut delivery, settings_known, |_| false).unwrap();
+        assert!(delivery.is_empty());
+        assert_eq!(journal.list().unwrap()[0].delivered, settings_known);
+    }
+}
+
+#[test]
 fn what_the_settings_no_longer_allow_leaves_the_desktop_and_stays_unread() {
     let event = attention_event(TerminalId::new(), "finished");
     let root = tempfile::tempdir().unwrap();
