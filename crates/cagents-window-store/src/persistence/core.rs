@@ -3183,16 +3183,7 @@ impl StateStore {
     pub fn shutdown(&self) -> Result<()> {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;
-        let transaction = inner
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        set_metadata(&transaction, "clean_shutdown", "1")?;
-        set_metadata(
-            &transaction,
-            "last_shutdown_unix_ms",
-            &now_unix_ms().to_string(),
-        )?;
-        transaction.commit()?;
+        mark_clean_shutdown(&mut inner.connection)?;
         // Fold the WAL back into the database and reset it to zero length.
         // Without this the sidecar keeps its high-water mark forever — a 400 KB
         // database was shipping a 4 MB WAL — and a checkpoint failure is not
@@ -3496,6 +3487,18 @@ fn prepare_private_database(path: &Path) -> io::Result<()> {
             .open(path)?;
         validate_and_privatize_open_file(path, &file)?;
     }
+    Ok(())
+}
+
+fn mark_clean_shutdown(connection: &mut Connection) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    set_metadata(&transaction, "clean_shutdown", "1")?;
+    set_metadata(
+        &transaction,
+        "last_shutdown_unix_ms",
+        &now_unix_ms().to_string(),
+    )?;
+    transaction.commit()?;
     Ok(())
 }
 
