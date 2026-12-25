@@ -202,7 +202,10 @@ impl Chat {
     /// `change`.
     fn is_back(&mut self, change: impl FnOnce(&mut Snapshot)) {
         self.turn = self.turn.next();
-        make_attempt(&mut self.app, self.card);
+        // What was sent meanwhile has the window ask at once.
+        if attempt(&self.app, self.card).is_none() {
+            make_attempt(&mut self.app, self.card);
+        }
         self.connects(change);
     }
 
