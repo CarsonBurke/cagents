@@ -154,16 +154,16 @@ fn a_narrowing_list_drops_the_least_useful_columns_then_stacks() {
         }
     }
     assert_eq!(dropped, Column::DROP_ORDER.to_vec());
-    // The session and week stay, on narrower meters, before they stack.
+    // The week and session stay, on narrower meters, before they stack.
     let narrow = layout(640.0);
-    assert_eq!(narrow.columns, [Column::Session, Column::Weekly]);
+    assert_eq!(narrow.columns, [Column::Weekly, Column::Session]);
     assert_eq!(narrow.meter, NARROW_METER_WIDTH);
     assert!(!narrow.stacked);
     // A narrower meter has no room for when its window resets beside when
     // it runs out.
     assert!(narrow.tight_meters());
     let stacked = layout(520.0);
-    assert_eq!(stacked.columns, [Column::Session, Column::Weekly]);
+    assert_eq!(stacked.columns, [Column::Weekly, Column::Session]);
     assert!(stacked.stacked && !stacked.compact_toolbar);
     assert!(layout(400.0).compact_toolbar);
 }
@@ -380,10 +380,10 @@ fn model_pools_are_lines_of_their_own_in_the_session_and_week_columns() {
     assert_eq!(used("Claude and GPT models", true), Some(0.86));
     assert_eq!(used("Claude and GPT models", false), None);
     // No "Model week" column of a pool's figures: they are the pools'
-    // own, under their names.
+    // own, under their names, with Week first.
     assert_eq!(
         shown_columns(&state, &[Provider::Antigravity]),
-        [Column::Session, Column::Weekly]
+        [Column::Weekly, Column::Session]
     );
     // A warning from the other pool is not Gemini's.
     let gemini = &snapshot.windows[0];
@@ -504,11 +504,11 @@ fn columns_no_listed_account_reports_are_left_out() {
         ..State::default()
     };
     let providers = [Provider::Claude, Provider::Codex];
-    // With no figures anywhere, the session and week keep their room
+    // With no figures anywhere, the week and session keep their room
     // for what each row says in their place.
     assert_eq!(
         shown_columns(&state, &providers),
-        [Column::Session, Column::Weekly]
+        [Column::Weekly, Column::Session]
     );
     state.accounts.insert(0, weekly);
     // No session, model window or extra usage anywhere.
@@ -520,7 +520,7 @@ fn columns_no_listed_account_reports_are_left_out() {
         .push(account_with(Provider::Codex, 3, Some((0.1, 900))));
     assert_eq!(
         shown_columns(&state, &providers),
-        [Column::Session, Column::Weekly]
+        [Column::Weekly, Column::Session]
     );
     // An account the pane does not list does not keep a column.
     state.accounts[2] = AccountState::new(Account::system(Provider::Codex));
@@ -535,7 +535,7 @@ fn a_missing_figure_says_why() {
     let id = Account::system(Provider::Claude).id();
     app.account_ui.set_session_usage_fixture(&id, Some(0.4));
     let account = app.account_ui.account(&id).unwrap();
-    let columns = [Column::Session, Column::Weekly, Column::Credits];
+    let columns = [Column::Weekly, Column::Session, Column::Credits];
     let labels: Vec<String> = accessible(
         row(
             &app,
@@ -715,6 +715,53 @@ fn rows_sort_by_headroom_reset_or_name_with_unknowns_last() {
     // its address is known; the system account is named for its CLI.
     assert_eq!(keys(Sort::Name)[0], 1);
     assert_eq!(*keys(Sort::Name).last().unwrap(), 0);
+}
+
+#[test]
+fn session_out_account_keeps_its_week_bar_and_sorts_behind_usable_accounts() {
+    let mut usable = account_with(Provider::Claude, 1, Some((0.2, 500)));
+    usable
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .windows
+        .push(UsageWindow {
+            key: "weekly".into(),
+            kind: account::WindowKind::Weekly,
+            label: "Weekly".into(),
+            used: 0.52,
+            resets_at: Some(500_000),
+            span_secs: Some(7 * 86_400),
+            binding: false,
+        });
+    let mut session_out = account_with(Provider::Claude, 2, Some((1.0, 500)));
+    let snapshot = session_out.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.windows.push(UsageWindow {
+        key: "weekly".into(),
+        kind: account::WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 0.38,
+        resets_at: Some(500_000),
+        span_secs: Some(7 * 86_400),
+        binding: false,
+    });
+    snapshot.status = UsageStatus::Limited;
+
+    let state = State {
+        accounts: vec![session_out, usable],
+        now_ms: 1_000,
+        ..State::default()
+    };
+    // Usable account (48% week) sorts ahead of session-blocked account (62% week).
+    let sorted: Vec<u128> = rows(&state, Provider::Claude, Sort::Headroom)
+        .iter()
+        .map(|row| row.account.registry_key().unwrap().as_u128())
+        .collect();
+    assert_eq!(sorted, [1, 2]);
+    // Session-out account with 62% week left keeps its meter bars rather than
+    // collapsing into a single "Out of usage" problem banner.
+    assert!(problem(&state, &state.accounts[0], state.now_ms).is_none());
 }
 
 #[test]
