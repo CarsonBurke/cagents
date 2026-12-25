@@ -10,7 +10,10 @@ use cosmic::{
 
 use crate::{
     design::{self, Tone, space},
-    interaction::{DisabledReason, TipBody, disabled_tooltip, tooltip, tooltip_above},
+    interaction::{
+        DisabledReason, TipBody, disabled_tooltip, tooltip, tooltip_above, tooltip_above_described,
+        tooltip_described,
+    },
 };
 
 /// How large an icon target is.
@@ -171,7 +174,8 @@ impl<'a, Message> IconButton<'a, Message> {
 
     /// The accessible name, for a toggle whose tooltip says what a press
     /// does ("Show all projects") while its name stays the same in either
-    /// state. Defaults to the tooltip's title.
+    /// state, or one that also says what the control acts on ("Dismiss the
+    /// offer for studio" for "Dismiss"). Defaults to the tooltip's title.
     pub fn name(mut self, name: impl Into<Cow<'a, str>>) -> Self {
         self.name = Some(name.into());
         self
@@ -289,6 +293,7 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             .height(scale.target())
             .padding(0)
             .on_press_maybe(on_press);
+        let titled = says_in_full(&name, label.title());
         let disabled_reason = DisabledReason::new(disabled_reason, enabled);
         if let Some(description) = disabled_reason
             .description(&name)
@@ -311,6 +316,10 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
         disabled_reason.wrap(button, |button| {
             if focus_stop && !enabled {
                 disabled_tooltip(button, label)
+            } else if titled && tip_above {
+                tooltip_above_described(button, label, "")
+            } else if titled {
+                tooltip_described(button, label, "")
             } else if tip_above {
                 tooltip_above(button, label)
             } else {
@@ -318,6 +327,16 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             }
         })
     }
+}
+
+/// Whether `name` is `title` said in full: every word of the title in its
+/// order, with others among them, as "Copy the command ls" is of "Copy
+/// command". The title then tells a screen reader nothing more.
+fn says_in_full(name: &str, title: &str) -> bool {
+    let mut words = name.split_whitespace();
+    title
+        .split_whitespace()
+        .all(|word| words.any(|said| said == word))
 }
 
 /// Independent toolbar commands, grouped by spacing without a selector surface.
@@ -1022,6 +1041,31 @@ mod tests {
                 .into(),
         );
         assert_eq!(command.toggled(), None, "a command is not a toggle");
+    }
+
+    /// A tooltip shorter than the control's name is not read after it; one
+    /// that says something else is.
+    #[test]
+    fn a_name_that_says_the_tooltip_in_full_is_not_followed_by_it() {
+        for (tip, name, description) in [
+            ("Dismiss", "Dismiss the offer for studio", None),
+            ("Copy command", "Copy the command ls", None),
+            (
+                "Show all projects",
+                "Show projects needing attention",
+                Some("Show all projects"),
+            ),
+        ] {
+            for above in [false, true] {
+                let control = icon_button(crate::ui_controls::Icon::Close, tip)
+                    .name(name)
+                    .on_press(());
+                let control = if above { control.tip_above() } else { control };
+                let node = published(control.into());
+                assert_eq!(node.label(), Some(name));
+                assert_eq!(node.description(), description, "{name}");
+            }
+        }
     }
 
     /// A disabled control's reason is its description, and only while it

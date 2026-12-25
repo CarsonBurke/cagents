@@ -2306,6 +2306,51 @@ fn a_chord_shows_as_the_keys_its_platform_prints() {
     );
 }
 
+/// A screen reader is given a chord in words, with no symbol or punctuation
+/// left for it to pass over.
+#[test]
+fn a_chord_is_spoken_in_words() {
+    let spoken = |raw: &str, platform| ShownChord::parse(raw).unwrap().spoken(platform);
+    let linux = ShortcutPlatform::Linux;
+    let mac = ShortcutPlatform::MacOs;
+    assert_eq!(spoken("shift+ctrl+p", linux), "Control Shift P");
+    assert_eq!(spoken("Super+Alt+t", linux), "Alt Super T");
+    assert_eq!(spoken("Ctrl+Comma", linux), "Control Comma");
+    assert_eq!(spoken("Alt+Down", linux), "Alt Down Arrow");
+    assert_eq!(spoken("Alt+PageUp", linux), "Alt Page Up");
+    assert_eq!(spoken("Shift+F8", linux), "Shift F8");
+    assert_eq!(spoken("Ctrl+Space", linux), "Control Space");
+    assert_eq!(spoken("Escape", linux), "Escape");
+    assert_eq!(spoken("Shift+Enter", linux), "Shift Enter");
+
+    assert_eq!(spoken("Cmd+Shift+P", mac), "Shift Command P");
+    assert_eq!(
+        spoken("ctrl+option+cmd+shift+k", mac),
+        "Control Option Shift Command K"
+    );
+    assert_eq!(spoken("Cmd+Enter", mac), "Command Return");
+    assert_eq!(spoken("Cmd+Backspace", mac), "Command Delete");
+    assert_eq!(spoken("Option+Tab", mac), "Option Tab");
+
+    for platform in [linux, mac] {
+        for character in SHORTCUT_CHARACTERS.chars() {
+            let key = ShownKey::Bound(ShortcutKey::Character(character));
+            let chord = ShownChord {
+                control: false,
+                alt: false,
+                shift: false,
+                logo: false,
+                key,
+            };
+            let words = chord.spoken(platform);
+            assert!(
+                words.chars().all(|c| c.is_alphanumeric() || c == ' '),
+                "{character}: {words}"
+            );
+        }
+    }
+}
+
 /// A hand-written revision-7 table that lists only some actions leaves the
 /// rest on their revision-7 defaults, so revision 8 moves those as it
 /// moves listed ones: onto the new chord when it is free, and otherwise
