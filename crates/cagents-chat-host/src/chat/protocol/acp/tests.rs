@@ -9620,20 +9620,50 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     assert_eq!(follows(&switched, false), (true, None));
 }
 
+/// An Antigravity chat that asks, and the directories it keeps records in.
+fn restartable() -> ([tempfile::TempDir; 2], Acp) {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let launch = antigravity_launch(home.path(), &["--mode", "default"]);
+    let records = antigravity_records(data.path(), home.path());
+    let startup =
+        antigravity::startup_following_choice(&launch, Some(&records), false, false).unwrap();
+    let (_, acp) = prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+    ([data, home], acp)
+}
+
+/// A prompt the agent leaves unanswered after a stop holds back neither a
+/// mode that needs a new process nor putting the idle chat away.
+#[test]
+fn a_prompt_left_unanswered_by_a_stop_does_not_hold_a_restart() {
+    let (_directories, mut acp) = restartable();
+    ready(&mut acp);
+    let first = prompt(&mut acp, "hold");
+    steer(&mut acp, "more");
+    assert!(acp.control_pending());
+    acp.command(Command::Interrupt).unwrap();
+    let ended = acp
+        .receive(reply(&first, json!({"stopReason": "cancelled"})))
+        .unwrap();
+    assert_eq!(finished(&ended), Some(Kind::Cancelled));
+    assert!(!acp.control_pending());
+
+    let step = acp
+        .command(Command::SetPermissionMode {
+            mode: BYPASS.into(),
+        })
+        .unwrap();
+    assert!(statuses(&step).is_empty(), "nothing is waited for");
+    assert!(acp.take_restart().unwrap().is_ok());
+}
+
 /// The process a permission mode needs starts what was queued behind the turn
 /// the change waited on, but not what a stop left to the reader, who may have
 /// chosen the mode that approves everything.
 #[test]
 fn a_restart_for_a_mode_leaves_a_held_queue_to_the_reader() {
     for stop in [false, true] {
-        let data = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let launch = antigravity_launch(home.path(), &["--mode", "default"]);
-        let records = antigravity_records(data.path(), home.path());
-        let startup =
-            antigravity::startup_following_choice(&launch, Some(&records), false, false).unwrap();
-        let (_, mut acp) =
-            prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+        let (_directories, mut acp) = restartable();
         let session = ready(&mut acp);
         let running = prompt(&mut acp, "Keep going");
         acp.command(send("Then clean up", PromptMode::Queue))

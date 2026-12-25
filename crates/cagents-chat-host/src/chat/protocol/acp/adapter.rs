@@ -653,10 +653,7 @@ impl Adapter for Acp {
         self.setting_in_flight
             || !self.settings.is_empty()
             || self.restart_to.is_some()
-            || self
-                .pending
-                .values()
-                .any(|pending| !matches!(pending, Pending::ListTitle { .. }))
+            || self.reply_pending()
     }
 
     fn mode_pending(&self) -> bool {
