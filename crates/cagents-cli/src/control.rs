@@ -3015,6 +3015,9 @@ fn terminal_input(
     if enter {
         if text.ends_with('\n') {
             text.pop();
+            if text.ends_with('\r') {
+                text.pop();
+            }
         }
         text.push('\r');
     }

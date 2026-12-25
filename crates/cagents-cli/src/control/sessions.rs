@@ -895,7 +895,8 @@ pub(super) fn listing_json<'a>(
 /// `relation` is `me`, `parent` or `child`, and left out for a peer.
 /// `surface` is left out for a chat. `state` is the one a listing shows:
 /// `exited` or `limited` outrank the provider's last activity, and a live
-/// terminal with no observed agent has none. `background` says, for a person,
+/// terminal with no observed agent has none. `needs` is what it waits for an
+/// answer to. `background` says, for a person,
 /// what an agent at rest left running or when it runs again. `project`
 /// is the open project's name, `worktree` the checkout containing
 /// `directory` where that is not `directory` itself, and `account` the ID
@@ -1710,7 +1711,7 @@ fn context_parts(
     if let Some(needs) = needs(row.member) {
         context.push(Part::Kept(format!(
             "needs: {}",
-            super::format::plain(needs)
+            super::format::clip(&super::format::plain(needs), TITLE_WIDTH)
         )));
     }
     if row.limit.is_none()
@@ -1802,7 +1803,8 @@ fn context_parts(
     context
 }
 
-/// How many columns of a title a row shows; the whole title is in `--json`.
+/// How many columns of a title, or of what a session asks, a row shows; the
+/// whole of it is in `--json`.
 const TITLE_WIDTH: usize = 60;
 
 /// How many columns of an account's label a listing or an account phrase

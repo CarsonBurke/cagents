@@ -117,23 +117,28 @@ pub(super) fn inbox(arguments: InboxArgs) -> Result<CommandOutput, AppError> {
     } else {
         client.read(query)?
     };
-    let timed_out = arguments.wait && messages.is_empty();
+    Ok(new_messages(&messages, arguments.wait))
+}
+
+/// What `inbox` prints of the new `messages`. None after having `waited` is
+/// a wait that ran out.
+fn new_messages(messages: &[Message], waited: bool) -> CommandOutput {
+    let mut data = json!({ "messages": messages });
     let human = if messages.is_empty() {
+        if waited {
+            data["outcome"] = json!("timed_out");
+        }
         "No new messages".to_owned()
     } else {
         let mut lines: Vec<_> = messages.iter().map(message_lines).collect();
-        lines.push(reply_hint(&super::format::program(), &messages));
+        lines.push(reply_hint(&super::format::program(), messages));
         lines.join("\n\n")
     };
-    let mut data = json!({ "messages": messages });
-    if timed_out {
-        data["outcome"] = json!("timed_out");
-    }
-    Ok(CommandOutput {
+    CommandOutput {
         command: "inbox",
         human,
         data,
-    })
+    }
 }
 
 /// The lines of a received message's body `inbox --all` shows unless given
@@ -686,6 +691,12 @@ mod tests {
     fn parse(arguments: &[&str]) -> Result<TopCommand, clap::Error> {
         Cli::try_parse_from(std::iter::once("cagents").chain(arguments.iter().copied()))
             .map(|cli| cli.command)
+    }
+
+    #[test]
+    fn only_a_wait_that_ran_out_is_no_success() {
+        assert_eq!(new_messages(&[], true).data["outcome"], "timed_out");
+        assert!(new_messages(&[], false).data.get("outcome").is_none());
     }
 
     #[test]

@@ -2876,6 +2876,8 @@ fn terminal_write_types_its_text_and_presses_enter_where_asked() {
     let path = file.path().to_str().unwrap();
     assert_eq!(typed(&["--file", path]), "one\ntwo\n");
     assert_eq!(typed(&["--file", path, "--enter"]), "one\ntwo\r");
+    std::fs::write(file.path(), "one\r\n").unwrap();
+    assert_eq!(typed(&["--file", path, "--enter"]), "one\r");
 
     let id = cagents::model::TerminalId::new().to_string();
     assert!(super::Cli::try_parse_from(["cagents", "terminal", "write", &id]).is_err());
