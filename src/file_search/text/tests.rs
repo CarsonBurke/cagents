@@ -463,3 +463,12 @@ fn matches_at_the_edges_of_lines_are_found_among_other_lines() {
         assert_eq!(matches.len(), expected, "{query}");
     }
 }
+
+/// A window compares what it reads with what a search on another computer
+/// found, which another build of cagents can have made.
+#[test]
+fn neighbours_are_the_same_in_every_build() {
+    assert_eq!(neighbours("", ""), 0x3149_5673_91a9_e071);
+    assert_eq!(neighbours("one", "three"), 0x3844_7393_6369_0c27);
+    assert_eq!(neighbours("on", "ethree"), 0xa494_7442_0a7e_2aff);
+}

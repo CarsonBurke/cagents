@@ -21,6 +21,9 @@ use cagents::*;
 #[cfg(test)]
 use cagents_window_store as persistence;
 
+// The daemon runs the same search for a window on another computer.
+pub use cagents::file_search::text as project_search;
+
 #[cfg(all(test, target_os = "linux"))]
 mod accessibility_bus_tests;
 pub mod automation_ui;
@@ -69,7 +72,6 @@ pub mod notifications_ui;
 pub mod operation_recovery;
 pub mod pdf_viewer;
 pub mod picture_grid;
-pub mod project_search;
 pub mod project_search_ui;
 pub mod prompt_answering_ui;
 pub mod pull_request_observations;
