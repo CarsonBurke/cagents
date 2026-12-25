@@ -3451,11 +3451,16 @@ pub fn request_unless_busy(operation: Operation) -> Result<Reply, crate::control
 }
 
 /// A User connection to the daemon, started if need be, on the connection
+/// whose handshake proved it ready, together with its socket path.
+fn ready_daemon() -> Result<crate::terminal::ReadyDaemon, ReadyError> {
+    crate::terminal::connect_ready_daemon()
+        .map_err(|error| ready_error(error, crate::device::is_remote()))
+}
+
+/// A User connection to the daemon, started if need be, on the connection
 /// whose handshake proved it ready.
 fn ready_client() -> Result<crate::control::ControlClient, ReadyError> {
-    crate::terminal::connect_ready_daemon()
-        .map(|ready| ready.client)
-        .map_err(|error| ready_error(error, crate::device::is_remote()))
+    ready_daemon().map(|ready| ready.client)
 }
 
 /// [`ready_client`] for an action a person asked for, on the selected
@@ -3584,19 +3589,52 @@ impl From<String> for Failure {
     }
 }
 
-/// [`request_with`] that tells a refusal from a failure to reach the device.
-pub(crate) fn request_refusable(
+/// An authenticated connection to the selected daemon, together with the
+/// socket path it connected to, for a caller that reuses the connection.
+fn connect_described_with_socket<E: From<String>>(
+    authority: crate::agent_execution::Authority,
+    no_start: bool,
+    selected_socket: impl FnOnce() -> Result<PathBuf, String>,
+    ready_daemon: impl FnOnce() -> Result<crate::terminal::ReadyDaemon, ReadyError>,
+    mut describe: impl FnMut(crate::control::ControlError) -> E,
+) -> Result<(PathBuf, crate::control::ControlClient), E> {
+    // A session's capability proves its lineage to the device as the
+    // connection authenticates (`ControlClient::for_device`); the device then
+    // admits only the path lookups a session needs, and refuses the rest.
+    // Presence, including an empty/invalid capability, must never become User
+    // startup or scope. Use the same captured authority after resolving a socket.
+    let (socket, mut client) = if authority.token().is_some() || no_start {
+        let socket = selected_socket()?;
+        let client = crate::control::ControlClient::connect(&socket).map_err(&mut describe)?;
+        (socket, client)
+    } else {
+        let ready = ready_daemon().map_err(|error| match error {
+            ReadyError::Control(error) => describe(error),
+            ReadyError::Other(message) => E::from(message),
+        })?;
+        (ready.socket, ready.client)
+    };
+    client.authenticate(authority).map_err(describe)?;
+    Ok((socket, client))
+}
+
+/// [`request_with`] that tells a refusal from a failure to reach the device,
+/// returning the authenticated client and socket path so the caller can reuse
+/// the connection for its next request.
+pub(crate) fn request_refusable_client(
     operation: Operation,
     authority: crate::agent_execution::Authority,
-) -> Result<Reply, Failure> {
-    request_described(
-        operation,
+) -> Result<(Reply, PathBuf, crate::control::ControlClient), Failure> {
+    let mut describe = refusable;
+    let (socket, mut client) = connect_described_with_socket(
         authority,
         crate::control::daemon_autostart_disabled(),
         || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
-        ready_client,
-        refusable,
-    )
+        ready_daemon,
+        &mut describe,
+    )?;
+    let reply = client.device_operation(operation).map_err(describe)?;
+    Ok((reply, socket, client))
 }
 
 fn refusable(error: crate::control::ControlError) -> Failure {

@@ -1388,7 +1388,7 @@ impl Cagents {
         if self.device_ui.saving() {
             return Some("Wait for the device file to be saved before updating.".into());
         }
-        if let Some(reason) = self.parked_chat_restart_blocker() {
+        if let Some(reason) = self.parked_chat_update_blocker() {
             return Some(reason.into());
         }
         for (card, runtime) in &self.cards {
@@ -1401,7 +1401,7 @@ impl Cagents {
                     (editor.is_dirty() && self.shared_views.holds_editor(*card))
                         .then_some("Save or discard open editor changes before updating.")
                 }),
-                _ => runtime.restart_blocker(),
+                _ => self.pane_update_blocker(runtime),
             };
             if let Some(reason) = reason {
                 return Some(reason.into());

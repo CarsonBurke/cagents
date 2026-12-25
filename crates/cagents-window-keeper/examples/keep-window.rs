@@ -9,7 +9,7 @@ fn main() {
         std::process::exit(2);
     };
     // SAFETY: this is the first thing the process does.
-    let status = unsafe { cagents_window_keeper::run(program, arguments.collect(), &[]) };
+    let status = unsafe { cagents_window_keeper::run(program, arguments.collect(), &[], |_| None) };
     std::process::exit(status.unwrap_or_else(|error| {
         eprintln!("keep-window: {error}");
         1

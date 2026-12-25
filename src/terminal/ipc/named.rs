@@ -1240,6 +1240,19 @@ impl Operation for WorkShow {
     }
 }
 
+/// Fetches the remotes of the project `scope` names so work that landed
+/// upstream counts as landed before `cagents work rm --landed --fetch` reads
+/// the Work board and plans clearing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkFetch {
+    pub scope: crate::work::Scope,
+}
+
+impl Operation for WorkFetch {
+    const CAPABILITY: Capability = Capability::WorkFetch;
+    type Reply = ();
+}
+
 /// Reads and keeps what the person did with items of the Work board: the
 /// comments they left and their last look. JSON, so a field added later is
 /// left out by a peer that doesn't know it.
@@ -2202,6 +2215,39 @@ mod tests {
         assert!(said(0, Capability::DaemonLeaving));
         assert!(!said(1, Capability::DaemonLeaving), "a reply to a request");
         assert!(!said(0, Capability::WorkspaceSequenceNamed));
+    }
+
+    #[test]
+    fn work_fetch_roundtrips_through_named_envelope() {
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let request = WorkFetch {
+            scope: crate::work::Scope::Project("/project".into()),
+        };
+        let frame = NamedEnvelope::new(
+            crate::terminal_ipc::PROTOCOL_VERSION,
+            49,
+            proof.clone(),
+            WorkFetch::CAPABILITY,
+            &request,
+        )
+        .unwrap();
+        assert_eq!(frame.capability(), Some(Capability::WorkFetch));
+        assert_eq!(frame.decode_payload::<WorkFetch>().unwrap(), request);
+
+        let reply = NamedEnvelope::new(
+            crate::terminal_ipc::PROTOCOL_VERSION,
+            49,
+            proof,
+            WorkFetch::CAPABILITY,
+            (),
+        )
+        .unwrap();
+        assert_eq!(reply.capability(), Some(Capability::WorkFetch));
+        reply.decode_payload::<()>().unwrap();
     }
 
     #[test]
