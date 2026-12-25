@@ -795,20 +795,27 @@ pub(super) fn try_writing(path: &Path) -> Result<(), String> {
         store.write(
             &sessions.map(|session| (session, Some(entry.clone()))),
             &sessions.map(|session| (session, Some(who))),
+            &sessions.map(|session| (session, Some(1))),
             &sessions.map(|session| (session, Some(latest.clone()))),
             now,
         )?;
-        let (entries, halted) = (store.load(now)?, store.load_halted()?);
+        let (entries, halted, stopped) = (
+            store.load(now)?,
+            store.load_halted()?,
+            store.load_stopped()?,
+        );
         let latests: BTreeMap<_, _> = store.load_latest(now)?.into_iter().collect();
         if sessions.iter().any(|session| {
             entries.get(session) != Some(&entry)
                 || halted.get(session) != Some(&who)
+                || stopped.get(session) != Some(&1)
                 || latests.get(session) != Some(&latest)
         }) {
             return Err("a chat isn't kept as it was saved".into());
         }
     }
     store.write(
+        &sessions.map(|session| (session, None)),
         &sessions.map(|session| (session, None)),
         &sessions.map(|session| (session, None)),
         &sessions.map(|session| (session, None)),
