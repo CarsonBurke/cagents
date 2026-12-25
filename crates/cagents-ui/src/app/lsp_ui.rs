@@ -570,7 +570,7 @@ impl Cagents {
         };
         self.reconcile_completion_intent(card);
         match revealed {
-            Ok(task) => repository_task(task),
+            Ok(task) => Task::batch([repository_task(task), self.note_editor_place(card)]),
             Err(refusal) => {
                 self.status = Some(TransientNotice::warning(
                     Raised::Asked,
@@ -906,7 +906,7 @@ impl Cagents {
                 // Applying one candidate makes the rest describe text that no longer
                 // exists, and the edit itself produces a `Change` intent that must
                 // reach the server before the next request is answered against it.
-                self.drain_lsp_intents(card)
+                Task::batch([self.drain_lsp_intents(card), self.note_editor_place(card)])
             }
         }
     }
@@ -1074,11 +1074,17 @@ impl Cagents {
                         .attachment
                         .dismiss_editor_popups(&mut self.lsp_ui.manager);
                 }
-                match self.cards.get_mut(&card) {
+                let diagnostic = matches!(action, Action::Diagnostic(_));
+                let task = match self.cards.get_mut(&card) {
                     Some(CardRuntime::Repository(runtime)) => {
                         repository_task(runtime.update(RepositoryAction::Language { card, action }))
                     }
                     _ => Task::none(),
+                };
+                if diagnostic {
+                    Task::batch([task, self.note_editor_place(card)])
+                } else {
+                    task
                 }
             }
             Action::CompleteAt { .. } => Task::none(),

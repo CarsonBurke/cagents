@@ -892,7 +892,7 @@ impl Registry {
     /// already registered: separate homes can hold the same login but have
     /// different histories. Repeating an unambiguous active linked home returns
     /// its original key without changing metadata. Linking an archived home
-    /// restores its row.
+    /// restores its row unless its sign-out is still pending.
     pub fn link(
         &mut self,
         provider: Provider,
@@ -955,7 +955,11 @@ impl Registry {
                     == Some(&path)
         }) {
             let key = existing.key;
-            self.clear_archive(key);
+            if !self.unarchive(key) {
+                return Err(
+                    "This account is still being signed out; finish archiving it first".into(),
+                );
+            }
             return Ok(key);
         }
         self.records.accounts.push(Registered {

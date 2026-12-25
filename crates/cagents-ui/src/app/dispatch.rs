@@ -3367,7 +3367,10 @@ impl Cagents {
             Message::Lsp(event) => {
                 let effect = self.apply_lsp_event(event);
                 if let Some(lsp_ui::LspEffect::Edited(card)) = effect {
-                    return self.drain_lsp_intents(card);
+                    return Task::batch([
+                        self.drain_lsp_intents(card),
+                        self.note_editor_place(card),
+                    ]);
                 }
                 if let Some(lsp_ui::LspEffect::Definition(card, locations)) = effect {
                     if locations.len() == 1

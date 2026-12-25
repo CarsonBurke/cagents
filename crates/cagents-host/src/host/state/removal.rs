@@ -316,6 +316,478 @@ mod tests {
             "eviction loses authority, even when both latest-worker reads are None"
         );
     }
+
+    #[test]
+    fn held_original_blocks_pane_removal_absence_and_metadata_until_closed() {
+        let (mut state, source, absent_removal) = absence_fixture();
+        let scope = Scope::Worktree {
+            repository: "/fixture".into(),
+            path: "/fixture".into(),
+        };
+
+        // 1. An absent held original cannot mint an Absent basis or be deleted.
+        state.hold_original(source.id, "restore failed".into());
+        assert!(!state.startup_custody.contains(&source.id));
+        assert!(!state.removal_in_transition(source.id));
+        assert_eq!(state.startup_state(), StartupState::Ready);
+        assert!(state.terminal_removal_basis(&source).is_err());
+        assert!(state.validate_view_removal(&absent_removal).is_err());
+        assert!(state.startup_custody.remove(&source.id));
+
+        // 2. A resident held original blocks metadata publication and direct
+        // pane removal, while still allowing CloseTerminalSource to read its
+        // exact Worker basis and close/retire it.
+        let worker = crate::terminal::RenderStreamFixture::new(|_| {});
+        state.register_client(1);
+        let live_source = state
+            .finish_spawn(1, source, worker.handle.clone(), false)
+            .unwrap()
+            .session;
+        let live_id = live_source.id;
+        assert!(state.terminal_metadata_target(live_id).is_some());
+
+        state.hold_original(live_id, "restore failed".into());
+        assert!(!state.removal_in_transition(live_id));
+        assert!(state.terminal_metadata_target(live_id).is_none());
+
+        let worker_basis = state.terminal_removal_basis(&live_source).unwrap();
+        assert_eq!(
+            worker_basis,
+            TerminalRemovalBasis::Worker {
+                owner: state.proof().clone(),
+                instance: worker.handle.execution_instance(),
+            }
+        );
+
+        let live_pane = Pane {
+            id: CardId::new(),
+            title: "Held original".into(),
+            user_title: None,
+            agent_title: None,
+            pending_terminal_start: false,
+            width_fraction: 0.5,
+            scope: None,
+            kind: CardKind::Terminal(live_source.clone()),
+        };
+        let worker_removal = ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: 1,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::RemoveSource {
+                registry: uuid::Uuid::new_v4(),
+                repository: "/fixture".into(),
+                before: live_pane.clone(),
+                terminal: Some(worker_basis.clone()),
+                capture: None,
+            },
+        };
+        state
+            .terminals
+            .get_mut(&live_id)
+            .unwrap()
+            .set_resume_hint(Some("stale-overwrite"));
+        let mut updated_source = live_source;
+        updated_source.resume_hint = Some("stale-overwrite".into());
+        let metadata_update = ModelEdit::ChangeView {
+            scope,
+            expected_revision: 1,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::UpdateTerminalSource {
+                before: live_pane.clone(),
+                pane: Pane {
+                    kind: CardKind::Terminal(updated_source),
+                    ..live_pane
+                },
+                worker: worker_basis,
+            },
+        };
+        assert!(matches!(
+            state.validate_view_removal(&worker_removal),
+            Err(EditError::RemovalConflict)
+        ));
+        assert!(matches!(
+            state.validate_view_removal(&metadata_update),
+            Err(EditError::RemovalConflict)
+        ));
+
+        // Closing the held original retires its hold and unblocks pane removal.
+        worker.complete();
+        state.retire_terminal(live_id).unwrap();
+        assert!(!state.startup_custody.holds_original(&live_id));
+        assert!(state.validate_view_removal(&worker_removal).is_ok());
+        assert!(state.validate_view_removal(&metadata_update).is_ok());
+    }
+
+    #[test]
+    fn held_agent_blocks_pane_removal_and_metadata_while_preserving_retained_close_flow() {
+        let (mut state, source, absent_removal) = absence_fixture();
+        let scope = Scope::Worktree {
+            repository: "/fixture".into(),
+            path: "/fixture".into(),
+        };
+        let make_held_agent = |sources| HeldAgent {
+            agent: None,
+            title: None,
+            reason: "console reconnect failed".into(),
+            helper: crate::daemon::holder_registry::Process {
+                pid: i32::MAX - 1,
+                start: 1,
+            },
+            sources,
+            runs: None,
+        };
+        let make_chat = |chat_id, paired: Option<TerminalSession>| crate::chat::Session {
+            id: chat_id,
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                session_id: Some("held-agent-conversation".into()),
+                recipe: source.launch.clone(),
+                draft_model: None,
+            },
+            proof: None,
+            terminal: paired.map(Box::new),
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        };
+        let remove_pane =
+            |kind: CardKind, terminal: Option<TerminalRemovalBasis>| ModelEdit::ChangeView {
+                scope: scope.clone(),
+                expected_revision: 1,
+                operation: uuid::Uuid::new_v4(),
+                change: Change::RemoveSource {
+                    registry: uuid::Uuid::new_v4(),
+                    repository: "/fixture".into(),
+                    before: Pane {
+                        id: CardId::new(),
+                        title: "Held agent".into(),
+                        user_title: None,
+                        agent_title: None,
+                        pending_terminal_start: false,
+                        width_fraction: 0.5,
+                        scope: None,
+                        kind,
+                    },
+                    terminal,
+                    capture: None,
+                },
+            };
+
+        // 1. A held agent whose leftover console is still in `terminals` blocks
+        // metadata publication, UpdateTerminalSource, and direct pane deletion.
+        let console = TerminalSession {
+            id: TerminalId::new(),
+            ..source.clone()
+        };
+        let worker = crate::terminal::RenderStreamFixture::new(|_| {});
+        state.register_client(1);
+        let live_console = state
+            .finish_spawn(1, console, worker.handle.clone(), false)
+            .unwrap()
+            .session;
+        let console_id = live_console.id;
+        assert!(state.terminal_metadata_target(console_id).is_some());
+        let console_basis = state.terminal_removal_basis(&live_console).unwrap();
+        let console_pane = Pane {
+            id: CardId::new(),
+            title: "Held console".into(),
+            user_title: None,
+            agent_title: None,
+            pending_terminal_start: false,
+            width_fraction: 0.5,
+            scope: None,
+            kind: CardKind::Terminal(live_console.clone()),
+        };
+        let console_removal = remove_pane(
+            CardKind::Terminal(live_console.clone()),
+            Some(console_basis.clone()),
+        );
+        state
+            .terminals
+            .get_mut(&console_id)
+            .unwrap()
+            .set_resume_hint(Some("stale-overwrite"));
+        let mut updated_console = live_console;
+        updated_console.resume_hint = Some("stale-overwrite".into());
+        let console_update = ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: 1,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::UpdateTerminalSource {
+                before: console_pane.clone(),
+                pane: Pane {
+                    kind: CardKind::Terminal(updated_console),
+                    ..console_pane
+                },
+                worker: console_basis,
+            },
+        };
+        assert!(state.validate_view_removal(&console_update).is_ok());
+        state.hold_agent(console_id, make_held_agent(Vec::new()));
+        assert!(!state.removal_in_transition(console_id));
+        assert!(state.terminal_metadata_target(console_id).is_none());
+        assert!(matches!(
+            state.validate_view_removal(&console_removal),
+            Err(EditError::RemovalConflict)
+        ));
+        assert!(matches!(
+            state.validate_view_removal(&console_update),
+            Err(EditError::RemovalConflict)
+        ));
+        state.settle_native_adoption(console_id);
+        assert!(state.terminal_metadata_target(console_id).is_some());
+        assert!(state.validate_view_removal(&console_update).is_ok());
+        worker.complete();
+        state.retire_terminal(console_id).unwrap();
+
+        // 2. A held agent referencing a cross-ID paired terminal blocks removal
+        // of both the paired terminal pane and the chat pane until settled.
+        let paired_source = TerminalSession {
+            id: TerminalId::new(),
+            ..source.clone()
+        };
+        let paired_basis = state.terminal_removal_basis(&paired_source).unwrap();
+        let paired_removal = remove_pane(
+            CardKind::Terminal(paired_source.clone()),
+            Some(paired_basis),
+        );
+        let cross_chat_id = TerminalId::new();
+        assert_ne!(cross_chat_id, paired_source.id);
+        let cross_chat = make_chat(cross_chat_id, Some(paired_source));
+        let cross_chat_removal = remove_pane(CardKind::Chat(cross_chat.clone()), None);
+        state.hold_agent(cross_chat_id, make_held_agent(vec![cross_chat]));
+        assert!(state.validate_view_removal(&paired_removal).is_err());
+        assert!(state.validate_view_removal(&cross_chat_removal).is_err());
+        state.settle_native_adoption(cross_chat_id);
+        assert!(state.validate_view_removal(&paired_removal).is_ok());
+        assert!(state.validate_view_removal(&cross_chat_removal).is_ok());
+
+        // 3. A held agent whose console is absent blocks direct pane deletion
+        // while keeping `terminal_removal_basis` (Absent) and
+        // `reserve_retained_terminal_close` working for `end_held_agent`.
+        let chat_session = make_chat(source.id, None);
+        let chat_removal = remove_pane(CardKind::Chat(chat_session.clone()), None);
+        state.hold_agent(source.id, make_held_agent(vec![chat_session]));
+        assert_eq!(state.startup_state(), StartupState::Ready);
+        assert!(!state.removal_in_transition(source.id));
+        assert!(state.validate_view_removal(&absent_removal).is_err());
+        assert!(state.validate_view_removal(&chat_removal).is_err());
+
+        let host = Arc::new(HostLock::new(state));
+        let fence = {
+            let mut state = host.lock().unwrap();
+            let basis = state.terminal_removal_basis(&source).unwrap();
+            assert!(matches!(basis, TerminalRemovalBasis::Absent { .. }));
+            state
+                .reserve_retained_terminal_close(&host, &source, &basis, || {
+                    ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, "fixture", true)
+                })
+                .unwrap()
+        };
+        host.lock().unwrap().settle_native_adoption(source.id);
+        drop(fence);
+        let state = host.lock().unwrap();
+        assert!(state.validate_view_removal(&absent_removal).is_ok());
+        assert!(state.validate_view_removal(&chat_removal).is_ok());
+    }
+
+    #[test]
+    fn handoff_terminal_blocks_removal_basis_metadata_and_view_changes() {
+        let (mut state, source, absent_removal) = absence_fixture();
+        let chat_id = TerminalId::new();
+        assert_ne!(chat_id, source.id);
+
+        // 1. Before `spawn_handoff_terminal` installs the replacement, its ID
+        // in `handoff_terminals` blocks absence bases and pane removal.
+        state.handoff_terminals.insert(source.id, chat_id);
+        assert!(state.removal_in_transition(source.id));
+        assert!(state.terminal_removal_basis(&source).is_err());
+        assert!(state.validate_view_removal(&absent_removal).is_err());
+        state.handoff_terminals.remove(&source.id);
+        assert!(!state.removal_in_transition(source.id));
+        assert!(state.terminal_removal_basis(&source).is_ok());
+        assert!(state.validate_view_removal(&absent_removal).is_ok());
+
+        // 2. Once resident in `terminals`, `handoff_terminals` still blocks
+        // basis reads, metadata publication, and view removal/updates.
+        let worker = crate::terminal::RenderStreamFixture::new(|_| {});
+        state.register_client(1);
+        let live = state
+            .finish_spawn(1, source, worker.handle.clone(), false)
+            .unwrap()
+            .session;
+        let live_id = live.id;
+        let basis = state.terminal_removal_basis(&live).unwrap();
+        assert!(state.terminal_metadata_target(live_id).is_some());
+
+        let scope = Scope::Worktree {
+            repository: "/fixture".into(),
+            path: "/fixture".into(),
+        };
+        let pane = Pane {
+            id: CardId::new(),
+            title: "Handoff target".into(),
+            user_title: None,
+            agent_title: None,
+            pending_terminal_start: false,
+            width_fraction: 0.5,
+            scope: None,
+            kind: CardKind::Terminal(live.clone()),
+        };
+        let worker_removal = ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: 1,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::RemoveSource {
+                registry: uuid::Uuid::new_v4(),
+                repository: "/fixture".into(),
+                before: pane.clone(),
+                terminal: Some(basis.clone()),
+                capture: None,
+            },
+        };
+        state
+            .terminals
+            .get_mut(&live_id)
+            .unwrap()
+            .set_resume_hint(Some("handoff-overwrite"));
+        let mut updated = live.clone();
+        updated.resume_hint = Some("handoff-overwrite".into());
+        let update = ModelEdit::ChangeView {
+            scope,
+            expected_revision: 1,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::UpdateTerminalSource {
+                before: pane.clone(),
+                pane: Pane {
+                    kind: CardKind::Terminal(updated),
+                    ..pane
+                },
+                worker: basis,
+            },
+        };
+        assert!(state.validate_view_removal(&worker_removal).is_ok());
+        assert!(state.validate_view_removal(&update).is_ok());
+
+        state.handoff_terminals.insert(live_id, chat_id);
+        assert!(state.removal_in_transition(live_id));
+        assert!(state.terminal_removal_basis(&live).is_err());
+        assert!(state.terminal_metadata_target(live_id).is_none());
+        assert!(matches!(
+            state.validate_view_removal(&worker_removal),
+            Err(EditError::RemovalConflict)
+        ));
+        assert!(matches!(
+            state.validate_view_removal(&update),
+            Err(EditError::RemovalConflict)
+        ));
+
+        state.handoff_terminals.remove(&live_id);
+        assert!(!state.removal_in_transition(live_id));
+        assert!(state.terminal_removal_basis(&live).is_ok());
+        assert!(state.terminal_metadata_target(live_id).is_some());
+        assert!(state.validate_view_removal(&worker_removal).is_ok());
+        assert!(state.validate_view_removal(&update).is_ok());
+        worker.complete();
+    }
+
+    #[test]
+    fn cross_id_paired_terminal_worker_blocks_its_own_and_predecessor_removal() {
+        let (mut state, source, absent_removal) = absence_fixture();
+        let worker = crate::terminal::RenderStreamFixture::new(|_| {});
+        let successor = TerminalSession {
+            id: TerminalId::new(),
+            predecessor: Some(source.id),
+            recovery_origin: Some(source.id),
+            ..source.clone()
+        };
+        state.register_client(1);
+        let live_successor = state
+            .finish_spawn(1, successor, worker.handle.clone(), false)
+            .unwrap()
+            .session;
+        let successor_id = live_successor.id;
+        worker.complete();
+        state.terminals.get_mut(&successor_id).unwrap().running = false;
+        drop(state.unregister_client(1));
+        assert!(!state.is_live(&successor_id));
+        assert!(!state.removal_in_transition(successor_id));
+
+        let successor_basis = state.terminal_removal_basis(&live_successor).unwrap();
+        let successor_removal = ModelEdit::ChangeView {
+            scope: Scope::Worktree {
+                repository: "/fixture".into(),
+                path: "/fixture".into(),
+            },
+            expected_revision: 1,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::RemoveSource {
+                registry: uuid::Uuid::new_v4(),
+                repository: "/fixture".into(),
+                before: Pane {
+                    id: CardId::new(),
+                    title: "Paired successor".into(),
+                    user_title: None,
+                    agent_title: None,
+                    pending_terminal_start: false,
+                    width_fraction: 0.5,
+                    scope: None,
+                    kind: CardKind::Terminal(live_successor),
+                },
+                terminal: Some(successor_basis),
+                capture: None,
+            },
+        };
+        assert!(state.validate_view_removal(&successor_removal).is_ok());
+        assert!(state.terminal_removal_basis(&source).is_ok());
+        assert!(state.validate_view_removal(&absent_removal).is_ok());
+
+        // A cross-ID chat owning this worker via `paired_terminal` (even with
+        // `session.terminal == None`) blocks removing both it and its predecessor.
+        let chat_id = TerminalId::new();
+        assert_ne!(chat_id, successor_id);
+        assert_ne!(chat_id, source.id);
+        let chat = crate::chat::Session {
+            id: chat_id,
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                session_id: Some("cross-id-paired-worker".into()),
+                recipe: source.launch.clone(),
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        };
+        let (chat_handle, _) = crate::chat::runtime::Handle::fixture_remote_attachment_pair();
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            chat_handle,
+            uuid::Uuid::nil(),
+            &chat,
+            Default::default(),
+            Default::default(),
+        );
+        state.chats.insert(
+            chat_id,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: Some(worker.handle.clone()),
+                source_process: None,
+                completion_observed: false,
+                stream,
+            },
+        );
+        assert!(state.validate_view_removal(&successor_removal).is_err());
+        assert!(state.terminal_removal_basis(&source).is_err());
+        assert!(state.validate_view_removal(&absent_removal).is_err());
+
+        state.chats.remove(&chat_id);
+        assert!(state.validate_view_removal(&successor_removal).is_ok());
+        assert!(state.terminal_removal_basis(&source).is_ok());
+        assert!(state.validate_view_removal(&absent_removal).is_ok());
+        let retained = &state.terminals[&successor_id].handle;
+        assert!(retained.same_worker(&worker.handle));
+    }
 }
 
 #[derive(Default)]
@@ -412,6 +884,7 @@ impl HostState {
             || self.startup_custody.contains(&id)
             || self.publication_pending.contains_key(&id)
             || super::super::chat::terminal_claim_pending(self, id)
+            || self.handoff_terminals.contains_key(&id)
             || self.chat_handoffs.contains_key(&id)
             || self.chat_bindings.contains_key(&id)
     }
@@ -499,6 +972,7 @@ impl HostState {
         if self.terminal_retirements.contains_key(&source.id)
             || self.removal_chat_owner(source.id)
             || self.removal_has_terminal_successor(source)
+            || self.startup_custody.holds_original(&source.id)
             || self.startup_state() != crate::terminal_ipc::StartupState::Ready
         {
             return Err(refused());
@@ -531,6 +1005,7 @@ impl HostState {
         if self.shutting_down()
             || self.ordinary_exit_cleanup_pending()
             || self.removal_in_transition(id)
+            || self.startup_custody.protects_terminal(&id)
             || self.terminal_retirements.contains_key(&id)
         {
             return None;
@@ -565,7 +1040,10 @@ impl HostState {
             else {
                 return Err(EditError::RemovalConflict);
             };
-            if !source.same_terminal(observed) || self.removal_in_transition(source.id) {
+            if !source.same_terminal(observed)
+                || self.removal_in_transition(source.id)
+                || self.startup_custody.protects_terminal(&source.id)
+            {
                 return Err(EditError::RemovalConflict);
             }
             if let Some(record) = self.terminals.get(&source.id) {
@@ -602,6 +1080,11 @@ impl HostState {
         let crate::model::CardKind::Terminal(source) = &before.kind else {
             if let crate::model::CardKind::Chat(source) = &before.kind {
                 if self.spawning.contains(&source.id)
+                    || self.startup_custody.protects_terminal(&source.id)
+                    || source
+                        .terminal
+                        .as_ref()
+                        .is_some_and(|term| self.startup_custody.protects_terminal(&term.id))
                     || super::super::chat::shared_removal_in_transition(self, before)
                 {
                     return Err(EditError::RemovalConflict);
@@ -619,6 +1102,7 @@ impl HostState {
             };
         };
         if self.removal_in_transition(source.id)
+            || self.startup_custody.protects_terminal(&source.id)
             || self.terminal_retirements.contains_key(&source.id)
             || self.removal_chat_owner(source.id)
             || self.removal_has_terminal_successor(source)
@@ -716,7 +1200,9 @@ impl HostState {
                     && ((record.session.predecessor == Some(source.id)
                         && self.presentation.has_subscribers(record.session.id))
                         || self.is_live(&record.session.id)
-                        || self.removal_in_transition(record.session.id))
+                        || self.removal_in_transition(record.session.id)
+                        || self.removal_chat_owner(record.session.id)
+                        || self.startup_custody.protects_terminal(&record.session.id))
             })
     }
 
@@ -802,6 +1288,7 @@ impl HostState {
     }
 
     fn removal_chat_owner(&self, id: TerminalId) -> bool {
+        let worker = self.terminals.get(&id).map(|record| &record.handle);
         self.chats.values().any(|record| {
             record.session().id == id
                 || record
@@ -809,6 +1296,12 @@ impl HostState {
                     .terminal
                     .as_ref()
                     .is_some_and(|terminal| terminal.id == id)
+                || worker.is_some_and(|handle| {
+                    record
+                        .paired_terminal
+                        .as_ref()
+                        .is_some_and(|paired| paired.same_worker(handle))
+                })
         })
     }
 }

@@ -296,7 +296,8 @@ impl Homes {
     /// logins and histories. Only directories named exactly by a key are
     /// candidates: a parked removal (`.removing-<key>`) is on its way out,
     /// and anything else in the directory is not a home cagents made. A home
-    /// with a released-sign-in marker (`.released-<key>`) is not offered.
+    /// whose sign-in was released (in `registry` or by a `.released-<key>`
+    /// marker) is not offered.
     #[cfg(any(feature = "host", test))]
     pub fn unregistered(
         &self,
@@ -324,8 +325,7 @@ impl Homes {
                 // `parse_str` also accepts braced, simple and URN spellings,
                 // which are not the name cagents gives a home.
                 if entry.path() != self.path(provider, key)
-                    || self.is_released(provider, key)
-                    || !self.is_unregistered(registry, provider, key)
+                    || !self.is_restorable(registry, provider, key)
                 {
                     continue;
                 }

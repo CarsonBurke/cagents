@@ -791,17 +791,9 @@ fn restore_authenticated(
     {
         drop(state);
         let _ = handle.close();
-        return Err(if !pair_unchanged {
-            SetupError::Invalid(
-                "Native adoption was interrupted before its paired ownership could be installed"
-                    .into(),
-            )
-        } else {
-            SetupError::Unavailable(
-                "Native adoption was interrupted before its paired ownership could be installed"
-                    .into(),
-            )
-        });
+        return Err(SetupError::Unavailable(
+            "Native adoption was interrupted before its paired ownership could be installed".into(),
+        ));
     }
     let observation = Observation {
         after_generation: handle.observe_next_update(),
@@ -858,11 +850,9 @@ fn restore_authenticated(
     {
         drop(state);
         let _ = record.handle().close();
-        return Err(if pair_current {
-            SetupError::Unavailable("Native adoption changed before attachment publication".into())
-        } else {
-            SetupError::Invalid("Native adoption changed before attachment publication".into())
-        });
+        return Err(SetupError::Unavailable(
+            "Native adoption changed before attachment publication".into(),
+        ));
     }
     // This path constructs a Local adopted handle: committing is an atomic
     // flag, not a holder RPC. Keep it uncommitted through every refusal above

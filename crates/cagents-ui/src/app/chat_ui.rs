@@ -446,6 +446,13 @@ impl std::fmt::Debug for Ready {
 }
 
 impl Ready {
+    /// Whether this answer still has a started chat to hand over.
+    fn connects(&self) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|reply| matches!(reply.as_ref(), Some(Ok(_))))
+    }
+
     /// Turns a started reply into a retryable failure, returning the actor the
     /// start produced so the caller decides what becomes of it.
     fn fail(&self, message: String) -> Option<Arc<ClientHandle>> {
@@ -1304,6 +1311,9 @@ pub(super) struct State {
     capacity_offers: HashSet<CardId>,
     /// Starts refused as nonretryable before a runtime exists.
     blocked_starts: HashMap<CardId, blocked_recovery::BlockedStart>,
+    /// Chats that have started, and take over their pages once the files being
+    /// attached there are in their drafts.
+    held_ready: Vec<(Target, Ready)>,
     /// Fresh starts that need the daemon to acknowledge their shared source edit.
     fresh_starts: HashMap<CardId, blocked_recovery::PendingFreshStart>,
     deferred_pane_resumes: HashMap<CardId, pane_resume::DeferredResume>,
@@ -1428,6 +1438,7 @@ impl Default for State {
             fresh_offers: HashSet::new(),
             capacity_offers: HashSet::new(),
             blocked_starts: HashMap::new(),
+            held_ready: Vec::new(),
             fresh_starts: HashMap::new(),
             deferred_pane_resumes: HashMap::new(),
             agent_project_reopens: HashMap::new(),
@@ -1575,6 +1586,8 @@ impl State {
             returns_to_remove: _,
             returns_await_removal: _,
             hidden_returns: _,
+            // Offered again once its page is gone, to let go of what started.
+            held_ready: _,
             pending_queue_checkpoints: _,
             update_recovery: _,
             reattach: _,
@@ -2658,6 +2671,24 @@ impl CachedItem {
                     .contents()
                     .any(|content| !content.images().is_empty())
             })
+    }
+    /// Goes on as the presentation of `read`, the same message as a new
+    /// connection has read it, and says whether it can: it is prepared, and
+    /// not a word has changed.
+    fn take_up(&mut self, read: &Arc<chat::Item>) -> bool {
+        let same = !self.placeholder
+            && !self.preparing
+            && !self.diagnostic
+            && self.item.as_ref().is_some_and(|item| {
+                item.id == read.id && item.role == read.role && item.content == read.content
+            });
+        if same {
+            self.item = Some(Arc::clone(read));
+            // What was built from it acts on the connection before.
+            self.revision = Self::next_revision();
+            self.presentation = Self::next_revision();
+        }
+        same
     }
     /// Marks this message to be prepared again with the current labels, and
     /// says whether its preparation can be restarted. What is shown stays
@@ -3958,6 +3989,9 @@ struct Followup {
     held_for_update: bool,
     /// Whether this is an update's message to resume the work it stopped.
     resumes_work: bool,
+    /// Whether it was sent while its chat's agent was still connecting, which
+    /// it goes to once that has.
+    until_connected: bool,
 }
 
 impl Followup {
@@ -3977,6 +4011,7 @@ impl Followup {
             unsent: false,
             held_for_update: false,
             resumes_work: false,
+            until_connected: false,
         }
     }
 }
@@ -4895,8 +4930,13 @@ pub(super) struct Runtime {
     disconnected: bool,
     /// What the page reads while the chat isn't connected.
     saved_view: Option<saved_view::SavedView>,
+    /// What it last read, and that as the page shows it.
+    saved_shown: Option<(Arc<Snapshot>, Arc<Snapshot>)>,
     /// How the reader's press to connect it went, until it connects.
     connect: saved_view::Connect,
+    /// The start this page last waited for, and whether it has for long
+    /// enough to say so.
+    page_wait: Option<(Target, bool)>,
     /// How the window is putting this disconnected conversation back by
     /// itself (see `reattach`), as its pane says it.
     rejoin: reattach::Rejoin,
@@ -5001,6 +5041,9 @@ pub(super) struct Runtime {
     sought: Option<u64>,
     /// The rows a reader far back keeps while a new connection loads them.
     kept_place: Option<kept_place::KeptPlace>,
+    /// Whether the rows prepared last were those of a [`Self::kept_place`],
+    /// so that the connection's own reading of them is still to come.
+    prepared_kept_rows: bool,
     /// The message of their own the reader is on the way to.
     own_message: Option<own_messages::Going>,
     /// What is said of the one they last came to, and how many they came to:

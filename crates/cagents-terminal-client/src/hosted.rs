@@ -15,7 +15,7 @@ use std::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 
-use cagents::model::{DaemonTurn, HostSessionProof, TerminalId, TerminalSession};
+use cagents::model::{DaemonRun, DaemonTurn, HostSessionProof, TerminalId, TerminalSession};
 
 use cagents::terminal::{
     HostedTerminalStartError, KeyAction, KeyInput, MouseInput, PasteOrigin, RenderSnapshot,
@@ -306,9 +306,11 @@ struct HostedPublishedState {
     scrollback_clear: Mutex<ScrollbackClearUpdates>,
     output_observation: Mutex<OutputObservation>,
     visibility: AtomicU8,
+    /// The daemon that last attached the terminal, or that is expected to.
     proof: Mutex<Option<HostSessionProof>>,
-    /// The daemon's turn that `event_sequence` and `activity` were counted in.
-    turn: Mutex<Option<DaemonTurn>>,
+    /// The run of the daemon that `event_sequence` and `activity` were counted
+    /// in.
+    run: Mutex<Option<DaemonRun>>,
     attachment: Mutex<AttachmentState>,
     attachment_changed: Condvar,
     /// Why the daemon turned the latest connection away, if it did and said
@@ -375,7 +377,7 @@ impl HostedPublishedState {
                 TerminalVisibility::Hidden
             })),
             proof: Mutex::new(expected_host),
-            turn: Mutex::new(None),
+            run: Mutex::new(None),
             attachment: Mutex::new(AttachmentState::default()),
             attachment_changed: Condvar::new(),
             refusal: Mutex::new(None),
@@ -914,6 +916,10 @@ impl HostedPublishedState {
     }
 
     fn confirm_attachment(&self, proof: &HostSessionProof) {
+        *self
+            .proof
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(proof.clone());
         {
             let mut attachment = self
                 .attachment
@@ -987,52 +993,83 @@ impl HostedPublishedState {
     }
 
     fn turn(&self) -> Option<DaemonTurn> {
-        *self
-            .turn
+        self.run
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(|run| run.turn)
     }
 
-    /// Follows the daemon into the turn it answered in. A daemon that took
-    /// over the terminal counts its events and activity anew, so nothing it
-    /// says would be news against an earlier one's counts.
-    fn follow_turn(&self, turn: Option<DaemonTurn>) {
+    fn knows_worker(&self) -> bool {
+        self.execution_instance
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
+    /// The only daemon to connect to, if it matters which. Once the terminal's
+    /// worker is known, that tells whether another daemon hosts the same one.
+    fn expected_host(&self) -> Option<HostSessionProof> {
+        if self.knows_worker() {
+            None
+        } else {
+            self.proof()
+        }
+    }
+
+    /// Follows the terminal to the daemon that answered, in the run it answered
+    /// in, or says that it isn't the one to go on with.
+    ///
+    /// A daemon that is started in place of another takes over its terminals,
+    /// and can have a proof of its own. It is followed within a boot, which no
+    /// terminal outlives, and when it names a later run: a position from
+    /// another daemon's run of the same number would pass for one of its own.
+    fn follow(&self, run: &DaemonRun) -> bool {
+        if !run.proof.is_complete() {
+            return false;
+        }
+        let known = self.knows_worker();
+        if let Some(expected) = self.proof()
+            && expected != run.proof
+            && (!known || expected.boot_id != run.proof.boot_id)
+        {
+            return false;
+        }
         let mut counted_in = self
-            .turn
+            .run
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *counted_in == turn {
-            return;
+        if counted_in.as_ref() == Some(run) {
+            return true;
         }
-        *counted_in = turn;
-        let known = self
-            .execution_instance
+        if let Some(earlier) = counted_in.as_ref()
+            && earlier.proof != run.proof
+            && !matches!(
+                (earlier.turn, run.turn),
+                (Some(earlier), Some(turn)) if turn > earlier
+            )
+        {
+            return false;
+        }
+        *counted_in = Some(run.clone());
+        drop(counted_in);
+        self.proof
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_some();
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_or_insert_with(|| run.proof.clone());
+        // It counts its events and activity anew, so nothing it says would be
+        // news against an earlier one's counts.
         self.worker_unsaid.store(known, Ordering::Release);
         self.event_sequence.store(0, Ordering::Release);
         *self
             .activity
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
-    }
-
-    fn pin_proof(&self, proof: &HostSessionProof) -> bool {
-        if !proof.is_complete() {
-            return false;
-        }
-        let mut pinned = self
-            .proof
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match pinned.as_ref() {
-            Some(expected) => expected == proof,
-            None => {
-                *pinned = Some(proof.clone());
-                true
-            }
-        }
+        // It numbers pictures on from the last one acknowledged to it, and an
+        // unseen view may have acknowledged none of those it has.
+        self.acknowledged_generation
+            .fetch_max(self.generation.load(Ordering::Acquire), Ordering::AcqRel);
+        true
     }
 }
 
@@ -1825,7 +1862,7 @@ impl HostedTerminalHandle {
     #[cfg(all(feature = "ui", any(test, feature = "test-support")))]
     pub(crate) fn set_worker_receipt_for_test(&self, owner: &HostSessionProof, worker: uuid::Uuid) {
         self.inner.stop.request();
-        assert!(self.inner.published.pin_proof(owner));
+        assert!(self.inner.published.follow(&owner.clone().into()));
         assert_eq!(
             self.inner.published.observe_worker(worker),
             SeenWorker::Same
@@ -2806,7 +2843,7 @@ fn serve_connection(
             ),
         );
     }
-    let expected_host = published.proof();
+    let expected_host = published.expected_host();
     let (expected_device, defer_resume) = match remote.as_ref() {
         Some(remote) if !*verified_device_identity => match remote.refresh_expected_id() {
             Ok(Some(id)) => (Some(id), true),
@@ -2939,8 +2976,10 @@ fn serve_connection(
                         message,
                         false,
                     ))
-                } else if published.pin_proof(proof) {
-                    published.follow_turn(turn);
+                } else if published.follow(&DaemonRun {
+                    proof: proof.clone(),
+                    turn,
+                }) {
                     if remote.is_some() && device_id.is_some() {
                         *verified_device_identity = true;
                     }
@@ -3261,14 +3300,20 @@ fn serve_connection(
     let mut awaiting_spawn_probe = false;
     if !attached {
         let (kind, request) = match intent {
-            ConnectionIntent::AuthorizedSpawn { .. } if authorized_existing => (
-                PendingRequest::Attach,
-                ClientRequest::Attach {
-                    terminal_id,
-                    after_generation: published.snapshot_cursor(),
-                    after_event_sequence: published.event_sequence.load(Ordering::Acquire),
-                },
-            ),
+            // The next daemon has the terminal of the one before it, or it is
+            // gone. Whether to start another is not for this view to decide.
+            ConnectionIntent::Spawn(_) | ConnectionIntent::AuthorizedSpawn { .. }
+                if authorized_existing || published.worker_unsaid.load(Ordering::Acquire) =>
+            {
+                (
+                    PendingRequest::Attach,
+                    ClientRequest::Attach {
+                        terminal_id,
+                        after_generation: published.snapshot_cursor(),
+                        after_event_sequence: published.event_sequence.load(Ordering::Acquire),
+                    },
+                )
+            }
             ConnectionIntent::Attach | ConnectionIntent::Observe => (
                 PendingRequest::Attach,
                 ClientRequest::Attach {
@@ -3966,6 +4011,13 @@ fn serve_connection(
                     // it shows and nobody hears of this.
                     published.refused(&error.message);
                     return ConnectionEnd::Retry;
+                }
+                if matches!(request, Some(PendingRequest::Attach))
+                    && published.worker_unsaid.load(Ordering::Acquire)
+                {
+                    // Another daemon answers, and it hasn't got the terminal:
+                    // the one this view was with is gone, and not just a view.
+                    return reject_handshake(events, published, stop, error);
                 }
                 let mut attachment_failed = false;
                 let operation = match request {
