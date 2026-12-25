@@ -317,6 +317,10 @@ pub(super) fn editor_context_menu(
 /// The width of the menu [`toolbar_overflow_id`] opens, as other menus have.
 const FILE_MENU_WIDTH: f32 = 280.0;
 
+/// The tallest that menu grows before it scrolls: what the smallest window
+/// has room for under the toolbar.
+pub(super) const FILE_MENU_MAX_HEIGHT: f32 = 480.0;
+
 /// A command of that menu, dimmed while it can't run.
 fn file_menu_item<'a>(
     icon: impl Into<widget::icon::Handle>,
@@ -808,15 +812,17 @@ fn file_chrome<'a, M: Clone + 'a>(
             .id(toolbar_overflow_id(card))
             .selected(runtime.toolbar_overflow_open)
             .on_press(RepositoryAction::ToggleToolbarOverflow { card });
-        controls.push(crate::ui_controls::popover(
+        controls.push(crate::ui_controls::scrolling_popover(
             more,
             runtime.toolbar_overflow_open.then(|| {
-                widget::container(
+                widget::container(crate::ui_controls::popover_scroll(
                     widget::column::with_children(overflow)
                         .spacing(crate::design::TOOLBAR_GROUP_SPACING),
-                )
+                    widget::Id::new(format!("repository.{card}.more.scroll")),
+                    FILE_MENU_MAX_HEIGHT,
+                    crate::ui_controls::SCROLLING_FRAME,
+                ))
                 .id(toolbar_overflow_content_id(card))
-                .padding(crate::design::TOOLBAR_INSET)
                 .into()
             }),
             widget::popover::Position::Bottom,

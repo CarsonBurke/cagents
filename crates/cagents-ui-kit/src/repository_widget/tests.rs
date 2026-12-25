@@ -16922,6 +16922,56 @@ fn the_file_actions_menu_names_its_commands() {
     assert!(!git.iter().any(|name| has(&plain, name)), "{plain:?}");
 }
 
+/// With more commands than the smallest window has room for, the menu stays
+/// inside it, under the toolbar, and scrolls.
+#[test]
+fn a_long_file_actions_menu_scrolls_inside_a_short_window() {
+    use cosmic::iced::advanced::widget::Operation;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Rectangle, Size};
+    struct Bounds(widget::Id, Option<Rectangle>);
+    impl Operation for Bounds {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn container(&mut self, id: Option<&widget::Id>, bounds: Rectangle) {
+            if id == Some(&self.0) {
+                self.1 = Some(bounds);
+            }
+        }
+    }
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "text\n");
+    runtime.set_external_editors(
+        (0..12)
+            .map(|index| crate::sidebar::SidebarEditor {
+                id: format!("editor-{index}"),
+                name: format!("Editor {index}"),
+                icon: "editor".into(),
+            })
+            .collect(),
+    );
+    drop(runtime.update(RepositoryAction::ToggleToolbarOverflow { card }));
+    let mut renderer = headless_renderer();
+    let mut ui = UserInterface::build(
+        selected_file_toolbar(card, &runtime).unwrap(),
+        Size::new(900.0, 600.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let mut menu = Bounds(toolbar_overflow_content_id(card), None);
+    ui.operate(&renderer, &mut menu);
+    let bounds = menu.1.expect("the open menu");
+    assert!(
+        (bounds.height - super::view::FILE_MENU_MAX_HEIGHT).abs() < 1.0,
+        "{bounds:?}"
+    );
+    assert!(
+        bounds.y > 0.0 && bounds.y + bounds.height <= 600.0,
+        "{bounds:?}"
+    );
+}
+
 /// #3430: the preview's fences are drawn in the editor's syntax theme, which
 /// a change of that theme recolours without waiting for an edit.
 #[test]
