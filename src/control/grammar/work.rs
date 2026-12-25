@@ -24,6 +24,8 @@ pub enum WorkCommand {
         /// project containing the current directory.
         #[arg(long)]
         project: Option<PathBuf>,
+        #[arg(long, value_name = "N", help = super::LIMIT_HELP)]
+        limit: Option<usize>,
     },
     /// Pin a card to a column, overriding the column its state implies.
     Pin {
