@@ -3001,6 +3001,7 @@ impl Cagents {
                     })
                     .into(),
                     widget::selectable_text(self.account_ui.display_home_path(home))
+                        .focus_stop(true)
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                         .into(),
                     crate::ui_controls::button::primary(RELINK_HOME)

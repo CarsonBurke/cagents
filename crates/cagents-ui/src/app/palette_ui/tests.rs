@@ -93,7 +93,7 @@ fn the_selected_row_stands_off_a_hovered_one() {
             unreachable!("palette rows are custom styled");
         };
         // Over the palette's surface, as drawn.
-        let ground = crate::design::component_base(&theme);
+        let ground = crate::design::floating_fill(&theme);
         let over = |fill: cosmic::iced::Color| crate::design::mix(ground, fill, fill.a);
         let chroma = |color: cosmic::iced::Color| {
             color.r.max(color.g).max(color.b) - color.r.min(color.g).min(color.b)
@@ -112,6 +112,32 @@ fn the_selected_row_stands_off_a_hovered_one() {
             distance(hovered, plain) < distance(selected, hovered),
             "plain {plain:?}, hovered {hovered:?}, selected {selected:?}"
         );
+    }
+}
+
+#[test]
+fn overlay_card_uses_elevated_floating_surface_across_themes() {
+    use cosmic::iced::widget::container::Catalog;
+    for theme in [
+        cosmic::Theme::dark(),
+        cosmic::Theme::light(),
+        cosmic::Theme::dark_hc(),
+        cosmic::Theme::light_hc(),
+    ] {
+        let style = theme.style(&overlay_card());
+        let elevated = theme.style(&crate::design::elevated());
+        let expected_fill = crate::design::floating_fill(&theme);
+        assert_eq!(
+            style.background,
+            Some(cosmic::iced::Background::Color(expected_fill))
+        );
+        assert!(
+            (expected_fill.a - 1.0).abs() < 1e-6,
+            "overlay surface fill must be opaque: {expected_fill:?}"
+        );
+        assert_eq!(style.border.color, crate::design::elevated_border(&theme));
+        assert_eq!(style.border, elevated.border);
+        assert_eq!(style.shadow, elevated.shadow);
     }
 }
 

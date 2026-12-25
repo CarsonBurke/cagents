@@ -2403,7 +2403,7 @@ impl Cagents {
             Action::DictationCancelDownload => self.dictation_cancel_install(),
             Action::DictationInstall(model) => {
                 if let Err(message) = self.dictation_install(model) {
-                    self.chat_ui.dictation.problem = Some(message);
+                    self.chat_ui.dictation.attempted(model, Some(message));
                 }
             }
             Action::DictationRemove(model) => self.dictation_remove(model),
@@ -3724,6 +3724,13 @@ impl Cagents {
                     .find(|listed| listed.id == agent && !listed.closed)
                     .cloned()
                 else {
+                    let closed = self.closed_pane(CardId::from_uuid(agent.as_uuid()));
+                    if let Some(closed) = closed.cloned() {
+                        // Uncovered first: it takes the focus as it goes.
+                        let uncovered = self.close_pane_inspector_overlay(target.card);
+                        let opened = self.reopen_closed_chat(&closed, "");
+                        return Task::batch([uncovered, opened.unwrap_or_else(Task::none)]);
+                    }
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
                         "This agent is closed or not open on this device.",

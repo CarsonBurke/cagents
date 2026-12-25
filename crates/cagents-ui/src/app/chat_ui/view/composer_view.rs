@@ -997,7 +997,7 @@ impl Runtime {
             ))
             .id(card_control_id(target.card, COMPOSER_ROWS))
             .height(Length::Shrink),
-            design::component_base,
+            design::floating_fill,
         );
         let mut content: Vec<Element<'_, Message>> = Vec::new();
         if searchable {
@@ -1455,7 +1455,7 @@ impl Runtime {
                             design::scrollbar(),
                         ))
                         .height(Length::Shrink),
-                        design::component_base,
+                        design::floating_fill,
                     ))
                     .max_height(design::MODEL_POPUP_CEILING)
                     .into(),

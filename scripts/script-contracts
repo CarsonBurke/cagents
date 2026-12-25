@@ -481,6 +481,10 @@ JOBS = (
                        "scripts/test-lib", "scripts/cargo_build_layout.py", "scripts/lane_manifest.py", "mise.toml"),
               reads=("src/**.rs", "tests/**.rs", "build/*.rs", "crates/cagents-window-store/src/**.rs",
                      "crates/*/src/lib.rs", "crates/*/src/modules.rs", *MANIFESTS)),
+        Suite("torture restart", "tests/torture_restart.py",
+              sources=("scripts/torture-restart", "scripts/fixture_home.py", "scripts/git_ancestry.py",
+                       "scripts/script_loader.py", "tests/fixtures/chat-composer-claude.sh",
+                       "tests/fixtures/lib/fixture-home.sh")),
     )),
     # The rehearsal's pure contracts: records, comparison, staging and retry.
     # The desktop, installed archives and a real update run only on fw16 (see
