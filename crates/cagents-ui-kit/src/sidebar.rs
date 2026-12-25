@@ -35,7 +35,7 @@ use crate::{
         HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget,
         RemoteRecord, RepoPath, RepositoryId, RepositorySnapshot, SavedDiscard, SnapshotDigest,
         Stash, StatusSnapshot, TrackingState, ValidatedBranchName, ValidatedRefName,
-        WorktreeRecord, build_change_tree, build_file_tree_with_directories, cherry_pick_command,
+        WorktreeRecord, bring_over_command, build_change_tree, build_file_tree_with_directories,
         force_push_command, upstream_log_command,
     },
     splitter::{Edge as SplitterEdge, Splitter},

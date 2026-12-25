@@ -510,9 +510,11 @@ The Source control, Files and Search views:
   over a file you have changed. Pull also stops before replacing a file Git
   ignores here with one the remote has started tracking. If you amended or
   rebased commits that were already pushed, pulling would bring the old ones
-  back, so it isn't offered. The refused push gives the commands to copy into a
-  terminal instead: one that brings over commits from elsewhere, if there are
-  any, and one that replaces what the remote has.
+  back, so it isn't offered. The refused push gives a command to copy into a
+  terminal instead, which replaces what the remote has. If commits from
+  elsewhere are there too, it copies them to your branch first, and pushes only
+  if that worked. If cagents can't name them, it gives a command that lists
+  them.
   A running Git command keeps its progress and blocks another command in that
   worktree until it finishes, including after leaving and returning. Files you
   stage or unstage during a push or fetch, or while others are being staged,

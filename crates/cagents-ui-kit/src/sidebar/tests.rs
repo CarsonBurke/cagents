@@ -7017,8 +7017,12 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     // Joining them would undo the amend that made the remote refuse.
     let (pulls, names) = shows(refused(clean("main", 1), true));
     assert_eq!(pulls, 0);
-    assert!(names.contains("would bring them back"), "{names}");
-    assert!(names.contains("deletes 1 commit there"), "{names}");
+    assert!(
+        names.contains(
+            "main dropped 1 commit of origin/main. Pulling would bring it back. In a terminal, this deletes it"
+        ),
+        "{names}"
+    );
     let push = "git push --force-with-lease=main:aaaaaaaaaaaa origin main:main";
     assert_eq!(copies(refused(clean("main", 1), true)), [push]);
     // The name is another's to choose, and the command is pasted.
@@ -7033,7 +7037,7 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     assert_eq!(copies(unknown.clone()), Vec::<String>::new());
     let (_, names) = shows(unknown);
     assert!(
-        names.contains("Replacing origin/main in a terminal deletes 1 commit there too"),
+        names.contains("Replacing origin/main in a terminal deletes it"),
         "{names}"
     );
     // As where the branch was switched while it was read.
@@ -7064,27 +7068,32 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     };
     let (pulls, names) = shows(shared(Some(&[0xbb, 0xcc])));
     assert_eq!(pulls, 0);
-    assert!(names.contains("2 commits from elsewhere"), "{names}");
-    assert!(names.contains("deletes 3 commits there"), "{names}");
+    assert!(
+        names.contains("origin/main also has 2 commits from elsewhere."),
+        "{names}"
+    );
+    // The push waits for the copies, and is not offered beside them.
+    let bring =
+        |commits: &str| format!("git switch main && git cherry-pick -x {commits} && {push}");
     assert_eq!(
         copies(shared(Some(&[0xbb, 0xcc]))),
-        ["git cherry-pick bbbbbbbbbbbb cccccccccccc", push]
+        [bring("bbbbbbbbbbbb cccccccccccc")]
     );
     // With one brought over, only the other is left to name.
-    assert_eq!(
-        copies(shared(Some(&[0xcc]))),
-        ["git cherry-pick cccccccccccc", push]
+    let one = shared(Some(&[0xcc]));
+    assert_eq!(copies(one.clone()), [bring("cccccccccccc")]);
+    let (_, names) = shows(one);
+    assert!(
+        names.contains("also has 1 commit from elsewhere"),
+        "{names}"
     );
     let (_, names) = shows(shared(Some(&[])));
-    assert!(names.contains("already has copies"), "{names}");
+    assert!(names.contains("has the changes of the rest"), "{names}");
     assert_eq!(copies(shared(Some(&[]))), [push]);
-    assert_eq!(
-        copies(shared(None)),
-        [
-            "git log --cherry-pick --right-only main...aaaaaaaaaaaa",
-            push
-        ]
-    );
+    // Nothing here can tell whether what a list shows was brought over.
+    assert_eq!(copies(shared(None)), ["git log main..aaaaaaaaaaaa"]);
+    let (_, names) = shows(shared(None));
+    assert!(!names.contains("git push"), "{names}");
     // Read again, the offer stays with the refusal, and only on its branch.
     let reread = |branch: &str| {
         let mut next = clean(branch, 0);

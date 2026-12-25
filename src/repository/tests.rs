@@ -1694,6 +1694,47 @@ mod git_contracts {
         assert_eq!(read(), None, "a merge isn't picked like the others");
     }
 
+    /// Git's comparison takes the first two for copies of each other. A commit
+    /// that is only like one here would be deleted by the push.
+    #[test]
+    fn a_commit_that_differs_in_white_space_is_no_copy_and_a_noted_one_is() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let commit = |file: &str, text: &str| {
+            fs::write(root.join(file), text).unwrap();
+            git(root, &["add", file]);
+            git(root, &["commit", "-m", file]);
+            let oid = git_output(root, &["rev-parse", "HEAD"]);
+            Oid::parse(String::from_utf8(oid).unwrap().trim()).unwrap()
+        };
+        let read = || {
+            let snapshot = service().snapshot(root, &CancellationToken::new()).unwrap();
+            assert_eq!(snapshot.upstream_replaced, 1);
+            snapshot.upstream_others
+        };
+        git(root, &["init", "-b", "topic"]);
+        commit("base", "base\n");
+        commit("ours", "one\n");
+        git(root, &["remote", "add", "origin", "elsewhere"]);
+        git(root, &["checkout", "--detach"]);
+        let indented = commit("block", "if x:\n    y\n");
+        let conflicting = commit("both", "theirs\n");
+        git(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+        git(root, &["checkout", "topic"]);
+        git(root, &["branch", "--set-upstream-to", "origin/topic"]);
+        fs::write(root.join("ours"), "two\n").unwrap();
+        git(root, &["commit", "--amend", "-am", "amended"]);
+        commit("block", "if x:\n  y\n");
+        assert_eq!(read(), Some(vec![indented.clone(), conflicting.clone()]));
+
+        // As a conflict leaves it: other changes, and the note of `-x`.
+        fs::write(root.join("both"), "both\n").unwrap();
+        git(root, &["add", "both"]);
+        let note = format!("(cherry picked from commit {conflicting})");
+        git(root, &["commit", "-m", "both", "-m", &note]);
+        assert_eq!(read(), Some(vec![indented]));
+    }
+
     #[test]
     fn a_checkout_during_a_read_pairs_no_branch_with_anothers_upstream() {
         let directory = tempfile::tempdir().unwrap();

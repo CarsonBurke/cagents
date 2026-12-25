@@ -233,24 +233,36 @@ pub fn force_push_command(
 }
 
 /// The command, to paste into a terminal, that brings copies of `commits` to
-/// the branch checked out there.
+/// `branch` and then does [`force_push_command`].
+///
+/// It is one command so that what Git refuses to copy, over a conflict or an
+/// uncommitted change, isn't deleted by the push. `-x` notes in each copy what
+/// it is of, which still tells once a conflict made the two differ. A checkout
+/// that isn't on `branch` goes to it, or stops where another has it.
 #[cfg(any(feature = "ui", feature = "host"))]
-pub fn cherry_pick_command(commits: &[Oid]) -> String {
-    let mut command = "git cherry-pick".to_owned();
-    for commit in commits {
-        command.push(' ');
-        command.push_str(abbreviated(commit));
-    }
-    command
+pub fn bring_over_command(
+    branch: &ValidatedBranchName,
+    commits: &[Oid],
+    target: &PushTarget,
+    seen: &Oid,
+) -> Result<String, ValidationError> {
+    let push = force_push_command(branch, target, seen)?;
+    let commits = commits.iter().map(abbreviated).collect::<Vec<_>>();
+    Ok(format!(
+        "git switch {} && git cherry-pick -x {} && {push}",
+        shell_quote(branch.as_str()),
+        commits.join(" ")
+    ))
 }
 
 /// The command, to paste into a terminal, that lists what `seen`, the commit
-/// shown for the upstream, has and `branch` has no copy of. It ends at that
-/// commit rather than at the upstream, which a fetch moves.
+/// shown for the upstream, has and `branch` lacks. It ends at that commit
+/// rather than at the upstream, which a fetch moves, and leaves out no
+/// copies: Git takes commits that differ in white space for those.
 #[cfg(any(feature = "ui", feature = "host"))]
 pub fn upstream_log_command(branch: &ValidatedBranchName, seen: &Oid) -> String {
-    let range = format!("{}...{}", branch.as_str(), abbreviated(seen));
-    format!("git log --cherry-pick --right-only {}", shell_quote(&range))
+    let range = format!("{}..{}", branch.as_str(), abbreviated(seen));
+    format!("git log {}", shell_quote(&range))
 }
 
 /// Long enough to name one commit in any repository.
@@ -265,22 +277,33 @@ mod tests {
 
     #[cfg(any(feature = "ui", feature = "host"))]
     #[test]
-    fn commits_to_bring_over_are_named_by_id() {
+    fn a_push_waits_for_the_commits_to_bring_over() {
         let oid = |digit: &str| Oid::parse(digit.repeat(40)).unwrap();
-        assert_eq!(
-            cherry_pick_command(&[oid("1"), oid("2")]),
-            "git cherry-pick 111111111111 222222222222"
-        );
-        let log = |branch: &str| {
-            upstream_log_command(&ValidatedBranchName::parse(branch).unwrap(), &oid("a"))
+        let named = |branch: &str| ValidatedBranchName::parse(branch).unwrap();
+        let bring = |branch: &str, commits: &[Oid]| {
+            let target = PushTarget::SetUpstream {
+                remote: "origin".into(),
+                remote_branch: named(branch),
+            };
+            bring_over_command(&named(branch), commits, &target, &oid("a")).unwrap()
         };
         assert_eq!(
-            log("topic"),
-            "git log --cherry-pick --right-only topic...aaaaaaaaaaaa"
+            bring("topic", &[oid("1"), oid("2")]),
+            "git switch topic && git cherry-pick -x 111111111111 222222222222 && \
+             git push --force-with-lease=topic:aaaaaaaaaaaa origin topic:topic"
         );
         assert_eq!(
-            log("a;id"),
-            "git log --cherry-pick --right-only 'a;id...aaaaaaaaaaaa'"
+            bring("a;id", &[oid("1")]),
+            "git switch 'a;id' && git cherry-pick -x 111111111111 && \
+             git push '--force-with-lease=a;id:aaaaaaaaaaaa' origin 'a;id:a;id'"
+        );
+        assert_eq!(
+            upstream_log_command(&named("topic"), &oid("a")),
+            "git log topic..aaaaaaaaaaaa"
+        );
+        assert_eq!(
+            upstream_log_command(&named("a;id"), &oid("a")),
+            "git log 'a;id..aaaaaaaaaaaa'"
         );
     }
 

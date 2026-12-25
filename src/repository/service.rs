@@ -1250,7 +1250,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 reason: error.to_string(),
             })?;
         (*ahead, *behind) = self.ahead_behind(worktree, &head, &upstream.oid, cancellation)?;
-        if *behind <= replaced {
+        /// Telling copies reads what every commit on either side changed.
+        const MOST: u64 = 500;
+        if *behind <= replaced || *ahead + *behind > MOST {
             return Ok((replaced, None));
         }
         let others = match self.upstream_others(worktree, &head, &upstream.oid, &had, cancellation)
@@ -1277,44 +1279,158 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     ) -> Result<Option<Vec<Oid>>, RepositoryError> {
         /// More than this is another line of work, to look through first.
         const FEW: usize = 20;
-        let mut arguments: Vec<String> = [
-            "rev-list",
-            "--cherry-pick",
-            "--right-only",
-            "--topo-order",
-            "--reverse",
-            "--parents",
-        ]
-        .map(str::to_owned)
-        .into();
-        arguments.push(format!("{head}...{upstream}"));
-        arguments.extend(had.iter().map(|oid| format!("^{oid}")));
-        // Copies are told by their changes, which takes reading every commit
-        // the two don't share, and in a partial clone could fetch them.
-        let command = self
-            .git_read(worktree, arguments)
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .timeout(Duration::from_secs(10));
-        let output = self.run_checked(&command, cancellation)?;
-        let listed = String::from_utf8_lossy(&output.stdout);
+        let between = format!("{head}...{upstream}");
+        let had = had.iter().map(|oid| format!("^{oid}")).collect::<Vec<_>>();
+        let read = |options: &[&str], range: &str, had: &[String]| {
+            let arguments = options
+                .iter()
+                .copied()
+                .chain([range])
+                .chain(had.iter().map(String::as_str));
+            self.run_checked(
+                &here_and_brief(self.git_read(worktree, arguments)),
+                cancellation,
+            )
+        };
+        let theirs = read(
+            &[
+                "rev-list",
+                "--right-only",
+                "--topo-order",
+                "--reverse",
+                "--parents",
+            ],
+            &between,
+            &had,
+        )?;
+        let theirs = String::from_utf8_lossy(&theirs.stdout);
+        // `git cherry-pick -x` says of which commit one is a copy, whatever a
+        // conflict made of it.
+        let notes = read(
+            &[
+                "log",
+                "--no-show-signature",
+                "--format=%B",
+                "--fixed-strings",
+                "--grep=(cherry picked from commit ",
+            ],
+            &format!("{upstream}..{head}"),
+            &[],
+        )?;
+        let notes = String::from_utf8_lossy(&notes.stdout);
+        let noted = notes
+            .lines()
+            .filter_map(|line| {
+                line.trim()
+                    .strip_prefix("(cherry picked from commit ")?
+                    .strip_suffix(')')
+            })
+            .collect::<HashSet<_>>();
         let mut others = Vec::new();
-        for line in listed.lines() {
+        for line in theirs.lines() {
             let mut commits = line.split_whitespace();
-            let Some(commit) = commits.next() else {
+            let Some(commit) = commits.next().filter(|commit| !noted.contains(commit)) else {
                 continue;
             };
             // Git can't pick a merge without being told which side of it.
-            if commits.count() > 1 || others.len() == FEW {
+            if commits.count() > 1 {
                 return Ok(None);
             }
-            others.push(Oid::parse_object(commit).map_err(|error| {
-                RepositoryError::InvalidOutput {
+            others.push(commit);
+        }
+        if !others.is_empty() {
+            // Git's own comparison ignores white space, so what it finds is
+            // compared again, exactly.
+            let marked = read(
+                &["rev-list", "--cherry-mark", "--left-right", "--no-merges"],
+                &between,
+                &had,
+            )?;
+            let marked = String::from_utf8_lossy(&marked.stdout);
+            let alike = marked
+                .lines()
+                .filter_map(|line| line.strip_prefix('='))
+                .collect::<Vec<_>>();
+            if !alike.is_empty() {
+                let changes = self.exact_changes(worktree, &alike, cancellation)?;
+                let right = theirs
+                    .lines()
+                    .filter_map(|line| line.split_whitespace().next())
+                    .collect::<HashSet<_>>();
+                let ours = alike
+                    .iter()
+                    .filter(|commit| !right.contains(*commit))
+                    .filter_map(|commit| changes.get(*commit))
+                    .collect::<HashSet<_>>();
+                others.retain(|commit| {
+                    changes
+                        .get(*commit)
+                        .is_none_or(|change| !ours.contains(change))
+                });
+            }
+        }
+        if others.len() > FEW {
+            return Ok(None);
+        }
+        others
+            .into_iter()
+            .map(|commit| {
+                Oid::parse_object(commit).map_err(|error| RepositoryError::InvalidOutput {
                     field: "rev-list",
                     reason: error.to_string(),
-                }
-            })?);
+                })
+            })
+            .collect::<Result<_, _>>()
+            .map(Some)
+    }
+
+    /// What each of `commits` changed, to the byte, but not at which line.
+    /// One that changed nothing is left out.
+    fn exact_changes(
+        &self,
+        worktree: &Path,
+        commits: &[&str],
+        cancellation: &CancellationToken,
+    ) -> Result<HashMap<String, Vec<u8>>, RepositoryError> {
+        let command = here_and_brief(self.git_read(
+            worktree,
+            [
+                "diff-tree",
+                "--stdin",
+                "--root",
+                "-p",
+                "--binary",
+                "--full-index",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+            ],
+        ))
+        .output_limits(8 * 1024 * 1024, DEFAULT_STDERR_LIMIT)
+        .stdin(format!("{}\n", commits.join("\n")).into_bytes());
+        let output = self.run_checked(&command, cancellation)?;
+        let mut changes = HashMap::<String, Vec<u8>>::new();
+        let mut current = None;
+        // A line of a file starts with a space, a sign or a backslash, so none
+        // is taken for one of Git's own.
+        for line in output.stdout.split_inclusive(|byte| *byte == b'\n') {
+            if let Some(commit) = std::str::from_utf8(line.trim_ascii_end())
+                .ok()
+                .filter(|line| matches!(line.len(), 40 | 64) && commits.contains(line))
+            {
+                current = Some(changes.entry(commit.to_owned()).or_default());
+            } else if let Some(change) = &mut current
+                && !line.starts_with(b"index ")
+            {
+                let line: &[u8] = if line.starts_with(b"@@ ") {
+                    b"@@\n"
+                } else {
+                    line
+                };
+                change.extend_from_slice(line);
+            }
         }
-        Ok(Some(others))
+        Ok(changes)
     }
 
     /// How many commits `branch`'s upstream has that `branch`, the one checked
@@ -4121,4 +4237,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
         command
     }
+}
+
+/// `command` for a detail a snapshot can do without: it waits for neither a
+/// slow comparison nor, in a partial clone, for the network.
+fn here_and_brief(command: CommandSpec) -> CommandSpec {
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .timeout(Duration::from_secs(2))
 }

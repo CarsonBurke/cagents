@@ -42,7 +42,7 @@ use parse::{
 mod remedy;
 pub use remedy::git_remedy;
 #[cfg(any(feature = "ui", feature = "host"))]
-pub use remedy::{cherry_pick_command, force_push_command, upstream_log_command};
+pub use remedy::{bring_over_command, force_push_command, upstream_log_command};
 mod service;
 pub use service::GitQuery;
 mod worktree_journal;
