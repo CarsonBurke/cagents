@@ -1,10 +1,10 @@
 //! The inspector's search of a worktree's files: the field, what it looks
 //! for and where, and the matches it found, by file.
 //!
-//! The keyboard stays in the field while Up and Down move through the
-//! matches, each shown in the editor beside; Enter goes to the one chosen.
-//! What was found stays as it was, with the place in it, until the reader
-//! searches for something else.
+//! The keyboard stays in the field while the arrows and Page Up and Page Down
+//! move through the matches, each shown in the editor beside; Enter goes to
+//! the one chosen. What was found stays as it was, with the place in it, until
+//! the reader searches for something else.
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -23,7 +23,7 @@ use cosmic::{
 use crate::{
     design::{self, space},
     editor_search::FindOptions,
-    interaction::{ListScroll, UniformRows},
+    interaction::{Ends, ListScroll, ListStep, UniformRows},
     project_search::{Match, Options, Outcome, Summary},
     ui_controls::{self, FindOption, Icon, listbox},
 };
@@ -37,8 +37,6 @@ const ROWS: UniformRows = UniformRows {
 };
 /// The list before it has been drawn is taken to be this tall.
 const FIRST_VIEW: f32 = 720.0;
-/// How far Page Up and Page Down go.
-const PAGE: isize = 12;
 /// What is shown of a match's line before it, so a match far along a long
 /// line is still in a narrow pane.
 const LEAD: usize = 24;
@@ -64,10 +62,10 @@ pub enum Action {
         offset: f32,
         view: f32,
     },
-    Step(isize),
+    Step(ListStep),
     /// The same with the keyboard in the list, which the field takes back:
     /// the row that has it is no longer the one chosen.
-    Walk(isize),
+    Walk(ListStep),
     /// The match the reader stepped to is still the one chosen.
     Settled(u64),
     /// Go to the chosen match, or the first.
@@ -285,28 +283,31 @@ impl State {
             .collect();
     }
 
-    /// The match `by` rows on from the one chosen, or from the list's start,
-    /// passing over the matches of folded files.
-    fn stepped(&self, by: isize) -> Option<usize> {
-        let shown: Vec<usize> = self
-            .rows
-            .iter()
-            .filter_map(|row| match row {
-                Row::Match { index, .. } => Some(*index),
-                Row::File(_) => None,
+    /// The match `step` reaches from the one chosen, passing over the files'
+    /// names. From a match folded away, it goes on from its file's name.
+    fn stepped(&self, step: ListStep) -> Option<usize> {
+        let current = self.chosen.and_then(|chosen| {
+            self.row_of(chosen).or_else(|| {
+                self.rows.iter().position(|row| {
+                    matches!(row, Row::File(file) if {
+                        let file = &self.files[*file];
+                        (file.first..file.first + file.count).contains(&chosen)
+                    })
+                })
             })
-            .collect();
-        let last = shown.len().checked_sub(1)?;
-        let Some(chosen) = self.chosen else {
-            return Some(shown[if by < 0 { last } else { 0 }]);
-        };
-        let place = match shown.binary_search(&chosen) {
-            Ok(place) => place.saturating_add_signed(by),
-            // Folded away: the nearest that way.
-            Err(place) if by < 0 => place.saturating_sub(1),
-            Err(place) => place,
-        };
-        Some(shown[place.min(last)])
+        });
+        let row = ROWS.step_over(
+            step,
+            current,
+            self.rows.len(),
+            self.view(),
+            Ends::Stop,
+            |row| matches!(self.rows[row], Row::Match { .. }),
+        )?;
+        match self.rows[row] {
+            Row::Match { index, .. } => Some(index),
+            Row::File(_) => None,
+        }
     }
 
     fn row_of(&self, index: usize) -> Option<usize> {
@@ -387,19 +388,19 @@ impl State {
                 self.scroll.reported(offset, view);
                 Vec::new()
             }
-            Action::Step(by) => {
+            Action::Step(step) => {
                 if self.stale {
                     return Vec::new();
                 }
-                let Some(index) = self.stepped(by) else {
+                let Some(index) = self.stepped(step) else {
                     return Vec::new();
                 };
-                let first = self.chosen.is_none();
-                if self.chosen == Some(index) {
-                    return Vec::new();
+                let first = self.chosen.is_none() || step == ListStep::First;
+                // At an end already, it still comes back into view.
+                if self.chosen != Some(index) {
+                    self.chosen = Some(index);
+                    self.step = next_ticket();
                 }
-                self.chosen = Some(index);
-                self.step = next_ticket();
                 let row = self.row_of(index).unwrap_or_default();
                 // The first match shows the file it is in above it.
                 let row = if first { row.saturating_sub(1) } else { row };
@@ -410,8 +411,8 @@ impl State {
                     settle: self.step,
                 }]
             }
-            Action::Walk(by) => {
-                let mut effects = self.update(Action::Step(by));
+            Action::Walk(step) => {
+                let mut effects = self.update(Action::Step(step));
                 effects.push(Effect::Field);
                 effects
             }
@@ -433,7 +434,7 @@ impl State {
                         self.start()
                     };
                 }
-                match self.chosen.or_else(|| self.stepped(1)) {
+                match self.chosen.or_else(|| self.stepped(ListStep::Next)) {
                     Some(index) => self.go_to(index),
                     None => self.start(),
                 }
@@ -461,11 +462,7 @@ impl State {
     }
 
     fn view(&self) -> f32 {
-        if self.scroll.view() > 0.0 {
-            self.scroll.view()
-        } else {
-            FIRST_VIEW
-        }
+        self.scroll.view_or(FIRST_VIEW)
     }
 
     /// How the search stands, in a line, and whether it is a failure.
@@ -639,29 +636,6 @@ fn row_id(scope: &str, index: usize) -> widget::Id {
     listbox::option_id(format!("project-search.row.{scope}.{index}"))
 }
 
-/// The keys that move through the matches from the field or a row.
-fn step_key(event: &keyboard::Event) -> Option<Action> {
-    use keyboard::key::Named;
-    let keyboard::Event::KeyPressed {
-        key: keyboard::Key::Named(key),
-        modifiers,
-        ..
-    } = event
-    else {
-        return None;
-    };
-    if !modifiers.is_empty() {
-        return None;
-    }
-    match key {
-        Named::ArrowDown => Some(Action::Step(1)),
-        Named::ArrowUp => Some(Action::Step(-1)),
-        Named::PageDown => Some(Action::Step(PAGE)),
-        Named::PageUp => Some(Action::Step(-PAGE)),
-        _ => None,
-    }
-}
-
 impl State {
     pub fn view_in(&self, view: View) -> Element<'_, Action> {
         let enabled = !view.modal_open;
@@ -720,7 +694,10 @@ impl State {
                     field.trailing_icon(ui_controls::field::clear(Action::Query(String::new())));
             }
         }
-        crate::interaction::focused_key(field, step_key)
+        let empty = self.query.is_empty();
+        crate::interaction::focused_key(field, move |event| {
+            ListStep::pressed_in_field(event, empty).map(Action::Step)
+        })
     }
 
     fn controls(&self, enabled: bool) -> Element<'_, Action> {
@@ -844,10 +821,7 @@ impl State {
             {
                 return Some(Action::Field { select: false });
             }
-            match step_key(event)? {
-                Action::Step(by) => Some(Action::Walk(by)),
-                action => Some(action),
-            }
+            ListStep::pressed(event).map(Action::Walk)
         })
     }
 
@@ -1062,19 +1036,23 @@ mod tests {
             state.update(Action::Step(by));
             state.chosen.unwrap()
         };
-        assert_eq!(step(&mut state, 1), 0);
-        assert_eq!(step(&mut state, 1), 1);
+        assert_eq!(step(&mut state, ListStep::Next), 0);
+        assert_eq!(step(&mut state, ListStep::Next), 1);
         state.update(Action::Fold("b.rs".into()));
-        assert_eq!(step(&mut state, 1), 3);
-        assert_eq!(step(&mut state, 1), 3, "the last match is the end");
-        assert_eq!(step(&mut state, -1), 1);
+        assert_eq!(step(&mut state, ListStep::Next), 3);
+        assert_eq!(
+            step(&mut state, ListStep::Next),
+            3,
+            "the last match is the end"
+        );
+        assert_eq!(step(&mut state, ListStep::Previous), 1);
         state.update(Action::Fold("a.rs".into()));
-        assert_eq!(step(&mut state, 1), 3);
+        assert_eq!(step(&mut state, ListStep::Next), 3);
         // From the list, the keyboard goes back to the field, whose Enter
         // is for the match now chosen.
-        let walked = state.update(Action::Walk(-1));
+        let walked = state.update(Action::Walk(ListStep::Previous));
         assert_eq!(walked.last(), Some(&Effect::Field));
-        state.update(Action::Step(1));
+        state.update(Action::Step(ListStep::Next));
         // Only the last of several steps shows its match.
         let last = state.step;
         assert!(state.update(Action::Settled(0)).is_empty());
@@ -1092,6 +1070,27 @@ mod tests {
                 focus: true
             }]
         );
+    }
+
+    #[test]
+    fn the_keyboard_pages_and_goes_to_the_ends() {
+        let mut state = searched(
+            (0..40).map(|line| found("a.rs", line)).collect(),
+            Summary::default(),
+        );
+        let step = |state: &mut State, by| {
+            let effects = state.update(Action::Step(by));
+            assert!(matches!(effects[..], [Effect::Reveal { .. }]));
+            state.chosen.unwrap()
+        };
+        let page = ROWS.page(state.view());
+        assert_eq!(step(&mut state, ListStep::First), 0);
+        assert_eq!(step(&mut state, ListStep::PageDown), page);
+        assert_eq!(step(&mut state, ListStep::PageUp), 0);
+        assert_eq!(step(&mut state, ListStep::Last), 39);
+        assert_eq!(step(&mut state, ListStep::PageDown), 39, "it doesn't wrap");
+        assert_eq!(step(&mut state, ListStep::First), 0);
+        assert_eq!(state.scroll.current(), 0.0, "with its file in view");
     }
 
     #[test]

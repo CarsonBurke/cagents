@@ -23,6 +23,9 @@ impl Cagents {
             Effect::ReturnFocus(opener) => {
                 crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
             }
+            Effect::EnterMenu(scope) => {
+                crate::ui_controls::enter_popover(scope).map(cosmic::Action::App)
+            }
             Effect::Layout(layout) => self.update_work_ui(crate::work_ui::Action::Layout(layout)),
             // The dismiss control leaves with the failure. This pane's row
             // takes the keyboard, not the sidebar's for the same worktree.

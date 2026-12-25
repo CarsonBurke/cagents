@@ -349,6 +349,9 @@ pub enum Effect {
     /// Hand the keyboard back to this control, which opened a popover just
     /// dismissed, as [`crate::ui_controls::return_focus`] does.
     ReturnFocus(widget::Id),
+    /// Put the keyboard in the menu just opened, whose container this is,
+    /// if a key opened it: see [`crate::ui_controls::enter_popover`].
+    EnterMenu(widget::Id),
     Layout(Layout),
     Sidebar(SidebarAction),
     FocusPane(CardId),
@@ -445,7 +448,7 @@ pub struct State {
 
 impl State {
     /// The control `menu` returns the keyboard to when dismissed: the row
-    /// a right click opened it on, or the row's actions control.
+    /// a right click or key opened it on, or the row's actions control.
     fn menu_opener(&self, menu: Menu) -> widget::Id {
         menu.control_id(if self.menu_from_row && self.menu == Some(menu) {
             "open"
@@ -618,7 +621,9 @@ impl State {
             Action::RowMenu(menu) => {
                 self.menu = Some(menu);
                 self.menu_from_row = true;
-                None
+                Some(Effect::EnterMenu(crate::ui_controls::popover_scope(
+                    &self.menu_opener(menu),
+                )))
             }
             // A dismissal queued behind another close moves nothing.
             Action::Dismiss(opener) => self.menu.take().map(|_| Effect::ReturnFocus(opener)),
@@ -1522,12 +1527,7 @@ impl<'a> View<'a> {
             .on_press_maybe(self.sidebar(SidebarAction::ActivateRow(Activation::open(
                 Current::Project(project),
             ))));
-        let row = widget::mouse_area(button);
-        if self.modal_open {
-            row.into()
-        } else {
-            row.on_right_press(Action::RowMenu(menu)).into()
-        }
+        crate::interaction::row_menu(button, (!self.modal_open).then_some(Action::RowMenu(menu)))
     }
 
     /// A checkout: its name and the facts about it, then its path and the
@@ -1726,12 +1726,8 @@ impl<'a> View<'a> {
             .padding([space::XS + space::XXS, ROW_INSET])
             .width(Length::Fill)
             .on_press_maybe(open.and_then(|open| self.sidebar(open)));
-        let row = widget::mouse_area(button);
-        if self.modal_open || deleting {
-            row.into()
-        } else {
-            row.on_right_press(Action::RowMenu(menu)).into()
-        }
+        let offers = !self.modal_open && !deleting;
+        crate::interaction::row_menu(button, offers.then_some(Action::RowMenu(menu)))
     }
 
     /// What is true of the checkout now: its changes, conflicts, how far it

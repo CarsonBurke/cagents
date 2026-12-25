@@ -1,4 +1,5 @@
 use super::*;
+use crate::interaction::{Ends, ListStep};
 use sidebar::{
     SelectionRow,
     navigation::{Activation, Current},
@@ -407,18 +408,6 @@ const ROWS: crate::interaction::UniformRows = crate::interaction::UniformRows {
     padding: 0.0,
     rail_in_padding: true,
 };
-
-/// How many results PageUp and PageDown move by: a view of them, less the
-/// one kept in view from the page before.
-const PAGE: usize = (RESULTS_HEIGHT / (ROW_HEIGHT + ROW_SPACING)) as usize - 1;
-
-/// Where a key other than Up or Down moves the selection.
-#[derive(Clone, Copy, Debug)]
-enum Jump {
-    First,
-    Last,
-    Page { backwards: bool },
-}
 
 /// The results' list box, which the search field controls.
 fn results_id() -> widget::Id {
@@ -1566,7 +1555,11 @@ impl Cagents {
             && !modifiers.logo()
         {
             return Some((
-                self.step_palette_selection(modifiers.shift()),
+                self.step_palette_selection(if modifiers.shift() {
+                    ListStep::Previous
+                } else {
+                    ListStep::Next
+                }),
                 Projection::Unchanged,
             ));
         }
@@ -1642,55 +1635,22 @@ impl Cagents {
                 Projection::Full,
             ));
         }
-        // PageUp and PageDown move a page of results at a time; Home and End
-        // go to the first and last, while the field has no text for its
-        // caret to move through, and with Ctrl (Cmd on macOS) always.
-        if let keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(key),
-            modifiers,
-            ..
-        } = event
-        {
-            use keyboard::key::Named;
-            let typed = self
-                .palette
-                .query
-                .as_deref()
-                .is_some_and(|query| !query.is_empty());
-            let jump = match (key, *modifiers) {
-                (Named::PageUp, keyboard::Modifiers::NONE) => Some(Jump::Page { backwards: true }),
-                (Named::PageDown, keyboard::Modifiers::NONE) => {
-                    Some(Jump::Page { backwards: false })
-                }
-                (Named::Home, keyboard::Modifiers::COMMAND) => Some(Jump::First),
-                (Named::End, keyboard::Modifiers::COMMAND) => Some(Jump::Last),
-                (Named::Home, keyboard::Modifiers::NONE) if !typed => Some(Jump::First),
-                (Named::End, keyboard::Modifiers::NONE) if !typed => Some(Jump::Last),
-                _ => None,
-            };
-            if let Some(jump) = jump {
-                return Some((self.jump_palette_selection(jump), Projection::Unchanged));
-            }
+        let typed = self
+            .palette
+            .query
+            .as_deref()
+            .is_some_and(|query| !query.is_empty());
+        if let Some(step) = ListStep::pressed_in_field(event, !typed) {
+            return Some((self.step_palette_selection(step), Projection::Unchanged));
         }
         if let keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(key),
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
             modifiers,
             ..
         } = event
             && modifiers.is_empty()
         {
-            match key {
-                keyboard::key::Named::ArrowDown => {
-                    return Some((self.step_palette_selection(false), Projection::Unchanged));
-                }
-                keyboard::key::Named::ArrowUp => {
-                    return Some((self.step_palette_selection(true), Projection::Unchanged));
-                }
-                keyboard::key::Named::Enter => {
-                    return Some((self.update_palette(Action::Submit), Projection::Full));
-                }
-                _ => {}
-            }
+            return Some((self.update_palette(Action::Submit), Projection::Full));
         }
         Some((Task::none(), Projection::Unchanged))
     }
@@ -1799,43 +1759,17 @@ impl Cagents {
         }
     }
 
-    /// Moves the selection to the next result, or the previous one,
-    /// wrapping around, and scrolls it into view.
-    fn step_palette_selection(&mut self, backwards: bool) -> Task<Message> {
-        let count = self.palette.matches.len();
-        if count == 0 {
+    /// Moves the selection by `step`, an arrow wrapping around, and scrolls
+    /// it into view.
+    fn step_palette_selection(&mut self, step: ListStep) -> Task<Message> {
+        let Some(next) = ROWS.step(
+            step,
+            self.selected_palette_index(),
+            self.palette.matches.len(),
+            self.palette.results.view_or(RESULTS_HEIGHT),
+            Ends::Wrap,
+        ) else {
             return Task::none();
-        }
-        let next = match (self.selected_palette_index(), backwards) {
-            (None, false) => 0,
-            (None, true) => count - 1,
-            (Some(index), false) => (index + 1) % count,
-            (Some(index), true) => (index + count - 1) % count,
-        };
-        let selected = self
-            .palette
-            .results()
-            .nth(next)
-            .and_then(|entry| entry.identity.clone());
-        self.palette.selected = selected;
-        self.reveal_palette_selection()
-    }
-
-    /// Moves the selection by a page of results, or to the first or the
-    /// last, without wrapping, and scrolls it into view.
-    fn jump_palette_selection(&mut self, jump: Jump) -> Task<Message> {
-        let count = self.palette.matches.len();
-        if count == 0 {
-            return Task::none();
-        }
-        let current = self.selected_palette_index();
-        let next = match jump {
-            Jump::First => 0,
-            Jump::Last => count - 1,
-            Jump::Page { backwards: true } => current.map_or(0, |index| index.saturating_sub(PAGE)),
-            Jump::Page { backwards: false } => {
-                current.map_or(0, |index| (index + PAGE).min(count - 1))
-            }
         };
         let selected = self
             .palette
