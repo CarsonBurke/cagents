@@ -59,7 +59,11 @@ impl Cagents {
         card: CardId,
         found: chat::Session,
     ) -> Task<Message> {
-        if self.shown_chats().any(|(_, chat)| chat == found.id) {
+        // `give_up_failed_start` keeps an agent open, but would still end the
+        // process it works in.
+        if self.shown_chats().any(|(_, chat)| chat == found.id)
+            || self.chat_runs_as_open_agent(card, &found)
+        {
             return Task::none();
         }
         self.end_chat(card, None, Some(found), give_up_failed_start)
@@ -426,11 +430,17 @@ mod tests {
     }
 
     /// Closing the pane while it attaches a chat that ran before leaves that
-    /// chat to another pane that shows it by then. With none, nothing leads
-    /// back to it, so it ends, as one this pane started itself does.
+    /// chat to another pane that shows it by then, or to its agent. With
+    /// neither, nothing leads back to it, so it ends, as one this pane started
+    /// itself does.
     #[test]
-    fn closing_a_pane_as_it_attaches_ends_only_a_chat_no_pane_shows() {
-        for (found, shown) in [(true, true), (true, false), (false, false)] {
+    fn closing_a_pane_as_it_attaches_ends_only_a_chat_nothing_leads_to() {
+        for (found, shown, agents) in [
+            (true, true, false),
+            (true, false, true),
+            (true, false, false),
+            (false, false, false),
+        ] {
             let directory = tempfile::tempdir().unwrap();
             let (mut app, card, source) = resuming(directory.path());
             let target = chat_runtime_attempt(&app, card);
@@ -445,12 +455,53 @@ mod tests {
                 let other = live_chat(&mut app, Some("another-conversation"));
                 app.card_state_mut(other).unwrap().kind = CardKind::Chat(started.clone());
             }
+            if agents {
+                app.workspace_model.agents =
+                    vec![crate::app::channel_ui::close_tests::agent(&started)];
+            }
             drop(app.update(Message::ChatUi(Action::Ready(
                 target,
                 Ready(Arc::new(Mutex::new(Some(Ok(attached(&started)))))),
             ))));
             assert!(app.chat_ui.abandoned.is_empty());
-            assert_eq!(app.chat_ui.retiring.is_empty(), shown, "{found}");
+            assert_eq!(
+                app.chat_ui.retiring.is_empty(),
+                shown || agents,
+                "found: {found}, shown: {shown}, an agent's: {agents}"
+            );
+        }
+    }
+
+    /// Closing the pane while it is saved with the chat it found can be why
+    /// that fails. It then lets go of that chat as before the save, and the
+    /// original, which never ran again, has nothing to close.
+    #[test]
+    fn closing_a_pane_as_it_is_saved_leaves_a_chat_another_pane_shows() {
+        for shown in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let (mut app, card, source) = resuming(directory.path());
+            let moved = running_elsewhere(&source, "/other-account");
+            let target = chat_runtime_attempt(&app, card);
+            let reply = account_commit_reply(app.update(Message::ChatUi(Action::Ready(
+                target,
+                Ready(Arc::new(Mutex::new(Some(Ok(attached(&moved)))))),
+            ))));
+            let Message::ChatUi(Action::AccountCommitted(_, ready, _)) = reply else {
+                panic!("the pane wasn't being saved");
+            };
+            app.chat_abandon_start(card);
+            assert!(app.chat_ui.abandoned.contains_key(&target));
+            if shown {
+                let other = live_chat(&mut app, Some("another-conversation"));
+                app.card_state_mut(other).unwrap().kind = CardKind::Chat(moved);
+            }
+            drop(app.update(Message::ChatUi(Action::AccountCommitted(
+                target,
+                ready,
+                Err("The pane is closed".into()),
+            ))));
+            assert!(app.chat_ui.abandoned.is_empty());
+            assert_eq!(app.chat_ui.retiring.is_empty(), shown);
         }
     }
 

@@ -1101,6 +1101,9 @@ impl Cagents {
                             recovery.committed = true;
                         }
                     }
+                    // The pane was closed meanwhile, which can be why it
+                    // wasn't saved. That settles what the start attached.
+                    Err(_) if self.chat_ui.abandoned.contains_key(&target) => {}
                     Err(failure) => {
                         // The failed start then closes the replacement by its
                         // chat ID, as for any account recovery that failed. A
