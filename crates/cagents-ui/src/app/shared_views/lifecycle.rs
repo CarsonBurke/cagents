@@ -1047,6 +1047,14 @@ impl Cagents {
                         // behind does once it has stopped its conversation.
                     } else if !self.cards.contains_key(&pane.id) && !starting {
                         tasks.push(self.attach_shared_pane(pane));
+                    } else if let CardKind::Chat(session) = &pane.kind
+                        && !starting
+                        && self.page_awaits_first_start(pane.id)
+                    {
+                        // Its saved page is there already, but of the
+                        // conversation that start was for.
+                        self.release_superseded_page(pane.id, session);
+                        tasks.push(self.attach_shared_pane(pane));
                     } else if let CardKind::Chat(session) = &pane.kind {
                         if self.release_chat_returned_to_draft(pane.id, session)
                             || self.release_draft_started_elsewhere(pane.id, session)

@@ -817,7 +817,7 @@ fn a_resume_message_held_while_reopening_is_kept_as_its_draft() {
         Ok(Some(Box::new(successor(&entry.session)))),
     )));
     assert!(app.chat_start_began(card));
-    assert!(!app.cards.contains_key(&card), "nothing has attached yet");
+    assert!(app.chat_start_pending(card), "nothing has attached yet");
 
     assert!(
         app.resume_lost_work(card, "Carry on".into(), None)
@@ -1745,7 +1745,10 @@ fn a_conversation_that_ended_in_a_terminal_resumes_in_its_place() {
     };
     assert!(same_conversation(session, &entry.session));
     assert!(app.chat_start_began(chat));
-    assert_eq!(app.held_chat_draft(chat), Some("unsent"));
+    assert_eq!(
+        app.chat_composer_text(chat).as_deref().map(str::trim_end),
+        Some("unsent")
+    );
     assert_eq!(app.terminal_close_state.completed_release, Some(terminal));
 }
 
@@ -2281,7 +2284,12 @@ fn a_pane_closed_while_reopening_takes_nothing_from_a_late_answer() {
         attempt,
         Ok(Some(Box::new(successor(&entry.session)))),
     )));
-    assert_eq!(app.held_chat_draft(reopened), Some("Unsent question"));
+    assert_eq!(
+        app.chat_composer_text(reopened)
+            .as_deref()
+            .map(str::trim_end),
+        Some("Unsent question")
+    );
 }
 
 #[test]

@@ -228,17 +228,30 @@ impl Runtime {
     }
 }
 
+/// Offers `ready` to `target` again soon. By then the files its page waits
+/// for may have come, or the start may no longer be wanted.
+pub(super) fn connect_later(target: Target, ready: Ready) -> Task<Message> {
+    const PAUSE: Duration = Duration::from_millis(100);
+    cosmic::task::future(async move {
+        tokio::time::sleep(PAUSE).await;
+        Message::ChatUi(Action::Ready(target, ready))
+    })
+}
+
 impl Cagents {
     /// Whether `card`'s agent is connecting while its page is there to read
     /// and its message box to write in. The start is still pending for all
     /// that needs the agent. Not one that moves the chat to another account
-    /// or service, which decides what the draft can go to.
+    /// or service, which decides what the draft can go to, and not one that
+    /// nobody asked for: the pane keeps saying that the chat isn't connected.
     pub(in crate::app) fn chat_opens_to_page(&self, card: CardId) -> bool {
         matches!(self.chat_ui.phases.get(&card), Some(Phase::Starting(attempt))
             if attempt.recovery.is_none()
                 && attempt.shared_attachment.is_none()
                 && matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
                     if runtime.session.id == attempt.session.id
+                        && runtime.connect != Connect::Unasked
+                        && !runtime.rejoin.follows()
                         && runtime.session.launch.opens_saved_history()
                         && runtime.sends_by_reconnecting()))
             && !self.chat_awaiting_admission(card)
@@ -249,6 +262,58 @@ impl Cagents {
     pub(super) fn page_takes_while_connecting(&self, card: CardId, action: &Action) -> bool {
         (action.reads_page() || (action.writes_draft() && !self.chat_composer_read_only(card)))
             && self.chat_opens_to_page(card)
+    }
+
+    /// Whether the start `target` has to wait to take over `card`'s page: a
+    /// file is still being chosen or loaded for its draft. Taking over gives
+    /// the chat a new target, and the file would come to nothing.
+    pub(super) fn page_waits_for_attachments(&self, target: Target) -> bool {
+        self.page_under_start(target.card)
+            .is_some_and(|(attempt, runtime)| {
+                attempt.target == target && runtime.attachment_inserts.has_jobs()
+            })
+    }
+
+    /// The start that will take over the page `card` shows of the same chat,
+    /// whatever waits on that page, and the page.
+    fn page_under_start(&self, card: CardId) -> Option<(&Attempt, &Runtime)> {
+        let attempt = self
+            .chat_ui
+            .attempt(card)
+            .filter(|attempt| attempt.recovery.is_none() && attempt.shared_attachment.is_none())?;
+        match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime))
+                if runtime.disconnected && runtime.session.id == attempt.session.id =>
+            {
+                Some((attempt, runtime))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `card` is a page that waits for the first start of its chat.
+    /// It holds nothing that a different start couldn't bring as well.
+    pub(in crate::app) fn page_awaits_first_start(&self, card: CardId) -> bool {
+        self.page_under_start(card)
+            .is_some_and(|(attempt, _)| attempt.intent == chat::Intent::Start)
+    }
+
+    /// Lets go of `card`'s page and of the start it waits for, as its pane
+    /// now holds `canonical` instead. What was written stays for that one.
+    pub(in crate::app) fn release_superseded_page(
+        &mut self,
+        card: CardId,
+        canonical: &chat::Session,
+    ) {
+        let other = self.chat_ui.attempt(card).is_some_and(|attempt| {
+            attempt.session.launch.session_id != canonical.launch.session_id
+        });
+        if other {
+            self.release_replaced_conversation(card, canonical.is_unstarted());
+        } else {
+            self.carry_unsent_chat(card, false);
+        }
+        self.cards.remove(&card);
     }
 
     /// Shows the saved conversation of `card`, which someone asked to open,
@@ -1010,6 +1075,101 @@ mod tests {
         assert_eq!(sent(&app, card), None);
     }
 
+    /// A file being chosen when the agent has come up still gets into the
+    /// draft: the page stays until it has, and connects then.
+    #[test]
+    fn a_file_being_attached_is_kept_when_the_agent_connects() {
+        use iced::futures::StreamExt;
+
+        let _admission = attachment_draft::test_admission();
+        let directory = tempfile::tempdir().unwrap();
+        let files = super::super::tests::chosen_files(directory.path(), 1);
+        let (mut app, card, attempt, target) = resumed_to_page(Provider::Claude);
+        assert!(
+            chat_runtime(&app, card)
+                .composer_action_rows(app.chat_pane_transition(card).holds_pane())
+                .contains(&(ComposerRow::Attach, true)),
+            "attaching is offered meanwhile"
+        );
+        let choice = app
+            .chat_runtime_mut(target)
+            .unwrap()
+            .begin_attachment_choice()
+            .unwrap();
+
+        let handle = fixture_handle(&app, card, Some(THREAD));
+        let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
+        let offer = |app: &mut Cagents| {
+            drop(app.update(Message::ChatUi(Action::Ready(attempt, ready.clone()))));
+        };
+        offer(&mut app);
+        assert_eq!(chat_runtime_attempt(&app, card), attempt);
+        assert_eq!(chat_runtime(&app, card).target, target);
+
+        let staging = app.update(Message::ChatUi(Action::Attached(choice, Ok(Some(files)))));
+        offer(&mut app);
+        assert_eq!(chat_runtime(&app, card).target, target, "it still loads");
+
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let staged = executor.block_on(async move {
+            let mut output = iced::runtime::task::into_stream(staging).unwrap();
+            while let Some(event) = output.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::ChatUi(Action::AttachmentsPrepared(..)),
+                )) = event
+                {
+                    return message;
+                }
+            }
+            panic!("the file was not loaded");
+        });
+        drop(app.update(staged));
+        offer(&mut app);
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.connected());
+        assert_eq!(runtime.target, attempt);
+        assert_eq!(runtime.attachments.len(), 1);
+        let written = runtime.composer.text();
+        assert!(written.contains("Kept words"), "{written}");
+        assert!(!ready.connects(), "it was handed over once");
+    }
+
+    /// A start that failed says so at once, whatever is still being attached.
+    #[test]
+    fn a_failed_start_waits_for_no_file() {
+        let _admission = attachment_draft::test_admission();
+        let (mut app, card, attempt, target) = resumed_to_page(Provider::Claude);
+        let _choice = app
+            .chat_runtime_mut(target)
+            .unwrap()
+            .begin_attachment_choice()
+            .unwrap();
+        answer_start(&mut app, attempt, Err(chat::StartFailure::retry(REASON)));
+        assert!(!app.chat_start_pending(card));
+    }
+
+    /// An attempt the window makes by itself changes nothing on the page: it
+    /// would come and go once a minute.
+    #[test]
+    fn an_attempt_nobody_asked_for_leaves_the_page_as_it_is() {
+        let (mut app, card, _) = unconnected(Provider::Claude);
+        let session = chat_runtime(&app, card).session.clone();
+        drop(app.start_chat(card, session, chat::Intent::Restore, None, false));
+        assert!(app.chat_start_pending(card));
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.connect = Connect::Unasked;
+        runtime.rejoin = reattach::Rejoin::Lingering;
+        assert!(!app.chat_opens_to_page(card));
+        // Nor does one while it still brings back a chat someone asked for.
+        chat_runtime_mut(&mut app, card).connect = Connect::Failed;
+        assert!(!app.chat_opens_to_page(card));
+        chat_runtime_mut(&mut app, card).rejoin = reattach::Rejoin::Left;
+        assert!(app.chat_opens_to_page(card));
+    }
+
     /// Moving through the page goes to the saved conversation. What needs the
     /// agent still waits for it.
     #[test]
@@ -1115,6 +1275,8 @@ mod tests {
         assert!(app.chat_offers_fresh_conversation(card));
         let said = shown(&app, card);
         assert!(said.contains("Start a new chat"), "{said}");
+        assert!(said.contains("couldn't continue this chat"), "{said}");
+        assert!(!said.contains("did not load"), "the page is there: {said}");
 
         let target = chat_runtime(&app, card).target;
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
@@ -1124,7 +1286,8 @@ mod tests {
         assert!(
             runtime
                 .composer_note()
-                .is_some_and(|note| note.contains("Start a new chat above")),
+                .is_some_and(|note| note.contains("Start a new chat above")
+                    && !note.contains("did not load")),
             "{:?}",
             runtime.composer_note()
         );

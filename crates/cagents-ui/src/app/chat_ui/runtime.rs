@@ -2818,8 +2818,12 @@ impl Runtime {
     /// A history reader has no provider commands, but its local draft can
     /// still hold Claude attachments for an explicit, separately admitted
     /// resume. Do not turn this into a provider capability or send permission.
+    /// Nor does a chat that isn't connected know what its provider takes, and
+    /// its draft waits for the provider too.
     pub(in crate::app) fn accepts_draft_attachments(&self) -> bool {
-        self.snapshot.capabilities.attachments || self.has_connected_saved_history(&self.snapshot)
+        self.snapshot.capabilities.attachments
+            || self.has_connected_saved_history(&self.snapshot)
+            || self.sends_by_reconnecting()
     }
 
     /// A failed handoff can prove the provider stopped before its last
@@ -2948,7 +2952,7 @@ impl Runtime {
         let attach = !transitioning
             && (!self.provider_stopped() || parked || self.has_connected_saved_history(snapshot))
             && !self.closed_elsewhere
-            && !self.disconnected
+            && (!self.disconnected || self.sends_by_reconnecting())
             && self.queued.is_none();
         [
             (

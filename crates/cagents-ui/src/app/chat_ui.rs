@@ -429,6 +429,13 @@ impl std::fmt::Debug for Ready {
 }
 
 impl Ready {
+    /// Whether this answer still has a started chat to hand over.
+    fn connects(&self) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|reply| matches!(reply.as_ref(), Some(Ok(_))))
+    }
+
     /// Turns a started reply into a retryable failure, returning the actor the
     /// start produced so the caller decides what becomes of it.
     fn fail(&self, message: String) -> Option<Arc<ClientHandle>> {

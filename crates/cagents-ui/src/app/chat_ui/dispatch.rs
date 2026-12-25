@@ -14,6 +14,12 @@ impl Cagents {
         if matches!(action, Action::ReopeningReady(..)) {
             return self.handle_chat_ui_inner(action);
         }
+        if let Action::Ready(target, ready) = &action
+            && ready.connects()
+            && self.page_waits_for_attachments(*target)
+        {
+            return saved_view::connect_later(*target, ready.clone());
+        }
         if self.workspace_write_held() {
             let completing = match &action {
                 Action::Ready(target, ready)
