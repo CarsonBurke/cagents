@@ -343,6 +343,7 @@ pub struct CommandSpec {
     pub removed_environment: Vec<OsString>,
     pub stdin: Option<Vec<u8>>,
     pub timeout: Option<Duration>,
+    termination_grace: Duration,
     pub stdout_limit: usize,
     pub stderr_limit: usize,
     keeps_output_ends: bool,
@@ -364,6 +365,7 @@ impl CommandSpec {
             removed_environment: Vec::new(),
             stdin: None,
             timeout: Some(DEFAULT_COMMAND_TIMEOUT),
+            termination_grace: TERMINATION_GRACE,
             stdout_limit: DEFAULT_STDOUT_LIMIT,
             stderr_limit: DEFAULT_STDERR_LIMIT,
             keeps_output_ends: false,
@@ -430,6 +432,14 @@ impl CommandSpec {
     /// cancel, such as a commit whose hooks run a test suite.
     pub fn without_timeout(mut self) -> Self {
         self.timeout = None;
+        self
+    }
+
+    /// How long the command may take to clean up once it is told to stop,
+    /// before it is killed. For one that takes back what it made, such as a
+    /// checkout.
+    pub fn termination_grace(mut self, grace: Duration) -> Self {
+        self.termination_grace = grace;
         self
     }
 
@@ -2064,6 +2074,40 @@ sys.exit(7)
             elapsed < Duration::from_secs(2),
             "cancellation took {elapsed:?}; the wait did not wake on it"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_given_the_time_cleans_up_before_it_is_killed() {
+        let directory = tempfile::tempdir().unwrap();
+        let ready = directory.path().join("started");
+        let cleaned = directory.path().join("cleaned");
+        let command = CommandSpec::new("/bin/sh")
+            .args([
+                OsString::from("-c"),
+                OsString::from(
+                    "trap 'sleep 0.5; printf done > \"$CLEANED\"; exit 1' TERM; \
+                     printf ready > \"$READY\"; while :; do sleep 1; done",
+                ),
+            ])
+            .env("READY", ready.as_os_str())
+            .env("CLEANED", cleaned.as_os_str())
+            .without_timeout()
+            .termination_grace(Duration::from_secs(30));
+
+        let cancellation = CancellationToken::new();
+        let canceller = cancellation.clone();
+        let waiter = thread::spawn(move || {
+            crate::test_timing::eventually("the fixture starting", || ready.exists());
+            canceller.cancel();
+        });
+        let failure = SystemProcessExecutor
+            .execute(&command, &cancellation)
+            .unwrap_err();
+        waiter.join().unwrap();
+
+        assert_eq!(failure.kind, ProcessFailureKind::Cancelled);
+        assert!(cleaned.exists(), "it was killed while it cleaned up");
     }
 
     #[test]
