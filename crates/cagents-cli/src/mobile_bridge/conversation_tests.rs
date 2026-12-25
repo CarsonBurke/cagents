@@ -1585,6 +1585,14 @@ fn the_phone_hears_why_earlier_messages_do_not_come() {
     assert_eq!(slow.code, api::ErrorCode::Unavailable);
     assert!(slow.message.contains("still loading"));
 
+    window.changed(own(false, Earlier::NeedsResume));
+    let paused = nothing_earlier(&window, &held).unwrap();
+    assert_eq!(paused.message, RESUME_FOR_EARLIER);
+    held.exited = true;
+    let stopped = nothing_earlier(&window, &held).unwrap();
+    assert!(stopped.message.contains("ended"));
+    held.exited = false;
+
     window.changed(Scope::Ended);
     let moving = nothing_earlier(&window, &held).unwrap();
     assert_eq!(moving.code, api::ErrorCode::Unavailable);
@@ -1808,4 +1816,41 @@ fn messages_only_an_exited_provider_has_are_refused_with_what_brings_them() {
         answer(&lines, 2).unwrap_err().code,
         api::ErrorCode::NotAllowed
     );
+}
+
+/// The phone is shown that there are earlier messages, so it isn't told that
+/// there are none.
+#[test]
+fn earlier_messages_of_a_closed_chat_are_refused_with_what_became_of_them() {
+    for (paused, reason) in [
+        (
+            true,
+            "Send a message to resume this chat, then load earlier messages.",
+        ),
+        (
+            false,
+            "This chat ended. Its earlier messages can't be loaded here.",
+        ),
+    ] {
+        let session = session();
+        let closed = chat::Snapshot {
+            exited: true,
+            provider_parked: paused,
+            ..Shown::new(5, 172, 300).snapshot()
+        };
+        let (watch, mut daemon, lines, _) = follow(&session, closed, Vec::new());
+        assert!(watch.send(load_earlier(2)));
+        let sent = daemon.receive();
+        daemon.reply(
+            &sent,
+            ServerMessage::Error(ProtocolError {
+                code: ProtocolErrorCode::TerminalUnavailable,
+                message: chat::failure::NO_EARLIER_TRANSCRIPT.into(),
+                retryable: false,
+            }),
+        );
+        let refused = answer(&lines, 2).unwrap_err();
+        assert_eq!(refused.code, api::ErrorCode::NotAllowed);
+        assert_eq!(refused.message, reason);
+    }
 }
