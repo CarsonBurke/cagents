@@ -553,6 +553,80 @@ mod steward {
     }
 
     #[test]
+    fn a_stopped_item_carries_what_its_agent_said_and_a_failed_one_its_reason() {
+        use crate::agent_execution::{ResultSummary, State as RunState, Update};
+        let mut queue = Queue::new(2);
+        queue.mark(&["a", "b"], Mode::Soft);
+        for (state, diagnostic) in [
+            (RunState::Cancelled, None),
+            (RunState::Failed, Some("The provider refused it")),
+        ] {
+            let accepted = queue.take().accepted.expect("the run is accepted");
+            bind_fixture_agent(&mut queue.registry, &accepted.agent);
+            let mut revision = accepted.run.revision;
+            for update in [
+                Update::Started {
+                    provider_key: "turn".into(),
+                },
+                Update::Finished {
+                    state,
+                    result: ResultSummary {
+                        text: "Couldn't push: permission denied.".into(),
+                        diagnostic: diagnostic.map(Into::into),
+                        ..Default::default()
+                    },
+                },
+            ] {
+                queue.now += 1;
+                revision = queue
+                    .registry
+                    .update_agent_run(accepted.run.id, revision, update, queue.now)
+                    .unwrap()
+                    .revision;
+            }
+            queue
+                .registry
+                .reconcile_automation_run(accepted.run.id, queue.now)
+                .unwrap();
+        }
+        let ended = |name| {
+            let entry = queue.entry(name);
+            (entry.state, entry.note.unwrap())
+        };
+        let said = "Its run was stopped. When its run ended, its agent said: \
+                    “Couldn't push: permission denied.”";
+        assert_eq!(ended("a"), (State::Failed, said.to_owned()));
+        assert_eq!(
+            ended("b"),
+            (State::Failed, "The provider refused it".to_owned())
+        );
+    }
+
+    #[test]
+    fn only_items_a_run_has_or_had_lately_are_looked_up_for_a_pull_request() {
+        let mut queue = Queue::new(1);
+        queue.mark(&["a", "b"], Mode::Soft);
+        let claim = queue.take();
+        let id = queue.entry("a").id;
+        let unopened = |queue: &Queue, since| {
+            let items = queue.registry.steward_items_unopened(since).unwrap();
+            items.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            unopened(&queue, queue.now + 1_000),
+            [id],
+            "not one that waits"
+        );
+        placement_finish(&mut queue.registry, claim, queue.now + 1);
+        let finished = queue.entry("a").finished_at_unix_ms.unwrap();
+        assert_eq!(unopened(&queue, finished), [id]);
+        assert!(unopened(&queue, finished + 1).is_empty());
+        let address = "https://github.com/o/r/pull/7";
+        queue.registry.steward_item_opened(id, address).unwrap();
+        assert!(unopened(&queue, finished).is_empty());
+    }
+
+    #[test]
     fn an_item_marked_by_its_branch_is_found_by_the_pull_request_opened_from_it() {
         let mut queue = Queue::new(1);
         queue.mark(&["a"], Mode::Soft);

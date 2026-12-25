@@ -387,6 +387,13 @@ impl Standing {
     fn of(automation: &Automation, firing: &Firing, said: Option<String>) -> Self {
         let note = firing.note().map(str::to_owned);
         let finished_ms = firing.finished_ms.unwrap_or(automation.updated_ms);
+        // That a run ended is no proof that it did what it was asked, so what
+        // its agent said is given as its own words.
+        let with_said = |why: Option<String>| {
+            let said = said.map(|said| format!("When its run ended, its agent said: “{said}”"));
+            let notes: Vec<_> = why.into_iter().chain(said).collect();
+            (!notes.is_empty()).then(|| notes.join(". "))
+        };
         let ended = |state, note| Self::Ended {
             state,
             note,
@@ -408,20 +415,20 @@ impl Standing {
                 state: State::Running,
                 note: None,
             },
-            // That it ended is no proof that it did what it was asked, so
-            // what its agent said is given as its own words.
             FiringState::Succeeded => {
                 let stopped =
                     note.filter(|note| note.starts_with(crate::automations::STOPPED_WITH_IT));
-                let said = said.map(|said| format!("When its run ended, its agent said: “{said}”"));
-                let notes: Vec<_> = stopped.into_iter().chain(said).collect();
-                ended(State::Done, (!notes.is_empty()).then(|| notes.join(". ")))
+                ended(State::Done, with_said(stopped))
             }
+            // As in the run's history, a reason of its own says it alone: an
+            // error can be the last of what the agent said too.
             FiringState::Interrupted => ended(
                 State::NeedsMe,
-                Some(note.unwrap_or_else(|| {
-                    "Its run was cut off. See how far it came, then queue it again".into()
-                })),
+                note.or_else(|| {
+                    with_said(Some(
+                        "Its run was cut off. See how far it came, then queue it again".into(),
+                    ))
+                }),
             ),
             FiringState::Skipped | FiringState::Failed | FiringState::Cancelled => {
                 let unwanted = !automation.enabled
@@ -439,8 +446,8 @@ impl Standing {
                     }
                 } else {
                     let note = note.or_else(|| {
-                        (firing.state == FiringState::Cancelled)
-                            .then(|| "Its run was stopped".into())
+                        let stopped = firing.state == FiringState::Cancelled;
+                        with_said(stopped.then(|| "Its run was stopped".into()))
                     });
                     ended(State::Failed, note)
                 }
@@ -780,6 +787,36 @@ impl Registry {
             )
             .map(drop)
             .map_err(|error| error.to_string())
+    }
+
+    /// The items marked without a pull request that a run has, or had until
+    /// `since_ms` or later.
+    pub(crate) fn steward_items_unopened(
+        &self,
+        since_ms: u64,
+    ) -> Result<Vec<(Uuid, ItemRef)>, String> {
+        let items: Vec<(String, String)> = self
+            .db
+            .prepare_cached(
+                "SELECT id, item FROM automation_steward_queue
+                     WHERE firing IS NOT NULL AND (finished_ms IS NULL OR finished_ms >= ?1)
+                       AND json_extract(item, '$.pull_request') IS NULL",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_map([since_ms], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .map_err(|error| error.to_string())?;
+        items
+            .into_iter()
+            .map(|(id, item)| {
+                let item: ItemRef = serde_json::from_str(&item).map_err(|error| {
+                    format!("An item of the steward queue can't be read: {error}")
+                })?;
+                Ok((parse(id)?, item))
+            })
+            .collect()
     }
 
     /// Has an item marked by its branch, and since taken by a run, known by the

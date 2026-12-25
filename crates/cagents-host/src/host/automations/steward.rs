@@ -41,6 +41,10 @@ pub(super) fn tick(
 ) -> Result<(bool, Option<Duration>), String> {
     let registry = agent_execution::registry(host)?;
     let registry = || registry.lock().unwrap_or_else(|p| p.into_inner());
+    // Neither holds the other up.
+    if let Err(error) = note_opened(host, super::service::now()?) {
+        tracing::warn!(%error, "pull requests opened from stewarded branches could not be noted");
+    }
     let mut stewards = registry().stewards()?;
     if stewards.is_empty() {
         // What they waited for means nothing with no automation to start.
@@ -171,6 +175,38 @@ pub(super) fn tick(
         stewards = registry().stewards()?;
     }
     Ok((true, next))
+}
+
+/// Has each item that was marked without a pull request, and that a run has or
+/// had within the last day, known by the one opened from its branch since. It
+/// is then found from the pull request's own page too, rather than offered
+/// there to be queued again. Only what the Work board already knows is used:
+/// nothing is waited for or read again.
+pub(in crate::host) fn note_opened(host: &SharedHost, now_ms: u64) -> Result<(), String> {
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+    let Some(work) = host.services().work() else {
+        return Ok(());
+    };
+    let registry = agent_execution::registry(host)?;
+    let registry = || registry.lock().unwrap_or_else(|p| p.into_inner());
+    let unopened = registry().steward_items_unopened(now_ms.saturating_sub(DAY_MS))?;
+    let mut boards = BTreeMap::new();
+    for (id, item) in &unopened {
+        let board = boards
+            .entry(&item.project)
+            .or_insert_with(|| work.as_it_stands(host, &item.project).ok());
+        if let Some(address) = board.as_ref().and_then(|board| opened(board, item)) {
+            registry().steward_item_opened(*id, &address)?;
+        }
+    }
+    Ok(())
+}
+
+/// The address of the open pull request from the branch `item` names. One that
+/// is over may be of earlier work on a branch of that name.
+fn opened(board: &Board, item: &ItemRef) -> Option<String> {
+    let shown = find(&board.items, item)?.pull_request.as_ref()?;
+    (shown.state == PullRequestState::Open).then(|| shown.url.clone())
 }
 
 const FOLDER_IN_USE: &str = "Waits for the run that works in the same folder";

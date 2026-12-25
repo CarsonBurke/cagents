@@ -1,6 +1,6 @@
 //! Requests about the steward queue; see [`crate::candidates::steward`].
 
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf};
 
 use crate::{
     agent_execution::Authority,
@@ -10,7 +10,7 @@ use crate::{
     },
     host::{agent_execution::registry, automations::steward, state::SharedHost},
     terminal_ipc::ProtocolError,
-    work::{Board, PullRequestState, Scope},
+    work::{Board, Scope},
 };
 
 use super::{
@@ -61,55 +61,8 @@ pub(in crate::host) fn process(
                 .map_err(invalid)?;
         }
     }
-    let mut queue = registry().steward_queue().map_err(invalid)?;
-    for (id, address) in opened(host, &queue, now_ms()) {
-        registry()
-            .steward_item_opened(id, &address)
-            .map_err(invalid)?;
-        if let Some(entry) = queue.entries.iter_mut().find(|entry| entry.id == id) {
-            entry.item.pull_request = Some(address);
-        }
-    }
-    Ok(queue)
-}
-
-/// The pull requests opened from branches that were marked without one and
-/// that a run has, or had within the last day. Known by it, the item is found
-/// from the pull request's own page too.
-fn opened(host: &SharedHost, queue: &Queue, now_ms: u64) -> Vec<(uuid::Uuid, String)> {
-    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
-    let Some(work) = host.services().work() else {
-        return Vec::new();
-    };
-    let mut boards: BTreeMap<&PathBuf, Option<Board>> = BTreeMap::new();
-    queue
-        .entries
-        .iter()
-        .filter(|entry| entry.firing.is_some() && entry.item.pull_request.is_none())
-        .filter(|entry| {
-            entry
-                .finished_at_unix_ms
-                .is_none_or(|finished| now_ms.saturating_sub(finished) < DAY_MS)
-        })
-        .filter_map(|entry| {
-            let project = &entry.item.project;
-            // As it stands: nothing is waited for or read again.
-            let board = boards
-                .entry(project)
-                .or_insert_with(|| {
-                    let read = work.last_read(host, project, Duration::MAX);
-                    read.ok().map(|(board, _)| board)
-                })
-                .as_ref()?;
-            // One that is over may be of earlier work on a branch of that name.
-            let card = steward::find(&board.items, &entry.item).filter(|card| {
-                card.pull_request
-                    .as_ref()
-                    .is_some_and(|shown| shown.state == PullRequestState::Open)
-            })?;
-            Some((entry.id, ItemRef::of(card).pull_request?))
-        })
-        .collect()
+    steward::note_opened(host, now_ms()).map_err(invalid)?;
+    registry().steward_queue().map_err(invalid)
 }
 
 /// The items as the board names them, so that one marked on its pull
