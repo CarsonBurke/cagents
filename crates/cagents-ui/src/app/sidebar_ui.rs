@@ -753,7 +753,7 @@ impl Cagents {
             }
             SidebarAction::SeparateElsewhere(location) => self.separate_elsewhere(location),
             SidebarAction::RefuseElsewhere(row) => {
-                self.refuse_elsewhere(&row);
+                self.refuse_elsewhere_row(&row);
                 Task::none()
             }
             SidebarAction::RemoveUnavailableProject(repository) => {

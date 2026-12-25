@@ -675,7 +675,7 @@ impl Cagents {
     }
 
     /// Says where to do what a key on another computer's row asked for.
-    pub(super) fn refuse_elsewhere(&mut self, row: &ElsewhereFocus) {
+    pub(super) fn refuse_elsewhere_row(&mut self, row: &ElsewhereFocus) {
         let ElsewhereFocus { device, channel } = row;
         self.status = Some(TransientNotice::warning(
             Raised::Asked,
