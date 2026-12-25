@@ -1023,7 +1023,7 @@ fn reopen_at(
         .flatten();
     if crashed == Some(super::super::chat::CrashResume::Queued) {
         return Err(format!(
-            "{} stopped with messages still queued, so it was not started again. Close its chat, then reopen it with Resume chat in the new tab (+) menu",
+            "{} stopped with messages still queued, so it was not started again. Press Resume chat in its pane to start it and get them back",
             source.launch.provider.label()
         ));
     }
@@ -1031,7 +1031,7 @@ fn reopen_at(
         && !matches!(basis, Basis::Explicit(Origin::User))
     {
         return Err(format!(
-            "{} stopped again before it finished a turn, so it was not started once more. A person can start it with `cagents resume {}` in their own terminal; then send the message again",
+            "{} stopped again before it finished a turn, so it was not started once more. A person can press Resume chat in its pane, or run `cagents resume {}` in their own terminal; then send the message again",
             source.launch.provider.label(),
             source.id
         ));
