@@ -500,9 +500,10 @@ it and tells the person.
 are repaired the same way, each on its own, and only the log says so. An
 update doesn't put that off. Without the rows that say what an agent was told of
 its pull request, no agent counts as handed one, so none is told twice. If some
-of what was read from transcripts is lost, all of it is read again. What can't be
-told is which chats a person had stopped and which alerts were already shown, if
-those rows are lost.
+of what was read from transcripts is lost, it is read again for the
+conversations that a session names; the others lose their links to pull
+requests. What can't be told is which chats a person had stopped and which
+alerts were already shown, if those rows are lost.
 
 ## Conversation history retention
 
