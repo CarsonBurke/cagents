@@ -82,7 +82,19 @@ impl Cagents {
         let rows = self.visible_sidebar_rows();
         rows.iter()
             .find(|row| !matches!(row, SelectionRow::Project(_)))
-            .or_else(|| rows.first())
+            // A header here only for a channel of another computer is not
+            // what was found.
+            .or_else(|| {
+                rows.iter().find(|row| {
+                    !matches!(row, SelectionRow::Project(project)
+                    if sidebar::listed_for_elsewhere(
+                        &self.sidebar_model,
+                        &self.sidebar_state,
+                        self.projects_sidebar_mode() == SidebarMode::Compact,
+                        *project,
+                    ))
+                })
+            })
             .copied()
     }
 
@@ -735,6 +747,14 @@ impl Cagents {
             }
             SidebarAction::OpenElsewhere { computer, channel } => {
                 self.open_channel_elsewhere(computer, channel)
+            }
+            SidebarAction::LinkElsewhere { location, project } => {
+                self.link_elsewhere(location, &project)
+            }
+            SidebarAction::SeparateElsewhere(location) => self.separate_elsewhere(location),
+            SidebarAction::RefuseElsewhere(row) => {
+                self.refuse_elsewhere(&row);
+                Task::none()
             }
             SidebarAction::RemoveUnavailableProject(repository) => {
                 self.remove_unavailable_project(&repository)

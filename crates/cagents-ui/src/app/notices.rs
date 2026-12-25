@@ -221,6 +221,11 @@ pub(super) enum NoticeKey {
     /// Finding the session that a link names by this ID or start of one.
     /// Opening the link again replaces what became of it.
     SessionLink(String),
+    /// Reading which projects of several computers the person joined.
+    ProjectLinks,
+    /// The project of another computer last given its own row, and the way
+    /// back.
+    ProjectSeparated,
     /// The pane that last left the channel this window shows, and the way to
     /// it or back.
     PaneMoved,
@@ -845,7 +850,7 @@ impl TransientNotice {
     /// work still under way.
     fn lifetime(&self) -> Option<Duration> {
         (self.severity == NoticeSeverity::Success && !self.kept).then_some(match self.key {
-            Some(NoticeKey::PaneMoved) => NOTICE_OFFER_LIFETIME,
+            Some(NoticeKey::PaneMoved | NoticeKey::ProjectSeparated) => NOTICE_OFFER_LIFETIME,
             _ => NOTICE_SUCCESS_LIFETIME,
         })
     }

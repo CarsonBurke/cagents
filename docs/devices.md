@@ -380,7 +380,33 @@ With **Settings > Experiments > Show several computers in one window**, which
 is off unless you turn it on, the sidebar also lists the projects and channels
 of your other computers, after this window's own. Each project names its
 computer, and each channel shows whether an agent in it works, waits for you
-or finished unread. Two computers with the same folder have two projects.
+or finished unread. Two computers with the same folder have two projects, unless
+you show them as one.
+
+To show another computer's project with one of this window's, right-click its
+header, open **Show with a project here** and choose the project. Its channels
+are then listed under that project, after this window's own, each with its
+computer's name. If you close that project here, the other computers' copies
+share a header that names their computers. **List fw16's copy separately** in
+the header's menu gives the copy its own row again, and the notice that says so
+offers **Undo**. A joined project can be left as the only one listed, for example
+when the other was closed. Its menu then has **Separate from projects not listed
+now**. cagents joins nothing by itself.
+
+This changes only the list. Files, channels and agents stay on their own
+computers, and everything else in the header's menu acts on this window's copy,
+as the menu says at its top. A shortcut that would make, close, move or rename a
+pane or channel here, or dictate into one, does nothing while another computer's
+row has the keyboard, and a message says where that row is. A project has at most
+one copy from each computer. A project joined or separated in another window
+moves only once your pointer has left the list.
+
+What you joined is kept on this computer, in `project-locations.json` beside
+`devices.json`, by each computer's ID and the project's folder. Your other
+computers don't know of it. If the folder is moved there, or the project closed
+for good, join the project's new row in its place: the old one gives way. A
+computer whose cagents is too old to report an ID is listed as before, but its
+projects can't be joined.
 
 Pressing a channel goes to it in that computer's own window, which opens if
 it's closed. Searching the sidebar finds these channels too. A computer that

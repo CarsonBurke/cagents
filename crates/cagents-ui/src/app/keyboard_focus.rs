@@ -186,6 +186,37 @@ const fn acts_on_pane(command: workspace_widget::GlobalShortcut) -> bool {
     )
 }
 
+/// Whether `command` makes, opens, closes, moves or renames a pane or a
+/// channel of this window's, or dictates into one. Pressed on a row, that is
+/// taken to mean what the row is about.
+const fn changes_something(command: workspace_widget::GlobalShortcut) -> bool {
+    use workspace_widget::GlobalShortcut as Command;
+    matches!(
+        command,
+        Command::NewThread
+            | Command::NewTerminal
+            | Command::NewEditor
+            | Command::NewChannel
+            | Command::RenamePane
+            | Command::EndChat
+            | Command::ClonePane
+            | Command::CloseFocusedCard
+            | Command::ReopenPane
+            | Command::Dictate
+            | Command::MovePaneLeft
+            | Command::MovePaneRight
+            | Command::AssignSlot1
+            | Command::AssignSlot2
+            | Command::AssignSlot3
+            | Command::AssignSlot4
+            | Command::AssignSlot5
+            | Command::AssignSlot6
+            | Command::AssignSlot7
+            | Command::AssignSlot8
+            | Command::AssignSlot9
+    )
+}
+
 /// Whether `command` changes the window around the panes and nothing else.
 const fn acts_on_window(command: workspace_widget::GlobalShortcut) -> bool {
     use workspace_widget::GlobalShortcut as Command;
@@ -1824,6 +1855,19 @@ impl Cagents {
         match self.offered_global_shortcut(&event).filter(|_| {
             !workspace_widget::deferred_shortcut_taken(&event, captured, focused, keyboard)
         }) {
+            // It would act on a pane or a project here, which the person isn't
+            // looking at. Only the refusal waits to hear which row it is, so
+            // on any other the command runs before the next key arrives.
+            Some(command)
+                if changes_something(command)
+                    && self.input_focus.input_trace.on_elsewhere_row(&event)
+                    && !self.workspace_inputs_blocked() =>
+            {
+                let refused = sidebar::focused_elsewhere(&self.sidebar_model).and_then(|row| {
+                    cosmic::task::message(Message::Sidebar(SidebarAction::RefuseElsewhere(row)))
+                });
+                (refused, Projection::Unchanged)
+            }
             // Find looks in what has the keyboard, not the pane behind it.
             Some(workspace_widget::GlobalShortcut::FindInPane)
                 if keyboard.in_field() && !self.workspace_inputs_blocked() =>

@@ -34,6 +34,7 @@ pub(super) enum ContextCommand<'a> {
     ShowCheckouts(ProjectId, crate::settings::SidebarWorktrees),
     MarkRead(ProjectId, WorktreeId),
     MarkDone(SelectionRow),
+    Run(RunAction<'a>),
 }
 
 /// What a worktree's chats leave its row to offer.
@@ -64,6 +65,7 @@ impl widget::menu::Action for ContextCommand<'_> {
                 SidebarAction::MarkWorktreeRead(*project, *worktree)
             }
             Self::MarkDone(row) => SidebarAction::MarkDone(*row),
+            Self::Run(action) => action.message(),
             Self::ShowCheckouts(_, global) if !global.shows_checkouts() => {
                 SidebarAction::ToggleCheckouts
             }
@@ -263,9 +265,13 @@ pub(super) fn context_controls<'a>(
         selection_count,
         None,
         offers,
+        Vec::new(),
     )
 }
 
+/// `separations` are the lines that take other computers' copies out from
+/// under this project's header. While there are any, the menu says first which
+/// computer the rest of it is about.
 pub(super) fn context_controls_with_display<'a>(
     content: impl Into<Element<'a, SidebarAction>>,
     project_id: ProjectId,
@@ -281,6 +287,7 @@ pub(super) fn context_controls_with_display<'a>(
         Option<crate::settings::SidebarWorktrees>,
     )>,
     offers: RowOffers,
+    separations: Vec<(String, SidebarAction)>,
 ) -> Element<'a, SidebarAction> {
     use widget::menu::{Item, items};
     let editors = menus.editors.to_vec();
@@ -309,6 +316,24 @@ pub(super) fn context_controls_with_display<'a>(
         let mut previous_group = None;
         let mut entries = Vec::new();
         let mut refused = Vec::new();
+        // Shown, never run: a disabled entry still needs an action.
+        let heading = SidebarAction::Refresh;
+        let separations = if selection_count == Some(1) {
+            separations.as_slice()
+        } else {
+            &[]
+        };
+        if !separations.is_empty() {
+            entries.push(Item::ButtonDisabled(
+                format!(
+                    "Acts only on {}",
+                    device.as_deref().unwrap_or("this computer")
+                ),
+                None,
+                ContextCommand::Run(RunAction(&heading)),
+            ));
+            entries.push(Item::Divider);
+        }
         if offers != RowOffers::default() && selection_count == Some(1) {
             // A header without a worktree speaks for its Folder's root.
             let worktree = worktree_id.unwrap_or_else(|| folder_root_of(project_id));
@@ -426,6 +451,12 @@ pub(super) fn context_controls_with_display<'a>(
             );
             entries.push(Item::Divider);
             entries.push(Item::Folder("Worktrees in the sidebar".into(), choices));
+        }
+        if !separations.is_empty() {
+            entries.push(Item::Divider);
+            entries.extend(separations.iter().map(|(label, action)| {
+                Item::Button(label.clone(), None, ContextCommand::Run(RunAction(action)))
+            }));
         }
         let mut trees = items(&std::collections::HashMap::new(), entries);
         for (index, label, refusal, icon) in refused {

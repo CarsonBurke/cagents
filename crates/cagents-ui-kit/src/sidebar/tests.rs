@@ -26,6 +26,7 @@ fn filtered_projects<'a>(
         &state.nav,
         state.drawn_followed_card(),
         compact,
+        &elsewhere::Blocks::of(&model.elsewhere, &model.projects, &state.nav, compact).kept(),
     )
 }
 
@@ -290,6 +291,8 @@ fn compact_attention_keeps_failed_news_and_unread_count_beside_independent_live_
             &state.nav,
             Some(state.project_attention(project.id)),
             None,
+            &[],
+            false,
         ),
     );
     assert!(
@@ -1257,6 +1260,8 @@ fn compact_project_identity_and_waiting_badge_are_deterministic() {
             &state.nav,
             Some(state.project_attention(project.id)),
             None,
+            &[],
+            false,
         ),
     );
     assert!(
@@ -1295,6 +1300,8 @@ fn compact_project_initials_paint_bright_inside_the_colored_chip() {
                 &NavigationListState::default(),
                 Some(AttentionSummary::default()),
                 None,
+                &[],
+                false,
             );
             let mut tree = Tree::new(&element);
             let viewport = Rectangle::with_size(Size::new(COMPACT_WIDTH, WORKTREE_ROW_HEIGHT));
@@ -1430,7 +1437,7 @@ fn required_review_policy_does_not_claim_the_viewer_was_requested() {
     }
 }
 
-use super::context_menus::RowOffers;
+use super::context_menus::{RowOffers, context_controls_with_display};
 use super::test_support::*;
 use super::*;
 
@@ -22720,6 +22727,8 @@ fn another_computers_rows_name_their_computer() {
             attention: AttentionSummary::card(Some(ActivityState::Question), false, None),
         }],
         away: None,
+        link: None,
+        joined: None,
     };
     model.elsewhere = vec![Arc::new(elsewhere.clone())].into();
     let names = accessible_names(&renderer, project_list(&model, &state, false, false));
@@ -22741,6 +22750,286 @@ fn another_computers_rows_name_their_computer() {
         let names = accessible_names(&renderer, project_list(&model, &state, compact, false));
         let row = named(&names, "Channel fix the build on studio");
         assert!(row.contains("isn’t answering") && !row.contains(asks));
+    }
+}
+
+/// A window with one project linked with a copy on fw16, at the same path and
+/// with a channel of the same ID, which nothing but the computer tells apart.
+fn linked_model() -> SidebarModel {
+    use crate::agent::ActivityState;
+    let own = display_project();
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, Vec::new());
+    let key = ElsewhereKey {
+        target: "fw16".into(),
+        repository: own.repository.clone(),
+    };
+    model.elsewhere = vec![Arc::new(ElsewhereProject {
+        device: "fw16".into(),
+        computer: ElsewhereComputer {
+            target: "fw16".into(),
+            device_id: None,
+        },
+        repository: own.repository.clone(),
+        name: own.name.clone(),
+        channels: vec![ElsewhereChannel {
+            id: own.channels[0].id,
+            title: "fix the build".into(),
+            open: true,
+            attention: AttentionSummary::card(Some(ActivityState::Question), false, None),
+        }],
+        away: None,
+        link: Some("b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap()),
+        joined: Some(ElsewhereJoin {
+            here: Some(own.repository.clone()),
+            first: key,
+            shared: false,
+        }),
+    })]
+    .into();
+    SharedRevisioned::set(&mut model.projects, vec![own]);
+    model
+}
+
+/// One header lists this window's channels as it did, then the other
+/// computer's, each naming its computer. Folding puts both away, and the
+/// header then speaks for both.
+#[test]
+fn a_joined_header_lists_and_folds_both_copies() {
+    let renderer = headless_renderer();
+    let model = linked_model();
+    let mut alone = model.clone();
+    SharedRevisioned::set(&mut alone.elsewhere, Vec::new());
+    let mut state = SidebarState::default();
+    let row = "Channel fix the build on fw16";
+    for compact in [false, true] {
+        let before = accessible_names(&renderer, project_list(&alone, &state, compact, false));
+        let names = accessible_names(&renderer, project_list(&model, &state, compact, false));
+        assert!(names.last().unwrap().starts_with(row), "{names:?}");
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.contains("project Cagents on fw16"))
+        );
+        // Only the header says more than it did.
+        let changed = before
+            .iter()
+            .zip(&names)
+            .filter(|(before, now)| before != now)
+            .count();
+        assert_eq!((names.len(), changed), (before.len() + 1, 1));
+    }
+    state.apply(&SidebarAction::ToggleProject(model.projects[0].id));
+    let names = accessible_names(&renderer, project_list(&model, &state, false, false));
+    assert!(!names.iter().any(|name| name.starts_with(row)));
+    let header = names
+        .iter()
+        .find(|name| name.contains("Also on fw16: 1 channel, 1 agent"))
+        .unwrap_or_else(|| panic!("{names:?}"));
+    assert!(header.contains("waiting for your answer"));
+}
+
+/// With equal paths and channel IDs, every command of a joined header still
+/// goes to this window's copy, and the one press that is about the other
+/// names that computer's project.
+#[test]
+fn commands_on_a_joined_header_reach_only_this_windows_copy() {
+    let model = linked_model();
+    let own = &model.projects[0];
+    let separate = model.elsewhere[0].separation(true).unwrap();
+    let menu = |separations| {
+        context_controls_with_display(
+            widget::Space::new().width(900).height(900),
+            own.id,
+            None,
+            false,
+            true,
+            true,
+            GitHubOffer::Ready,
+            ProjectMenus::default(),
+            Some(1),
+            None,
+            RowOffers::default(),
+            separations,
+        )
+    };
+    let commands = project_menu_commands(
+        own.id,
+        None,
+        true,
+        GitHubOffer::Ready,
+        ProjectMenus::default(),
+        Some(1),
+    );
+    assert!(!commands.is_empty());
+    for (label, _, command) in commands {
+        assert_eq!(
+            chosen_in_menu(menu(vec![separate.clone()]), &label),
+            Some(vec![SidebarAction::ProjectCommand {
+                project_id: own.id,
+                worktree_id: None,
+                command,
+            }]),
+            "{label}"
+        );
+    }
+    assert_eq!(
+        chosen_in_menu(menu(vec![separate.clone()]), &separate.0),
+        Some(vec![separate.1.clone()])
+    );
+    const SCOPE: &str = "Acts only on this computer";
+    assert_eq!(
+        chosen_in_menu(menu(vec![separate]), SCOPE),
+        Some(Vec::new())
+    );
+    // A project that isn't joined has the menu it had.
+    assert_eq!(chosen_in_menu(menu(Vec::new()), SCOPE), None);
+
+    // Pressing through the whole list, only the row that names fw16 goes
+    // there.
+    let renderer = headless_renderer();
+    let state = SidebarState::default();
+    let presses = |model: &SidebarModel| {
+        frame_enter_presses(&renderer, project_list(model, &state, false, false))
+    };
+    let mut alone = model.clone();
+    SharedRevisioned::set(&mut alone.elsewhere, Vec::new());
+    let mut all = presses(&model);
+    let there = SidebarAction::OpenElsewhere {
+        computer: model.elsewhere[0].computer.clone(),
+        channel: own.channels[0].id,
+    };
+    assert_eq!(all.iter().filter(|press| **press == there).count(), 1);
+    all.retain(|press| *press != there);
+    assert_eq!(all, presses(&alone));
+}
+
+/// A copy whose partners aren't listed now is drawn as one that isn't linked,
+/// but its menu ends the link rather than offering a second one, which would
+/// be refused.
+#[test]
+fn a_copy_linked_with_nothing_listed_can_still_be_separated() {
+    const SEPARATE: &str = "Separate from projects not listed now";
+    const LINK: &str = "Show with a project here";
+    let mut plain = linked_model();
+    // A bare header, which the click in the middle hits.
+    Arc::make_mut(&mut plain.elsewhere[0]).channels.clear();
+    Arc::make_mut(&mut plain.elsewhere[0]).joined = None;
+    let state = SidebarState::default();
+    let blocks = |model: &SidebarModel| {
+        let blocks = elsewhere::Blocks::of(&model.elsewhere, &model.projects, &state.nav, false);
+        elsewhere::section(&blocks, &model.projects, &state.nav, false, false)
+    };
+    assert_eq!(chosen_in_menu(blocks(&plain), SEPARATE), None);
+    assert!(chosen_in_menu(blocks(&plain), LINK).is_some());
+
+    let renderer = headless_renderer();
+    for here in [None, Some(PathBuf::from("/home/user/closed"))] {
+        let mut linked = plain.clone();
+        let project = Arc::make_mut(&mut linked.elsewhere[0]);
+        project.joined = Some(ElsewhereJoin {
+            here,
+            first: project.key(),
+            shared: false,
+        });
+        let location = crate::project_catalog::Location {
+            device: project.link.unwrap(),
+            path: project.repository.clone(),
+        };
+        assert_eq!(
+            accessible_names(&renderer, blocks(&linked)),
+            accessible_names(&renderer, blocks(&plain))
+        );
+        assert_eq!(
+            chosen_in_menu(blocks(&linked), SEPARATE),
+            Some(vec![SidebarAction::SeparateElsewhere(location)])
+        );
+        assert_eq!(chosen_in_menu(blocks(&linked), LINK), None);
+    }
+}
+
+/// Delete on another computer's row deletes nothing here: it is refused by
+/// name. The window tells such a row from its own by its id, and finds out
+/// which it is.
+#[test]
+fn keys_on_another_computers_row_change_nothing_here() {
+    use cosmic::iced::{
+        Event, Rectangle,
+        advanced::{
+            Shell, clipboard, mouse,
+            widget::{Operation as _, operation},
+        },
+        keyboard,
+    };
+    let renderer = headless_renderer();
+    let model = linked_model();
+    let state = SidebarState::default();
+    let mut element = project_list(&model, &state, false, false);
+    let mut tree = Tree::new(&element);
+    let viewport = Rectangle::with_size(Size::new(400.0, 4_000.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+    let channel = model.projects[0].channels[0].id;
+    let fw16 = ElsewhereFocus {
+        device: "fw16".into(),
+        channel: true,
+    };
+    let own_row = selection_row_focus_id(SelectionRow::Channel(channel));
+    for (id, focused) in [
+        (own_row, None),
+        (elsewhere_channel_focus_id("fw16", channel), Some(fw16)),
+    ] {
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::focusable::focus::<()>(id.clone()),
+        );
+        let mut probe = elsewhere::focused_elsewhere_probe(&model);
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::black_box::<_, ()>(&mut probe),
+        );
+        let operation::Outcome::Some(found) = probe.finish() else {
+            panic!("the probe always answers")
+        };
+        assert_eq!(found, focused);
+        assert_eq!(is_elsewhere_row(&id), focused.is_some());
+
+        let key = keyboard::Key::Named(keyboard::key::Named::Delete);
+        let mut published = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            }),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut published),
+            &viewport,
+        );
+        let refusal = focused.map(SidebarAction::RefuseElsewhere);
+        assert_eq!(
+            published.contains(&SidebarAction::DeleteRow(SelectionRow::Channel(channel))),
+            refusal.is_none()
+        );
+        if let Some(refusal) = refusal {
+            assert_eq!(published, [refusal]);
+        }
     }
 }
 
