@@ -20,7 +20,9 @@
 //! before comes back. The supervisor's own image is that daemon's.
 //!
 //! The two watch each other. A daemon whose supervisor ended starts another,
-//! and one on trial tells it what is to come back.
+//! and one on trial tells it what is to come back. While one lets go for
+//! another version, that one has the place already and hears the one before it
+//! if the supervisor ends, so that it goes on by itself.
 //!
 //! They talk over the socket that is the started one's standard input, in
 //! frames of one JSON object each. A reader passes over fields it doesn't know,
@@ -116,6 +118,9 @@ struct Word {
     /// It can go on with the place of the one before it. It has taken nothing.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     ready: bool,
+    /// With `ready`: it understands `stand_by`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stands_by: bool,
     /// It can't go on, or not let go now, and why.
     #[serde(skip_serializing_if = "Option::is_none")]
     cant: Option<String>,
@@ -133,6 +138,10 @@ struct Word {
     /// While on trial: everything the one before it had in hand goes on.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     healthy: bool,
+    /// While on trial and healthy: finish the trial now so this version can be
+    /// selected before moving on to another one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    keep_now: bool,
     /// While on trial: something doesn't.
     #[serde(skip_serializing_if = "Option::is_none")]
     unwell: Option<Unwell>,
@@ -142,11 +151,17 @@ struct Word {
     /// It has let go and ends.
     #[serde(skip_serializing_if = "Option::is_none")]
     gone: Option<Note>,
-    /// It stops because it should: [`daemon::supervision::LEAVING`].
+    /// It stops because it should: [`daemon::supervision::LEAVING`]. The
+    /// supervisor says it to a daemon that stands by, which is to stop too.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     leaving: bool,
 
     // What the supervisor says.
+    /// The daemon before this one is about to let go. If the supervisor ends
+    /// before it says `go`, this one takes the place by itself. The place comes
+    /// along as descriptors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stand_by: Option<StandBy>,
     /// The daemon before this one has ended. Its place is this one's.
     #[serde(skip_serializing_if = "Option::is_none")]
     go: Option<Go>,
@@ -172,6 +187,21 @@ struct Word {
     /// the next without being free. It comes along as descriptors.
     #[serde(skip)]
     fence: Option<PassedFence>,
+    /// With `stand_by`: the supervisor's end of its channel to the daemon
+    /// before. That one goes on speaking to whoever has it.
+    #[serde(skip)]
+    before: Option<OwnedFd>,
+}
+
+/// What a daemon needs to take the place of the one before it without the
+/// supervisor.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct StandBy {
+    go: Go,
+    /// The process of the one before, unless that had ended already.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    before: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -338,12 +368,11 @@ impl Kept {
     const LOCK: &str = "lock";
     const FENCE: &str = "fence";
     const DECLARATION: &str = "declaration";
+    const BEFORE: &str = "before";
 
-    /// What came along with a word, and the launch fence if that did.
-    fn from_descriptors(
-        names: &[String],
-        descriptors: Vec<OwnedFd>,
-    ) -> io::Result<(Option<Self>, Option<PassedFence>)> {
+    /// Gives `word` what came along with it, and returns the place if that did.
+    fn from_descriptors(word: &mut Word, descriptors: Vec<OwnedFd>) -> io::Result<Option<Self>> {
+        let names = std::mem::take(&mut word.descriptors);
         if names.len() != descriptors.len() {
             return Err(invalid("descriptors came without their names"));
         }
@@ -355,6 +384,7 @@ impl Kept {
                 Self::LOCK => lock = Some(File::from(descriptor)),
                 Self::FENCE => fence = Some(descriptor),
                 Self::DECLARATION => declaration = Some(descriptor),
+                Self::BEFORE => word.before = Some(descriptor),
                 _ => {}
             }
         }
@@ -363,8 +393,8 @@ impl Kept {
             (None, None) => None,
             _ => return Err(invalid("the listener and the lease come together")),
         };
-        let fence = fence.map(|fence| PassedFence { fence, declaration });
-        Ok((kept, fence))
+        word.fence = fence.map(|fence| PassedFence { fence, declaration });
+        Ok(kept)
     }
 
     /// Has the lease name this process until the next daemon has it.
@@ -497,7 +527,7 @@ impl Channel {
     /// launch fence no longer than that: a version that doesn't know it by its
     /// name takes it anew.
     fn pass_on(&self, mut word: Word, kept: Option<&Kept>) -> io::Result<()> {
-        let fence = word.fence.take();
+        let (fence, before) = (word.fence.take(), word.before.take());
         let mut along = Vec::new();
         if let Some(kept) = kept {
             along.push((Kept::LISTENER, kept.listener.as_fd()));
@@ -508,6 +538,9 @@ impl Channel {
             if let Some(declaration) = &passed.declaration {
                 along.push((Kept::DECLARATION, declaration.as_fd()));
             }
+        }
+        if let Some(before) = &before {
+            along.push((Kept::BEFORE, before.as_fd()));
         }
         let (names, descriptors): (Vec<_>, Vec<_>) = along
             .into_iter()
@@ -530,8 +563,8 @@ impl Channel {
         .map_err(io::Error::other)
     }
 
-    /// Whether the other end has ended. What it said before may still wait.
-    fn ended(&self) -> io::Result<bool> {
+    /// What poll sees of the other end now.
+    fn activity(&self) -> io::Result<libc::c_short> {
         let mut other = [libc::pollfd {
             fd: self.0.as_raw_fd(),
             events: libc::POLLIN,
@@ -539,11 +572,23 @@ impl Channel {
         }];
         loop {
             match crate::descriptor::poll_with_slack(&mut other, 0, Duration::ZERO) {
-                Ok(_) => return Ok(other[0].revents & libc::POLLHUP != 0),
+                Ok(_) => return Ok(other[0].revents),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// Whether the other end has ended. What it said before may still wait.
+    fn ended(&self) -> io::Result<bool> {
+        Ok(self.activity()? & libc::POLLHUP != 0)
+    }
+
+    /// Whether the supervisor at the other end was told to stop while this
+    /// daemon stood by. What else it may have said by now can wait no more.
+    fn says_to_leave(&self) -> io::Result<bool> {
+        // At the end of what it said, it can't be understood.
+        Ok(self.activity()? != 0 && self.receive().is_ok_and(|(word, _)| word.leaving))
     }
 
     /// Waits for the next word as long as it takes.
@@ -561,8 +606,7 @@ impl Channel {
             FrameByteOrder::LittleEndian,
         )
         .map_err(io::Error::other)?;
-        let (kept, fence) = Kept::from_descriptors(&word.descriptors, descriptors)?;
-        word.fence = fence;
+        let kept = Kept::from_descriptors(&mut word, descriptors)?;
         Ok((word, kept))
     }
 }
@@ -807,6 +851,8 @@ struct Service {
     has_started: bool,
     /// Its version was still to be selected, and that is done.
     has_selected: bool,
+    /// It takes the place by itself if this supervisor ends: [`StandBy`].
+    stands_by: bool,
 }
 
 /// What reaches the supervisor from a daemon.
@@ -896,6 +942,31 @@ fn hear(
 }
 
 impl Service {
+    /// The daemon that lets go, as the one that stands by hears it.
+    fn letting_go(channel: Option<OwnedFd>, process: Option<u32>) -> io::Result<Self> {
+        let channel = channel.ok_or_else(|| invalid("the daemon before can't be heard"))?;
+        let process = match process.map(PinnedProcess::open_unreaped).transpose() {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                None
+            }
+            process => process?,
+        };
+        Ok(Self {
+            channel: Some(Channel(channel.into())),
+            process,
+            child: None,
+            silent_from: None,
+            started: Instant::now(),
+            served: Some(Instant::now()),
+            has_started: true,
+            has_selected: false,
+            stands_by: false,
+        })
+    }
+
     fn parent(channel: Channel) -> io::Result<Self> {
         let pid = peer_credentials(&channel.0)?.pid;
         let process = match PinnedProcess::socket_peer(&channel.0, pid) {
@@ -918,6 +989,7 @@ impl Service {
             served: Some(Instant::now()),
             has_started: false,
             has_selected: false,
+            stands_by: false,
         })
     }
 
@@ -943,6 +1015,7 @@ impl Service {
             served: None,
             has_started: false,
             has_selected: false,
+            stands_by: false,
         })
     }
 
@@ -1057,8 +1130,17 @@ impl Service {
                 return Ok(Some(outcome));
             }
         }
-        let (replaces, fence) = match self.part()? {
+        let mut go = Go {
+            trial: Some(before.clone()),
+            ..Go::default()
+        };
+        let (replaces, fence) = match self.part(&new, &go, &place.kept)? {
             Parted::Gone(note, fence) => (note, fence),
+            Parted::Hangs(note, fence) => {
+                eprintln!("cagentsd supervisor: the daemon doesn't let go, so it is ended");
+                self.kill()?;
+                (note, fence)
+            }
             Parted::Stays(why) => {
                 new.kill()?;
                 eprintln!(
@@ -1077,15 +1159,8 @@ impl Service {
             }
         };
         place.kept.stand_in();
-        new.go(
-            Go {
-                replaces,
-                trial: Some(before.clone()),
-                ..Go::default()
-            },
-            fence,
-            &place.kept,
-        );
+        go.replaces = replaces;
+        new.go(go, fence, &place.kept);
         new.stand_trial(program, before, place).map(Some)
     }
 
@@ -1147,6 +1222,7 @@ impl Service {
                         return Ok(Warmed::Refused(why));
                     }
                     if word.ready {
+                        new.stands_by = word.stands_by;
                         return Ok(Warmed::Ready);
                     }
                 }
@@ -1163,12 +1239,49 @@ impl Service {
         }
     }
 
-    /// Has this one let go, and returns once it has ended or is told to stop.
-    fn part(&mut self) -> io::Result<Parted> {
+    /// Has this one let go for `new`, which takes `kept` with `go` by itself if
+    /// this supervisor ends meanwhile.
+    fn part(&mut self, new: &Self, go: &Go, kept: &Kept) -> io::Result<Parted> {
+        // First, so that somebody hears this one whenever it lets go. One that
+        // wasn't asked to when this supervisor ends goes on serving.
+        if new.stands_by
+            && let Err(error) = new.stand_by(self, go, kept)
+        {
+            eprintln!(
+                "cagentsd supervisor: the next daemon can't go on without this process: {error}"
+            );
+        }
         self.tell(&Word {
             let_go: true,
             ..Word::default()
         });
+        self.parted()
+    }
+
+    /// Has this one take `kept` with `go` by itself if this supervisor ends
+    /// before it says so. `before` is asked to let go next.
+    fn stand_by(&self, before: &Self, go: &Go, kept: &Kept) -> io::Result<()> {
+        let (Some(channel), Some(line)) = (&self.channel, &before.channel) else {
+            return Ok(());
+        };
+        SERVICE.begin(channel.0.as_fd())?;
+        say_when_stopped()?;
+        channel.hand_over(
+            Word {
+                stand_by: Some(StandBy {
+                    go: go.clone(),
+                    before: before.process.as_ref().map(PinnedProcess::pid),
+                }),
+                before: Some(line.0.as_fd().try_clone_to_owned()?),
+                ..Word::default()
+            },
+            kept,
+        )
+    }
+
+    /// Waits until this one, which was asked to let go, has ended or says that
+    /// it doesn't.
+    fn parted(&mut self) -> io::Result<Parted> {
         let deadline = Instant::now() + PARTING;
         let (mut note, mut fence) = (None, None);
         loop {
@@ -1183,11 +1296,7 @@ impl Service {
                     fence = word.fence.or(fence);
                 }
                 Some((_, Heard::Ended(_))) => return Ok(Parted::Gone(note, fence)),
-                None | Some((_, Heard::Silent)) => {
-                    eprintln!("cagentsd supervisor: the daemon doesn't let go, so it is ended");
-                    self.kill()?;
-                    return Ok(Parted::Gone(note, fence));
-                }
+                None | Some((_, Heard::Silent)) => return Ok(Parted::Hangs(note, fence)),
             }
         }
     }
@@ -1216,6 +1325,9 @@ impl Service {
                     if place.hears(word.serving, changed) && self.served.is_none() {
                         self.served = Some(Instant::now());
                         deadline = Instant::now() + trial();
+                    }
+                    if word.keep_now && healthy {
+                        break;
                     }
                     if word.replace.is_some() {
                         // It asks its own supervisor again once it is kept.
@@ -1268,6 +1380,8 @@ enum Warmed {
 enum Parted {
     /// It ended, and left these unless it came to nothing before it could.
     Gone(Option<Note>, Option<PassedFence>),
+    /// It neither ends nor says that it goes on. The same, as far as it came.
+    Hangs(Option<Note>, Option<PassedFence>),
     /// It couldn't, so it goes on serving.
     Stays(String),
     /// It was told to stop meanwhile, so nobody is to follow.
@@ -1279,6 +1393,29 @@ enum Proved {
     /// It stays, or was told to stop.
     Settled,
     Failed(Unwell),
+}
+
+/// Whoever stops the daemon now stops this process. From here on it says so to
+/// the daemon that stands by, and ends.
+fn say_when_stopped() -> io::Result<()> {
+    extern "C" fn stop(_signal: libc::c_int) {
+        SERVICE.leave();
+        // SAFETY: _exit is async-signal-safe and only ends this process, as the
+        // signal did before.
+        unsafe { libc::_exit(1) }
+    }
+    // SAFETY: a zeroed sigaction is valid, and the handler only does what a
+    // signal handler may.
+    let installed = unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_sigaction = stop as *const () as libc::sighandler_t;
+        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut())
+    };
+    if installed == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn trial() -> Duration {
@@ -1322,6 +1459,9 @@ pub struct Successor {
     go: Go,
     /// Until this daemon has it as its own.
     fence: Option<PassedFence>,
+    /// It goes on without its supervisor, which would have said so if both were
+    /// told to stop.
+    stands_by: bool,
 }
 
 impl Supervision {
@@ -1351,11 +1491,48 @@ impl Supervision {
             return Err(io::Error::other(why));
         }
         crate::process::set_name(DAEMON_NAME);
+        if beside_another {
+            // It may have to go on without the supervisor from the moment the
+            // one before it is asked to let go, and hears itself what happens
+            // to either.
+            end_with_parent(false)?;
+        }
         channel.say(&Word {
             ready: true,
+            stands_by: true,
             ..Word::default()
         })?;
-        let (word, kept) = channel.receive()?;
+        let mut stands_by = false;
+        let mut stand_by = None;
+        let (word, kept) = loop {
+            match channel.receive() {
+                Ok((mut word, kept)) => {
+                    if let Some(asked) = word.stand_by.take() {
+                        // Its number is sure to be its own only as long as the
+                        // supervisor lives.
+                        let before = Service::letting_go(word.before.take(), asked.before);
+                        stand_by = Some((asked.go, before, kept));
+                        stands_by = true;
+                    } else if word.leaving || word.go.is_some() {
+                        break (word, kept);
+                    }
+                }
+                Err(error) => {
+                    let (go, before, kept) = stand_by.ok_or(error)?;
+                    let word = go.alone(&mut before?)?;
+                    if let Some(kept) = &kept {
+                        // The lease named the supervisor or the one before.
+                        kept.stand_in();
+                    }
+                    break (word, kept);
+                }
+            }
+        };
+        if word.leaving {
+            return Err(io::Error::other(
+                "the daemon was told to stop before it had the place",
+            ));
+        }
         let (Some(go), Some(kept)) = (word.go, kept) else {
             return Err(invalid("the supervisor didn't say what to go on with"));
         };
@@ -1368,6 +1545,7 @@ impl Supervision {
             kept,
             go,
             fence: word.fence,
+            stands_by,
         })))
     }
 
@@ -1403,7 +1581,8 @@ impl Supervision {
             }
             Self::After(successor) => {
                 duties.line.follow(&successor.go);
-                Some(successor.channel)
+                // The next supervisor is started at once if this one has ended.
+                Some(successor.channel).filter(|channel| !channel.ended().unwrap_or(true))
             }
         };
         let line = Arc::clone(&duties.line);
@@ -1443,6 +1622,43 @@ fn warm_up() {
     }
 }
 
+impl Go {
+    /// Waits in the supervisor's stead for the daemon `before` this one to end,
+    /// and returns what the supervisor would have said then. That daemon goes
+    /// on and starts another supervisor if this process ends instead.
+    fn alone(self, before: &mut Service) -> io::Result<Word> {
+        let (replaces, fence) = match before.parted()? {
+            Parted::Gone(note, fence) => (note, fence),
+            // It has let go, and only its end takes long.
+            Parted::Hangs(note @ Some(_), fence) => {
+                before.kill()?;
+                (note, fence)
+            }
+            Parted::Hangs(None, _) => {
+                return Err(io::Error::other(
+                    "the supervisor ended, and the daemon before this one doesn't let go",
+                ));
+            }
+            Parted::Stays(why) => {
+                return Err(io::Error::other(format!(
+                    "the supervisor ended, and the daemon before this one goes on: {why}"
+                )));
+            }
+            Parted::Stopping => {
+                return Err(io::Error::other(
+                    "the daemon before this one was told to stop",
+                ));
+            }
+        };
+        eprintln!("cagentsd: the supervisor ended before it said so; going on without it");
+        Ok(Word {
+            go: Some(Self { replaces, ..self }),
+            fence,
+            ..Word::default()
+        })
+    }
+}
+
 /// What a daemon that was started in the place of another looks for.
 pub(crate) enum Expected {
     /// It is on trial, and healthy once all that goes on here. `None` if the
@@ -1454,6 +1670,11 @@ pub(crate) enum Expected {
 }
 
 impl Successor {
+    /// Whether its supervisor lives, which starts another if this one ends.
+    pub(crate) fn has_supervisor(&self) -> bool {
+        !self.channel.ended().unwrap_or(false)
+    }
+
     /// Whether the one before it comes back if this one doesn't do.
     pub(crate) fn on_trial(&self) -> bool {
         self.go.trial.is_some()
@@ -1507,7 +1728,12 @@ impl Successor {
         // the daemon starts another.
         end_with_parent(false)?;
         // Until now, whoever stopped the daemon stopped the supervisor.
-        if daemon::termination_requested() || self.channel.ended()? {
+        let stopped = if self.stands_by {
+            self.channel.says_to_leave()?
+        } else {
+            self.channel.ended()?
+        };
+        if stopped || daemon::termination_requested() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "the daemon was told to stop before it served",
@@ -1629,9 +1855,15 @@ struct LineState {
     unfit: Option<Unfit>,
     /// The same, while it isn't clear whether that was its fault.
     doubted: Option<Unfit>,
+    /// A version that was excused from doubt, so a put-off retry still marks it
+    /// as tried again rather than looping forever.
+    excused: Option<PathBuf>,
     /// Asked for while this daemon is on trial. Its turn comes once this one is
     /// healthy.
     after_trial: Option<PathBuf>,
+    /// Somebody wants this version selected as soon as it is healthy, rather
+    /// than waiting for the rest of its trial minute.
+    keep_after_trial: bool,
     /// While this daemon is on trial.
     trial: Option<Trial>,
     /// Those before this one that ended soon, until it has lived longer.
@@ -1717,6 +1949,7 @@ impl LineState {
     }
 
     fn want(&mut self, replace: Replace) {
+        self.keep_after_trial = false;
         if !self.supervised {
             self.unfit = Some(Unfit {
                 program: replace.program,
@@ -1742,6 +1975,9 @@ impl LineState {
         };
         if matches!(trial.found, Some(Found::Unwell(_))) {
             return true;
+        }
+        if matches!(found, Found::Unwell(_)) {
+            self.keep_after_trial = false;
         }
         if let Some(channel) = &self.channel
             && let Err(error) = channel.say(&found.word())
@@ -1805,6 +2041,7 @@ impl Line {
             return Err(CantReplace::Unsupervised);
         }
         if state.trial.as_ref().is_some_and(|own| !own.is_healthy()) {
+            state.keep_after_trial = false;
             state.after_trial = Some(program);
             self.say_so();
             return Ok(());
@@ -1817,12 +2054,34 @@ impl Line {
             };
         }
         state.unfit = None;
-        state.want(Replace {
-            program,
-            again: false,
-        });
+        let again = state.excused.as_deref() == Some(program.as_path());
+        state.want(Replace { program, again });
         self.say_so();
         Ok(())
+    }
+
+    /// Ends the trial early once this version is healthy so it becomes the
+    /// selected version right away, for a second update pressed during the
+    /// first minute.
+    pub(crate) fn keep_now(&self) {
+        let mut state = self.lock();
+        if state.underway().is_some() || state.after_trial.is_some() {
+            return;
+        }
+        let Some(trial) = &state.trial else {
+            return;
+        };
+        if matches!(trial.found, Some(Found::Unwell(_))) {
+            return;
+        }
+        let healthy = trial.is_healthy();
+        state.keep_after_trial = true;
+        if healthy && let Some(channel) = &state.channel {
+            let _ = channel.say(&Word {
+                keep_now: true,
+                ..Word::default()
+            });
+        }
     }
 
     /// The program that is to take this daemon's place.
@@ -1868,6 +2127,7 @@ impl Line {
     fn follow(&self, go: &Go) {
         let mut state = self.change();
         state.supervised = true;
+        state.excused = None;
         state.deaths = (go.deaths >= TOLD_FROM).then(|| Dying {
             times: go.deaths,
             until: Instant::now() + SOON,
@@ -1882,6 +2142,7 @@ impl Line {
         }
         state.instead = go.instead.clone();
         state.unselected = go.unselected;
+        state.keep_after_trial = false;
         state.trial = go.trial.clone().map(|before| Trial {
             before,
             found: None,
@@ -1892,13 +2153,21 @@ impl Line {
     pub(crate) fn healthy(&self) {
         let mut state = self.change();
         state.find(Found::Healthy);
-        if state.trial.as_ref().is_some_and(Trial::is_healthy)
-            && let Some(program) = state.after_trial.take()
-        {
-            state.want(Replace {
-                program,
-                again: false,
-            });
+        if state.trial.as_ref().is_some_and(Trial::is_healthy) {
+            if let Some(program) = state.after_trial.take() {
+                state.want(Replace {
+                    program,
+                    again: false,
+                });
+            } else if state.keep_after_trial
+                && state.underway().is_none()
+                && let Some(channel) = &state.channel
+            {
+                let _ = channel.say(&Word {
+                    keep_now: true,
+                    ..Word::default()
+                });
+            }
         }
     }
 
@@ -1926,6 +2195,7 @@ impl Line {
             %reason,
             "the other version wasn't at fault, so it is tried again"
         );
+        state.excused = Some(program.clone());
         state.want(Replace {
             program,
             again: true,
@@ -1937,6 +2207,8 @@ impl Line {
         let mut state = self.change();
         state.instead = None;
         state.trial = None;
+        state.excused = None;
+        state.keep_after_trial = false;
         state.unselected = true;
     }
 
@@ -1982,6 +2254,8 @@ impl Line {
     fn stay_alone(&self) {
         let mut state = self.change();
         state.supervised = false;
+        state.excused = None;
+        state.keep_after_trial = false;
         let wanted = state.wanted.take().map(|replace| replace.program);
         if let Some(program) = state.after_trial.take().or(wanted) {
             state.unfit = Some(Unfit {
@@ -2023,6 +2297,15 @@ impl Line {
                 ..Word::default()
             })?;
         }
+        if state.keep_after_trial
+            && state.underway().is_none()
+            && state.trial.as_ref().is_some_and(Trial::is_healthy)
+        {
+            own.say(&Word {
+                keep_now: true,
+                ..Word::default()
+            })?;
+        }
         state.channel = Some(own);
         Ok(())
     }
@@ -2035,6 +2318,7 @@ impl Line {
         let mut state = self.change();
         if let Some(Replace { program, .. }) = state.wanted.take() {
             tracing::warn!(program = %program.display(), %reason, "another version doesn't take this daemon's place");
+            state.excused = None;
             state.unfit = Some(Unfit { program, reason });
         }
     }
@@ -2068,6 +2352,10 @@ impl Line {
 
     pub(crate) fn has_no_supervisor(&self) {
         self.stay_alone();
+    }
+
+    pub(crate) fn keep_requested(&self) -> bool {
+        self.lock().keep_after_trial
     }
 }
 
@@ -2290,6 +2578,7 @@ mod tests {
             served: None,
             has_started: false,
             has_selected: false,
+            stands_by: false,
         };
         let line = Line::default();
         let serving = Word {
@@ -2318,6 +2607,59 @@ mod tests {
                 .unwrap();
         assert_eq!(word.serving.unwrap().arguments, ["--a"]);
         assert!(!word.leaving);
+    }
+
+    /// The supervisor has ended, and `last` is what the daemon before says
+    /// before it ends too.
+    fn after_the_supervisor(last: Option<Word>) -> io::Result<Word> {
+        let (before, supervisor) = UnixStream::pair().unwrap();
+        let before = Channel(before);
+        if let Some(last) = last {
+            before.say(&last).unwrap();
+        }
+        drop(before);
+        let go = Go {
+            trial: Some(Before {
+                program: "before".into(),
+                ..Before::default()
+            }),
+            ..Go::default()
+        };
+        go.alone(&mut Service::letting_go(Some(supervisor.into()), None)?)
+    }
+
+    #[test]
+    fn a_daemon_that_stands_by_hears_the_one_before_it() {
+        let note = Note {
+            windows: vec![7],
+            ..Note::default()
+        };
+        let gone = Word {
+            gone: Some(note.clone()),
+            ..Word::default()
+        };
+        // The supervisor may have heard it already.
+        for (last, replaces) in [(Some(gone), Some(note)), (None, None)] {
+            let go = after_the_supervisor(last).unwrap().go.unwrap();
+            assert_eq!(go.replaces, replaces);
+            assert_eq!(go.trial.unwrap().program, Path::new("before"));
+        }
+    }
+
+    #[test]
+    fn a_daemon_that_stands_by_leaves_the_place_to_one_that_goes_on_or_stops() {
+        let stays = Word {
+            cant: Some("it still starts".into()),
+            ..Word::default()
+        };
+        let stops = Word {
+            leaving: true,
+            ..Word::default()
+        };
+        for (last, why) in [(stays, "it still starts"), (stops, "told to stop")] {
+            let error = after_the_supervisor(Some(last)).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+        }
     }
 
     /// What the next supervisor hears first, if anything.
@@ -2578,6 +2920,21 @@ mod tests {
             }
         );
 
+        // If that retry is put off (e.g. an installer held the fence), asking
+        // for the same version again still carries `again: true` so it cannot
+        // loop indefinitely.
+        line.put_off();
+        assert_eq!(line.wanted(), None);
+        assert_eq!(line.replace("/versions/two/bin/cagentsd".into()), Ok(()));
+        let retried = heard_first(&line).unwrap().replace.unwrap();
+        assert_eq!(
+            retried,
+            Replace {
+                program: "/versions/two/bin/cagentsd".into(),
+                again: true,
+            }
+        );
+
         let line = back(true);
         assert_eq!(line.wanted(), None);
         assert!(line.unfit().is_some());
@@ -2632,6 +2989,113 @@ mod tests {
         line.kept();
         assert_eq!(line.serving(&[]).instead, None);
         assert_eq!(line.trouble(), None);
+    }
+
+    #[test]
+    fn keep_now_ends_trial_as_soon_as_the_service_is_healthy() {
+        let line = Line::default();
+        line.follow(&on_trial());
+        let (daemon, supervisor) = UnixStream::pair().unwrap();
+        line.begin(&Channel(daemon)).unwrap();
+        // Before healthy, keep_now waits for healthy rather than sending early.
+        line.keep_now();
+        let supervisor = Channel(supervisor);
+        line.healthy();
+        assert!(supervisor.receive().unwrap().0.healthy);
+        assert!(supervisor.receive().unwrap().0.keep_now);
+
+        // A new supervisor that takes over hears keep_now too.
+        let (daemon, supervisor) = UnixStream::pair().unwrap();
+        line.begin(&Channel(daemon)).unwrap();
+        line.end();
+        let supervisor = Channel(supervisor);
+        assert!(supervisor.receive().unwrap().0.healthy);
+        assert!(supervisor.receive().unwrap().0.keep_now);
+
+        // Once kept, keep_now is cleared.
+        line.kept();
+        assert!(heard_first(&line).is_none());
+    }
+
+    #[test]
+    fn keep_now_and_replace_back_never_promote_rejected_version() {
+        let before = PathBuf::from("/versions/one/bin/cagentsd");
+
+        // Order 1a: keep_now before replace while still proving.
+        let line = Line::default();
+        line.follow(&on_trial());
+        let (daemon, supervisor) = UnixStream::pair().unwrap();
+        line.begin(&Channel(daemon)).unwrap();
+        line.keep_now();
+        assert!(line.keep_requested());
+        assert_eq!(line.replace(before.clone()), Ok(()));
+        assert!(!line.keep_requested());
+        line.healthy();
+        let supervisor = Channel(supervisor);
+        assert!(supervisor.receive().unwrap().0.healthy);
+        let next = supervisor.receive().unwrap().0;
+        assert!(!next.keep_now);
+        assert_eq!(next.replace.unwrap().program, before);
+        // Reconnecting a supervisor must not replay keep_now either.
+        let (daemon, supervisor) = UnixStream::pair().unwrap();
+        line.begin(&Channel(daemon)).unwrap();
+        line.end();
+        let supervisor = Channel(supervisor);
+        assert!(supervisor.receive().unwrap().0.healthy);
+        let replayed = supervisor.receive().unwrap().0;
+        assert!(!replayed.keep_now);
+        assert_eq!(replayed.replace.unwrap().program, before);
+        assert!(supervisor.receive().is_err());
+
+        // Order 1b: keep_now after healthy, then replace(before) clears it.
+        let line = Line::default();
+        line.follow(&on_trial());
+        line.healthy();
+        line.keep_now();
+        assert!(line.keep_requested());
+        assert_eq!(line.replace(before.clone()), Ok(()));
+        assert!(!line.keep_requested());
+        let (daemon, supervisor) = UnixStream::pair().unwrap();
+        line.begin(&Channel(daemon)).unwrap();
+        line.end();
+        let supervisor = Channel(supervisor);
+        assert!(supervisor.receive().unwrap().0.healthy);
+        let replayed = supervisor.receive().unwrap().0;
+        assert!(!replayed.keep_now);
+        assert_eq!(replayed.replace.unwrap().program, before);
+        assert!(supervisor.receive().is_err());
+
+        // Order 2a: replace(before) before keep_now while still proving.
+        let line = Line::default();
+        line.follow(&on_trial());
+        assert_eq!(line.replace(before.clone()), Ok(()));
+        line.keep_now();
+        assert!(!line.keep_requested());
+
+        // Order 2b: replace(before) before keep_now while healthy.
+        let line = Line::default();
+        line.follow(&on_trial());
+        line.healthy();
+        let (daemon, supervisor) = UnixStream::pair().unwrap();
+        line.begin(&Channel(daemon)).unwrap();
+        let supervisor = Channel(supervisor);
+        assert!(supervisor.receive().unwrap().0.healthy);
+        assert_eq!(line.replace(before.clone()), Ok(()));
+        assert_eq!(
+            supervisor.receive().unwrap().0.replace.unwrap().program,
+            before
+        );
+        line.keep_now();
+        assert!(!line.keep_requested());
+        line.end();
+        assert!(supervisor.receive().is_err());
+
+        // Unwell trial ignores keep_now too.
+        let line = Line::default();
+        line.follow(&on_trial());
+        line.unwell("a window crashed".into());
+        line.keep_now();
+        assert!(!line.keep_requested());
     }
 
     #[test]

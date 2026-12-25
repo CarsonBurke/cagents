@@ -1,6 +1,7 @@
 use std::{fs, io, os::unix::fs::MetadataExt, path::Path};
 
 use crate::{
+    chat::runtime::{Handle, codex_execution_abandoned, retained_actor_abandoned},
     daemon::holder_registry::{self as holders, Kind},
     fs_safety::{Root, any_entry_within},
     model::TerminalId,
@@ -19,8 +20,53 @@ pub(super) fn any_retained(
     } else {
         None
     };
+    let mut boot = None;
     for &allocation in listed.as_deref().unwrap_or(allocations) {
-        if holders::recovery_candidate(&holders::socket(directory, allocation), kind)?.is_some() {
+        let socket = holders::socket(directory, allocation);
+        let Some(record) = holders::execution_record(&socket).map_err(|error| error.to_string())?
+        else {
+            continue;
+        };
+        if record.kind == kind
+            && (record.application == crate::instance::APPLICATION_ID
+                || holders::production_role_pair(
+                    &record.application,
+                    crate::instance::APPLICATION_ID,
+                ))
+        {
+            if boot.is_none() {
+                boot = Some(crate::daemon::read_boot_id().map_err(|error| error.to_string())?);
+            }
+            let recorded = record.boot.as_str();
+            if !recorded.is_empty()
+                && recorded.len() <= 128
+                && recorded == recorded.trim()
+                && boot.as_ref().is_some_and(|current| record.boot != *current)
+            {
+                continue;
+            }
+        }
+        let Some(record) = holders::recovery_candidate(&socket, kind)? else {
+            continue;
+        };
+        let abandoned = match kind {
+            Kind::Terminal => codex_execution_abandoned(&record.holder, &record.root)?,
+            Kind::Native => {
+                let remote_actor = Handle::is_remote_record(&record)
+                    || record.build.as_ref().is_some_and(|build| {
+                        build
+                            .capabilities
+                            .iter()
+                            .any(|capability| capability.starts_with("claude-actor-"))
+                    });
+                if remote_actor {
+                    retained_actor_abandoned(&record.holder, &record.root)?
+                } else {
+                    codex_execution_abandoned(&record.holder, &record.root)?
+                }
+            }
+        };
+        if !abandoned {
             return Ok(true);
         }
     }
@@ -178,5 +224,195 @@ mod tests {
         let record = holders::socket(directory, allocations[0]).with_extension("json");
         fs::write(record, b"{").unwrap();
         assert!(any_retained(directory, Kind::Terminal, &allocations).is_err());
+    }
+
+    #[test]
+    fn prior_boot_records_are_ignored_while_mismatched_records_still_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = crate::fixture_tempdir().unwrap();
+        let directory = directory.path();
+        crate::secure_file::prepare_private_directory(directory).unwrap();
+        let allocation = TerminalId::new();
+        let allocations = [allocation];
+        let live = holders::Process::read(std::process::id() as i32).unwrap();
+
+        for kind in [Kind::Native, Kind::Terminal] {
+            let prior = holders::Record {
+                version: 4,
+                build: None,
+                kind,
+                application: crate::instance::APPLICATION_ID.into(),
+                boot: crate::model::BootId::new("prior-boot"),
+                terminal: allocation,
+                holder: live.clone(),
+                root: live.clone(),
+            };
+            prior.create(directory).unwrap();
+            assert!(!any_retained(directory, kind, &allocations).unwrap());
+            prior.remove_record(directory).unwrap();
+        }
+
+        let padded_boot = holders::Record {
+            version: 4,
+            build: None,
+            kind: Kind::Native,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: crate::model::BootId::new(" prior-boot "),
+            terminal: allocation,
+            holder: live.clone(),
+            root: live.clone(),
+        };
+        padded_boot.create(directory).unwrap();
+        assert!(any_retained(directory, Kind::Native, &allocations).is_err());
+        padded_boot.remove_record(directory).unwrap();
+
+        let wrong_kind = holders::Record {
+            version: 4,
+            build: None,
+            kind: Kind::Terminal,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: crate::model::BootId::new("prior-boot"),
+            terminal: allocation,
+            holder: live.clone(),
+            root: live.clone(),
+        };
+        wrong_kind.create(directory).unwrap();
+        assert!(any_retained(directory, Kind::Native, &allocations).is_err());
+        wrong_kind.remove_record(directory).unwrap();
+
+        let wrong_app = holders::Record {
+            version: 4,
+            build: None,
+            kind: Kind::Native,
+            application: "dev.example.Foreign".into(),
+            boot: crate::model::BootId::new("prior-boot"),
+            terminal: allocation,
+            holder: live.clone(),
+            root: live,
+        };
+        wrong_app.create(directory).unwrap();
+        assert!(any_retained(directory, Kind::Native, &allocations).is_err());
+        wrong_app.remove_record(directory).unwrap();
+
+        let path = holders::socket(directory, allocation).with_extension("json");
+        fs::write(&path, b"{").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(any_retained(directory, Kind::Native, &allocations).is_err());
+        fs::remove_file(&path).unwrap();
+
+        std::os::unix::fs::symlink("missing", &path).unwrap();
+        assert!(any_retained(directory, Kind::Native, &allocations).is_err());
+    }
+
+    #[test]
+    fn dead_same_boot_records_are_not_retained() {
+        let directory = crate::fixture_tempdir().unwrap();
+        let directory = directory.path();
+        crate::secure_file::prepare_private_directory(directory).unwrap();
+        let allocation = TerminalId::new();
+        let allocations = [allocation];
+        let boot = crate::daemon::read_boot_id().unwrap();
+        let live = holders::Process::read(std::process::id() as i32).unwrap();
+        let dead_holder = holders::Process {
+            pid: i32::MAX - 1,
+            start: 1,
+        };
+        let dead_root = holders::Process {
+            pid: i32::MAX - 2,
+            start: 1,
+        };
+
+        let dead_terminal = holders::Record {
+            version: 4,
+            build: None,
+            kind: Kind::Terminal,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: boot.clone(),
+            terminal: allocation,
+            holder: dead_holder.clone(),
+            root: dead_root.clone(),
+        };
+        dead_terminal.create(directory).unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(!any_retained(directory, Kind::Terminal, &allocations).unwrap());
+        #[cfg(target_os = "macos")]
+        assert!(
+            any_retained(directory, Kind::Terminal, &allocations)
+                .unwrap_err()
+                .contains("Cannot confirm detached provider cleanup")
+        );
+        dead_terminal.remove_record(directory).unwrap();
+
+        let invalid_terminal = holders::Record {
+            holder: holders::Process { pid: 0, start: 0 },
+            root: holders::Process { pid: 0, start: 0 },
+            ..dead_terminal.clone()
+        };
+        invalid_terminal.create(directory).unwrap();
+        assert!(any_retained(directory, Kind::Terminal, &allocations).is_err());
+        invalid_terminal.remove_record(directory).unwrap();
+
+        let live_terminal_root = holders::Record {
+            root: live.clone(),
+            ..dead_terminal.clone()
+        };
+        live_terminal_root.create(directory).unwrap();
+        assert!(any_retained(directory, Kind::Terminal, &allocations).unwrap());
+        live_terminal_root.remove_record(directory).unwrap();
+
+        let live_terminal = holders::Record {
+            holder: live.clone(),
+            root: live.clone(),
+            ..dead_terminal
+        };
+        live_terminal.create(directory).unwrap();
+        assert!(any_retained(directory, Kind::Terminal, &allocations).unwrap());
+        live_terminal.remove_record(directory).unwrap();
+
+        let mut remote_build = holders::BuildIdentity::current(Kind::Native);
+        remote_build
+            .capabilities
+            .push(holders::RETAINED_CLAUDE_CAPABILITY.into());
+        let mut legacy_remote_build = holders::BuildIdentity::current(Kind::Native);
+        legacy_remote_build
+            .capabilities
+            .push("claude-actor-v1".into());
+        for (build, expect_remote) in [
+            (None, false),
+            (Some(remote_build), true),
+            (Some(legacy_remote_build), false),
+        ] {
+            let dead_native = holders::Record {
+                version: 4,
+                build,
+                kind: Kind::Native,
+                application: crate::instance::APPLICATION_ID.into(),
+                boot: boot.clone(),
+                terminal: allocation,
+                holder: dead_holder.clone(),
+                root: dead_root.clone(),
+            };
+            assert_eq!(Handle::is_remote_record(&dead_native), expect_remote);
+            dead_native.create(directory).unwrap();
+            #[cfg(target_os = "linux")]
+            assert!(!any_retained(directory, Kind::Native, &allocations).unwrap());
+            #[cfg(target_os = "macos")]
+            assert!(
+                any_retained(directory, Kind::Native, &allocations)
+                    .unwrap_err()
+                    .contains("Cannot confirm detached provider cleanup")
+            );
+            dead_native.remove_record(directory).unwrap();
+
+            let live_native = holders::Record {
+                holder: live.clone(),
+                root: live.clone(),
+                ..dead_native
+            };
+            live_native.create(directory).unwrap();
+            assert!(any_retained(directory, Kind::Native, &allocations).unwrap());
+            live_native.remove_record(directory).unwrap();
+        }
     }
 }

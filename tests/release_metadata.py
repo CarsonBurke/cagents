@@ -144,6 +144,42 @@ class ReleaseMetadata(unittest.TestCase):
         self.assertIn("install-macos.sh", refused.stderr)
         self.assertFalse((self.release / "release-metadata.json").exists())
 
+    def test_a_macos_only_release_writes_checks_and_builds_a_feed(self):
+        macos = self.root / "macos-only"
+        macos.mkdir()
+        darwin = f"cagents-{VERSION}-aarch64-apple-darwin.tar.gz"
+        for name in (darwin, "install-macos.sh", "SHA256SUMS-macos"):
+            (macos / name).write_bytes(b"payload")
+        written_hash = run("write", "--dir", str(macos), "--version", VERSION,
+                           "--source-commit", COMMIT, "--protocol", "332").stdout.strip()
+        written = json.loads((macos / "release-metadata.json").read_bytes())
+        self.assertEqual(written["targets"], [{
+            "target": "aarch64-apple-darwin", "os": "macos", "architecture": "aarch64",
+            "products": {"cagents": {"archive": darwin, "installer": "install-macos.sh",
+                                     "checksums": "SHA256SUMS-macos"}},
+        }])
+        self.assertEqual(run("check", "--dir", str(macos), "--version", VERSION,
+                             "--source-commit", COMMIT).stdout.strip(), written_hash)
+        # Strict Actions inventories still refuse macOS-only bundles.
+        for profile in ("linux", "desktop"):
+            refused = run("check", "--dir", str(macos), "--require-assets", profile, check=False)
+            self.assertEqual(refused.returncode, 1)
+        # A signed macOS-only bundle can lay out a file feed.
+        (macos / "release-metadata.json.sig").write_text("macos-signature")
+        feed = self.root / "macos-feed"
+        self.assertIn(f"now offers {VERSION}", run("feed", "--dir", str(macos), "--feed", str(feed)).stdout)
+        self.assertEqual((feed / f"download/v{VERSION}" / darwin).read_bytes(), b"payload")
+        self.assertEqual(json.loads((feed / "latest/download/release-metadata-2.json").read_bytes())["version"],
+                         VERSION)
+        # A stray partial Linux file alongside macOS files is still refused.
+        (macos / "release-metadata.json").unlink()
+        (macos / "release-metadata.json.sig").unlink()
+        (macos / "install.sh").write_bytes(b"#!/bin/sh\n")
+        refused = run("write", "--dir", str(macos), "--version", VERSION,
+                      "--source-commit", COMMIT, "--protocol", "332", check=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("SHA256SUMS", refused.stderr)
+
     def test_android_assets_include_both_names_and_the_checksums(self):
         apk, alias = f"cagents-android-{VERSION}.apk", "cagents-android.apk"
         for name in (apk, alias):

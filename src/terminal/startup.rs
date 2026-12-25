@@ -156,6 +156,38 @@ pub enum HostedTerminalStartError {
     Connect(crate::control::ControlError),
 }
 
+impl HostedTerminalStartError {
+    /// Whether connecting to or waiting for the daemon failed because the
+    /// transport dropped, timed out, or the daemon is stopping or updating.
+    pub fn is_transport_loss(&self) -> bool {
+        match self {
+            Self::Connect(error) | Self::HostProtocol(error) => error.is_transport_loss(),
+            Self::SocketPath(_)
+            | Self::HostSocket { .. }
+            | Self::StillStopping
+            | Self::UpdateInProgress(_)
+            | Self::HostReadyTimeout { .. }
+            | Self::HostExited { .. } => true,
+            Self::InvalidProof
+            | Self::StopBlocked
+            | Self::Worker(_)
+            | Self::CurrentExecutable(_)
+            | Self::HostBinaryMissing(_)
+            | Self::EditorInstallation(_)
+            | Self::ReaperThread(_)
+            | Self::LaunchHost { .. }
+            | Self::HostStartup(_)
+            | Self::HostIncompatible { .. }
+            | Self::PackageUpgrade(_)
+            | Self::DiskFull
+            | Self::NewerStore
+            | Self::UpdateInterrupted
+            | Self::UpdateFromAnotherBoot
+            | Self::StateServedElsewhere(_) => false,
+        }
+    }
+}
+
 /// A daemon proven ready by the handshake of the connection it hands over.
 #[derive(Debug)]
 pub struct ReadyDaemon {
@@ -403,7 +435,11 @@ fn ensure_daemon_ready_at(
     let recovery = crate::upgrade::recovery::has_inherited_receipt()
         .map_err(|error| HostedTerminalStartError::HostStartup(error.to_string()))?;
     let scoped = systemd_user_manager_available() && !recovery;
-    let daemons = if recovery || start_is_ordered()? {
+    let ordered = recovery || start_is_ordered()?;
+    let inherited_replaced = (!ordered)
+        .then(|| std::env::var(crate::install::REPLACED_CURRENT_ENV).ok())
+        .flatten();
+    let daemons = if ordered {
         vec![daemon_beside(&current_exe)?]
     } else {
         startable_daemons(&current_exe)?
@@ -422,7 +458,19 @@ fn ensure_daemon_ready_at(
     // it exits for that reason after all.
     refuse_state_served_elsewhere(socket)?;
     let launch = || {
+        let mut tried_any = false;
         start_first_that_runs(&daemons, |daemon| {
+            let failed_earlier = std::mem::replace(&mut tried_any, true);
+            let replaced_current = (!ordered)
+                .then(|| {
+                    replaced_current_for(
+                        &current_exe,
+                        daemon,
+                        failed_earlier,
+                        inherited_replaced.as_deref(),
+                    )
+                })
+                .flatten();
             #[cfg(target_os = "macos")]
             let timeout = crate::upgrade::handoff::startup_timeout_for(daemon);
             #[cfg(not(target_os = "macos"))]
@@ -430,7 +478,7 @@ fn ensure_daemon_ready_at(
             let timeout = timeout.map_err(HostedTerminalStartError::HostStartup)?;
             let timeout = launched_daemon_timeout(timeout, start_can_go_back(&current_exe)?);
             start_and_verify_daemon_at(socket, timeout, daemon, scoped, |scoped| {
-                spawn_daemon(daemon, application, scoped)
+                spawn_daemon(daemon, application, scoped, replaced_current.as_deref())
             })
         })
         // However the start failed, as a daemon that exited or, under a service
@@ -549,7 +597,11 @@ fn installed_daemons(current_exe: &Path) -> crate::install::Result<Vec<PathBuf>>
         })
         .filter(shares_a_daemon);
     let daemon = |version: crate::install::Tree| version.program("cagentsd");
+    let inherited_replaced = std::env::var(crate::install::REPLACED_CURRENT_ENV).ok();
     match (selected, before) {
+        (Ok(selected), Some(before)) if inherited_replaced.as_deref() == Some(selected.name()) => {
+            Ok(vec![daemon(before)])
+        }
         (Ok(selected), before) => Ok(std::iter::once(selected)
             .chain(before)
             .map(daemon)
@@ -557,6 +609,38 @@ fn installed_daemons(current_exe: &Path) -> crate::install::Result<Vec<PathBuf>>
         // Its folder is gone or can't be read.
         (Err(_), Some(before)) => Ok(vec![daemon(before)]),
         (Err(error), None) => Err(error),
+    }
+}
+
+/// The broken `current` folder name when `daemon` is `previous` being started
+/// in place of a `current` that could not run at all.
+fn replaced_current_for(
+    current_exe: &Path,
+    daemon: &Path,
+    failed_earlier: bool,
+    inherited_replaced: Option<&str>,
+) -> Option<String> {
+    let (installation, _) = crate::install::Install::of(current_exe).ok()?;
+    let previous = installation.previous().ok()??;
+    if daemon != previous.program("cagentsd") {
+        return None;
+    }
+    match installation.current() {
+        Ok(selected) => {
+            if selected.name() == previous.name() {
+                return None;
+            }
+            let selected_cannot_run = failed_earlier
+                || !has_content(&selected.program("cagentsd"))
+                || inherited_replaced == Some(selected.name());
+            selected_cannot_run.then(|| selected.name().to_owned())
+        }
+        Err(_) => {
+            let target = std::fs::read_link(installation.prefix().join("current")).ok()?;
+            let name = target.strip_prefix("versions").ok()?.to_str()?;
+            (!name.is_empty() && !name.contains('/') && name != previous.name())
+                .then(|| name.to_owned())
+        }
     }
 }
 
@@ -1266,8 +1350,14 @@ fn spawn_daemon(
     daemon_binary: &Path,
     application: crate::notifications::Application,
     scoped: bool,
+    replaced_current: Option<&str>,
 ) -> io::Result<Child> {
     let mut command = daemon_launch_command(daemon_binary, application, scoped);
+    if let Some(broken) = replaced_current {
+        command.env(crate::install::REPLACED_CURRENT_ENV, broken);
+    } else {
+        command.env_remove(crate::install::REPLACED_CURRENT_ENV);
+    }
     // SAFETY: the hook performs only the close_range syscall before exec.
     unsafe {
         command.pre_exec(crate::daemon::seal_inherited_descriptors);

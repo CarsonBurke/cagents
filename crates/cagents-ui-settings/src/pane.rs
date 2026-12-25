@@ -29,8 +29,10 @@ use super::{
 };
 
 mod device_trust;
+mod font_picker;
 
 pub use device_trust::{DeviceAnswers, Trust, reset_trust_detail};
+pub use font_picker::{FontFocus, FontPicker, FontPickerAction, FontPickerEffect};
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -45,6 +47,7 @@ pub enum Action {
         field: SettingsField,
         value: String,
     },
+    FontPicker(FontPickerAction),
     /// Changes an answer the person gave about trusting a project.
     TrustProject {
         project: String,
@@ -148,97 +151,6 @@ fn release_notes_button<'a>(url: &str) -> Element<'a, Action> {
     ui_controls::button::quiet("Release notes")
         .on_press(Action::OpenReleaseNotes(url.to_owned()))
         .into()
-}
-
-const MISSING_FONT_WARNING: &str = "Not installed; using system monospace";
-
-fn installed_monospace_fonts() -> &'static [String] {
-    static FAMILIES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
-        let fonts = cosmic::iced::advanced::graphics::text::font_system()
-            .read()
-            .unwrap_or_else(|error| error.into_inner());
-        let mut names: Vec<_> = fonts
-            .db()
-            .faces()
-            .flat_map(|face| {
-                face.families
-                    .iter()
-                    .filter(|(name, _)| face.monospaced || named_monospace(name))
-                    .map(|(name, _)| name.clone())
-            })
-            .collect();
-        names.sort_unstable();
-        names.dedup();
-        names
-    });
-    FAMILIES.as_slice()
-}
-
-fn is_installed_monospace(family: &str, installed: &[String]) -> bool {
-    let family = family.trim();
-    family.is_empty()
-        || installed
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(family))
-}
-
-/// An editable font combobox backed by the fixed-pitch families installed here.
-/// `unset` is what an empty value means. Any non-empty family not present in
-/// the installed list still saves, with an inline fallback warning.
-fn monospace_font_setting<'a>(
-    family: &'a str,
-    unset: &'static str,
-    field: SettingsField,
-    invalid: &'a HashMap<SettingsField, String>,
-) -> Setting<'a, Action> {
-    monospace_font_setting_with_families(family, unset, field, invalid, installed_monospace_fonts())
-}
-
-fn monospace_font_setting_with_families<'a>(
-    family: &'a str,
-    unset: &'static str,
-    field: SettingsField,
-    invalid: &'a HashMap<SettingsField, String>,
-    installed: &[String],
-) -> Setting<'a, Action> {
-    let mut options = Vec::with_capacity(installed.len() + 1);
-    options.push(settings_widgets::ComboboxOption::new(unset, ""));
-    options.extend(
-        installed
-            .iter()
-            .map(|name| settings_widgets::ComboboxOption::new(name.clone(), name.clone())),
-    );
-    let error = invalid.get(&field).map(String::as_str);
-    let warning = (!is_installed_monospace(family, installed)).then_some(MISSING_FONT_WARNING);
-    let mut control = settings_widgets::combobox(
-        field.label(),
-        unset,
-        family,
-        options,
-        move |value| Action::SettingsDraftChanged { field, value },
-        move |value| Action::SettingsChanged { field, value },
-    )
-    .width(Length::Fixed(TEXT_INPUT_WIDTH));
-    if let Some(error) = error {
-        control = control.error(error);
-    }
-    let detail = "Pick an installed fixed-width font, or type any family name.";
-    let mut setting = setting_field(field.label(), detail, control.into())
-        .error(error)
-        .warning(warning)
-        .keywords("font family monospace fixed-pitch installed monospace fonts nerd font")
-        .keywords(unset);
-    if !installed.is_empty() {
-        setting = setting.keywords(installed.join(" "));
-    }
-    setting
-}
-
-/// Whether a family that does not declare itself fixed-pitch is named as one.
-/// Fonts patched with extra glyphs often lose the declaration.
-fn named_monospace(name: &str) -> bool {
-    name.split_whitespace()
-        .any(|word| ["Mono", "Monospace", "Nerd"].contains(&word))
 }
 
 fn setting_input<'a>(
@@ -864,6 +776,8 @@ pub struct SettingsContext<'a> {
     pub feedback: Option<&'a SettingsFeedback>,
     /// Refused values, by the field that refused them.
     pub invalid: &'a HashMap<SettingsField, String>,
+    /// Ephemeral dropdown state for the monospace-font comboboxes.
+    pub font_picker: &'a FontPicker,
     pub pressed_key: Option<&'a keyboard::Event>,
     pub active_layout: Option<&'a [LayoutKey]>,
     pub conflict_layout: ConflictLayout,
@@ -1565,11 +1479,12 @@ vec![settings_group("", "", fields),            settings_group(
                 "Text",
                 "",
                 vec![
-                    monospace_font_setting(
+                    font_picker::monospace_font_setting(
                         &draft.editor_font_family,
                         SAME_AS_TERMINAL,
                         SettingsField::EditorFontFamily,
                         invalid,
+                        context.font_picker,
                     )
                     .keywords("editor_font_family"),
                     editor_font_size_setting(draft, invalid),
@@ -1717,11 +1632,12 @@ vec![settings_group("", "", fields),            settings_group(
                 "Text",
                 "",
                 vec![
-                    monospace_font_setting(
+                    font_picker::monospace_font_setting(
                         &draft.terminal_font_family,
-                        "System monospace",
+                        font_picker::TERMINAL_FONT_UNSET,
                         SettingsField::TerminalFontFamily,
                         invalid,
+                        context.font_picker,
                     )
                     .keywords("terminal_font_family"),
                     setting_stepper(
@@ -3613,9 +3529,11 @@ mod keyboard_table_tests {
         invalid: &'a HashMap<SettingsField, String>,
         dictation: DictationSettings<'a>,
     ) -> SettingsContext<'a> {
+        static EMPTY_FONT_PICKER: FontPicker = FontPicker::new();
         SettingsContext {
             feedback: None,
             invalid,
+            font_picker: &EMPTY_FONT_PICKER,
             pressed_key: None,
             active_layout: None,
             conflict_layout: ConflictLayout::Active,
@@ -5772,7 +5690,7 @@ mod keyboard_table_tests {
         for (field, unset, category) in [
             (
                 SettingsField::TerminalFontFamily,
-                "System monospace",
+                font_picker::TERMINAL_FONT_UNSET,
                 SettingsCategory::Terminal,
             ),
             (
@@ -5797,28 +5715,22 @@ mod keyboard_table_tests {
 
             // 2. Rendering the setting shows the inline fallback warning and no
             //    outdated settings.toml instruction.
-            let mut row = settings_group(
-                "Text",
-                "",
-                vec![monospace_font_setting_with_families(
-                    value, unset, field, &invalid, &installed,
-                )],
-            )
-            .view(category.label(), "")
-            .unwrap();
+            let mut picker = FontPicker::default();
             let controls = announced_in(
                 settings_group(
                     "Text",
                     "",
-                    vec![monospace_font_setting_with_families(
-                        value, unset, field, &invalid, &installed,
+                    vec![font_picker::monospace_font_setting_with_families(
+                        value, unset, field, &invalid, &picker, &installed,
                     )],
                 )
                 .view(category.label(), "")
                 .unwrap(),
             );
             assert!(
-                controls.iter().any(|c| c.name == MISSING_FONT_WARNING),
+                controls
+                    .iter()
+                    .any(|c| c.name == font_picker::MISSING_FONT_WARNING),
                 "{field:?} should show missing-font warning: {controls:#?}"
             );
             assert!(
@@ -5830,53 +5742,50 @@ mod keyboard_table_tests {
             let page_controls =
                 announced_from(&updated, category, "", DictationSettings::default());
             assert!(
-                page_controls.iter().any(|c| c.name == MISSING_FONT_WARNING),
+                page_controls
+                    .iter()
+                    .any(|c| c.name == font_picker::MISSING_FONT_WARNING),
                 "{category:?} page should render missing-font warning: {page_controls:#?}"
             );
 
             // 3. Open the combobox dropdown via its toggle and pick an installed
             //    font ("Fira Code"), then verify saving it clears the warning.
+            let mut closed_row = settings_group(
+                "Text",
+                "",
+                vec![font_picker::monospace_font_setting_with_families(
+                    value, unset, field, &invalid, &picker, &installed,
+                )],
+            )
+            .view(category.label(), "")
+            .unwrap();
+            let toggled = click_labeled(&mut closed_row, "Choose Font");
+            let [Action::FontPicker(toggle_action)] = toggled.as_slice() else {
+                panic!("expected Toggle action from Choose Font, got {toggled:?}");
+            };
+            let _ = picker.update_with_families(toggle_action.clone(), value, &installed);
+            assert!(picker.is_open(), "combobox menu opens on chevron click");
+
+            let mut open_row = settings_group(
+                "Text",
+                "",
+                vec![font_picker::monospace_font_setting_with_families(
+                    value, unset, field, &invalid, &picker, &installed,
+                )],
+            )
+            .view(category.label(), "")
+            .unwrap();
             let renderer = ui_controls::accessibility_probe::headless_renderer();
             let viewport = Rectangle::new(Point::ORIGIN, Size::new(900.0, 2000.0));
-            let mut tree = Tree::new(row.as_widget());
-            let node = row.as_widget_mut().layout(
+            let mut tree = Tree::new(open_row.as_widget());
+            let node = open_row.as_widget_mut().layout(
                 &mut tree,
                 &renderer,
                 &layout::Limits::new(Size::ZERO, viewport.size()),
             );
-            let nodes =
-                row.as_widget()
-                    .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-            let toggle_rect = nodes
-                .root()
-                .iter()
-                .chain(nodes.children())
-                .find_map(|entry| {
-                    let entry = entry.node();
-                    if entry.label() == Some("Choose Font") {
-                        entry.bounds()
-                    } else {
-                        None
-                    }
-                })
-                .expect("combobox toggle button");
-            let toggle_center = Point::new(
-                ((toggle_rect.x0 + toggle_rect.x1) / 2.0) as f32,
-                ((toggle_rect.y0 + toggle_rect.y1) / 2.0) as f32,
-            );
             let mut messages = Vec::new();
-            row.as_widget_mut().update(
-                &mut tree,
-                &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                Layout::new(&node),
-                mouse::Cursor::Available(toggle_center),
-                &renderer,
-                &mut Null,
-                &mut Shell::new(&mut messages),
-                &viewport,
-            );
             {
-                let mut overlay = row
+                let mut overlay = open_row
                     .as_widget_mut()
                     .overlay(
                         &mut tree,
@@ -5887,32 +5796,64 @@ mod keyboard_table_tests {
                     )
                     .expect("combobox menu opens on chevron click");
                 let menu_node = overlay.as_overlay_mut().layout(&renderer, viewport.size());
-                // The rows around the field pass its menu on in groups as large
-                // as the window.
-                let mut menu = &menu_node;
-                while let [inner] = menu.children() {
-                    menu = inner;
+                drop(overlay);
+                let nodes = open_row.as_widget().a11y_nodes(
+                    Layout::new(&node),
+                    &tree,
+                    mouse::Cursor::Unavailable,
+                );
+                let fira_rect = nodes
+                    .root()
+                    .iter()
+                    .chain(nodes.children())
+                    .find_map(|entry| {
+                        let entry = entry.node();
+                        if entry.label() == Some("Fira Code") {
+                            entry.bounds()
+                        } else {
+                            None
+                        }
+                    })
+                    .expect("Fira Code option in open dropdown");
+                let fira_center = Point::new(
+                    ((fira_rect.x0 + fira_rect.x1) / 2.0) as f32,
+                    ((fira_rect.y0 + fira_rect.y1) / 2.0) as f32,
+                );
+                let mut overlay = open_row
+                    .as_widget_mut()
+                    .overlay(
+                        &mut tree,
+                        Layout::new(&node),
+                        &renderer,
+                        &viewport,
+                        Vector::ZERO,
+                    )
+                    .expect("combobox menu overlay");
+                for event in [
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                ] {
+                    overlay.as_overlay_mut().update(
+                        &event,
+                        Layout::new(&menu_node),
+                        mouse::Cursor::Available(fira_center),
+                        &renderer,
+                        &mut Null,
+                        &mut Shell::new(&mut messages),
+                    );
                 }
-                // Option 0 is unset, 1 is DejaVu Sans Mono, 2 is Fira Code.
-                let row2_center = Point::new(
-                    menu.bounds().center_x(),
-                    menu.bounds().y
-                        + design::POPOVER_INSET
-                        + 2.0 * (design::DENSE_ROW_HEIGHT + design::POPOVER_ROW_GAP)
-                        + design::DENSE_ROW_HEIGHT / 2.0,
-                );
-                overlay.as_overlay_mut().update(
-                    &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                    Layout::new(&menu_node),
-                    mouse::Cursor::Available(row2_center),
-                    &renderer,
-                    &mut Null,
-                    &mut Shell::new(&mut messages),
-                );
             }
             let picked = match messages.as_slice() {
-                [Action::SettingsChanged { field: f, value }] if *f == field => value.clone(),
-                other => panic!("expected SettingsChanged for {field:?}, got {other:?}"),
+                [Action::FontPicker(pick_action)] => {
+                    let effect =
+                        picker.update_with_families(pick_action.clone(), value, &installed);
+                    assert!(!picker.is_open(), "picking an option closes the dropdown");
+                    match effect.commit {
+                        Some((f, committed)) if f == field => committed,
+                        other => panic!("expected commit for {field:?}, got {other:?}"),
+                    }
+                }
+                other => panic!("expected FontPicker Pick for {field:?}, got {other:?}"),
             };
             assert_eq!(picked, "Fira Code");
 
@@ -5931,11 +5872,12 @@ mod keyboard_table_tests {
                     settings_group(
                         "Text",
                         "",
-                        vec![monospace_font_setting_with_families(
+                        vec![font_picker::monospace_font_setting_with_families(
                             clear_value,
                             unset,
                             field,
                             &invalid,
+                            &picker,
                             &installed,
                         )],
                     )
@@ -5943,7 +5885,9 @@ mod keyboard_table_tests {
                     .unwrap(),
                 );
                 assert!(
-                    !cleared.iter().any(|c| c.name == MISSING_FONT_WARNING),
+                    !cleared
+                        .iter()
+                        .any(|c| c.name == font_picker::MISSING_FONT_WARNING),
                     "{field:?} with {clear_value:?} should clear warning: {cleared:#?}"
                 );
             }

@@ -708,6 +708,103 @@ fn a_permission_mode_still_owed_goes_with_a_chat_through_an_update() {
     drop(lease);
 }
 
+/// Whether a chat runs in Claude Code's sandbox comes from settings that its
+/// agent can edit. A daemon that takes the chat over goes by what they said
+/// when it started.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_chat_taken_over_keeps_the_sandbox_it_started_in() {
+    if retained_upgrade_isolated() {
+        return;
+    }
+    let Some(root) = retained_upgrade_root("a_chat_taken_over_keeps_the_sandbox_it_started_in")
+    else {
+        return;
+    };
+    install_provider(&root.join("bin/claude"));
+    let project = root.join("project");
+    fs::create_dir(project.join(".claude")).unwrap();
+    let choose = |enabled: bool| {
+        fs::write(
+            project.join(".claude/settings.local.json"),
+            serde_json::json!({"sandbox": {"enabled": enabled}}).to_string(),
+        )
+        .unwrap();
+    };
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let start_host = |incarnation| {
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("sandboxed-takeover-fixture"),
+            boot_id: crate::daemon::read_boot_id().unwrap(),
+            host_incarnation: HostIncarnation::new(incarnation),
+        };
+        let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+        let mut state = HostState::new(proof);
+        state.install_model(
+            super::super::model::Registry::at(&root.join("registry.sqlite3")).unwrap(),
+        );
+        (Arc::new(HostLock::new(state)), lease)
+    };
+    let launch = chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        project.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    let id = launch.id;
+    let restrictions = |host: &SharedHost| {
+        let handle = host.lock().unwrap().chats[&id].handle();
+        handle.delegation_restrictions()
+    };
+    let sandbox = [crate::agent_execution::permission::Restriction::Sandbox];
+
+    choose(true);
+    let (host, lease) = start_host("first");
+    start_execution(
+        &host,
+        0,
+        launch,
+        Arc::new(chat::protocol::ExecutionContext::capture(&project).unwrap()),
+    )
+    .unwrap();
+    let identity = host.lock().unwrap().chats[&id]
+        .handle()
+        .actor_identity()
+        .unwrap();
+    struct Cleanup(crate::daemon::holder_registry::Record);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for process in [&self.0.root, &self.0.holder] {
+                if process.is_current() {
+                    unsafe {
+                        libc::kill(process.pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+    let _cleanup = Cleanup(identity.record.clone());
+    assert_eq!(restrictions(&host), sandbox);
+
+    // Its agent edits the settings, and the daemon is gone.
+    choose(false);
+    drop(host);
+    drop(lease);
+    let (successor, lease) = start_host("successor");
+    restore_orphaned_native(&successor, &[]).unwrap();
+    let handle = successor.lock().unwrap().chats[&id].handle();
+    assert_eq!(handle.actor_identity(), Some(identity));
+    assert_eq!(restrictions(&successor), sandbox);
+    let session = successor.lock().unwrap().chats[&id].session();
+    handle.close().unwrap();
+    retained_actor::finish_close(&successor, &handle, &session).unwrap();
+    drop(lease);
+}
+
 #[test]
 #[cfg_attr(
     target_os = "macos",
