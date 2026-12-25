@@ -13,7 +13,9 @@ use crate::terminal_ipc::{
     write_frame,
 };
 
-use super::{ControlClient, ControlError, Signer, message_name, reply_error, sign_here};
+use super::{
+    ControlClient, ControlError, IO_TIMEOUT, Signer, message_name, reply_error, sign_here,
+};
 
 /// Longer than the daemon spends asking the accounts' CLIs, so its answer
 /// about the ones that did list their models arrives.
@@ -28,6 +30,7 @@ const RESUME_CHAT_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a conversation may take to go on under another account.
 const CONTINUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 
+#[derive(Clone, Copy)]
 struct RequestBudget {
     max_write_time: Option<Duration>,
     reply: Instant,
@@ -674,6 +677,32 @@ impl ControlClient {
         Ok(reply.map(|reply| reply.0))
     }
 
+    /// Has the daemon start an update, for the session this connection
+    /// authenticated as; see [`crate::update::direct`]. `Ok(None)` from a
+    /// daemon that predates it.
+    pub fn start_update(
+        &mut self,
+        request: crate::terminal_ipc::named::StartUpdateRequest,
+    ) -> Result<Option<crate::update::direct::Answer>, ControlError> {
+        let reply = self.request_named_until(
+            crate::terminal_ipc::named::StartUpdate(request),
+            Instant::now() + crate::update::direct::START_DEADLINE,
+        )?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
+    /// Where updates stand, once that isn't what `question` already knows; see
+    /// [`crate::update::face`]. `Ok(None)` from a daemon that predates it.
+    pub fn update_status(
+        &mut self,
+        question: crate::update::face::Question,
+    ) -> Result<Option<crate::update::face::Status>, ControlError> {
+        let deadline = Instant::now() + question.hold() + IO_TIMEOUT;
+        let reply =
+            self.request_named_until(crate::terminal_ipc::named::UpdateStatus(question), deadline)?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
     /// One pull request or card and who worked on it, asked for as
     /// `authority`'s session; see [`crate::work::show`]. `Ok(None)` from a
     /// daemon that predates this read. The daemon may first scan the project
@@ -860,6 +889,23 @@ impl ControlClient {
     fn request_named_at<R: Operation>(
         &mut self,
         request: R,
+        sign: Signer,
+        budget: Option<RequestBudget>,
+    ) -> Result<Option<R::Reply>, ControlError> {
+        // The request carries what the device gave this connection for the
+        // calling session, which another connection has to prove again.
+        if self.device_peer.is_some() {
+            return self.request_named_on_connection(&request, sign, budget);
+        }
+        let end = budget.map(|budget| budget.reply);
+        self.ask_as(request.asked(), end, |client| {
+            client.request_named_on_connection(&request, sign, budget)
+        })
+    }
+
+    fn request_named_on_connection<R: Operation>(
+        &mut self,
+        request: &R,
         sign: Signer,
         budget: Option<RequestBudget>,
     ) -> Result<Option<R::Reply>, ControlError> {

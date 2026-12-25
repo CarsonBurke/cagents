@@ -1673,10 +1673,8 @@ impl Group {
         }
         self.kill();
         let _ = self.wait().await;
-        if let Some(cleanup) = self.temp_dir.take().and_then(|temp| temp.defer_cleanup())
-            && let Ok(Err(error)) = cleanup.await
-        {
-            tracing::warn!(%error, "Codex probe temporary directory could not be cleaned up");
+        if let Some(temp) = self.temp_dir.take() {
+            temp.close_after_check();
         }
     }
 
@@ -1737,7 +1735,7 @@ impl Drop for Group {
         // anything it started.
         self.kill();
         if let Some(temp) = self.temp_dir.take() {
-            let _ = temp.defer_cleanup();
+            temp.close_after_check();
         }
     }
 }

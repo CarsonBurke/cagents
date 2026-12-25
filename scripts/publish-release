@@ -961,9 +961,8 @@ sha256sum --check --strict --ignore-missing SHA256SUMS &&
 CAGENTS_ARCHIVE="\$PWD/$FULL_ARCHIVE" CAGENTS_CHECKSUMS="\$PWD/SHA256SUMS" sh ./install.sh --version $VERSION
 \`\`\`
 
-If you are updating while cagents runs, your chats and terminals keep running
-and the background service stays on the earlier version. Run
-\`cagents daemon upgrade\` to update it too; it shows what that affects and asks first.
+If cagents is running, its windows close and open again. Your chats, agents and
+terminals carry on.
 
 EOF
     if ((BUNDLED_EDITOR)); then

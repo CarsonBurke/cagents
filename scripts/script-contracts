@@ -136,8 +136,8 @@ REHEARSAL_FIXTURES = tuple(f"tests/fixtures/{fixture}" for fixture in (
     "chat-composer-claude.sh", "fixture-gh.sh", "rehearsal-codex.sh", "rehearsal-codex.py",
     "codex-tool-rows.py", "codex-permission-review.py", "terminal-escape-codex.py"))
 
-PROOF_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/prove-update", "scripts/prove_update_past.py",
-                 "scripts/prove_update_providers.py", "scripts/torture-restart", "scripts/git_ancestry.py",
+PROOF_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/prove-update", "scripts/prove_update_flushes.py",
+                 "scripts/prove_update_past.py", "scripts/prove_update_providers.py", "scripts/torture-restart", "scripts/git_ancestry.py",
                  "scripts/script_loader.py")
 
 JOBS = (

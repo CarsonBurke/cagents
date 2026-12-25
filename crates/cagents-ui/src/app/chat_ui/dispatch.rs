@@ -676,7 +676,9 @@ impl Cagents {
         }
         if let Some(target) = action.mutation_target()
             && (self.chat_awaiting_admission(target.card)
-                || self.chat_start_pending(target.card)
+                || (self.chat_start_pending(target.card)
+                    && !(action.only_writes() && self.chat_rejoins_quietly(target.card)))
+                || self.waits_for_chat_return(target.card)
                 || self
                     .card_state(target.card)
                     .is_none_or(|state| !state.existence.is_open()))
@@ -4298,6 +4300,9 @@ impl Cagents {
                 let calendar = crate::ui_controls::Calendar::now();
                 if let Some(source) = self.sidebar_model.source_control.as_mut() {
                     source.relabel_history(&calendar);
+                }
+                for entry in self.inspector_sources.entries.values_mut() {
+                    entry.model.relabel_history(&calendar);
                 }
                 for card in self.cards.values_mut() {
                     if let CardRuntime::Chat(runtime) = card

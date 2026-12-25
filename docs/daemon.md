@@ -205,8 +205,9 @@ cagents daemon stop --confirm
 | --- | --- |
 | `ui [--new-window \| --window NAME]` | Launch the UI, open another window, or open a named window |
 | `daemon start` | Start the background service if it is not already running; one that is still closing is waited for, up to 30 seconds |
-| `daemon status` | Report whether the background service runs, with `cli_version` and `daemon_version` |
+| `daemon status` | Report whether the background service runs, or is about to start again, with `cli_version` and `daemon_version` |
 | `daemon boot enable [--resume-sessions \| --no-resume-sessions]`, `disable`, `status` | Start the background service at boot through a systemd user unit, and optionally resume stopped chats and agents when this computer starts (Linux; see [Starting at boot](#starting-at-boot)) |
+| `update [VERSION \| --back]` | Update to the newest release, or to a newer VERSION, without asking whether to, and wait for completion. An installed version that the service doesn't run yet goes first. `--back` returns to the version this computer ran before |
 | `daemon upgrade [--yes] [--wait-for-idle]` | Review a staged installation, save windows, replace the service when needed, and wait for completion |
 | `daemon stop` | Stop the background service and wait for exit (see below) |
 | `daemon restart [--check \| --confirm DAEMON]` | Stop the background service and start it again, even when it doesn't answer (see below) |
@@ -299,11 +300,16 @@ cagents daemon stop --confirm
 
 ## Compatible upgrades
 
+On Linux, `install.sh` updates an older cagents that is running: it puts the new
+version beside it and runs that version's `cagents update`, which closes the
+windows, replaces the daemon and opens the windows again. What follows is for a
+downgrade, `--restart-daemon` and installing over the same version.
+
 By default, `install.sh` verifies the staged CLI against the running daemon
 before switching the `current` symlink. Compatible upgrades keep the daemon PID,
 session proof, and PTYs. An incompatible default upgrade stages the new matched
 set and keeps the running daemon and its matching UI alive. Finish the update
-from the application's update notice or with `cagents daemon upgrade`. The
+from the application's update notice or with `cagents update`. The
 coordinator retains the running daemon's own CLI, including across successive
 staged installs, so a protocol change does not require manually composing shell
 commands. Unknown ownership refuses the switch. If publishing launchers fails, the installer
@@ -332,9 +338,9 @@ ownership refuses recovery instead of selecting an incompatible host. Status,
 preflight and stop commands route to the old CLI without starting a stopped
 daemon. Unsaved windows are neither closed nor rewritten by this recovery.
 
-A window that receives an explicitly incompatible daemon protocol shows a
-persistent explanation with the required and observed versions. **Restart
-daemon** opens the same ownership-verified confirmation used for an unresponsive
+A window that receives an explicitly incompatible daemon protocol says so for
+as long as it lasts, and asks to be closed and opened again, which keeps the
+chats and terminals. **Restart background service** opens the same ownership-verified confirmation used for an unresponsive
 daemon; it never restarts automatically. Confirmation stops only the pinned
 daemon and starts the selected version, or this window's own when it shares no
 protocol with the selected one. Active hosted work can stop, as the confirmation
@@ -497,7 +503,7 @@ encoding, not meaning, and not JSON carried as text inside a message.
 A full upgrade replaces the daemon without ending its terminals: each one is
 carried across, processes, screen and scrollback intact. Native chats, and
 terminals a chat owns, are resumed in new processes. The in-app **Update** action coordinates saving and closing windows
-automatically, and `cagents daemon upgrade` does the same from the command line
+automatically, and `cagents update` does the same from the command line
 (see [Updating](installation.md#updating)). The verified installer's
 `--restart-daemon` replaces the daemon at once, without that review.
 
@@ -515,7 +521,7 @@ an ordinary `daemon stop`.
 `--yes` it refuses before contacting the daemon. Its JSON success command is
 `daemon.prepare_upgrade`, with `terminals` and `chats` checkpoint counts.
 Success means the checkpoint was persisted and shutdown requested, so callers
-must still wait for `daemon status` to report stopped. Prefer `cagents daemon upgrade`
+must still wait for `daemon status` to report stopped. Prefer `cagents update`
 when replacing an installed release.
 
 A terminal is carried by handing it to its holder process, which keeps its
@@ -612,6 +618,38 @@ Daemon startup waiting scales with the checkpoint inventory, including a
 provider-confirmation allowance for each native chat. A missing listening socket
 does not mean shutdown is complete while the daemon still holds its inventory
 lease.
+
+### While the daemon is away
+
+A daemon that is replaced is back within a moment, so whoever loses it asks
+again for up to 15 seconds instead of failing: a command, an agent's tool call,
+a terminal's hook or a bridge whose connection ends, or that is told that the
+daemon is stopping. One that finds no daemon waits only while another process
+holds the daemon's lock or an update is under way. Otherwise none is on its way,
+and a command that starts none says so at once. What only reads is simply asked
+again. What changes something is sent again only where the daemon refused it
+because it was stopping, or recognizes it from the first time. Otherwise the
+command says that it may have been carried out. A
+change that never left whole goes to the next daemon without a word, and is
+reported as not done if there is none. None of them starts a daemon while
+another process holds the daemon's lock.
+
+A daemon that leaves says so on each connection, `host_shutting_down`, also in
+place of the greeting on a new one. It says that first and then finishes what it
+has begun, so a change it hasn't answered may still be made. While a supervisor
+is about to start a daemon that ended unasked, `cagents daemon status` says so
+instead of waiting for an answer, and has `restarting` in its JSON.
+
+A window says nothing of it for 10 seconds. Its chats and terminals show what
+they last knew while it attaches them again, and a message written in the
+meantime goes once its chat is back. Keys typed into a terminal arrive once and
+in order when it is back. Only an older daemon, which keeps no record of them,
+can leave open whether those typed just before arrived: they are then reported
+lost, with what followed them until the next pause. A daemon that stays away
+longer is named in the window. One that the window knew to be stopping is named
+at once, and one that nobody is bringing back, as after `cagents daemon stop`,
+after 2 seconds. A daemon that goes away again within a minute has only what is
+left of the 10 seconds. One on another device is named at once.
 
 ### When the daemon stops without an upgrade
 
