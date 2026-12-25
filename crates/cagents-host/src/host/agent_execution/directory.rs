@@ -620,11 +620,13 @@ pub(super) fn list(
                 now,
             )
         });
+        let mut stopped_at = finished_at;
         if limit.is_none()
-            && let Some((out, chat)) = out.zip(live.chat.as_ref())
+            && let Some(((provider, out), chat)) = running.zip(out).zip(live.chat.as_ref())
             && out.stops(chat)
         {
-            limit = running.map(out_of_usage_limit);
+            limit = Some(out_of_usage_limit(provider));
+            stopped_at = Some(out.stopped_ms);
         }
         if let Some((limit, until)) = limit.as_mut().zip(out.and_then(|out| out.until_ms)) {
             until_it_goes_on(limit, until);
@@ -636,7 +638,7 @@ pub(super) fn list(
             && account.status != Some(UsageStatus::Limited)
             && account
                 .observed_at
-                .zip(finished_at.or(out.map(|out| out.stopped_ms)))
+                .zip(stopped_at)
                 .is_none_or(|(observed, failed)| observed <= failed)
         {
             account.stale = true;

@@ -2334,6 +2334,7 @@ fn a_conversation_the_person_went_on_with_is_limited_no_more() {
     }
     let mut chat = Limited::waiting_over_a_reboot(&[]);
     chat.open_again();
+    chat.show(chat.chat.id);
     assert!(chat.listed_limit().is_some());
     // Nothing looks at the wait from here on.
     chat.courier = None;
