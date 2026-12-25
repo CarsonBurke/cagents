@@ -26,6 +26,7 @@ fn question(method: MergeMethod, against: Vec<Against>, held: Option<Held>) -> Q
             against,
             held,
             without_checks: false,
+            failed: Vec::new(),
         },
         left_out: Vec::new(),
     }
