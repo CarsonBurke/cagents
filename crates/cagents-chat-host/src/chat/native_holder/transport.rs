@@ -37,6 +37,8 @@ use std::{
 mod codex_helpers;
 
 const ARGUMENT: &str = "--cagents-native-holder";
+/// Stays as it is: a holder runs on across updates and the way back, and an
+/// earlier version takes no holder with a later number.
 const PROTOCOL: u32 = 3;
 const TIMEOUT: Duration = Duration::from_secs(5);
 // RPCs that fsync durable lineage records to XDG_DATA_HOME need headroom beyond
@@ -1120,7 +1122,7 @@ pub fn spawn(mut spec: ProcessSpec, source: Session) -> Result<Holder, String> {
     }
 }
 
-fn connect(record: &Record) -> Result<UnixStream, String> {
+fn connect(record: &Record, deadline: Instant) -> Result<UnixStream, String> {
     let directory = registry::directory(Kind::Native)?;
     let socket = registry::socket(&directory, record.terminal);
     if registry::recovery_candidate(&socket, Kind::Native)?.as_ref() != Some(record)
@@ -1128,7 +1130,7 @@ fn connect(record: &Record) -> Result<UnixStream, String> {
     {
         return Err("Native holder discovery evidence changed".into());
     }
-    let control = crate::daemon::holder_registry::connect_until(&socket, Instant::now() + TIMEOUT)
+    let control = crate::daemon::holder_registry::connect_until(&socket, deadline)
         .map_err(|error| error.to_string())?;
     let credentials = peer(&control)?;
     if !is_peer(credentials, &record.holder) || !record.holder.is_current() {
@@ -1164,15 +1166,16 @@ fn inspect_with_capabilities(
     proof: &HostSessionProof,
     sources: Option<&[Session]>,
 ) -> Result<(Recovery, bool, Capabilities), String> {
-    let control = connect(record)?;
-    send(
+    let send_deadline = Instant::now() + TIMEOUT;
+    let control = connect(record, send_deadline)?;
+    send_until(
         &control,
         &Request::Inspect {
             proof: proof.clone(),
             sources: sources.map(<[Session]>::to_vec),
             archive_reference: true,
         },
-        TIMEOUT,
+        send_deadline,
     )?;
     match receive(&control, PERSIST_TIMEOUT)? {
         Some(Report::Inspected {
@@ -1248,7 +1251,8 @@ fn adopt_with_history(
         source.proof.as_ref().ok_or("Native source has no proof")?,
         proof,
     )?;
-    let control = connect(record)?;
+    let send_deadline = Instant::now() + TIMEOUT;
+    let control = connect(record, send_deadline)?;
     if record.is_outdated() {
         tracing::warn!(terminal = %record.terminal, holder_pid = record.holder.pid,
             helper_version = ?record.build.as_ref().map(|build| &build.version),
@@ -1256,7 +1260,7 @@ fn adopt_with_history(
             zombies = ?record.zombie_children().ok(),
             "adopting a native conversation running on an outdated helper");
     }
-    send(
+    send_until(
         &control,
         &Request::Adopt {
             source: source.clone(),
@@ -1267,7 +1271,7 @@ fn adopt_with_history(
             indexed_receipts: true,
             memory_observation: true,
         },
-        TIMEOUT,
+        send_deadline,
     )?;
     let (report, memory) = receive_with_memory(&control, PERSIST_TIMEOUT)?;
     match report {
@@ -2342,11 +2346,18 @@ fn is_peer(credentials: crate::pinned_process::PeerCredentials, process: &Proces
 }
 
 fn send(control: &UnixStream, value: &impl Serialize, timeout: Duration) -> Result<(), String> {
+    send_until(control, value, Instant::now() + timeout)
+}
+
+fn send_until(
+    control: &UnixStream,
+    value: &impl Serialize,
+    deadline: Instant,
+) -> Result<(), String> {
     let data = serde_json::to_vec(value).map_err(|error| error.to_string())?;
     if data.len() > MAX_FRAME {
         return Err("Native holder control frame is too large".into());
     }
-    let deadline = Instant::now() + timeout;
     for mut bytes in [&(data.len() as u32).to_be_bytes()[..], &data[..]] {
         while !bytes.is_empty() {
             let remaining = deadline

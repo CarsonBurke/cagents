@@ -372,7 +372,9 @@ determine which models and permissions are available.
   a channel or worktree, in that order: `commit` goes to the commit message,
   not to a channel with the word in its title. Common other words for a command
   find it too, such as `theme` or `new chat`, and a command that would do
-  nothing now is left out. Start the search with `>` for actions only, `/` for saved
+  nothing now is left out. **New worktree…** and **New browser** are there, and
+  for the pane in front **Copy path**, **Close other panes** and **Fork chat…**,
+  as in its tab's menu. Start the search with `>` for actions only, `/` for saved
   commands, `@` for panes, or `#` for channels and worktrees. With a file open, `:42`
   or `:42:7` goes to that line and column of it, and so does its path with them, as
   a compiler prints it. **Up** and **Down**, or
@@ -2149,11 +2151,13 @@ the moment an alert is sent can lose or repeat it.
   durability warnings stop autosave and stay visible; autosave never silently
   overwrites external changes. Turn off **Save files automatically** in Settings
   to save manually.
-- Unsaved edits are kept in a private file on this computer while you type. If
-  the app or the computer goes down, opening the file again brings them back
-  under **Recovered unsaved edits**. **Keep mine** keeps them, **Reload** takes the
-  file on disk, and **Compare** shows how they differ. Copies are deleted
-  after 30 days.
+- Unsaved edits are kept in a private file on this computer while you type, also
+  those of a file on another computer. If the app or the computer goes down, they are
+  there again when you open the file, still unsaved. If the file has changed in the
+  meantime, you choose under **Recovered unsaved edits**: **Keep mine** keeps them,
+  **Reload** takes the file on disk, and **Compare** shows how they differ. The
+  dialog that browses another computer's files says instead that the file isn't the
+  version you edited. Copies are deleted after 30 days.
 - A read-only file is never written over by autosave. Saving it asks first.
 - **Wrap long lines** is off by default. Markdown and plain text wrap anyway unless
   you turn off **Wrap Markdown and text**. Editor and terminal text default to 14
@@ -2451,7 +2455,9 @@ after its writers have stopped. Keep their paths relative to that home.
 
 To back up cagents' own list of chats, use SQLite's `.backup` command on the
 primary `sessions.sqlite3`, the `workspace-model.sqlite3` beside it, and each
-named-window `sessions.sqlite3` you use. Keep `daemon-upgrade/` with the backup
+named-window `sessions.sqlite3` you use. If a window is open, include the
+`carried.sqlite3` beside its database: it can hold text you typed a moment ago.
+Keep `daemon-upgrade/` with the backup
 too: it can hold parts of a stopped chat that exist nowhere else. Don't copy it during
 an update. Account homes also hold credentials: copy only the
 history files you intend to keep from them, and store the backup privately.

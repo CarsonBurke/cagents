@@ -2406,9 +2406,15 @@ impl Cagents {
         if let Some(error) = error
             && chat::failure::DeliveryOutcome::parse(&error).is_none()
         {
-            runtime.note(format!(
-                "The first message arrived, but its sending reported: {error}"
-            ));
+            runtime.note(
+                if chat::failure::internal_failure(provider, &error).is_some() {
+                    format!(
+                        "The first message arrived, but something went wrong while sending it.\n\n{error}"
+                    )
+                } else {
+                    format!("The first message arrived, but its sending reported: {error}")
+                },
+            );
         }
         if let Some((text, attachments)) = text {
             runtime.remember_with_attachments(text, attachments);
@@ -3841,7 +3847,7 @@ impl Cagents {
     pub(super) fn open_chat_url(&mut self, source: Option<CardId>, raw: &str) -> Task<Message> {
         match Url::parse(raw) {
             Ok(url) if matches!(url.scheme(), "https" | "http" | "file") => {
-                self.open_clicked_link_from(source, url)
+                self.open_clicked_pull_request_or_link(source, url)
             }
             _ => {
                 self.status = Some(TransientNotice::error(

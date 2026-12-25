@@ -85,11 +85,22 @@ fn link(device: impl FnOnce(File, File) + Send + 'static) -> Link {
     }
 }
 
+#[derive(Default)]
+struct AdmissionLog {
+    down_rejections: usize,
+    unattended_waiting_since: Option<SystemTime>,
+    explicit_waiting_since: Option<SystemTime>,
+}
+
 struct FixtureCarrier<F> {
     diagnostics: CarrierDiagnostics,
     sessions: Arc<AtomicUsize>,
     /// Admits sessions as the SSH carrier does, by this destination's record.
     destination: Option<Destination>,
+    /// Clock used by `admit`; defaults to wall-clock `SystemTime::now()`.
+    clock: Option<Arc<Mutex<SystemTime>>>,
+    /// Observations recorded on each `admit` call.
+    admissions: Arc<Mutex<AdmissionLog>>,
     /// How each session was let connect.
     routes: Arc<Mutex<Vec<Route>>>,
     connect: F,
@@ -104,11 +115,31 @@ where
     }
 
     fn admit(&self, _: &Device, unattended: bool, waiting_since: Option<SystemTime>) -> Admission {
-        self.destination
+        let now = self
+            .clock
+            .as_ref()
+            .map_or_else(SystemTime::now, |clock| *clock.lock().unwrap());
+        let admission = self
+            .destination
             .as_ref()
             .map_or(Admission::Start(Plan::default()), |destination| {
-                destination.admission(unattended, waiting_since, || true, SystemTime::now())
-            })
+                destination.admission(unattended, waiting_since, || true, now)
+            });
+        let mut log = self.admissions.lock().unwrap();
+        match &admission {
+            Admission::Down(..) => log.down_rejections += 1,
+            Admission::Wait => {
+                if let Some(since) = waiting_since {
+                    if unattended {
+                        log.unattended_waiting_since.get_or_insert(since);
+                    } else {
+                        log.explicit_waiting_since.get_or_insert(since);
+                    }
+                }
+            }
+            Admission::Start(_) => {}
+        }
+        admission
     }
 
     fn connect(&self, _: &Device, _: bool, plan: Plan) -> Result<Link, StartFailure> {
@@ -122,6 +153,7 @@ struct Bridge {
     transport: Arc<Transport>,
     worker: Option<thread::JoinHandle<()>>,
     sessions: Arc<AtomicUsize>,
+    admissions: Arc<Mutex<AdmissionLog>>,
     routes: Arc<Mutex<Vec<Route>>>,
     slept: Arc<AtomicBool>,
     _directory: tempfile::TempDir,
@@ -147,8 +179,20 @@ impl Bridge {
         no_start: bool,
         connect: impl Fn(usize) -> Result<Link, StartFailure> + Send + Sync + 'static,
     ) -> Self {
+        Self::admitted_by_clock(carrier, destination, None, no_start, connect)
+    }
+
+    /// [`Self::admitted_by`] using an optional controlled clock for admission.
+    fn admitted_by_clock(
+        carrier: CarrierDiagnostics,
+        destination: Option<Destination>,
+        clock: Option<Arc<Mutex<SystemTime>>>,
+        no_start: bool,
+        connect: impl Fn(usize) -> Result<Link, StartFailure> + Send + Sync + 'static,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let sessions = Arc::new(AtomicUsize::new(0));
+        let admissions = Arc::new(Mutex::new(AdmissionLog::default()));
         let routes = Arc::new(Mutex::new(Vec::new()));
         let mut transport = transport_for(
             directory.path(),
@@ -156,6 +200,8 @@ impl Bridge {
                 diagnostics: carrier,
                 sessions: sessions.clone(),
                 destination,
+                clock,
+                admissions: admissions.clone(),
                 routes: routes.clone(),
                 connect,
             }),
@@ -179,6 +225,7 @@ impl Bridge {
             transport,
             worker: Some(worker),
             sessions,
+            admissions,
             routes,
             slept,
             _directory: directory,
@@ -223,6 +270,14 @@ fn round_trip(stream: &mut UnixStream, message: &[u8]) {
     let mut reply = vec![0; message.len()];
     stream.read_exact(&mut reply).unwrap();
     assert_eq!(reply, message);
+}
+
+/// Waits for the other side to end `stream` without another byte. The signal
+/// that a child of any test has ended interrupts a read with a deadline: this
+/// reads on, where a single `read` fails.
+#[track_caller]
+fn assert_ends(stream: &mut UnixStream) {
+    assert_eq!(stream.read_to_end(&mut Vec::new()).unwrap(), 0);
 }
 
 #[test]
@@ -426,7 +481,7 @@ fn a_replaced_daemon_is_reached_over_the_same_session() {
             connection.shutdown(std::net::Shutdown::Both).unwrap();
         }
         for stream in &mut streams {
-            assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+            assert_ends(stream);
         }
     }
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 1);
@@ -617,9 +672,11 @@ fn a_dial_that_finds_the_device_down_records_it_and_a_greeting_clears_it() {
         destination().down_reason(SystemTime::now()).as_deref(),
         Some(reason)
     );
+    let now = SystemTime::now();
     assert!(matches!(
-        destination().admission(true, None, || true, SystemTime::now()),
-        Admission::Down(UnreachableReason::Reported(recorded)) if recorded == reason
+        destination().admission(true, None, || true, now),
+        Admission::Down(UnreachableReason::Reported(recorded), retry_after)
+            if recorded == reason && retry_after > now
     ));
 
     // A session the device greets, here or in another process.
@@ -980,7 +1037,7 @@ fn a_device_known_down_fails_unattended_connections_without_dialling() {
         });
     for _ in 0..3 {
         let mut client = unattended.connect();
-        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        assert_ends(&mut client);
         let stream = unattended.transport.newest_stream().unwrap();
         let error = failed_request_error(
             &unattended.transport.device,
@@ -1008,6 +1065,68 @@ fn a_device_known_down_fails_unattended_connections_without_dialling() {
 fn an_unattended_replacement_on_an_explicit_bridge_honors_down_backoff() {
     let runtime = tempfile::tempdir().unwrap();
     let destination = || Destination::in_directory(runtime.path(), "fixture").unwrap();
+    let base = SystemTime::now();
+    let clock = Arc::new(Mutex::new(base));
+    let held = Arc::new(AtomicBool::new(false));
+    let stalled = held.clone();
+    let bridge = Bridge::admitted_by_clock(
+        CarrierDiagnostics::Ssh,
+        Some(destination()),
+        Some(clock.clone()),
+        false,
+        move |session| {
+            let link = device(Arc::new(echo_daemon));
+            Ok(if session == 0 {
+                stalling(link, stalled.clone())
+            } else {
+                link
+            })
+        },
+    );
+    let mut open = bridge.connect();
+    round_trip(&mut open, b"before the stall");
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 1);
+
+    // Pin the admission clock at `base` so the 15 s down backoff cannot expire
+    // on wall-clock time while we verify repeated unattended probes are held
+    // back.
+    destination()
+        .record_down(
+            "connect to host fixture port 22: Connection timed out",
+            base - Duration::from_secs(15),
+            base,
+        )
+        .unwrap();
+    held.store(true, Ordering::SeqCst);
+    bridge.sleep();
+
+    assert!(
+        eventually(|| bridge.admissions.lock().unwrap().down_rejections >= 2),
+        "unattended replacement probes should repeatedly see the active down record"
+    );
+    assert!(destination().down_reason(*clock.lock().unwrap()).is_some());
+    assert_eq!(
+        bridge.sessions.load(Ordering::SeqCst),
+        1,
+        "unattended replacement must not dial while the device is known down"
+    );
+
+    // Advance the clock past the 15 s backoff: the silent session is replaced
+    // and its open connection ends so its owner can reconnect.
+    *clock.lock().unwrap() = base + Duration::from_secs(20);
+    assert_ends(&mut open);
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
+    assert_eq!(destination().down_reason(*clock.lock().unwrap()), None);
+    held.store(false, Ordering::SeqCst);
+}
+
+/// A person's explicit connection that joins an unattended probe already
+/// waiting on the dial lock must not inherit the probe's earlier wait start
+/// time and be told down by a dial that began before the person asked.
+#[test]
+fn a_persons_connection_joining_a_waiting_probe_tries_after_an_older_dial() {
+    let runtime = tempfile::tempdir().unwrap();
+    let destination = || Destination::in_directory(runtime.path(), "fixture").unwrap();
     let held = Arc::new(AtomicBool::new(false));
     let stalled = held.clone();
     let bridge = Bridge::admitted_by(
@@ -1027,34 +1146,139 @@ fn an_unattended_replacement_on_an_explicit_bridge_honors_down_backoff() {
     round_trip(&mut open, b"before the stall");
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 1);
 
-    // Backdate a slow failure so the 15 s backoff expires in 3 s: long enough
-    // to span WAKE_DEADLINE and REPLACE_RETRY with comfortable margin, short
-    // enough to observe recovery once it expires.
-    let at = SystemTime::now() - Duration::from_secs(12);
+    // Another process holds the dial lock while the silent session starts an
+    // unattended replacement probe. Wait until the probe has recorded its own
+    // wait start time and polled again with it.
+    let dial = destination().begin_dial().unwrap();
+    held.store(true, Ordering::SeqCst);
+    bridge.sleep();
+    assert!(
+        eventually(|| {
+            bridge
+                .admissions
+                .lock()
+                .unwrap()
+                .unattended_waiting_since
+                .is_some()
+        }),
+        "unattended probe did not wait on the dial lock"
+    );
+    let probe_since = bridge
+        .admissions
+        .lock()
+        .unwrap()
+        .unattended_waiting_since
+        .unwrap();
+
+    // A dial that started strictly after the probe began waiting, but before
+    // the person opens a connection. Because `probe_since` was observed on a
+    // second poll after `DIAL_POLL` (200 ms), `probe_since + 10 ms` is already
+    // strictly in the past.
+    let dialled = probe_since + Duration::from_millis(10);
+    let mut person = bridge.connect();
+    assert!(
+        eventually(|| {
+            bridge
+                .admissions
+                .lock()
+                .unwrap()
+                .explicit_waiting_since
+                .is_some()
+        }),
+        "explicit connection did not wait on the dial lock"
+    );
+    let person_since = bridge
+        .admissions
+        .lock()
+        .unwrap()
+        .explicit_waiting_since
+        .unwrap();
+    assert!(
+        person_since > dialled,
+        "explicit connection should start its own wait instead of inheriting the probe's"
+    );
+
+    // That older dial now fails and releases the lock. Use a slow-failure
+    // timestamp so the down record stays active well past the test; the
+    // person's connection must still dial instead of being told down.
     destination()
         .record_down(
             "connect to host fixture port 22: Connection timed out",
-            at - Duration::from_secs(15),
-            at,
+            dialled,
+            dialled + Duration::from_secs(15),
         )
         .unwrap();
-    held.store(true, Ordering::SeqCst);
-    bridge.sleep();
+    drop(dial);
 
-    thread::sleep(WAKE_DEADLINE + REPLACE_RETRY);
-    assert!(destination().down_reason(SystemTime::now()).is_some());
-    assert_eq!(
-        bridge.sessions.load(Ordering::SeqCst),
-        1,
-        "unattended replacement must not dial while the device is known down"
+    round_trip(&mut person, b"after the older dial");
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
+    assert!(
+        destination().down_reason(SystemTime::now()).is_some(),
+        "down record was still active while the explicit connection dialled"
+    );
+    assert_eq!(bridge.admissions.lock().unwrap().down_rejections, 0);
+    held.store(false, Ordering::SeqCst);
+}
+
+/// A stream rejected by a shared `.down` record carries `down_until` on its
+/// `StreamFailure`, and subsequent non-down streams on the same unattended
+/// bridge clear it back to `None`.
+#[test]
+fn admission_down_records_down_until_and_clears_on_subsequent_stream() {
+    let runtime = tempfile::tempdir().unwrap();
+    let destination = || Destination::in_directory(runtime.path(), "fixture").unwrap();
+    let reason = "connect to host fixture port 22: Connection timed out";
+    let now = SystemTime::now();
+    destination()
+        .record_down(reason, now - Duration::from_secs(15), now)
+        .unwrap();
+
+    let absent = Arc::new(AtomicBool::new(false));
+    let absent_for_device = absent.clone();
+    let unattended = Bridge::admitted_by(
+        CarrierDiagnostics::Ssh,
+        Some(destination()),
+        true,
+        move |_| {
+            let flag = absent_for_device.clone();
+            Ok(device(Arc::new(move || {
+                if flag.load(Ordering::SeqCst) {
+                    Err(Refusal::Absent)
+                } else {
+                    echo_daemon()
+                }
+            })))
+        },
     );
 
-    // Once the down record expires, the silent session is replaced and its
-    // open connection ends so its owner can reconnect.
-    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
-    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
-    assert_eq!(destination().down_reason(SystemTime::now()), None);
-    held.store(false, Ordering::SeqCst);
+    let mut blocked = unattended.connect();
+    assert_ends(&mut blocked);
+    let stream = unattended.transport.newest_stream().unwrap();
+    let failure = stream.failure();
+    assert!(
+        failure.down_until.is_some_and(|until| until > now),
+        "expected future down_until, got {:?}",
+        failure.down_until
+    );
+    assert!(!failure.daemon_missing);
+    assert_eq!(unattended.sessions.load(Ordering::SeqCst), 0, "no dial");
+
+    // Once the shared `.down` record is cleared, a succeeding stream dials
+    // normally and leaves `down_until == None`.
+    destination().clear_down(SystemTime::now());
+    round_trip(&mut unattended.connect(), b"back online");
+    assert_eq!(unattended.sessions.load(Ordering::SeqCst), 1);
+    let recovered = unattended.transport.newest_stream().unwrap();
+    assert_eq!(recovered.failure().down_until, None);
+
+    // A later non-down refusal also reports `down_until == None`.
+    absent.store(true, Ordering::SeqCst);
+    let mut refused = unattended.connect();
+    assert_ends(&mut refused);
+    let absent_stream = unattended.transport.newest_stream().unwrap();
+    let absent_failure = absent_stream.failure();
+    assert!(absent_failure.daemon_missing);
+    assert_eq!(absent_failure.down_until, None);
 }
 
 /// A connection made while another process dials the device waits for that
@@ -1100,7 +1324,7 @@ fn a_connection_that_waited_on_a_failed_dial_fails_with_it() {
     let now = SystemTime::now();
     destination().record_down(reason, now, now).unwrap();
     drop(dial);
-    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    assert_ends(&mut client);
     let stream = bridge.transport.newest_stream().unwrap();
     assert!(
         matches!(silence(&stream, &stream.failure()), Some(Silence::Unreachable(recorded)) if recorded.to_string() == reason)
@@ -1153,7 +1377,7 @@ fn peer_offline_is_recorded_before_the_waiting_connection_ends() {
         })
     });
     let mut client = bridge.connect();
-    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    assert_ends(&mut client);
     let stream = bridge.transport.newest_stream().unwrap();
     assert_eq!(
         stream.failure().diagnostic(stream.carrier()).as_deref(),
@@ -1189,7 +1413,7 @@ fn a_relayed_session_keeps_its_path_and_latency_on_the_stream() {
         Ok(link)
     });
     let mut client = bridge.connect();
-    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    assert_ends(&mut client);
     let stream = bridge.transport.newest_stream().unwrap();
     assert_eq!(stream.carrier().connection(), Some(connection));
     assert_eq!(
@@ -1308,7 +1532,7 @@ fn a_device_window_uses_its_carrier_for_both_start_policies_and_teardown() {
     );
     context.close();
     for mut stream in open {
-        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        assert_ends(&mut stream);
     }
     assert_eq!(settled.load(Ordering::Relaxed), 2);
 }
@@ -1491,7 +1715,7 @@ fn a_silent_session_ends_its_connections_once_another_reaches_the_device() {
     let mut open = bridge.connect();
     round_trip(&mut open, b"before the link died");
     held.store(true, Ordering::SeqCst);
-    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_ends(&mut open);
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
     let mut again = bridge.connect();
     round_trip(&mut again, b"after connecting again");
@@ -1549,7 +1773,7 @@ fn a_silent_session_is_replaced_once_the_device_can_be_reached_again() {
     let mut open = bridge.connect();
     round_trip(&mut open, b"before the link died");
     held.store(true, Ordering::SeqCst);
-    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_ends(&mut open);
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 3);
     held.store(false, Ordering::SeqCst);
 }
@@ -1622,7 +1846,7 @@ fn a_wake_replaces_a_dead_link_without_waiting_for_the_next_check() {
     let mut asked = bridge.connect();
     round_trip(&mut asked, b"asked on waking");
     assert!(woke.elapsed() < PING_DEADLINE, "{:?}", woke.elapsed());
-    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_ends(&mut open);
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
     held.store(false, Ordering::SeqCst);
 }
@@ -1711,7 +1935,7 @@ fn a_network_that_returns_after_a_wake_is_tried_again_soon() {
     round_trip(&mut open, b"before the sleep");
     held.store(true, Ordering::SeqCst);
     bridge.sleep();
-    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_ends(&mut open);
     let attempts = attempts.lock().unwrap();
     assert_eq!(attempts.len(), 5);
     let after = |index: usize| attempts[index].duration_since(attempts[index - 1]);
@@ -1784,9 +2008,10 @@ fn a_reply_sent_just_before_the_daemon_closes_arrives_whole() {
     let mut buffer = vec![0u8; 16 * 1024];
     loop {
         thread::sleep(Duration::from_millis(5));
-        match stream.read(&mut buffer).unwrap() {
-            0 => break,
-            count => received += count,
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => received += count,
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}"),
         }
     }
     assert_eq!(received, REPLY);
@@ -2004,9 +2229,10 @@ impl Attended {
             if let Some(frame) = self.decoder.next().unwrap() {
                 return Some(frame);
             }
-            match self.window.read(&mut buffer).unwrap() {
-                0 => return None,
-                count => self.decoder.extend(&buffer[..count]),
+            match self.window.read(&mut buffer) {
+                Ok(0) => return None,
+                Ok(count) => self.decoder.extend(&buffer[..count]),
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}"),
             }
         }
     }

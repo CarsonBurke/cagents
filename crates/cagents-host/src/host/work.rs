@@ -1048,6 +1048,67 @@ struct Inner {
 
 pub(super) const FILE_NAME: &str = "work.sqlite3";
 
+/// Opens the copy at `path` and reads what a start does.
+pub(super) fn try_out(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    store.pins()?;
+    store.session_activity()?;
+    store.tickets()?;
+    Ok(())
+}
+
+/// Writes to the copy at `path` as the board does.
+pub(super) fn try_writing(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    let repositories = ["/try-out/1", "/try-out/2"].map(PathBuf::from);
+    let [first, second] = &repositories;
+    let pins = [
+        (first, "branch:1"),
+        (first, "branch:2"),
+        (second, "branch:1"),
+    ];
+    let tickets = ["try-out:1", "try-out:2"];
+    for (at, column) in [(1, Column::InReview), (2, Column::Stale)] {
+        for (repository, item) in pins {
+            store.set_pin(repository, item, Some(column))?;
+        }
+        let ticket = store::Ticket {
+            identifier: "TRY-1".into(),
+            title: format!("Try-out {at}"),
+            url: "https://linear.app".into(),
+        };
+        for reference in tickets {
+            store.save_ticket(reference, &ticket)?;
+        }
+        for repository in &repositories {
+            // Only its age ever deletes this one.
+            store.save_forge_snapshot(repository, at, "{}")?;
+        }
+        store.record_session_activity(&repositories.clone().map(|path| (path, at)), 0)?;
+        let (pinned, named, active) = (store.pins()?, store.tickets()?, store.session_activity()?);
+        if pins
+            .iter()
+            .any(|&(path, item)| pinned.get(&(path.clone(), item.to_owned())) != Some(&column))
+            || tickets
+                .iter()
+                .any(|&reference| named.get(reference) != Some(&ticket))
+            || repositories
+                .iter()
+                .any(|path| active.get(path) != Some(&at))
+        {
+            return Err("a change isn't kept".into());
+        }
+    }
+    for (repository, item) in pins {
+        store.set_pin(repository, item, None)?;
+    }
+    for reference in tickets {
+        store.forget_ticket(reference)?;
+    }
+    // Everything older than what was recorded above.
+    store.record_session_activity(&[], 3)
+}
+
 #[derive(Clone)]
 pub(in crate::host) struct Handle(Arc<Inner>);
 
@@ -1576,7 +1637,21 @@ impl Handle {
         self.shared().refresh_tickets = true;
     }
 
+    #[cfg(test)]
     pub(super) fn process(&self, host: &SharedHost, request: Request) -> Result<Response, String> {
+        self.process_for(
+            host,
+            super::worktree_removal::RemovalCaller::Unknown,
+            request,
+        )
+    }
+
+    pub(super) fn process_for(
+        &self,
+        host: &SharedHost,
+        caller: super::worktree_removal::RemovalCaller,
+        request: Request,
+    ) -> Result<Response, String> {
         match request {
             Request::Board { scope, fresh } => self.board(host, &scope, fresh).map(Response::Board),
             Request::Pin {
@@ -1600,7 +1675,7 @@ impl Handle {
                 .removal_plan(host, &scope, &item, fetch)
                 .map(|plan| Response::RemovalPlan(Box::new(plan))),
             Request::Remove(removal) => self
-                .remove(host, &removal)
+                .remove_for(host, &removal, caller)
                 .map(|removed| Response::Removed(Box::new(removed))),
             Request::Snapshots { scope } => self.snapshots(host, &scope).map(Response::Snapshots),
         }

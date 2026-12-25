@@ -8,7 +8,7 @@ Cagents issue #416: Winit queues input until `AboutToWait`, then supplies the wi
 
 Regression tests run through `UserInterface::update` in `crates/cagents-ui/src/reorder.rs` and `crates/cagents-ui/src/ui_controls.rs`, covering complete batched drags/clicks, rebuilds, and overlay crossing. Direct widget-event tests alone cannot reproduce the dispatch bug. Remove this patch when the pinned upstream runtime preserves equivalent per-event positions.
 
-`src/frame.rs` adds the frame-timing hook the vendored shell reports presented frames through; see `vendor/iced-winit/README.cagents.md`.
+`src/frame.rs` adds the frame-timing hook the vendored shell reports presented frames through; see `vendor/iced-winit/README.cagents.md`. `after_next` there runs something once after a window's next frame, on the thread that runs the windows.
 
 ## Whether the last drawing still shows the interface (#3581)
 
