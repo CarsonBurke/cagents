@@ -791,9 +791,13 @@ std::thread_local! {
     static FAIL_CLEANUP_PARENT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether a directory failed to sync only because its filesystem never does.
+/// Whether a directory failed to sync only because it never can: its
+/// filesystem doesn't do it, or this user may write to it but not read it.
 fn cannot_sync_directories(error: &io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP))
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOTSUP | libc::EACCES)
+    )
 }
 
 fn sync_entries(directory: &Root) -> io::Result<()> {
@@ -1827,6 +1831,41 @@ mod tests {
         );
         drop(context);
         assert!(released.load(Ordering::Acquire));
+    }
+    #[test]
+    fn a_folder_that_cannot_be_listed_keeps_nothing_of_a_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let (directory, root) = fixture();
+        let context = fixture_context(&root).unwrap();
+        let mode = |mode| {
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let result = save_file_with_hooks(
+            &root,
+            Path::new("file"),
+            "mine",
+            blake3::hash(b"base"),
+            false,
+            &context,
+            || Ok(()),
+            // Root may list it all the same, and syncs it.
+            |parent| {
+                mode(0o300);
+                let synced = fs_safety::sync_directory(parent);
+                mode(0o700);
+                synced
+            },
+        )
+        .unwrap();
+        assert!(matches!(result.outcome(), SaveOutcome::Saved { .. }));
+        assert!(result.recovery_authority().is_none());
+        assert_eq!(fs::read(directory.path().join("file")).unwrap(), b"mine");
+        assert!(
+            fs::read_dir(context.placement().directory().path())
+                .unwrap()
+                .next()
+                .is_none()
+        );
     }
     #[test]
     fn saved_executable_runs_while_cleanup_authority_is_still_pending() {
