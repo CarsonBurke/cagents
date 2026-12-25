@@ -255,6 +255,12 @@ What an agent does shows here within a minute."
         json["in_worktree"],
         json!([{"id": HOLDER, "provider": "claude", "title": "Fix login", "state": "working"}])
     );
+    let mut cut_off = shown.clone();
+    cut_off.present[0].state = Standing::CutOff;
+    assert_eq!(
+        show_json(&cut_off, NOW)["in_worktree"][0]["state"],
+        "cut_off"
+    );
     let asked_by_it = Shown {
         asker: Some(Lineage(session)),
         ..shown

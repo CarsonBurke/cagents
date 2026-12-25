@@ -129,13 +129,14 @@ impl ProjectSessionScope {
         if self.protected.is_empty() || crate::device::is_remote() {
             return true;
         }
-        // A project can't list the worktrees of a repository that is gone, so
-        // one among these is left to it by the place its `.git` file names. No
-        // open project there, as after a rename, leaves it with the root.
+        // A project can't list the worktrees of a repository that is gone, nor
+        // always a main checkout kept apart from its Git directory. One among
+        // these is left to it by the repository its `.git` names. No open
+        // project there, as after a rename, leaves it with the root.
         directory
             .ancestors()
             .take_while(|path| !self.roots.iter().any(|root| root == path))
-            .filter_map(crate::project_location::lost_repository)
+            .filter_map(crate::project_location::claimed_repository)
             .find_map(|repository| {
                 let repository =
                     crate::project_location::canonicalize_with_missing_tail(&repository)
@@ -333,6 +334,57 @@ mod tests {
         assert!(
             ProjectSessionScope::new(vec![around.clone()], Vec::new()).contains(&of_notes),
             "nothing else claims it"
+        );
+    }
+
+    /// Git lists such a checkout as its Git directory, if as anything.
+    #[test]
+    fn a_checkout_kept_apart_from_its_git_directory_is_not_the_surrounding_projects() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let around = root.join("around");
+        let kept = root.join("kept");
+        let apart = around.join("apart");
+        std::fs::create_dir(&around).unwrap();
+        git(&around, &["init", "--quiet"]);
+        git(
+            &around,
+            &[
+                "init",
+                "--quiet",
+                "--separate-git-dir",
+                kept.to_str().unwrap(),
+                "apart",
+            ],
+        );
+        let key = around.join(".git");
+        let closing = |projects: &[crate::workspace_model::ModelProject]| {
+            shared_project_session_scope(
+                std::slice::from_ref(&around),
+                &key,
+                projects,
+                project_worktrees,
+            )
+            .unwrap()
+        };
+        let project = |repository: &Path| crate::workspace_model::ModelProject {
+            repository: repository.to_path_buf(),
+            name: "Project".into(),
+            kind: ProjectKind::Git,
+            ordinal: 1,
+        };
+        let other = root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        git(&other, &["init", "--quiet"]);
+        let other = project(&other.join(".git"));
+
+        let beside = closing(&[other.clone(), project(&kept)]);
+        assert!(!beside.contains(&apart));
+        assert!(!beside.contains(&apart.join("deeper")));
+        assert!(beside.contains(&around.join("own")));
+        assert!(
+            closing(&[other]).contains(&apart),
+            "no open project claims it"
         );
     }
 

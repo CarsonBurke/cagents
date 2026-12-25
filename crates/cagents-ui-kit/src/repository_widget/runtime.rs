@@ -41,6 +41,8 @@ impl RepositoryRuntime {
         Self {
             directory_only: descriptor.selected_file.is_some(),
             descriptor,
+            opened_from: None,
+            asking_about: Vec::new(),
             review_origin: None,
             kept_comparison: None,
             departed: None,
@@ -114,7 +116,12 @@ impl RepositoryRuntime {
             document: DocumentState::None,
             document_watch: None,
             document_reading: false,
+            document_read_began: None,
+            document_read_outrun: false,
+            document_rests_until: None,
+            document_rest: None,
             document_reload_pending: false,
+            document_discards: 0,
             diffs: Vec::new(),
             working_diff: WorkingDiffRefresh::default(),
             next_diff_request: 0,
@@ -151,7 +158,8 @@ impl RepositoryRuntime {
             diff_horizontal: 0.0,
             diff_scroll_seen: Cell::new(None),
             diff_viewport_height: Cell::new(0.0),
-            diff_page_shown: Cell::new(false),
+            discussed_files: DiscussedFiles::default(),
+            kept_lines: None,
             diff_text: Default::default(),
             preview_scroll_id: widget::Id::new(format!("repository.preview.{identity}")),
             preview_scroll_seen: Cell::new(None),
@@ -410,9 +418,27 @@ impl RepositoryRuntime {
             return;
         }
         self.diff_ignore_whitespace = ignore;
-        // The other layout's place names a row that is about to be another.
+        if ignore {
+            // Asked for again, the changes are hidden again.
+            self.kept_lines = None;
+        }
+        // A saved place names a row that is about to be another.
         let other = 1 - self.diff_mode_index();
         self.viewports.diff[other] = None;
+        for (_, anchors) in &mut self.retained_viewports {
+            anchors.diff = [None; 2];
+        }
+        // So does one still waiting, unless it is above the rows. The rows on
+        // screen are at it, and are followed to the next ones.
+        if self.pending_diff_anchor.is_some_and(|anchor| {
+            !anchor.first_change && !matches!(anchor.row, Some(diff_layout::Anchor::Leading(_)))
+        }) {
+            if self.diff_model().is_some() {
+                self.pending_diff_anchor = None;
+            } else {
+                self.apply_diff_viewport(DiffViewportAnchor::FIRST_CHANGE);
+            }
+        }
         self.discard_rendered_diffs();
     }
 
@@ -1251,6 +1277,7 @@ impl RepositoryRuntime {
         // taken as an edit like any other change on disk.
         if self.descriptor.selected_file.is_some() {
             if matches!(self.document, DocumentState::Editable(_)) {
+                self.end_document_rest();
                 self.document_reload_pending = true;
                 // A comparison it shows against the index or `HEAD` may have
                 // moved with the mutation; the one on screen stays until
@@ -3993,18 +4020,17 @@ impl RepositoryRuntime {
             && (!self.editable_working_diff() || self.working_model_current())
     }
 
-    /// Why no single change can be taken from the comparison on screen: it
-    /// ignores whitespace, and an exact one has other hunks.
-    pub(super) fn hunks_withheld(&self) -> Option<&'static str> {
+    /// Whether no single change can be taken from the comparison on screen,
+    /// because it ignores whitespace and an exact one has other hunks.
+    pub(super) fn hunks_withheld(&self) -> bool {
         self.diff_model()
             .is_some_and(|model| !model.has_exact_hunks())
-            .then_some("Show whitespace to stage, revert or copy one change")
     }
 
     pub(super) fn can_revert_hunks(&self) -> bool {
         self.hunk_offers().revert
             && self.hunks_current()
-            && self.hunks_withheld().is_none()
+            && !self.hunks_withheld()
             && !self.is_saving()
     }
 
@@ -4014,7 +4040,7 @@ impl RepositoryRuntime {
             // pointer would do the opposite of what it did.
             && self.reviewed_basis() == &self.diff_basis
             && self.hunks_current()
-            && self.hunks_withheld().is_none()
+            && !self.hunks_withheld()
             && !self.blocks_navigation()
     }
 
@@ -5251,13 +5277,15 @@ impl RepositoryRuntime {
     }
 
     /// Whether the buffer can only be saved over something it was not read
-    /// from. A file that is gone, or one a link merely stopped leading to,
-    /// holds nothing newer than the buffer knows of.
+    /// from. A file that is gone, one a link merely stopped leading to, or
+    /// one unchanged since a crash holds nothing newer than the buffer knows
+    /// of.
     pub fn save_replaces_disk(&self) -> bool {
         let DocumentState::Editable(document) = &self.document else {
             return false;
         };
         document.conflict
+            && !document.recovered_over_its_own_file()
             && match document.disk_problem {
                 Some(DiskProblem::Deleted) => false,
                 Some(DiskProblem::Relinked { .. }) => {
@@ -5265,5 +5293,52 @@ impl RepositoryRuntime {
                 }
                 _ => true,
             }
+    }
+
+    /// What saving would do for a reader who is closing the file.
+    pub fn closing_save(&self) -> ClosingSave {
+        if self.save_replaces_disk() {
+            ClosingSave::Overwrite
+        } else if self.has_durability_warning() {
+            ClosingSave::Retry
+        } else {
+            ClosingSave::Save
+        }
+    }
+
+    /// That the file on disk is newer than the text [`Self::closing_save`]
+    /// writes over it, unless [`Self::save_error`] says so already.
+    pub fn newer_on_disk(&self) -> Option<&'static str> {
+        match &self.document {
+            DocumentState::Editable(document)
+                if self.save_replaces_disk()
+                    && document.disk_version.is_some()
+                    && !document.save_was_refused_for_newer() =>
+            {
+                Some(NEWER_ON_DISK)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The save offered to a reader who closes a file with unsaved text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosingSave {
+    Save,
+    /// The file holds something the text was not read from, which only this
+    /// replaces: an ordinary save would be refused each time.
+    Overwrite,
+    /// The last save is in the file, but the disk didn't confirm it.
+    Retry,
+}
+
+impl ClosingSave {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Save => "Save and close",
+            Self::Overwrite => "Overwrite and close",
+            Self::Retry => "Retry save and close",
+        }
     }
 }

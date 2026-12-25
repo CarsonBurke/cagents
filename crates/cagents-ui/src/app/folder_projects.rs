@@ -301,6 +301,7 @@ mod tests {
         assert_eq!(held(&app), before);
         let row = app.sidebar_model.project(project).unwrap();
         assert_eq!(row.kind, ProjectKind::Git);
+        assert!(!row.is_relocated() && !row.lacks_main_checkout());
         assert_eq!(row.worktrees.len(), 1);
         assert_eq!(row.worktrees[0].path, folder);
         assert!(!app.active_folder_scope());
@@ -413,15 +414,16 @@ mod tests {
                     .unreachable
                     .is_none()
             );
-            app.status = None;
+            app.notices.clear();
 
             std::fs::write(&config, "[broken\n").unwrap();
             read(&mut app, folder.clone(), project);
-            assert!(app.status.take().is_some());
+            assert_eq!(app.notices.len(), 1);
+            app.notices.clear();
             let again = found(&app);
             assert_eq!(again, [(project, folder.clone())]);
             follow(&mut app, again);
-            assert!(app.status.is_none());
+            assert!(app.notices.is_empty());
             assert!(
                 app.sidebar_model
                     .project(project)

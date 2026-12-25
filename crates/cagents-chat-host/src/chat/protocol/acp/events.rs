@@ -298,6 +298,14 @@ impl Acp {
                 rpc,
                 json!({"outcome": {"outcome": "cancelled"}}),
             ));
+            if unclear && !stopping {
+                step.events.push(Event::Error {
+                    message: "The agent offered two answers under one name, so its request was \
+                              declined."
+                        .into(),
+                    fatal: false,
+                });
+            }
             self.declined(&call_id, ToolStatus::Stopped, &mut step.events);
             if background && !self.has_request(&call_id) {
                 step.events

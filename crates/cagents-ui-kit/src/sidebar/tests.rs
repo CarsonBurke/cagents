@@ -45,6 +45,10 @@ fn header_selection(
     super::header_selection(project, &state.nav, state.drawn_followed_card(), selection)
 }
 
+fn project_heading_action(project: &SidebarProject, state: &SidebarState) -> Option<SidebarAction> {
+    super::project_heading_action(project, state.listed_under(project))
+}
+
 fn undrawn_attention<'a>(
     state: &SidebarState,
     project: ProjectId,
@@ -1419,11 +1423,8 @@ fn required_review_policy_does_not_claim_the_viewer_was_requested() {
     let mut pull_request = crate::pull_request_review::test_support::pull_request(51);
     for decision in ["REVIEW_REQUIRED", "CHANGES_REQUESTED"] {
         pull_request.review_decision = Some(crate::github::RemoteValue(decision.into()));
-        let row = super::SidebarPullRequest::from_github(
-            crate::model::ProjectId::new(),
-            &pull_request,
-            &[],
-        );
+        let row =
+            super::SidebarPullRequest::from_github(crate::model::ProjectId::new(), &pull_request);
         assert!(!row.needs_review);
         assert!(!row.review_requested_again);
     }
@@ -2590,10 +2591,7 @@ fn hidden_checkouts_scene() -> (SidebarModel, SidebarState, [CardId; 3]) {
     let project = model.projects[0].id;
     let root = &model.projects[0].worktrees[0];
     let linked = &model.projects[0].worktrees[1];
-    assert!(is_primary_worktree(
-        &model.projects[0].repository,
-        &root.path
-    ));
+    assert!(model.projects[0].is_primary_worktree(&root.path));
     let pane = |id: u128, title: &str| {
         let mut card = compact_attention_terminal(CardId::from_uuid(Uuid::from_u128(id)));
         card.title = title.into();
@@ -6790,9 +6788,11 @@ fn group_mutations_cover_folded_files_and_preserve_rename_halves() {
     let stage = group_commands(&source, group, false)
         .into_iter()
         .filter_map(|command| command.action)
-        .find_map(|action| match resolve_group_command(&source, &action) {
-            Some(SidebarAction::Stage { selection, .. }) => Some(selection),
-            _ => None,
+        .find_map(|action| {
+            match resolve_group_command(&SidebarState::default(), &source, &action) {
+                Some(SidebarAction::Stage { selection, .. }) => Some(selection),
+                _ => None,
+            }
         })
         .unwrap();
     assert_eq!(stage.len(), 2);
@@ -7043,6 +7043,10 @@ struct PanelKeys {
     tree: Option<Tree>,
     height: f32,
     modal_open: bool,
+    /// Held with every key pressed.
+    modifiers: cosmic::iced::keyboard::Modifiers,
+    /// Whether the panel kept any of the last events for itself.
+    captured: bool,
 }
 
 impl PanelKeys {
@@ -7053,6 +7057,8 @@ impl PanelKeys {
             tree: None,
             height: 4_000.0,
             modal_open: false,
+            modifiers: cosmic::iced::keyboard::Modifiers::empty(),
+            captured: false,
         }
     }
 
@@ -7074,8 +7080,37 @@ impl PanelKeys {
         operation: Option<&mut dyn cosmic::iced::advanced::widget::Operation>,
         keys: &[(cosmic::iced::keyboard::Key, bool)],
     ) -> Vec<SidebarAction> {
-        use cosmic::iced::advanced::{Shell, clipboard, mouse};
-        use cosmic::iced::{Event, Rectangle, keyboard, time::Instant, window};
+        use cosmic::iced::{Event, advanced::mouse, keyboard};
+
+        let keys: Vec<_> = keys
+            .iter()
+            .map(|(key, repeat)| {
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key.clone(),
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers: self.modifiers,
+                    text: None,
+                    repeat: *repeat,
+                })
+            })
+            .collect();
+        self.send(source, operation, mouse::Cursor::Unavailable, keys)
+    }
+
+    /// As [`Self::show`], for any `events` with the pointer at `cursor`.
+    fn send(
+        &mut self,
+        source: &SourceControlModel,
+        operation: Option<&mut dyn cosmic::iced::advanced::widget::Operation>,
+        cursor: cosmic::iced::advanced::mouse::Cursor,
+        events: Vec<cosmic::iced::Event>,
+    ) -> Vec<SidebarAction> {
+        use cosmic::iced::advanced::{Shell, clipboard};
+        use cosmic::iced::{Event, Rectangle, time::Instant, window};
 
         let mut model = panel_model();
         model.source_control = Some(source.clone());
@@ -7092,17 +7127,20 @@ impl PanelKeys {
             &layout::Limits::new(Size::ZERO, viewport.size()),
         );
         let mut messages = Vec::new();
+        let mut captured = false;
         let mut send = |element: &mut Element<'_, SidebarAction>, tree: &mut Tree, event| {
+            let mut shell = Shell::new(&mut messages);
             element.as_widget_mut().update(
                 tree,
                 &event,
                 Layout::new(&node),
-                mouse::Cursor::Unavailable,
+                cursor,
                 &self.renderer,
                 &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
+                &mut shell,
                 &viewport,
             );
+            captured |= shell.is_event_captured();
         };
         let frame = Event::Window(window::Event::RedrawRequested(Instant::now()));
         send(&mut element, &mut tree, frame);
@@ -7114,24 +7152,11 @@ impl PanelKeys {
                 operation,
             );
         }
-        for (key, repeat) in keys {
-            send(
-                &mut element,
-                &mut tree,
-                Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: key.clone(),
-                    modified_key: key.clone(),
-                    physical_key: keyboard::key::Physical::Unidentified(
-                        keyboard::key::NativeCode::Unidentified,
-                    ),
-                    location: keyboard::Location::Standard,
-                    modifiers: keyboard::Modifiers::empty(),
-                    text: None,
-                    repeat: *repeat,
-                }),
-            );
+        for event in events {
+            send(&mut element, &mut tree, event);
         }
         self.tree = Some(tree);
+        self.captured = captured;
         // The commit box drops its text selection whenever the keyboard is
         // elsewhere, which asks nothing about the files.
         messages
@@ -7147,6 +7172,76 @@ impl PanelKeys {
         self.show(source, None, &[(key, false)])
     }
 
+    /// Presses the row of `path` in `area` with `modifiers` held.
+    fn click(
+        &mut self,
+        source: &SourceControlModel,
+        area: ChangeArea,
+        path: &str,
+        modifiers: cosmic::iced::keyboard::Modifiers,
+    ) -> Vec<SidebarAction> {
+        use cosmic::iced::{Event, Point, advanced::mouse, keyboard};
+
+        let mark = change_row_mark(
+            &source.key,
+            PanelSection::for_area(area),
+            crate::interaction::RowKind::Item,
+            repo_path(path),
+        );
+        let mut found = MarkedControls::default();
+        self.show(source, Some(&mut found), &[]);
+        let row = found.controls.iter().find(|row| row.mark == mark);
+        let middle = row.expect("the row is listed").middle;
+        self.send(
+            source,
+            None,
+            mouse::Cursor::Available(Point::new(100.0, middle)),
+            vec![
+                Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Keyboard(keyboard::Event::ModifiersChanged(
+                    keyboard::Modifiers::empty(),
+                )),
+            ],
+        )
+    }
+
+    /// Answers `asked` as the application does, the keyboard included.
+    fn answer(&mut self, source: &SourceControlModel, asked: &[SidebarAction]) {
+        use cosmic::iced::advanced::widget::operation::Outcome;
+        use cosmic::iced::futures::{FutureExt as _, StreamExt as _};
+
+        answer_picks(source, &mut self.state, asked);
+        for action in asked {
+            let SidebarAction::SelectChanges {
+                key,
+                area,
+                path,
+                gesture,
+                ..
+            } = action
+            else {
+                continue;
+            };
+            let task: cosmic::iced::Task<()> = focus_picked_row(None, key, *area, path, *gesture);
+            let Some(mut actions) = cosmic::iced::runtime::task::into_stream(task) else {
+                continue;
+            };
+            let Some(Some(cosmic::iced::runtime::Action::Widget(mut walk))) =
+                actions.next().now_or_never()
+            else {
+                panic!("it asks the widgets");
+            };
+            loop {
+                self.show(source, Some(walk.as_mut()), &[]);
+                match walk.finish() {
+                    Outcome::Chain(next) => walk = next,
+                    _ => break,
+                }
+            }
+        }
+    }
+
     /// Presses Space and says what that stages or unstages.
     fn space(&mut self, source: &SourceControlModel) -> Option<(&'static str, String)> {
         let asked = self.press(source, cosmic::iced::keyboard::Key::Character(" ".into()));
@@ -7157,6 +7252,14 @@ impl PanelKeys {
             }
             SidebarAction::Unstage { selection, .. } => {
                 ("unstage", selection[0].path.display().into_owned())
+            }
+            picked @ SidebarAction::ChangePicked { .. } => {
+                match resolve_group_command(&self.state, source, &picked) {
+                    Some(SidebarAction::Stage { selection, .. }) => {
+                        ("stage", format!("{} picked", selection.len()))
+                    }
+                    other => panic!("{other:?}"),
+                }
             }
             other => panic!("{other:?}"),
         })
@@ -7195,6 +7298,8 @@ struct FocusedRow {
     top: f32,
     bottom: f32,
     view: f32,
+    /// The middle of the row, from the top of the panel.
+    middle: f32,
 }
 
 /// Reads the panel's marked controls, focusing the one that is `target`.
@@ -7240,6 +7345,7 @@ impl cosmic::iced::advanced::widget::Operation for MarkedControls {
                 top,
                 bottom: top + bounds.height,
                 view: view.height,
+                middle: view.y + top + bounds.height / 2.0,
             });
             self.marked = true;
         }
@@ -7332,6 +7438,10 @@ fn space_stages_one_file_after_another_and_delete_asks_about_the_focused_one() {
     clicks.extend(false, [repo_path("a.rs")]);
     source.set_index_clicks(Some(Arc::new(clicks)));
     assert_eq!(panel.space(&source), None);
+    assert!(
+        panel.captured,
+        "left to the window, Space would press the row and open the file"
+    );
     assert!(panel.press(&source, Key::Named(Named::Delete)).is_empty());
 
     // It has left for a section that wasn't there, and the next one has the
@@ -7568,6 +7678,351 @@ fn space_unstages_one_file_after_another() {
     assert_eq!(panel.space(&source), unstage("a.rs"));
     let source = changed_files(&["b.rs"], &["a.rs", "c.rs"]);
     assert_eq!(panel.space(&source), unstage("b.rs"));
+}
+
+/// The panel with files to pick, answering what they ask of the selection as
+/// the application does.
+fn answer_picks(source: &SourceControlModel, state: &mut SidebarState, actions: &[SidebarAction]) {
+    for action in actions {
+        if let SidebarAction::SelectChanges {
+            area,
+            path,
+            gesture,
+            open,
+            ..
+        } = action
+        {
+            let picked = state.select_changes(source, *area, path, *gesture, open.as_ref());
+            state.pick_changes(picked.expect("the row is listed"));
+        } else {
+            state.apply(action);
+        }
+    }
+}
+
+fn picked_paths(source: &SourceControlModel, state: &SidebarState) -> Vec<String> {
+    state
+        .picked_changes(source)
+        .into_iter()
+        .map(|(_, row)| row.entry.path.display().into_owned())
+        .collect()
+}
+
+/// Staged `s.rs`; unstaged `a.rs`, `src/b.rs` and `z.rs`; new `n.rs`.
+fn files_to_pick() -> SourceControlModel {
+    let mut snapshot = snapshot();
+    snapshot.status.entries = [
+        ("s.rs", ChangeArea::Staged, ChangeKind::Modified),
+        ("a.rs", ChangeArea::Unstaged, ChangeKind::Modified),
+        ("src/b.rs", ChangeArea::Unstaged, ChangeKind::Modified),
+        ("z.rs", ChangeArea::Unstaged, ChangeKind::Modified),
+        ("n.rs", ChangeArea::Untracked, ChangeKind::Untracked),
+    ]
+    .map(|(path, area, kind)| changed(repo_path(path), area, kind, None))
+    .to_vec();
+    SourceControlModel::ready(main_key(), &snapshot)
+}
+
+fn pick(
+    state: &mut SidebarState,
+    source: &SourceControlModel,
+    area: ChangeArea,
+    path: &str,
+    gesture: ChangeGesture,
+) {
+    let picked = state.select_changes(source, area, &repo_path(path), gesture, None);
+    state.pick_changes(picked.expect("the row is listed"));
+}
+
+#[test]
+fn a_range_runs_over_folders_and_sections_but_never_to_the_other_side() {
+    let source = files_to_pick();
+    let mut state = PanelKeys::tree().state;
+    let (staged, unstaged, untracked) = (
+        ChangeArea::Staged,
+        ChangeArea::Unstaged,
+        ChangeArea::Untracked,
+    );
+    pick(&mut state, &source, unstaged, "a.rs", ChangeGesture::Anchor);
+    assert_eq!(picked_paths(&source, &state), [""; 0]);
+    let range = ChangeGesture::Range { extend: false };
+    pick(&mut state, &source, untracked, "n.rs", range);
+    let all: BTreeSet<_> = picked_paths(&source, &state).into_iter().collect();
+    assert!(all.contains("a.rs") && all.contains("n.rs"), "{all:?}");
+    assert!(!all.contains("s.rs") && !all.contains("src"), "{all:?}");
+
+    // Back toward the anchor, the range shrinks.
+    pick(&mut state, &source, unstaged, "a.rs", range);
+    assert_eq!(picked_paths(&source, &state), ["a.rs"]);
+    // Past the last file there is nothing more to add.
+    pick(
+        &mut state,
+        &source,
+        untracked,
+        "n.rs",
+        ChangeGesture::Toggle,
+    );
+    pick(
+        &mut state,
+        &source,
+        untracked,
+        "n.rs",
+        ChangeGesture::Step { down: true },
+    );
+    assert_eq!(picked_paths(&source, &state), ["n.rs"]);
+
+    pick(&mut state, &source, unstaged, "a.rs", ChangeGesture::Group);
+    assert_eq!(picked_paths(&source, &state).len(), 3);
+    // A file of the other side starts over.
+    pick(&mut state, &source, staged, "s.rs", ChangeGesture::Toggle);
+    assert_eq!(picked_paths(&source, &state), ["s.rs"]);
+    pick(&mut state, &source, unstaged, "a.rs", range);
+    assert_eq!(picked_paths(&source, &state), ["a.rs"]);
+}
+
+#[test]
+fn a_picked_file_that_is_not_listed_as_it_was_is_never_acted_on() {
+    let source = files_to_pick();
+    let mut state = PanelKeys::tree().state;
+    pick(
+        &mut state,
+        &source,
+        ChangeArea::Unstaged,
+        "a.rs",
+        ChangeGesture::Group,
+    );
+    let stage = SidebarAction::ChangePicked {
+        key: main_key(),
+        command: ChangeGroupCommand::Stage,
+    };
+    let staged = |state: &SidebarState, source: &SourceControlModel| match resolve_group_command(
+        state, source, &stage,
+    ) {
+        Some(SidebarAction::Stage { selection, .. }) => selection
+            .into_iter()
+            .map(|selection| selection.path.display().into_owned())
+            .collect::<BTreeSet<_>>(),
+        None => BTreeSet::new(),
+        other => panic!("{other:?}"),
+    };
+    let named = |paths: &[&str]| -> BTreeSet<String> {
+        paths.iter().map(|path| (*path).to_owned()).collect()
+    };
+    assert_eq!(
+        staged(&state, &source),
+        named(&["a.rs", "src/b.rs", "z.rs"])
+    );
+
+    // Folded away, it can't be seen to be picked.
+    let fold = SidebarAction::ToggleChangeDirectory {
+        key: main_key(),
+        scope: ChangeTreeScope::Area(ChangeArea::Unstaged),
+        path: repo_path("src"),
+        innermost: repo_path("src"),
+    };
+    state.apply(&fold);
+    assert_eq!(staged(&state, &source), named(&["a.rs", "z.rs"]));
+    state.apply(&fold);
+
+    // An agent deletes one and commits another before the next read.
+    let mut snapshot = snapshot();
+    snapshot.status.entries = [
+        ("a.rs", ChangeKind::Deleted),
+        ("src/b.rs", ChangeKind::Modified),
+    ]
+    .map(|(path, kind)| changed(repo_path(path), ChangeArea::Unstaged, kind, None))
+    .to_vec();
+    let next = SourceControlModel::ready(main_key(), &snapshot);
+    assert_eq!(staged(&state, &next), named(&["src/b.rs"]));
+    state.retain_picked_changes(&next);
+    assert_eq!(
+        staged(&state, &source),
+        named(&["src/b.rs"]),
+        "one that comes back isn't picked"
+    );
+
+    // Neither is one of another worktree with the same files.
+    let mut elsewhere = files_to_pick();
+    elsewhere.key.worktree_id = WorktreeId::new();
+    assert!(state.picked_changes(&elsewhere).is_empty());
+}
+
+#[test]
+fn shift_and_the_arrow_keys_pick_files_that_one_key_stages_or_discards() {
+    use cosmic::iced::keyboard::{Key, Modifiers, key::Named};
+
+    let source = files_to_pick();
+    let mut panel = PanelKeys::new();
+    let held = |panel: &mut PanelKeys, modifiers, key: Key| {
+        panel.modifiers = modifiers;
+        let asked = panel.press(&source, key);
+        panel.modifiers = Modifiers::empty();
+        answer_picks(&source, &mut panel.state, &asked);
+        asked.len()
+    };
+    let down = Key::Named(Named::ArrowDown);
+    let listed: Vec<_> = source
+        .group(ChangeArea::Unstaged)
+        .unwrap()
+        .listed()
+        .map(|row| row.entry.path.display().into_owned())
+        .collect();
+    panel.focus(&source, ChangeArea::Unstaged, &listed[1], 0);
+    assert_eq!(held(&mut panel, Modifiers::SHIFT, down.clone()), 1);
+    assert_eq!(picked_paths(&source, &panel.state), listed[1..]);
+    let on = panel.focused(&source).expect("a row has the keyboard").mark;
+    let third = change_row_mark(
+        &main_key(),
+        PanelSection::Unstaged,
+        crate::interaction::RowKind::Item,
+        repo_path(&listed[2]),
+    );
+    assert_eq!(on, third, "the keyboard goes along");
+
+    // On to the new files, over their heading.
+    assert_eq!(held(&mut panel, Modifiers::SHIFT, down.clone()), 1);
+    assert_eq!(picked_paths(&source, &panel.state).len(), 3);
+    assert_eq!(panel.space(&source), Some(("stage", "3 picked".to_owned())));
+
+    let asked = panel.press(&source, Key::Named(Named::Delete));
+    let discard = resolve_group_command(&panel.state, &source, &asked[0]);
+    let Some(SidebarAction::RequestDiscard { request, .. }) = discard else {
+        panic!("{discard:?}");
+    };
+    assert!(!request.confirmed);
+    assert_eq!(request.tracked.len(), 2);
+    assert_eq!(request.untracked, [repo_path("n.rs")]);
+
+    // Without Shift the arrows only move, and a file that isn't picked is
+    // acted on alone.
+    panel.press(&source, Key::Named(Named::Home));
+    panel.focus(&source, ChangeArea::Unstaged, &listed[0], 0);
+    assert_eq!(
+        panel.space(&source),
+        Some(("stage", listed[0].clone())),
+        "{listed:?}"
+    );
+    assert_eq!(picked_paths(&source, &panel.state).len(), 3);
+
+    let escape = panel.press(&source, Key::Named(Named::Escape));
+    answer_picks(&source, &mut panel.state, &escape);
+    assert_eq!(picked_paths(&source, &panel.state), [""; 0]);
+    assert!(
+        panel.press(&source, Key::Named(Named::Escape)).is_empty(),
+        "with nothing picked it is left to the rest of the window"
+    );
+
+    assert_eq!(
+        held(&mut panel, Modifiers::SHIFT, Key::Character(" ".into())),
+        1
+    );
+    assert_eq!(picked_paths(&source, &panel.state), [listed[0].clone()]);
+    assert_eq!(
+        held(&mut panel, Modifiers::COMMAND, Key::Character("a".into())),
+        1
+    );
+    assert_eq!(picked_paths(&source, &panel.state), listed);
+}
+
+#[test]
+fn files_picked_with_the_pointer_are_what_the_next_key_is_for() {
+    use cosmic::iced::keyboard::Modifiers;
+
+    let source = files_to_pick();
+    let mut panel = PanelKeys::new();
+    // The keyboard is on another file, which nobody picks.
+    panel.focus(&source, ChangeArea::Unstaged, "z.rs", 0);
+    for (path, held) in [("a.rs", Modifiers::empty()), ("src/b.rs", Modifiers::CTRL)] {
+        let asked = panel.click(&source, ChangeArea::Unstaged, path, held);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        // The press moves the focus to the list's own pane first, away from
+        // the one that showed the open file.
+        panel.state.select_file(&main_key(), None);
+        panel.answer(&source, &asked);
+        if held.is_empty() {
+            // Letting go of the button opens it.
+            panel.state.apply(&SidebarAction::OpenChange {
+                key: main_key(),
+                path: repo_path(path),
+                area: ChangeArea::Unstaged,
+            });
+        }
+    }
+    assert_eq!(
+        picked_paths(&source, &panel.state),
+        ["src/b.rs", "a.rs"],
+        "the open file goes with the next"
+    );
+    assert_eq!(panel.space(&source), Some(("stage", "2 picked".to_owned())));
+
+    // Taking a file out leaves the rest, and a click alone picks none.
+    let asked = panel.click(&source, ChangeArea::Unstaged, "a.rs", Modifiers::CTRL);
+    panel.answer(&source, &asked);
+    assert_eq!(picked_paths(&source, &panel.state), ["src/b.rs"]);
+    // A range starts at the file clicked last, also one just taken out.
+    let asked = panel.click(&source, ChangeArea::Untracked, "n.rs", Modifiers::SHIFT);
+    panel.answer(&source, &asked);
+    assert_eq!(
+        picked_paths(&source, &panel.state),
+        ["a.rs", "z.rs", "n.rs"]
+    );
+    let asked = panel.click(&source, ChangeArea::Unstaged, "z.rs", Modifiers::empty());
+    panel.answer(&source, &asked);
+    assert_eq!(picked_paths(&source, &panel.state), [""; 0]);
+}
+
+#[test]
+fn a_changed_files_menu_is_about_the_files_picked_with_it() {
+    let source = files_to_pick();
+    let mut state = PanelKeys::new().state;
+    let labels = |state: &SidebarState, area, path: &str| {
+        let row = source.group(area).unwrap().visible_path(&repo_path(path));
+        let row = row.unwrap();
+        let is_picked = state.change_is_picked(&source.key, area, row);
+        let picked = if is_picked {
+            state.count_picked_changes(&source)
+        } else {
+            PickedChanges::default()
+        };
+        worktree_panel::change_menu(&source, area, row, is_picked, picked, FileMenus::default())
+            .into_iter()
+            .flatten()
+            .map(|(label, _, action, _)| {
+                assert!(action.is_some(), "{label}");
+                label
+            })
+            .collect::<Vec<_>>()
+    };
+    let paths = ["Copy path", "Copy relative path", "Show in file manager"];
+    let with_paths = |commands: &[&'static str]| [commands, &paths].concat();
+    assert_eq!(
+        labels(&state, ChangeArea::Unstaged, "a.rs"),
+        with_paths(&["Open", "Stage", "Discard changes…", "Select", "Select all"])
+    );
+    assert_eq!(
+        labels(&state, ChangeArea::Staged, "s.rs"),
+        with_paths(&["Open", "Unstage", "Select", "Select all"])
+    );
+    pick(
+        &mut state,
+        &source,
+        ChangeArea::Unstaged,
+        "a.rs",
+        ChangeGesture::Group,
+    );
+    assert_eq!(
+        labels(&state, ChangeArea::Unstaged, "a.rs"),
+        [
+            "Stage 3 files",
+            "Discard 3 files…",
+            "Deselect",
+            "Clear selection"
+        ]
+    );
+    assert_eq!(
+        labels(&state, ChangeArea::Untracked, "n.rs"),
+        with_paths(&["Open", "Stage", "Discard changes…", "Select", "Select all"])
+    );
 }
 
 #[test]
@@ -8155,7 +8610,7 @@ fn a_group_command_leaves_out_the_rows_already_clicked() {
             area: ChangeArea::Unstaged,
             command: ChangeGroupCommand::Stage,
         };
-        match resolve_group_command(source, &action) {
+        match resolve_group_command(&SidebarState::default(), source, &action) {
             Some(SidebarAction::Stage { selection, .. }) => selection
                 .into_iter()
                 .map(|selection| selection.path)
@@ -8191,7 +8646,11 @@ fn a_discard_leaves_out_what_is_being_staged_or_unstaged() {
         area: ChangeArea::Unstaged,
         command: ChangeGroupCommand::Discard,
     };
-    let discarded = |source: &SourceControlModel| match resolve_group_command(source, &discard) {
+    let discarded = |source: &SourceControlModel| match resolve_group_command(
+        &SidebarState::default(),
+        source,
+        &discard,
+    ) {
         Some(SidebarAction::RequestDiscard { request, .. }) => {
             assert!(!request.confirmed && request.untracked.is_empty());
             request
@@ -14195,11 +14654,11 @@ fn cached_project_list_preserves_actual_accessibility_press_focus_and_overlay_st
     let mut folder = project().with_kind(ProjectKind::Folder);
     folder.worktrees.clear();
     // Nothing is under this folder's heading, so pressing it opens the folder.
-    let expected = project_heading_action(&folder, true).unwrap();
+    let state = SidebarState::default();
+    let expected = project_heading_action(&folder, &state).unwrap();
     let id = folder.chrome.open_id.clone();
     let name = format!("Project {}", folder.name);
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![folder]);
-    let state = SidebarState::default();
     thread_local! {
         static BUILDS: Cell<usize> = const { Cell::new(0) };
     }
@@ -14876,7 +15335,8 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
         ),
     );
     assert!(
-        actions.contains(&project_heading_action(&sidebar.model.projects[0], true).unwrap()),
+        actions
+            .contains(&project_heading_action(&sidebar.model.projects[0], &sidebar.state).unwrap()),
         "the unchanged actual Folder control folds it, as a repository's does"
     );
 }
@@ -15173,7 +15633,8 @@ fn folder_projects_remain_selectable_without_git_actions_in_both_sidebar_modes()
     entry.revoke_github();
     // A folder with nothing under its heading has nothing to fold, so its
     // heading opens it; once it holds a channel, its heading folds it.
-    let open = project_heading_action(&entry, true).unwrap();
+    let state = SidebarState::default();
+    let open = project_heading_action(&entry, &state).unwrap();
     let empty = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
     entry.channels.push(SidebarChannel::new(
         ChannelId::from_uuid(Uuid::from_u128(21)),
@@ -15185,9 +15646,8 @@ fn folder_projects_remain_selectable_without_git_actions_in_both_sidebar_modes()
         true,
         1,
     ));
-    let toggle = project_heading_action(&entry, true).unwrap();
+    let toggle = project_heading_action(&entry, &state).unwrap();
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
-    let state = SidebarState::default();
     for compact in [false, true] {
         let actions = frame_enter_presses(&renderer, body(&empty, &state, compact, false));
         assert!(actions.contains(&open), "{actions:?}");
@@ -15214,41 +15674,114 @@ fn a_repository_with_nothing_under_its_heading_opens() {
     entry.worktrees[0].path = entry.repository.clone();
     entry.channels.clear();
     entry.panes.clear();
-    let opens = |entry: &SidebarProject, checkouts_shown| {
-        navigation::Activation::project_heading(entry, checkouts_shown)
-            .unwrap()
-            .opens_workspace()
-    };
-    assert!(opens(&entry, true));
+    let mut shown = SidebarState::default();
+    shown.set_sidebar_worktrees(crate::settings::SidebarWorktrees::Expanded);
+    let mut hidden = SidebarState::default();
+    hidden.set_sidebar_worktrees(crate::settings::SidebarWorktrees::Hidden);
+    assert!(heading_opens(&entry, &shown));
+    // An open pane has a row in place of the checkouts, or its checkout's.
+    let mut with_pane = entry.clone();
+    with_pane.panes.push(quiet_pane());
+    assert!(!heading_opens(&with_pane, &shown));
+    assert!(!heading_opens(&with_pane, &hidden));
     // Another worktree is a row to fold, where checkouts have rows.
     entry.worktrees.push(worktree(3, "fix-sidebar", true));
-    assert!(!opens(&entry, true));
-    assert!(opens(&entry, false));
+    assert!(!heading_opens(&entry, &shown));
+    assert!(heading_opens(&entry, &hidden));
+}
+
+fn heading_opens(project: &SidebarProject, state: &SidebarState) -> bool {
+    navigation::Activation::project_heading(project, state.listed_under(project))
+        .unwrap()
+        .opens_workspace()
+}
+
+fn quiet_pane() -> SidebarCard {
+    SidebarCard::new(
+        CardId::from_uuid(Uuid::from_u128(93)),
+        "Fix login".into(),
+        false,
+        None,
+        AttentionSummary::default(),
+    )
+}
+
+/// The projects list gives a folder's open panes no rows, so with a chat open
+/// in it there is still nothing under its heading: pressing that folded
+/// nothing, and the folder no longer opened.
+#[test]
+fn a_folder_opens_until_something_is_listed_under_its_heading() {
+    let renderer = headless_renderer();
+    let mut entry = project().with_kind(ProjectKind::Folder);
+    let id = entry.id;
+    entry.worktrees.clear();
+    entry.channels.clear();
+    entry.panes = vec![quiet_pane()];
+    let pane = SelectionRow::Card(entry.panes[0].id);
+    let mut with_channel = entry.clone();
+    let channel = ChannelId::from_uuid(Uuid::from_u128(21));
+    with_channel.channels.push(SidebarChannel::new(
+        channel,
+        "Draft the notes".into(),
+        false,
+        None,
+        false,
+        0,
+        false,
+        1,
+    ));
+    let heading = SelectionRow::Project(id);
+    for mode in [
+        crate::settings::SidebarWorktrees::Hidden,
+        crate::settings::SidebarWorktrees::Expanded,
+    ] {
+        let mut state = SidebarState::default();
+        state.set_sidebar_worktrees(mode);
+        for (entry, rows) in [
+            (&entry, vec![heading]),
+            (&with_channel, vec![heading, SelectionRow::Channel(channel)]),
+        ] {
+            let opens = rows.len() == 1;
+            assert_eq!(heading_opens(entry, &state), opens, "{mode:?}");
+            let press = project_heading_action(entry, &state).unwrap();
+            let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
+            assert_eq!(visible_selection_rows(&model, &state, false), rows);
+            for compact in [false, true] {
+                let actions = frame_enter_presses(&renderer, body(&model, &state, compact, false));
+                assert!(
+                    actions.contains(&press),
+                    "{mode:?} compact {compact}: {actions:?}"
+                );
+            }
+        }
+    }
+
+    // The Attention list names a folder's pane that needs the person, which
+    // its heading folds.
+    entry.panes[0].attention.waiting = 1;
+    let mut state = SidebarState::default();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    assert!(!heading_opens(&entry, &state));
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
+    assert_eq!(
+        visible_selection_rows(&model, &state, false),
+        [heading, pane]
+    );
 }
 
 #[test]
 fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
     let renderer = headless_renderer();
     let mut entry = project();
-    entry.channels.push(SidebarChannel::new(
-        ChannelId::from_uuid(Uuid::from_u128(20)),
-        "Investigate login".into(),
-        false,
-        None,
-        true,
-        1,
-        true,
-        1,
-    ));
     entry.unreachable = Some("fatal: not a git repository".into());
-    let reload = project_heading_action(&entry, true).unwrap();
+    let state = SidebarState::default();
+    let reload = project_heading_action(&entry, &state).unwrap();
     let remove = SidebarAction::ProjectCommand {
         project_id: entry.id,
         worktree_id: None,
         command: ProjectCommand::Remove,
     };
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
-    let state = SidebarState::default();
     for compact in [false, true] {
         let actions = frame_enter_presses(&renderer, body(&model, &state, compact, false));
         assert!(
@@ -15279,6 +15812,130 @@ fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
             "compact {compact}: no accessible name reports the failure: {names:?}"
         );
     }
+}
+
+/// The first folder a person picks has no row to carry its failure, and
+/// `Refresh` with no project opens the folder picker.
+#[test]
+fn a_first_folder_that_fails_offers_to_choose_one() {
+    let renderer = headless_renderer();
+    let state = SidebarState::default();
+    let model = SidebarModel::error(SidebarMode::Expanded, "/mnt/notes is not a folder");
+    for (compact, label) in [
+        (false, "Choose a folder"),
+        (
+            true,
+            "Couldn’t open the folder. /mnt/notes is not a folder. Choose a folder",
+        ),
+    ] {
+        let names = accessible_names(&renderer, body(&model, &state, compact, false));
+        assert!(names.iter().any(|name| name == label), "{names:?}");
+        let actions = frame_enter_presses(&renderer, body(&model, &state, compact, false));
+        assert!(actions.contains(&SidebarAction::Refresh), "{actions:?}");
+    }
+}
+
+/// The folder going away takes none of the person's work with it: the
+/// project's channels and open panes stay listed, and reachable by keyboard,
+/// under the reason and its two ways out (#1114).
+#[test]
+fn an_unreadable_project_lists_its_channels_and_panes_under_the_reason() {
+    let renderer = headless_renderer();
+    let mut entry = display_project();
+    let id = entry.id;
+    let pane = CardId::from_uuid(Uuid::from_u128(93));
+    entry.panes.push(SidebarCard::new(
+        pane,
+        "Fix login".into(),
+        false,
+        None,
+        AttentionSummary::default(),
+    ));
+    entry.unreachable = Some("No folder found at /repo/cagents".into());
+    assert_eq!(entry.stand_in(), None);
+    let retry = SidebarAction::RefreshProject {
+        project_id: id,
+        repository: entry.repository.clone(),
+    };
+    let remove = SidebarAction::ProjectCommand {
+        project_id: id,
+        worktree_id: None,
+        command: ProjectCommand::Remove,
+    };
+    let channels = [entry.channels[0].id, entry.channels[1].id].map(SelectionRow::Channel);
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
+    let mut state = SidebarState::default();
+    state.set_sidebar_worktrees(crate::settings::SidebarWorktrees::Hidden);
+    let fold = project_heading_action(&model.projects[0], &state).unwrap();
+    assert_ne!(fold, retry);
+
+    let rows = visible_selection_rows(&model, &state, false);
+    assert_eq!(rows[0], SelectionRow::Project(id));
+    for row in channels.into_iter().chain([SelectionRow::Card(pane)]) {
+        assert!(rows.contains(&row), "{row:?} is out of reach: {rows:?}");
+    }
+    for compact in [false, true] {
+        let actions = frame_enter_presses(&renderer, body(&model, &state, compact, false));
+        assert!(actions.contains(&fold), "compact {compact}: {actions:?}");
+        // The rail offers both from the chip's context menu.
+        for action in [&retry, &remove] {
+            assert_eq!(
+                actions.contains(action),
+                !compact,
+                "compact {compact}: {actions:?}"
+            );
+        }
+        let names = accessible_names(&renderer, body(&model, &state, compact, false));
+        assert!(
+            names.iter().any(|name| name
+                .contains("Couldn’t read this project. No folder found at /repo/cagents.")),
+            "compact {compact}: {names:?}"
+        );
+    }
+    let reason = "Couldn’t read this project. No folder found at /repo/cagents.";
+    let texts = drawn_texts(project_list(&model, &state, false, false), 320.0);
+    let y = |label: &str| {
+        texts
+            .iter()
+            .find(|(text, _)| text == label)
+            .unwrap_or_else(|| panic!("{label} is not drawn: {texts:?}"))
+            .1
+            .y
+    };
+    assert!(y("Cagents") < y(reason) && y(reason) < y("Try again"));
+    for row in ["Planning", "Review", "Fix login"] {
+        assert!(y("Try again") < y(row), "{row} is above the reason");
+    }
+
+    // A read under way withholds only the retry.
+    model.projects[0].reloading = true;
+    let actions = frame_enter_presses(&renderer, body(&model, &state, false, false));
+    assert!(!actions.contains(&retry) && actions.contains(&remove));
+    model.projects[0].reloading = false;
+
+    // Folding puts away the rows and keeps the reason.
+    state.apply(&SidebarAction::ToggleProject(id));
+    assert_eq!(
+        visible_selection_rows(&model, &state, false),
+        [SelectionRow::Project(id)]
+    );
+    let texts = drawn_texts(project_list(&model, &state, false, false), 320.0);
+    assert!(texts.iter().any(|(text, _)| text == reason), "{texts:?}");
+    state.apply(&SidebarAction::ToggleProject(id));
+
+    // A search finds a pane of it, and the Attention list keeps the project
+    // though none of its rows needs anyone.
+    state.apply(&SidebarAction::SearchChanged("Fix login".into()));
+    assert_eq!(
+        visible_selection_rows(&model, &state, false),
+        [SelectionRow::Project(id), SelectionRow::Card(pane)]
+    );
+    state.apply(&SidebarAction::SearchChanged(String::new()));
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    assert_eq!(
+        visible_selection_rows(&model, &state, false),
+        [SelectionRow::Project(id)]
+    );
 }
 
 /// A shared project this computer has not read yet is drawn as an
@@ -15583,21 +16240,21 @@ fn a_project_waiting_on_its_device_keeps_its_listing_or_waits_quietly() {
     let mut entry = project();
     entry.unreachable = Some("lost the connection to studio".into());
     entry.awaiting = Some("studio".into());
+    let state = expanded_worktree_state();
     // What Try again presses for the same row once the device answers.
     let retry = project_heading_action(
         &SidebarProject {
             awaiting: None,
             ..entry.clone()
         },
-        true,
+        &state,
     )
     .unwrap();
-    let fold = project_heading_action(&entry, true).unwrap();
+    let fold = project_heading_action(&entry, &state).unwrap();
     assert_ne!(fold, retry);
     let failure = |name: &String| name.starts_with("Couldn’t read");
 
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
-    let state = expanded_worktree_state();
     for compact in [false, true] {
         let names = accessible_names(&renderer, body(&model, &state, compact, false));
         assert!(
@@ -16056,31 +16713,39 @@ fn the_controls_toggle_is_offered_only_where_it_opens_something() {
 }
 
 #[test]
-fn check_status_prefers_failure_then_pending_then_success() {
-    let check = |bucket: &str, state: &str| PullRequestCheck {
-        bucket: RemoteValue(bucket.into()),
-        completed_at: None,
-        description: String::new(),
-        event: String::new(),
-        link: Url::parse("https://github.com/example/check").unwrap(),
-        name: "check".into(),
-        started_at: None,
-        state: RemoteValue(state.into()),
-        workflow: String::new(),
+fn check_status_follows_the_pull_requests_checks() {
+    let status = |states: &[&str]| {
+        let mut pull_request = crate::pull_request_review::test_support::pull_request(51);
+        pull_request.status_check_rollup = Some(
+            states
+                .iter()
+                .map(
+                    |state| crate::github::PullRequestCheckRollup::StatusContext {
+                        context: (*state).into(),
+                        state: RemoteValue((*state).into()),
+                        target_url: None,
+                        created_at: None,
+                    },
+                )
+                .collect(),
+        );
+        // More of them than were listed, and no word from GitHub on the rest.
+        let listed = CheckStatus::of(&pull_request);
+        pull_request.status_check_count = Some(states.len() as u64 + 1);
+        (listed, CheckStatus::of(&pull_request))
     };
-    assert_eq!(
-        CheckStatus::from_checks(&[check("pass", "success")]),
-        CheckStatus::Passing
-    );
-    assert_eq!(
-        CheckStatus::from_checks(&[check("pending", "queued")]),
-        CheckStatus::Pending
-    );
-    assert_eq!(
-        CheckStatus::from_checks(&[check("pending", "queued"), check("fail", "failure")]),
-        CheckStatus::Failing
-    );
-    assert_eq!(CheckStatus::from_checks(&[]), CheckStatus::Unknown);
+    use CheckStatus::{Failing, Passing, Pending, Unknown};
+    for (states, expected) in [
+        (&["SUCCESS"][..], (Passing, Pending)),
+        (&["SKIPPED"], (Passing, Pending)),
+        (&["SUCCESS", "QUEUED"], (Pending, Pending)),
+        (&["QUEUED", "FAILURE"], (Failing, Failing)),
+        (&["SUCCESS", "CANCELLED"], (Failing, Pending)),
+        (&["SUCCESS", "NEW_STATE"], (Pending, Pending)),
+        (&[], (Unknown, Pending)),
+    ] {
+        assert_eq!(status(states), expected, "{states:?}");
+    }
 }
 
 #[test]
@@ -16405,17 +17070,46 @@ fn a_project_folder_is_its_checkout_whatever_git_directory_keys_it() {
 
 #[test]
 fn primary_worktree_matches_repository_root_or_git_directory() {
+    let project = |key: &str| {
+        SidebarProject::new(
+            project_id(1),
+            RepositoryId(Uuid::from_u128(10)),
+            "cagents".into(),
+            key.into(),
+            vec![],
+            vec![],
+        )
+    };
     let root = Path::new("/repo/cagents");
-    assert!(is_primary_worktree(root, root));
-    assert!(is_primary_worktree(&root.join(".git"), root));
-    assert!(!is_primary_worktree(
-        &root.join(".git"),
-        Path::new("/repo/cagents-worktree")
-    ));
+    assert!(project("/repo/cagents").is_primary_worktree(root));
+    let ordinary = project("/repo/cagents/.git");
+    assert!(ordinary.is_primary_worktree(root));
+    assert!(!ordinary.is_primary_worktree(Path::new("/repo/cagents-worktree")));
+    assert!(!ordinary.is_relocated() && !ordinary.lacks_main_checkout());
     // A bare repository has no checkout of its own to be the primary one.
-    let bare = Path::new("/repo/mirror.git");
-    assert!(is_primary_worktree(bare, bare));
-    assert!(!is_primary_worktree(bare, Path::new("/repo")));
+    let bare = project("/repo/mirror.git");
+    assert!(bare.is_primary_worktree(Path::new("/repo/mirror.git")));
+    assert!(!bare.is_primary_worktree(Path::new("/repo")));
+    // A submodule's Git directory gives way to the checkout found for it.
+    let key = Path::new("/repo/app/.git/modules/lib");
+    let checkout = Path::new("/repo/app/lib");
+    let mut submodule = project("/repo/app/.git/modules/lib");
+    submodule.primary = Some(checkout.into());
+    assert!(submodule.is_primary_worktree(checkout) && submodule.is_relocated());
+    assert!(!submodule.is_primary_worktree(key));
+    assert_eq!(submodule.folder(), checkout);
+    submodule.primary = Some(key.into());
+    assert!(submodule.lacks_main_checkout() && !submodule.is_relocated());
+
+    // A pane saved at the Git directory is in the checkout found for it.
+    submodule.primary = Some(checkout.into());
+    submodule.worktrees = ["/repo/app/lib-fix", "/repo/app/lib"]
+        .map(|path| SidebarWorktree::from_durable(WorktreeId::new(), path.into(), None))
+        .into();
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![submodule]);
+    let main = model.worktree_at(checkout).unwrap();
+    assert_eq!(main.canonical_path, checkout);
+    assert_eq!(model.worktree_at(key), Some(main));
 }
 
 /// The rail keeps the handle that folded the pane to it, at its own edge, so
@@ -16993,7 +17687,7 @@ fn change_pages_reach_every_file_and_bulk_commands_cover_the_entire_group() {
         .into_iter()
         .find_map(|command| command.action)
         .unwrap();
-    let command = resolve_group_command(&source, &command).unwrap();
+    let command = resolve_group_command(&SidebarState::default(), &source, &command).unwrap();
     let SidebarAction::Stage { selection, .. } = command else {
         panic!("expected stage-all");
     };
@@ -17861,7 +18555,7 @@ fn a_change_row_stages_unstages_and_discards_exactly_its_own_path() {
             .into_iter()
             .next()
             .and_then(|command| command.action)
-            .and_then(|action| resolve_group_command(&source, &action)),
+            .and_then(|action| resolve_group_command(&SidebarState::default(), &source, &action)),
         Some(SidebarAction::Stage {
             key,
             selection: unstaged.visible_selection(),
@@ -17898,9 +18592,11 @@ fn a_discard_is_raised_unconfirmed_and_only_the_dialog_can_confirm_it() {
     let request = group_commands(&source, group, false)
         .into_iter()
         .filter_map(|command| command.action)
-        .find_map(|action| match resolve_group_command(&source, &action) {
-            Some(SidebarAction::RequestDiscard { request, .. }) => Some(request),
-            _ => None,
+        .find_map(|action| {
+            match resolve_group_command(&SidebarState::default(), &source, &action) {
+                Some(SidebarAction::RequestDiscard { request, .. }) => Some(request),
+                _ => None,
+            }
         })
         .expect("the unstaged group offers a discard");
     assert!(
@@ -20308,14 +21004,14 @@ fn progress_hold_fixture() -> (SidebarModel, SidebarState, SelectionRow) {
 }
 
 #[test]
-fn an_unreachable_project_loses_its_held_progress_rows() {
+fn an_unreadable_projects_working_panes_stay_in_the_attention_list() {
     let (mut model, mut state, row) = progress_hold_fixture();
     state.hover_list(&model, false, true);
     assert!(visible_selection_rows(&model, &state, false).contains(&row));
 
-    model.projects[0].unreachable = Some("Device did not answer".into());
-    assert!(!visible_selection_rows(&model, &state, false).contains(&row));
-    assert!(in_progress_rows(&model, &state, false).is_empty());
+    model.projects[0].unreachable = Some("No folder found at /repo/cagents".into());
+    assert!(visible_selection_rows(&model, &state, false).contains(&row));
+    assert!(!in_progress_rows(&model, &state, false).is_empty());
 }
 
 #[test]

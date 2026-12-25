@@ -334,3 +334,37 @@ fn turning_to_another_line_keeps_the_comment_being_written() {
     page.update(Action::SaveDraft, true);
     assert_eq!(drafts(&page), [("src/lib.rs", 2, "Please: Split this")]);
 }
+
+/// The turn is in the session that filed the candidate, or in the one its
+/// agent went on in once that ended.
+#[test]
+fn filed_by_opens_the_session_the_author_is_in_now() {
+    let candidate = candidate(1, "Fix", 100);
+    let filed_by = candidate.author.clone().unwrap();
+    let session = |id| Session {
+        id,
+        lineage: filed_by.session,
+        title: None,
+        provider: None,
+        state: crate::agent::ActivityState::Idle,
+        worktree: None,
+        channel: None,
+    };
+    let later = TerminalId::from_uuid(Uuid::from_u128(9));
+    for (sessions, opens) in [
+        (vec![], filed_by.session),
+        (vec![session(later)], later),
+        (
+            vec![session(later), session(filed_by.session)],
+            filed_by.session,
+        ),
+    ] {
+        let mut page = Page::new(candidate.id, Some(candidate.clone()), sessions);
+        let effects = page.update(Action::OpenCreatingTurn, true);
+        assert!(
+            matches!(&effects[..], [Effect::RevealTurn { session, item }]
+                if *session == opens && *item == filed_by.transcript_item),
+            "{effects:?}"
+        );
+    }
+}

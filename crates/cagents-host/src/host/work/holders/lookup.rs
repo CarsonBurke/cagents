@@ -10,8 +10,11 @@ use super::{
     touches,
 };
 use crate::{
-    agent::ActivityState,
-    agent_execution::{HostedSession, Lineage, directory::Member},
+    agent::{ActivityState, standing::Failure},
+    agent_execution::{
+        HostedSession, Lineage,
+        directory::{Member, Shown},
+    },
     chat::Launch,
     github::PullRequest,
     github_identity::GitHubRepoKey,
@@ -534,8 +537,12 @@ impl<'a> Sessions<'a> {
         lineages: impl IntoIterator<Item = Lineage>,
     ) -> Result<Self, String> {
         let (listed, mut saved) = agent_execution::sessions(host, true)?;
+        let standings = agent_execution::standings(host)
+            .into_iter()
+            .collect::<HashMap<_, _>>();
         let mut members = HashMap::new();
-        for member in listed {
+        for mut member in listed {
+            member.standing = standings.get(&member.session.id).copied();
             match members.entry(member.session.lineage) {
                 Entry::Vacant(entry) => {
                     entry.insert(member);
@@ -577,6 +584,15 @@ impl<'a> Sessions<'a> {
             ended,
             saved,
         })
+    }
+
+    /// Whether nobody can say what the live session of `lineage` does, such as
+    /// a chat whose helper is lost: what failed there may still run, and takes
+    /// no message.
+    pub(in super::super) fn is_silent(&self, lineage: Lineage) -> bool {
+        self.members
+            .get(&lineage)
+            .is_some_and(|member| !member.exited && member.session.state == ActivityState::Unknown)
     }
 
     /// What the newest session of `lineage` is doing.
@@ -659,12 +675,16 @@ impl<'a> Sessions<'a> {
 }
 
 fn standing(member: &Member) -> Standing {
-    if member.exited {
-        Standing::Exited
-    } else if member.limit.is_some() {
-        Standing::Limited
-    } else {
-        match member.session.state {
+    match member.shown() {
+        None => Standing::Unknown,
+        Some(Shown::Exited) => Standing::Exited,
+        Some(Shown::Limited) => Standing::Limited,
+        Some(Shown::Failed(Failure::Failed)) => Standing::Failed,
+        Some(Shown::Failed(Failure::Crashed)) => Standing::Crashed,
+        Some(Shown::Failed(Failure::CutOff)) => Standing::CutOff,
+        Some(Shown::Starting) => Standing::Starting,
+        Some(Shown::Stopping) => Standing::Stopping,
+        Some(Shown::Reported(activity)) => match activity {
             ActivityState::Working => Standing::Working,
             ActivityState::Idle => Standing::Idle,
             ActivityState::Waiting
@@ -675,6 +695,6 @@ fn standing(member: &Member) -> Standing {
             ActivityState::LeftRunning => Standing::LeftRunning,
             ActivityState::Scheduled => Standing::Scheduled,
             ActivityState::Unknown => Standing::Unknown,
-        }
+        },
     }
 }

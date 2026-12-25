@@ -14,10 +14,10 @@
 //! starts from the newest items, and what came before them makes the
 //! reading partial, as does history the provider kept back.
 
-use super::transcript::{self, Found, Origin};
+use super::transcript::{self, Found, Origin, Pointer};
 use crate::{
     chat::{DeliveryKind, Item, ItemContent, Role, ToolStatus, runtime::Unread},
-    pull_request_signals::{self, Signal},
+    pull_request_signals,
     work::TranscriptCoverage,
 };
 use std::collections::BTreeSet;
@@ -63,16 +63,16 @@ impl Items {
             // while the conversation works.
             let writing = busy && unread.newest.as_ref() == Some(&item.id);
             match signals(item, writing) {
-                Some(signals) => {
+                Some(pointers) => {
                     self.held.remove(&item.id);
-                    let origin = Origin {
-                        at_unix_ms: item.at.or(item.started_at),
-                        directory: None,
-                    };
-                    out.extend(signals.into_iter().map(|signal| Found {
+                    out.extend(pointers.into_iter().map(|Pointer { signal, files }| Found {
                         signal,
                         by_subagent: false,
-                        origin: origin.clone(),
+                        origin: Origin {
+                            at_unix_ms: item.at.or(item.started_at),
+                            directory: None,
+                            files,
+                        },
                     }));
                 }
                 None if matches!(item.content, ItemContent::Text { .. }) => {
@@ -110,9 +110,9 @@ impl Items {
 
 /// What `item` points at, or `None` while it has not settled. `writing` says
 /// whether a message may still grow.
-fn signals(item: &Item, writing: bool) -> Option<Vec<Signal>> {
+fn signals(item: &Item, writing: bool) -> Option<Vec<Pointer>> {
     let settled = |status: &ToolStatus| !status.is_live();
-    Some(match &item.content {
+    let signals = match &item.content {
         ItemContent::Text { text, thinking, .. } => match item.role {
             // Thinking names nothing however far it has been written.
             _ if *thinking => Vec::new(),
@@ -122,7 +122,7 @@ fn signals(item: &Item, writing: bool) -> Option<Vec<Signal>> {
             _ => Vec::new(),
         },
         ItemContent::Command { .. } | ItemContent::Tool { .. } => {
-            return pull_request_signals::call(&item.content);
+            pull_request_signals::call(&item.content)?
         }
         ItemContent::Changes { changes, status } => {
             if !settled(status) {
@@ -132,7 +132,9 @@ fn signals(item: &Item, writing: bool) -> Option<Vec<Signal>> {
             if *status != ToolStatus::Succeeded {
                 return Some(Vec::new());
             }
-            transcript::edits(changes.iter().map(|change| change.path.as_str()))
+            return Some(transcript::edits(
+                changes.iter().map(|change| change.path.as_str()),
+            ));
         }
         // What another agent reported or wrote to this conversation names
         // the pull requests it worked on; a harness notice does not.
@@ -141,7 +143,8 @@ fn signals(item: &Item, writing: bool) -> Option<Vec<Signal>> {
             DeliveryKind::Notice => Vec::new(),
         },
         ItemContent::WebSearch { .. } | ItemContent::Image { .. } => Vec::new(),
-    })
+    };
+    Some(transcript::pointers(signals))
 }
 
 #[cfg(test)]
