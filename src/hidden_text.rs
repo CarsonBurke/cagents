@@ -46,10 +46,9 @@ pub fn reveal_line(text: &str) -> Option<String> {
 }
 
 /// `text`, such as a name, as it shows on a line wherever it is only read:
-/// with every hidden character written out, and every blank that could pass
-/// for a space. Spaces stay, however many stand together, and so does the wide
-/// one of Chinese and Japanese. Where a person decides on the text,
-/// [`reveal_line`] shows padding too.
+/// with every hidden character, line break and tab written out. A blank that
+/// takes room stays, whatever its width and however many stand together. Where
+/// a person decides on the text, [`reveal_line`] shows padding too.
 pub fn shown_line(text: &str) -> Cow<'_, str> {
     written_out(text, Kind::Name).map_or(Cow::Borrowed(text), Cow::Owned)
 }
@@ -90,7 +89,7 @@ fn written_out(text: &str, kind: Kind) -> Option<String> {
                     && !is_hidden(character)
                     && !before.character.is_some_and(is_blank)
             }
-            Kind::Name if is_blank(character) => matches!(character, ' ' | '\u{3000}'),
+            Kind::Name if matches!(character, '\n' | '\t') => false,
             Kind::Prose if character == '\r' => after.starts_with('\n'),
             Kind::Prose | Kind::Line | Kind::Name => {
                 !is_hidden(character) || at < flag_ends || before.draws_with(character, after)
@@ -269,6 +268,8 @@ mod tests {
         for name in [
             "Nightly triage",
             "Nightly  triage   twice",
+            "Vérification\u{a0}: tests\u{202f}!",
+            "Nightly \u{2003}\u{a0} triage",
             "日報\u{3000}確認",
             "👩🏽‍💻 Prüfung ❤️",
             "می\u{200c}خواهم",
@@ -278,9 +279,10 @@ mod tests {
         for (name, shown) in [
             ("Night\u{200b}ly", r"Night\u{200b}ly"),
             ("\u{202e}ylthgiN", r"\u{202e}ylthgiN"),
-            ("Nightly\u{a0}triage", r"Nightly\u{a0}triage"),
-            ("Nightly \u{2003} triage", r"Nightly \u{2003} triage"),
             ("Nightly\ttriage\u{7}", r"Nightly\u{9}triage\u{7}"),
+            ("Nightly\ntriage\u{2028}", r"Nightly\u{a}triage\u{2028}"),
+            ("Nightly\u{e0041}", r"Nightly\u{e0041}"),
+            ("Nightly\u{3164}\u{ffa0}", r"Nightly\u{3164}\u{ffa0}"),
             ("Nightly\u{2800}triage", r"Nightly\u{2800}triage"),
         ] {
             assert_eq!(shown_line(name), shown);
