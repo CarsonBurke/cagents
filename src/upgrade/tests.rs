@@ -2449,6 +2449,60 @@ fn carried_terminals_keep_one_identity_one_writer_and_a_consistent_lineage() {
     assert!(writers.validate().is_err());
 }
 
+/// An agent that moved on with `/clear` or `/resume` keeps its first
+/// conversation in its arguments. Opening that one elsewhere must not stop an
+/// update that keeps both running.
+#[test]
+fn a_carried_agent_lets_others_keep_the_conversation_it_left() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut saved = checkpoint(directory.path());
+    let terminal = saved.terminals.remove(0);
+    let resuming = |id: &str| LaunchRecipe {
+        program: "claude".into(),
+        arguments: vec!["--resume".into(), id.into()],
+        ..terminal.recipe.clone()
+    };
+    let left = "12345678-1234-4234-8234-123456789abc";
+    let current = "22345678-1234-4234-8234-123456789abc";
+    let mut moved = carry(terminal.clone());
+    moved.source.launch = resuming(left);
+    moved.source.resume_hint = crate::model::agent_recovery::hint_from_launch(&resuming(current));
+    saved.carried.push(moved);
+    let carried_in = |id: &str| {
+        let mut other = carry(terminal.clone());
+        other.source.id = TerminalId::new();
+        other.source.launch = resuming(id);
+        let mut saved = saved.clone();
+        saved.carried.push(other);
+        saved
+    };
+    let refused = |saved: &Checkpoint| {
+        let error = saved.validate().unwrap_err();
+        assert!(error.contains("duplicate conversation writers"), "{error}");
+    };
+    carried_in(left).validate().unwrap();
+    refused(&carried_in(current));
+
+    let mut chat = retained_claude_checkpoint(directory.path()).chats.remove(0);
+    chat.source.launch.session_id = Some(left.into());
+    chat.launch = chat.source.launch.clone();
+    let mut retained = saved.clone();
+    retained.chats.push(chat);
+    retained.validate().unwrap();
+
+    // Starting another writer of it would meet the first agent's arguments.
+    let mut restarted = saved.clone();
+    let mut writer = terminal.clone();
+    writer.source.id = TerminalId::new();
+    writer.source.launch = resuming(left);
+    writer.recipe = recovery_recipe(&writer.source).unwrap();
+    restarted.terminals.push(writer);
+    refused(&restarted);
+    let chat = &mut retained.chats[0];
+    chat.source.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
+    refused(&retained);
+}
+
 #[test]
 fn unattached_conversations_are_recorded_exactly_bounded_and_retired() {
     use handoff::{Chat, UnattachedChat};

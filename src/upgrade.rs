@@ -1741,6 +1741,10 @@ pub mod handoff {
                     return Err("Upgrade checkpoint contains duplicate conversation writers".into());
                 }
             }
+            // What carried agents were launched into and have since left.
+            // Their arguments still name it, so the restore's process check
+            // would refuse to start another writer of it.
+            let mut departed = Vec::new();
             for carried in &self.carried {
                 if !ids.insert(carried.source.id) {
                     return Err("Upgrade terminal source is inconsistent".into());
@@ -1750,27 +1754,43 @@ pub mod handoff {
                     &carried.previous_sources,
                     &carried.relaunches,
                 )?;
-                // A carried agent is still the writer of its conversation,
-                // whether it was launched into it or was last seen in it.
-                let observed = carried
+                // A carried agent still writes the conversation it was last
+                // seen in, or else the one it was launched into.
+                let conversation = |recipe: &LaunchRecipe| {
+                    exact_conversation(recipe).map(|(provider, id)| (provider.executable(), id))
+                };
+                let launched = conversation(&carried.source.launch);
+                let current = carried
                     .source
                     .resume_hint
                     .as_deref()
-                    .and_then(crate::model::agent_recovery::recipe_from_hint);
-                let mut writes = [Some(&carried.source.launch), observed.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .filter_map(exact_conversation)
-                    .map(|(provider, id)| (provider.executable(), id))
-                    .collect::<Vec<_>>();
-                writes.dedup();
-                if writes.into_iter().any(|conversation| {
-                    conversations
-                        .insert(conversation, carried.source.id)
-                        .is_some()
-                }) {
+                    .and_then(crate::model::agent_recovery::recipe_from_hint)
+                    .as_ref()
+                    .and_then(conversation)
+                    .or(launched);
+                if let Some(current) = current
+                    && conversations.insert(current, carried.source.id).is_some()
+                {
                     return Err("Upgrade checkpoint contains duplicate conversation writers".into());
                 }
+                if let Some(launched) = launched.filter(|_| launched != current) {
+                    departed.push((launched, carried.source.id));
+                }
+            }
+            // Another carried agent or a retained chat keeps its running
+            // process; only one that would be started again conflicts.
+            let starts_departed =
+                |conversation: (&str, uuid::Uuid), writer: crate::model::TerminalId| {
+                    departed
+                        .iter()
+                        .any(|(left, agent)| *left == conversation && *agent != writer)
+                };
+            if self.terminals.iter().any(|terminal| {
+                exact_conversation(&terminal.recipe).is_some_and(|(provider, id)| {
+                    starts_departed((provider.executable(), id), terminal.source.id)
+                })
+            }) {
+                return Err("Upgrade checkpoint contains duplicate conversation writers".into());
             }
             if self
                 .terminal_history
@@ -1882,6 +1902,7 @@ pub mod handoff {
                     .is_some_and(|owner| {
                         owner != chat.source.id || (!paired_codex && paired_carried.is_none())
                     })
+                    || (!durable && starts_departed((provider.executable(), id), chat.source.id))
                 {
                     return Err("Upgrade checkpoint contains duplicate conversation writers".into());
                 }
