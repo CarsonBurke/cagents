@@ -339,11 +339,22 @@ struct DirectPrompt {
     prepared: bool,
     /// Set once OMP has answered an abort of this accepted prompt.
     stopped: Option<StoppedPrompt>,
+    /// Requests of messages sent after the latest Stop.
+    later: Vec<String>,
+    /// OMP accepted one of them, so a loop that starts now answers it.
+    followed: bool,
+}
+
+impl DirectPrompt {
+    /// Whether a loop that starts now is one the Stop was for.
+    fn stopping(&self) -> bool {
+        self.stopped.is_some() && !self.followed
+    }
 }
 
 /// A stopped prompt whose loop can still start. It keeps the conversation
 /// until OMP reports its end, or nothing has started by the deadline. A loop
-/// that does start is stopped as well.
+/// that does start is stopped as well, unless a later message was accepted.
 struct StoppedPrompt {
     deadline: Instant,
     /// The person pressed Stop in the conversation.
@@ -843,7 +854,7 @@ impl Omp {
 
     /// OMP answered an abort of the direct prompt. Where that prompt was
     /// accepted and its loop hasn't started, it can still start.
-    fn stop_direct_prompt(&mut self, reader: bool) {
+    fn stop_direct_prompt(&mut self, reader: bool, step: &mut Step) {
         let Some(prompt) = self.direct_prompt.as_mut().filter(|prompt| {
             matches!(
                 prompt.start,
@@ -865,6 +876,44 @@ impl Omp {
                 reader: false,
             })
             .reader |= reader;
+        if prompt.followed {
+            self.cancel_stopped_execution(step);
+        }
+    }
+
+    /// Notes a message sent while a Stop of the direct prompt is settling.
+    fn send_after_stop(&mut self, request: &Value) {
+        if let Some(prompt) = &mut self.direct_prompt
+            && (prompt.abort_request.is_some() || prompt.stopped.is_some())
+        {
+            prompt.later.push(text(request, "id").into());
+        }
+    }
+
+    /// OMP accepted a message. One sent after the Stop is work the person
+    /// wants, so the stopped run ends here and the next loop goes on.
+    fn follow_stopped_prompt(&mut self, id: &str, step: &mut Step) {
+        let Some(prompt) = self
+            .direct_prompt
+            .as_mut()
+            .filter(|prompt| prompt.later.iter().any(|later| later == id))
+        else {
+            return;
+        };
+        prompt.followed = true;
+        if prompt.stopped.is_some() {
+            self.cancel_stopped_execution(step);
+            step.events.push(self.activity_status());
+        }
+    }
+
+    /// Ends a stopped prompt that never started, and frees the conversation.
+    fn end_stopped_prompt(&mut self) -> Step {
+        let mut step = Step::default();
+        self.cancel_stopped_execution(&mut step);
+        self.release_direct_prompt();
+        step.events.push(self.activity_status());
+        step
     }
 
     /// Stops the loop that a stopped prompt started all the same.
@@ -1443,16 +1492,17 @@ impl Omp {
         let busy = self.activity.is_busy();
         let detail = if self.activity.is_compacting() {
             "Compacting"
-        } else if self
-            .direct_prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.stopped.is_some())
+        } else if !busy {
+            "Ready"
+        } else if self.parent_abort.is_some()
+            || self
+                .direct_prompt
+                .as_ref()
+                .is_some_and(DirectPrompt::stopping)
         {
             chat::TURN_STOPPING
-        } else if busy {
-            "Working"
         } else {
-            "Ready"
+            "Working"
         };
         self.activity.status(detail)
     }

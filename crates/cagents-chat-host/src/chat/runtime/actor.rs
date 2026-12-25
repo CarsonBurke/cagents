@@ -317,6 +317,9 @@ impl Actor {
                 if closing.is_none() {
                     closing = Some(Instant::now());
                 }
+                if let Some(step) = self.adapter.leave_stopped_prompt() {
+                    self.provider_step(step)?;
+                }
                 // A provider that holds only a courier message, for a turn
                 // it has yet to start, is closed as it is: no turn to stop.
                 let courier_only = self.adapter.busy_only_for_courier();

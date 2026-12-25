@@ -1135,6 +1135,12 @@ pub trait Adapter: Send {
     fn busy_only_for_courier(&self) -> bool {
         false
     }
+    /// The conversation is closing. Ends the wait for a prompt that was
+    /// stopped before its turn started, in case it starts after all: closing
+    /// ends the provider, so it no longer can.
+    fn leave_stopped_prompt(&mut self) -> Option<Step> {
+        None
+    }
 
     /// An earlier provider operation can still start work before this
     /// compaction. Recheck at dispatch, since the resident can look idle.

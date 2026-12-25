@@ -170,9 +170,6 @@ impl Adapter for Omp {
     }
 
     fn outcome_deadline(&self) -> Option<Instant> {
-        if self.activity.turn_is_busy() || self.activity.is_compacting() {
-            return None;
-        }
         self.direct_prompt
             .as_ref()?
             .stopped
@@ -181,12 +178,30 @@ impl Adapter for Omp {
     }
 
     fn expire_outcome(&mut self, now: Instant) -> Option<Step> {
-        self.outcome_deadline().filter(|at| *at <= now)?;
+        let running = self.activity.turn_is_busy() || self.activity.is_compacting();
+        let stopped = self
+            .direct_prompt
+            .as_mut()?
+            .stopped
+            .as_mut()
+            .filter(|stopped| stopped.deadline <= now)?;
+        if !running {
+            return Some(self.end_stopped_prompt());
+        }
+        // Only a reading said that OMP works, so no frame need say that it
+        // has finished. Read again until it has.
+        stopped.deadline = now + STOPPED_PROMPT_GRACE;
         let mut step = Step::default();
-        self.cancel_stopped_execution(&mut step);
-        self.release_direct_prompt();
-        step.events.push(self.activity_status());
+        step.writes.push(self.request("get_state"));
         Some(step)
+    }
+
+    fn leave_stopped_prompt(&mut self) -> Option<Step> {
+        let running = self.activity.turn_is_busy() || self.activity.is_compacting();
+        self.direct_prompt
+            .as_ref()
+            .filter(|prompt| prompt.stopping() && !running)?;
+        Some(self.end_stopped_prompt())
     }
 
     fn command(&mut self, command: Command) -> Result<Step, String> {
@@ -302,11 +317,15 @@ impl Adapter for Omp {
                         prepared: request["images"].is_array()
                             || slash_name(text(&request, "message")).is_some(),
                         stopped: None,
+                        later: Vec::new(),
+                        followed: false,
                     });
                     self.activity.set_reserved(true);
                     step.events.push(self.activity_status());
                     self.track_interactive_prompt(&request);
                     step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(id));
+                } else {
+                    self.send_after_stop(&request);
                 }
                 if mode == PromptMode::Queue {
                     // Bounded by what a reader queues; the oldest goes first
@@ -321,6 +340,10 @@ impl Adapter for Omp {
             Command::Interrupt => {
                 let request = self.request("abort");
                 self.stop_requested = self.activity.turn_started();
+                if let Some(prompt) = &mut self.direct_prompt {
+                    prompt.later.clear();
+                    prompt.followed = false;
+                }
                 if !self.activity.turn_is_busy()
                     && let Some(prompt) = self.direct_prompt.as_mut().filter(|prompt| {
                         matches!(prompt.start, DirectStart::Submitted | DirectStart::Accepted | DirectStart::AwaitingLegacyIdle)
@@ -397,6 +420,7 @@ impl Adapter for Omp {
                 let mut request = self.request("prompt");
                 request["message"] = command.into();
                 self.track_interactive_prompt(&request);
+                self.send_after_stop(&request);
                 step.writes.push(request);
             }
         }
@@ -614,11 +638,19 @@ impl Adapter for Omp {
                         message: error.into(),
                         fatal,
                     });
+                    if parent_abort {
+                        step.events.push(self.activity_status());
+                    }
                     return Ok(step);
                 }
                 let data = &frame["data"];
                 if command == "prompt" && data["agentInvoked"].as_bool() != Some(false) {
                     self.accept_direct_prompt(text(&frame, "id"), &mut step);
+                }
+                if matches!(command, "prompt" | "steer" | "follow_up")
+                    && data["agentInvoked"].as_bool() != Some(false)
+                {
+                    self.follow_stopped_prompt(text(&frame, "id"), &mut step);
                 }
                 if command == "prompt"
                     && let Some(execution) = self.execution.as_mut().filter(|execution| {
@@ -641,7 +673,7 @@ impl Adapter for Omp {
                 match command {
                     "negotiate_protocol" => step = self.refresh(),
                     "abort" if direct_abort => {
-                        self.stop_direct_prompt(reader_abort);
+                        self.stop_direct_prompt(reader_abort, &mut step);
                         step.events.push(self.activity_status());
                     }
                     "abort" if parent_abort && self.legacy_pause => {
@@ -1297,6 +1329,7 @@ impl Adapter for Omp {
                     let stopped = self
                         .direct_prompt
                         .as_mut()
+                        .filter(|prompt| prompt.stopping())
                         .and_then(|prompt| prompt.stopped.take());
                     self.observe_direct_prompt(DirectEvidence::Started);
                     TurnBoundary::Started.publish(&mut step.events);

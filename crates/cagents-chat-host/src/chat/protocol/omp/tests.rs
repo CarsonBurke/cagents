@@ -2834,6 +2834,13 @@ fn a_loop_that_starts_after_the_answered_stop_is_stopped_too() {
         assert_eq!(abort["type"], "abort");
         assert_ne!(abort["id"], interrupt.writes[0]["id"]);
         assert!(started.events.contains(&Event::TurnStarted));
+        assert_eq!(
+            started.events.last(),
+            Some(&Event::Status {
+                busy: true,
+                detail: chat::TURN_STOPPING.into(),
+            })
+        );
         assert_eq!(finished_as(&started, run), None);
         assert_eq!(adapter.outcome_deadline(), None);
         assert!(adapter.activity.is_busy());
@@ -2854,6 +2861,102 @@ fn a_loop_that_starts_after_the_answered_stop_is_stopped_too() {
         assert_eq!(finished_as(&idle, run), Some(Kind::Cancelled));
         assert!(!adapter.activity.is_busy());
     }
+}
+
+/// Another window can send a message while the first is stopping. The loop
+/// that starts then answers it, so it isn't stopped.
+#[test]
+fn a_message_accepted_after_the_stop_keeps_its_loop() {
+    use crate::notifications::Kind;
+    for (sent_after_stop, accepted_before_stop_is_answered) in
+        [(true, false), (true, true), (false, false)]
+    {
+        let (mut adapter, run, prompt) = managed_test_prompt();
+        adapter
+            .receive(json!({"type":"response","command":"prompt",
+                "id":prompt.writes[0]["id"],"success":true}))
+            .unwrap();
+        let steer = |adapter: &mut Omp| {
+            let sent = adapter
+                .command(Command::Prompt {
+                    text: "Do this instead".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Steer,
+                })
+                .unwrap();
+            assert_eq!(sent.writes[0]["type"], "steer");
+            json!({"type":"response","command":"steer",
+                "id":sent.writes[0]["id"],"success":true})
+        };
+        let early = (!sent_after_stop).then(|| steer(&mut adapter));
+        let interrupt = adapter.command(Command::Interrupt).unwrap();
+        let abort = abort_reply(&interrupt.writes[0]);
+        let accepted = early.unwrap_or_else(|| steer(&mut adapter));
+        let frames = if accepted_before_stop_is_answered {
+            [accepted, abort]
+        } else {
+            [abort, accepted]
+        };
+        let ended = frames
+            .into_iter()
+            .filter_map(|frame| finished_as(&adapter.receive(frame).unwrap(), run))
+            .collect::<Vec<_>>();
+        // The run was stopped, whatever the later message starts.
+        let expected: &[Kind] = if sent_after_stop {
+            &[Kind::Cancelled]
+        } else {
+            &[]
+        };
+        assert_eq!(ended, expected);
+        assert!(adapter.activity.is_busy());
+
+        let started = adapter.receive(json!({"type":"agent_start"})).unwrap();
+        assert_eq!(started.writes.is_empty(), sent_after_stop);
+        assert_eq!(
+            started.events.last(),
+            Some(&Event::Status {
+                busy: true,
+                detail: if sent_after_stop {
+                    "Working"
+                } else {
+                    chat::TURN_STOPPING
+                }
+                .into(),
+            })
+        );
+        assert_eq!(adapter.outcome_deadline(), None);
+    }
+}
+
+/// A reading can say that OMP works though no loop start was seen, and then
+/// no frame says that the work has ended.
+#[test]
+fn a_stopped_prompt_reads_the_state_again_while_omp_works() {
+    use crate::notifications::Kind;
+    let (mut adapter, run, prompt) = managed_test_prompt();
+    adapter
+        .receive(json!({"type":"response","command":"prompt",
+            "id":prompt.writes[0]["id"],"success":true}))
+        .unwrap();
+    let interrupt = adapter.command(Command::Interrupt).unwrap();
+    adapter.receive(abort_reply(&interrupt.writes[0])).unwrap();
+    let probe = adapter.request("get_state");
+    let mut working = state_reply(&probe, "original");
+    working["data"]["isStreaming"] = true.into();
+    adapter.receive(working).unwrap();
+    assert!(adapter.leave_stopped_prompt().is_none());
+
+    let deadline = adapter.outcome_deadline().unwrap();
+    let again = adapter.expire_outcome(deadline).unwrap();
+    assert_eq!(finished_as(&again, run), None);
+    assert!(adapter.activity.is_busy());
+    assert!(adapter.outcome_deadline().unwrap() > deadline);
+    adapter
+        .receive(state_reply(&write(&again, "get_state"), "original"))
+        .unwrap();
+    let released = expire_stop(&mut adapter);
+    assert_eq!(finished_as(&released, run), Some(Kind::Cancelled));
+    assert!(!adapter.activity.is_busy());
 }
 
 /// The prompt's own report settles the Stop at once, without the wait.
