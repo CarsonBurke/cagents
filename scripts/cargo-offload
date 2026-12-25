@@ -117,10 +117,22 @@ SCRIPT_PREFIXES = ("CAGENTS_EVIDENCE_",)
 RUN_MARKER = "cargo-offload-run "
 # How long, in seconds, the build host keeps a checkout's place in line after
 # its waiting build ended, and how long a waiting build's caller may be silent
-# there before it is taken for gone, which it breaks this often.
+# there before it is taken for gone, which it breaks this often. A build that
+# has its slot is not ended for its caller's silence, but after as long its
+# place is free for the checkout's next build.
 PLACE_KEPT = 15 * 60
 CALLER_SILENCE = 180
 CALLER_SIGN = 30
+# What a lease's caller says as it ends the lease itself. One whose input ends
+# without it lost its caller, and keeps the build's place in line.
+LEASE_DONE = b"."
+# The commands that only compile, so that one whose connection was lost can run
+# again without repeating what it did, and how many times it does.
+REPEATABLE = {"build", "check", "clippy", "doc"}
+REPEATS = 3
+# How long, in seconds, a lease may take to end after another step of its build
+# lost the connection they share.
+LEASE_FOLLOWS = 5
 # How much earlier than it came, in seconds, a merge train's build counts as
 # being in line: it tests several finished pull requests at once. A build that
 # has waited longer than this is passed by none.
@@ -934,6 +946,7 @@ timing = types.ModuleType("cargo_lease_timing")
 sys.modules[timing.__name__] = timing
 exec(compile({_timing_source!r}, "cargo_lease_timing.py", "exec"), timing.__dict__)
 BOOTSTRAP_CODE = {BOOTSTRAP_CODE!r}
+LEASE_DONE = {LEASE_DONE!r}
 TIMED_COMMANDS = {TIMED_COMMANDS!r}
 EXPIRED, TRAIN_LEAD, PLACE_KEPT, CALLER_SILENCE = {EXPIRED}, {TRAIN_LEAD}, {PLACE_KEPT}, {CALLER_SILENCE}
 ''' + r'''
@@ -941,10 +954,11 @@ import base64, contextlib, fcntl, glob, hashlib, json, marshal, os, pwd, re, res
 command, base = sys.argv[1], os.path.expanduser(sys.argv[2])
 DIRECTORIES_MARKER = "cargo-offload-directories "
 
-def until_closed(then, silence=lambda: None):
+def until_closed(then, silence=lambda: None, heard=lambda signs: None):
     """Calls `then` once the calling host's side has ended: its connection
     closed, or nothing came through it for `silence()` seconds, if any. A
-    host that lost power or its network closes nothing."""
+    host that lost power or its network closes nothing. What comes through it
+    until then goes to `heard`."""
     def watch():
         incoming = select.poll()
         incoming.register(sys.stdin, select.POLLIN)
@@ -955,8 +969,10 @@ def until_closed(then, silence=lambda: None):
                     if silence() is None:
                         continue
                     break
-                if not os.read(sys.stdin.fileno(), 65536):
+                signs = os.read(sys.stdin.fileno(), 65536)
+                if not signs:
                     break
+                heard(signs)
         except OSError:
             pass
         then()
@@ -1248,6 +1264,12 @@ class Place:
     earliest is next. The file of a build whose caller ended stays, unlocked,
     for the checkout's next build within PLACE_KEPT to take over.
 
+    A build that got its slot is out of the line, but its place is held for as
+    long, in case its caller is lost: in a `held-` file, whose time is when the
+    caller was last heard. Its lease may be the last to learn of the loss, so
+    the next build takes the place over once that is CALLER_SILENCE ago, or at
+    once if it names the place as its caller's own.
+
     A file is complete once it appears, and its name is never used again, so
     who waits for a locked one waits for that very build. That is always an
     earlier one: no two wait for each other. One that gets in line `lead`
@@ -1259,7 +1281,7 @@ class Place:
         self.checkout = checkout and hashlib.sha256(checkout.encode()).hexdigest()[:24]
         self.lead = lead
         self.since = self.path = self.file = None
-        self.returned = False
+        self.held = self.returned = False
 
     @contextlib.contextmanager
     def changing(self):
@@ -1268,29 +1290,34 @@ class Place:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
-    def write(self):
+    def write(self, held=""):
         """The place's file, locked until it is closed."""
         new = os.path.join(self.directory, ".new")
         file = open(new, "w")
         fcntl.flock(file, fcntl.LOCK_EX)
         file.write(f"{self.since}\n")
         file.flush()
-        self.path = os.path.join(self.directory, f"{self.checkout or 'none'}-{os.urandom(8).hex()}")
+        self.path = os.path.join(self.directory, f"{held}{self.checkout or 'none'}-{os.urandom(8).hex()}")
         os.replace(new, self.path)
         return file
 
-    def enter(self):
+    def enter(self, lost=None):
         """Gets in line: where it was before, or at the earliest place its
-        checkout left, or at the end."""
+        checkout left, or at the end. `lost` is since when the place is that
+        this build's caller had when it lost its connection, if it did."""
         with self.changing():
             left = []
             for path, since, waiting in self.places():
                 if waiting:
                     continue
                 with contextlib.suppress(FileNotFoundError):
-                    if since is None or time.time() - os.stat(path).st_mtime > PLACE_KEPT:
+                    age = time.time() - os.stat(path).st_mtime
+                    name = os.path.basename(path)
+                    if since is None or age > PLACE_KEPT:
                         os.unlink(path)
-                    elif self.checkout and os.path.basename(path).startswith(f"{self.checkout}-"):
+                    elif name.startswith("held-") and age <= CALLER_SILENCE and since != lost:
+                        continue
+                    elif self.checkout and name.removeprefix("held-").startswith(f"{self.checkout}-"):
                         left.append((since, path))
             if self.since is None:
                 self.since = time.time_ns() - self.lead * 10**9
@@ -1304,10 +1331,27 @@ class Place:
     def step_out(self):
         """Lets the others pass, for a slot or for a wait outside the line."""
         file, self.file = self.file, None
-        if file is not None:
+        self.held = False
+        if self.path is not None:
             with contextlib.suppress(OSError):
                 os.unlink(self.path)
+        if file is not None:
             file.close()
+
+    def hold(self):
+        """Lets the others pass, for a slot, and holds the place in case the
+        caller is lost."""
+        self.step_out()
+        if self.checkout and self.since is not None:
+            with contextlib.suppress(OSError), self.changing():
+                self.write("held-").close()
+                self.held = True
+
+    def heard(self):
+        """The caller of a build that holds its place is still there."""
+        if self.held:
+            with contextlib.suppress(OSError):
+                os.utime(self.path)
 
     def leave(self):
         """Lets the others pass, and leaves the place to the checkout's next
@@ -1320,6 +1364,12 @@ class Place:
             if file is not None:
                 os.utime(self.path)
                 file.close()
+            elif self.held:
+                # The checkout's next build may have taken it over already.
+                with contextlib.suppress(FileNotFoundError):
+                    os.utime(self.path)
+                    os.rename(self.path, os.path.join(
+                        self.directory, os.path.basename(self.path).removeprefix("held-")))
             elif self.since is not None:
                 self.write().close()
 
@@ -2310,6 +2360,14 @@ if command == "lease":
     place = Place(base, sys.argv[12] if len(sys.argv) > 12 else "", TRAIN_LEAD if train else 0)
     # How long it may have the slot, however its caller does.
     limit = float(sys.argv[13]) if len(sys.argv) > 13 else None
+    # Whose slot its caller lost, as since when that build was in line.
+    lost = int(sys.argv[16]) if len(sys.argv) > 16 and sys.argv[16] else None
+    # Whether the caller said that it needs the lease no more.
+    done = False
+    def heard(signs):
+        global done
+        done = done or LEASE_DONE in signs
+        place.heard()
     proof_gate = threading.Lock()
     lease_proof = None
     # When and how the slot was leased, for the record of how long it was held.
@@ -2323,6 +2381,15 @@ if command == "lease":
         proof_gate.acquire()
         if lease_proof is not None:
             lease_proof.close()
+        if leases:
+            # At once, though the slot is free only once the command ended.
+            try:
+                if done or status:
+                    place.step_out()
+                else:
+                    place.leave()
+            except Exception:
+                pass  # A place is no reason to keep the slot.
         # The next build in this slot starts only once this one's command
         # has ended, however this host's side of it was stopped.
         if leases:
@@ -2371,7 +2438,7 @@ if command == "lease":
                 # Nor is a place a reason to stay.
                 pass
         os._exit(status)
-    until_closed(release, lambda: None if leases else CALLER_SILENCE)
+    until_closed(release, lambda: None if leases else CALLER_SILENCE, heard)
     # Waiters line up on a queue lock, and the one at its head takes the
     # first slot that frees.
     # Tests cannot run faithfully under a stray Git marker; the caller learns
@@ -2388,7 +2455,7 @@ if command == "lease":
                 say("wait line", ahead)
                 announced = True
         try:
-            place.enter()
+            place.enter(lost)
             place.wait(told)
         except OSError:
             # The lock below is a line of its own, in the order of arrival.
@@ -2599,7 +2666,7 @@ if command == "lease":
         json.dump({"build": build, "key": key, "own": own, "kind": kind}, file)
     os.replace(os.path.join(slot, "claim.new"), os.path.join(slot, "claim"))
     queue.close()
-    place.step_out()
+    place.hold()
     # A previous build's command or transfer may outlive its lease's
     # connection; nothing in the slot changes until it has ended.
     with open(os.path.join(slot, "running"), "a") as running:
@@ -2681,6 +2748,7 @@ if command == "lease":
         say("wait")
         shutil.rmtree(os.path.join(slot, "src", "target"), ignore_errors=True)
         if free() < floor:
+            place.step_out()
             say("refuse", free() // 2**30, sys.argv[5])
             sys.exit(0)
     # Gates from before copies were compared by content keep each file's
@@ -2748,7 +2816,7 @@ if command == "lease":
         lease_proof.flush()
         os.replace(proof_path + ".new", proof_path)
     say("slot", json.dumps({"index": index, "path": os.path.realpath(slot), "generation": generation,
-                            "distance": near}))
+                            "distance": near, "since": place.since}))
     while True:
         time.sleep(3600)
 
@@ -3182,11 +3250,6 @@ def remote_command(arguments):
     return ["python3", "-c", BOOTSTRAP, encoded]
 
 
-def remote_payload(encoded):
-    """The agent and arguments `remote_command` encoded as `encoded`."""
-    return json.loads(zlib.decompress(base64.b64decode(encoded)))
-
-
 BOOTSTRAP = f"'{BOOTSTRAP_CODE}'"
 
 
@@ -3298,6 +3361,41 @@ def install(staged, path, expected):
             os.unlink(temporary)
 
 
+# In a linked worktree's Git directory: the executables brought back into its
+# target, by path there, each with its file_state. scripts/prune-build-dirs
+# --offloaded removes these, and nothing else, a week after the last came.
+OFFLOADED = "cagents-offloaded.json"
+
+
+def list_offloaded(git_directory, target, names):
+    """Adds the executables `names`, just brought back into `target`, to the
+    worktree's list, whose own time then says when it last took any, also when
+    all of them were here already."""
+    path = os.path.join(git_directory, OFFLOADED)
+    temporary = f"{path}.{os.getpid()}.{os.urandom(4).hex()}"
+    # Another command of this checkout may be adding its own.
+    adding = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        fcntl.flock(adding, fcntl.LOCK_EX)
+        try:
+            with open(path) as file:
+                listed = json.load(file)
+        except (OSError, ValueError):
+            listed = {}
+        listed = listed if isinstance(listed, dict) else {}
+        for name in names:
+            state = file_state(os.path.join(target, name))
+            if state is not None:
+                listed[name] = state
+        with open(temporary, "x") as file:
+            json.dump(listed, file)
+        os.replace(temporary, path)
+    finally:
+        os.close(adding)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+
+
 RSYNC_SERVER = "import fcntl, os, sys\n" + LEASE_PROOF + """
 require_generation(sys.argv[1], sys.argv[2], sys.argv[3] or None)
 if sys.argv[4] == "upload" and sources_sealed(sys.argv[1], sys.argv[2], sys.argv[3]):
@@ -3349,6 +3447,13 @@ class Offload:
         self.command = None
         self.lease = None
         self.slot_generation = None
+        # Since when the build that has the slot was in line, by which a try
+        # after a lost connection gets its place again.
+        self.since = None
+        # Whether the build ended because its connection was lost.
+        self.lost = False
+        # Whether any of the command's own output went to the caller.
+        self.passed_on = False
         self.held_operation = None
         self.local_sync_fd = None
         self.held_builds_fd = None
@@ -3359,6 +3464,9 @@ class Offload:
         self.git_directory = None
         # The Git directory it shares with the repository's other checkouts.
         self.common_directory = None
+        # Held, shared, on a linked worktree's Git directory from the start of
+        # its build until this process ends: see lock_worktree.
+        self.worktree_lock = None
         # The checkout's sources' groups the lease is given; see source_tree.
         self.tree = None
 
@@ -3382,7 +3490,11 @@ class Offload:
                 pass
         return self.connection(master=arguments[0] == "lease") + [self.host] + remote_command(arguments)
 
-    def spawn(self, command, *, timeout, remote_long=False, local_sync_fd=None, **options):
+    def limit_reached(self, what, included=""):
+        return (f"{what} after {self.command_timeout} seconds{included}; "
+                "CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS sets the limit")
+
+    def spawn(self, command, *, timeout, timeout_message=None, remote_long=False, local_sync_fd=None, **options):
         # Own the whole transport tree, including ProxyCommand, even if ssh
         # exits first or this client is killed before it can cancel the child.
         supervisor = Path(__file__).resolve().with_name("cargo-gate-command.py")
@@ -3390,6 +3502,8 @@ class Offload:
                    "--parent", str(os.getpid())]
         if timeout is not None:
             wrapper += ["--timeout", str(timeout)]
+        if timeout_message is not None:
+            wrapper += ["--timeout-message", timeout_message]
         if not (self.loopback and remote_long):
             wrapper.append("--drain-on-exit")
         descriptors = tuple(fd for fd in (local_sync_fd, self.held_builds_fd) if fd is not None)
@@ -3456,7 +3570,10 @@ class Offload:
         again = bool(self.cancelled)
         self.mark_cancelled(number)
         for child in self.children:
-            if child.poll() is not None or (child is self.lease and self.command is not None):
+            if child.poll() is not None or (child is self.lease and self.slot_generation is not None):
+                if child is self.lease:
+                    # Now, as the gate may not wait until the command ended there.
+                    self.finish_lease()
                 continue
             if child is self.command and not again:
                 try:
@@ -3516,9 +3633,6 @@ class Offload:
         except offload_client.LocalSyncError as error:
             say(str(error))
             return 2
-        except LeaseLost:
-            say(f"lost the build slot lease on {self.host}")
-            return EXPIRED if self.lease.returncode == EXPIRED else 255
         finally:
             for number, handler in previous.items():
                 signal.signal(number, handler)
@@ -3569,6 +3683,26 @@ class Offload:
             return self.refuse(str(refusal))
         if status is not None:
             return status
+        for repeat in range(REPEATS + 1):
+            status = self.build_leased(base, top, workspace, cwd, metadata)
+            if repeat == REPEATS or not self.repeatable():
+                return status
+            say(f"this only compiles, so it runs again, from its place in line "
+                f"(try {repeat + 1} of {REPEATS})")
+
+    def repeatable(self):
+        """Whether the command lost its connection and can run again: it only
+        compiles, its caller has read none of its output, which another run
+        would give again, and it may still wait for a slot."""
+        left = remaining(admission_deadline(self.environment))
+        return (self.lost and not self.cancelled and self.plan.subcommand in REPEATABLE and not self.plan.fixes
+                and not self.passed_on and (left is None or left > 0))
+
+    def build_leased(self, base, top, workspace, cwd, metadata):
+        """Builds in a slot of its own, and tells in `lost` whether its
+        connection was lost."""
+        self.command = self.slot_generation = None
+        self.lost = False
         self.share_connection()
         try:
             status, slot = self.lease_slot(base, top)
@@ -3576,13 +3710,26 @@ class Offload:
                 return status
             trace("leased a slot")
             try:
-                return self.build(slot, top, workspace, cwd, metadata)
+                status = self.build(slot, top, workspace, cwd, metadata)
+                if status == 255:
+                    # ssh's status for a lost connection and for a command a
+                    # signal killed there, such as for its memory. Only the
+                    # first ends the lease too, which shares the connection.
+                    # Where they could not share one, a lease that ends later
+                    # than this is taken for the second, and nothing repeats.
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        self.lease.wait(timeout=LEASE_FOLLOWS)
+                    self.check_lease()
+            except LeaseLost:
+                self.lost = self.lease.returncode != EXPIRED
+                say(f"lost the build slot lease on {self.host}" if self.lost
+                    else self.limit_reached(f"the build slot lease on {self.host} ended"))
+                status = 255 if self.lost else EXPIRED
             except Refusal as refusal:
-                if self.cancelled:
-                    return 128 + self.cancelled
-                return self.refuse(str(refusal))
+                status = 128 + self.cancelled if self.cancelled else self.refuse(str(refusal))
             finally:
                 self.end_lease()
+            return status
         finally:
             self.close_connection()
 
@@ -3591,7 +3738,18 @@ class Offload:
         with contextlib.suppress(OSError):
             self.lease.stdin.close()
 
+    def finish_lease(self):
+        """Tells the build host that the build needs its place in line no
+        more. After a lost connection this doesn't arrive, and the place is
+        kept."""
+        if self.lease is not None:
+            # Not through the file, which `show_signs` may be writing to.
+            with contextlib.suppress(OSError, ValueError):
+                os.write(self.lease.stdin.fileno(), LEASE_DONE)
+
     def end_lease(self):
+        if not self.lost:
+            self.finish_lease()
         self.close_lease_input()
         try:
             self.lease.wait(timeout=10)
@@ -3817,7 +3975,7 @@ class Offload:
                         profile_config(user_cargo_config(self.environment)),
                         self.build_identity(directory), self.incremental, self.lease_kind(),
                         self.compile_identity(directory), self.source_tree(top), self.place(top),
-                        self.command_timeout, "train" if self.in_train(top) else "", self.workspaces),
+                        self.command_timeout, "train" if self.in_train(top) else "", self.workspaces, self.since or ""),
             timeout=None, remote_long=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
@@ -3881,6 +4039,7 @@ class Offload:
         if words[:1] == ["slot"]:
             details = json.loads(line.removeprefix("slot "))
             self.slot_generation = details["generation"]
+            self.since = details["since"]
             trace(f"leased slot {details['index']} at distance {details.get('distance')}")
             return "slot", details["path"]
         if words[:1] == ["refuse"]:
@@ -3952,7 +4111,9 @@ class Offload:
                 say("build admission timed out before starting Cargo")
                 return None, EXPIRED
             child = self.spawn(self.remote("run-client", slot, directory, "cargo", *arguments),
-                               timeout=self.command_timeout, remote_long=True,
+                               timeout=self.command_timeout, timeout_message=self.limit_reached(
+                                   f"stopped the command on {self.host}", ", its wait for memory there included"),
+                               remote_long=True,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             deadline = time.monotonic() + self.transfer_timeout
             if admission is not None:
@@ -4018,7 +4179,50 @@ class Offload:
                 break
         return not payload
 
+    def lock_worktree(self):
+        """Keeps scripts/prune-build-dirs --offloaded out of a linked worktree
+        until this process ends. A main checkout has no list to prune by."""
+        # A build repeated after a lost connection holds it already.
+        if (self.worktree_lock is not None or self.git_directory is None or
+                os.path.dirname(self.git_directory) != os.path.join(self.common_directory, "worktrees")):
+            return
+        try:
+            descriptor = os.open(self.git_directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError:
+            return
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_SH)
+        except OSError:
+            os.close(descriptor)
+            return
+        self.worktree_lock = descriptor
+
+    def prune_offloaded(self):
+        """Every few hours, starts removing the executables that builds
+        brought back into this repository's worktrees over a week ago and
+        no process uses. It outlives this command, whose result it can't change."""
+        pruner = Path(__file__).resolve().with_name("prune-build-dirs")
+        hours = self.environment.get("CAGENTS_BUILD_PRUNE_INTERVAL_HOURS", "")
+        hours = int(hours) if hours.isascii() and hours.isdecimal() else 6
+        if not hours or self.common_directory is None or not pruner.is_file():
+            return
+        state = Path(self.common_directory, "cagents-offloaded")
+        started = state / "started"
+        with contextlib.suppress(OSError):
+            state.mkdir(exist_ok=True)
+            with contextlib.suppress(FileNotFoundError):
+                if time.time() - started.stat().st_mtime < hours * 3600:
+                    return
+            started.touch()
+            idle = ["ionice", "-c3"] if shutil.which("ionice") else []
+            # It is no child of the program `cargo run` turns this process into.
+            subprocess.run(["setsid", "--fork", "nice", "-n19", *idle, sys.executable, "-I", str(pruner), "--apply",
+                            "--offloaded", self.common_directory, "--lock", str(state / "lock"),
+                            "--managed-log", str(state / "removed.tsv")],
+                           cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def build(self, slot, top, workspace, cwd, metadata):
+        self.lock_worktree()
         plan = self.plan
         source = f"{slot}/src"
         configured = CargoDirectories.from_metadata(metadata)
@@ -4144,10 +4348,12 @@ class Offload:
                             line = (json.dumps(rewrite(message, mappings)) + "\n").encode()
                         else:
                             continue
+                self.passed_on = True
                 sys.stdout.buffer.write(line)
                 sys.stdout.buffer.flush()
         else:
             while block := command.stdout.read1(65536):
+                self.passed_on = True
                 sys.stdout.buffer.write(block)
                 sys.stdout.buffer.flush()
         status = command.wait()
@@ -4158,7 +4364,8 @@ class Offload:
             return 128 + self.cancelled
         if status in (255, EXPIRED):
             if status == 255:
-                say(f"lost the connection to {self.host}")
+                say(f"the command on {self.host} gave no status: its connection was lost, "
+                    "or it was killed there")
             return status
 
         back = self.local(self.take_results, slot, source, top, sent, shell, status,
@@ -4168,6 +4375,8 @@ class Offload:
             return 128 + self.cancelled
         if back:
             return back
+        if plan.executables:
+            self.prune_offloaded()
         if plan.flag("--open"):
             return self.open_documentation(messages, mappings)
         if plan.subcommand == "run":
@@ -4328,6 +4537,10 @@ class Offload:
             for root, made in artifacts(messages, [remote_target, remote_build]).items():
                 os.makedirs(here[root], exist_ok=True)
                 back = back or self.fetch(slot, f"{root}/", here[root] + "/", shell, files=made)
+                if not (back or self.cancelled) and self.worktree_lock is not None and here[root] == os.path.join(top, "target"):
+                    # Unlisted, they only stay for good.
+                    with contextlib.suppress(OSError):
+                        list_offloaded(self.git_directory, here[root], made)
         for option in ("--artifact-dir", "--out-dir"):
             if option in directories:
                 remote, local = directories[option]
@@ -4572,6 +4785,7 @@ class Hold(Offload):
         if self.command is not None and self.command.poll() is None:
             # The command ends its builds, which end before the lease does.
             self.mark_cancelled(number)
+            self.finish_lease()
             try:
                 self.command.send_signal(number)
             except ProcessLookupError:
