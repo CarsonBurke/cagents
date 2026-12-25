@@ -1023,9 +1023,6 @@ enum Pending {
         /// Only the reply's turn ID may promote one of these bounded frames.
         early: BTreeMap<String, EarlyNotification>,
         terminal_ids_overflowed: bool,
-        /// It carries a message steered into a turn that had ended, whose
-        /// sender waits for Codex's answer as for any steer's.
-        steered: bool,
     },
     /// Acknowledges the asynchronous start and triggers the existing
     /// history/context refresh. The provider reports the turn separately.
@@ -1399,8 +1396,8 @@ struct Codex {
     ready: bool,
     attached: bool,
     direct_input: bool,
-    /// Codex's answer to the courier's last steer, until the actor takes it.
-    courier_steer: Option<Result<(), String>>,
+    /// What became of the courier's last steer, until the actor takes it.
+    courier_steer: Option<Result<(), crate::chat::runtime::Rejection>>,
     /// The turn that last refused a courier's steer, which is not asked
     /// again: Codex refuses a review or compaction turn for as long as it
     /// runs.
@@ -1859,14 +1856,18 @@ fn status_detail(status: &Value) -> String {
 /// Where the person stopped turn `turn`: one marker, whether the turn is
 /// seen ending or read back from history.
 fn stopped_marker(turn: &str) -> Item {
-    crate::chat::stopped_notice(format!("codex-stopped:{turn}"))
+    crate::chat::stopped_notice(stopped_id(turn))
+}
+
+fn stopped_id(turn: &str) -> String {
+    format!("codex-stopped:{turn}")
 }
 
 /// What turn `turn` failed on: one item, whether the turn is seen failing or
 /// read back from history.
 fn failed_marker(turn: &str, text: String) -> Item {
     let mut failure = Item {
-        id: format!("codex-notice:failed:{turn}"),
+        id: failed_id(turn),
         role: Role::System,
         content: ItemContent::Text {
             text,
@@ -1878,6 +1879,10 @@ fn failed_marker(turn: &str, text: String) -> Item {
     };
     chat::failure::mark_provider_error(crate::agent::Provider::Codex, &mut failure);
     failure
+}
+
+fn failed_id(turn: &str) -> String {
+    format!("codex-notice:failed:{turn}")
 }
 
 /// A turn status as a line a reader can act on.

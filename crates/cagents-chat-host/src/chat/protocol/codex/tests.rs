@@ -2838,12 +2838,17 @@ fn a_message_queued_while_codex_is_idle_starts_a_turn_unless_others_wait() {
         .unwrap();
     let behind = adapter.command(queue()).unwrap();
     assert_eq!(behind.writes[0]["method"], "thread/queue/add");
+    assert!(behind.prompt_queued);
     assert!(!adapter.activity.is_busy());
 
     let mut adapter = super::tests::adapter();
     let alone = adapter.command(queue()).unwrap();
     assert_eq!(alone.writes[0]["method"], "turn/start");
-    assert!(alone.prompt_acknowledgement.is_none());
+    assert!(matches!(
+        &alone.prompt_acknowledgement,
+        Some(PromptAcknowledgement::Pending(request)) if *request == alone.writes[0]["id"]
+    ));
+    assert!(!alone.prompt_queued);
     assert!(adapter.activity.is_busy());
 }
 
@@ -2984,6 +2989,40 @@ fn a_message_codex_refuses_after_a_stop_does_not_start_the_queue() {
         queue_turn(&mut adapter, "first", "interrupted");
         let started = queue_started(&mut adapter, &queue);
         assert_eq!(started.is_some(), another);
+    }
+}
+
+/// Codex can refuse what would have started a turn after it closed the
+/// conversation, whose queue is then left alone.
+#[test]
+fn a_message_refused_after_codex_closes_the_conversation_does_not_read_the_queue() {
+    for closed in [false, true] {
+        let mut adapter = adapter();
+        let first = adapter
+            .command(Command::Prompt {
+                text: "first".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            })
+            .unwrap();
+        adapter.command(Command::Interrupt).unwrap();
+        let (request, _) = queue_message(&mut adapter, "since");
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        if closed {
+            adapter
+                .receive(json!({"method":"thread/closed","params":{"threadId":"thread-exact"}}))
+                .unwrap();
+        }
+        let refused = adapter
+            .receive(json!({"id":first.writes[0]["id"],"error":{"code":-32600,"message":"no"}}))
+            .unwrap();
+        assert_eq!(adapter.stopped.is_none(), closed);
+        let read = |write: &Value| {
+            write["method"]
+                .as_str()
+                .is_some_and(|method| method.starts_with("thread/queue/"))
+        };
+        assert!(!closed || !refused.writes.iter().any(read));
     }
 }
 
@@ -3489,6 +3528,18 @@ fn codex_answers_each_steered_and_queued_message_by_its_own_request() {
         ));
         request
     };
+    // One that starts a turn waits for its answer too.
+    let mut idle = self::adapter();
+    let started = send(&mut idle, "first", PromptMode::Send);
+    let step = idle
+        .receive(
+            json!({"id":started,"result":{"turn":{"id":"first","status":"inProgress","items":[]}}}),
+        )
+        .unwrap();
+    assert!(matches!(
+        step.prompt_acknowledgement,
+        Some(PromptAcknowledgement::Settled { request, result: Ok(()) }) if request == started
+    ));
     for mode in [PromptMode::Steer, PromptMode::Queue] {
         let refused = send(&mut adapter, "refused", mode);
         let taken = send(&mut adapter, "taken", mode);
@@ -9940,6 +9991,228 @@ fn paired_fork_rollout_preserves_completed_work_and_the_interrupted_turn() {
     );
 }
 
+/// The items of the page a saved conversation opens on, from a rollout of
+/// `records`.
+fn saved_page(thread: &str, records: &[Value]) -> Vec<Item> {
+    let home = tempfile::tempdir().unwrap();
+    let day = home.path().join("sessions/2026/12/18");
+    std::fs::create_dir_all(&day).unwrap();
+    let rollout: String = std::iter::once(&json!({"type":"session_meta","payload":{"id":thread}}))
+        .chain(records)
+        .map(|record| format!("{record}\n"))
+        .collect();
+    std::fs::write(
+        day.join(format!("rollout-2026-12-18T10-00-00-{thread}.jsonl")),
+        rollout,
+    )
+    .unwrap();
+    let mut recipe = crate::model::LaunchRecipe::shell("/tmp".into()).unwrap();
+    for name in ["HOME", "CODEX_HOME"] {
+        recipe
+            .environment
+            .insert(name.into(), home.path().to_str().unwrap().to_owned());
+    }
+    let launch = Launch {
+        provider: Provider::Codex,
+        recipe,
+        session_id: Some(thread.into()),
+        draft_model: None,
+    };
+    let (_, mut reader) = create_history_for_start(&launch, "Saved").unwrap();
+    reader
+        .initialize()
+        .unwrap()
+        .events
+        .into_iter()
+        .find_map(|event| match event {
+            Event::History { items, .. } => Some(items),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_saved_page_names_its_rows_as_the_live_chat_does() {
+    let event = |payload: Value| json!({"type":"event_msg","payload":payload});
+    let started = |turn: &str| event(json!({"type":"task_started","turn_id":turn}));
+    let ended = |turn: &str| event(json!({"type":"task_complete","turn_id":turn}));
+    let item = |turn: &str, item: Value| {
+        event(json!({"type":"item_completed","thread_id":V2_PARENT,"turn_id":turn,"item":item}))
+    };
+    let response = |payload: Value| json!({"type":"response_item","payload":payload});
+    let said = |role: &str, id: Option<&str>, text: &str| {
+        let kind = if role == "user" {
+            "input_text"
+        } else {
+            "output_text"
+        };
+        response(json!({"type":"message","role":role,"id":id,
+            "content":[{"type":kind,"text":text}]}))
+    };
+    let command = |id: Option<&str>, command: &str| {
+        json!({"type":"CommandExecution","id":id,
+            "command":["/bin/sh","-lc",command],"cwd":"/repo","status":"completed",
+            "exit_code":0,"aggregated_output":"ok"})
+    };
+    let live_command = |id: &str, command: &str| {
+        json!({"type":"commandExecution","id":id,"command":command,"cwd":"/repo",
+            "status":"completed","exitCode":0,"aggregatedOutput":"ok"})
+    };
+
+    // The first turn is one a real app-server reported.
+    let history: Value = serde_json::from_str(MULTI_AGENT_V2_HISTORY).unwrap();
+    let reported = history["turnsList"]["data"][0].clone();
+    let prompt = reported["items"][0]["content"][0]["text"].as_str().unwrap();
+    let id = |index: usize| reported["items"][index]["id"].as_str().unwrap();
+    let mut records = vec![
+        started(V2_TURN),
+        said("user", None, prompt),
+        item(
+            V2_TURN,
+            json!({"type":"UserMessage","id":id(0),
+                "content":[{"type":"text","text":prompt,"text_elements":[]}]}),
+        ),
+        response(
+            json!({"type":"function_call","name":"spawn_agent","call_id":id(1),
+            "arguments":"{\"task_name\":\"single_word\"}"}),
+        ),
+        item(
+            V2_TURN,
+            json!({"type":"SubAgentActivity","id":id(1),"kind":"started",
+                "agent_thread_id":V2_CHILD,"agent_path":"/root/single_word"}),
+        ),
+        item(
+            V2_TURN,
+            json!({"type":"SubAgentActivity","id":id(2),"kind":"completed",
+                "agent_thread_id":V2_CHILD,"agent_path":"/root/single_word"}),
+        ),
+        response(
+            json!({"type":"function_call","name":"wait_agent","call_id":id(3),
+            "arguments":"{}"}),
+        ),
+        item(
+            V2_TURN,
+            json!({"type":"CollabAgentToolCall","id":id(3),"tool":"wait","status":"completed"}),
+        ),
+        item(
+            V2_TURN,
+            json!({"type":"AgentMessage","id":id(4),"content":[{"type":"Text","text":"done"}]}),
+        ),
+        said("assistant", Some(id(4)), "done"),
+        ended(V2_TURN),
+    ];
+
+    // Then a turn steered with the words it began with, one that compacted
+    // and was stopped, and one with records that lack an ID.
+    records.extend([
+        started("steered"),
+        said("user", None, "Go on"),
+        item(
+            "steered",
+            json!({"type":"UserMessage","id":"u1","content":[{"type":"text","text":"Go on"}]}),
+        ),
+        response(
+            json!({"type":"function_call","name":"exec_command","call_id":"call-1",
+            "arguments":"{}"}),
+        ),
+        response(json!({"type":"function_call_output","call_id":"call-1","output":"ok"})),
+        item("steered", command(Some("call-1"), "make")),
+        said("user", None, "Go on"),
+        item(
+            "steered",
+            json!({"type":"UserMessage","id":"u2","content":[{"type":"text","text":"Go on"}]}),
+        ),
+        item(
+            "steered",
+            json!({"type":"FileChange","id":"edit-1","status":"completed",
+                "changes":{"/repo/a.rs":{"type":"update","unified_diff":"-a\n+b"}}}),
+        ),
+        said("assistant", Some("msg-response"), "Built it."),
+        item(
+            "steered",
+            json!({"type":"AgentMessage","id":"msg-item",
+                "content":[{"type":"Text","text":"Built it."}]}),
+        ),
+        ended("steered"),
+        started("compacted"),
+        item(
+            "compacted",
+            json!({"type":"ContextCompaction","id":"compaction"}),
+        ),
+        json!({"type":"compacted","payload":{"message":"","replacement_history":[]}}),
+        item("compacted", command(Some("call-1"), "make test")),
+        event(json!({"type":"turn_aborted","turn_id":"compacted","reason":"interrupted"})),
+        started("unnamed"),
+        said("user", None, "Finish"),
+        item("unnamed", command(None, "make install")),
+        said("assistant", None, "Installed."),
+        ended("unnamed"),
+    ]);
+    let unnamed = records.len() - 4;
+
+    let text = |id: &str, text: &str| {
+        json!({"type":"userMessage","id":id,
+            "content":[{"type":"text","text":text}]})
+    };
+    let mut live = v2_parent();
+    let mut step = Step::default();
+    live.page(
+        // Newest first.
+        &json!({"data":[
+            {"id":"unnamed","status":"completed","items":[
+                text("item-1", "Finish"),
+                live_command("item-2", "make install"),
+                {"type":"agentMessage","id":"item-3","text":"Installed."}]},
+            {"id":"compacted","status":"interrupted","items":[
+                {"type":"contextCompaction","id":"compaction"},
+                live_command("call-1", "make test")]},
+            {"id":"steered","status":"completed","items":[
+                text("u1", "Go on"),
+                live_command("call-1", "make"),
+                text("u2", "Go on"),
+                {"type":"fileChange","id":"edit-1","status":"completed","changes":[
+                    {"path":"/repo/a.rs","kind":{"type":"update"},"diff":"-a\n+b"}]},
+                {"type":"agentMessage","id":"msg-item","text":"Built it."}]},
+            reported,
+        ],"nextCursor":null}),
+        &mut step,
+        false,
+    )
+    .unwrap();
+    let live: Vec<_> = step
+        .events
+        .into_iter()
+        .find_map(|event| match event {
+            Event::LatestHistory { items, .. } => Some(items),
+            _ => None,
+        })
+        .unwrap()
+        .into_iter()
+        .map(|item| item.id)
+        // The rollout reader leaves a subagent's report to its own record.
+        .filter(|id| !id.contains("/subagent-completed-"))
+        .collect();
+    let saved: Vec<_> = saved_page(V2_PARENT, &records)
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+
+    let named = live.len() - 3;
+    assert_eq!(saved[..named], live[..named]);
+    // Codex made up IDs for these, which the rollout doesn't hold. Theirs
+    // still name the turn, and none is another row's.
+    assert_eq!(
+        saved[named..],
+        [
+            format!("unnamed/line-{}/input/0", unnamed + 1),
+            format!("unnamed/line-{}", unnamed + 2),
+            format!("unnamed/line-{}", unnamed + 3),
+        ]
+    );
+    assert_eq!(saved.iter().collect::<HashSet<_>>().len(), saved.len());
+    assert!(saved[named..].iter().all(|id| !live.contains(id)));
+}
+
 #[test]
 fn resumed_step_and_final_history_use_same_turn_scoped_identity() {
     let mut adapter = adapter();
@@ -11415,7 +11688,7 @@ fn a_steer_that_starts_a_turn_is_answered_by_that_start() {
 }
 
 #[test]
-fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwise() {
+fn a_courier_steer_is_delivered_once_codex_records_it_and_refused_quietly_otherwise() {
     let steer = |adapter: &mut Codex| {
         adapter
             .courier_steer(Command::Prompt {
@@ -11441,7 +11714,7 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
         json!({"threadId":"thread-exact","expectedTurnId":"active","clientUserMessageId":client,
             "input":[{"type":"text","text":"from a peer"}]})
     );
-    // Undecided until Codex answers, and one at a time.
+    // Undecided until Codex records it, and one at a time.
     assert!(adapter.courier_steer_pending());
     assert!(!adapter.courier_steers());
     assert_eq!(adapter.take_courier_steer(), None);
@@ -11454,6 +11727,16 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
             .iter()
             .any(|event| matches!(event, Event::Error { .. }))
     );
+    assert!(adapter.courier_steer_pending());
+    assert_eq!(adapter.take_courier_steer(), None);
+    adapter
+        .receive(
+            json!({"method":"item/completed","params":{"threadId":"thread-exact","turnId":"active",
+            "item":{"type":"userMessage","id":"u","clientId":client,
+                "content":[{"type":"text","text":"from a peer"}]}}}),
+        )
+        .unwrap();
+    assert!(!adapter.courier_steer_pending());
     assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
     assert_eq!(adapter.take_courier_steer(), None);
     assert!(adapter.courier_steers());
