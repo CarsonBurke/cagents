@@ -530,7 +530,12 @@ impl State {
                 .label
                 .to_owned()
         });
-        let failure_label = active.as_ref().and_then(|failure| match failure.kind {
+        // The person is asked for something, which a failure doesn't hide,
+        // but for one that their answer can't go anywhere past.
+        let named = active.as_ref().filter(|failure| {
+            self.wait.is_none() || failure.kind == chat::failure::FailureKind::Authentication
+        });
+        let failure_label = named.and_then(|failure| match failure.kind {
             // Said above while it holds; one that has lifted is no failure.
             chat::failure::FailureKind::AccountLimit => None,
             chat::failure::FailureKind::Authentication => Some("Sign-in required"),
