@@ -592,7 +592,25 @@ impl Outgoing {
     /// in the transcript or among those held for later.
     fn reached(&self, snapshot: &Snapshot, items: bool) -> bool {
         (items && self.newer_user_message_in(snapshot))
-            || held_messages(snapshot).any(|id| !self.held.iter().any(|held| held == id))
+            || snapshot
+                .queued_messages
+                .iter()
+                .any(|message| !self.held.contains(&message.id) && self.can_be_held_as(message))
+    }
+
+    /// Whether `message`, held since this one went, can be this one. Codex and
+    /// Oh My Pi don't list a message steered into their turn, so another one
+    /// queued behind it says nothing of it: only a steered one does, or one
+    /// that was put off to a turn of its own and reads the same.
+    fn can_be_held_as(&self, message: &chat::QueuedMessage) -> bool {
+        let text = self.prompt.text().trim();
+        self.mode != PromptMode::Steer
+            || message.delivery != chat::QueueDelivery::NextTurn
+            || text.is_empty()
+            || match message.cut_text() {
+                Some(beginning) => text.starts_with(beginning.trim()),
+                None => message.text.trim() == text,
+            }
     }
 
     /// Whether `snapshot` shows the provider gone, or its turn failed, before
@@ -3466,6 +3484,46 @@ mod tests {
                 let _ = commands.settle(&shown, true);
                 assert!(commands.unconfirmed().is_empty());
             }
+        }
+    }
+
+    /// Another message queued behind a steered one says nothing of whether the
+    /// agent read it: some providers list only what is queued.
+    #[test]
+    fn a_message_queued_behind_a_steered_one_does_not_stand_for_it() {
+        let before = third_turn(&["Fix the tests"]);
+        let long = "Leave the docs alone. ".repeat(1_000);
+        let listed = |text: &str, delivery| chat::QueuedMessage {
+            delivery,
+            ..chat::QueuedMessage::new("held-1".into(), text.into())
+        };
+        let next_turn = chat::QueueDelivery::NextTurn;
+        for (text, message, its_own) in [
+            ("Look here", listed("Then commit", next_turn), false),
+            // Put off to a turn of its own, whole or by its beginning.
+            ("Look here", listed("Look here", next_turn), true),
+            (long.as_str(), listed(&long, next_turn), true),
+            // Listed as steered, however the provider words it.
+            (
+                "Look here",
+                listed("Look here now", chat::QueueDelivery::WithAgent),
+                true,
+            ),
+        ] {
+            let mut commands = steered(text, &before);
+            let mut queued = before.clone();
+            queued.generation += 1;
+            queued.queued_messages = vec![message];
+            let _ = commands.settle(&queued, true);
+            assert_eq!(commands.accepted().count(), usize::from(!its_own));
+
+            let mut exited = queued.clone();
+            exited.generation += 1;
+            exited.busy = false;
+            exited.exited = true;
+            let _ = commands.settle(&exited, true);
+            assert_eq!(commands.accepted().count(), 0);
+            assert_eq!(commands.unconfirmed().len(), usize::from(!its_own));
         }
     }
 
