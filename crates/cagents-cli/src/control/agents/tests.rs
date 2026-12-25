@@ -1644,6 +1644,12 @@ fn prompt_and_message_files_share_bounded_reads_and_keep_path_errors() {
         read_text(None, Some(path.clone()), "prompt", "", 4).unwrap(),
         "éé"
     );
+    let dashed = directory.path().join("dashed.txt");
+    std::fs::write(&dashed, "--not-a-flag\n- item").unwrap();
+    assert_eq!(
+        read_text(None, Some(dashed), "message", "", 64).unwrap(),
+        "--not-a-flag\n- item"
+    );
     let error = read_text(None, Some(path.clone()), "message", "", 3).unwrap_err();
     assert!(error.message.contains("exceeds 3 bytes"));
     assert!(error.message.contains("input.txt"));
@@ -1755,14 +1761,24 @@ fn spawn_needs_only_a_prompt_and_keys_each_attempt() {
         .is_err(),
         "one placement"
     );
+    for refused in [
+        &["spawn", "--provider", "claude", "--fake-flag"][..],
+        &["spawn", "--flag-like", "--wait"],
+        &["spawn", "-z"],
+        &["send", "1a2b", "--bogus-flag"],
+        &["send", "1a2b", "-z"],
+    ] {
+        let error = Cli::try_parse_from(["cagents", "agent"].iter().chain(refused)).unwrap_err();
+        assert_eq!(error.exit_code(), 2, "{refused:?}");
+    }
     let AgentCommand::Spawn { prompt, wait, .. } =
-        parse(&["spawn", "--wait", "- fix the parser\n- add tests"])
+        parse(&["spawn", "--wait", "--", "- fix the parser\n- add tests"])
     else {
         panic!("agent spawn")
     };
     assert_eq!(read(prompt).unwrap(), "- fix the parser\n- add tests");
     assert!(wait.wait);
-    let AgentCommand::Spawn { prompt, wait, .. } = parse(&["spawn", "--flag-like", "--wait"])
+    let AgentCommand::Spawn { prompt, wait, .. } = parse(&["spawn", "--wait", "--", "--flag-like"])
     else {
         panic!("agent spawn")
     };

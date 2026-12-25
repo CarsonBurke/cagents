@@ -701,7 +701,12 @@ mod tests {
 
     #[test]
     fn messages_name_their_recipient_and_wait_within_bounds() {
-        let TopCommand::Send(send) = parse(&["send", "parent", "-q is not a flag"]).unwrap() else {
+        assert!(parse(&["send", "parent", "-q is not a flag"]).is_err());
+        assert!(parse(&["send", "parent", "--wait"]).is_err());
+        assert!(parse(&["ask", "1a2b", "--timeout", "1", "--bogus-flag"]).is_err());
+        assert!(parse(&["reply", "7f3e", "--bogus-flag"]).is_err());
+        let TopCommand::Send(send) = parse(&["send", "parent", "--", "-q is not a flag"]).unwrap()
+        else {
             panic!("send")
         };
         assert_eq!(recipient(send.to), To::Parent);
