@@ -72,8 +72,6 @@ pub(super) struct ExitState {
     pub(super) update_flush_pending: bool,
     pub(super) update_generation: u64,
     pub(super) update_committed: bool,
-    /// This window has refused an update over changes that weren't sent.
-    pub(super) update_refused_for_unsent: bool,
     pub(super) window_close_save: Option<WindowCloseSave>,
     pub(super) window_close_attempt: u64,
     pub(super) verified_exit_snapshot: Option<(u64, Arc<WorkspaceState>)>,

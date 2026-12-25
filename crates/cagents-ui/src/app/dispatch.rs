@@ -1520,8 +1520,7 @@ impl Cagents {
                         let _ = request.response.send(format!("error: {reason}"));
                         return Task::none();
                     }
-                    if let Some(reason) = self.refuse_update_for_unsent_changes() {
-                        let _ = request.response.send(format!("error: {reason}"));
+                    if self.refuse_update_for_unsent_changes(&request.response) {
                         return Task::none();
                     }
                     // The update restarts every window from what is on disk.

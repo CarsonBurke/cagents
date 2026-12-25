@@ -794,6 +794,9 @@ impl UiUpdateGuard {
     /// Once a window refuses, the update ends, but the others are still asked,
     /// so that the person learns every reason at once. None of them is kept
     /// waiting for the next: each is released as soon as it has answered.
+    ///
+    /// No window is asked after `timeout`. One that was asked is heard out,
+    /// because it says only once what an update would lose.
     pub(crate) fn prepare_windows(&mut self, timeout: Duration) -> io::Result<Vec<String>> {
         let deadline = std::time::Instant::now() + timeout;
         let slots = running_window_slots(&self.runtime)?;
@@ -810,12 +813,22 @@ impl UiUpdateGuard {
         }
         let mut refusals = Vec::new();
         for slot in &slots {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                if refusals.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("saving the windows before window {slot} took too long"),
+                    ));
+                }
+                break;
+            }
             self.prepared.push(slot.clone());
             let answer = ask_window(
                 &self.runtime,
                 slot,
                 "update-prepare",
-                deadline.saturating_duration_since(std::time::Instant::now()),
+                left.max(WINDOW_ANSWER_LIMIT + ACTIVATION_IO_TIMEOUT),
             );
             match answer {
                 Ok(Ok(())) if refusals.is_empty() => {}

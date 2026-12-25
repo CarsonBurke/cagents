@@ -18,10 +18,6 @@ const ANSWERED_WITHIN: Duration = Duration::from_secs(2);
 /// How many changes the question names before it only counts them.
 const NAMED: usize = 5;
 
-/// How much of the question an update that is refused passes on: the updater
-/// reads at most 4 KiB.
-const REFUSAL_CHARS: usize = 800;
-
 /// How much of a name the question shows, so that it fits all it names.
 const NAME_CHARS: usize = 80;
 
@@ -29,6 +25,9 @@ const NAME_CHARS: usize = 80;
 /// shows it finds it by this, and can be another build than the one that
 /// refused, so it stays as released.
 pub(in crate::app) const START_UPDATE_AGAIN: &str = "To go ahead anyway, start the update again.";
+
+/// Leads every answer that refuses an update.
+const REFUSED: &str = "error: ";
 
 fn shown_name(name: &str) -> std::borrow::Cow<'_, str> {
     match name.char_indices().nth(NAME_CHARS) {
@@ -52,6 +51,12 @@ pub(super) struct UnsentChange {
     /// The [`Leaving::bit`]s the person chose knowing it goes. One that then
     /// fails to happen settles nothing for another.
     given_up: AtomicU8,
+}
+
+impl UnsentChange {
+    fn give_up(&self, leaving: &Leaving) {
+        self.given_up.fetch_or(leaving.bit(), Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -121,18 +126,22 @@ impl Change {
         }
     }
 
-    /// Names `changes`, and says whether there is only one.
-    fn list<'a>(changes: impl ExactSizeIterator<Item = &'a Self>) -> Option<(String, bool)> {
+    /// Names the first `named` of `changes` and counts the others. Says too
+    /// whether there is only one.
+    fn list<'a>(
+        changes: impl ExactSizeIterator<Item = &'a Self>,
+        named: usize,
+    ) -> Option<(String, bool)> {
         let count = changes.len();
-        let mut named: Vec<_> = changes.take(NAMED).map(Self::describe).collect();
-        if count > NAMED {
-            named.push(format!("{} more", count - NAMED));
+        let mut names: Vec<_> = changes.take(named).map(Self::describe).collect();
+        if count > named {
+            names.push(format!("{} more", count - named));
         }
-        let last = named.pop()?;
-        Some(if named.is_empty() {
+        let last = names.pop()?;
+        Some(if names.is_empty() {
             (last, true)
         } else {
-            (format!("{} and {last}", named.join(", ")), false)
+            (format!("{} and {last}", names.join(", ")), false)
         })
     }
 
@@ -166,15 +175,31 @@ pub(super) struct UnsentChanges {
     /// What the window kept since it was last open, until it has read the
     /// registry.
     kept: UnsentSidebar,
+    /// The projects whose contents the person moved again before that, which
+    /// leaves no place for the kept moves.
+    moved_again: Vec<PathBuf>,
 }
 
 impl UnsentChanges {
     pub(super) fn queued(&mut self, change: &Arc<UnsentChange>) {
         self.queued.retain(|change| change.strong_count() > 0);
         self.queued.push(Arc::downgrade(change));
-        if let Target::Channel(id) = change.change.target() {
-            // This one is sent first, and holds what the kept name replaced.
-            self.kept.names.retain(|name| name.channel != id);
+        // This one is sent before what the window kept, which must not go out
+        // after it.
+        match change.change.target() {
+            // It holds what the kept name replaced.
+            Target::Channel(id) => self.kept.names.retain(|name| name.channel != id),
+            Target::Contents(repository) => {
+                let kept = self.kept.contents.len();
+                self.kept
+                    .contents
+                    .retain(|contents| contents.repository != repository);
+                if self.kept.contents.len() < kept {
+                    self.moved_again.push(repository.to_path_buf());
+                }
+            }
+            // They can't be moved before the registry was read.
+            Target::Projects => {}
         }
     }
 
@@ -427,7 +452,9 @@ impl Cagents {
     /// read and before these are sent is overwritten, as by any change made
     /// here.
     pub(super) fn settle_kept_changes(&mut self) -> Task<Message> {
-        if self.workspace_model_tx.unsent.kept.is_empty() || self.workspace_write_held() {
+        let unsent = &self.workspace_model_tx.unsent;
+        if (unsent.kept.is_empty() && unsent.moved_again.is_empty()) || self.workspace_write_held()
+        {
             return Task::none();
         }
         let UnsentSidebar {
@@ -436,7 +463,13 @@ impl Cagents {
             contents,
         } = std::mem::take(&mut self.workspace_model_tx.unsent.kept);
         let registry = self.workspace_model.identity;
-        let mut replaced = Vec::new();
+        let mut replaced: Vec<_> = std::mem::take(&mut self.workspace_model_tx.unsent.moved_again)
+            .into_iter()
+            .map(|repository| Change::SidebarReordered {
+                project: self.project_name(&repository),
+                repository,
+            })
+            .collect();
         for kept in names {
             let held = self
                 .workspace_model
@@ -508,7 +541,7 @@ impl Cagents {
                 }),
             }
         }
-        if let Some((named, one)) = Change::list(replaced.iter()) {
+        if let Some((named, one)) = Change::list(replaced.iter(), NAMED) {
             let these = if one {
                 "this change wasn't"
             } else {
@@ -517,8 +550,8 @@ impl Cagents {
             self.status = Some(TransientNotice::warning(
                 Raised::Background,
                 format!(
-                    "The sidebar changed while this window was closed, so {these} sent again: \
-                     {named}."
+                    "The sidebar changed since this window was last open, so {these} sent \
+                     again: {named}."
                 ),
             ));
         }
@@ -544,75 +577,91 @@ impl Cagents {
     }
 
     fn unsent_changes_at(&self, leaving: &Leaving, now: Instant) -> Option<String> {
-        let unsent: Vec<_> = self
-            .workspace_model_tx
-            .unsent
-            .lost_by(leaving.bit())
-            .collect();
+        name_lost(&self.changes_lost_at(leaving, now), NAMED, leaving)
+    }
+
+    /// What leaving now loses, oldest first, without what a later change
+    /// replaces. Nothing while the changes are going through.
+    fn changes_lost_at(&self, leaving: &Leaving, now: Instant) -> Vec<Arc<UnsentChange>> {
+        let mut lost: Vec<Arc<UnsentChange>> = Vec::new();
         // They go in order, so one held up holds up those behind it.
-        let held_up = self.daemon_health_ui.health.unavailable()
-            || unsent
-                .iter()
-                .any(|change| now.saturating_duration_since(change.queued) >= ANSWERED_WITHIN);
-        if !held_up {
-            return None;
-        }
-        // It opens again with what it saved, and sends them then.
+        let mut held_up = self.daemon_health_ui.health.unavailable();
+        // It opens again with what it saved, and sends that then.
         let reopens =
             self.window_comes_back || matches!(leaving, Leaving::Update | Leaving::Reopen);
         let keeps = reopens && self.session.is_some();
-        let mut lost: Vec<&Change> = Vec::new();
-        let unkept = unsent
-            .iter()
-            .filter(|unsent| !keeps || unsent.kept.is_none());
-        for UnsentChange { change, .. } in unkept.map(|unsent| &**unsent) {
-            lost.retain(|earlier| !change.replaces(earlier));
-            lost.push(change);
+        for unsent in self.workspace_model_tx.unsent.lost_by(leaving.bit()) {
+            held_up |= now.saturating_duration_since(unsent.queued) >= ANSWERED_WITHIN;
+            if keeps && unsent.kept.is_some() {
+                continue;
+            }
+            lost.retain(|earlier| !unsent.change.replaces(&earlier.change));
+            lost.push(unsent);
         }
-        let (named, one) = Change::list(lost.into_iter())?;
-        let (these, have) = if one {
-            ("This change", "hasn't")
-        } else {
-            ("These changes", "haven't")
-        };
-        let place = crate::device::selected()
-            .map_or("the background service", |device| device.name.as_str());
-        let leave = leaving.verb();
-        Some(format!(
-            "{these} {have} reached {place} and will be lost if you {leave} now: {named}."
-        ))
+        if held_up { lost } else { Vec::new() }
     }
 
     /// The person leaves although it loses these. A change made after this
     /// asks again.
     pub(in crate::app) fn give_up_unsent_changes(&self, leaving: &Leaving) {
         for change in self.workspace_model_tx.unsent.iter() {
-            change.given_up.fetch_or(leaving.bit(), Ordering::Relaxed);
+            change.give_up(leaving);
         }
     }
 
-    /// Why this window refuses an update that would lose changes nobody was
-    /// asked about here: it was started in another window or a terminal, or
-    /// they were made since. It does so once. The person who starts the update
-    /// again has read why, so nothing more is held until all of them are sent.
-    pub(in crate::app) fn refuse_update_for_unsent_changes(&mut self) -> Option<String> {
-        if self.workspace_model_tx.unsent.iter().next().is_none() {
-            self.window_exit.update_refused_for_unsent = false;
-            return None;
+    /// Refuses an update that would lose changes nobody was asked about here,
+    /// and returns whether it did: it was started in another window or a
+    /// terminal, or they were made since. Who starts it again has read which
+    /// changes it loses, so those don't hold it again. That takes an answer
+    /// that names them and that the updater still waits for.
+    pub(in crate::app) fn refuse_update_for_unsent_changes(
+        &self,
+        answer: &std::sync::mpsc::SyncSender<String>,
+    ) -> bool {
+        let lost = self.changes_lost_at(&Leaving::Update, Instant::now());
+        let refusal = |named| {
+            let lost = name_lost(&lost, named, &Leaving::Update)?.replace(['\n', '\r'], " ");
+            Some((named, format!("{REFUSED}{lost} {START_UPDATE_AGAIN}")))
+        };
+        // As many as fit the one line that answers an update.
+        let Some((named, refusal)) = (1..=lost.len())
+            .map_while(refusal)
+            .take_while(|(named, refusal)| {
+                *named == 1 || refusal.len() <= crate::instance::MAX_UPDATE_ANSWER_BYTES
+            })
+            .last()
+        else {
+            return false;
+        };
+        if answer.send(refusal).is_ok() {
+            for change in self.workspace_model_tx.unsent.iter() {
+                if lost[..named].iter().any(|named| {
+                    Arc::ptr_eq(named, &change) || named.change.replaces(&change.change)
+                }) {
+                    change.give_up(&Leaving::Update);
+                }
+            }
         }
-        let lost = self.unsent_changes_lost_by(&Leaving::Update)?;
-        if std::mem::replace(&mut self.window_exit.update_refused_for_unsent, true) {
-            return None;
-        }
-        self.give_up_unsent_changes(&Leaving::Update);
-        // The answer to the update is one short line.
-        let mut lost = lost.replace(['\n', '\r'], " ");
-        if let Some((end, _)) = lost.char_indices().nth(REFUSAL_CHARS) {
-            lost.truncate(end);
-            lost.push('…');
-        }
-        Some(format!("{lost} {START_UPDATE_AGAIN}"))
+        true
     }
+}
+
+/// Says that `leaving` loses these changes, if there are any, and names the
+/// first `named`.
+fn name_lost(lost: &[Arc<UnsentChange>], named: usize, leaving: &Leaving) -> Option<String> {
+    let (names, one) = Change::list(lost.iter().map(|unsent| &unsent.change), named)?;
+    let (these, have) = if one {
+        ("This change", "hasn't")
+    } else {
+        ("These changes", "haven't")
+    };
+    let place = crate::device::selected().map_or("the background service".into(), |device| {
+        shown_name(&device.name)
+    });
+    let leave = leaving.verb();
+    Some(format!(
+        "{these} {have} reached {place} and will be lost if you {leave} now: {names}."
+    ))
 }
 
 #[cfg(test)]
@@ -816,46 +865,92 @@ mod tests {
     }
 
     /// An update started elsewhere reads what this window would lose, and is
-    /// held for it a single time, whatever is changed meanwhile.
+    /// held once for each change.
     #[tokio::test]
-    async fn an_update_started_elsewhere_is_refused_once() {
+    async fn an_update_started_elsewhere_is_refused_once_for_each_change() {
         let (mut app, _window, channel, requests, _directory) = fixture();
         app.daemon_health_ui.health = DAEMON_OUTAGE;
         rename(&mut app, channel, "Lexer");
 
-        let refused = prepare_update(&mut app).unwrap();
-        assert_eq!(
-            refused,
-            "error: This change hasn't reached the background service and will be lost if you \
-             update now: naming a channel “Lexer”. To go ahead anyway, start the update again."
-        );
+        let refused = |name: &str| {
+            Some(format!(
+                "error: This change hasn't reached the background service and will be lost if \
+                 you update now: naming a channel “{name}”. To go ahead anyway, start the \
+                 update again."
+            ))
+        };
+        assert_eq!(prepare_update(&mut app), refused("Lexer"));
         assert!(!app.window_exit.update_prepared);
         assert!(app.dialogs.transient_work_close.is_none());
 
+        // One made since is news, and named by itself.
         rename(&mut app, ChannelId::new(), "Later");
+        assert_eq!(prepare_update(&mut app), refused("Later"));
         assert_eq!(prepare_update(&mut app), None);
         assert!(app.window_exit.update_prepared);
         app.window_exit.cancel_update_prepare();
 
-        // Once they were all sent, new ones are news again.
+        // So is one made in a later outage, after all of those were sent.
         while requests.try_recv_request().is_ok() {}
-        assert_eq!(app.refuse_update_for_unsent_changes(), None);
         rename(&mut app, channel, "Tokens");
-        assert!(app.refuse_update_for_unsent_changes().is_some());
+        assert_eq!(prepare_update(&mut app), refused("Tokens"));
+        assert_eq!(prepare_update(&mut app), None);
+        assert!(app.window_exit.update_prepared);
     }
 
+    /// The updater went before this window could answer, so nobody has read
+    /// what the update loses.
     #[test]
-    fn a_refused_update_answers_in_one_short_line() {
+    fn a_refusal_nobody_waited_for_gives_nothing_up() {
+        let (mut app, _window, channel, _requests, _directory) = fixture();
+        app.daemon_health_ui.health = DAEMON_OUTAGE;
+        rename(&mut app, channel, "Lexer");
+
+        let (late, gone) = std::sync::mpsc::sync_channel(1);
+        drop(gone);
+        assert!(app.refuse_update_for_unsent_changes(&late));
+        assert!(prepare_update(&mut app).unwrap().contains("“Lexer”"));
+    }
+
+    /// A refusal is one line the updater can read, and names more than the
+    /// question does. What doesn't fit holds the next start.
+    #[tokio::test]
+    async fn a_refused_update_names_every_change_before_it_goes_ahead() {
         let (mut app, _window, _channel, _requests, _directory) = fixture();
         app.daemon_health_ui.health = DAEMON_OUTAGE;
-        for _ in 0..NAMED {
-            rename(&mut app, ChannelId::new(), &"长\n".repeat(400));
+        for _ in 0..NAMED + 2 {
+            rename(&mut app, ChannelId::new(), "short");
         }
-        let refused = app.refuse_update_for_unsent_changes().unwrap();
-        assert!(refused.len() < 4096 && !refused.contains('\n'));
-        assert!(refused.ends_with(START_UPDATE_AGAIN));
-        assert_eq!(refused.matches("naming a channel").count(), NAMED);
-        assert!(!refused.contains("……"), "{refused}");
+        let refused = prepare_update(&mut app).unwrap();
+        assert_eq!(refused.matches("“short”").count(), NAMED + 2);
+        assert!(!refused.contains(" more"), "{refused}");
+
+        const LONG: usize = 40;
+        for name in 0..LONG {
+            rename(
+                &mut app,
+                ChannelId::new(),
+                &format!("{name:02}{}", "长\n".repeat(400)),
+            );
+        }
+        let mut names = Vec::new();
+        while let Some(refused) = prepare_update(&mut app) {
+            assert!(refused.len() <= crate::instance::MAX_UPDATE_ANSWER_BYTES);
+            assert!(!refused.contains('\n'));
+            assert!(refused.ends_with(START_UPDATE_AGAIN));
+            let named: Vec<_> = refused
+                .split("naming a channel “")
+                .skip(1)
+                .map(|name| name[..2].to_owned())
+                .collect();
+            assert!(named.len() > NAMED, "{refused}");
+            let left = LONG - names.len() - named.len();
+            assert_eq!(refused.contains(&format!(" and {left} more.")), left > 0);
+            names.extend(named);
+        }
+        let every: Vec<_> = (0..LONG).map(|name| format!("{name:02}")).collect();
+        assert_eq!(names, every);
+        assert!(app.window_exit.update_prepared);
     }
 
     /// As [`fixture`], in a window that has read registry 1.
@@ -986,8 +1081,8 @@ mod tests {
             assert_eq!(
                 said.as_deref(),
                 Some(
-                    "The sidebar changed while this window was closed, so this change wasn't \
-                     sent again: naming a channel “Tokens”."
+                    "The sidebar changed since this window was last open, so this change \
+                     wasn't sent again: naming a channel “Tokens”."
                 )
             );
             assert!(!app.keeps_channel_name(channel));
@@ -1042,6 +1137,41 @@ mod tests {
             1,
             "the older one isn't sent after it"
         );
+    }
+
+    /// The contents of a project can be moved before the first read too, and
+    /// the kept moves can't be told apart from those afterwards.
+    #[test]
+    fn contents_moved_before_the_first_read_replace_the_kept_moves() {
+        let reset = || ModelEdit::ResetNavigation {
+            repository: "/repo/project".into(),
+        };
+        let (mut app, _channel, _requests, _directory) = connected();
+        assert!(app.publish_model_edit(reset()));
+        let saved = app.unsent_sidebar();
+        assert_eq!(saved.contents.len(), 1);
+
+        let (mut app, _channel, requests, _directory) = connected();
+        app.workspace_model.identity = NO_REGISTRY;
+        app.workspace_model_tx.restore_unsent(saved);
+        assert!(app.publish_model_edit(reset()));
+        assert!(app.unsent_sidebar().is_empty());
+        app.workspace_model.identity = uuid::Uuid::from_u128(1);
+        drop(app.settle_kept_changes());
+        assert_eq!(
+            sent(&requests).len(),
+            1,
+            "the older ones aren't sent after it"
+        );
+        assert!(
+            app.status
+                .take()
+                .unwrap()
+                .message
+                .ends_with("wasn't sent again: reordering the contents of “project”.")
+        );
+        drop(app.settle_kept_changes());
+        assert!(app.status.is_none(), "said once");
     }
 
     #[test]

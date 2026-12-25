@@ -94,20 +94,29 @@ impl<T: Clone + Eq + Hash> UnsentOrder<T> {
     /// The moves the registry has yet to make, given the order it holds now.
     /// `None` when that is none this window left it in: someone else has
     /// arranged the list since.
+    ///
+    /// Where it can be any of several, it counts as the earliest: making moves
+    /// again ends in the same order, and leaving one out loses it.
     fn left(
         &self,
         held: &[T],
         apply: impl Fn(&mut Vec<T>, &UnsentMove<T>),
     ) -> Option<&[UnsentMove<T>]> {
-        let mut order = self.seen.clone();
-        let mut left = same_order(&order, held).then_some(&self.moves[..]);
-        for (index, step) in self.moves.iter().enumerate() {
+        let mut orders = vec![self.seen.clone()];
+        for step in &self.moves {
+            let mut order = orders.last().cloned().unwrap_or_default();
             apply(&mut order, step);
-            if same_order(&order, held) {
-                left = Some(&self.moves[index + 1..]);
-            }
+            orders.push(order);
         }
-        left
+        let arrived = orders.iter().enumerate().position(|(index, order)| {
+            // An item that only a later move brings in is not there yet.
+            let early = |item: &T| {
+                !order.contains(item)
+                    && orders[index + 1..].iter().any(|later| later.contains(item))
+            };
+            same_order(order, held) && !held.iter().any(early)
+        })?;
+        Some(&self.moves[arrived..])
     }
 }
 
@@ -200,6 +209,61 @@ mod tests {
         // A project opened or closed since is no arrangement.
         assert_eq!(left(&["a", "new", "b", "c"]), Some(2));
         assert_eq!(left(&["c", "b", "new"]), Some(1));
+    }
+
+    /// A move also brings in the projects the order didn't hold yet.
+    #[test]
+    fn a_move_of_something_new_is_not_taken_for_arrived() {
+        let kept = UnsentOrder {
+            registry: Uuid::from_u128(1),
+            seen: paths(&["a", "b"]),
+            moves: vec![step("c", Some("a"), &["a", "b", "c"])],
+        };
+        let left = |held: &[&str]| kept.projects_left(&paths(held)).map(<[_]>::len);
+        assert_eq!(left(&["a", "b"]), Some(1));
+        assert_eq!(left(&["c", "a", "b"]), Some(0));
+        assert_eq!(
+            left(&["a", "b", "c"]),
+            None,
+            "put elsewhere by someone else"
+        );
+    }
+
+    #[test]
+    fn a_new_channel_moved_in_a_project_is_not_taken_for_arrived() {
+        let [a, b, c] = [(); 3].map(|()| NavigationItem::Channel(ChannelId::new()));
+        let kept = UnsentOrder {
+            registry: Uuid::from_u128(1),
+            seen: vec![a.clone(), b.clone()],
+            moves: vec![UnsentMove {
+                source: Some(c.clone()),
+                before: None,
+                fallback: vec![c.clone(), a.clone(), b.clone()],
+            }],
+        };
+        let left = |held: [&NavigationItem; 3]| {
+            kept.contents_left(&held.map(Clone::clone)).map(<[_]>::len)
+        };
+        assert_eq!(
+            kept.contents_left(&[a.clone(), b.clone()]).map(<[_]>::len),
+            Some(1)
+        );
+        assert_eq!(left([&a, &b, &c]), Some(0));
+        assert_eq!(left([&c, &a, &b]), None);
+    }
+
+    /// Moving something there and back leaves the order it started in, which
+    /// says nothing of whether the moves arrived.
+    #[test]
+    fn an_order_moved_back_counts_as_not_moved_yet() {
+        let kept = UnsentOrder {
+            registry: Uuid::from_u128(1),
+            seen: paths(&["a", "b"]),
+            moves: vec![step("b", Some("a"), &[]), step("a", Some("b"), &[])],
+        };
+        let left = |held: &[&str]| kept.projects_left(&paths(held)).map(<[_]>::len);
+        assert_eq!(left(&["a", "b"]), Some(2));
+        assert_eq!(left(&["b", "a"]), Some(1));
     }
 
     #[test]

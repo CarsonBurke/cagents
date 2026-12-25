@@ -440,8 +440,9 @@ fn may_hold_unsent_text(path: &Path, drafts: bool) -> bool {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if outside_chats.iter().any(|value| {
             !serde_json::from_str::<crate::model::UnsentText>(value).is_ok_and(|mut unsent| {
-                // Nothing opens the window again to send these, which it
-                // asked about before it closed.
+                // Nothing opens the window again to send these. It asked
+                // about them before it closed, unless it crashed, and then
+                // they go with it.
                 unsent.sidebar = Default::default();
                 unsent.is_empty()
             })
