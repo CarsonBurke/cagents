@@ -247,7 +247,8 @@ fn a_copy_already_shown_is_named_before_another_takes_its_place() {
             at: at(HERE, "/home/user/other"),
             name: "other".into(),
         },
-        place: "here".into(),
+        place: Some("here".into()),
+        listed: vec![PATH.into()],
     };
     let failure = save(&path, &elsewhere).unwrap_err();
     assert_eq!(
