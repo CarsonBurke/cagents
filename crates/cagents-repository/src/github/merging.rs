@@ -8,7 +8,7 @@
 //! that does is not in any other program.
 
 use super::*;
-use crate::work::{CheckState, Read};
+use crate::work::{CheckOutcome, CheckState, Read};
 
 #[cfg(feature = "host")]
 mod acting;
@@ -306,7 +306,8 @@ impl Standing {
         let may_start = lists_none && crate::work::checks_may_start(updated, now_unix_ms);
         if may_start {
             against.push(Against::ChecksMayStart);
-        } else if checks.is_empty() && status == "UNSTABLE" {
+        } else if checks.is_empty() && status == "UNSTABLE" && !passed_when_run_again(pull_request)
+        {
             against.push(Against::Checks);
         }
         against.extend(checks);
@@ -397,10 +398,20 @@ fn unpassed(pull_request: &serde_json::Value) -> Option<Vec<Against>> {
     }
     if unlisted > 0 {
         against.push(Against::UnlistedChecks(unlisted));
-    } else if against.is_empty() {
+    } else if against.is_empty() && !passed_when_run_again(pull_request) {
         against.push(Against::Checks);
     }
     Some(against)
+}
+
+/// Whether GitHub calls the checks failed only over cancelled ones that later
+/// runs replaced, so that its row shows they passed.
+fn passed_when_run_again(pull_request: &serde_json::Value) -> bool {
+    let mut row = pull_request.clone();
+    authored::list_checks(&mut row);
+    row["statusCheckState"] == "FAILURE"
+        && decode_value::<PullRequest>(&row)
+            .is_ok_and(|row| row.check_outcome() == Some(CheckOutcome::Passing))
 }
 
 /// A pull request the person pressed Merge on.

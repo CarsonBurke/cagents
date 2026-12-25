@@ -187,6 +187,52 @@ fn checks_stand_against_it_by_their_last_run() {
     }
 }
 
+/// GitHub's verdict stays a failure over a cancelled check that was run
+/// again. The row shows that as passed, and the question has nothing to add.
+#[test]
+fn a_cancelled_check_that_passed_when_run_again_does_not_stand_against_it() {
+    let again = [
+        run("test", "COMPLETED", Some("CANCELLED"), 1),
+        run("test", "COMPLETED", Some("SUCCESS"), 2),
+    ];
+    for status in ["CLEAN", "HAS_HOOKS", "UNSTABLE"] {
+        let read = standing(&repository(status, Some("FAILURE"), &again));
+        assert!(read.against.is_empty(), "{status}: {:?}", read.against);
+        assert_eq!(read.held, None, "{status}");
+    }
+
+    // A required check may be missing, or the verdict be over something else.
+    for (status, verdict) in [
+        ("BLOCKED", "FAILURE"),
+        ("UNKNOWN", "FAILURE"),
+        ("UNSTABLE", "ERROR"),
+        ("UNSTABLE", "PENDING"),
+        ("UNSTABLE", "EXPECTED"),
+        ("UNSTABLE", "SOMETHING_NEW"),
+        ("UNSTABLE", "SUCCESS"),
+    ] {
+        let read = standing(&repository(status, Some(verdict), &again));
+        assert_eq!(read.against, [Against::Checks], "{status} {verdict}");
+    }
+    // Another check beside it still speaks for itself.
+    let with = |other: Value| {
+        let checks = [again[0].clone(), again[1].clone(), other];
+        standing(&repository("UNSTABLE", Some("FAILURE"), &checks)).against
+    };
+    assert_eq!(
+        with(run("lint", "COMPLETED", Some("CANCELLED"), 1)),
+        [Against::FailedCheck("lint".into())]
+    );
+    assert_eq!(with(queued("lint")), [Against::RunningCheck("lint".into())]);
+    let unknown = run("lint", "COMPLETED", Some("SOMETHING_NEW"), 1);
+    assert_eq!(with(unknown), [Against::Checks]);
+    // One that wasn't listed may have failed.
+    let mut more = repository("UNSTABLE", Some("FAILURE"), &again);
+    more["pullRequest"]["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["totalCount"] =
+        json!(3);
+    assert_eq!(standing(&more).against, [Against::UnlistedChecks(1)]);
+}
+
 /// Right after a push GitHub lists no checks for a repository that has some,
 /// and the question says so for as long as the list of work does.
 #[test]
