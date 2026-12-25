@@ -526,12 +526,17 @@ impl LocalHandle {
                         let child = if actor.native_holder.is_some() {
                             Ok(None)
                         } else {
-                            spawn_provider(
-                                &spec,
-                                &actor.stop,
-                                scope_wake,
-                                actor.adapter.needs_private_temp(),
-                            )
+                            actor
+                                .adapter
+                                .place_private_files(&mut spec.arguments)
+                                .and_then(|()| {
+                                    spawn_provider(
+                                        &spec,
+                                        &actor.stop,
+                                        scope_wake,
+                                        actor.adapter.needs_private_temp(),
+                                    )
+                                })
                         };
                         let child = child.and_then(|child| {
                             if let Some(child) = &child {

@@ -285,17 +285,15 @@ pub(super) fn create_antigravity_with_policy(
             "Antigravity's prepared mode differs from the stopped conversation's policy".into(),
         );
     }
-    let (mut spec, mut adapter) = prepare_startup(&antigravity::PROFILE, launch, startup, records)?;
+    let (spec, mut adapter) = prepare_startup(&antigravity::PROFILE, launch, startup, records)?;
     if adapter.bypass {
         adapter.bypass_restrictions = antigravity::bypass_restrictions(launch, &spec.arguments);
     } else {
-        let start = spec.arguments.len();
-        adapter.permission_settings = Some(antigravity::pin_permission_settings(
+        adapter.permission_settings = Some(antigravity::permission_settings(
             launch,
-            &mut spec.arguments,
+            &spec.arguments,
             previous.and_then(|policy| policy.pinned.as_deref()),
         )?);
-        adapter.permission_arguments = spec.arguments[start..].to_vec();
         adapter.asking_settings = adapter
             .permission_settings
             .as_ref()
@@ -733,7 +731,8 @@ struct Acp {
     /// without its bypass switch, which lasts as long as the process.
     antigravity_launch: Option<Launch>,
     /// What this process's command line carries for its permission policy:
-    /// the bypass switch, or the private settings directory pinning Ask.
+    /// the bypass switch, or the private settings directory pinning Ask,
+    /// once that is placed.
     permission_arguments: Vec<String>,
     /// The mode, by its meaning, the reader chose last, so a saved receipt
     /// of it says it was their choice rather than the agent's own change.
@@ -1152,7 +1151,6 @@ impl Acp {
             reasoning: self.config.current_reasoning().map(str::to_owned),
             mode: (!bypass).then(|| self.profile.own_mode(target).to_owned()),
         };
-        let base = startup.arguments.clone();
         let (fresh_spec, mut fresh) = prepare_startup(
             self.profile,
             &launch,
@@ -1164,16 +1162,16 @@ impl Acp {
             fresh.bypass_restrictions =
                 antigravity::bypass_restrictions(&launch, &fresh_spec.arguments);
         } else {
-            let mut arguments = base;
-            let start = arguments.len();
-            let settings = antigravity::pin_permission_settings(
+            let mut settings = antigravity::permission_settings(
                 &launch,
-                &mut arguments,
+                &fresh_spec.arguments,
                 self.asking_settings.as_deref(),
             )?;
+            // Placed before the running process ends, which goes on should
+            // this fail.
+            fresh.permission_arguments = settings.place()?;
             fresh.asking_settings = Some(settings.document.clone());
             fresh.permission_settings = Some(settings);
-            fresh.permission_arguments = arguments.split_off(start);
         }
         fresh.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
             mode: target.to_owned(),

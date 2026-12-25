@@ -547,6 +547,15 @@ impl Adapter for Acp {
             .unwrap_or_else(|| self.bypass_restrictions.clone())
     }
 
+    fn place_private_files(&mut self, arguments: &mut Vec<String>) -> Result<(), String> {
+        if let Some(settings) = &mut self.permission_settings {
+            let placed = settings.place()?;
+            arguments.extend(placed.iter().cloned());
+            self.permission_arguments = placed;
+        }
+        Ok(())
+    }
+
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
         // ACP's queue lives here. A successor prompt cannot reach the
         // provider before this actor processes the current turn's result.

@@ -977,6 +977,15 @@ pub trait Adapter: Send {
         Vec::new()
     }
 
+    /// Writes out what the provider's process reads for as long as it runs,
+    /// such as Antigravity's private settings, which hold what it must ask
+    /// for, and names it in that process's `arguments`. The files last as
+    /// long as this adapter, so only the actor that keeps both calls this,
+    /// once and right before the process starts. An error refuses the start.
+    fn place_private_files(&mut self, _arguments: &mut Vec<String>) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Provider-specific launch and live-session metadata needed by the runtime
     /// or daemon (for example bootstrap identity, idle-resume policy, or pinned
     /// account metadata).
