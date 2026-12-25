@@ -1009,11 +1009,19 @@ struct RememberedOutcome {
 }
 
 impl TaskOutcome {
+    /// The summary of a command that was stopped can be its description
+    /// alone, which says nothing of how it ended.
     fn new(status: ToolStatus, summary: &str) -> Self {
+        let summary = summary.trim();
+        let tells = status != ToolStatus::Stopped || background_command_outcome(summary).is_some();
         Self {
             status,
             exit_code: summary_exit_code(summary),
-            summary: summary.trim().to_owned(),
+            summary: if tells {
+                summary.to_owned()
+            } else {
+                String::new()
+            },
         }
     }
 

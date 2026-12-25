@@ -28,6 +28,8 @@ pub(super) struct Terminals {
     published: Tasks,
     /// What [`Event::BackgroundCommands`] last said.
     published_commands: Vec<String>,
+    /// The rows of commands stopped from here, which Codex reports as failed.
+    stopped: BTreeSet<String>,
     /// This server lists its terminals but cannot end one.
     no_end: bool,
 }
@@ -56,6 +58,10 @@ impl Terminals {
             .any(|(_, task)| task.item.as_deref() == Some(row))
     }
 }
+
+/// The exit code Codex gives a command that a signal ended, its own Stop
+/// included.
+const KILLED: i32 = -1;
 
 /// Whether `error` says that this server doesn't know the request. Codex
 /// answers a method it doesn't have as an invalid request, as it does much
@@ -230,6 +236,10 @@ impl Codex {
         listed: &Value,
         step: &mut Step,
     ) -> Result<(), String> {
+        // It ended while the list was read, which can still hold it.
+        if !self.terminals.runs(&row) {
+            return self.list_terminals(step);
+        }
         let mut terminals = listed["data"]
             .as_array()
             .into_iter()
@@ -260,6 +270,7 @@ impl Codex {
         step: &mut Step,
     ) -> Result<(), String> {
         if result["terminated"] == true {
+            self.terminals.stopped.insert(row);
             return self.list_terminals(step);
         }
         self.terminal_unstopped(row, "Codex left it running", step)
@@ -295,6 +306,31 @@ impl Codex {
             });
         }
         self.list_terminals(step)
+    }
+
+    /// Shows a command stopped from here as stopped, where Codex says that it
+    /// failed. One that ended by itself before the stop reached it has an exit
+    /// code of its own, whatever Codex answered.
+    pub(super) fn show_stopped(&self, item: &mut Item) {
+        let ItemContent::Command {
+            status, exit_code, ..
+        } = &mut item.content
+        else {
+            return;
+        };
+        if *status != ToolStatus::Failed || *exit_code != Some(KILLED) {
+            return;
+        }
+        // The command's end can arrive before the answer to its stop.
+        let ending = || {
+            self.pending.values().any(
+                |pending| matches!(pending, Pending::EndTerminal { row, .. } if *row == item.id),
+            )
+        };
+        if self.terminals.stopped.contains(&item.id) || ending() {
+            *status = ToolStatus::Stopped;
+            *exit_code = None;
+        }
     }
 
     /// A command ended. `item` is Codex's own name for it.

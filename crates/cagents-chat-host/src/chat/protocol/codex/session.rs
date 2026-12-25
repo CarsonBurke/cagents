@@ -1874,6 +1874,7 @@ impl Codex {
                 };
                 for mut item in parsed {
                     placing.place_item(&mut item, false);
+                    self.show_stopped(&mut item);
                     // Its turn ended, which is all history knows of it.
                     if self.terminals.holds(&item.id)
                         && let Some(running) = self.active_items.get(&item.id)

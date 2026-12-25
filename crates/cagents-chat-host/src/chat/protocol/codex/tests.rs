@@ -13357,6 +13357,139 @@ fn codex_leaving_a_command_running_is_said_and_no_error() {
     assert_eq!(codex.snapshot.error, None);
 }
 
+/// A command's end as Codex 0.177.1 reports it, with the status and exit code
+/// it gave.
+fn ended_command(id: &str, status: &str, exit_code: i32) -> Value {
+    json!({"type":"commandExecution","id":id,"pluginId":null,"scriptPath":null,
+        "command":"/usr/bin/bash -lc 'echo start-one; sleep 601 & wait'","cwd":"/project","processId":"56766",
+        "source":"unifiedExecStartup","status":status,
+        "commandActions":[{"type":"unknown","command":"echo start-one; sleep 601 & wait"}],
+        "aggregatedOutput":"start-one\n","exitCode":exit_code,"durationMs":2524,
+        "startedAtMs":1_798_161_561_428_i64,"completedAtMs":1_798_161_563_953_i64})
+}
+
+impl Backgrounds {
+    fn command_ends(&mut self, id: &str, status: &str, exit_code: i32) {
+        self.receive(json!({"method":"item/completed","params":{"item":ended_command(id, status, exit_code),
+            "threadId":"thread-exact","turnId":"one","contentTokenCount":null,"completedAtMs":1_798_161_563_953_i64},
+            "emittedAtMs":1_798_161_563_954_i64}));
+    }
+
+    /// Presses Stop for `id`, and returns the request to end its process.
+    fn ends(&mut self, id: &str) -> Value {
+        let asked = self.stop(id).unwrap();
+        self.answer(&asked[0], "result", server_listed(id))
+            .remove(0)
+    }
+
+    /// How the row of `id` says that it ended, and what it printed.
+    fn ending(&self, id: &str) -> (ToolStatus, Option<i32>, &str) {
+        let row = item_key("one", id);
+        let item = self.snapshot.items.iter().find(|item| item.id == row);
+        match &item.unwrap().content {
+            ItemContent::Command {
+                status,
+                exit_code,
+                output,
+                ..
+            } => (*status, *exit_code, output.trim_end()),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+fn server_listed(id: &str) -> Value {
+    json!({"data":[{"itemId":id,"processId":"56766","command":"npm run dev","cwd":"/project",
+        "osPid":null,"cpuPercent":null,"rssKb":null}],"nextCursor":null})
+}
+
+/// Codex reports the command it stopped as failed, before or after it answers
+/// and lists what still runs.
+#[test]
+fn a_command_stopped_here_never_reads_as_failed() {
+    let stopped = (ToolStatus::Stopped, None, "start-one");
+    let terminated = || json!({"terminated":true});
+
+    let mut listed_first = Backgrounds::with_left(&["server"]);
+    let end = listed_first.ends("server");
+    let again = listed_first.answer(&end, "result", terminated());
+    listed_first.lists(&again[0], &[]);
+    assert_eq!(listed_first.row("one", "server"), Some(ToolStatus::Stopped));
+    listed_first.command_ends("server", "failed", -1);
+    assert_eq!(listed_first.ending("server"), stopped);
+
+    let mut answered_first = Backgrounds::with_left(&["server"]);
+    let end = answered_first.ends("server");
+    let again = answered_first.answer(&end, "result", terminated());
+    answered_first.command_ends("server", "failed", -1);
+    assert_eq!(answered_first.ending("server"), stopped);
+    if let Some(again) = answered_first.lists(&again[0], &[]) {
+        answered_first.lists(&again, &[]);
+    }
+    assert_eq!(answered_first.ending("server"), stopped);
+
+    let mut ended_first = Backgrounds::with_left(&["server"]);
+    let end = ended_first.ends("server");
+    ended_first.command_ends("server", "failed", -1);
+    assert_eq!(ended_first.ending("server"), stopped);
+    let again = ended_first.answer(&end, "result", terminated());
+    ended_first.lists(&again[0], &[]);
+    assert_eq!(ended_first.ending("server"), stopped);
+
+    // Codex's history has it as failed too, for a window that opens it anew.
+    ended_first.snapshot = chat::Snapshot::default();
+    let mut history = Step::default();
+    ended_first.adapter.history(&mut history, None).unwrap();
+    ended_first.receive(json!({"id":history.writes[0]["id"],"result":{"data":[
+        {"id":"one","status":"completed","items":[ended_command("server", "failed", -1)]}],"nextCursor":null}}));
+    assert_eq!(ended_first.ending("server"), stopped);
+}
+
+#[test]
+fn a_command_that_failed_by_itself_still_says_so() {
+    // Nobody stopped it: a signal did, or its own exit.
+    for exit_code in [-1, 1] {
+        let mut codex = Backgrounds::with_left(&["server"]);
+        codex.command_ends("server", "failed", exit_code);
+        assert_eq!(
+            codex.ending("server"),
+            (ToolStatus::Failed, Some(exit_code), "start-one")
+        );
+    }
+
+    // It failed just before the stop reached it, which Codex still answers
+    // as though it had ended it.
+    let mut codex = Backgrounds::with_left(&["server"]);
+    let end = codex.ends("server");
+    codex.command_ends("server", "failed", 1);
+    codex.answer(&end, "result", json!({"terminated":true}));
+    assert_eq!(
+        codex.ending("server"),
+        (ToolStatus::Failed, Some(1), "start-one")
+    );
+
+    // It was killed before Codex was asked to end it, so it isn't asked.
+    let mut codex = Backgrounds::with_left(&["server"]);
+    let asked = codex.stop("server").unwrap();
+    codex.command_ends("server", "failed", -1);
+    let next = codex.answer(&asked[0], "result", server_listed("server"));
+    assert!(
+        next.iter()
+            .all(|write| write["method"] != "thread/backgroundTerminals/terminate")
+    );
+    assert_eq!(
+        codex.ending("server"),
+        (ToolStatus::Failed, Some(-1), "start-one")
+    );
+
+    // One that Codex left running, and that a signal ended later.
+    let mut codex = Backgrounds::with_left(&["server"]);
+    let end = codex.ends("server");
+    codex.answer(&end, "result", json!({"terminated":false}));
+    codex.command_ends("server", "failed", -1);
+    assert_eq!(codex.ending("server").0, ToolStatus::Failed);
+}
+
 /// Codex says that it has no such method as it says that a request is no good.
 #[test]
 fn a_codex_that_knows_no_stop_is_told_from_one_that_refuses_it() {

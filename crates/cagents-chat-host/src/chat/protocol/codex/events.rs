@@ -1907,8 +1907,9 @@ impl Codex {
                         self.terminal_ended(string(&params["item"], "id")?, &mut step);
                     }
                 }
-                for item in parsed {
+                for mut item in parsed {
                     if done {
+                        self.show_stopped(&mut item);
                         self.active_items.remove(&item.id);
                         self.output_streams.remove(&item.id);
                         self.output_windows.remove(&item.id);

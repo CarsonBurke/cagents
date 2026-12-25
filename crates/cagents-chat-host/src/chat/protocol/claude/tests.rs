@@ -10057,6 +10057,38 @@ fn a_background_command_runs_until_its_notification_settles_its_call() {
     }
 }
 
+/// The frames of Claude Code 2.1.354 as it stops a command, whose summary is
+/// the command's description and no word of what it printed.
+#[test]
+fn a_stopped_command_is_not_given_its_description_as_output() {
+    let session = "b9c4e4ae-bdb0-4fb6-8b21-cbdb90f00004";
+    let mut lead = Lead::default();
+    for frame in [
+        json!({"type":"assistant","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-6","content":[{"type":"tool_use","id":"toolu_one","name":"Bash","input":{"command":"echo start-one; sleep 601 & wait","description":"Serve one","run_in_background":true}}],"stop_reason":null},"parent_tool_use_id":null,"session_id":session,"uuid":"3d2b6fd0-fdbc-4bb3-ae29-9992999b76d9"}),
+        json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"bkrmx9jxn","run_id":"0my2b3gc5-becf91f4","task_type":"local_bash","description":"Serve one","start_time":1_798_161_778_805_i64}],"uuid":"77c66b6b-237f-414e-b6ec-58da6f12deda","session_id":session}),
+        json!({"type":"system","subtype":"task_started","task_id":"bkrmx9jxn","run_id":"0my2b3gc5-becf91f4","tool_use_id":"toolu_one","description":"Serve one","is_backgrounded":true,"task_type":"local_bash","uuid":"4a8b62d1-1b11-4d66-8a33-be8c1b100aa1","session_id":session}),
+        json!({"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_one","type":"tool_result","content":"Command running in background with ID: bkrmx9jxn. Output is being written to: /tmp/tasks/bkrmx9jxn.output. You will be notified when it completes. To check interim output, use Read on that file path.","is_error":false}]},"parent_tool_use_id":null,"session_id":session,"uuid":"76b78fdb-d7ba-4492-bb7e-1b5d846204f2","tool_use_result":{"stdout":"","stderr":"","interrupted":false,"isImage":false,"noOutputExpected":false,"backgroundTaskId":"bkrmx9jxn"}}),
+        json!({"type":"system","subtype":"task_updated","task_id":"bkrmx9jxn","run_id":"0my2b3gc5-becf91f4","patch":{"status":"killed","end_time":1_798_161_783_843_i64},"uuid":"b15addf5-6d11-4dfc-9740-9b66e30e463d","session_id":session}),
+        json!({"type":"system","subtype":"task_notification","task_id":"bkrmx9jxn","run_id":"0my2b3gc5-becf91f4","tool_use_id":"toolu_one","status":"stopped","output_file":"/tmp/tasks/bkrmx9jxn.output","summary":"Serve one","duration_ms":5037,"uuid":"3304ca9c-f467-47eb-9cf0-d480ea8d6490","session_id":session}),
+        json!({"type":"system","subtype":"background_tasks_changed","tasks":[],"uuid":"95ec0962-0c46-4ae1-8666-c647b25c3b9e","session_id":session}),
+    ] {
+        lead.receive(frame);
+    }
+    let row = lead
+        .snapshot
+        .items
+        .iter()
+        .find(|item| item.id == "toolu_one");
+    assert!(
+        matches!(
+            &row.unwrap().content,
+            ItemContent::Command { status: ToolStatus::Stopped, exit_code: None, output, .. }
+                if output.is_empty()
+        ),
+        "{row:?}"
+    );
+}
+
 /// A resumed agent's notification names the `SendMessage` call that
 /// resumed it. How the agent ended is the agent's, not the message's: the
 /// delivered message stays as it settled.
