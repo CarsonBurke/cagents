@@ -475,12 +475,13 @@ impl Cagents {
             self.answering_elsewhere()
         };
         // This computer's projects matter only beside another's.
+        let own = crate::device::registry().primary();
         if !endpoints.is_empty() {
-            endpoints.push(crate::device::registry().primary());
+            endpoints.push(own);
         }
         let links = &mut self.elsewhere_links;
         links.asked_for = Some(now);
-        links.origins.ask(&endpoints);
+        links.origins.ask(&endpoints, own);
         links
             .origins
             .keep(links.here, &self.sidebar_model.elsewhere)

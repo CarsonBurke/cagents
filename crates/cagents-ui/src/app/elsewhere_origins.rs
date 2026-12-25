@@ -36,8 +36,9 @@ use super::{
 };
 
 /// Longer than a daemon takes to answer, which reads for a while after it
-/// held the request.
+/// held the request, and may first wait for another window's reading.
 const PATIENCE: Duration = HOLD
+    .saturating_add(READING)
     .saturating_add(READING)
     .saturating_add(Duration::from_secs(30));
 
@@ -46,7 +47,13 @@ const PATIENCE: Duration = HOLD
 const PACE: Duration = Duration::from_millis(500);
 
 /// Every project of a computer, by the ID its daemon gave with them.
-pub(super) type Evidence = (DeviceId, Arc<[Checkout]>);
+#[derive(Clone, Debug)]
+pub(super) struct Evidence {
+    device: DeviceId,
+    projects: Arc<[Checkout]>,
+    /// The [`Reply::token`] they came with.
+    token: String,
+}
 
 /// What one computer's daemon said of its projects.
 #[derive(Clone, Debug)]
@@ -59,21 +66,28 @@ pub(super) struct Arrived {
 #[derive(Debug, Default)]
 pub(super) struct Origins {
     asking: Vec<(DeviceEndpoint, Asking)>,
-    evidence: HashMap<DeviceId, Arc<[Checkout]>>,
+    evidence: HashMap<DeviceId, Evidence>,
     /// The projects whose history decides something.
     needed: BTreeSet<Location>,
 }
 
 impl Origins {
-    /// Asks the computers at `endpoints`, and no others.
-    pub(super) fn ask(&mut self, endpoints: &[DeviceEndpoint]) {
+    /// Asks the computers at `endpoints`, and no others. The one at `own`, this
+    /// window's, was never away: when others are listed again, it says only
+    /// what changed since it was last asked.
+    pub(super) fn ask(&mut self, endpoints: &[DeviceEndpoint], own: DeviceEndpoint) {
         self.asking
             .retain(|(endpoint, _)| endpoints.contains(endpoint));
         for &endpoint in endpoints {
             if !self.asking.iter().any(|(asked, _)| *asked == endpoint) {
                 // One that is back tells its histories at once: without them
                 // its rows would be listed apart until it is asked again.
-                let asking = Asking::default();
+                let seen = endpoint
+                    .device_id()
+                    .filter(|_| endpoint == own)
+                    .and_then(|device| self.evidence.get(&device))
+                    .map(|evidence| evidence.token.clone());
+                let asking = Asking::after(seen);
                 asking.want(self.histories(endpoint));
                 self.asking.push((endpoint, asking));
             }
@@ -118,16 +132,23 @@ impl Origins {
         };
         match told {
             // Another computer may have answered since the rows were listed.
-            Some((from, checkouts)) if from == device => {
-                let before = self.evidence.insert(device, Arc::clone(&checkouts));
-                before != Some(checkouts)
+            Some(told) if told.device == device => {
+                let same = self
+                    .evidence
+                    .get(&device)
+                    .is_some_and(|before| before.projects == told.projects);
+                self.evidence.insert(device, told);
+                !same
             }
             _ => self.evidence.remove(&device).is_some(),
         }
     }
 
     pub(super) fn evidence(&self) -> Vec<Arc<[Checkout]>> {
-        self.evidence.values().cloned().collect()
+        self.evidence
+            .values()
+            .map(|evidence| Arc::clone(&evidence.projects))
+            .collect()
     }
 
     /// Has the computers also tell the histories of `needed`, and no others.
@@ -155,6 +176,13 @@ impl Origins {
         self.asking.iter().map(|(endpoint, _)| *endpoint).collect()
     }
 
+    /// What `endpoint`'s daemon is told the window knows already.
+    #[cfg(test)]
+    pub(super) fn seen(&self, endpoint: DeviceEndpoint) -> Option<&str> {
+        let (_, asking) = self.asking.iter().find(|(asked, _)| *asked == endpoint)?;
+        asking.0.seen.as_deref()
+    }
+
     /// As if `endpoint`'s daemon had told `checkouts`.
     #[cfg(test)]
     pub(super) fn told(&self, endpoint: DeviceEndpoint, checkouts: Vec<Checkout>) -> Arrived {
@@ -165,7 +193,11 @@ impl Origins {
             .unwrap();
         Arrived {
             asking: asking.0.id,
-            told: Some((endpoint.device_id().unwrap(), checkouts.into())),
+            told: Some(Evidence {
+                device: endpoint.device_id().unwrap(),
+                projects: checkouts.into(),
+                token: "told".into(),
+            }),
         }
     }
 }
@@ -176,6 +208,8 @@ struct Asking(Arc<Shared>);
 
 struct Shared {
     id: uuid::Uuid,
+    /// The token of what the window knows already, if that still stands.
+    seen: Option<String>,
     wanted: Mutex<Wanted>,
     socket: Socket,
 }
@@ -184,6 +218,7 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             id: uuid::Uuid::new_v4(),
+            seen: None,
             wanted: Mutex::default(),
             socket: Socket::default(),
         }
@@ -209,6 +244,13 @@ impl std::fmt::Debug for Asking {
 }
 
 impl Asking {
+    fn after(seen: Option<String>) -> Self {
+        Self(Arc::new(Shared {
+            seen,
+            ..Shared::default()
+        }))
+    }
+
     fn wanted(&self) -> MutexGuard<'_, Wanted> {
         self.0.wanted.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -295,7 +337,7 @@ fn ask<D: Daemon>(
     let mut follower = Follower {
         asking,
         told,
-        seen: None,
+        seen: asking.0.seen.clone(),
         failures: 0,
     };
     while !told.is_closed() {
@@ -355,9 +397,14 @@ impl Follower<'_> {
             };
             self.failures = 0;
             if self.seen.as_ref() != Some(&reply.token) {
-                self.seen = Some(reply.token.clone());
+                let token = reply.token.clone();
+                self.seen = Some(token.clone());
                 let evidence = match reply.checkouts(device) {
-                    Ok(checkouts) => Some((device, checkouts.into())),
+                    Ok(checkouts) => Some(Evidence {
+                        device,
+                        projects: checkouts.into(),
+                        token,
+                    }),
                     Err(reason) => {
                         tracing::debug!(%reason, "a computer's projects are matched with none");
                         None

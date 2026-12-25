@@ -346,10 +346,19 @@ fn each_device_keeps_its_own_registry() {
     // where they are.
     let told = app.elsewhere_links.origins.told(studio, Vec::new());
     assert!(app.elsewhere_links.origins.hear(told));
+    let told = app.elsewhere_links.origins.told(primary, Vec::new());
+    assert!(app.elsewhere_links.origins.hear(told));
     app.device_activity_arrived(lost(studio));
     drop(app.settle_elsewhere_links());
     assert!(app.elsewhere_links.origins.asked().is_empty());
-    assert_eq!(app.elsewhere_links.origins.evidence().len(), 1);
+    assert_eq!(app.elsewhere_links.origins.evidence().len(), 2);
+    // Back again, it is looked at anew. This computer was never away, and
+    // says only what changed.
+    app.device_activity_arrived(back(studio));
+    drop(app.settle_elsewhere_links());
+    assert_eq!(app.elsewhere_links.origins.asked(), [studio, primary]);
+    assert_eq!(app.elsewhere_links.origins.seen(studio), None);
+    assert_eq!(app.elsewhere_links.origins.seen(primary), Some("told"));
 
     // A linked project keeps its place while its computer is away, and when
     // it answers with other channels.

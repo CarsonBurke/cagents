@@ -73,8 +73,9 @@ fn a_held_request_gives_way_to_what_the_window_wants_now() {
     assert!(first.histories.is_empty());
     let unread = reply(History::Unread);
     answer.send(Some(unread.encode().unwrap())).unwrap();
-    let (device, projects) = heard.recv_blocking().unwrap().unwrap();
-    assert_eq!((device, projects.len()), (studio(), 1));
+    let first = heard.recv_blocking().unwrap().unwrap();
+    assert_eq!((first.device, first.projects.len()), (studio(), 1));
+    assert_eq!(first.token, unread.token);
 
     // Held, until the window wants more: then it isn't a computer that was
     // lost, so what it said still stands.
