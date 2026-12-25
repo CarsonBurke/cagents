@@ -1555,9 +1555,26 @@ terminal for an agent in one. The sidebar marks that chat as waiting for you. If
 chat isn't open, the request has its own row under its project. You get one
 notification, unless you turned those off. **Review request** opens **Approve
 scheduled work?** with the prompt, schedule, directory, channel, account, model,
-permissions and any command it runs first. Hidden characters are written out, such
-as `\u{200b}`. **Approve and enable** creates the automation; **Decline** creates
-nothing. The agent is told which you chose.
+permissions and any command it runs first. It also says when runs won't show in
+the window by themselves. Hidden characters are written out, such as `\u{200b}`.
+**Approve and enable** creates the automation; **Decline** creates nothing. The agent
+is told which you chose.
+
+You can also answer from a terminal:
+
+```sh
+cagents automation proposals
+cagents automation proposals REQUEST_ID
+cagents automation approve REQUEST_ID --revision REVISION
+cagents automation decline REQUEST_ID --revision REVISION
+```
+
+The first lists the unanswered requests of every open project. With an ID it
+shows all that one request would run: its instructions, shell precheck, schedule
+and timezone, directory, channel, account, model and permissions, and the chat
+that asked. `approve` and `decline` take the revision shown there. If the request
+is at another revision, nothing is decided and you are told to look at it again.
+Agents can't use these commands to list or answer requests.
 
 ### Automations that answer permission prompts
 
