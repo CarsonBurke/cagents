@@ -10,6 +10,9 @@ pub const START_DEADLINE: Duration = Duration::from_secs(120);
 #[serde(rename_all = "snake_case")]
 pub enum Answer {
     Started(Box<UpdateJob>),
+    /// The service goes to this version by itself. [`face::Status`] says how
+    /// that goes on, also after the service was replaced.
+    Switching(String),
     /// There is nothing newer.
     Newest,
     Failed(String),
@@ -21,14 +24,6 @@ impl Answer {
             Ok(Some(job)) => Self::Started(Box::new(job)),
             Ok(None) => Self::Newest,
             Err(error) => Self::Failed(error.to_string()),
-        }
-    }
-
-    pub fn started(self) -> Result<Option<UpdateJob>, UpdateError> {
-        match self {
-            Self::Started(job) => Ok(Some(*job)),
-            Self::Newest => Ok(None),
-            Self::Failed(reason) => Err(invalid(reason)),
         }
     }
 }
@@ -79,16 +74,17 @@ pub fn start(version: Option<&str>) -> Result<Option<UpdateJob>, UpdateError> {
     .map(Some)
 }
 
-/// Runs what `start` starts, here or in the background service, to its end.
-pub fn run<E: From<UpdateError>>(
-    start: impl FnOnce() -> Result<Option<UpdateJob>, E>,
-) -> Result<Option<UpdateJob>, E> {
+/// Runs the job that `start` starts, here or in the background service, to its
+/// end. Any other answer is the caller's.
+pub fn run<E: From<UpdateError>>(start: impl FnOnce() -> Result<Answer, E>) -> Result<Answer, E> {
     let _interrupt = cancellation::Interrupt::install().map_err(UpdateError::from)?;
-    let Some(job) = start()? else {
-        return Ok(None);
+    let job = match start()? {
+        Answer::Started(job) => *job,
+        answer => return Ok(answer),
     };
     eprintln!("Updating to cagents {}", job.version);
-    Ok(drive_terminal_review(job, true, impact::Policy::Interrupt).map(Some)?)
+    let ended = drive_terminal_review(job, true, impact::Policy::Interrupt)?;
+    Ok(Answer::Started(Box::new(ended)))
 }
 
 /// The update that already runs, unless `version` asks for another one.
@@ -156,16 +152,13 @@ mod tests {
     fn an_answer_tells_what_was_started_and_what_was_not() {
         let started = job(UpdatePhase::Starting);
         assert_eq!(
-            Answer::of(Ok(Some(started.clone()))).started().unwrap(),
-            Some(started)
+            Answer::of(Ok(Some(started.clone()))),
+            Answer::Started(Box::new(started))
         );
-        assert_eq!(Answer::of(Ok(None)).started().unwrap(), None);
+        assert_eq!(Answer::of(Ok(None)), Answer::Newest);
         assert_eq!(
-            Answer::of(Err(invalid("the disk is full")))
-                .started()
-                .unwrap_err()
-                .to_string(),
-            invalid("the disk is full").to_string()
+            Answer::of(Err(invalid("the disk is full"))),
+            Answer::Failed("the disk is full".into())
         );
     }
 

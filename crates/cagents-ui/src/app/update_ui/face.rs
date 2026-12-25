@@ -7,9 +7,10 @@
 use super::*;
 use crate::{
     control::ControlClient,
+    terminal_ipc::named::StartUpdateRequest,
     update::{
         direct::Answer,
-        face::{Button, Question, Status},
+        face::{Question, Status},
     },
 };
 
@@ -18,8 +19,8 @@ const CARRY_ON: &str = "Chats and terminals carry on";
 #[derive(Default)]
 pub(super) struct Face {
     status: Option<Status>,
-    /// The version the person pressed for, until the service has it.
-    pressed: Option<String>,
+    /// What the person pressed for, until the service says so.
+    pressed: Option<Button>,
     /// The button's label and its shaped width, measured as it changes rather
     /// than on every layout of the tab strip.
     chip: Option<(String, f32)>,
@@ -32,10 +33,9 @@ pub(super) struct Face {
 impl Face {
     /// What to press, or what that led to.
     fn button(&self) -> Option<Button> {
-        if let Some(version) = self.pressed.clone() {
-            return Some(Button::Updating { version });
-        }
-        self.status.as_ref()?.button()
+        self.pressed
+            .clone()
+            .or_else(|| self.status.as_ref()?.button())
     }
 
     pub(super) fn is_shown(&self) -> bool {
@@ -211,12 +211,12 @@ impl Cagents {
         let face = &mut self.update_ui.face;
         if let Some(pressed) = &face.pressed
             && (status.here.updating.is_some()
-                || status.here.running == *pressed
+                || status.here.running == pressed.version()
                 || status
                     .here
                     .went_back
                     .as_ref()
-                    .is_some_and(|it| it.version == *pressed))
+                    .is_some_and(|it| it.version == pressed.version()))
         {
             face.pressed = None;
         }
@@ -225,25 +225,29 @@ impl Cagents {
         task
     }
 
-    /// Someone pressed "Update to `version`".
-    pub(super) fn update_to(&mut self, version: String) -> Task<Message> {
+    /// Someone pressed "Update to" or "Back to" a version, and `pressed` is
+    /// what the button becomes.
+    pub(super) fn press_update(&mut self, pressed: Button) -> Task<Message> {
         let face = &mut self.update_ui.face;
         if face.pressed.is_some() {
             return Task::none();
         }
-        face.pressed = Some(version.clone());
+        face.pressed = Some(pressed.clone());
         face.measure();
         self.resolve_notice(NoticeKey::UpdateRefused);
         cosmic::task::future(async move {
-            let wanted = version.clone();
-            let answer = ask(move |service| service.start_update(Some(wanted))).await;
-            Message::UpdateUi(Action::Answered { version, answer })
+            let request = StartUpdateRequest {
+                version: Some(pressed.version().to_owned()),
+                back: matches!(pressed, Button::GoingBack { .. }),
+            };
+            let answer = ask(move |service| service.start_update(request)).await;
+            Message::UpdateUi(Action::Answered { pressed, answer })
         })
     }
 
     pub(super) fn update_answered(
         &mut self,
-        version: &str,
+        pressed: &Button,
         answer: Result<Option<Answer>, String>,
     ) {
         // Once an update has begun the status says so, before the answer does.
@@ -251,18 +255,21 @@ impl Cagents {
         face.pressed = None;
         face.measure();
         let reason = match answer {
-            Ok(Some(Answer::Started(_) | Answer::Newest)) => None,
+            Ok(Some(Answer::Started(_) | Answer::Switching(_) | Answer::Newest)) => None,
             Ok(Some(Answer::Failed(reason))) | Err(reason) => Some(reason),
             Ok(None) => Some("The background service is an older version.".to_owned()),
         };
         if let Some(reason) = reason {
+            let version = pressed.version();
+            let refused = match pressed {
+                Button::GoingBack { .. } => format!("Couldn't go back to {version}"),
+                Button::Update { .. } | Button::Updating { .. } => {
+                    format!("Couldn't update to {version}")
+                }
+            };
             self.notices.record(
-                TransientNotice::failure(
-                    Raised::Asked,
-                    format!("Couldn't update to {version}"),
-                    reason,
-                )
-                .with_key(NoticeKey::UpdateRefused),
+                TransientNotice::failure(Raised::Asked, refused, reason)
+                    .with_key(NoticeKey::UpdateRefused),
             );
         }
     }
@@ -287,7 +294,7 @@ impl Cagents {
                 (!self.modal_is_open())
                     .then(|| Message::UpdateUi(Action::UpdateTo(version.clone()))),
             ),
-            Button::Updating { .. } => (CARRY_ON, None),
+            Button::Updating { .. } | Button::GoingBack { .. } => (CARRY_ON, None),
         };
         let label = button.label();
         let content = widget::row::with_children(vec![
@@ -325,8 +332,12 @@ impl Cagents {
         let button = self.update_ui.face.button();
         (status.speaks() || button.is_some()).then(|| UpdateFace {
             stands: match &button {
-                Some(updating @ Button::Updating { .. }) => updating.label(),
-                _ => status.stands(),
+                Some(going @ (Button::Updating { .. } | Button::GoingBack { .. })) => going.label(),
+                Some(Button::Update { .. }) | None => status.stands(),
+            },
+            back: match &button {
+                Some(Button::Updating { .. } | Button::GoingBack { .. }) => None,
+                Some(Button::Update { .. }) | None => status.here.back.clone(),
             },
             offer: match button {
                 Some(Button::Update { version }) => Some(version),

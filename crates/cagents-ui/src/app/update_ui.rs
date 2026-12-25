@@ -1,6 +1,6 @@
 use super::*;
 use crate::model::ChannelId;
-use crate::update::{UpdateJob, UpdatePhase, UpdateState};
+use crate::update::{UpdateJob, UpdatePhase, UpdateState, face::Button};
 use cagents_ui_settings::{UpdateFace, UpdateSummary};
 use cosmic::iced::futures::SinkExt;
 use std::{borrow::Cow, collections::BTreeMap};
@@ -309,8 +309,10 @@ pub enum Action {
     Stands(Box<crate::update::face::Status>),
     /// Has the background service update to this version.
     UpdateTo(String),
+    /// Has it go back to this one.
+    GoBack(String),
     Answered {
-        version: String,
+        pressed: Button,
         answer: Result<Option<crate::update::direct::Answer>, String>,
     },
 }
@@ -2183,9 +2185,10 @@ impl Cagents {
                 _ => Task::none(),
             },
             Action::Stands(status) => self.update_stands(*status),
-            Action::UpdateTo(version) => self.update_to(version),
-            Action::Answered { version, answer } => {
-                self.update_answered(&version, answer);
+            Action::UpdateTo(version) => self.press_update(Button::Updating { version }),
+            Action::GoBack(version) => self.press_update(Button::GoingBack { version }),
+            Action::Answered { pressed, answer } => {
+                self.update_answered(&pressed, answer);
                 Task::none()
             }
             Action::OpenReleaseNotes(url) => match Url::parse(&url) {
