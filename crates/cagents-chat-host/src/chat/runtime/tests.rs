@@ -14483,11 +14483,13 @@ fn a_stopped_chat_keeps_the_goal_that_the_next_one_is_told_of() {
 #[test]
 fn a_message_sent_while_a_stop_is_unconfirmed_waits_in_the_queue() {
     use super::super::PromptMode;
-    let mut state = Snapshot::default();
-    state.commands = vec![crate::chat::SlashCommand {
-        name: "clear".into(),
-        description: String::new(),
-    }];
+    let mut state = Snapshot {
+        commands: vec![crate::chat::SlashCommand {
+            name: "clear".into(),
+            description: String::new(),
+        }],
+        ..Snapshot::default()
+    };
     for (queue, text, mode, goes) in [
         (true, "next", PromptMode::Send, PromptMode::Queue),
         (true, "next", PromptMode::Steer, PromptMode::Queue),
