@@ -1289,11 +1289,13 @@ fn a_lost_scheduled_agent_keeps_the_ordinary_refusal() {
         accepted
     };
     let authority = fixture.authority_rows(source.id);
-    // No caller authority resolves to an automation's origin (only to a user
-    // or a session lineage), so a Close request stops at ownership. A pane's
-    // Close does reach it, and the boot change does not end it there.
+    // Neither the person's Close request nor their pane's ends it, and the
+    // boot change does not either.
     let refused = close_agent(&host, accepted.agent.id).unwrap_err();
-    assert!(refused.contains("does not own"), "{refused}");
+    assert!(
+        refused.contains("only its automation can end it"),
+        "{refused}"
+    );
     let refused = super::close_retained_from_pane(&host, source).unwrap_err();
     assert!(
         refused.contains("only its automation can end it"),

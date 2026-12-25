@@ -3016,11 +3016,16 @@ pub(super) fn status(
     Ok((agent, run))
 }
 
-/// Who asks how an agent stands, or answers what it asks.
+/// Who asks how an agent stands, answers what it asks, stops it or closes it.
 struct Answerer {
     origin: Origin,
     /// The person, from outside cagents or in a shell they opened in it.
     person: bool,
+    /// A session on this computer with Full approvals. It may do to any agent
+    /// what the person may, as itself: the agent stays its owner's.
+    full: bool,
+    /// A linked computer's session, which reaches only its own agents.
+    linked: bool,
 }
 
 impl Answerer {
@@ -3028,17 +3033,51 @@ impl Answerer {
         let (origin, session) = caller(host, authority)?;
         let person = origin == Origin::User
             || session.is_some_and(|session| presenter::person_in(authority, session));
-        Ok(Self { origin, person })
+        Ok(Self {
+            origin,
+            person,
+            // One whose approvals can't be read reaches its own agents.
+            full: terminals::full_agent(host, authority).unwrap_or(false),
+            linked: super::device_trust::is_peer_capability(authority),
+        })
     }
 
-    /// An agent's owner may, and the person for any agent, whoever started it.
-    /// A window offers them the same.
+    /// Whether every agent is the caller's to act on, whoever started it. A
+    /// window offers the person the same.
+    fn reaches_any(&self) -> bool {
+        self.person || self.full
+    }
+
+    /// An agent's owner may, and whoever may act on any.
     fn may_answer(&self, agent: &Agent) -> bool {
-        self.person || agent.origin == self.origin
+        self.reaches_any() || agent.origin == self.origin
+    }
+
+    /// The lineage of an agent acting on one it doesn't own, which is told to
+    /// that one's owner and logged.
+    fn stranger_to(&self, agent: &Agent) -> Option<Lineage> {
+        match self.origin {
+            Origin::Child { parent }
+                if self.full && !self.person && agent.origin != self.origin =>
+            {
+                Some(parent)
+            }
+            _ => None,
+        }
+    }
+
+    /// `said`, with what a session whose approvals are limited can do instead.
+    fn refusal(&self, said: &str) -> String {
+        if self.linked {
+            return said.to_owned();
+        }
+        format!(
+            "{said}. This session's approvals are limited, so it acts only on agents it started. Message the agent with `cagents send`, or ask the person or an agent with Full approvals to answer, stop or close it"
+        )
     }
 }
 
-/// [`status`], also for the person reading an agent they didn't start.
+/// [`status`], also for whoever may read an agent they didn't start.
 fn answerable_status(
     host: &SharedHost,
     authority: &Authority,
@@ -3049,10 +3088,45 @@ fn answerable_status(
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let agent = registry.agent(id)?;
     if !answerer.may_answer(&agent) {
-        return Err(unowned_status(id));
+        return Err(answerer.refusal(&unowned_status(id)));
     }
     let run = registry.standing_agent_run(id)?;
     Ok((agent, run))
+}
+
+/// The live conversation whose session ID stands in for an agent's `id`: a
+/// chat no agent record is of, such as one the person started. Whoever may
+/// act on any agent may on these too.
+fn plain_chat(
+    host: &SharedHost,
+    authority: &Authority,
+    id: AgentId,
+) -> Result<Option<(chat::Session, chat::runtime::Handle)>, String> {
+    let chat = TerminalId::from_uuid(id.as_uuid());
+    let Some(found) = host.chat_presentation().non_completed_chat(chat) else {
+        return Ok(None);
+    };
+    if !Answerer::of(host, authority)?.reaches_any() {
+        return Ok(None);
+    }
+    let agent = registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_for_session(chat)?;
+    Ok(agent.is_none().then_some(found))
+}
+
+/// Tells the owner of `runs` that `by`, an agent that doesn't own them, is
+/// stopping them, or with `None` that it couldn't.
+fn note_stopped_by(host: &SharedHost, runs: &[RunId], by: Option<Lineage>) {
+    let noted = registry(host).and_then(|registry| {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        runs.iter()
+            .try_for_each(|run| registry.note_run_stopped_by(*run, by))
+    });
+    if let Err(error) = noted {
+        tracing::warn!(%error, "cannot note which agent stopped another's run");
+    }
 }
 
 /// Tells whoever reads an interrupted `run` that a person took its agent over
@@ -3967,13 +4041,53 @@ fn close_with_condition(
     id: AgentId,
     interrupted: Option<RunId>,
 ) -> Result<Agent, String> {
-    let origin = origin(host, authority)?;
-    close_owned(host, &origin, id, interrupted)
+    let answerer = Answerer::of(host, authority)?;
+    let (agent, runs, ended) = {
+        let registry = registry(host)?;
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            registry.agent(id)?,
+            registry.unfinished_agent_runs(id)?,
+            registry.agent_process_ended(id)?,
+        )
+    };
+    if !answerer.may_answer(&agent) {
+        return Err(answerer.refusal("This caller does not own the agent"));
+    }
+    // One whose process is gone without a word is its automation's to settle,
+    // as closing its pane says too.
+    if !agent.closed
+        && !ended
+        && matches!(agent.origin, Origin::Automation { .. })
+        && let Some(HostedSession::Chat(session)) = &agent.session
+        && !host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chats
+            .contains_key(&session.id)
+    {
+        return Err(super::chat::SCHEDULED_AGENT.into());
+    }
+    let Some(by) = answerer.stranger_to(&agent) else {
+        return close_owned(host, &agent.origin, id, interrupted);
+    };
+    terminals::attribute(
+        by,
+        "agent close",
+        agent.session.as_ref().map(HostedSession::id),
+    );
+    let runs: Vec<_> = runs.into_iter().map(|run| run.id).collect();
+    note_stopped_by(host, &runs, Some(by));
+    let closed = close_owned(host, &agent.origin, id, interrupted);
+    if closed.is_err() {
+        note_stopped_by(host, &runs, None);
+    }
+    closed
 }
 
 /// Closes an agent `origin` owns, as its owner's own close would, whatever
-/// its run is doing. For a daemon service that owns its agents directly; its
-/// caller holds the daemon control gate.
+/// its run is doing. For whoever may act on any agent, and a daemon service
+/// that owns its agents directly; the caller holds the daemon control gate.
 pub(super) fn close_owned(
     host: &SharedHost,
     origin: &Origin,
@@ -4313,7 +4427,7 @@ pub(super) fn process(
             let mut run = registry.agent_run(id)?;
             let agent = registry.agent(run.agent)?;
             if !answerer.may_answer(&agent) {
-                return Err(unowned_status(agent.id));
+                return Err(answerer.refusal(&unowned_status(agent.id)));
             }
             note_takeover(&registry, &mut run)?;
             note_cut(&registry, &mut run)?;
@@ -4364,7 +4478,10 @@ pub(super) fn process(
             account_info::read(host, &authority, query, false).map(Reply::AccountInfo)
         }
         Operation::Requests(id) => {
-            let (_, _, handle) = answerable_provider(host, &authority, id)?;
+            let handle = match plain_chat(host, &authority, id)? {
+                Some((_, handle)) => handle,
+                None => answerable_provider(host, &authority, id)?.2,
+            };
             refresh_retained_requests(&handle);
             Ok(Reply::Requests(displayed_requests(&handle)))
         }
@@ -4675,21 +4792,24 @@ fn noting_withdrawn(error: String, withdrawn: usize) -> String {
     )
 }
 
-/// Interrupts or answers an owned agent's provider without a console. The
-/// owner acts as the agent's caller, not as a person taking it over, so the
-/// agent stays under its owner's control afterwards. Both act only on the
-/// owner's own active run: once a person has taken the agent over, its turns
-/// and the questions they raise are that person's.
+/// Interrupts or answers an agent's provider without a console. Its owner
+/// acts as the agent's caller, not as a person taking it over, so the agent
+/// stays under its owner's control afterwards. An owner below Full approvals
+/// acts only on its own active run: once a person has taken the agent over,
+/// its turns and the questions they raise are that person's.
 ///
 /// A run settles when its main turn ends, while a background subagent may
-/// still wait on a decision. The owner may still turn that down, since a
+/// still wait on a decision. Such an owner may still turn that down, since a
 /// refusal authorizes no work, but approving it needs an active run.
 ///
-/// The person answers any agent's request, whoever started it and whether or
+/// The person answers and stops any agent, whoever started it and whether or
 /// not they took it over, as they do in its pane: a console refuses what is
 /// kept for later chats and sends them here. The daemon proves who they are,
 /// since a process it hosts can't connect without its session's authority
-/// unless the person typed it in a shell of theirs.
+/// unless the person typed it in a shell of theirs. A session on this computer
+/// with Full approvals may too, as the agent it is. Neither takes the agent
+/// from its owner, and both reach a chat no agent record is of by its session
+/// ID.
 ///
 /// The requests still waiting come back, with what an interrupt did to the
 /// agent's queue.
@@ -4701,77 +4821,93 @@ fn control(
 ) -> Result<(Vec<chat::Request>, Interrupted), String> {
     use crate::agent_execution::Control;
     let mut interrupted = Interrupted::default();
-    let by_person =
-        matches!(command, Control::Answer { .. }) && Answerer::of(host, authority)?.person;
+    let answerer = Answerer::of(host, authority)?;
+    let plain = plain_chat(host, authority, id)?;
     // Ownership first, so a caller cannot make the daemon keep a gate for an
-    // agent it does not own. The person answers any as its owner would.
-    let (agent, _) = answerable_status(host, authority, id)?;
-    if matches!(command, Control::Interrupt { .. }) && agent.origin != origin(host, authority)? {
-        // An automation's run is stopped through it, which then says so.
-        return Err(match agent.origin {
-            Origin::Automation { .. } => {
-                "An automation started this agent. `cagents automation cancel` stops its run".into()
-            }
-            _ => {
-                "This caller does not own the agent, so it can't interrupt it. Stop it in its pane in cagents"
-                    .into()
-            }
-        });
-    }
+    // agent it does not own.
+    let stranger = match &plain {
+        Some(_) => match answerer.origin {
+            Origin::Child { parent } if !answerer.person => Some(parent),
+            _ => None,
+        },
+        None => answerer.stranger_to(&answerable_status(host, authority, id)?.0),
+    };
     let gate = agent_gate(host, id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
-    if !by_person
+    let taken_over = plain.is_none()
         && registry(host)?
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .agent_is_interactive(id)?
-    {
+            .agent_is_interactive(id)?;
+    if taken_over && !answerer.reaches_any() {
         return Err("A person took this agent over; its controls are theirs".into());
     }
     // A turn the owner stops stays stopped, even one a confirmed update stops
     // too, and a run waiting to carry on such a turn ends with it, whether or
     // not a provider is running to interrupt.
-    let forgone = matches!(command, Control::Interrupt { .. }) && {
+    let forgone = plain.is_none() && matches!(command, Control::Interrupt { .. }) && {
         forgo_continuations(host, &registry(host)?, id)?.any()
     };
     // Why the turn of a provider that still runs can't be stopped.
     let mut unreachable = None;
     // With no provider live to interrupt, as while its conversation is opened
     // again, the interrupt still stands and withdraws what the owner queued.
-    let (agent, run, handle) = match answerable_provider(host, authority, id) {
-        Ok((agent, run, handle)) => (agent, run, Some(handle)),
-        Err(_) if forgone => {
-            let (agent, run) = status(host, authority, id)?;
-            (agent, run, None)
-        }
-        Err(error) if matches!(command, Control::Interrupt { .. }) => {
-            let (agent, run) = status(host, authority, id)?;
-            if agent.closed {
-                return Err(error);
+    let (target, handle) = match plain {
+        Some((session, handle)) => (Target::Chat(session), Some(handle)),
+        None => match answerable_provider(host, authority, id) {
+            Ok((agent, run, handle)) => (Target::Agent(agent, run), Some(handle)),
+            Err(_) if forgone => {
+                let (agent, run) = answerable_status(host, authority, id)?;
+                (Target::Agent(agent, run), None)
             }
-            // `has_no_process` knows only of chats.
-            let runs = matches!(agent.session, Some(HostedSession::Terminal(_)))
-                || !has_no_process(host, &agent)?;
-            unreachable = runs.then_some(error);
-            (agent, run, None)
-        }
-        Err(error) => return Err(error),
+            Err(error) if matches!(command, Control::Interrupt { .. }) => {
+                let (agent, run) = answerable_status(host, authority, id)?;
+                if agent.closed {
+                    return Err(error);
+                }
+                // `has_no_process` knows only of chats.
+                let runs = matches!(agent.session, Some(HostedSession::Terminal(_)))
+                    || !has_no_process(host, &agent)?;
+                unreachable = runs.then_some(error);
+                (Target::Agent(agent, run), None)
+            }
+            Err(error) => return Err(error),
+        },
     };
+    if let Some(by) = stranger {
+        let request = match command {
+            Control::Interrupt { .. } => "agent interrupt",
+            Control::Answer { .. } => "agent answer",
+        };
+        terminals::attribute(by, request, target.session());
+    }
     let answered = match command {
         Control::Interrupt {
             including_subagents,
         } => {
+            let who = match caller(host, authority)? {
+                (_, Some(session)) if !presenter::person_in(authority, session) => Who::Owner,
+                _ => Who::Person,
+            };
+            let (agent, run) = match (&target, &handle) {
+                (Target::Agent(agent, run), _) => (agent, run),
+                (Target::Chat(session), Some(handle)) => {
+                    interrupt_chat(host, session, handle, who, including_subagents)?;
+                    return Ok((displayed_requests(handle), interrupted));
+                }
+                (Target::Chat(_), None) => return Err(NO_LIVE_PROVIDER.into()),
+            };
             if let Some(HostedSession::Chat(session)) = &agent.session {
-                let who = match caller(host, authority)? {
-                    (_, Some(session)) if !presenter::person_in(authority, session) => Who::Owner,
-                    _ => Who::Person,
-                };
                 continuation::interrupted_by(host, session.id, who);
             }
-            // An interrupt stops all of the owner's work, so the prompts
-            // they queued behind the current run are withdrawn unsent.
-            // Messages others sent stay queued as runs, in order, and still
-            // arrive once the interrupted turn ends.
+            // An owner's interrupt stops all of its work, so the prompts it
+            // queued behind the current run are withdrawn unsent. Anyone
+            // else's leaves the queue as it is, as the person's Stop in the
+            // pane does, and so does an owner's once a person took the agent
+            // over, whose prompts may be among them. Messages others sent
+            // stay queued as runs, in order, and still arrive once the
+            // interrupted turn ends.
+            let withdraws = agent.origin == answerer.origin && (answerer.person || !taken_over);
             let registry = registry(host)?;
             let (unfinished, queued) = {
                 let store = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -4812,9 +4948,13 @@ fn control(
                 && handle
                     .as_ref()
                     .is_some_and(|handle| handle.parent_turn_active() == Some(true));
+            // With nothing under way, what waits for its turn stays.
+            let only_waits = !withdraws
+                && !run.state.is_terminal()
+                && handle.as_ref().is_none_or(|h| h.is_idle());
             // An earlier Stop may have withdrawn a newer prompt while the
             // provider still owns the preceding run.
-            if run.state.is_terminal()
+            if (run.state.is_terminal() || only_waits)
                 && !forgone
                 && active.is_none()
                 && !own_turn
@@ -4823,8 +4963,15 @@ fn control(
                 if let Some(error) = unreachable {
                     return Err(error);
                 }
-                let mut error =
-                    format!("The agent has no active run; its latest is {:?}", run.state);
+                let mut error = if only_waits {
+                    match agent.origin {
+                        Origin::Automation { .. } => "The agent has no active run; its automation's next waits to start. `cagents automation cancel` cancels it",
+                        _ => "The agent has no active run; its next waits to start. Only its owner can withdraw that, or close the agent to end it",
+                    }
+                    .to_owned()
+                } else {
+                    format!("The agent has no active run; its latest is {:?}", run.state)
+                };
                 if let Some(handle) = handle.as_ref().filter(|_| !left_running.is_empty()) {
                     error = format!(
                         "{error}. {} Use --including-subagents to stop what it left running.",
@@ -4835,7 +4982,7 @@ fn control(
             }
             for (run, queued) in unfinished.iter().zip(queued) {
                 match queued {
-                    Queued::Prompt => {
+                    Queued::Prompt if withdraws => {
                         if finish_failure_registry(
                             &registry,
                             run.id,
@@ -4845,7 +4992,7 @@ fn control(
                             interrupted.withdrawn.push(run.id);
                         }
                     }
-                    Queued::Message => {
+                    Queued::Prompt | Queued::Message => {
                         interrupted.next.get_or_insert(run.id);
                     }
                     Queued::No => {}
@@ -4863,6 +5010,9 @@ fn control(
             };
             match (active, &handle) {
                 (Some(active), handle) => {
+                    if let Some(by) = stranger {
+                        note_stopped_by(host, &[active], Some(by));
+                    }
                     if withdraw_undelivered(host, &mut dispatch, Some(active))? {
                         // The provider has no turn of this run to end, but an
                         // earlier one may have left subagents running.
@@ -4898,6 +5048,9 @@ fn control(
                                 false
                             }
                             stop => {
+                                if stop.is_err() && stranger.is_some() {
+                                    note_stopped_by(host, &[active], None);
+                                }
                                 stop.map_err(stopped)?;
                                 true
                             }
@@ -4973,7 +5126,7 @@ fn control(
             // child asked for. Any agent may refuse it, as the provider's
             // adapter reads the action. A plan approved into a mode the agent
             // could start its child in grants no more than that start would.
-            let provider = agent.spec.provider;
+            let provider = target.provider();
             let plan_mode = (request.kind == chat::RequestKind::Plan)
                 .then(|| chat::plan_approval_mode(&action).map(str::to_owned))
                 .flatten();
@@ -5019,7 +5172,7 @@ fn control(
                 answers,
             };
             let synchronization = super::chat::retained_actor::AnswerSync::capture(host, handle)?;
-            if (run.state.is_terminal() && !by_person) || ceiling.is_some() {
+            if (target.is_settled() && !answerer.reaches_any()) || ceiling.is_some() {
                 handle
                     .decline_answer(command)
                     .map_err(|error| match &ceiling {
@@ -5044,7 +5197,68 @@ fn control(
     Ok((requests, interrupted))
 }
 
-/// Interrupts an owned agent as [`control`] does, and says which prompts of
+/// What [`control`] acts on.
+enum Target {
+    Agent(Agent, Run),
+    /// A conversation no agent record is of; see [`plain_chat`].
+    Chat(chat::Session),
+}
+
+impl Target {
+    fn provider(&self) -> crate::agent::Provider {
+        match self {
+            Self::Agent(agent, _) => agent.spec.provider,
+            Self::Chat(session) => session.launch.provider,
+        }
+    }
+
+    fn session(&self) -> Option<TerminalId> {
+        match self {
+            Self::Agent(agent, _) => agent.session.as_ref().map(HostedSession::id),
+            Self::Chat(session) => Some(session.id),
+        }
+    }
+
+    /// Whether the agent's run ended, so that what still waits is its
+    /// background work's.
+    fn is_settled(&self) -> bool {
+        matches!(self, Self::Agent(_, run) if run.state.is_terminal())
+    }
+}
+
+/// Stops what a conversation no agent record is of is doing, as `who`.
+fn interrupt_chat(
+    host: &SharedHost,
+    session: &chat::Session,
+    handle: &chat::runtime::Handle,
+    who: Who,
+    including_subagents: bool,
+) -> Result<(), String> {
+    continuation::interrupted_by(host, session.id, who);
+    let left_running = subagents_left_running(handle);
+    if !left_running.is_empty() && including_subagents {
+        return stop_subagents(handle, left_running);
+    }
+    if !left_running.is_empty() {
+        return Err(format!(
+            "The chat has no turn under way. {} Use --including-subagents to stop what it left running.",
+            handle.work_hold().subagents().detail()
+        ));
+    }
+    if handle.is_idle() {
+        return Err("The chat isn't working on anything".into());
+    }
+    super::unfinished::stopping(host, Some(session.id), handle, || {
+        handle.interrupt_owned(None, including_subagents)
+    })
+    .map_err(String::from)?;
+    if including_subagents {
+        stop_included_subagents(session.launch.provider, handle)?;
+    }
+    Ok(())
+}
+
+/// Interrupts an agent as [`control`] does, and says which prompts of
 /// the owner's it withdrew and which waiting message runs next.
 pub(in crate::host) fn interrupt(
     host: &SharedHost,
@@ -5059,7 +5273,7 @@ pub(in crate::host) fn interrupt(
 }
 
 /// What each open agent whose status the caller may read lost when it
-/// stopped, those the person didn't start included, unless it still has a run
+/// stopped, those it didn't start included, unless it still has a run
 /// to go on with by itself; see [`crate::terminal_ipc::named::AgentsLost`].
 pub(in crate::host) fn losses(
     host: &SharedHost,
@@ -5069,7 +5283,7 @@ pub(in crate::host) fn losses(
     let Some(unfinished) = host.services().unfinished() else {
         return Ok(Vec::new());
     };
-    let owner = (!answerer.person).then_some(&answerer.origin);
+    let owner = (!answerer.reaches_any()).then_some(&answerer.origin);
     let registry = registry(host)?;
     let agents = registry
         .lock()
