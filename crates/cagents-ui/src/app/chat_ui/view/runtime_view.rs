@@ -3747,8 +3747,9 @@ impl Runtime {
                             Action::HistoryNewer(target)
                         })));
                     }
-                    let binding =
-                        word_delete(&press).or_else(|| text_editor::Binding::from_key_press(press));
+                    let selected = self.composer.selection_span().selection.is_some();
+                    let binding = crate::repository_widget::text_editor::deletion(&press, selected)
+                        .or_else(|| text_editor::Binding::from_key_press(press));
                     match binding {
                         Some(text_editor::Binding::Paste) => {
                             Some(text_editor::Binding::Custom(action(Action::Paste(target))))
