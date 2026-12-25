@@ -4093,8 +4093,8 @@ impl RepositoryRuntime {
         stage: bool,
     ) -> Result<HunkStaging, &'static str> {
         const NOT_NOW: &str = "The changes are being updated";
-        if let Some(reason) = self.hunks_withheld() {
-            return Err(reason);
+        if self.hunks_withheld() {
+            return Err("Show whitespace to stage or unstage these lines");
         }
         if self.blocks_navigation() {
             return Err("Save the file first");
@@ -4149,7 +4149,7 @@ impl RepositoryRuntime {
             Some((span, restored.to_owned()))
         });
         reversal.map_or_else(Task::none, |(span, restored)| {
-            self.revert(card, span, restored)
+            self.revert(card, span, &restored)
         })
     }
 
@@ -4164,7 +4164,7 @@ impl RepositoryRuntime {
             .and_then(|model| lines.of(model))
             .and_then(|lines| self.reverted_lines(&lines).ok());
         reversal.map_or_else(Task::none, |(span, restored)| {
-            self.revert(card, span, restored)
+            self.revert(card, span, &restored)
         })
     }
 
@@ -4174,8 +4174,8 @@ impl RepositoryRuntime {
         &self,
         lines: &super::diff_quote::Lines<'_>,
     ) -> Result<(Range<usize>, String), &'static str> {
-        if let Some(reason) = self.hunks_withheld() {
-            return Err(reason);
+        if self.hunks_withheld() {
+            return Err("Show whitespace to revert these lines");
         }
         if !self.can_revert_hunks() {
             return Err("The changes are being updated");
@@ -4189,7 +4189,7 @@ impl RepositoryRuntime {
         &mut self,
         card: CardId,
         span: Range<usize>,
-        restored: String,
+        restored: &str,
     ) -> Task<RepositoryAction> {
         let DocumentState::Editable(document) = &mut self.document else {
             return Task::none();
@@ -4198,16 +4198,7 @@ impl RepositoryRuntime {
         let end = caret_for_offset(&document.content, span.end);
         self.language
             .retire_completions(&mut self.completion_intent);
-        document.content.move_to(text_editor::Cursor {
-            position: end,
-            selection: ((start.line, start.column) != (end.line, end.column)).then_some(start),
-        });
-        let edit = if restored.is_empty() {
-            text_editor::Edit::Delete
-        } else {
-            text_editor::Edit::Paste(Arc::new(restored))
-        };
-        if let Applied::Changed(protocol) = document.apply(text_editor::Action::Edit(edit)) {
+        if let Applied::Changed(protocol) = document.restore(start, end, restored) {
             self.push_lsp_change(protocol);
         }
         Task::batch([self.markdown_task(card), self.working_diff_task(card)])

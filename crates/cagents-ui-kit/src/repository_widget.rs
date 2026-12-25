@@ -1009,6 +1009,12 @@ pub enum RepositoryAction {
         lines: LinesRef,
         stage: bool,
     },
+    /// A key asked for one of these and `reason` says why it can't be done. The
+    /// host shows it.
+    LinesRefused {
+        card: CardId,
+        reason: &'static str,
+    },
     /// [`Self::RevertHunk`] for the changes among the selected lines alone.
     RevertLines {
         card: CardId,
@@ -1325,6 +1331,7 @@ impl RepositoryAction {
             | Self::StageHunk { card, .. }
             | Self::StageLines { card, .. }
             | Self::RevertLines { card, .. }
+            | Self::LinesRefused { card, .. }
             | Self::RevertHunk { card, .. }
             | Self::ApplySourceSurface { card, .. }
             | Self::ApplyMarkdownMode { card, .. }

@@ -976,6 +976,13 @@ impl Cagents {
                     None => Task::none(),
                 }
             }
+            Message::Repository(RepositoryAction::LinesRefused { reason, .. }) => {
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    format!("{reason}."),
+                ));
+                Task::none()
+            }
             Message::ResolvedDiffBasis { card, basis } => {
                 let task = match self.cards.get_mut(&card) {
                     Some(CardRuntime::Repository(runtime)) => repository_task(

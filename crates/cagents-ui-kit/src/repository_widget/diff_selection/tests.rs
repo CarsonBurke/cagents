@@ -646,8 +646,11 @@ fn lines_that_changed_under_a_selection_are_neither_staged_nor_reverted() {
     assert_eq!(refusals(&pane), [true, true]);
     assert!(pane.runtime.line_staging(&earlier, true).is_none());
     let space = keyboard::Key::Character(" ".into());
-    let none = keyboard::Modifiers::empty();
-    assert!(pane.pressed(space, none, false).is_empty());
+    let pressed = pane.pressed(space, keyboard::Modifiers::empty(), false);
+    assert!(
+        matches!(pressed[..], [RepositoryAction::LinesRefused { .. }]),
+        "{pressed:?}"
+    );
 
     pane.drag(from, to);
     assert!(!pane.runtime.selection_altered());

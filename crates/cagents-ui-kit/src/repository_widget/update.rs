@@ -223,7 +223,8 @@ impl RepositoryRuntime {
             }
             RepositoryAction::StageSelected { .. }
             | RepositoryAction::StageHunk { .. }
-            | RepositoryAction::StageLines { .. } => Task::none(),
+            | RepositoryAction::StageLines { .. }
+            | RepositoryAction::LinesRefused { .. } => Task::none(),
             RepositoryAction::RevertLines { card, lines } => self.revert_lines(card, &lines),
             RepositoryAction::RevertHunk { card, hunk } => self.revert_hunk(card, &hunk),
             RepositoryAction::FileListUnchanged { identity } => {

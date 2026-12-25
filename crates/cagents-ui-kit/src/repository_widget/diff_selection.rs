@@ -407,10 +407,12 @@ impl RepositoryRuntime {
         if self.selection()?.is_empty() {
             return None;
         }
-        self.change_entries()
-            .iter()
-            .any(|(_, offered, refusal)| *offered == command && refusal.is_none())
-            .then(|| self.text_action(card, command))
+        let entries = self.change_entries();
+        let (_, _, refusal) = entries.iter().find(|(_, offered, _)| *offered == command)?;
+        Some(match *refusal {
+            Some(reason) => RepositoryAction::LinesRefused { card, reason },
+            None => self.text_action(card, command),
+        })
     }
 
     /// The whole lines the selection takes, and the side it is on.
