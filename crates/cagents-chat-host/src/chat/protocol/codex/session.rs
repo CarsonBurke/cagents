@@ -1216,7 +1216,6 @@ impl Codex {
     }
 
     pub(super) fn queue_after_turn(&mut self, interrupted: bool, step: &mut Step) {
-        self.goals.keep_turn();
         if interrupted {
             if self.stopped.is_none() {
                 self.stop_queue();
@@ -1544,7 +1543,7 @@ impl Codex {
             self.latest_turn = Some(id.into());
             self.latest_turn_evidence = source_order;
             self.goals.turn_began();
-            if let Some(item) = page["data"][0]["items"].get(0) {
+            for item in page["data"][0]["items"].as_array().into_iter().flatten() {
                 self.goals.turn_item(item);
             }
         }

@@ -1330,6 +1330,32 @@ fn a_waiting_conversation_is_tried_at_once_when_the_person_asks() {
     chat.assert_goes_on_where_it_is();
 }
 
+/// The daemon may be finding out by itself whether it can go on when the
+/// person presses Start.
+#[test]
+fn start_counts_while_the_daemon_looks_for_an_account() {
+    if isolated("host::agent_execution::continuation::tests::start_counts_while_the_daemon_looks_for_an_account").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_for_either(false);
+    let reservations = Arc::clone(chat.host.account_reservations());
+    let routing = account_selection::Routing::lock(&reservations);
+    let unused = Arc::strong_count(&reservations);
+    chat.reset_passed(RECHECK);
+    chat.look_now();
+    chat.continuations().wake();
+    eventually("an account being looked for", || {
+        Arc::strong_count(&reservations) > unused
+    });
+    assert_eq!(
+        chat.plan(Some(LimitWaitChange::Start)),
+        Some(LimitWaitState::Waiting)
+    );
+    assert_eq!(chat.prompts().len(), 1, "nothing was asked yet");
+    drop(routing);
+    chat.assert_goes_on_where_it_is();
+}
+
 /// Either is the person's word to go on, so their earlier Stop stands no more.
 #[test]
 fn having_a_conversation_go_on_lifts_the_stop() {

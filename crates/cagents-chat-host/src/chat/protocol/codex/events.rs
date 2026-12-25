@@ -1633,7 +1633,7 @@ impl Codex {
                         if awaiting_ack {
                             self.goals.turn_prompted();
                         } else {
-                            self.goals.turn_began();
+                            self.turn_began_by_itself(turn_id);
                         }
                         // Without it, a refusal asks again.
                         if self.submissions.turn_started()
