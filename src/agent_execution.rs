@@ -706,7 +706,7 @@ pub fn same_chat_process(a: &chat::Session, b: &chat::Session) -> bool {
     a.id == b.id
         && a.proof == b.proof
         && a.launch.provider == b.launch.provider
-        && a.launch.recipe == b.launch.recipe
+        && a.launch.recipe.starts_the_same(&b.launch.recipe)
 }
 
 pub fn same_terminal_process(a: &TerminalSession, b: &TerminalSession) -> bool {

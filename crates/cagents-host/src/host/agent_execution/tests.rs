@@ -7,6 +7,7 @@ mod full_access;
 mod late_stop;
 mod lead_mode;
 mod lost_helper;
+mod missing_cli;
 mod new_chat_defaults;
 mod observation_retry;
 #[cfg(target_os = "linux")]
@@ -20,6 +21,7 @@ pub(in crate::host) use resume::{confirmed_conversation, save_confirmed_claude_h
 mod retained_automation;
 pub(in crate::host) use retained_automation::{HandedOver, isolated_retained};
 mod sandbox_approval;
+mod saved_run;
 mod transcript;
 mod waiting_automation;
 mod working_directory;
