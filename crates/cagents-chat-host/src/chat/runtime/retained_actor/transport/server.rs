@@ -952,6 +952,13 @@ impl Server {
                         .taken(names)
                 )
             }
+            "taken_or_pending" => {
+                let (names,) = decode!((Vec<String>,));
+                let journal = self.journal.lock().unwrap_or_else(|p| p.into_inner());
+                let taken = journal.taken(names.clone());
+                let pending = journal.pending_names(names);
+                value!((taken, pending))
+            }
             "input_receipt" => {
                 let (identity,) = decode!((InputIdentity,));
                 value!(
@@ -1166,7 +1173,7 @@ impl Server {
                     }
                 };
                 let receipt = journal.admit_with_run(&identity, run)?;
-                journal.remember_names(&identity, names);
+                journal.remember_names(&identity, names)?;
                 self.changed.fetch_add(1, Ordering::Release);
                 match self.actor.enqueue_actor(command) {
                     Ok(reply) => {
@@ -1784,10 +1791,12 @@ impl Server {
                 revents: 0,
             }];
             if !self.installed {
-                // Hangup is always reported; no other startup event matters.
+                // XNU only registers the read filter when a read or hangup
+                // event is requested; Linux ignores POLLHUP in `events` and
+                // always reports hangup in `revents`.
                 events.push(libc::pollfd {
                     fd: startup.as_raw_fd(),
-                    events: 0,
+                    events: libc::POLLHUP,
                     revents: 0,
                 });
             }

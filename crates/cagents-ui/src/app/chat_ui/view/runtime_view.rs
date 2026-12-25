@@ -1242,6 +1242,7 @@ impl Runtime {
             None
         } else {
             self.followups_wait_for_access(&self.snapshot)
+                .filter(|&kind| self.access_wait_recovers_automatically(kind))
         };
         match self.snapshot.send_now {
             _ if self.holds_until_connected() => {
@@ -1255,6 +1256,9 @@ impl Runtime {
                 if standing.in_flight() && self.waiting_for_compaction() && send_now > 0 =>
             {
                 queued("waiting for compaction")
+            }
+            Some(_) if send_now > 0 && self.send_now_overdue() => {
+                ("Queued", Some(self.overdue_words()))
             }
             Some(chat::SendNow::Requested) if send_now > 0 => queued("sending now…"),
             Some(chat::SendNow::Delivering) if send_now > 0 => {
@@ -1348,6 +1352,7 @@ impl Runtime {
                  once the queue changes."
             )
             .into(),
+            Some(_) if self.send_now_overdue() => self.overdue_reason(one).into(),
             Some(chat::SendNow::Requested) => format!("Asking {provider} to take {it} now…").into(),
             Some(chat::SendNow::Delivering) => format!(
                 "{} in at {provider}'s next step, which can wait for work already under way, \
@@ -2611,6 +2616,7 @@ impl Runtime {
         let target = self.target;
         // Nothing is sent past a first message still waiting to go.
         let available = self.composer_available(transitioning);
+        let stop_available = self.stop_available(transitioning);
         // A new chat can't be made while the shared workspace is held.
         let can_copy_draft = available && provider_available && !waiting_for_workspace;
         let snapshot = &self.snapshot;
@@ -3699,13 +3705,16 @@ impl Runtime {
                 selected.is_some(),
                 modes.first().copied(),
                 self.turn_running(),
-                snapshot.stopping(),
+                snapshot.stopping() || self.stop_on_return,
             )
         };
-        let placeholder = match self.composer.quotes().len() {
-            0 => placeholder,
+        let placeholder = match self.composer.quotes() {
+            [] => placeholder,
             _ if transitioning || unsendable.is_some() || changes_plan => placeholder,
-            _ => "Ask about these lines",
+            quotes if quotes.iter().all(|quote| quote.subject() == Quoted::Lines) => {
+                "Ask about these lines"
+            }
+            _ => "Ask about this, or say what to do",
         };
         // Key bindings must remain available while the editor changes its own
         // contents. The action handler checks the current draft before sending;
@@ -4094,7 +4103,7 @@ impl Runtime {
                         )));
                     }
                     if snapshot.busy
-                        && available
+                        && stop_available
                         && !picking
                         && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
                     {
@@ -4202,7 +4211,7 @@ impl Runtime {
                         shown,
                         alternate,
                         enter_sends,
-                        snapshot.stopping(),
+                        snapshot.stopping() || self.stop_on_return,
                         send_refusal.clone(),
                     );
                     let control = crate::ui_controls::icon_button(name, tooltip)
@@ -4222,7 +4231,7 @@ impl Runtime {
                         control.into()
                     }
                 }
-                Trailing::Stop => self.stop_control(available),
+                Trailing::Stop => self.stop_control(stop_available),
                 Trailing::Dictate => self.dictation_control(shortcuts, !read_only)?,
             })
         })

@@ -422,6 +422,11 @@ while IFS= read -r frame; do
       [ ! -e "$HOME/../out-of-usage" ] || frame="$frame USAGE_LIMIT"
       # Read the prompt, then exit cleanly without a result.
       [ ! -e "$HOME/../exit-before-result" ] || exit 0
+      # Says something, then crashes in the middle of the turn.
+      if [ -e "$HOME/../crash-mid-turn" ]; then
+        printf '{"type":"assistant","uuid":"half-%s","message":{"id":"half-%s","role":"assistant","content":[{"type":"text","text":"HALF_OF_THE_WORK"}],"usage":{"input_tokens":7,"output_tokens":3}}}\n' "$n" "$n"
+        exit 3
+      fi
       case "$frame" in
         *'"/compact"'*)
           if [ -e "$HOME/../compact-provider" ]; then
@@ -604,11 +609,20 @@ while IFS= read -r frame; do
           # A background subagent asks, then the main turn ends without it.
           printf '{"type":"control_request","request_id":"background-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"}}}\n' "$n" "$n"
           ;;
+        *BACKGROUND_PLAN*)
+          printf '{"type":"control_request","request_id":"background-plan-%s","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"tool-%s","requires_user_interaction":true,"input":{"plan":"1. Edit"}}}\n' "$n" "$n"
+          ;;
       esac
       case "$frame" in
         *ASK_PERMISSION*)
           held=1
           printf '{"type":"control_request","request_id":"permission-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"}}}\n' "$n" "$n"
+          continue
+          ;;
+        # One that can be answered for the rest of the session.
+        *ASK_LASTING*)
+          held=1
+          printf '{"type":"control_request","request_id":"lasting-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"},"permission_suggestions":[{"type":"addRules","behavior":"allow","destination":"localSettings","rules":[{"toolName":"Bash","ruleContent":"true"}]}]}}\n' "$n" "$n"
           continue
           ;;
         *ASK_PLAN*)
@@ -3268,7 +3282,8 @@ fn retained_old_alias_preflights_current_agent_before_real_holder_release() {
         environment: Default::default(),
         unset_environment: Default::default(),
     };
-    let mut holder = chat::native_holder::spawn(process, original.clone()).unwrap();
+    let nothing = chat::native_holder::ProjectLimits::Nothing;
+    let mut holder = chat::native_holder::spawn(process, original.clone(), nothing).unwrap();
     context.installed();
     let owner = holders::evidence(
         &holders::socket(&holders::directory(Kind::Native).unwrap(), id),
@@ -6618,6 +6633,14 @@ fn an_agent_gives_its_children_no_more_permission_than_its_own() {
         panic!("{asked:?}")
     };
     assert_eq!(asked.kind, chat::RequestKind::Approval);
+    assert_eq!(action_ids(asked), ["deny"]);
+    assert!(
+        asked
+            .description
+            .contains("so it can't approve its child's tool requests"),
+        "{}",
+        asked.description
+    );
     let control = |command| -> Result<Vec<chat::Request>, String> {
         match process(
             &host,
@@ -6656,6 +6679,7 @@ fn an_agent_gives_its_children_no_more_permission_than_its_own() {
         .try_into()
         .unwrap();
     assert_eq!(plan.kind, chat::RequestKind::Plan);
+    assert_eq!(action_ids(&plan), ["approve:manual", "deny"]);
     let answer_plan = |action: &str| {
         process(
             &host,
@@ -6795,6 +6819,7 @@ done
         panic!("{asked:?}")
     };
     assert_eq!(asked.kind, chat::RequestKind::Question);
+    assert_eq!(action_ids(asked), ["cancel"]);
     let answer = |action: &str| {
         process(
             &host,
@@ -6969,6 +6994,11 @@ fn a_person_approving_a_limited_agent_s_child_leaves_the_child_with_it() {
     );
 }
 
+fn action_ids(request: &chat::Request) -> Vec<&str> {
+    let actions = request.actions.iter();
+    actions.map(|action| action.id.as_str()).collect()
+}
+
 /// Every request with which a channel or project closes and takes `session`,
 /// one of its conversations, along.
 fn closing_requests(session: &chat::Session, project: &Path) -> [ClientRequest; 5] {
@@ -6997,7 +7027,6 @@ fn closing_requests(session: &chat::Session, project: &Path) -> [ClientRequest; 
         },
     ]
 }
-
 fn pending(host: &SharedHost, authority: &Authority, agent: AgentId) -> Vec<chat::Request> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -7267,6 +7296,21 @@ fn a_limited_owner_declines_a_background_request_a_full_agent_may_approve() {
 
     let error = control(answer(&asked.id, "allow")).unwrap_err();
     assert!(error.contains("can't approve"), "{error}");
+    // The limited owner is offered only what it may answer, and told why the
+    // rest is missing. The person and a full agent may give every answer.
+    let [offered] = pending(&host, &owner, agent).try_into().unwrap();
+    assert_eq!(action_ids(&offered), ["deny"]);
+    assert!(
+        offered.description.ends_with(&error),
+        "{}",
+        offered.description
+    );
+    let [every] = pending_requests(&host, agent).try_into().unwrap();
+    assert_eq!(action_ids(&every), ["allow", "deny"]);
+    assert_eq!(every, *asked);
+    let [for_lead] = pending(&host, &lead, agent).try_into().unwrap();
+    assert_eq!(action_ids(&for_lead), ["allow", "deny"]);
+    assert_eq!(for_lead, *asked);
     let error = control(Control::Interrupt {
         including_subagents: true,
     })
@@ -7344,6 +7388,513 @@ fn a_limited_owner_declines_a_background_request_a_full_agent_may_approve() {
             .agent_is_interactive(agent)
             .unwrap(),
         "the owner keeps the agent"
+    );
+}
+
+#[test]
+fn settled_run_requests_offer_only_declines_and_refusal_tells_how_to_continue() {
+    if isolated("settled_run_requests_offer_only_declines_and_refusal_tells_how_to_continue")
+        .is_some()
+    {
+        return;
+    }
+    let (host, mut request, _path) = fixture();
+    let session_with = |key: &str, mode: &str| {
+        let mut request = request.clone();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some(mode.into());
+        request.prompt = key.into();
+        request.idempotency_key = key.into();
+        let accepted = submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        agent_authority(&host, accepted.agent.id)
+    };
+    let owner = session_with("parent", "default");
+    let lead = session_with("lead", "bypassPermissions");
+
+    // While a run is active, a limited owner is offered only what it may
+    // answer (`deny`), while a Full-approvals agent and the person see both.
+    request.prompt = "ASK_PERMISSION while active".into();
+    let active = submit(&host, &owner, request).unwrap();
+    let agent = active.agent.id;
+    let asked = pending(&host, &owner, agent);
+    let [asked] = asked.as_slice() else {
+        panic!("{asked:?}")
+    };
+    assert_eq!(
+        action_ids(asked),
+        ["deny"],
+        "limited owner on an active run is offered only deny: {:?}",
+        asked.actions
+    );
+    let lead_active = pending(&host, &lead, agent);
+    assert!(
+        action_ids(&lead_active[0]).contains(&"allow")
+            && action_ids(&lead_active[0]).contains(&"deny"),
+        "full agent on an active run still sees allow and deny: {:?}",
+        lead_active[0].actions
+    );
+    let person_active = pending(&host, &Authority::default(), agent);
+    assert!(
+        action_ids(&person_active[0]).contains(&"allow")
+            && action_ids(&person_active[0]).contains(&"deny"),
+        "person on an active run still sees allow and deny: {:?}",
+        person_active[0].actions
+    );
+    process(
+        &host,
+        owner.clone(),
+        Operation::Control {
+            agent,
+            command: Control::Answer {
+                request_id: asked.id.clone(),
+                action: "deny".into(),
+                answers: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, active.run.id).state, State::Succeeded);
+
+    // Once a run settles, a limited owner's `Operation::Requests` offers only
+    // declining actions, while a Full-approvals agent and the person still see allow.
+    let bg_perm = submit(
+        &host,
+        &owner,
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent),
+            prompt: "BACKGROUND_PERMISSION while the turn ends".into(),
+            idempotency_key: "bg-perm".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, bg_perm.run.id).state, State::Succeeded);
+    let owner_asked = pending(&host, &owner, agent);
+    let [owner_asked] = owner_asked.as_slice() else {
+        panic!("{owner_asked:?}")
+    };
+    assert_eq!(action_ids(owner_asked), ["deny"]);
+    let lead_asked = pending(&host, &lead, agent);
+    assert!(action_ids(&lead_asked[0]).contains(&"allow"));
+    assert!(action_ids(&lead_asked[0]).contains(&"deny"));
+    let person_asked = pending(&host, &Authority::default(), agent);
+    assert!(action_ids(&person_asked[0]).contains(&"allow"));
+    assert!(action_ids(&person_asked[0]).contains(&"deny"));
+    process(
+        &host,
+        owner.clone(),
+        Operation::Control {
+            agent,
+            command: Control::Answer {
+                request_id: owner_asked.id.clone(),
+                action: "deny".into(),
+                answers: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    eventually(
+        || {
+            matches!(
+                process(&host, owner.clone(), Operation::Requests(agent)),
+                Ok(Reply::Requests(requests)) if requests.is_empty()
+            )
+        },
+        "the background permission request was never resolved",
+    );
+
+    // A non-declining answer refused solely because the run settled tells the
+    // caller to refuse it and start the agent again, while refusing succeeds.
+    let bg_plan = submit(
+        &host,
+        &owner,
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent),
+            prompt: "BACKGROUND_PLAN while the turn ends".into(),
+            idempotency_key: "bg-plan".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, bg_plan.run.id).state, State::Succeeded);
+    let owner_plan = pending(&host, &owner, agent);
+    let [owner_plan] = owner_plan.as_slice() else {
+        panic!("{owner_plan:?}")
+    };
+    assert_eq!(action_ids(owner_plan), ["deny"]);
+    assert!(
+        !owner_plan.description.contains("It can approve"),
+        "{}",
+        owner_plan.description
+    );
+    let refused = process(
+        &host,
+        owner.clone(),
+        Operation::Control {
+            agent,
+            command: Control::Answer {
+                request_id: owner_plan.id.clone(),
+                action: "approve:manual".into(),
+                answers: Vec::new(),
+            },
+        },
+    )
+    .unwrap_err();
+    assert!(
+        refused.contains("Succeeded")
+            && refused.contains("only refuse")
+            && refused.contains("`cagents agent send`")
+            && refused.contains("Full approvals"),
+        "{refused}"
+    );
+    assert!(
+        owner_plan.description.ends_with(&refused),
+        "{}\nvs\n{refused}",
+        owner_plan.description
+    );
+    let refused_edits = process(
+        &host,
+        owner.clone(),
+        Operation::Control {
+            agent,
+            command: Control::Answer {
+                request_id: owner_plan.id.clone(),
+                action: "approve:acceptEdits".into(),
+                answers: Vec::new(),
+            },
+        },
+    )
+    .unwrap_err();
+    assert!(
+        refused_edits.contains("It can only keep the child planning")
+            && !refused_edits.contains("It can approve"),
+        "{refused_edits}"
+    );
+    process(
+        &host,
+        owner.clone(),
+        Operation::Control {
+            agent,
+            command: Control::Answer {
+                request_id: owner_plan.id.clone(),
+                action: "deny".into(),
+                answers: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    eventually(
+        || {
+            matches!(
+                process(&host, owner.clone(), Operation::Requests(agent)),
+                Ok(Reply::Requests(requests)) if requests.is_empty()
+            )
+        },
+        "the background plan request was never resolved",
+    );
+    let followup = submit(
+        &host,
+        &owner,
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent),
+            prompt: "start again after declining".into(),
+            idempotency_key: "after-plan-decline".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, followup.run.id).state, State::Succeeded);
+
+    // Answering one of two pending requests on an active run filters the
+    // remaining requests returned by `Control::Answer` through the same rule.
+    let both_run = submit(
+        &host,
+        &owner,
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent),
+            prompt: "BACKGROUND_PLAN ASK_PERMISSION".into(),
+            idempotency_key: "active-two-requests".into(),
+        },
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let both = loop {
+        if let Ok(Reply::Requests(requests)) =
+            process(&host, owner.clone(), Operation::Requests(agent))
+            && requests.len() == 2
+        {
+            break requests;
+        }
+        assert!(Instant::now() < deadline, "both requests never arrived");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let plan_req = both
+        .iter()
+        .find(|req| req.kind == chat::RequestKind::Plan)
+        .expect("plan request");
+    let perm_req = both
+        .iter()
+        .find(|req| req.kind == chat::RequestKind::Approval)
+        .expect("approval request");
+    assert_eq!(action_ids(plan_req), ["approve:manual", "deny"]);
+    assert_eq!(action_ids(perm_req), ["deny"]);
+    let Ok(Reply::Requests(remaining)) = process(
+        &host,
+        owner.clone(),
+        Operation::Control {
+            agent,
+            command: Control::Answer {
+                request_id: plan_req.id.clone(),
+                action: "deny".into(),
+                answers: Vec::new(),
+            },
+        },
+    ) else {
+        panic!("answering plan should return remaining requests");
+    };
+    let [remaining_perm] = remaining.as_slice() else {
+        panic!("expected remaining approval: {remaining:?}")
+    };
+    assert_eq!(remaining_perm.id, perm_req.id);
+    assert_eq!(action_ids(remaining_perm), ["deny"]);
+    assert!(
+        remaining_perm
+            .description
+            .contains("can't approve its child's tool requests"),
+        "{}",
+        remaining_perm.description
+    );
+    process(
+        &host,
+        owner.clone(),
+        Operation::Control {
+            agent,
+            command: Control::Answer {
+                request_id: perm_req.id.clone(),
+                action: "deny".into(),
+                answers: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, both_run.run.id).state, State::Succeeded);
+
+    // Once a person takes the agent over, its limited owner is offered no
+    // actions (not even deny) and told so in the description, while a local
+    // Full-approvals agent and the person still see every answer.
+    let taken_run = submit(
+        &host,
+        &owner,
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent),
+            prompt: "ASK_PERMISSION while taken over".into(),
+            idempotency_key: "taken-over-perm".into(),
+        },
+    )
+    .unwrap();
+    let [taken_asked]: [chat::Request; 1] = pending(&host, &lead, agent).try_into().unwrap();
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .claim_agent_interaction(agent, None)
+        .unwrap();
+    let [owner_taken]: [chat::Request; 1] = pending(&host, &owner, agent).try_into().unwrap();
+    assert!(
+        owner_taken.actions.is_empty(),
+        "taken-over agent offers no actions to limited owner: {:?}",
+        owner_taken.actions
+    );
+    assert!(
+        owner_taken
+            .description
+            .ends_with(super::settings::TAKEN_OVER),
+        "{}",
+        owner_taken.description
+    );
+    let refused_taken = process(
+        &host,
+        owner.clone(),
+        Operation::Control {
+            agent,
+            command: Control::Answer {
+                request_id: taken_asked.id,
+                action: "deny".into(),
+                answers: Vec::new(),
+            },
+        },
+    )
+    .unwrap_err();
+    assert_eq!(refused_taken, super::settings::TAKEN_OVER);
+    let [lead_taken]: [chat::Request; 1] = pending(&host, &lead, agent).try_into().unwrap();
+    assert!(action_ids(&lead_taken).contains(&"allow"));
+    assert!(action_ids(&lead_taken).contains(&"deny"));
+    let [person_taken]: [chat::Request; 1] = pending(&host, &Authority::default(), agent)
+        .try_into()
+        .unwrap();
+    assert!(action_ids(&person_taken).contains(&"allow"));
+    assert!(action_ids(&person_taken).contains(&"deny"));
+    process(
+        &host,
+        Authority::default(),
+        Operation::Control {
+            agent,
+            command: Control::Answer {
+                request_id: person_taken.id,
+                action: "deny".into(),
+                answers: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, taken_run.run.id).state, State::Succeeded);
+
+    // On a plain chat (no agent record), a local Full-approvals agent is still
+    // limited to refusal when Codex marks a request for a person, while the
+    // person sees every answer and a limited owner cannot read the chat.
+    let plain_id = TerminalId::new();
+    let plain_session = chat::Session {
+        id: plain_id,
+        proof: Some(host.lock().unwrap().proof().clone()),
+        terminal: None,
+        native_continuity: Default::default(),
+        owned_codex_listener: None,
+        launch: chat::Launch {
+            provider: Provider::Codex,
+            recipe: crate::model::LaunchRecipe::shell("/fixture".into()).unwrap(),
+            session_id: None,
+            draft_model: None,
+        },
+    };
+    let marked_request = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "marked-1".into(),
+        title: "Command approval".into(),
+        description: "Run: deploy".into(),
+        fields: Vec::new(),
+        actions: vec![
+            chat::Choice {
+                id: "decision-0".into(),
+                label: chat::subject::ALLOW_ONCE.into(),
+                description: String::new(),
+            },
+            chat::Choice {
+                id: "decision-1".into(),
+                label: chat::subject::DENY.into(),
+                description: String::new(),
+            },
+        ],
+        subject: Some(Box::new(chat::Subject {
+            notes: vec![chat::subject::PERSON_DECIDES.into()],
+            allows: Some("decision-0".into()),
+            refuses: Some("decision-1".into()),
+            ..Default::default()
+        })),
+    };
+    let plain_handle = chat::runtime::Handle::fixture_asking_remote(vec![marked_request.clone()]);
+    host.lock().unwrap().chats.insert(
+        plain_id,
+        crate::host::chat::Record {
+            console_recipe: None,
+            paired_terminal: None,
+            source_process: None,
+            completion_observed: false,
+            stream: crate::host::chat::presentation::ChatStream::shared(
+                plain_handle,
+                uuid::Uuid::new_v4(),
+                &plain_session,
+                Default::default(),
+                Default::default(),
+            ),
+        },
+    );
+    let plain_agent_id = AgentId::from_uuid(plain_id.as_uuid());
+    let Ok(Reply::Requests(person_plain)) = process(
+        &host,
+        Authority::default(),
+        Operation::Requests(plain_agent_id),
+    ) else {
+        panic!("person should read plain chat requests");
+    };
+    assert_eq!(person_plain, [marked_request]);
+    let Ok(Reply::Requests(lead_plain)) = process(&host, lead, Operation::Requests(plain_agent_id))
+    else {
+        panic!("local full agent should read plain chat requests");
+    };
+    let [lead_plain] = lead_plain.as_slice() else {
+        panic!("{lead_plain:?}")
+    };
+    assert_eq!(action_ids(lead_plain), ["decision-1"]);
+    assert_eq!(lead_plain.subject.as_ref().unwrap().allows, None);
+    assert_eq!(
+        lead_plain.subject.as_ref().unwrap().refuses.as_deref(),
+        Some("decision-1")
+    );
+    assert!(
+        lead_plain
+            .description
+            .contains("Codex marks it for a person"),
+        "{}",
+        lead_plain.description
+    );
+    assert!(
+        process(&host, owner, Operation::Requests(plain_agent_id)).is_err(),
+        "limited owner must not read an unowned plain chat"
+    );
+}
+
+#[test]
+fn offered_requests_uses_declined_by_and_filters_outlasts_chat() {
+    let choice = |id: &str, label: &str, description: &str| chat::Choice {
+        id: id.into(),
+        label: label.into(),
+        description: description.into(),
+    };
+    let request = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "req-1".into(),
+        title: "Tool approval".into(),
+        description: "ls".into(),
+        fields: Vec::new(),
+        actions: vec![
+            choice("allow", "Allow", ""),
+            choice("deny", "Deny", ""),
+            choice("cancel", "Always allow", chat::ACP_LASTING_DESCRIPTION),
+            choice("reject", "Always reject", chat::ACP_LASTING_DESCRIPTION),
+            choice(
+                "decline",
+                "Always refuse",
+                chat::ACP_REJECT_ONCE_DESCRIPTION,
+            ),
+        ],
+        subject: Some(Box::new(chat::Subject {
+            allows: Some("allow".into()),
+            refuses: Some("decline".into()),
+            ..Default::default()
+        })),
+    };
+    let handle = chat::runtime::Handle::fixture_asking_remote(vec![request]);
+    let filtered = super::offered_requests(&handle, &super::Answers::least(Provider::Antigravity));
+    let [only] = filtered.as_slice() else {
+        panic!("{filtered:?}")
+    };
+    let ids: Vec<&str> = only.actions.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["deny", "decline"]);
+    assert_eq!(only.subject.as_ref().unwrap().allows, None);
+    assert_eq!(
+        only.subject.as_ref().unwrap().refuses.as_deref(),
+        Some("decline")
+    );
+    assert!(
+        only.description
+            .contains("can't approve its child's tool requests"),
+        "{}",
+        only.description
     );
 }
 
@@ -8943,6 +9494,19 @@ fn a_prompt_answering_automations_sessions_list_only_when_everything_is_asked_fo
     assert!(sessions.contains(&answering));
     assert_eq!(left_out, 0);
     close(&host, &Authority::default(), user.agent.id).unwrap();
+}
+
+#[test]
+fn a_limit_on_some_of_an_account_s_models_lets_a_follow_up_try_another() {
+    let limit = crate::agent_execution::directory::UsageLimit {
+        summary: "weekly limit reached".into(),
+        reset: None,
+        resets_at: Some(1_798_200_000),
+    };
+    let holds = |provider| follow_up_limit(provider, limit.clone()).resets_at.is_some();
+    assert!(holds(Provider::Claude));
+    assert!(holds(Provider::Codex));
+    assert!(!holds(Provider::Antigravity));
 }
 
 #[test]

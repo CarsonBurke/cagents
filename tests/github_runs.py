@@ -731,6 +731,31 @@ Post job cleanup."""))
         self.assertIn("macOS behavior: failed in Test", self.read()[0][MAC]["detail"])
         self.assertEqual(asked(due + 48 * hour), [])
 
+    def test_a_narrow_macos_dispatch_neither_clears_failure_nor_suppresses_daily_run(self):
+        hour = 60 * 60
+        due, asked, runs, start = self.nightly()
+        self.answers = [["workflows/macos.yml/runs", 200, {}, json.dumps({"workflow_runs": []})], [start, 204, {}, ""]]
+
+        self.now = due
+        self.run_at(1, "failure", path=MAC, event="schedule", display_title="macOS behavior")
+        self.job(1, name="macOS behavior")
+        failed, _ = self.read()
+        self.assertIn("macOS behavior: failed in Test", failed[MAC]["detail"])
+
+        # A passing narrow dispatch on main must neither clear the failure nor count as the day's run.
+        self.now = due + 24 * hour + 30 * 60
+        narrow_title = "macOS behavior [narrow: step=daemon suite=chat-host filter=push_tests]"
+        self.run_at(2, "success", path=MAC, event="workflow_dispatch", display_title=narrow_title)
+        known, _ = self.read()
+        self.assertEqual(known[MAC]["detail"], failed[MAC]["detail"])
+        self.assertIsNone(known[MAC].get("passed"))
+        self.assertEqual(asked(due + 25 * hour + 1), [runs, start])
+
+        # A failing narrow dispatch on main must not replace main's reported state either.
+        self.run_at(3, "failure", path=MAC, event="workflow_dispatch", display_title=narrow_title)
+        self.job(3, name="macOS behavior")
+        self.assertEqual(self.read()[0][MAC]["detail"], failed[MAC]["detail"])
+
     def test_a_daily_run_no_machine_took_hides_no_failure(self):
         self.run_at(1, "success", path=MAC, event="schedule")
         self.run_at(2, "failure", path=MAC, event="schedule")

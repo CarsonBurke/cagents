@@ -1,9 +1,12 @@
 //! Candidate records and their timeline share a transaction. The database is
 //! independent of the workspace registry so older daemons leave it intact.
 
-use std::{collections::HashMap, path::Path, time::Duration};
+use std::{collections::HashMap, io, path::Path, time::Duration};
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, types::Type};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+    types::Type,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
@@ -29,6 +32,72 @@ const DISCARDED: &str = "json_extract(record, '$.state') = 'Discarded'";
 type Result<T> = std::result::Result<T, String>;
 
 pub(super) struct Store(Connection, u64);
+
+#[derive(Debug)]
+pub(in crate::host) struct OpenError {
+    pub(in crate::host) message: String,
+    pub(in crate::host) retryable: bool,
+}
+
+impl OpenError {
+    pub(super) fn permanent(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+        }
+    }
+
+    fn from_io(error: io::Error) -> Self {
+        let retryable = !matches!(
+            error.kind(),
+            io::ErrorKind::PermissionDenied
+                | io::ErrorKind::InvalidInput
+                | io::ErrorKind::ReadOnlyFilesystem
+        );
+        Self {
+            message: database(error),
+            retryable,
+        }
+    }
+
+    fn from_sqlite(error: rusqlite::Error) -> Self {
+        let retryable = matches!(
+            error.sqlite_error_code(),
+            Some(
+                ErrorCode::DatabaseBusy
+                    | ErrorCode::DatabaseLocked
+                    | ErrorCode::SystemIoFailure
+                    | ErrorCode::DiskFull
+                    | ErrorCode::CannotOpen
+                    | ErrorCode::OutOfMemory
+                    | ErrorCode::OperationInterrupted
+                    | ErrorCode::FileLockingProtocolFailed
+            )
+        );
+        Self {
+            message: database(error),
+            retryable,
+        }
+    }
+
+    fn from_migration(message: String) -> Self {
+        let retryable = [
+            "database is locked",
+            "database table is locked",
+            "disk I/O error",
+            "database or disk is full",
+            "out of memory",
+        ]
+        .iter()
+        .any(|needle| message.contains(needle));
+        Self { message, retryable }
+    }
+}
+
+fn write_tx(db: &mut Connection) -> Result<Transaction<'_>> {
+    db.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(database)
+}
 
 pub(super) fn commit_change(tx: Transaction<'_>, revision: &mut u64) -> Result<()> {
     tx.commit().map_err(database)?;
@@ -61,24 +130,40 @@ pub(super) fn encode(value: &impl Serialize) -> Result<String> {
 
 impl Store {
     pub(super) fn open(path: &Path) -> Result<Self> {
-        crate::secure_file::prepare_private_sqlite_file(path).map_err(database)?;
-        let mut db = Connection::open(path).map_err(database)?;
-        db.busy_timeout(Duration::from_secs(1)).map_err(database)?;
+        Self::open_detailed(path).map_err(|error| error.message)
+    }
+
+    pub(super) fn open_detailed(path: &Path) -> std::result::Result<Self, OpenError> {
+        crate::secure_file::prepare_private_sqlite_file(path).map_err(OpenError::from_io)?;
+        let mut db = Connection::open(path).map_err(OpenError::from_sqlite)?;
+        db.busy_timeout(Duration::from_secs(1))
+            .map_err(OpenError::from_sqlite)?;
         // Check before changing journal mode or touching any rows. A downgrade
         // can operate the rest of the daemon with the candidate store closed.
         let version = |db: &Connection| {
             db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
-                .map_err(database)
+                .map_err(OpenError::from_sqlite)
         };
-        let newer = || database("this database requires a newer version of cagents");
+        let newer = || {
+            let message = database("this database requires a newer version of cagents");
+            OpenError::permanent(message)
+        };
         if version(&db)? > SCHEMA_VERSION {
             return Err(newer());
         }
-        db.execute_batch("PRAGMA journal_mode=WAL;")
-            .map_err(database)?;
+        let mode: String = db
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+            .map_err(OpenError::from_sqlite)?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(OpenError::permanent(database(format!(
+                "SQLite journal mode is `{mode}`, but WAL is required"
+            ))));
+        }
+        db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
+            .map_err(OpenError::from_sqlite)?;
         let tx = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(database)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(OpenError::from_sqlite)?;
         match version(&tx)? {
             0 => {
                 tx.execute_batch(
@@ -104,9 +189,9 @@ impl Store {
                     );
                     CREATE INDEX events_candidate ON events(candidate, sequence);",
                 )
-                .map_err(database)?;
+                .map_err(OpenError::from_sqlite)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-                    .map_err(database)?;
+                    .map_err(OpenError::from_sqlite)?;
             }
             SCHEMA_VERSION => {}
             _ => return Err(newer()),
@@ -119,7 +204,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS candidates_active_project
                  ON candidates(project, sequence) WHERE {ACTIVE};"
         ))
-        .map_err(database)?;
+        .map_err(OpenError::from_sqlite)?;
         // These additions are independent of the v1 layout. Older daemons
         // can still read and edit records. Author identity lives outside the
         // record JSON so an older writer cannot erase fields it cannot decode.
@@ -141,12 +226,10 @@ impl Store {
                  session TEXT NOT NULL
              );",
         )
-        .map_err(database)?;
-        reopen_queued(&tx)?;
-        super::item_store::migrate(&tx)?;
-        tx.commit().map_err(database)?;
-        db.execute_batch("PRAGMA foreign_keys=ON;")
-            .map_err(database)?;
+        .map_err(OpenError::from_sqlite)?;
+        reopen_queued(&tx).map_err(OpenError::from_migration)?;
+        super::item_store::migrate(&tx).map_err(OpenError::from_migration)?;
+        tx.commit().map_err(OpenError::from_sqlite)?;
         Ok(Self(db, 0))
     }
 
@@ -155,7 +238,7 @@ impl Store {
     }
 
     pub(super) fn begin_tx(&mut self) -> Result<(Transaction<'_>, &mut u64)> {
-        let tx = self.0.transaction().map_err(database)?;
+        let tx = write_tx(&mut self.0)?;
         Ok((tx, &mut self.1))
     }
 
@@ -185,29 +268,14 @@ impl Store {
     }
 
     pub(super) fn created(&self, id: CandidateId, key: &str) -> Result<Option<Candidate>> {
-        self.0
-            .query_row(
-                "SELECT record, create_key FROM candidates WHERE id=?1",
-                [id.to_string()],
-                |row| Ok((decode(row, 0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()
-            .map_err(database)?
-            .map(|(candidate, saved)| {
-                if key == saved {
-                    Ok(candidate)
-                } else {
-                    Err("That candidate ID already names different work".into())
-                }
-            })
-            .transpose()
+        created(&self.0, id, key)
     }
 
     pub(super) fn create(&mut self, candidate: Candidate, key: &str) -> Result<Candidate> {
-        if let Some(existing) = self.created(candidate.id, key)? {
+        let tx = write_tx(&mut self.0)?;
+        if let Some(existing) = created(&tx, candidate.id, key)? {
             return Ok(existing);
         }
-        let tx = self.0.transaction().map_err(database)?;
         tx.execute(
             "INSERT INTO candidates(id, project, record, create_key) VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -280,14 +348,10 @@ impl Store {
             .map(|path| path.to_str().ok_or("The project path must be UTF-8"))
             .transpose()?;
         let mut sql =
-            String::from("SELECT sequence, record FROM candidates WHERE sequence < :before");
+            String::from("SELECT sequence, id, record FROM candidates WHERE sequence < :before");
         let mut bindings: Vec<(&str, &dyn rusqlite::ToSql)> = Vec::new();
         let before = before.unwrap_or(i64::MAX);
-        let fetch = limit as i64 + 1;
-        bindings.extend([
-            (":before", &before as &dyn rusqlite::ToSql),
-            (":limit", &fetch),
-        ]);
+        bindings.push((":before", &before as &dyn rusqlite::ToSql));
         if let Some(project) = &project {
             sql.push_str(" AND project = :project");
             bindings.push((":project", project));
@@ -312,15 +376,31 @@ impl Store {
                     FROM json_each(:pr_worktrees)
                 ))"));
         }
-        sql.push_str(" ORDER BY sequence DESC LIMIT :limit");
+        sql.push_str(" ORDER BY sequence DESC");
         let mut statement = self.0.prepare_cached(&sql).map_err(database)?;
-        let mut rows = statement
+        let raw = statement
             .query_map(bindings.as_slice(), |row| {
-                Ok((row.get::<_, i64>(0)?, decode(row, 1)?))
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })
-            .map_err(database)?
-            .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(database)?;
+        let mut rows = Vec::new();
+        for row in raw {
+            let (sequence, id, record) = row.map_err(database)?;
+            if let Some(candidate) = crate::host::model::records::readable(
+                "candidates",
+                &id,
+                serde_json::from_str::<Candidate>(&record),
+            ) {
+                rows.push((sequence, candidate));
+                if rows.len() > limit {
+                    break;
+                }
+            }
+        }
         let earlier = earlier(&mut rows, limit, |(cursor, _)| *cursor);
         Ok(ListPage {
             candidates: rows.into_iter().map(|(_, record)| record).collect(),
@@ -329,13 +409,27 @@ impl Store {
     }
 
     pub(super) fn active(&self) -> Result<Vec<Candidate>> {
-        self.0
-            .prepare_cached(&format!("SELECT record FROM candidates WHERE {ACTIVE}"))
-            .map_err(database)?
-            .query_map([], |row| decode(row, 0))
-            .map_err(database)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(database)
+        let mut statement = self
+            .0
+            .prepare_cached(&format!("SELECT id, record FROM candidates WHERE {ACTIVE}"))
+            .map_err(database)?;
+        let raw = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(database)?;
+        let mut candidates = Vec::new();
+        for row in raw {
+            let (id, record) = row.map_err(database)?;
+            if let Some(candidate) = crate::host::model::records::readable(
+                "candidates",
+                &id,
+                serde_json::from_str::<Candidate>(&record),
+            ) {
+                candidates.push(candidate);
+            }
+        }
+        Ok(candidates)
     }
 
     pub(super) fn timeline(
@@ -349,17 +443,36 @@ impl Store {
             .0
             .prepare_cached(
                 "SELECT sequence, at_ms, kind FROM events
-                 WHERE candidate=?1 AND sequence < ?2 ORDER BY sequence DESC LIMIT ?3",
+                 WHERE candidate=?1 AND sequence < ?2 ORDER BY sequence DESC",
             )
             .map_err(database)?;
-        let mut events = statement
-            .query_map(
-                params![id.to_string(), before.unwrap_or(i64::MAX), limit as i64 + 1],
-                read_event,
-            )
-            .map_err(database)?
-            .collect::<rusqlite::Result<Vec<_>>>()
+        let raw = statement
+            .query_map(params![id.to_string(), before.unwrap_or(i64::MAX)], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
             .map_err(database)?;
+        let mut events = Vec::new();
+        for row in raw {
+            let (sequence, at_ms, kind) = row.map_err(database)?;
+            if let Some(kind) = crate::host::model::records::readable(
+                "candidate_events",
+                &sequence.to_string(),
+                serde_json::from_str::<EventKind>(&kind),
+            ) {
+                events.push(Event {
+                    sequence,
+                    at_ms,
+                    kind,
+                });
+                if events.len() > limit {
+                    break;
+                }
+            }
+        }
         let earlier = earlier(&mut events, limit, |event| event.sequence);
         events.reverse();
         Ok(TimelinePage {
@@ -376,7 +489,7 @@ impl Store {
         id: CandidateId,
         edit: impl FnOnce(&mut Candidate) -> Result<Vec<EventKind>>,
     ) -> Result<Candidate> {
-        let tx = self.0.transaction().map_err(database)?;
+        let tx = write_tx(&mut self.0)?;
         let mut candidate = candidate(&tx, id)?;
         let original = candidate.clone();
         let events = edit(&mut candidate)?;
@@ -442,14 +555,9 @@ impl Store {
             .map_err(database)
     }
 
+    #[cfg(test)]
     pub(super) fn branch_tips(&self, id: CandidateId) -> Result<Option<(String, String)>> {
-        self.0
-            .query_row(
-                "SELECT head, base FROM candidates WHERE id=?1",
-                [id.to_string()],
-                |row| Ok(Option::zip(row.get(0)?, row.get(1)?)),
-            )
-            .map_err(database)
+        branch_tips(&self.0, id)
     }
 
     pub(super) fn observe(
@@ -458,10 +566,10 @@ impl Store {
         previous: Option<&(String, String)>,
         observed: Observation,
     ) -> Result<bool> {
-        if self.branch_tips(id)?.as_ref() != previous {
+        let tx = write_tx(&mut self.0)?;
+        if branch_tips(&tx, id)?.as_ref() != previous {
             return Ok(false);
         }
-        let tx = self.0.transaction().map_err(database)?;
         let mut candidate = candidate(&tx, id)?;
         touch(&mut candidate);
         let mut changed = false;
@@ -498,12 +606,13 @@ impl Store {
         tips: Option<&(String, String)>,
         stat: Option<DiffStat>,
     ) -> Result<bool> {
-        if self.branch_tips(id)?.as_ref() != tips {
+        let tx = write_tx(&mut self.0)?;
+        if branch_tips(&tx, id)?.as_ref() != tips {
             return Ok(false);
         }
-        let changed = write_diff_stat(&self.0, id, tips, stat)?;
+        let changed = write_diff_stat(&tx, id, tips, stat)?;
         if changed {
-            self.invalidate();
+            commit_change(tx, &mut self.1)?;
         }
         Ok(changed)
     }
@@ -520,12 +629,18 @@ impl Store {
     }
 
     pub(super) fn reserve_channel(&mut self, id: CandidateId, channel: ChannelId) -> Result<()> {
-        let tx = self.0.transaction().map_err(database)?;
+        let tx = write_tx(&mut self.0)?;
         let mut candidate = candidate(&tx, id)?;
         candidate.channel = Some(channel);
+        let record = crate::host::model::records::over_stored(
+            &tx,
+            "SELECT record FROM candidates WHERE id=?1",
+            id,
+            &candidate,
+        )?;
         tx.execute(
             "UPDATE candidates SET channel=?2, record=?3 WHERE id=?1",
-            params![id.to_string(), channel.to_string(), encode(&candidate)?],
+            params![id.to_string(), channel.to_string(), record],
         )
         .map_err(database)?;
         commit_change(tx, &mut self.1)
@@ -573,6 +688,16 @@ impl Store {
         Ok(agents)
     }
 
+    pub(super) fn has_feedback(&self, feedback_id: Uuid) -> Result<bool> {
+        self.0
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE feedback_id=?1)",
+                [feedback_id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(database)
+    }
+
     /// Records feedback before it is handed over, `by` an agent or the person.
     /// The same again finds the first.
     pub(super) fn begin_feedback(
@@ -582,7 +707,7 @@ impl Store {
         kind: EventKind,
         by: Option<Reviewer>,
     ) -> Result<Event> {
-        let tx = self.0.transaction().map_err(database)?;
+        let tx = write_tx(&mut self.0)?;
         let mut candidate = candidate(&tx, id)?;
         let existing = tx
             .query_row(
@@ -650,7 +775,7 @@ impl Store {
         mut written: Event,
         delivery: FeedbackDelivery,
     ) -> Result<FeedbackReceipt> {
-        let tx = self.0.transaction().map_err(database)?;
+        let tx = write_tx(&mut self.0)?;
         let mut candidate = candidate(&tx, id)?;
         let EventKind::Feedback {
             delivery: previous, ..
@@ -671,9 +796,15 @@ impl Store {
             } else {
                 touch_seen(&mut candidate);
             }
+            let kind = crate::host::model::records::over_stored(
+                &tx,
+                "SELECT kind FROM events WHERE sequence=?1",
+                written.sequence,
+                &written.kind,
+            )?;
             tx.execute(
                 "UPDATE events SET kind=?2 WHERE sequence=?1",
-                params![written.sequence, encode(&written.kind)?],
+                params![written.sequence, kind],
             )
             .map_err(database)?;
             use crate::candidates::SessionStatus;
@@ -770,13 +901,28 @@ fn read_event(row: &Row<'_>) -> rusqlite::Result<Event> {
 /// candidate keeps when it last changed: its work is as old as it was, so it
 /// neither moves up the list nor reads as unseen.
 fn reopen_queued(tx: &Transaction<'_>) -> Result<()> {
-    let queued = tx
-        .prepare(&format!("SELECT record FROM candidates WHERE {QUEUED}"))
-        .map_err(database)?
-        .query_map([], |row| decode::<Candidate>(row, 0))
-        .map_err(database)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(database)?;
+    let queued = {
+        let mut statement = tx
+            .prepare(&format!("SELECT id, record FROM candidates WHERE {QUEUED}"))
+            .map_err(database)?;
+        let raw = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(database)?;
+        let mut rows = Vec::new();
+        for row in raw {
+            let (id, record) = row.map_err(database)?;
+            if let Some(candidate) = crate::host::model::records::readable(
+                "candidates",
+                &id,
+                serde_json::from_str::<Candidate>(&record),
+            ) {
+                rows.push(candidate);
+            }
+        }
+        rows
+    };
     for mut candidate in queued {
         let State::Queued { attempt, .. } = candidate.state else {
             continue;
@@ -798,6 +944,33 @@ fn reopen_queued(tx: &Transaction<'_>) -> Result<()> {
         .map_err(database)
 }
 
+fn created(db: &Connection, id: CandidateId, key: &str) -> Result<Option<Candidate>> {
+    db.query_row(
+        "SELECT record, create_key FROM candidates WHERE id=?1",
+        [id.to_string()],
+        |row| Ok((decode(row, 0)?, row.get::<_, String>(1)?)),
+    )
+    .optional()
+    .map_err(database)?
+    .map(|(candidate, saved)| {
+        if key == saved {
+            Ok(candidate)
+        } else {
+            Err("That candidate ID already names different work".into())
+        }
+    })
+    .transpose()
+}
+
+fn branch_tips(db: &Connection, id: CandidateId) -> Result<Option<(String, String)>> {
+    db.query_row(
+        "SELECT head, base FROM candidates WHERE id=?1",
+        [id.to_string()],
+        |row| Ok(Option::zip(row.get(0)?, row.get(1)?)),
+    )
+    .map_err(database)
+}
+
 fn candidate(db: &Connection, id: CandidateId) -> Result<Candidate> {
     db.query_row(
         "SELECT record FROM candidates WHERE id=?1",
@@ -810,9 +983,15 @@ fn candidate(db: &Connection, id: CandidateId) -> Result<Candidate> {
 }
 
 fn save(tx: &Transaction<'_>, candidate: &Candidate) -> Result<()> {
+    let record = crate::host::model::records::over_stored(
+        tx,
+        "SELECT record FROM candidates WHERE id=?1",
+        candidate.id,
+        candidate,
+    )?;
     tx.execute(
         "UPDATE candidates SET record=?2 WHERE id=?1",
-        params![candidate.id.to_string(), encode(candidate)?],
+        params![candidate.id.to_string(), record],
     )
     .map_err(database)?;
     Ok(())
@@ -858,4 +1037,150 @@ fn event(
         ])
         .map_err(database)?;
     Ok((inserted > 0).then(|| tx.last_insert_rowid()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_candidate(id: CandidateId) -> Candidate {
+        Candidate {
+            id,
+            title: "Initial".into(),
+            description: "before".into(),
+            project: "/repo/.git".into(),
+            worktree: "/repo".into(),
+            branch: "work".into(),
+            base_branch: "main".into(),
+            author: None,
+            created_ms: 1,
+            updated_ms: 1,
+            state: State::Open,
+            channel: None,
+            last_viewed_ms: None,
+            worktree_gone: false,
+            session_ended: false,
+        }
+    }
+
+    #[test]
+    fn open_enables_wal_synchronous_full_and_foreign_keys_and_spares_newer_schema() {
+        let temp = tempfile::Builder::new()
+            .prefix("cagents-candidate-store-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let path = temp.path().join("candidates.sqlite3");
+        let store = Store::open_detailed(&path).unwrap();
+        let mode: String = store
+            .connection()
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        let sync: i64 = store
+            .connection()
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        let foreign_keys: i64 = store
+            .connection()
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        assert!(mode.eq_ignore_ascii_case("wal"), "journal_mode={mode}");
+        assert_eq!(sync, 2, "expected PRAGMA synchronous = FULL (2)");
+        assert_eq!(foreign_keys, 1, "expected PRAGMA foreign_keys = ON (1)");
+        assert!(
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO events(candidate, at_ms, kind) VALUES (?1, 1, '{}')",
+                    [Uuid::new_v4().to_string()],
+                )
+                .is_err(),
+            "foreign_keys=ON must reject events referencing a missing candidate"
+        );
+        drop(store);
+
+        let newer = temp.path().join("newer.sqlite3");
+        let db = Connection::open(&newer).unwrap();
+        let delete_mode: String = db
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+            .unwrap();
+        assert!(delete_mode.eq_ignore_ascii_case("delete"));
+        db.execute_batch(
+            "PRAGMA user_version=19;
+             CREATE TABLE future(data TEXT);
+             INSERT INTO future VALUES ('keep');",
+        )
+        .unwrap();
+        let error = Store::open_detailed(&newer).err().unwrap();
+        assert!(!error.retryable, "{error:?}");
+        assert!(error.message.contains("newer version"), "{error:?}");
+        let mode_after: String = db
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert!(
+            mode_after.eq_ignore_ascii_case("delete"),
+            "newer-schema DB must not have its journal_mode altered"
+        );
+    }
+
+    #[test]
+    fn open_classifies_locked_database_as_retryable() {
+        let temp = tempfile::Builder::new()
+            .prefix("cagents-candidate-open-busy-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let path = temp.path().join("candidates.sqlite3");
+        drop(Store::open(&path).unwrap());
+
+        let blocker = Connection::open(&path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let error = Store::open_detailed(&path).err().unwrap();
+        assert!(error.retryable, "{error:?}");
+        blocker.execute_batch("ROLLBACK;").unwrap();
+        assert!(Store::open_detailed(&path).is_ok());
+    }
+
+    #[test]
+    fn write_transactions_wait_instead_of_failing_busy_snapshot_under_concurrent_writer() {
+        let temp = tempfile::Builder::new()
+            .prefix("cagents-candidate-immediate-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let path = temp.path().join("candidates.sqlite3");
+        let mut store = Store::open(&path).unwrap();
+        let id = Uuid::new_v4();
+        let initial = sample_candidate(id);
+        store.create(initial.clone(), "initial").unwrap();
+
+        let mut updated_by_other = initial;
+        updated_by_other.description = "from other".into();
+        let updated_json = encode(&updated_by_other).unwrap();
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::scope(|scope| {
+            let writer_path = &path;
+            let writer_json = &updated_json;
+            scope.spawn(move || {
+                let other = Connection::open(writer_path).unwrap();
+                other.execute_batch("BEGIN IMMEDIATE;").unwrap();
+                other
+                    .execute(
+                        "UPDATE candidates SET record=?2 WHERE id=?1",
+                        params![id.to_string(), writer_json],
+                    )
+                    .unwrap();
+                locked_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(150));
+                other.execute_batch("COMMIT;").unwrap();
+            });
+            locked_rx.recv().unwrap();
+            let edited = store
+                .edit(id, |candidate| {
+                    candidate.title = "from store".into();
+                    Ok(vec![EventKind::Edited])
+                })
+                .unwrap();
+            assert_eq!(edited.title, "from store");
+            assert_eq!(edited.description, "from other");
+        });
+    }
 }

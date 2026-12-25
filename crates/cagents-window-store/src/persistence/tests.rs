@@ -9960,6 +9960,167 @@ fn closing_a_returned_chat_storage_refused_is_still_a_close() {
 }
 
 #[test]
+fn a_closed_agent_console_returns_as_a_chat_after_retraction_and_survives_restart() {
+    use AgentPane::{Chat, Console};
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("state.sqlite3");
+    let boot_id = boot("console-return-boot");
+    let store = StateStore::open(&path, boot_id.clone()).unwrap();
+    let (mut workspace, _proof, shown) = agent_pane();
+    let card = workspace.cards[0].id;
+    let first = TerminalId::new();
+    let next = TerminalId::new();
+    let mut lane = SaveLane::default();
+
+    workspace.cards[0].kind = shown(Console(first));
+    assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+
+    // Explicitly closing the console terminal is final until retracted.
+    workspace.cards[0].existence = Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: Some("closed by user".into()),
+        },
+    };
+    workspace.focused = None;
+    assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+    let closed = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert!(!closed.cards[0].existence.is_open());
+    assert!(!card_may_return_as_chat(&closed.cards[0]));
+
+    // Without retraction, offering the agent's chat back is still refused.
+    let mut as_chat = workspace.clone();
+    as_chat.cards[0].existence = Existence::Open;
+    as_chat.cards[0].kind = shown(Chat(next));
+    as_chat.focused = Some(card);
+    as_chat
+        .chat_drafts
+        .insert(card, "answer waiting automation".into());
+    assert!(card_refusal(lane.save(&store, &as_chat), card).resurrects_closed_card());
+
+    // Retracting the close turns it into a snapshot absence that accepts a
+    // valid chat conversion, never a terminal resurrection.
+    store.retract_chat_close(card).unwrap();
+    let retracted = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert!(!retracted.cards[0].existence.is_open());
+    assert!(card_may_return_as_chat(&retracted.cards[0]));
+    assert!(!chat_may_return(&retracted.cards[0]));
+
+    let mut as_terminal = workspace.clone();
+    as_terminal.cards[0].existence = Existence::Open;
+    as_terminal.cards[0].kind = shown(Console(first));
+    as_terminal.focused = Some(card);
+    assert!(card_refusal(lane.save(&store, &as_terminal), card).resurrects_closed_card());
+
+    let commit = lane.save(&store, &as_chat).unwrap();
+    assert!(commit.refused.is_empty(), "{:?}", commit.refused);
+    drop(store);
+
+    let store = StateStore::open(&path, boot_id).unwrap();
+    let returned = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert!(returned.cards[0].existence.is_open());
+    assert_eq!(returned.cards[0].kind, shown(Chat(next)));
+    assert_eq!(returned.chat_drafts[&card], "answer waiting automation");
+
+    // Closing the returned chat again is final until retracted anew.
+    let mut reclosed = as_chat.clone();
+    reclosed.cards[0].existence = Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 2,
+            reason: Some("closed again".into()),
+        },
+    };
+    reclosed.focused = None;
+    reclosed.chat_drafts.clear();
+    assert!(lane.save(&store, &reclosed).unwrap().refused.is_empty());
+    assert!(card_refusal(lane.save(&store, &as_chat), card).resurrects_closed_card());
+}
+
+#[test]
+fn a_retracted_non_console_terminal_and_browser_respect_conversion_rules() {
+    let directory = tempdir().unwrap();
+    let store = StateStore::open(
+        directory.path().join("conversion.sqlite3"),
+        boot("conversion-boot"),
+    )
+    .unwrap();
+    let (mut workspace, chat) = agent_workspace(crate::agent::Provider::Claude);
+    let terminal_card = workspace.cards[0].id;
+    let browser_card = CardId::new();
+    workspace.cards.push(CardState {
+        id: browser_card,
+        generation: 0,
+        title: "browser".into(),
+        width_fraction: 0.4,
+        existence: Existence::Open,
+        kind: CardKind::Browser(BrowserSession {
+            id: BrowserId::new(),
+            current_url: Url::parse("https://example.com").unwrap(),
+            history: vec![Url::parse("https://example.com").unwrap()],
+            history_index: 0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            fidelity: BrowserRestoreFidelity::UrlOnly,
+        }),
+    });
+    let mut lane = SaveLane::default();
+    assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+
+    let explicit_close = Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: Some("closed by user".into()),
+        },
+    };
+    workspace.cards[0].existence = explicit_close.clone();
+    workspace.cards[1].existence = explicit_close;
+    workspace.focused = None;
+    assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+
+    // Retracting a browser close is a no-op; offering it as a chat fails.
+    store.retract_chat_close(browser_card).unwrap();
+    let after_browser = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert!(!card_may_return_as_chat(&after_browser.cards[1]));
+    let mut browser_as_chat = workspace.clone();
+    browser_as_chat.cards[1].existence = Existence::Open;
+    browser_as_chat.cards[1].kind = CardKind::Chat(chat.clone());
+    assert!(
+        card_refusal(lane.save(&store, &browser_as_chat), browser_card).resurrects_closed_card()
+    );
+
+    // Retracting a non-console terminal still enforces validate_card_conversion:
+    // an unrelated chat is refused, while the exact handoff chat succeeds.
+    store.retract_chat_close(terminal_card).unwrap();
+    let mut unrelated = chat.clone();
+    unrelated.id = TerminalId::new();
+    unrelated.terminal = None;
+    let mut invalid_return = workspace.clone();
+    invalid_return.cards[0].existence = Existence::Open;
+    invalid_return.cards[0].kind = CardKind::Chat(unrelated);
+    assert!(
+        card_refusal(lane.save(&store, &invalid_return), terminal_card).resurrects_closed_card()
+    );
+
+    let mut valid_return = workspace.clone();
+    valid_return.cards[0].existence = Existence::Open;
+    valid_return.cards[0].kind = CardKind::Chat(chat.clone());
+    valid_return.focused = Some(terminal_card);
+    valid_return
+        .chat_drafts
+        .insert(terminal_card, "kept draft".into());
+    let commit = lane.save(&store, &valid_return).unwrap();
+    assert!(commit.refused.is_empty(), "{:?}", commit.refused);
+    let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert!(restored.cards[0].existence.is_open());
+    assert_eq!(restored.cards[0].kind, CardKind::Chat(chat));
+    assert_eq!(restored.chat_drafts[&terminal_card], "kept draft");
+}
+
+#[test]
 fn a_projected_copy_repairs_only_an_unreadable_snapshot_tombstone() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("state.sqlite3");

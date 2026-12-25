@@ -118,6 +118,42 @@ fn legacy_saved_automation_defaults_to_visible_without_rewriting_its_records() {
     assert_eq!(raw, record.to_string());
 }
 
+/// Whoever sent it may not have heard that it was made.
+#[test]
+fn an_automation_sent_again_under_its_id_is_the_one_already_made() {
+    let (mut registry, _directory, definition) = fixture();
+    let id = Uuid::new_v4();
+    let made = registry
+        .create_automation_as(id, definition.clone(), 100, test_identity())
+        .unwrap();
+    assert_eq!(made.id, id);
+    let again = registry
+        .create_automation_as(id, definition.clone(), 200, test_identity())
+        .unwrap();
+    assert_eq!(again, made);
+    assert_eq!(registry.automations(None, 10).unwrap().len(), 1);
+
+    // What was written since is neither dropped nor made into another.
+    let mut other = definition.clone();
+    other.prompt.push_str(" And say so.");
+    let refusal = registry
+        .create_automation_as(id, other, 200, test_identity())
+        .unwrap_err();
+    assert_eq!(refusal, crate::automations::SAVED_OTHERWISE);
+    assert_eq!(registry.automation(id).unwrap(), made);
+
+    registry.remove_automation(id, made.revision, 300).unwrap();
+    let refusal = registry
+        .create_automation_as(id, definition, 400, test_identity())
+        .unwrap_err();
+    assert_eq!(refusal, crate::automations::REMOVED_SINCE);
+    assert_eq!(
+        registry.automation(id).unwrap_err(),
+        crate::automations::NOT_FOUND
+    );
+    assert!(registry.automations(None, 10).unwrap().is_empty());
+}
+
 #[test]
 fn automation_name_must_survive_pane_title_normalization() {
     let (mut registry, _directory, mut definition) = fixture();
@@ -4678,6 +4714,31 @@ fn completed_interrupted_precheck_pauses_without_accepting_or_inventing_an_agent
         event
     );
     assert!(!event.enabled);
+}
+
+#[test]
+fn automations_stay_with_a_folder_that_becomes_a_git_project() {
+    let (mut registry, _directory, definition) = fixture();
+    let repository = definition.agent.target.repository.clone();
+    let created = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let upgraded = registry
+        .apply(&ModelEdit::OpenProject {
+            repository: repository.clone(),
+            name: "Automation fixture".into(),
+            kind: ProjectKind::Git,
+        })
+        .unwrap();
+    assert_eq!(upgraded.model.projects[0].kind, ProjectKind::Git);
+    assert_eq!(registry.automation(created.id).unwrap(), created);
+    assert_eq!(
+        registry
+            .project_automations(&repository, None, 10)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
