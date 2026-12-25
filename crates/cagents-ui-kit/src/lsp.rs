@@ -2744,7 +2744,7 @@ impl LspManager {
             process_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             epoch: std::time::Instant::now(),
             snapshots: Arc::new(SnapshotStore::default()),
-            transport: transport_factory(|spec| async move { spawn_process_transport(&spec) }),
+            transport: transport_factory(open_process_transport),
             retiring: Vec::new(),
             flusher: None,
             launch_barrier: None,

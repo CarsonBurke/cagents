@@ -3033,6 +3033,40 @@ fn shutdown_interrupts_a_server_that_is_still_opening() {
 }
 
 #[test]
+fn a_server_refused_while_opening_says_why_and_can_be_retried() {
+    block_on(async {
+        let (_guard, worktree, file) = workspace();
+        let mut manager = rust_manager();
+        manager.set_transport(transport_factory(|_| async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            Err(LaunchError::Other("the computer is asleep".into()))
+        }));
+        let events = manager.events();
+        let doc = LspDocumentId(1);
+        manager.open_for_test(doc, &file, &worktree, rust_language(), 1, "a\n");
+        let status = next_matching(&events, |event| match event {
+            LspEvent::Status { status, .. } if *status != LspStatus::Starting => {
+                Some(status.clone())
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            status,
+            LspStatus::Unavailable {
+                reason: "the computer is asleep".into()
+            }
+        );
+        assert_eq!(manager.status(doc), status);
+
+        install_fake(&mut manager, incremental_capabilities(), |_| Vec::new());
+        manager.restart(doc);
+        await_ready(&events, doc).await;
+        manager.begin_shutdown().await;
+    });
+}
+
+#[test]
 fn restart_replaces_a_server_that_is_still_opening() {
     block_on(async {
         let (_guard, worktree, file) = workspace();

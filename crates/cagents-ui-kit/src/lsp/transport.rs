@@ -529,6 +529,12 @@ pub(super) fn resolve_program_in(
     })
 }
 
+/// Opens the configured server on this computer. Every start passes here
+/// before anything runs, and an error is shown as the reason there is none.
+pub(super) fn open_process_transport(spec: LaunchSpec) -> Opening {
+    Box::pin(async move { spawn_process_transport(&spec) })
+}
+
 /// Spawns the configured executable directly: never a shell, always its own
 /// process group so a misbehaving server tree can be terminated wholesale.
 pub(super) fn spawn_process_transport(spec: &LaunchSpec) -> Result<Transport, LaunchError> {
