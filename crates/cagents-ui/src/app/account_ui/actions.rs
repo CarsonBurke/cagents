@@ -208,7 +208,13 @@ impl Cagents {
                         || state.probe.due(Trigger::Focus, now, focused))
             });
         if !due {
-            return registry;
+            // A device's list comes with its accounts, which looking for them
+            // below would have read.
+            return if crate::device::is_remote() {
+                self.load_accounts()
+            } else {
+                registry
+            };
         }
         Task::batch([registry, self.locate_accounts(), self.refresh_forecasts()])
     }
@@ -476,7 +482,8 @@ impl Cagents {
     /// Reads the registry again while its accounts are on show: `cagents
     /// account` can change it from a terminal of this very window, which then
     /// has no return to notice. A device's list is read with its accounts,
-    /// as the pane opens and as the window is returned to.
+    /// as the pane opens or comes into view and as the window is returned to,
+    /// rather than over the link at each tick.
     fn follow_registry(&mut self) -> Task<Message> {
         if crate::device::is_remote() {
             return Task::none();

@@ -2154,6 +2154,62 @@ async fn an_account_added_from_a_terminal_joins_the_accounts_on_show() {
     }
 }
 
+/// The same for a device, whose list no tick reads: coming back to the pane
+/// from the terminal reads it, though every figure is fresh.
+#[test]
+fn a_devices_accounts_are_read_again_as_their_pane_comes_into_view() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_ACCOUNTS_SHOWN";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!(
+                    "{module}::a_devices_accounts_are_read_again_as_their_pane_comes_into_view"
+                ),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_STATE_HOME", directory.path().join("state"))
+            .env("XDG_CACHE_HOME", directory.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let mut app = context_inspector_test_app(false);
+    // Nothing is due for a check of its own.
+    app.account_ui.accounts.clear();
+    app.account_ui.registry_ready = false;
+    let read = app.account_ui.discovery_generation;
+    drop(app.accounts_pane_shown_again());
+    assert_eq!(app.account_ui.discovery_generation, read);
+
+    let configuration = crate::device::configuration_path().unwrap();
+    std::fs::create_dir_all(configuration.parent().unwrap()).unwrap();
+    std::fs::write(
+        configuration,
+        br#"{"devices":[{"name":"fixture","host":"fixture.invalid"}]}"#,
+    )
+    .unwrap();
+    // Selection is configuration-only, and the read itself is dropped: no SSH
+    // is started.
+    crate::device::select(Some("fixture")).unwrap();
+    drop(app.accounts_pane_shown_again());
+    assert_ne!(app.account_ui.discovery_generation, read);
+    let read = app.account_ui.discovery_generation;
+    drop(app.update(Message::AccountUi(Action::Tick)));
+    assert_eq!(app.account_ui.discovery_generation, read);
+}
+
 #[test]
 fn a_login_change_the_registry_cannot_confirm_is_still_reported() {
     let directory = tempfile::tempdir().unwrap();
