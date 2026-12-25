@@ -2240,7 +2240,11 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                if matches!(command, Command::StopSubagent { .. }) && self.pressed_again(target) {
+                if matches!(
+                    command,
+                    Command::StopSubagent { .. } | Command::StartQueued { .. }
+                ) && self.pressed_again(target)
+                {
                     return Task::none();
                 }
                 if matches!(command, Command::Compact | Command::Branch { .. })
@@ -3394,6 +3398,9 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                if runtime.pressed_again() {
+                    return Task::none();
+                }
                 // Should it wait and be withdrawn or abandoned, it comes back
                 // as not confirmed.
                 let Some(unconfirmed) = runtime

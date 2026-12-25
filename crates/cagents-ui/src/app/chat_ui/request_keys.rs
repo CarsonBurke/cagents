@@ -8,7 +8,8 @@
 //!
 //! A key pressed twice does nothing the second time. Its first press may have
 //! moved the keyboard, so the second lands somewhere it wasn't meant for. Any
-//! other key, and the pointer, counts at once.
+//! other key, and the pointer, counts at once. Where a dialog closed long
+//! after the last key, no Enter, Escape or Space counts at first.
 
 use super::request_card::{Card, refusal};
 use super::*;
@@ -28,11 +29,21 @@ pub(super) struct KeyRest {
     /// The key that closed or answered something. Pressed again, it does
     /// nothing in the composer, on a card or on the controls beside them.
     key: Option<AnswerKey>,
-    /// Whether the composer ignores Enter and Escape whichever was pressed:
-    /// something else moved the keyboard there, and either may have been on
-    /// its way to where that was.
-    every: bool,
+    /// Where Enter, Escape and Space all do nothing, whichever was pressed:
+    /// something else brought the keyboard there, and any of them may have
+    /// been on its way to where that was.
+    every: Option<Reach>,
     until: Instant,
+}
+
+/// How much of a chat a [`KeyRest`] is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    /// The composer alone: the keyboard is on its way to a card, where the
+    /// next key is meant.
+    Composer,
+    /// The cards and the controls beside them too.
+    Chat,
 }
 
 /// What on a card's answers has the keyboard.
@@ -89,7 +100,7 @@ impl Runtime {
         if gone {
             self.keyboard_card = None;
             if key_moved_keyboard() {
-                self.rest_keys(None);
+                self.rest_keys(None, Reach::Composer);
             }
         }
     }
@@ -112,38 +123,88 @@ impl Runtime {
 
     /// Has a second press of the key that brought the keyboard here do
     /// nothing, for as long as one may take. Where that was no Enter, Escape
-    /// or Space, or none just pressed, the composer ignores Enter and
-    /// Escape both. After a press of the mouse the next key is one of its
-    /// own. What is typed in the composer still arrives.
+    /// or Space, the composer ignores Enter and Escape both. After a press of
+    /// the mouse the next key is one of its own. What is typed in the composer
+    /// still arrives.
     pub(in crate::app) fn rest_composer_keys(&self) {
+        let reach = match crate::interaction::answer_key_pressed_last() {
+            // It may be what was pressed, and the window slow to answer.
+            Some(_) => Reach::Chat,
+            None => Reach::Composer,
+        };
+        self.rest_after_key(reach);
+    }
+
+    /// [`Self::rest_composer_keys`] where a dialog or something else over the
+    /// chat gave the keyboard back. That can close by itself, long after any
+    /// key: then no Enter, Escape or Space answers a card either, or presses
+    /// Stop, Send or a control of the queue.
+    pub(in crate::app) fn rest_returned_keys(&self) {
+        self.rest_after_key(Reach::Chat);
+    }
+
+    /// Rests the key pressed just now, or else every key within `reach`.
+    fn rest_after_key(&self, reach: Reach) {
         if key_moved_keyboard() {
-            self.rest_keys(crate::interaction::answer_key_pressed_within(SECOND_PRESS));
+            let key = crate::interaction::answer_key_pressed_within(SECOND_PRESS);
+            self.rest_keys(key, reach);
         }
     }
 
-    /// Rests `key`, or else every key in the composer. What rests already
-    /// goes on resting.
-    fn rest_keys(&self, key: Option<AnswerKey>) {
+    /// Rests `key`, or else every key within `reach`. What rests already goes
+    /// on resting.
+    fn rest_keys(&self, key: Option<AnswerKey>, reach: Reach) {
         let resting = self.composer_rests.get();
+        let every = key.is_none().then_some(reach);
         self.composer_rests.set(Some(KeyRest {
             key: key.or(resting.and_then(|rest| rest.key)),
-            every: key.is_none() || resting.is_some_and(|rest| rest.every),
+            every: every.max(resting.and_then(|rest| rest.every)),
             until: Instant::now() + SECOND_PRESS,
         }));
+        crate::interaction::spend_answer_key();
     }
 
     /// Whether the composer ignores the Enter or Escape being pressed. That
     /// ends with a message rather than at a time: keys pressed while the
     /// window hangs are heard before it.
     pub(super) fn composer_keys_rest(&self) -> bool {
-        self.composer_rests.get().is_some_and(|rest| rest.every) || self.pressed_again()
+        self.pressed_again()
+            || self
+                .composer_rests
+                .get()
+                .is_some_and(|rest| rest.every.is_some())
     }
 
-    /// Whether what is being done was asked for by the key that just closed
-    /// or answered something, pressed again. The pointer is never that key.
+    /// Whether what is being done was asked for by a key that rests here: the
+    /// one that just closed or answered something, pressed again or held down
+    /// since. The pointer is never that key.
     pub(super) fn pressed_again(&self) -> bool {
-        self.composer_rests.get().is_some_and(|rest| {
-            rest.key.is_some() && rest.key == crate::interaction::answer_key_pressed_last()
+        crate::interaction::answer_key_spent()
+            || self.composer_rests.get().is_some_and(|rest| {
+                crate::interaction::answer_key_pressed_last()
+                    .is_some_and(|key| rest.every == Some(Reach::Chat) || rest.key == Some(key))
+            })
+    }
+
+    /// `content`, whose controls take no key that rests. It is asked as the
+    /// key is pressed: by the time a control's press is answered, the window
+    /// may have heard others. A Space reaches a control as an Enter, and is
+    /// typing in a field.
+    pub(super) fn with_keys_resting<'a>(
+        &'a self,
+        content: impl Into<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        crate::interaction::focused_key(content, move |event| {
+            let presses = matches!(
+                event,
+                keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(
+                        keyboard::key::Named::Enter | keyboard::key::Named::Escape
+                    ),
+                    ..
+                }
+            );
+            (presses && self.pressed_again()).then(|| action(Action::RequestKeyIgnored))
         })
     }
 
@@ -1379,7 +1440,7 @@ mod tests {
         // Pressed twice in an empty note.
         chat.does(open.clone());
         let (asked, _) = chat.plays(focus(field), twice());
-        assert_eq!(asked, ["CloseDenialNote", "RefuseRequest"]);
+        assert_eq!(asked, ["CloseDenialNote", "RequestKeyIgnored"]);
         assert!(chat.runtime().commands.is_idle());
 
         // From an answer, with a note half written: it is put away, and

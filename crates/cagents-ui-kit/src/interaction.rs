@@ -1261,6 +1261,9 @@ thread_local! {
     /// [`answer_key_pressed_last`].
     static ANSWER_KEY_LAST: std::cell::Cell<Option<(AnswerKey, Instant)>> =
         const { std::cell::Cell::new(None) };
+    /// Whether the last key pressed has closed or answered something: see
+    /// [`spend_answer_key`].
+    static ANSWER_KEY_SPENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The key whose second press does nothing, and until when: see
     /// [`rest_answer_key`].
     static ANSWER_KEY_RESTS: std::cell::Cell<Option<(AnswerKey, Instant)>> =
@@ -1301,10 +1304,14 @@ fn note_answer_key(event: &Event) {
         | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. })
         | Event::A11y(..) => {
             ANSWER_KEY_LAST.set(None);
+            ANSWER_KEY_SPENT.set(false);
             ANSWER_KEY_RESTS.set(None);
         }
         Event::Keyboard(key @ keyboard::Event::KeyPressed { .. }) if !is_modifier_press(event) => {
             ANSWER_KEY_LAST.set(AnswerKey::pressed(key).map(|key| (key, Instant::now())));
+            if !matches!(key, keyboard::Event::KeyPressed { repeat: true, .. }) {
+                ANSWER_KEY_SPENT.set(false);
+            }
             if !answer_key_rests(key) {
                 ANSWER_KEY_RESTS.set(None);
             }
@@ -1329,6 +1336,18 @@ pub fn answer_key_pressed_within(age: Duration) -> Option<AnswerKey> {
         .get()
         .filter(|(_, at)| at.elapsed() < age)
         .map(|(key, _)| key)
+}
+
+/// Notes that the key pressed last has closed or answered something. Held down,
+/// it is to do nothing more: see [`answer_key_spent`].
+pub fn spend_answer_key() {
+    ANSWER_KEY_SPENT.set(ANSWER_KEY_LAST.get().is_some());
+}
+
+/// Whether the key being pressed is held down since it closed or answered
+/// something. Any other press ends that, and so does a new one of that key.
+pub fn answer_key_spent() -> bool {
+    ANSWER_KEY_SPENT.get()
 }
 
 /// Makes the last press `age` older, as time does or a window that hangs.

@@ -231,22 +231,29 @@ impl Runtime {
             .collect();
         for request in approvals {
             content.push(
-                view::RequestCard {
-                    card: self.request_cards.get(&request.id),
-                    available: enabled,
-                    settling: self.request_cards.settling(),
-                    surface: view::RequestSurface::Permissions,
-                    prompt_answering: prompt_answering
-                        .as_ref()
-                        .and_then(|review| review.note(&request.id)),
-                    directory: self.working_directory(),
-                    files: self.patch_place(),
-                    width,
-                    ceiling: view::REQUEST_CEILING,
-                    theme: self.syntax_theme,
-                    ..view::RequestCard::new(target, self.answer_context(), request, &self.answers)
-                }
-                .view(),
+                self.with_keys_resting(
+                    view::RequestCard {
+                        card: self.request_cards.get(&request.id),
+                        available: enabled,
+                        settling: self.request_cards.settling(),
+                        surface: view::RequestSurface::Permissions,
+                        prompt_answering: prompt_answering
+                            .as_ref()
+                            .and_then(|review| review.note(&request.id)),
+                        directory: self.working_directory(),
+                        files: self.patch_place(),
+                        width,
+                        ceiling: view::REQUEST_CEILING,
+                        theme: self.syntax_theme,
+                        ..view::RequestCard::new(
+                            target,
+                            self.answer_context(),
+                            request,
+                            &self.answers,
+                        )
+                    }
+                    .view(),
+                ),
             );
         }
         self.denial_inputs.borrow_mut().retain(|id, _| {

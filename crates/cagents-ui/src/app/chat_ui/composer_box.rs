@@ -366,7 +366,7 @@ impl Cagents {
     fn leave_quick_chat(&mut self) -> Task<Message> {
         self.quick_chat.keyboard = Keyboard::Elsewhere;
         if let Some(card) = self.workspace.focused() {
-            self.rest_after_answer_key(card);
+            self.rest_pane_keys(card);
         }
         match self.quick_chat.came_from.take() {
             Some(control) => iced::widget::operation::focus(control)

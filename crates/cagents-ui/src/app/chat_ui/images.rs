@@ -2607,7 +2607,7 @@ impl Cagents {
                         // to what a key opened it from, or to the pane's own
                         // control: the composer, usually.
                         if self.card_holds_keyboard(target.card) {
-                            self.rest_after_answer_key(target.card);
+                            self.rest_pane_keys(target.card);
                             let pane = self.card_keyboard_focus(target.card);
                             let focus = match opener {
                                 // It may have been scrolled out of view

@@ -63,6 +63,32 @@ fn a_resting_key_does_nothing_until_another_is_pressed() {
     assert!(!answer_key_rests(&named(Named::Enter)));
 }
 
+/// A key that closed something is spent for as long as it is held down.
+#[test]
+fn a_key_that_closed_something_is_spent_until_the_next_press() {
+    use super::{answer_key_spent, note_answer_key, spend_answer_key};
+    use cosmic::iced::Event;
+    use cosmic::iced::keyboard::{Key, key::Named};
+
+    let note = |key: Named, repeat| {
+        note_answer_key(&Event::Keyboard(press(Key::Named(key), repeat)));
+    };
+    note(Named::Escape, false);
+    assert!(!answer_key_spent());
+    spend_answer_key();
+    note(Named::Escape, true);
+    assert!(answer_key_spent());
+    for next in [Named::Escape, Named::Enter] {
+        spend_answer_key();
+        note(next, false);
+        assert!(!answer_key_spent(), "{next:?}");
+    }
+
+    note(Named::ArrowDown, false);
+    spend_answer_key();
+    assert!(!answer_key_spent(), "it closes nothing");
+}
+
 /// A key pressed a while ago is still the last press, and no longer what just
 /// did something.
 #[test]
