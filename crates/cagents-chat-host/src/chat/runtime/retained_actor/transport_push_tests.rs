@@ -104,6 +104,7 @@ fn a_refused_idle_close_learns_the_generation_that_refused_it() {
                 proxy
                     .actor
                     .try_retire_idle_provider(known, DetachedWork::Spare)
+                    .map_err(RetirementUnconfirmed::wait)
             } else {
                 proxy.actor.try_stop_if_idle(known, DetachedWork::Spare)
             };

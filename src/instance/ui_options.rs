@@ -4,7 +4,7 @@ use super::WindowRestorePolicy;
 
 const PRODUCT: &str = "cagents-ui";
 /// The internal `--confirm-daemon-stop`, `--startup-error`, `--startup-update`,
-/// `--startup-wait` and `--internal-render-page` modes are deliberately absent: cagents spawns
+/// `--startup-wait`, `--internal-render-page` and `--internal-render-diagram` modes are deliberately absent: cagents spawns
 /// itself with those, and documenting them would invite a user to hand-craft
 /// a capability payload.
 const USAGE: &str = "\
