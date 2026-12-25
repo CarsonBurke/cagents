@@ -3916,7 +3916,6 @@ fn retire_closed_agent_attention(host: &SharedHost, session: Option<&HostedSessi
     }
     // A closed agent's conversation takes its schedule and lines with it.
     if let Some(HostedSession::Chat(session)) = session {
-        super::schedules::closed(host, session.id);
         continuation::closed_for_good(host, session.id);
     }
 }

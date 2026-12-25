@@ -72,6 +72,7 @@ pub(super) fn close(
     {
         return Err(source_cleanup_conflict().into());
     }
+    crate::host::agent_execution::continuation::closed_for_good(host, conversation.id);
     Ok(())
 }
 

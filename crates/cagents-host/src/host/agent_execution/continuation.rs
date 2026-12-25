@@ -2883,9 +2883,10 @@ pub(super) fn interrupted_by(host: &SharedHost, chat: TerminalId, who: Who) {
 
 /// `chat` was closed for good, rather than parked, replaced or ended with the
 /// daemon. That counts as the person's Stop, so opening it again just to read
-/// it doesn't set it to work. The caller holds neither the host nor the
-/// registry.
+/// it doesn't set it to work: what it had scheduled goes too. The caller holds
+/// neither the host nor the registry.
 pub(in crate::host) fn closed_for_good(host: &SharedHost, chat: TerminalId) {
+    super::super::schedules::closed(host, chat);
     unfinished::closed(host, chat);
     unfinished::interrupted(host, chat, Who::Person);
     mailbox::interrupted(host, chat);
@@ -3140,7 +3141,6 @@ fn close_there(host: &SharedHost, session: &chat::Session) -> Result<(), Protoco
         super::super::chat::CloseTarget::for_execution(&state, record, session)
     }?;
     super::super::chat::close_captured(host, target)?;
-    super::super::schedules::closed(host, session.id);
     closed_for_good(host, session.id);
     Ok(())
 }

@@ -401,10 +401,7 @@ fn close_owned(
             }
             // A conversation closed with its project takes its schedule and
             // lines with it.
-            _ => {
-                super::super::schedules::closed(host, session.id);
-                continuation::closed_for_good(host, session.id);
-            }
+            _ => continuation::closed_for_good(host, session.id),
         }
     }
     // Closing native actors can retire their PTYs. Inventory them after the
