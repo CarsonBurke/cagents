@@ -226,6 +226,7 @@ impl Runtime {
     }
 
     pub(super) fn finish_history_walk_after_send(&mut self, sent: &[Attachment]) {
+        self.rest_queue_key();
         self.placed_offer = None;
         let parked = self.history.finish_send(sent);
         // An empty draft doesn't hold back one that waits.

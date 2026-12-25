@@ -352,6 +352,34 @@ fn a_turn_holds_the_switch_and_the_queue_goes_to_the_new_process() {
     assert_eq!(written(&ready), ["first", "second"]);
 }
 
+/// A Send now that Claude Code left unanswered may still act on the queue, so
+/// that stays, and holds the switch no longer than the queue does.
+#[test]
+fn a_send_now_left_unanswered_does_not_hold_the_switch() {
+    let mut adapter = asking();
+    let first = queue(&mut adapter, "first", PromptMode::Queue, true);
+    adapter.command(Command::SendQueuedNow).unwrap();
+    let deadline = adapter.outcome_deadline().unwrap();
+    adapter.expire_outcome(deadline).unwrap();
+    let refused = choose_bypass(&mut adapter);
+    assert!(refused.writes.is_empty(), "{:?}", refused.writes);
+    assert!(adapter.take_restart().is_none());
+    for state in ["started", "completed"] {
+        adapter
+            .receive(json!({"type":"command_lifecycle","command_uuid":first,"state":state}))
+            .unwrap();
+    }
+    end_turn(&mut adapter);
+    assert!(
+        adapter
+            .controls
+            .values()
+            .any(|request| request["send_now"] == true)
+    );
+    let restart = restarted(&mut adapter);
+    assert!(restart.adapter.recovery_queue().unwrap().is_empty());
+}
+
 #[test]
 fn a_restart_leaves_a_queue_the_reader_stopped_to_them() {
     let mut adapter = asking();

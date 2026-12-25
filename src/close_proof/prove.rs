@@ -1,6 +1,6 @@
 use std::{path::Path, time::Duration};
 
-use super::{CloseProofReply, CloseProofRequest, KeptPane};
+use super::{CloseProofReply, CloseProofRequest, KeptPane, named_process};
 use crate::{
     control::ControlClient,
     model::{HostSessionProof, TerminalSession},
@@ -262,14 +262,6 @@ pub fn prove_not_hosted_with<T>(
 
 pub const NOTHING_STARTED: &str = "so nothing was started";
 pub const PANE_KEPT: &str = "so the pane was kept";
-
-/// "ssh-agent (PID 4242)", or "A process (PID 4242)" once it has gone.
-pub fn named_process(name: Option<&str>, pid: u32) -> String {
-    match name {
-        Some(name) => format!("{name} (PID {pid})"),
-        None => format!("A process (PID {pid})"),
-    }
-}
 
 /// Retry cannot determine whether the unreadable processes belong to the
 /// terminal. Keep their identities in diagnostics and give the user a way

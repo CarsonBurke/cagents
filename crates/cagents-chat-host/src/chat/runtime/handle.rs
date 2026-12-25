@@ -1311,6 +1311,7 @@ impl Handle {
                     generation: state.close.turn_generation,
                     scheduled: state.scheduled_turn,
                     running: !state.completed && !state.idle,
+                    outcome: state.turn_outcome,
                 }
             }
         }

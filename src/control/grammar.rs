@@ -345,7 +345,7 @@ pub enum TopCommand {
         after_help = "Shows its messages, tool calls and compactions."
     )]
     Transcript(TranscriptArgs),
-    /// Start, message, inspect, wait for, and close owned provider agents.
+    /// Start, message, inspect, wait for, and close provider agents.
     Agent {
         #[command(subcommand)]
         command: AgentCommand,
@@ -773,11 +773,18 @@ pub enum DaemonCommand {
         #[arg(long)]
         no_relaunch_agents: bool,
     },
-    /// Archive an interrupted upgrade checkpoint without resuming its processes.
+    /// Set an interrupted update aside, so that cagents starts without it.
+    ///
+    /// Its checkpoint is archived, and opening a chat continues it. Changes nothing
+    /// while an agent left running in a chat is found, and names it.
     AbandonUpgrade {
-        /// Require explicit manual recovery of chats in the archived checkpoint.
+        /// Confirm that the update's chats and terminals aren't reopened for you.
         #[arg(long)]
         yes: bool,
+        /// Go on while agents from before are still running. Two agents can then
+        /// work in one chat.
+        #[arg(long)]
+        ignore_running_agents: bool,
     },
     /// Print this executable's wire protocol version.
     #[command(after_help = "Contacts no background service.")]
@@ -1182,8 +1189,8 @@ pub enum BrowserCommand {
     /// terminals and agents you started. Says who controls each.
     #[command(visible_alias = "ls")]
     List,
-    /// Close a browser pane you control. Refused to an agent a sandbox may
-    /// confine.
+    /// Close a browser pane you control or, for an agent with Full approvals,
+    /// any pane, by its whole ID. Refused to an agent a sandbox may confine.
     Close {
         /// Browser ID or unique prefix, as `browser list` prints it.
         id: String,
