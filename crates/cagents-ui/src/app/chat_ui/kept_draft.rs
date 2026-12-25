@@ -1874,7 +1874,7 @@ mod tests {
         assert!(saved.stopped, "no provider holds them: {saved:?}");
         assert_eq!(saved.messages, vec![queued("q-1", "not yet read")]);
 
-        close_confirmed(&mut app, reopened);
+        close(&mut app, reopened);
         assert_eq!(
             app.durable.kept_chat_drafts[&reopened].waiting,
             vec![queued("q-1", "not yet read")]

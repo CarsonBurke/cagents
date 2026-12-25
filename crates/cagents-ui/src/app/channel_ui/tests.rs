@@ -2057,7 +2057,9 @@ fn deleting_a_channel_keeps_what_was_written_in_a_chat_still_connecting() {
                 .any(|entry| entry.notice.message.contains("until it closes")),
             closes
         );
-        assert_eq!(app.window_close_transient_blocker().is_none(), closes);
+        // The window still waits for the start it gave up. Only an open pane's
+        // attachment holds it after that.
+        assert_eq!(app.parked_chat_restart_blocker().is_none(), closes);
         assert_eq!(
             app.persistent_workspace()
                 .chat_drafts
