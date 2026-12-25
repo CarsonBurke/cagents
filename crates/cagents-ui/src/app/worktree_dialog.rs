@@ -18,6 +18,7 @@ use crate::{
 };
 
 mod branch_field;
+mod kept;
 mod linear_issue;
 
 pub(super) use linear_issue::IssueAnswer;
@@ -251,8 +252,13 @@ pub struct WorktreeDialog {
     advanced: bool,
     checkout_notice: Option<String>,
     resolving: Option<Resolution>,
+    /// The folder whose setup it shows; see [`Cagents::worktree_setup_source`].
+    setup_source: Option<PathBuf>,
     setup_probe: Option<CancellationToken>,
     setup: WorktreeSetupView,
+    /// Whether the setup is to be skipped, chosen in the window's last
+    /// process and still to be read in this one.
+    skips_setup: bool,
     /// Stops reading the branches and comparing them.
     refs_probe: CancellationToken,
     /// Stops asking Linear about the issue the Branch field named.
@@ -302,8 +308,10 @@ impl WorktreeDialog {
             draft,
             branch_prefix: String::new(),
             resolving: None,
+            setup_source: None,
             setup_probe: None,
             setup: WorktreeSetupView::Absent,
+            skips_setup: false,
             refs_probe: CancellationToken::new(),
             issue_probe: CancellationToken::new(),
             refs_settled: false,
@@ -573,17 +581,25 @@ impl Cagents {
         if self.refuse_project_elsewhere(project_id) {
             return Task::none();
         }
-        if let Some(replaced) = self.dialogs.worktree.take() {
-            replaced.cancel();
-        }
         let branch_prefix = self
             .settings
             .worktree_branch_prefix(project_id)
             .unwrap_or_default()
             .to_owned();
-        let dialog = self.dialogs.worktree.insert(
-            WorktreeDialog::new(project_id, repository, draft).with_branch_prefix(branch_prefix),
-        );
+        let dialog =
+            WorktreeDialog::new(project_id, repository, draft).with_branch_prefix(branch_prefix);
+        self.show_worktree_dialog(dialog, error)
+    }
+
+    fn show_worktree_dialog(
+        &mut self,
+        dialog: WorktreeDialog,
+        error: Option<WorktreeInputError>,
+    ) -> Task<Message> {
+        if let Some(replaced) = self.dialogs.worktree.take() {
+            replaced.cancel();
+        }
+        let dialog = self.dialogs.worktree.insert(dialog);
         let focus = match error {
             Some(error) => dialog.show_error(error),
             None => WorktreeField::Branch.focus(),
@@ -702,17 +718,15 @@ impl Cagents {
     /// Asks the repository's computer what the open dialog shows about it.
     fn load_worktree_project(&mut self) -> Task<Message> {
         let managed_directory = self.settings.managed_worktree_directory.clone();
-        let Some(repository) = self
-            .dialogs
-            .worktree
-            .as_ref()
-            .map(|dialog| self.worktree_setup_source(dialog))
-        else {
+        let Some(repository) = self.dialogs.worktree.as_ref().map(|dialog| {
+            (dialog.setup_source.clone()).unwrap_or_else(|| self.worktree_setup_source(dialog))
+        }) else {
             return Task::none();
         };
         let Some(dialog) = &mut self.dialogs.worktree else {
             return Task::none();
         };
+        dialog.setup_source = Some(repository.clone());
         let token = CancellationToken::new();
         dialog.setup_probe = Some(token.clone());
         let dialog = dialog.id;
@@ -759,12 +773,13 @@ impl Cagents {
             }
         };
         dialog.default_parent = Some(project.managed_directory);
+        let skip = std::mem::take(&mut dialog.skips_setup);
         dialog.setup = match project.setup {
             Ok(Some(loaded)) => WorktreeSetupView::Ready {
                 primary: loaded.primary,
                 plan: loaded.plan,
                 trusted: loaded.trusted,
-                skip: false,
+                skip,
                 trusting: false,
                 trust_error: None,
             },

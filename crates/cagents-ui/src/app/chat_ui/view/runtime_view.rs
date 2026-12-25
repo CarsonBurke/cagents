@@ -531,7 +531,7 @@ impl Runtime {
                 .outgoing()
                 .any(|outgoing| outgoing.in_transcript())
             || self.choosing_attachments()
-            || self.disconnected
+            || (self.disconnected && !self.reconnects_quietly())
             || self.provider_stopped()
         {
             return None;
@@ -3266,7 +3266,8 @@ impl Runtime {
             // Its line above says that it is on its way.
             && !connecting_to_page
             && (self.start_blocked.is_some()
-                || ((self.disconnected || (self.provider_stopped() && !self.silently_parked()))
+                || (((self.disconnected && !self.reconnects_quietly())
+                    || (self.provider_stopped() && !self.silently_parked()))
                     && self.auth_error().is_none()))
         {
             content.push(self.stopped_controls(

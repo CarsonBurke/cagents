@@ -219,7 +219,8 @@ impl Runtime {
             && !self.is_draft()
             && !matches!(
                 self.rejoin,
-                reattach::Rejoin::Rejoining
+                reattach::Rejoin::Quiet
+                    | reattach::Rejoin::Rejoining
                     | reattach::Rejoin::OutOfReach
                     | reattach::Rejoin::DaemonStopped
             )

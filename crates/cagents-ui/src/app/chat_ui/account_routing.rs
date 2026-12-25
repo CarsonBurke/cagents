@@ -196,14 +196,15 @@ impl Cagents {
 
     /// Whether `card` is a chat whose message input, or the picker search
     /// standing in for it, is in the widget tree: it has a runtime that is
-    /// neither starting, changing session nor waiting for admission, or whose
-    /// page takes a draft while its agent connects.
+    /// neither starting, changing session nor waiting for admission, or that
+    /// takes a draft while its agent connects.
     pub(in crate::app) fn chat_input_drawn(&self, card: CardId) -> bool {
         matches!(
             self.cards.get(&card),
             Some(CardRuntime::Chat(runtime)) if !runtime.awaiting_admission()
         ) && (!self.chat_ui.phases.contains_key(&card)
-            || (self.chat_opens_to_page(card) && !self.chat_composer_read_only(card)))
+            || ((self.chat_opens_to_page(card) || self.chat_rejoins_quietly(card))
+                && !self.chat_composer_read_only(card)))
     }
 
     pub(super) fn chat_settings_unavailable(&self, card: CardId) -> Option<&'static str> {
@@ -2670,7 +2671,7 @@ impl Cagents {
         if self.chat_opens_to_page(card) {
             // Only the message is taken back. The chat goes on connecting.
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
-                && let Some(&(attempted, _)) = runtime.idle_resume.as_ref()
+                && let Some(&(Some(attempted), _)) = runtime.idle_resume.as_ref()
             {
                 runtime.take_idle_resume(attempted);
             }
@@ -2771,7 +2772,8 @@ impl Cagents {
         let opening = || {
             if self.chat_awaiting_admission(target.card) {
                 Some(SendRefusal::AwaitingAdmission)
-            } else if self.chat_start_pending(target.card) && !self.chat_opens_to_page(target.card)
+            } else if self.chat_start_refuses_sending(target.card)
+                && !self.chat_opens_to_page(target.card)
             {
                 Some(SendRefusal::Starting)
             } else {
@@ -2872,7 +2874,7 @@ impl Cagents {
         let runtime = self.chat_runtime(target)?;
         let opening = self.chat_closed_elsewhere(target.card)
             || self.chat_awaiting_admission(target.card)
-            || self.chat_start_pending(target.card);
+            || self.chat_start_refuses_sending(target.card);
         if !opening && runtime.choosing_attachments() {
             return Some(CHOOSING_REFUSAL.into());
         }
