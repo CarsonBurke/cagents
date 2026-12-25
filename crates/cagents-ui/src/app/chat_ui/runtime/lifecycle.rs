@@ -241,13 +241,11 @@ impl Runtime {
 
     /// Whether something here acts on the chat's metadata while it is hidden.
     pub(in crate::app) fn sends_while_hidden(&self) -> bool {
-        // A message asked back returns only on the provider's word, which can
-        // still come after its answer was lost, and what woke the chat goes
-        // once its provider is ready.
+        // A message asked back returns only on the provider's word, and what
+        // woke the chat goes once its provider is ready.
         self.queued.is_some()
             || !self.followups.is_empty()
             || self.awaits_recall()
-            || (self.connected() && !self.recalling.is_empty())
             || self.idle_resume.is_some()
             || self.send_under_way()
     }

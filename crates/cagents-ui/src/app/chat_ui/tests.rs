@@ -4533,24 +4533,44 @@ fn a_message_on_its_way_back_survives_a_lost_connection() {
 }
 
 /// A message on its way back when another chat is shown comes back all the
-/// same, also where asking for it went unanswered, and the chat is followed
-/// no longer than that takes.
+/// same, and the chat is followed no longer than that takes.
 #[test]
 fn a_message_taken_back_returns_to_a_chat_out_of_sight() {
-    for answer in [Ok(()), Err(chat::failure::COMMAND_UNACKNOWLEDGED.into())] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let (card, target, handle) =
-            provider_queue(&mut app, vec![provider_message("queued", "still waiting")]);
-        drop(app.handle_chat_ui(Action::TakeBackQueued(target, None)));
-        settle(&mut app, card, answer);
-        app.chat_runtime_mut(target).unwrap().show(false);
-        assert!(handle.is_visible_for_test(), "its answer is still to come");
-        provider_drops(&mut app, target, &handle, "queued", Some(true));
-        let runtime = chat_runtime(&app, card);
-        assert_eq!(runtime.composer.text().trim(), "still waiting");
-        assert!(runtime.recalling.is_empty());
-        assert!(!handle.is_visible_for_test());
-    }
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) =
+        provider_queue(&mut app, vec![provider_message("queued", "still waiting")]);
+    drop(app.handle_chat_ui(Action::TakeBackQueued(target, None)));
+    settle(&mut app, card, Ok(()));
+    app.chat_runtime_mut(target).unwrap().show(false);
+    assert!(handle.is_visible_for_test(), "its answer is still to come");
+    provider_drops(&mut app, target, &handle, "queued", Some(true));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text().trim(), "still waiting");
+    assert!(runtime.recalling.is_empty());
+    assert!(!handle.is_visible_for_test());
+}
+
+/// Nobody waits any longer for an answer that was lost, so a chat out of
+/// sight isn't followed for it. What became of the message is taken once the
+/// chat is shown.
+#[test]
+fn a_lost_answer_to_a_take_back_is_looked_for_when_the_chat_is_shown() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) =
+        provider_queue(&mut app, vec![provider_message("queued", "still waiting")]);
+    drop(app.handle_chat_ui(Action::TakeBackQueued(target, None)));
+    settle(
+        &mut app,
+        card,
+        Err(chat::failure::COMMAND_UNACKNOWLEDGED.into()),
+    );
+    app.chat_runtime_mut(target).unwrap().show(false);
+    assert!(!handle.is_visible_for_test());
+    provider_drops(&mut app, target, &handle, "queued", Some(true));
+    app.chat_runtime_mut(target).unwrap().show(true);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text().trim(), "still waiting");
+    assert!(runtime.recalling.is_empty());
 }
 
 /// A refusal at the composer answers the draft it was tried on: whatever
