@@ -25,7 +25,7 @@ pub(super) fn ensure_unoccupied(
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         (
             state.proof().clone(),
-            state.chat_spawning.values().cloned().collect::<Vec<_>>(),
+            state.chat_spawning.all().cloned().collect::<Vec<_>>(),
             state.chats.keys().copied().collect::<BTreeSet<_>>(),
             state.terminals.keys().copied().collect::<BTreeSet<_>>(),
         )

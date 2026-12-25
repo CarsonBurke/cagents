@@ -609,6 +609,13 @@ impl Memory {
             .unwrap_or_default()
     }
 
+    /// Whether the main transcript's reader is on the way to row `id` alone.
+    #[cfg(test)]
+    pub(super) fn goes_to(&self, id: &str) -> bool {
+        (self.0.borrow().returning.as_ref())
+            .is_some_and(|reading| reading.rows.len() == 1 && reading.rows[0].id == id)
+    }
+
     /// A reader left `context` with `rows` stacked in its viewport.
     #[cfg(test)]
     pub(super) fn save_window(&self, context: Option<&str>, rows: &[&str]) {

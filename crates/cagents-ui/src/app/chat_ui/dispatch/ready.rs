@@ -399,6 +399,7 @@ impl Cagents {
                 handle.take_observed();
                 let visible =
                     self.workspace.visibility(target.card) == Some(VisibilityClass::Visible);
+                let mut keeps_place = false;
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
                     // A provider that ended took its queue with it,
                     // whichever daemon starts the next one.
@@ -421,6 +422,14 @@ impl Cagents {
                         runtime.settle_recalls(&snapshot);
                         waiting.clear();
                     }
+                    // An ended conversation goes on under a chat ID of its own.
+                    let read_as = resumed_source
+                        .as_ref()
+                        .map_or(session.id, |source| source.id);
+                    let kept_place = runtime
+                        .place_to_keep(read_as, &snapshot)
+                        .filter(|_| visible);
+                    keeps_place = kept_place.is_some();
                     runtime.preparation.clear();
                     runtime.forget_local_presentations();
                     if runtime.retains_source_body() {
@@ -484,7 +493,10 @@ impl Cagents {
                         runtime.terminal_handoff_stopped = false;
                     }
                     runtime.start_blocked = None;
-                    runtime.logical_prose.release();
+                    if !keeps_place {
+                        runtime.logical_prose.release();
+                    }
+                    runtime.kept_place = kept_place;
                     runtime.resume_source_pinned = false;
                     runtime.load_recovered_prompts(&self.durable.recovered_chat_prompts);
                     runtime.awaits_answer = activity.state.waits_on_user().then(warm::stamp);
@@ -780,6 +792,11 @@ impl Cagents {
                     self.check_update_resume_history(),
                     submitted,
                     disconnect_task,
+                    if keeps_place {
+                        Self::await_kept_place(target)
+                    } else {
+                        Task::none()
+                    },
                     usage,
                     limits,
                     opening_name,
@@ -1056,7 +1073,13 @@ impl Cagents {
                     runtime.resume_failed =
                         attempt.intent == chat::Intent::Resume && runtime.resumes_in_place();
                     runtime.set_disconnected(!runtime.resume_failed);
-                    runtime.connect.fail();
+                    if failure.recovery == chat::Recovery::Fresh {
+                        // Connecting again wouldn't help, so the pane's line
+                        // offers a new chat instead.
+                        runtime.connect = saved_view::Connect::default();
+                    } else {
+                        runtime.connect.fail();
+                    }
                     runtime.retry_saved_view();
                     self.end_idle_resume(target);
                     self.observe_agent_activity_for_card(target.card, None);

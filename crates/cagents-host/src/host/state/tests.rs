@@ -3399,6 +3399,60 @@ fn a_stop_refused_for_native_work_names_confirmation_unless_emptiness_was_demand
     }
 }
 
+/// A page being opened to read takes no chat slot, but stopping or updating
+/// the daemon would still cut it off.
+#[test]
+fn an_opening_reader_holds_back_a_stop_and_an_update() {
+    use crate::update::impact::Policy;
+
+    let mut state = test_host();
+    let reader = crate::chat::fresh_session(
+        crate::agent::Provider::Claude,
+        TerminalId::new(),
+        "/var/tmp".into(),
+        &crate::account::Account::system(crate::agent::Provider::Claude),
+    )
+    .unwrap();
+    state.chat_spawning.hold(
+        reader.id,
+        reader.clone(),
+        crate::host::chat::capacity::Holder::Reader,
+    );
+    assert_eq!(
+        state.shutdown(
+            ShutdownOperation::Stop {
+                require_empty: false,
+                expected_generation: None,
+            },
+            Instant::now()
+        ),
+        ShutdownOutcome::ConfirmationRequired { current_count: 1 }
+    );
+    assert_eq!(
+        state.shutdown(empty_stop(), Instant::now()),
+        ShutdownOutcome::EmptyRequired { current_count: 1 }
+    );
+    assert!(!state.shutting_down());
+
+    let waits = |impact: &crate::update::impact::DaemonImpact| {
+        impact
+            .blockers
+            .iter()
+            .any(|blocker| blocker.contains("starting sessions"))
+    };
+    let impact = state.upgrade_impact(Policy::WhenIdle).unwrap();
+    assert!(waits(&impact), "{impact:?}");
+    // Still open when the update commits, the page holds that back too.
+    let refused = state
+        .validate_upgrade_capability(&impact.capability, Instant::now())
+        .unwrap_err();
+    assert!(refused.contains("still starting"), "{refused}");
+
+    state.chat_spawning.remove(&reader.id);
+    let impact = state.upgrade_impact(Policy::WhenIdle).unwrap();
+    assert!(!waits(&impact), "{impact:?}");
+}
+
 #[test]
 fn completed_terminal_history_routes_queries_after_the_event_forwarder_finishes() {
     let shared = Arc::new(crate::host::state::HostLock::new(test_host()));

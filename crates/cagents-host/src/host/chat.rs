@@ -211,7 +211,7 @@ pub(super) fn hosted_transcript_sessions(
     }
     for launch in state
         .chat_spawning
-        .values()
+        .all()
         .map(|session| &session.launch)
         .chain(
             state
@@ -2297,7 +2297,7 @@ pub(super) fn terminal_claim_pending(state: &HostState, terminal: TerminalId) ->
                 .as_ref()
                 .is_some_and(|source| source.id == terminal)
     };
-    state.chat_spawning.values().any(claims)
+    state.chat_spawning.all().any(claims)
         || state
             .native_actor_startups
             .values()
@@ -2336,7 +2336,7 @@ pub(super) fn shared_removal_in_transition(
         || state.chat_handoffs.contains_key(&source.id)
         || state
             .chat_spawning
-            .values()
+            .all()
             .filter(|session| claims(session))
             .any(|session| {
                 // An explicit Close's pane may name the conversation as it
@@ -4090,7 +4090,7 @@ pub(super) fn chat_list_inventory(state: &HostState) -> Vec<Session> {
     sessions.extend(
         state
             .chat_spawning
-            .values()
+            .all()
             .filter(|pending| {
                 state.historical_chat_retirements.get(&pending.id) != Some(*pending)
                     && !state.chat_releases.contains(&pending.id)

@@ -15,6 +15,13 @@ impl Cagents {
         if matches!(action, Action::ReopeningReady(..)) {
             return self.handle_chat_ui_inner(action);
         }
+        if let Action::Ready(target, ready) = &action
+            && ready.connects()
+            && self.page_waits_for_attachments(*target)
+        {
+            self.chat_ui.held_ready.push((*target, ready.clone()));
+            return Task::none();
+        }
         if self.workspace_write_held() {
             let completing = match &action {
                 Action::Ready(target, ready)
@@ -612,7 +619,8 @@ impl Cagents {
         }
         if let Some(target) = action.mutation_target()
             && (self.chat_awaiting_admission(target.card)
-                || self.chat_start_pending(target.card)
+                || (self.chat_start_pending(target.card)
+                    && !self.page_takes_while_connecting(target.card, &action))
                 || self
                     .card_state(target.card)
                     .is_none_or(|state| !state.existence.is_open()))
@@ -2145,6 +2153,7 @@ impl Cagents {
                 return self.find_whole(target, epoch, ask, found);
             }
             Action::SeekFiledTurn(ticket, answer) => return self.seek_filed_turn(ticket, answer),
+            Action::SeekKeptPlace(target, answer) => return self.seek_kept_place(target, answer),
             Action::FindFrom(target, seen) => return self.find_from(target, seen),
             Action::OwnMessage(target, intent, side, found) => {
                 return self.own_message_found(target, intent, side, found);
@@ -2697,7 +2706,7 @@ impl Cagents {
                 // work from where it opened. Closing leaves focus alone: a
                 // press elsewhere has already put it where the person meant,
                 // and Escape returns it to the draft on its own.
-                let transitioning = self.chat_ui.phases.contains_key(&target.card);
+                let transitioning = self.chat_menu_waits(target.card);
                 let first = match self.cards.get(&target.card) {
                     Some(CardRuntime::Chat(runtime)) if open => {
                         if runtime.composer_menu_searchable() {
@@ -2730,7 +2739,7 @@ impl Cagents {
                 }
             }
             Action::ComposerActionsSubmit(target) => {
-                let transitioning = self.chat_ui.phases.contains_key(&target.card);
+                let transitioning = self.chat_menu_waits(target.card);
                 let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {
                     return Task::none();
                 };
@@ -2774,7 +2783,7 @@ impl Cagents {
                 ]);
             }
             Action::ComposerName(target, insertion) => {
-                let transitioning = self.chat_ui.phases.contains_key(&target.card);
+                let transitioning = self.chat_menu_waits(target.card);
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
@@ -3304,6 +3313,14 @@ impl Cagents {
                             runtime.scroll_memory.cancel_preserve(pending.id);
                         }
                         let reading = pending.page.is_some() || pending.seeks();
+                        // Nobody asked to be brought back to their place, so
+                        // the chat hasn't failed: all there is to say is that
+                        // they aren't there. A connection lost meanwhile
+                        // leaves it to the next one.
+                        let unasked = pending.seeks() && runtime.kept_place.is_some();
+                        if unasked && runtime.handle().is_some_and(|handle| handle.is_connected()) {
+                            runtime.kept_place_refused();
+                        }
                         if reading {
                             runtime.page_request = None;
                             runtime.earlier_asked = None;
@@ -3368,7 +3385,7 @@ impl Cagents {
                             runtime.note_attempt(note);
                         // A page that didn't come leaves a chat as
                         // unconnected as it was, for the reason it was.
-                        } else if !(reading && runtime.disconnected) {
+                        } else if !(unasked || reading && runtime.disconnected) {
                             runtime.note(error.clone());
                             runtime.error = Some(error);
                         }
@@ -4207,6 +4224,7 @@ impl Cagents {
                 };
                 runtime.find_navigation.cancel();
                 if runtime.selected_subagent.is_none() {
+                    runtime.let_go_of_kept_place();
                     runtime.deferred_hold = false;
                     runtime.scroll_memory.cancel_landing();
                     runtime.sought = None;

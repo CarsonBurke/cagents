@@ -293,7 +293,7 @@ impl Scope {
                     ));
                 }
             }
-            for session in state.chat_spawning.values() {
+            for session in state.chat_spawning.all() {
                 hosted.push((
                     "A starting chat",
                     session.launch.recipe.working_directory.clone(),

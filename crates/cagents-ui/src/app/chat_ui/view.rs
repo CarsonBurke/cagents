@@ -48,11 +48,28 @@ enum ViewTransition<'a> {
     },
     /// Attaching to the conversation again.
     Connecting,
+    /// The conversation's agent is connecting while its page is there to read
+    /// and its message box to write in. See [`Cagents::chat_opens_to_page`].
+    ConnectingToPage {
+        provider: Provider,
+        /// A message waits to go once it has, and is fixed until then.
+        sends: bool,
+        /// It has, and takes over once the file being attached is in.
+        attaching: Option<Attaching>,
+    },
     /// The conversation is going back to its terminal.
     Returning,
     Closing,
     WaitingForWorkspace,
     SessionChange,
+}
+
+/// What a file on its way into a draft still needs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attaching {
+    /// The person has the file chooser open.
+    Choice,
+    Loading,
 }
 
 /// A message waiting for its conversation to move to another account.
@@ -61,6 +78,17 @@ enum PendingSend {
     Waiting,
     /// The person cancelled it; the move may still answer that it went ahead.
     Cancelling,
+}
+
+impl ViewTransition<'_> {
+    /// Whether what the pane is in the middle of keeps it from taking
+    /// anything, its draft included.
+    fn holds_pane(&self) -> bool {
+        !matches!(
+            self,
+            Self::Idle | Self::ConnectingToPage { sends: false, .. }
+        )
+    }
 }
 
 impl From<Option<&Phase>> for ViewTransition<'_> {
@@ -134,6 +162,23 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
             },
         ),
         ViewTransition::Connecting => "Connecting to this chat…".into(),
+        ViewTransition::ConnectingToPage {
+            provider,
+            sends,
+            attaching,
+        } => {
+            let provider = provider.label();
+            match attaching {
+                _ if sends => format!("Your message is sent once {provider} connects."),
+                Some(Attaching::Choice) => {
+                    format!("Finish choosing a file, or cancel it, to connect to {provider}.")
+                }
+                Some(Attaching::Loading) => {
+                    format!("{provider} connects once your file has loaded.")
+                }
+                None => format!("Connecting to {provider}…"),
+            }
+        }
         ViewTransition::Resuming => "Resuming chat…".into(),
         ViewTransition::Returning => "Opening this chat in a terminal…".into(),
         ViewTransition::Closing => "Closing this chat…".into(),
@@ -147,6 +192,7 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
         ViewTransition::MovingAccount {
             send: Some(send), ..
         } => send,
+        ViewTransition::ConnectingToPage { sends: true, .. } => PendingSend::Waiting,
         _ => return body(text),
     };
     let mut row = widget::row::with_capacity(3)
@@ -3433,6 +3479,21 @@ impl Cagents {
     /// a conversation is moving to.
     fn chat_view_transition(&self, card: CardId) -> ViewTransition<'_> {
         let phase = self.chat_ui.phases.get(&card);
+        if self.chat_opens_to_page(card)
+            && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
+        {
+            return ViewTransition::ConnectingToPage {
+                provider: runtime.session.launch.provider,
+                sends: runtime.send_waits_for_provider(),
+                attaching: self.holds_start(card).then(|| {
+                    if runtime.choosing_attachments() {
+                        Attaching::Choice
+                    } else {
+                        Attaching::Loading
+                    }
+                }),
+            };
+        }
         match ViewTransition::from(phase) {
             ViewTransition::FirstStart
                 if self
@@ -3496,7 +3557,7 @@ impl Cagents {
 
     /// Whether `card`'s composer is drawn read-only now.
     pub(in crate::app) fn chat_composer_read_only(&self, card: CardId) -> bool {
-        let transitioning = !matches!(self.chat_pane_transition(card), ViewTransition::Idle);
+        let transitioning = self.chat_pane_transition(card).holds_pane();
         matches!(
             self.cards.get(&card),
             Some(CardRuntime::Chat(runtime)) if runtime.composer_read_only(transitioning)
@@ -3517,14 +3578,20 @@ impl Cagents {
         let transition = self.chat_pane_transition(card);
         let reason = match transition {
             ViewTransition::WaitingForWorkspace => SendRefusal::WaitingForWorkspace,
-            ViewTransition::FirstStart | ViewTransition::Resuming | ViewTransition::Connecting => {
-                SendRefusal::Starting
-            }
+            ViewTransition::FirstStart
+            | ViewTransition::Resuming
+            | ViewTransition::Connecting
+            | ViewTransition::ConnectingToPage { .. } => SendRefusal::Starting,
             ViewTransition::Closing => SendRefusal::PaneClosing,
             _ => SendRefusal::ConversationTransition,
         };
         let note = match transition {
-            ViewTransition::Idle => return None,
+            ViewTransition::Idle | ViewTransition::ConnectingToPage { sends: false, .. } => {
+                return None;
+            }
+            ViewTransition::ConnectingToPage { sends: true, .. } => format!(
+                "Your message is sent once {provider} connects. To change it first, press Cancel."
+            ),
             ViewTransition::PreparingAutomaticDraft => {
                 "Preparing to send on another account. You can still cancel.".into()
             }

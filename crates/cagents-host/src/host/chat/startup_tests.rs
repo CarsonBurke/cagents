@@ -440,6 +440,14 @@ fn a_failed_codex_start_fences_its_terminal_and_cli_alias() {
     terminal.id = TerminalId::new();
     assert!(state.reserve_spawn_of(&terminal).is_err());
     state.native_actor_startups.clear();
+    // Nor beside another pane's claim on the conversation, unless that pane
+    // only reads it.
+    source.id = TerminalId::new();
+    state.chat_spawning.insert(source.id, source.clone());
+    assert!(state.reserve_spawn_of(&terminal).is_err());
+    state
+        .chat_spawning
+        .hold(source.id, source.clone(), capacity::Holder::Reader);
     state.reserve_spawn_of(&terminal).unwrap();
 }
 

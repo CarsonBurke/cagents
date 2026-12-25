@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     agent::Provider,
     agent_execution::{Destination, Origin, Spec, Submit, Surface, Target},
+    host::chat::capacity::Holder,
     model::{BootId, HostIncarnation, HostSessionId, HostSessionProof, ProjectKind, TerminalId},
     workspace_model::ModelEdit,
 };
@@ -266,10 +267,16 @@ fn hosted_and_durable_work_inside_the_worktree_refuses_its_removal() {
         &crate::account::Account::system(Provider::Claude),
     )
     .unwrap();
-    host.lock().unwrap().chat_spawning.insert(id, session);
-    let error = reservation.ensure_unoccupied(&host).unwrap_err();
-    assert!(error.starts_with("A starting chat"), "{error}");
-    host.lock().unwrap().chat_spawning.remove(&id);
+    // A page being opened to read uses the worktree as much as a start does.
+    for holder in [Holder::Owner, Holder::Reader] {
+        host.lock()
+            .unwrap()
+            .chat_spawning
+            .hold(id, session.clone(), holder);
+        let error = reservation.ensure_unoccupied(&host).unwrap_err();
+        assert!(error.starts_with("A starting chat"), "{holder:?}: {error}");
+        host.lock().unwrap().chat_spawning.remove(&id);
+    }
 
     let submit = |directory: PathBuf, key: &str| {
         registry

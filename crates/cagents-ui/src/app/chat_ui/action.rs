@@ -640,6 +640,9 @@ pub enum Action {
     /// Goes on toward the turn that filed a candidate, by the ticket of the
     /// press that asked, with what the daemon said of where it is.
     SeekFiledTurn(u64, Option<Result<Option<Box<chat::find::Found>>, String>>),
+    /// Goes on toward the place kept over a reconnect, with what the daemon
+    /// said of where it is.
+    SeekKeptPlace(Target, Option<kept_place::Answer>),
     /// The first and last item on screen, where a search starts from.
     FindFrom(Target, Option<(String, String)>),
     /// Where the person's own message beyond the loaded window is, by the
@@ -923,6 +926,7 @@ impl Action {
             | Self::FindGroups(target, ..)
             | Self::FindWhole(target, ..)
             | Self::FindFrom(target, ..)
+            | Self::SeekKeptPlace(target, ..)
             | Self::OwnMessage(target, ..)
             | Self::FindRoomChanged(target, ..)
             | Self::FindRoomSettled(target)
@@ -1237,6 +1241,7 @@ impl Action {
             Self::FindGroups(..) => "FindGroups",
             Self::FindWhole(..) => "FindWhole",
             Self::SeekFiledTurn(..) => "SeekFiledTurn",
+            Self::SeekKeptPlace(..) => "SeekKeptPlace",
             Self::FindFrom(..) => "FindFrom",
             Self::OwnMessage(..) => "OwnMessage",
             Self::FindTryAgain(..) => "FindTryAgain",
@@ -1356,6 +1361,7 @@ impl Action {
                 | Self::FindGroups(..)
                 | Self::FindWhole(..)
                 | Self::SeekFiledTurn(..)
+                | Self::SeekKeptPlace(..)
                 | Self::FindFrom(..)
                 | Self::OwnMessage(..)
                 // The sensor reports a size once.
@@ -1616,6 +1622,34 @@ impl Action {
             | Self::ModelRail(target, _) => Some(*target),
             Self::Answer(submission) => Some(submission.target),
             _ => None,
+        }
+    }
+
+    /// Whether this only moves the reader through the conversation, for which
+    /// its saved page does.
+    pub(super) fn reads_page(&self) -> bool {
+        match self {
+            Self::Scrolled(..) | Self::RetryEarlierHistory(_) => true,
+            Self::Command(_, command) => saved_view::reads_history(command),
+            _ => false,
+        }
+    }
+
+    /// Whether this only changes what is written in the composer, which waits
+    /// for nothing of the agent's.
+    pub(super) fn writes_draft(&self) -> bool {
+        match self {
+            Self::Composer(_, action) => action.is_edit(),
+            Self::ComposerUndo(..)
+            | Self::Complete(..)
+            | Self::Attach(_)
+            | Self::Paste(_)
+            | Self::Dropped(..)
+            | Self::RemoveAttachment(..)
+            | Self::Quote(..)
+            | Self::QuoteWords(..)
+            | Self::RemoveQuote(..) => true,
+            _ => false,
         }
     }
 
