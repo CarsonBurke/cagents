@@ -530,6 +530,11 @@ impl Cagents {
                 terminal,
                 result,
             } => self.terminal_started(card, intent, terminal, result),
+            Message::TerminalAlreadyClosed {
+                card,
+                terminal,
+                directory,
+            } => self.terminal_already_closed(card, terminal, directory),
             Message::RetainedTerminalAttached {
                 card,
                 terminal,
