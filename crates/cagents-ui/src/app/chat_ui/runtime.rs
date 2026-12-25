@@ -1234,6 +1234,60 @@ impl Runtime {
                 })
     }
 
+    /// Whether `error` refuses this conversation for lack of sign-in or usage
+    /// allowance, so follow-ups held here wait until access returns or the
+    /// reader sends them.
+    pub(in crate::app::chat_ui) fn access_failure_kind(
+        provider: Provider,
+        error: &str,
+    ) -> Option<chat::failure::FailureKind> {
+        if chat::requires_sign_in(provider, error) {
+            return Some(chat::failure::FailureKind::Authentication);
+        }
+        match chat::failure::Failure::parse(provider, error).map(|failure| failure.kind) {
+            Some(
+                kind @ (chat::failure::FailureKind::Authentication
+                | chat::failure::FailureKind::NoAllowance),
+            ) => Some(kind),
+            _ => None,
+        }
+    }
+
+    /// Clears any earlier follow-up release when `snapshot` brings a fresh
+    /// sign-in or no-allowance error, so it cannot auto-fire into the refusal.
+    pub(in crate::app::chat_ui) fn observe_access_failure(&mut self, snapshot: &Snapshot) {
+        if snapshot.error != self.snapshot.error
+            && snapshot.error.as_deref().is_some_and(|error| {
+                Self::access_failure_kind(self.session.launch.provider, error).is_some()
+            })
+        {
+            self.followups_go = None;
+        }
+    }
+
+    /// Whether what this window holds waits because the conversation's login
+    /// needs sign-in or has no usage allowance. The turn these messages follow
+    /// would only fail them again until sign-in returns or the reader chooses
+    /// Send now.
+    pub(in crate::app::chat_ui) fn followups_wait_for_access(
+        &self,
+        snapshot: &Snapshot,
+    ) -> Option<chat::failure::FailureKind> {
+        if snapshot.busy
+            || self.going_followups().next().is_none()
+            || self.followups_go == Some(snapshot.turn_generation)
+        {
+            return None;
+        }
+        let provider = self.session.launch.provider;
+        snapshot
+            .error
+            .as_deref()
+            .into_iter()
+            .chain(self.error.as_deref())
+            .find_map(|error| Self::access_failure_kind(provider, error))
+    }
+
     /// Holds `text` for the turn after the running one, as a message written
     /// in the composer and queued would be.
     #[cfg(test)]
