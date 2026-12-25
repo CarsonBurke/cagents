@@ -236,10 +236,31 @@ pub(super) enum SavedCheckoutWait {
 /// What holds a scope back until a pane here gives way to its shared one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ScopeBlocker {
-    /// This pane of the window's own, which can't give way yet.
-    Pane(CardId),
+    /// `alias`, a pane of the window's own, which can't give way to the
+    /// `shared` one yet. `taken` is whether another alias's draft was already
+    /// going there. [`Cagents::pane_holding`] says what still holds them.
+    Pane {
+        alias: CardId,
+        shared: CardId,
+        taken: bool,
+    },
     /// The view that lists the shared pane, which can't show here yet.
     View(Scope),
+}
+
+/// What a pane here still has that keeps one pane from replacing another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum PaneHold {
+    /// Its chat was closed in another window and is kept here until its
+    /// reader closes it, whatever is left in it.
+    Closed,
+    /// Something its reader finishes or discards: a draft, a message that
+    /// may not have arrived, an answer half given, an open file chooser.
+    Unfinished,
+    /// Its conversation stays connected behind the terminal shown for it.
+    Parked,
+    /// Work that ends without its reader.
+    UnderWay,
 }
 
 /// Which scopes need local presentation projected. A selected pass still
@@ -1014,7 +1035,7 @@ impl State {
     /// Holds `scope` back until `blocker` no longer does. A pane is kept over
     /// a view as what to name, since a person can do something about it.
     fn block_scope(&mut self, scope: Scope, blocker: ScopeBlocker) {
-        if matches!(blocker, ScopeBlocker::Pane(_)) || !self.blockers.contains_key(&scope) {
+        if matches!(blocker, ScopeBlocker::Pane { .. }) || !self.blockers.contains_key(&scope) {
             self.blockers.insert(scope.clone(), blocker);
         }
         self.blocked.insert(scope);

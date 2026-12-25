@@ -697,13 +697,23 @@ impl Runtime {
     /// half-entered request answers still need this runtime.
     pub(in crate::app) fn transition_blocker(&self) -> Option<&'static str> {
         if self.choosing_attachments() {
-            Some("Finish or cancel the file chooser first.")
+            self.unfinished_input()
         } else if self.attachment_inserts.count() != 0 {
             Some("Wait for the image attachment to finish first.")
         } else if !self.commands.is_idle() {
             Some("Wait for the pending chat command to finish first.")
         } else if self.queued.is_some() {
             Some(QUEUED_BLOCKER)
+        } else {
+            self.unfinished_input()
+        }
+    }
+
+    /// The part of [`Self::transition_blocker`] that stays until the reader
+    /// deals with it.
+    pub(in crate::app) fn unfinished_input(&self) -> Option<&'static str> {
+        if self.choosing_attachments() {
+            Some("Finish or cancel the file chooser first.")
         } else if self
             .attachments
             .iter()

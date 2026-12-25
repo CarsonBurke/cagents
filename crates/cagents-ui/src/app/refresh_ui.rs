@@ -20,6 +20,9 @@ const MAX_PROJECT_BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// State reconciliation that has no completion event gets a bounded retry,
 /// but never keeps a permanent application clock alive.
 const RECONCILIATION_RETRY: Duration = Duration::from_secs(10);
+/// How soon it is retried once what held it back is gone. A draft cleared to
+/// be written again gets this long before its pane is replaced.
+const RECONCILIATION_SOON: Duration = Duration::from_secs(1);
 /// How long after a watched change to the Changes panel's checkout the panel
 /// reads it again, and the least time between one such read ending and the
 /// next beginning. An agent's edits come in bursts, and every change of one
@@ -405,6 +408,13 @@ impl State {
     /// event to deliver it.
     pub(super) fn arm_reconciliation(&mut self) {
         self.reconciliation_due.get_or_insert_with(Instant::now);
+    }
+
+    /// Brings the reconciliation wake forward, now that what held it back is
+    /// gone.
+    pub(super) fn hasten_reconciliation(&mut self) {
+        let soon = Instant::now() + RECONCILIATION_SOON;
+        self.reconciliation_due = Some(self.reconciliation_due.map_or(soon, |due| due.min(soon)));
     }
 
     fn reconcile_deadline(&mut self, needed: bool) {
@@ -1627,6 +1637,26 @@ mod tests {
         app.refresh_ui.arm_reconciliation();
 
         assert_ne!(app.refresh_subscription().units(), 0);
+    }
+
+    #[test]
+    fn a_blocked_scope_set_free_is_reconciled_sooner_than_its_retry() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        app.shared_views
+            .blocked
+            .insert(crate::workspace_model::views::Scope::Channel(
+                crate::model::ChannelId::new(),
+            ));
+        app.sync_refresh_reconciliation_deadline();
+        let retry = app.refresh_ui.reconciliation_due.unwrap();
+
+        app.refresh_ui.hasten_reconciliation();
+        app.sync_refresh_reconciliation_deadline();
+        let soon = app.refresh_ui.reconciliation_due.unwrap();
+        assert!(soon < retry);
+        // Asking again doesn't put it off.
+        app.refresh_ui.hasten_reconciliation();
+        assert_eq!(app.refresh_ui.reconciliation_due, Some(soon));
     }
 
     #[test]

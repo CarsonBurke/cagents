@@ -11,7 +11,7 @@
 //! Loading is normally over in a moment. When it isn't, the waiting line says
 //! what holds the scope back, with a way to that where there is one (#3578).
 use super::*;
-use crate::app::shared_views::ScopeBlocker;
+use crate::app::shared_views::{PaneHold, ScopeBlocker};
 use crate::workspace_model::views::Scope;
 
 /// How long a first message waits before its line says why.
@@ -44,10 +44,11 @@ pub(super) struct Reason {
 enum Cause {
     /// The daemon has yet to answer whether it has a registry.
     NoAnswer,
-    /// This pane's unsent text, which its reader sends or discards.
-    Unsent(CardId),
-    /// This pane's work under way.
-    Busy(CardId),
+    /// What this pane still has.
+    Pane { pane: CardId, hold: PaneHold },
+    /// What is kept for the shared pane that replaces this one, and which
+    /// this window can't show before it does.
+    Successor(CardId),
     /// A view sharing a pane couldn't load. `retry` is whether it can be
     /// offered again now, or none where that would not load it.
     Refused { view: Scope, retry: Option<bool> },
@@ -66,16 +67,17 @@ impl Reason {
 
     /// Whether the wait can end without the reader doing anything.
     pub(super) fn passes(&self) -> bool {
-        !matches!(
-            self.cause,
-            Cause::Unsent(_) | Cause::Refused { .. } | Cause::NotOpen(_)
-        )
+        match self.cause {
+            Cause::Pane { hold, .. } => hold == PaneHold::UnderWay,
+            Cause::Successor(_) | Cause::Refused { .. } | Cause::NotOpen(_) => false,
+            Cause::NoAnswer | Cause::Loading(_) | Cause::Slow => true,
+        }
     }
 
     /// The button that goes to what holds the message, or tries it again.
     pub(super) fn control(&self) -> Option<Element<'static, Message>> {
         let (label, press) = match self.cause {
-            Cause::Unsent(pane) | Cause::Busy(pane) => (
+            Cause::Pane { pane, .. } => (
                 "Show",
                 Some(Message::Palette(crate::app::palette_ui::Action::FocusPane(
                     pane,
@@ -84,7 +86,11 @@ impl Reason {
             Cause::Refused { retry, .. } => {
                 ("Retry", retry?.then_some(Message::RetrySharedViewSeeds))
             }
-            Cause::NoAnswer | Cause::NotOpen(_) | Cause::Loading(_) | Cause::Slow => return None,
+            Cause::NoAnswer
+            | Cause::Successor(_)
+            | Cause::NotOpen(_)
+            | Cause::Loading(_)
+            | Cause::Slow => return None,
         };
         Some(
             crate::ui_controls::button::quiet(label)
@@ -233,6 +239,14 @@ impl Cagents {
             {
                 continue;
             }
+            // The pane that held the scope back has just let go of it, so the
+            // wait ends with the next reconcile. Asked once: this cause is
+            // then no longer a change.
+            let freed = cause.is_none()
+                && matches!(
+                    self.shared_views.blockers.get(&hold.scope),
+                    Some(ScopeBlocker::Pane { .. })
+                );
             let reason = cause.map(|cause| Reason {
                 text: self.first_send_hold_text(&hold.scope, &cause),
                 cause,
@@ -245,6 +259,9 @@ impl Cagents {
             {
                 hold.explained = true;
                 hold.reason = reason;
+            }
+            if freed {
+                self.refresh_ui.hasten_reconciliation();
             }
         }
     }
@@ -267,11 +284,19 @@ impl Cagents {
             return None;
         }
         Some(match shared.blockers.get(scope) {
-            Some(ScopeBlocker::Pane(pane)) => {
-                if self.shared_chat_has_local_work(*pane) && !self.chat_alias_busy(*pane) {
-                    Cause::Unsent(*pane)
+            Some(&ScopeBlocker::Pane {
+                alias,
+                shared,
+                taken,
+            }) => {
+                let (pane, hold) = self.pane_holding(alias, shared, taken)?;
+                if self
+                    .card_state(pane)
+                    .is_some_and(|card| card.existence.is_open())
+                {
+                    Cause::Pane { pane, hold }
                 } else {
-                    Cause::Busy(*pane)
+                    Cause::Successor(alias)
                 }
             }
             Some(ScopeBlocker::View(view)) => {
@@ -297,10 +322,13 @@ impl Cagents {
     fn first_send_hold_text(&self, scope: &Scope, cause: &Cause) -> String {
         let kind = scope_kind(scope);
         let shares = |view: &Scope| {
-            let name = self.view_scope_name(view).map_or_else(
-                || format!("another {}", scope_kind(view)),
-                |name| format!("\u{201c}{name}\u{201d}"),
-            );
+            let name = self
+                .view_scope_name(view)
+                .or_else(|| self.elsewhere_scope_name(view))
+                .map_or_else(
+                    || format!("another {}", scope_kind(view)),
+                    |name| format!("\u{201c}{name}\u{201d}"),
+                );
             format!("This {kind} shares a pane with {name}")
         };
         match cause {
@@ -314,13 +342,26 @@ impl Cagents {
                 None => "cagents' background service hasn't answered yet. This sends once it does."
                     .into(),
             },
-            Cause::Unsent(pane) => format!(
-                "{} has unsent text and is holding this {kind} back. Send or discard it there.",
-                self.alias_name(*pane)
-            ),
-            Cause::Busy(pane) => format!(
-                "{} isn't finished yet and is holding this {kind} back.",
-                self.alias_name(*pane)
+            Cause::Pane { pane, hold } => {
+                let pane = self.alias_name(*pane);
+                match hold {
+                    PaneHold::Closed => format!(
+                        "{pane} was closed in another window and is holding this {kind} back. Copy what you need from it, then close it."
+                    ),
+                    PaneHold::Unfinished => format!(
+                        "{pane} has something unsent or unfinished and is holding this {kind} back. Finish or discard it there."
+                    ),
+                    PaneHold::Parked => format!(
+                        "{pane} still has its chat open behind the terminal and is holding this {kind} back."
+                    ),
+                    PaneHold::UnderWay => {
+                        format!("{pane} isn't finished yet and is holding this {kind} back.")
+                    }
+                }
+            }
+            Cause::Successor(alias) => format!(
+                "{} has a newer copy with unsent work, which is holding this {kind} back.",
+                self.alias_name(*alias)
             ),
             Cause::Refused { view, .. } => format!("{}, which couldn't load.", shares(view)),
             Cause::NotOpen(view) => {
@@ -331,6 +372,29 @@ impl Cagents {
                 format!("This {kind} is taking a while to load. This sends once it does.")
             }
         }
+    }
+
+    /// What the other windows call `scope`, which this one doesn't have open.
+    fn elsewhere_scope_name(&self, scope: &Scope) -> Option<String> {
+        let model = &self.workspace_model;
+        let name = match scope {
+            Scope::Channel(id) => {
+                &model
+                    .channels
+                    .iter()
+                    .find(|channel| channel.id == *id && !channel.internal)?
+                    .title
+            }
+            Scope::Worktree { repository, .. } => {
+                &model
+                    .projects
+                    .iter()
+                    .find(|project| project.repository == *repository)?
+                    .name
+            }
+        };
+        let name = name.trim();
+        (!name.is_empty()).then(|| name.to_owned())
     }
 
     /// Has `card`'s first message wait as long as it takes to say why.
@@ -612,6 +676,145 @@ impl Cagents {
                     runtime.error = None;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{chat_runtime_mut, live_app_for, settle, submit, write};
+    use super::*;
+
+    fn live() -> (Cagents, CardId) {
+        let (app, card, _) = live_app_for(Provider::Codex, Some("held-thread"));
+        assert_eq!(app.chat_local_work(card), None);
+        (app, card)
+    }
+
+    /// Only its reader ends these, whatever else the pane is doing.
+    #[test]
+    fn what_a_reader_left_in_a_pane_is_theirs_to_finish() {
+        let leave: [fn(&mut Cagents, CardId); 6] = [
+            |app, card| write(app, card, "unsent"),
+            |app, card| {
+                let files = vec![Attachment::file("/project/notes.txt")];
+                chat_runtime_mut(app, card).replace_attachments(files);
+            },
+            |app, card| {
+                write(app, card, "it may have arrived");
+                submit(app, card);
+                assert_eq!(app.chat_local_work(card), Some(PaneHold::UnderWay));
+                let lost = chat::failure::delivery::LOST_DELIVERY_OUTCOME;
+                settle(app, card, Err(lost.into()));
+                assert!(
+                    !chat_runtime_mut(app, card)
+                        .commands
+                        .unconfirmed()
+                        .is_empty()
+                );
+            },
+            |app, card| {
+                let held = crate::model::UpdateHeldPrompt {
+                    text: "after the update".into(),
+                    ..Default::default()
+                };
+                app.chat_ui.held_for_update.insert(card, vec![held]);
+            },
+            |app, card| {
+                chat_runtime_mut(app, card).answers.insert(
+                    ("request".into(), "question".into()),
+                    vec!["half an answer".into()],
+                );
+            },
+            |app, card| {
+                let runtime = chat_runtime_mut(app, card);
+                let waiting = Followup::new(1, "after the stop".into(), Vec::new(), None);
+                runtime.followups.push(waiting);
+                runtime.followups_stopped = true;
+            },
+        ];
+        for (case, leave) in leave.into_iter().enumerate() {
+            let (mut app, card) = live();
+            leave(&mut app, card);
+            assert_eq!(
+                app.chat_local_work(card),
+                Some(PaneHold::Unfinished),
+                "case {case}"
+            );
+        }
+
+        let (mut app, card) = live();
+        with_attachment_chooser_open_for_test(&mut app, card, |app| {
+            assert_eq!(app.chat_local_work(card), Some(PaneHold::Unfinished));
+        });
+        assert_eq!(app.chat_local_work(card), None);
+    }
+
+    #[test]
+    fn a_queue_that_goes_by_itself_is_under_way() {
+        let (mut app, card) = live();
+        let waiting = Followup::new(1, "next".into(), Vec::new(), None);
+        chat_runtime_mut(&mut app, card).followups.push(waiting);
+        assert_eq!(app.chat_local_work(card), Some(PaneHold::UnderWay));
+    }
+
+    /// Discarding its draft leaves the pane open, so closing it is what its
+    /// reader is told to do.
+    #[test]
+    fn a_chat_closed_elsewhere_holds_until_it_is_closed_here() {
+        let (mut app, card) = live();
+        write(&mut app, card, "unsent");
+        chat_runtime_mut(&mut app, card).closed_elsewhere = true;
+        assert_eq!(app.chat_local_work(card), Some(PaneHold::Closed));
+    }
+
+    #[test]
+    fn a_terminal_with_its_chat_still_connected_says_so() {
+        let (mut app, card) = live();
+        let Some(CardRuntime::Chat(runtime)) = app.cards.remove(&card) else {
+            unreachable!("the live chat has its runtime");
+        };
+        app.chat_ui.parked.insert(card, runtime);
+        assert_eq!(
+            app.shared_terminal_hold(card, CardId::new()),
+            Some((card, PaneHold::Parked))
+        );
+    }
+
+    /// The spinner is for a wait that ends by itself.
+    #[test]
+    fn a_line_says_what_to_do_unless_the_wait_ends_by_itself() {
+        let (app, pane) = live();
+        let name = app.alias_name(pane);
+        let scope = Scope::Channel(crate::model::ChannelId::new());
+        for (hold, passes, says) in [
+            (
+                PaneHold::Closed,
+                false,
+                "was closed in another window and is holding this channel back. Copy what you need from it, then close it.",
+            ),
+            (
+                PaneHold::Unfinished,
+                false,
+                "has something unsent or unfinished and is holding this channel back. Finish or discard it there.",
+            ),
+            (
+                PaneHold::Parked,
+                false,
+                "still has its chat open behind the terminal and is holding this channel back.",
+            ),
+            (
+                PaneHold::UnderWay,
+                true,
+                "isn't finished yet and is holding this channel back.",
+            ),
+        ] {
+            let cause = Cause::Pane { pane, hold };
+            let text = app.first_send_hold_text(&scope, &cause);
+            assert_eq!(text, format!("{name} {says}"));
+            let reason = Reason { cause, text };
+            assert_eq!(reason.passes(), passes, "{hold:?}");
+            assert!(reason.control().is_some());
         }
     }
 }

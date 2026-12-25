@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::shared_views::PaneHold;
 
 /// Says why [`Cagents::new_draft_session`] made no draft: only binding the
 /// folder's account to the launch can fail.
@@ -1967,6 +1968,13 @@ impl Cagents {
     }
 
     pub(in crate::app) fn shared_chat_has_local_work(&self, card: CardId) -> bool {
+        self.chat_local_work(card).is_some()
+    }
+
+    /// What chat `card` has here that another window's change must not
+    /// replace. What needs its reader is said before what ends by itself,
+    /// which alone would not free the pane.
+    pub(in crate::app) fn chat_local_work(&self, card: CardId) -> Option<PaneHold> {
         let runtime = match self.cards.get(&card) {
             Some(CardRuntime::Chat(runtime)) => Some(runtime.as_ref()),
             _ => self.chat_ui.parked.get(&card).map(Box::as_ref),
@@ -1974,12 +1982,16 @@ impl Cagents {
         // A model or effort pick is not unsaved work: it does not keep a pane
         // another window closed, or hold back a shared identity change.
         // Neither is whitespace, such as a stray space left in a composer.
-        runtime.is_some_and(|runtime| {
-            runtime.closed_elsewhere
-                || runtime.has_unsent_words_or_attachments()
+        if runtime.is_some_and(|runtime| runtime.closed_elsewhere) {
+            return Some(PaneHold::Closed);
+        }
+        let unfinished = runtime.is_some_and(|runtime| {
+            runtime.has_unsent_words_or_attachments()
                 || !runtime.commands.unconfirmed().is_empty()
-                || !runtime.followups.is_empty()
-                || runtime.transition_blocker().is_some()
+                // A pane that has not connected sends nothing by itself.
+                || (!runtime.followups.is_empty() && runtime.awaiting_admission())
+                || runtime.followups_wait_for_reader()
+                || runtime.unfinished_input().is_some()
         }) || self
             .chat_ui
             .drafts
@@ -1999,7 +2011,15 @@ impl Cagents {
                 .chat_ui
                 .held_for_update
                 .get(&card)
-                .is_some_and(|held| !held.is_empty())
+                .is_some_and(|held| !held.is_empty());
+        if unfinished {
+            return Some(PaneHold::Unfinished);
+        }
+        runtime
+            .is_some_and(|runtime| {
+                !runtime.followups.is_empty() || runtime.transition_blocker().is_some()
+            })
+            .then_some(PaneHold::UnderWay)
     }
 
     /// Gives `to` the model and effort picked in `from`'s draft, when a shared
@@ -2037,9 +2057,25 @@ impl Cagents {
         alias: CardId,
         canonical: CardId,
     ) -> bool {
-        !self.chat_ui.phases.contains_key(&alias)
-            && !self.chat_ui.parked.contains_key(&alias)
-            && !self.shared_chat_has_local_work(canonical)
+        self.shared_terminal_hold(alias, canonical).is_none()
+    }
+
+    /// The pane that keeps terminal `alias` from giving way to `canonical`,
+    /// and with what. The alias's own unsent text moves with it, so only work
+    /// already in the canonical pane counts as such.
+    pub(in crate::app) fn shared_terminal_hold(
+        &self,
+        alias: CardId,
+        canonical: CardId,
+    ) -> Option<(CardId, PaneHold)> {
+        if self.chat_ui.phases.contains_key(&alias) {
+            Some((alias, PaneHold::UnderWay))
+        } else if self.chat_ui.parked.contains_key(&alias) {
+            Some((alias, PaneHold::Parked))
+        } else {
+            self.chat_local_work(canonical)
+                .map(|hold| (canonical, hold))
+        }
     }
 
     pub(in crate::app) fn rekey_shared_terminal_draft(

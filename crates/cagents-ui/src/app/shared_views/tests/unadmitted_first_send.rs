@@ -797,18 +797,12 @@ fn a_channel_that_stays_blocked_says_why_and_keeps_take_back() {
     );
 }
 
-#[test]
-fn a_line_held_by_a_pane_with_unsent_text_shows_that_pane() {
-    let mut window = window();
-    window.app.shared_views.blocked.insert(window.scope.clone());
-    let (alias, canonical) = replaced_terminal(&mut window);
-    // Text on both panes: neither can give way to the other.
-    window.app.chat_ui = chat_ui::State::with_drafts(HashMap::from([
-        (alias, "written here".into()),
-        (canonical.id, "written there".into()),
-    ]));
-    compose_default_chat(&mut window.app, window.target);
-    let scope = window.scope.clone();
+/// Puts `canonical`, with text of its own kept here, in the window's channel
+/// to take `alias`'s place, and has the window's chat wait behind the two.
+fn hold_behind_pane(window: &mut Window, alias: CardId, canonical: Pane) {
+    let (scope, shared) = (window.scope.clone(), canonical.id);
+    chat_ui::leave_unsent_for_test(&mut window.app, shared, "written there");
+    window.app.shared_views.pending.clear();
     window
         .app
         .workspace_model
@@ -821,17 +815,45 @@ fn a_line_held_by_a_pane_with_unsent_text_shows_that_pane() {
     drop(window.app.reconcile_shared_views());
     assert_eq!(
         window.app.shared_views.blockers.get(&scope),
-        Some(&ScopeBlocker::Pane(alias))
+        Some(&ScopeBlocker::Pane {
+            alias,
+            shared,
+            taken: false
+        })
     );
-    let start = send(&mut window);
-    assert_held(&window, start);
+    let start = send(window);
+    assert_held(window, start);
+}
 
+/// A window whose chat waits behind another chat there, which has unsent text
+/// and is to give way to a shared pane. Returns that other chat too.
+fn held_behind_chat() -> (Window, CardId) {
+    let mut window = window();
+    compose_default_chat(&mut window.app, window.target);
+    window.app.shared_views.blocked.insert(window.scope.clone());
+    drop(
+        window
+            .app
+            .new_native_chat(crate::agent::Provider::Claude, Some(PathBuf::from("/repo"))),
+    );
+    let alias = window.app.workspace.focused().unwrap();
+    assert_ne!(alias, window.card);
+    chat_ui::tests::write(&mut window.app, alias, "written here");
+    let mut canonical = Pane::from_card(window.app.card_state(alias).unwrap(), None).unwrap();
+    canonical.id = CardId::new();
+    hold_behind_pane(&mut window, alias, canonical);
+    (window, alias)
+}
+
+#[test]
+fn a_line_held_by_a_pane_with_unsent_text_shows_that_pane() {
+    let (mut window, alias) = held_behind_chat();
     wait_long(&mut window);
     let name = window.app.alias_name(alias);
     assert_says(
         &window,
         &format!(
-            "{name} has unsent text and is holding this channel back. Send or discard it there."
+            "{name} has something unsent or unfinished and is holding this channel back. Finish or discard it there."
         ),
     );
     for width in [900.0, 360.0] {
@@ -842,6 +864,85 @@ fn a_line_held_by_a_pane_with_unsent_text_shows_that_pane() {
             Message::Palette(crate::app::palette_ui::Action::FocusPane(pane)) if *pane == alias
         )));
     }
+}
+
+#[test]
+fn a_line_whose_pane_was_emptied_stops_blaming_it_and_the_channel_opens() {
+    use iced::widget::text_editor::{Action as Editing, Edit};
+
+    let (mut window, alias) = held_behind_chat();
+    wait_long(&mut window);
+    let target = chat_ui::tests::chat_runtime_mut(&mut window.app, alias).target;
+    for edit in [Editing::SelectAll, Editing::Edit(Edit::Backspace)] {
+        drop(
+            window
+                .app
+                .update(Message::ChatUi(Action::Composer(target, edit))),
+        );
+    }
+    // No pass has looked again yet, and the line already lets the pane be.
+    assert!(window.app.shared_views.blocked.contains(&window.scope));
+    assert_says(&window, "Waiting for this channel to load…");
+    assert!(press(&window, "Show", 900.0).is_none());
+    let now = std::time::Instant::now();
+    assert!(
+        window
+            .app
+            .refresh_deadline(now)
+            .is_some_and(|wake| wake <= now + std::time::Duration::from_secs(1)),
+        "the channel is looked at again soon"
+    );
+
+    drop(
+        window
+            .app
+            .update(Message::RefreshUi(crate::app::refresh_ui::Action::Tick)),
+    );
+    assert!(!window.app.shared_views.blocked.contains(&window.scope));
+    assert!(
+        !window
+            .app
+            .card_state(alias)
+            .is_some_and(|card| card.existence.is_open())
+    );
+}
+
+/// A terminal's own unsent text goes with it to the shared pane, so it is
+/// never what holds the channel back.
+#[test]
+fn a_terminal_is_not_blamed_for_text_kept_for_the_pane_replacing_it() {
+    let mut window = window();
+    compose_default_chat(&mut window.app, window.target);
+    window.app.shared_views.blocked.insert(window.scope.clone());
+    let (alias, canonical) = replaced_terminal(&mut window);
+    chat_ui::leave_unsent_for_test(&mut window.app, alias, "written here");
+    hold_behind_pane(&mut window, alias, canonical);
+
+    wait_long(&mut window);
+    let name = window.app.alias_name(alias);
+    assert_says(
+        &window,
+        &format!("{name} has a newer copy with unsent work, which is holding this channel back."),
+    );
+    // The copy isn't open here, so there is nothing to show.
+    assert!(press(&window, "Show", 900.0).is_none());
+}
+
+#[test]
+fn a_line_names_a_channel_only_other_windows_have() {
+    let mut window = window();
+    let elsewhere = ChannelId::new();
+    let mut channel = window.app.workspace_model.channels[0].clone();
+    channel.id = elsewhere;
+    channel.title = "Release notes".into();
+    window.app.workspace_model.channels.push(channel);
+    let mut window = held_behind(window, elsewhere);
+
+    wait_long(&mut window);
+    assert_says(
+        &window,
+        "This channel shares a pane with “Release notes”, which isn't open in this window.",
+    );
 }
 
 #[test]
