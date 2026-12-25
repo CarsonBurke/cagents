@@ -144,6 +144,9 @@ struct Entry {
     search: String,
     /// Other words that find it, lowercased; see [`ranking::other_names`].
     also: &'static [&'static str],
+    /// The names of what can be chosen where it leads, lowercased; see
+    /// [`Cagents::palette_choices`].
+    choices: &'static [&'static str],
     kind: ranking::Kind,
     detail: Detail,
     message: Message,
@@ -1243,6 +1246,12 @@ impl Cagents {
             };
             return self.open_palette_pane_in_slot(card, placement);
         }
+        if let Message::Palette(Action::FocusPane(card)) = &message
+            && self.refuse_palette_pane(*card)
+        {
+            self.refuse_in_palette();
+            return Task::none();
+        }
         if matches!(
             message,
             Message::RunCommand(Command::NextDecision | Command::PreviousDecision)
@@ -1889,7 +1898,29 @@ impl Cagents {
             .into_iter()
             .map(|candidate| self.palette_entry(candidate, moving, true, &recents))
             .collect();
+        self.follow_selected_workspace();
         self.filter_palette();
+    }
+
+    /// Keeps the highlight on its workspace when a repository read has since
+    /// learned more of the checkout, which changes the result's identity.
+    /// One that is no longer the workspace chosen isn't followed.
+    fn follow_selected_workspace(&mut self) {
+        let Some(EntryIdentity::Workspace(selected)) = &self.palette.selected else {
+            return;
+        };
+        if selected.resolve(&self.sidebar_model).is_none() {
+            return;
+        }
+        let row = selected.row();
+        let current = self.palette.entries.iter().find_map(|entry| {
+            entry.identity.as_ref().filter(|identity| {
+                matches!(identity, EntryIdentity::Workspace(current) if current.row() == row)
+            })
+        });
+        if let Some(current) = current.cloned() {
+            self.palette.selected = Some(current);
+        }
     }
 
     /// Shows the saved commands just read. The first is highlighted if none
@@ -1959,6 +1990,7 @@ impl Cagents {
         Entry {
             search: matching::lowercase(search_label(&label, moving)),
             also: ranking::other_names(&message),
+            choices: self.palette_choices(&message),
             kind: ranking::Kind::of(&message),
             label,
             detail: match message {
@@ -1979,6 +2011,19 @@ impl Cagents {
                 _ => (recent, common),
             },
             message,
+        }
+    }
+
+    /// The names of a choice `message` leads to, for one people know by
+    /// another name than the command's, while the chat in front offers it.
+    fn palette_choices(&self, message: &Message) -> &'static [&'static str] {
+        match message {
+            Message::RunCommand(Command::ChatPermissions)
+                if self.composing_chat_offers_allowed_only() =>
+            {
+                ranking::ALLOWED_ONLY_NAMES
+            }
+            _ => &[],
         }
     }
 
@@ -2021,7 +2066,10 @@ impl Cagents {
                 } else {
                     #[cfg(test)]
                     SCORES.with(|scores| scores.set(scores.get() + 1));
-                    (ranked.rate(&entry.search, entry.also)?, entry.kind)
+                    (
+                        ranked.rate(&entry.search, entry.also, entry.choices)?,
+                        entry.kind,
+                    )
                 };
                 // Of two that answer alike, the shorter is the closer.
                 let length = if query.is_empty() || moving {

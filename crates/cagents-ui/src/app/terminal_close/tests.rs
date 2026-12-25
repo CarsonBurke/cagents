@@ -1713,7 +1713,11 @@ fn a_hidden_pane_whose_terminal_closed_waits_for_the_strip() {
     }));
     assert!(app.workspace.is_hidden(card), "it stays out of sight");
     assert!(app.card_state(card).unwrap().existence.is_open());
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert!(
+        !app.notice_stands(NoticeKey::CloseKept(card)),
+        "{:?}",
+        super::super::tests::last_notice(&app)
+    );
 
     let _ = app.workspace.cancel_close(other);
     drop(app.settle_close_queue());
@@ -2053,7 +2057,12 @@ fn ended_panes_closed_together_each_wait_their_turn() {
     drop(app.update(Message::CommitClose(first)));
     assert!(!app.card_state(first).unwrap().existence.is_open());
     assert_eq!(app.terminal_close_state.completed_release, Some(second));
-    assert!(app.status.is_none(), "neither pane was refused");
+    for card in [first, second] {
+        assert!(
+            !app.notice_stands(NoticeKey::CloseKept(card)),
+            "neither pane was refused"
+        );
+    }
 }
 
 /// The message that starts a pane would be dropped behind a dialog, and the
@@ -2189,7 +2198,7 @@ fn a_removal_dropped_for_an_update_is_given_up() {
     assert!(app.card_state(first).unwrap().existence.is_open());
     assert!(!app.terminal_close_state.closed_cards.contains(&first));
     assert!(
-        app.status.is_some(),
+        app.notice_stands(NoticeKey::CloseKept(first)),
         "the pane stays, so the reader is told"
     );
 }
@@ -3154,7 +3163,7 @@ fn a_close_during_update_preparation_says_why_it_waits() {
     app.window_exit.update_prepared = true;
     drop(app.update(Message::CloseCard(settings)));
     assert!(app.card_state(settings).unwrap().existence.is_open());
-    let notice = app.status.as_ref().expect("the refusal is reported");
+    let notice = &app.notices.recent().next().expect("it is said").notice;
     assert!(
         notice.message.contains("update is being prepared"),
         "{notice:?}"
@@ -3170,7 +3179,7 @@ fn a_close_behind_a_dialog_says_the_dialog_comes_first() {
     drop(app.update(Message::CloseCard(settings)));
     assert!(app.card_state(settings).unwrap().existence.is_open());
     assert!(app.workspace.pending_close().is_none());
-    let notice = app.status.as_ref().expect("the refusal is reported");
+    let notice = &app.notices.recent().next().expect("it is said").notice;
     assert!(notice.message.contains("open dialog first"), "{notice:?}");
 }
 
@@ -3222,7 +3231,7 @@ fn a_close_during_another_rename_says_to_finish_it() {
     drop(app.update(Message::CloseCard(settings)));
     assert!(app.chrome_ui.is_open());
     assert!(app.workspace.pending_close().is_none());
-    let notice = app.status.as_ref().expect("the refusal is reported");
+    let notice = &app.notices.recent().next().expect("it is said").notice;
     assert!(notice.message.contains("rename first"), "{notice:?}");
     assert!(notice.message.contains("“Settings”"), "{notice:?}");
 }

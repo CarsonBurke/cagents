@@ -1285,6 +1285,7 @@ dependencies = [
  "cagents",
  "libc",
  "postcard",
+ "serde",
  "serde_json",
  "tempfile",
 ]

@@ -249,7 +249,7 @@ private fun WorkList(
                         onClick = { onShowBranches(index == 1) },
                         shape = SegmentedButtonDefaults.itemShape(index, 2),
                         icon = {},
-                        label = { Text("$kind $count", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        label = { ButtonLabel("$kind $count") },
                     )
                 }
             }

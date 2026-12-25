@@ -2040,7 +2040,7 @@ fn rendered_ordered_list_continuations_nested_items_and_table_children() {
         "10. first\n\n    continuation\n    - nested\n11. next"
     );
     assert_eq!(copy_between(&read, 1, 2, 1, 7), "ntinu");
-    assert_eq!(copy_between(&read, 1, 0, 1, 12), "    continuation");
+    assert_eq!(copy_between(&read, 1, 0, 1, 12), "continuation");
 
     // Markdown's rendered item model supports a table as the first list child.
     let body = "10. placeholder\n\n| A | B |\n|---|---|\n| α | β |";
@@ -2062,7 +2062,54 @@ fn rendered_ordered_list_continuations_nested_items_and_table_children() {
         "10. A\tB\n    α\tβ"
     );
     assert_eq!(copy_between(&read, 1, 0, 3, "β".len()), "B\nα\tβ");
+    assert_eq!(copy_between(&read, 0, 0, 0, 1), "A", "one cell is raw");
     assert_eq!(copy_between(&read, 2, "α".len(), 3, "β".len()), "\tβ");
+}
+
+/// What one block of a list gives is what is highlighted: its marker and
+/// indentation come only with a selection that takes from other blocks too.
+#[test]
+fn copying_within_one_list_item_adds_nothing() {
+    let body = "- foo bar\n- [ ] later";
+    let mut element = rendered_markdown(body, |_| {});
+    let mut tree = Tree::new(element.as_widget());
+    let read = read_rendered(&mut element, &mut tree);
+    assert_eq!(copy_between(&read, 0, 0, 0, 3), "foo");
+    assert_eq!(copy_between(&read, 1, 0, 1, 5), "later");
+    // An end that only touches the neighbouring item takes nothing from it.
+    assert_eq!(copy_between(&read, 0, 0, 1, 0), "foo bar");
+    assert_eq!(copy_between(&read, 0, 7, 1, 5), "later");
+    assert_eq!(copy_between(&read, 0, 0, 1, 5), "- foo bar\n- [ ] later");
+
+    // The same off screen, where a step's code block is copied whole.
+    let content = markdown::Content::parse("1. Run\n\n   ```\n   a\n     b\n   ```\n\n2. Check\n");
+    let mut builder = Catalog::builder();
+    builder.markdown("message", &[0], content.items());
+    let catalog = builder.finish();
+    let blocks = catalog.search_blocks();
+    let [run, code, check] = blocks.as_slice() else {
+        panic!("{blocks:?}");
+    };
+    assert_eq!(code.1.trim_end(), "a\n  b");
+    let at = |block: &(u64, Arc<str>), byte| Endpoint {
+        identity: block.0,
+        byte,
+    };
+    let (start, end) = (at(code, 0), at(code, code.1.len()));
+    for (anchor, end) in [
+        (start, end),
+        (end, start),
+        (start, at(check, 0)),
+        (at(run, run.1.len()), end),
+    ] {
+        assert_eq!(catalog.copy(anchor, end).as_deref(), Some(&*code.1));
+    }
+    assert_eq!(catalog.copy(start, at(code, 1)).as_deref(), Some("a"));
+    let all = catalog
+        .copy(at(run, 0), at(check, check.1.len()))
+        .expect("the whole list");
+    assert!(all.starts_with("1. Run\n\n   a\n     b"), "{all:?}");
+    assert!(all.ends_with("\n2. Check"), "{all:?}");
 }
 
 #[test]
@@ -2503,6 +2550,91 @@ fn click_units_shift_extension_and_returned_link_drags_use_the_shared_selection(
         messages.is_empty(),
         "a moved drag returning to the link never activates it"
     );
+    // Finishing a selection offers it to a middle click; a click that
+    // selects nothing offers nothing, and none of them copies.
+    assert_eq!(clipboard.1.len(), 3, "{:?}", clipboard.1);
+    assert_eq!(clipboard.1[..2], ["one", "one two three"]);
+    assert_eq!(clipboard.0, "");
+}
+
+/// Selecting text while the conversation is still being read leaves a copy
+/// already asked for alone, and a middle click gets what was selected last.
+#[test]
+fn a_selection_reaches_the_primary_selection_without_displacing_a_copy() {
+    use iced::advanced::clipboard::Kind;
+    use iced::futures::StreamExt;
+    use iced::runtime::{Action as Effect, clipboard};
+    let _order = text_copy::isolated_context();
+    let items = [test_support::said(
+        "answer",
+        chat::Role::Assistant,
+        "Alpha beta gamma",
+    )];
+    let (read, _read_handle) = view::prepared_runtime_for_test(&items);
+    let (start, end) = read.selection_document().0.endpoints().unwrap();
+    let word = Endpoint {
+        byte: start.byte + "Alpha".len(),
+        ..start
+    };
+
+    let (runtime, _handle) = view::prepared_runtime_for_test(&items);
+    assert!(runtime.ready_selection_catalog().is_none());
+    let document = runtime.find_navigation.document_epoch();
+    let request = |end, purpose| {
+        let bookmark = Bookmark {
+            anchor: Some(start),
+            end: Some(end),
+            ..Bookmark::default()
+        };
+        runtime.request_selection_copy(CopyRequest::of(bookmark, None, document, purpose).unwrap())
+    };
+    let building = request(end, Purpose::Copy);
+    drop(request(end, Purpose::Primary));
+    drop(request(word, Purpose::Primary));
+
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let settle = |task: Task<Message>| {
+        executor.block_on(async {
+            match iced::runtime::task::into_stream(task) {
+                Some(stream) => stream.collect::<Vec<_>>().await,
+                None => Vec::new(),
+            }
+        })
+    };
+    let ready = settle(building)
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Output(cosmic::Action::App(Message::ChatUi(Action::SelectionPrepared(
+                _,
+                ready,
+            )))) => Some(ready),
+            _ => None,
+        })
+        .expect("the conversation was read");
+    let mut copied = Vec::new();
+    let mut offered = Vec::new();
+    for effect in settle(runtime.accept_selection_catalog(ready).unwrap()) {
+        match effect {
+            Effect::Clipboard(clipboard::Action::WriteIf {
+                contents,
+                is_current,
+                ..
+            }) => {
+                assert!(is_current(), "the copy is still the newest");
+                copied.push(contents);
+            }
+            Effect::Clipboard(clipboard::Action::Write {
+                target: Kind::Primary,
+                contents,
+            }) => offered.push(contents),
+            _ => {}
+        }
+    }
+    assert_eq!(copied, ["Alpha beta gamma"]);
+    assert_eq!(offered, ["Alpha"]);
 }
 
 #[test]
@@ -2613,9 +2745,9 @@ fn changing_conversations_clears_selection_even_when_prose_is_identical() {
     assert_eq!((prose.anchor, prose.end), (0, 0));
 }
 
-/// A clipboard holding one text.
+/// A clipboard holding one text, and each text the primary selection held.
 #[derive(Default)]
-pub(in crate::app) struct ClipboardText(pub(in crate::app) String);
+pub(in crate::app) struct ClipboardText(pub(in crate::app) String, Vec<String>);
 impl Clipboard for ClipboardText {
     fn read_text(
         &self,
@@ -2624,8 +2756,11 @@ impl Clipboard for ClipboardText {
     ) {
         reply(Some(self.0.clone()));
     }
-    fn write(&mut self, _: iced::advanced::clipboard::Kind, contents: String) {
-        self.0 = contents;
+    fn write(&mut self, kind: iced::advanced::clipboard::Kind, contents: String) {
+        match kind {
+            iced::advanced::clipboard::Kind::Standard => self.0 = contents,
+            iced::advanced::clipboard::Kind::Primary => self.1.push(contents),
+        }
     }
 }
 /// `key` pressed with the platform's command modifier.
@@ -2742,6 +2877,7 @@ fn widget_drag_updates_retained_exchanges_and_copy_respects_focus_operations() {
         }
     }
     assert_eq!(clipboard.0, "α first\n\nmiddle\ncode\n\nβ last");
+    assert_eq!(clipboard.1, ["α first\n\nmiddle\ncode\n\nβ last"]);
     // Reused retained layouts must have rebuilt their highlighted spans.
     fn highlights(tree: &Tree, count: &mut usize) {
         for child in &tree.children {

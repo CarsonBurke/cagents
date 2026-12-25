@@ -2572,7 +2572,7 @@ fn project_and_worktree_deletion_start_on_the_deletion_and_cancel_keeps_them() {
     }
 }
 
-/// Enter deletes what nobody would miss, does nothing until the review is in,
+/// Enter deletes what nobody would miss, deletes nothing until the review is in,
 /// and keeps the worktree once the review shows a loss or refuses.
 #[test]
 fn enter_keeps_a_worktree_whose_review_shows_a_loss() {
@@ -2609,7 +2609,7 @@ fn enter_keeps_a_worktree_whose_review_shows_a_loss() {
                 answer: answer.clone(),
             })
         };
-        // The disabled Delete holds the keyboard, so Enter waits with it.
+        // Delete holds the keyboard while the check runs.
         assert_eq!(
             held(&app, delete_confirm_id(), Task::none()),
             Some(delete_confirm_id())
@@ -2639,6 +2639,332 @@ fn enter_keeps_a_worktree_whose_review_shows_a_loss() {
             Some(delete_cancel_id())
         );
     }
+}
+
+/// Asks to delete `worktree` and presses Delete before the check is answered.
+/// Returns the check's number.
+fn press_delete_early(app: &mut Cagents, project: ProjectId, worktree: WorktreeId) -> u64 {
+    drop(app.handle_project_action(Action::Command {
+        project_id: project,
+        worktree_id: Some(worktree),
+        command: ProjectCommand::Delete,
+    }));
+    let check = app.project_ui.deletion_checks.pending(worktree).unwrap();
+    app.project_ui.let_deletion_question_be_read();
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    assert!(
+        !app.project_ui.is_deleting(worktree),
+        "nothing is deleted before the answer"
+    );
+    assert!(app.project_ui.dialog.is_some());
+    check
+}
+
+fn answer_to(app: &mut Cagents, worktree: WorktreeId, check: u64, answer: Answer) -> Task<Message> {
+    app.handle_project_action(Action::DeletionChecked {
+        check,
+        worktree,
+        answer,
+    })
+}
+
+/// A clean answer, changed.
+fn reviewed(
+    change: impl FnOnce(&mut crate::worktree_deletion::Review, &mut crate::worktree_content::Inspection),
+) -> Answer {
+    use crate::worktree_deletion::Content;
+    let Answer::Reviewed(review) = Answer::clean() else {
+        unreachable!()
+    };
+    let mut review = Arc::unwrap_or_clone(review);
+    let Content::Inspected(mut inspection) = review.content.clone() else {
+        unreachable!()
+    };
+    change(&mut review, &mut inspection);
+    review.content = Content::Inspected(inspection);
+    Answer::Reviewed(Arc::new(review))
+}
+
+/// Delete pressed while the check runs goes ahead once the check finds
+/// nothing, with the branch kept.
+#[test]
+fn a_delete_pressed_during_the_check_goes_ahead_when_nothing_would_be_lost() {
+    let idle_chat = |review: &mut crate::worktree_deletion::Review| {
+        review.sessions = vec![crate::worktree_deletion::Session {
+            id: crate::model::TerminalId::new(),
+            kind: crate::worktree_deletion::SessionKind::Chat,
+            working: false,
+        }];
+    };
+    for answer in [
+        Answer::clean(),
+        // The question would say nothing of these either.
+        reviewed(|review, _| idle_chat(review)),
+        reviewed(|review, _| review.unpushed = Some(2)),
+        reviewed(|_, inspection| {
+            inspection.ignored = vec![crate::worktree_content::IgnoredEntry {
+                path: "node_modules/".into(),
+                directory: true,
+            }];
+            inspection.ignored_total = 1;
+        }),
+    ] {
+        let (mut app, _directory, project, [first, _]) = two_worktrees();
+        let check = press_delete_early(&mut app, project, first.id);
+        drop(answer_to(&mut app, first.id, check, answer.clone()));
+        assert!(app.project_ui.dialog.is_none(), "{answer:?}");
+        assert!(app.project_ui.is_deleting(first.id), "{answer:?}");
+        assert_eq!(
+            Some(&app.project_ui.deletions[&first.id].consent),
+            answer.consent(false).as_ref()
+        );
+    }
+}
+
+/// The second half of the double click, or of the two quick Enters, that opened
+/// the question deletes nothing, whether the check has been answered or not.
+#[test]
+fn a_delete_pressed_as_the_question_opens_is_not_taken_for_an_answer() {
+    for answered_first in [false, true] {
+        let (mut app, _directory, project, [first, _]) = two_worktrees();
+        drop(app.handle_project_action(Action::Command {
+            project_id: project,
+            worktree_id: Some(first.id),
+            command: ProjectCommand::Delete,
+        }));
+        // Ahead of the clock, so that however slowly this runs it is new.
+        app.project_ui.dialog.as_mut().unwrap().opened = Instant::now() + Duration::from_secs(3600);
+        let check = app.project_ui.deletion_checks.pending(first.id).unwrap();
+        if answered_first {
+            drop(answer_to(&mut app, first.id, check, Answer::clean()));
+            drop(app.handle_project_action(Action::ConfirmDelete));
+        } else {
+            drop(app.handle_project_action(Action::ConfirmDelete));
+            drop(answer_to(&mut app, first.id, check, Answer::clean()));
+        }
+        assert!(!app.project_ui.is_deleting(first.id));
+
+        // Read, it is answered as ever.
+        let dialog = app.project_ui.dialog.as_mut().unwrap();
+        assert_eq!(dialog.delete_when_answered, None);
+        dialog.opened = Instant::now();
+        app.project_ui.let_deletion_question_be_read();
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        assert!(app.project_ui.is_deleting(first.id));
+    }
+}
+
+/// Whatever the person hasn't been shown stops it: the question then says it,
+/// and only another press deletes. The keyboard goes to Cancel for a loss, a
+/// refusal or a failed check, and stays on Delete for what is kept.
+#[test]
+fn a_delete_pressed_during_the_check_stops_at_anything_to_show() {
+    use crate::worktree_content::{Blocker, IgnoredEntry, Verdict};
+    use crate::worktree_deletion::{Content, Session, SessionKind};
+    let unsaved = Verdict::Unsaved {
+        uncommitted: true,
+        unreachable: false,
+        beyond_snapshot: false,
+    };
+    let session = |kind, working| {
+        vec![Session {
+            id: crate::model::TerminalId::new(),
+            kind,
+            working,
+        }]
+    };
+    let Answer::Reviewed(missing) = Answer::clean() else {
+        unreachable!()
+    };
+    let mut missing = Arc::unwrap_or_clone(missing);
+    missing.content = Content::Missing {
+        branch: Some("feature".into()),
+        token: "token".into(),
+    };
+    for (what, focused, answer) in [
+        (
+            "changed files",
+            delete_confirm_id(),
+            reviewed(|_, inspection| {
+                inspection.modified = 1;
+                inspection.verdict = unsaved.clone();
+            }),
+        ),
+        (
+            "changes, whatever the verdict",
+            delete_confirm_id(),
+            reviewed(|_, inspection| inspection.untracked = 1),
+        ),
+        (
+            "commits on no branch",
+            delete_confirm_id(),
+            reviewed(|_, inspection| {
+                inspection.verdict = Verdict::Unsaved {
+                    uncommitted: false,
+                    unreachable: true,
+                    beyond_snapshot: false,
+                };
+            }),
+        ),
+        (
+            "a nested repository",
+            delete_cancel_id(),
+            losing_a_nested_repository(),
+        ),
+        (
+            "ignored files",
+            delete_cancel_id(),
+            reviewed(|_, inspection| {
+                inspection.ignored = vec![IgnoredEntry {
+                    path: ".env".into(),
+                    directory: false,
+                }];
+                inspection.ignored_total = 1;
+            }),
+        ),
+        (
+            "a branch that could go too",
+            delete_confirm_id(),
+            reviewed(|_, inspection| inspection.verdict = Verdict::Landed),
+        ),
+        (
+            "a branch that goes by default",
+            delete_confirm_id(),
+            reviewed(|review, inspection| {
+                inspection.verdict = Verdict::Landed;
+                review.merged_pull_request = Some(12);
+            }),
+        ),
+        (
+            "an agent at work",
+            delete_cancel_id(),
+            reviewed(|review, _| review.sessions = session(SessionKind::Chat, true)),
+        ),
+        (
+            "a terminal",
+            delete_confirm_id(),
+            reviewed(|review, _| review.sessions = session(SessionKind::Terminal, false)),
+        ),
+        (
+            "a folder that isn't there",
+            delete_cancel_id(),
+            Answer::Reviewed(Arc::new(missing)),
+        ),
+        (
+            "a device that doesn't say",
+            delete_cancel_id(),
+            Answer::DeviceRemovable(None),
+        ),
+        (
+            "a refusal",
+            delete_cancel_id(),
+            reviewed(|_, inspection| inspection.verdict = Verdict::Blocked(Blocker::Locked)),
+        ),
+        (
+            "a failed check",
+            delete_cancel_id(),
+            Answer::unknown("connection lost"),
+        ),
+    ] {
+        let (mut app, _directory, project, [first, _]) = two_worktrees();
+        let check = press_delete_early(&mut app, project, first.id);
+        let opened = app.project_ui.dialog.as_ref().unwrap().opened;
+        let task = answer_to(&mut app, first.id, check, answer.clone());
+        assert!(!app.project_ui.is_deleting(first.id), "{what}");
+        assert!(
+            app.project_ui.dialog.as_ref().unwrap().opened > opened,
+            "{what}: a second press can come before it is read"
+        );
+        assert_eq!(
+            enter_lands_on(
+                app.project_dialog_view().unwrap(),
+                delete_confirm_id(),
+                task
+            ),
+            Some(focused),
+            "{what}"
+        );
+        // The same press never counts for a later answer either.
+        drop(answer_to(&mut app, first.id, check, Answer::clean()));
+        assert!(!app.project_ui.is_deleting(first.id), "{what}");
+        app.project_ui
+            .answer_deletion_check(first.id, answer.clone());
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        assert_eq!(
+            app.project_ui.is_deleting(first.id),
+            answer.consent(false).is_some(),
+            "{what}: a new press"
+        );
+    }
+}
+
+/// What only this window knows stops it too.
+#[test]
+fn a_delete_pressed_during_the_check_stops_at_unsaved_edits_and_changes() {
+    let (mut app, _directory, project, [first, _]) = two_worktrees();
+    let target = app.project_target(project, Some(first.id)).unwrap();
+    removal_pane(&mut app, &target, true, "main.rs");
+    let check = press_delete_early(&mut app, project, first.id);
+    drop(answer_to(&mut app, first.id, check, Answer::clean()));
+    assert!(!app.project_ui.is_deleting(first.id));
+    assert!(app.project_ui.dialog.is_some());
+
+    // A second look at a worktree that changed isn't answered ahead of time.
+    let (mut app, _directory, project, [first, _]) = two_worktrees();
+    drop(app.handle_project_action(Action::Command {
+        project_id: project,
+        worktree_id: Some(first.id),
+        command: ProjectCommand::Delete,
+    }));
+    app.project_ui.dialog.as_mut().unwrap().changed = true;
+    let check = app.project_ui.deletion_checks.pending(first.id).unwrap();
+    app.project_ui.let_deletion_question_be_read();
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    drop(answer_to(&mut app, first.id, check, Answer::clean()));
+    assert!(!app.project_ui.is_deleting(first.id));
+    assert!(app.project_ui.dialog.is_some());
+}
+
+/// A press belongs to the one check it was made during.
+#[test]
+fn a_delete_pressed_during_the_check_is_forgotten_with_that_check() {
+    // Nothing is deleted without a press.
+    let (mut app, _directory, project, [first, second]) = two_worktrees();
+    let ask = |app: &mut Cagents, id| {
+        drop(app.handle_project_action(Action::Command {
+            project_id: project,
+            worktree_id: Some(id),
+            command: ProjectCommand::Delete,
+        }));
+        app.project_ui.deletion_checks.pending(id).unwrap()
+    };
+    let check = ask(&mut app, first.id);
+    drop(answer_to(&mut app, first.id, check, Answer::clean()));
+    assert!(!app.project_ui.is_deleting(first.id));
+
+    // Cancelled, and asked again.
+    let cancelled = press_delete_early(&mut app, project, first.id);
+    drop(app.handle_project_action(Action::Dismiss));
+    drop(answer_to(&mut app, first.id, cancelled, Answer::clean()));
+    assert!(!app.project_ui.is_deleting(first.id));
+    let check = ask(&mut app, first.id);
+    drop(answer_to(&mut app, first.id, cancelled, Answer::clean()));
+    drop(answer_to(&mut app, first.id, check, Answer::clean()));
+    assert!(!app.project_ui.is_deleting(first.id));
+
+    // Checked again.
+    press_delete_early(&mut app, project, first.id);
+    drop(app.handle_project_action(Action::CheckDeletionAgain));
+    let check = app.project_ui.deletion_checks.pending(first.id).unwrap();
+    drop(answer_to(&mut app, first.id, check, Answer::clean()));
+    assert!(!app.project_ui.is_deleting(first.id));
+
+    // Another worktree's answer.
+    press_delete_early(&mut app, project, first.id);
+    let other = app.project_ui.deletion_checks.ask(second.id);
+    drop(answer_to(&mut app, second.id, other, Answer::clean()));
+    assert!(!app.project_ui.is_deleting(first.id));
+    assert!(!app.project_ui.is_deleting(second.id));
 }
 
 /// The list above the totals already says what each worktree loses, so they are
@@ -2700,6 +3026,7 @@ fn checking_again_lifts_a_blocker_that_ended() {
     app.session = session;
     drop(app.handle_project_action(Action::CheckDeletionAgain));
     assert_eq!(blocker(&app), None);
+    app.project_ui.let_deletion_question_be_read();
     drop(app.handle_project_action(Action::ConfirmDelete));
     assert!(!app.project_ui.is_deleting(first.id), "not reviewed yet");
     app.project_ui
@@ -4564,8 +4891,8 @@ fn deletion_keeps_commits_only_a_detached_head_holds() {
         .unwrap_err();
     assert!(
         failure.starts_with(
-            "Could not check whether detached HEAD 0123456789ab has commits on no branch, \
-                 tag or remote, so the worktree was kept:"
+            "Could not check whether detached HEAD 0123456789ab has commits on no branch \
+                 or tag, so the worktree was kept:"
         ),
         "{failure}"
     );
@@ -4573,15 +4900,33 @@ fn deletion_keeps_commits_only_a_detached_head_holds() {
     let refusal = service
         .refuse_losing_detached_commits(&repository, record(&detached), &cancellation)
         .unwrap_err();
-    assert_eq!(
-        refusal,
-        format!(
-            "Detached HEAD {short} has 2 commits on no branch, tag or remote, which deleting \
-                 the worktree would lose. Keep them on a branch first, for example with \
-                 `git branch NAME {short}`."
-        )
+    let expected = format!(
+        "Detached HEAD {short} has 2 commits on no branch or tag here, which deleting the \
+         worktree could lose, pushed or not. Keep them on a branch first, for example with \
+         `git branch NAME {short}`."
     );
+    assert_eq!(refusal, expected);
     assert!(detached.is_dir());
+
+    // A pruning fetch drops a remote-tracking branch, unless it is the
+    // default one.
+    let refused = || {
+        service
+            .refuse_losing_detached_commits(&repository, record(&detached), &cancellation)
+            .err()
+    };
+    let topic = "refs/remotes/origin/topic";
+    git(&repository, &["update-ref", topic, &head]);
+    assert_eq!(refused(), Some(expected));
+    git(
+        &repository,
+        &["symbolic-ref", "refs/remotes/origin/HEAD", topic],
+    );
+    assert_eq!(refused(), None);
+    git(
+        &repository,
+        &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
+    );
 
     // A tag holds them as well as a branch would.
     git(&repository, &["tag", "kept", &head]);
@@ -4722,6 +5067,7 @@ fn a_confirmation_waits_for_the_review_and_carries_it() {
         worktree_id: Some(id),
         command: ProjectCommand::Delete,
     }));
+    app.project_ui.let_deletion_question_be_read();
     drop(app.handle_project_action(Action::ConfirmDelete));
     assert!(!app.project_ui.is_deleting(id), "the review is still due");
 
@@ -4949,6 +5295,51 @@ fn the_notice_keeps_naming_the_snapshots_of_a_groups_earlier_deletions() {
     }
 }
 
+/// Worktrees deleted together are reported by name in one notice, however
+/// many finish one after another.
+#[test]
+fn worktrees_deleted_together_are_named_in_one_notice() {
+    let (mut app, _directory, project, [first, second]) = two_worktrees();
+    let delete = |app: &mut Cagents, ids: &[WorktreeId]| {
+        for id in ids {
+            let consent = Answer::clean().consent(false).unwrap();
+            drop(app.delete_selected_worktree(project, *id, consent));
+        }
+        let mut said = Vec::new();
+        for id in ids {
+            let target = app.project_ui.deletions[id].target.clone();
+            let _ = app.update(Message::ProjectUi(Action::Deleted {
+                capture: Box::new(app.capture_worktree_removal(&target)),
+                target,
+                result: Ok(Box::default()),
+            }));
+            let mut standing = app
+                .notices
+                .recent()
+                .filter(|entry| entry.notice.key == Some(NoticeKey::WorktreesDeleted));
+            said.push(standing.next().unwrap().notice.message.clone());
+            assert!(
+                standing.next().is_none(),
+                "one report takes the other's place"
+            );
+        }
+        said
+    };
+    assert_eq!(
+        delete(&mut app, &[first.id, second.id]),
+        [
+            "Deleted worktree first; branch kept.",
+            "Deleted 2 worktrees: first and second; branches kept."
+        ]
+    );
+    // What was reported before is no part of the next one.
+    app.sidebar_model.projects[0].worktrees.push(first.clone());
+    assert_eq!(
+        delete(&mut app, &[first.id]),
+        ["Deleted worktree first; branch kept."]
+    );
+}
+
 /// What pressing Enter would press: the keyboard is on `held` when an answer
 /// arrives and `task` runs in `dialog`.
 fn enter_lands_on(
@@ -5140,12 +5531,9 @@ fn selected_worktrees_go_only_on_their_reviews() {
     consented(&app);
 }
 
-#[test]
-fn dismissed_worktrees_go_only_on_their_reviews() {
+fn candidates_in(worktrees: &[SidebarWorktree; 2]) -> [crate::candidates::Candidate; 2] {
     use crate::candidates::{Candidate, CandidateId, State};
-    use candidates_selection_ui::Action as Group;
-    let (mut app, _directory, _, worktrees) = two_worktrees();
-    let candidates = worktrees.each_ref().map(|worktree| Candidate {
+    worktrees.each_ref().map(|worktree| Candidate {
         id: CandidateId::new_v4(),
         title: "Fix".into(),
         description: String::new(),
@@ -5161,7 +5549,76 @@ fn dismissed_worktrees_go_only_on_their_reviews() {
         last_viewed_ms: None,
         worktree_gone: false,
         session_ended: false,
-    });
+    })
+}
+
+/// A deletion's check, as the runtime runs it.
+type RunningCheck =
+    iced::futures::stream::BoxStream<'static, iced::runtime::Action<cosmic::Action<Message>>>;
+
+fn running(check: Task<Message>) -> RunningCheck {
+    iced::runtime::task::into_stream(check).expect("a check starts")
+}
+
+/// Whether `check`, which has no turn, still runs once it has nothing more
+/// to say.
+async fn still_runs(check: &mut RunningCheck) -> bool {
+    use cosmic::iced::futures::StreamExt;
+    loop {
+        match tokio::time::timeout(Duration::from_millis(100), check.next()).await {
+            Ok(Some(iced::runtime::Action::Output(cosmic::Action::App(Message::ProjectUi(
+                Action::DeletionChecked { .. },
+            ))))) => panic!("a check without a turn answered"),
+            Ok(Some(_)) => {}
+            Ok(None) => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
+/// A check runs for as long as the question that asked is open. Closing the
+/// question ends it, also while it still waits for its turn, and so does
+/// asking again.
+#[tokio::test]
+async fn a_check_ends_with_its_question() {
+    use candidates_selection_ui::Action as Dismissal;
+    // No check gets a turn, so none ends by itself or asks a daemon.
+    let _turns = worktree_deletion::every_review_turn().await;
+    let (mut app, _directory, project, worktrees) = two_worktrees();
+    let mut first = running(app.handle_project_action(Action::Command {
+        project_id: project,
+        worktree_id: Some(worktrees[0].id),
+        command: ProjectCommand::Delete,
+    }));
+    assert!(still_runs(&mut first).await);
+    let mut again = running(app.handle_project_action(Action::CheckDeletionAgain));
+    assert!(!still_runs(&mut first).await);
+    assert!(still_runs(&mut again).await);
+    drop(app.handle_project_action(Action::Dismiss));
+    assert!(!still_runs(&mut again).await);
+
+    drop(app.ask_candidates_dismissal(candidates_in(&worktrees).into()));
+    let mut dismissal = running(app.update_candidates_selection(Dismissal::DeleteWorktrees(true)));
+    assert!(still_runs(&mut dismissal).await);
+    drop(app.update_candidates_selection(Dismissal::Dismiss));
+    assert!(!still_runs(&mut dismissal).await);
+}
+
+#[tokio::test]
+async fn a_groups_checks_end_with_its_question() {
+    let _turns = worktree_deletion::every_review_turn().await;
+    let (mut app, _directory) = sidebar_selection_ui::tests::select_worktrees();
+    let mut group = running(app.begin_sidebar_group_delete());
+    assert!(still_runs(&mut group).await);
+    drop(app.update_sidebar_selection(sidebar_selection_ui::Action::Dismiss));
+    assert!(!still_runs(&mut group).await);
+}
+
+#[test]
+fn dismissed_worktrees_go_only_on_their_reviews() {
+    use candidates_selection_ui::Action as Group;
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    let candidates = candidates_in(&worktrees);
     let ids = candidates.each_ref().map(|candidate| candidate.id);
     drop(app.ask_candidates_dismissal(candidates.into()));
     drop(app.update_candidates_selection(Group::DeleteWorktrees(true)));

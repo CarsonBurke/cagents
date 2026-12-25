@@ -1495,10 +1495,7 @@ impl Cagents {
             ModelUpdate::DiskFull(full) => {
                 self.shared_views.disk_full = full;
                 if full {
-                    let disk = match crate::device::selected() {
-                        Some(device) => format!("The disk on {} is full.", device.name),
-                        None => "The disk is full.".to_owned(),
-                    };
+                    let disk = Self::full_disk();
                     self.status = Some(
                         TransientNotice::warning(
                             Raised::Asked,
@@ -1609,6 +1606,16 @@ impl Cagents {
         }
         self.install_workspace_model_snapshot(model);
         let device_pick = self.check_device_project_pick_registry();
+        // A terminal this window already keeps for itself was closed before
+        // that: the registry holds it no more, so nobody closed it since. The
+        // person was told it keeps working here, and may be working in it.
+        let kept = |id: &CardId| {
+            self.durable.local_only_cards.contains(id)
+                && self
+                    .card_state(*id)
+                    .is_some_and(|card| matches!(card.kind, CardKind::Terminal(_)))
+        };
+        let closed: Vec<_> = closed.into_iter().filter(|id| !kept(id)).collect();
         self.shared_views.closed.extend(closed);
         let opened = self.rebind_published_project_reopens();
         let closed = self.apply_closed_project_tombstones();
