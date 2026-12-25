@@ -107,9 +107,13 @@ impl SidebarState {
         let scope = ChangeTreeScope::Area(area);
         change_row_page(
             &group.tree,
-            self.collapsed_change_directories.get(&scope),
+            self.worktree_view.collapsed_change_directories.get(&scope),
             self.change_list_mode() == FileListMode::Flat,
-            self.change_pages.get(&scope).copied().unwrap_or(0),
+            self.worktree_view
+                .change_pages
+                .get(&scope)
+                .copied()
+                .unwrap_or(0),
         )
         .0
         .into_iter()
@@ -131,7 +135,7 @@ impl SidebarState {
 
     /// The file whose diff is on show, if that is of the same side as `area`.
     pub(super) fn open_change(&self, area: ChangeArea) -> Option<&RepoPath> {
-        let selection = self.panel_selection.as_ref()?;
+        let selection = self.worktree_view.panel_selection.as_ref()?;
         let same_side = match selection.basis.as_ref()? {
             DiffBasis::HeadToIndex => area == ChangeArea::Staged,
             DiffBasis::IndexToWorktree => area != ChangeArea::Staged,
