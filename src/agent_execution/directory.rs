@@ -304,6 +304,9 @@ impl Shown {
             Standing::NotConnected if nothing_reported => {
                 Some(Self::Reported(ActivityState::Unknown))
             }
+            // It may ask for more than its provider knows of, such as to save
+            // a command, and go on or finish while nobody has decided.
+            Standing::Approval => Some(Self::Reported(ActivityState::Approval)),
             _ => None,
         }
     }
@@ -330,6 +333,12 @@ impl Member {
                 .observed(self.session.provider)
                 .map(Shown::Reported)
         }
+    }
+
+    /// Whether it waits for the person: its provider says so, or it asked for
+    /// something its provider knows nothing of.
+    pub fn waits_on_user(&self) -> bool {
+        self.session.state.waits_on_user() || self.standing == Some(Standing::Approval)
     }
 
     /// The word for [`Self::shown`].

@@ -1067,6 +1067,7 @@ impl Handle {
 /// decide, and may be waiting for. The notice opens that conversation, which
 /// offers the request.
 pub(super) fn saved_request_waits(host: &SharedHost, session: TerminalId) {
+    saved_requests_changed(host, &[session]);
     if let Some(notifications) = host.services().notifications()
         && let Some(asker) = super::agent_execution::live_session(host, session)
         && let Some(provider) = asker.provider
@@ -1091,6 +1092,16 @@ pub(super) fn saved_request_waits(host: &SharedHost, session: TerminalId) {
     }
 }
 
+/// Has everything that says what agents are doing look again at `sessions`,
+/// whose conversation just saved a request or had one decided.
+fn saved_requests_changed(host: &SharedHost, sessions: &[TerminalId]) {
+    host.watchers().mobile_sessions_changed();
+    host.tally_updates().notify_one();
+    if let Some(work) = host.services().work() {
+        work.standings_changed(sessions);
+    }
+}
+
 /// Settles what tells of the saved request `id` of the conversation `asker`,
 /// which was decided.
 pub(super) fn settle_saved_request(
@@ -1098,9 +1109,6 @@ pub(super) fn settle_saved_request(
     asker: crate::agent_execution::Lineage,
     id: Uuid,
 ) {
-    let Some(notifications) = host.services().notifications() else {
-        return;
-    };
     let sessions = super::agent_execution::registry(host).and_then(|registry| {
         registry
             .lock()
@@ -1108,7 +1116,12 @@ pub(super) fn settle_saved_request(
             .lineage_succession(asker)
     });
     match sessions {
-        Ok(sessions) => notifications.settle_saved_request(sessions, id),
+        Ok(sessions) => {
+            saved_requests_changed(host, &sessions);
+            if let Some(notifications) = host.services().notifications() {
+                notifications.settle_saved_request(sessions, id);
+            }
+        }
         Err(error) => tracing::warn!(%error, "cannot settle the notice of a decided request"),
     }
 }

@@ -1381,6 +1381,26 @@ fn requests_say_what_each_action_does() {
         "{text}"
     );
 
+    // What it asked to save is named with where to decide it, before what can
+    // be answered here.
+    let saved = Some("Save the command “Release notes”");
+    let decide = "waits for the person's approval: Save the command “Release notes”\n  \
+        They decide it with Review request in its chat, in the cagents window on its computer";
+    assert_eq!(asks_lines(agent, &[], saved, Handles::default()), decide);
+    let both = asks_lines(
+        agent,
+        std::slice::from_ref(&request),
+        saved,
+        Handles::default(),
+    );
+    assert!(
+        both.starts_with(&format!("{decide}\nrequest plan-1: ")),
+        "{both}"
+    );
+    assert!(
+        asks_lines(agent, &[], None, Handles::default()).ends_with("is not waiting on anything")
+    );
+
     // A patch keeps its tabs and shows what would act on the terminal.
     let patch = Request {
         kind: RequestKind::Approval,
@@ -2497,6 +2517,13 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
                 ActivityState::Unknown,
                 Standing::NotConnected,
                 Some("The provider can't be reached. It may still be working."),
+            ),
+            (
+                ActivityState::Idle,
+                Standing::Approval,
+                Some(
+                    "It asked to save or schedule something, which waits for the person's approval in the cagents window.",
+                ),
             ),
             (
                 ActivityState::Idle,

@@ -641,6 +641,9 @@ fn a_listing_names_what_the_daemon_knows_an_agent_is_doing() {
         (ActivityState::Idle, Some(Standing::Starting), "starting"),
         (ActivityState::Working, Some(Standing::Stopping), "stopping"),
         (ActivityState::Idle, Some(Standing::NotConnected), "unknown"),
+        // It asked to save a command, which its provider knows nothing of.
+        (ActivityState::Idle, Some(Standing::Approval), "waiting"),
+        (ActivityState::Working, Some(Standing::Approval), "waiting"),
         // The two were read apart and can't both hold.
         (
             ActivityState::Working,

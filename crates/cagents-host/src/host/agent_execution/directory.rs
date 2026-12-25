@@ -813,14 +813,34 @@ fn saved_chats(
 /// What every hosted agent is doing, by everything the daemon knows of it. A
 /// plain shell is no agent, and has no entry.
 pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
+    standings_of(host, &hosted_sessions(host, true))
+}
+
+/// What each agent of `live` is doing, as [`standings`] says it.
+pub(in crate::host) fn standings_of(
+    host: &SharedHost,
+    live: &[Live],
+) -> Vec<(TerminalId, Standing)> {
+    evidence_of(host, live)
+        .into_iter()
+        .map(|(session, evidence)| (session, evidence.standing()))
+        .collect()
+}
+
+/// What [`standings`] judges each agent by.
+pub(super) fn evidence(host: &SharedHost) -> Vec<(TerminalId, Evidence)> {
+    evidence_of(host, &hosted_sessions(host, true))
+}
+
+fn evidence_of(host: &SharedHost, live: &[Live]) -> Vec<(TerminalId, Evidence)> {
     let now = super::now();
-    let live = hosted_sessions(host, true);
     let recorded = host
         .services()
         .unfinished()
         .map(|unfinished| unfinished.known());
     // Read only once a provider reports a limit.
     let accounts = std::cell::OnceCell::new();
+    let requests = undecided_requests(host);
     live.iter()
         .filter_map(|entry| {
             let provider = entry.provider?;
@@ -857,7 +877,14 @@ pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
                     ..Evidence::default()
                 },
             };
-            Some((entry.id, evidence.standing()))
+            // What it asked to save or schedule waits on, whatever its
+            // provider went on to do, for as long as it can hear the answer.
+            let ended = entry.exited || evidence.ended;
+            let evidence = Evidence {
+                requesting: !ended && requests.contains_key(&entry.id),
+                ..evidence
+            };
+            Some((entry.id, evidence))
         })
         .collect()
 }
@@ -893,6 +920,22 @@ fn chat_evidence(
         out_of_reach,
         ended,
     }
+}
+
+/// What the conversation of each session asked to save or schedule that nobody
+/// has decided. A listing stands without it.
+pub(super) fn undecided_requests(host: &SharedHost) -> HashMap<TerminalId, String> {
+    registry(host)
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .undecided_requests()
+        })
+        .unwrap_or_else(|error| {
+            tracing::debug!(%error, "cannot read what agents asked to save");
+            HashMap::new()
+        })
 }
 
 /// The usage limit that stops a conversation now: the one its provider last
