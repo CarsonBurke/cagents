@@ -918,6 +918,46 @@ descriptor reaches the provider launch through the holder. After recovery,
 read-only attachment and cancellation remain available if that path changed,
 while new work and approvals still require the saved directory identity.
 
+### Helpers of other versions
+
+A Claude chat's provider runs under a helper process, `cagents-native
+--cagents-native-actor`, which holds the turn, its approvals and the outcomes
+the daemon hasn't stored yet. The helper outlives the daemon, and an update
+doesn't replace it: it keeps the version it started with until its chat closes
+or is put to rest. Any daemon can therefore meet a helper of any other version,
+older or, after going back to an earlier release, newer. So can a terminal's
+holder and a Codex server's.
+
+If you change what a helper answers or is asked:
+
+- Leave the protocol numbers alone: 2 for chat helpers, 3 for Codex holders,
+  5 for terminal holders, and `HISTORY_VERSION` 2 for a terminal's stored
+  history. A daemon refuses a number it doesn't know, and with it everything
+  running behind it.
+- Add a new method, or an optional field whose absence means what helpers did
+  before. Ask for it only when the helper names the capability. A helper refuses
+  a request it can't read instead of doing part of it.
+- A new word in an existing answer, such as another kind of item, state or
+  request, costs an older daemon only the part that says it. `reading.rs` in
+  `retained_actor` leaves that part out or shows that something is there; read
+  new kinds of answers through it too.
+- Who a helper is and what it owns has no such leeway. Those fields are
+  compared exactly, and a new `NativeContinuity` value makes earlier versions
+  treat the chat as one they can't keep.
+
+The answers of released helpers are kept in `released/VERSION.json` beside
+`reading.rs`, and `every_released_helper_is_read_whole` reads each of them. Add
+a release that changed them, from a shell outside cagents:
+
+```sh
+scripts/record-helper-answers BIN_DIR OUTPUT.json
+```
+
+`BIN_DIR` holds that release's `cagents` and `cagentsd`. Name the file in
+`RELEASED` in `reading_tests.rs`. When the test fails, the code has stopped
+reading a helper that people still have running; recording it again would only
+hide that.
+
 ### Switching between terminal and chat
 
 The handoff keeps the source process's provider account, environment, and trust
