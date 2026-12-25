@@ -745,7 +745,7 @@ impl Runtime {
     ) -> Option<(Element<'_, Message>, Option<Element<'_, Message>>)> {
         let target = self.target;
         let snapshot = &self.snapshot;
-        let rows = self.composer_action_rows(transitioning);
+        let rows = self.composer_action_rows(transitioning, waiting_for_workspace);
         if rows.is_empty() && !self.composer_menu_searchable() {
             return None;
         }
@@ -763,7 +763,7 @@ impl Runtime {
             let content: Element<'_, Message> = if self.branch_picker {
                 // Until the fork points are listed, the ones shown are the
                 // last listing's, and nothing forks while that is asked.
-                let enabled = self.can_fork(transitioning) && !waiting_for_workspace;
+                let enabled = self.can_fork(transitioning, waiting_for_workspace);
                 let mut choices: Vec<Element<'_, Message>> = Vec::new();
                 let codex = self.session.launch.provider == Provider::Codex;
                 choices.push(design::heading("Fork chat").into());
@@ -837,12 +837,13 @@ impl Runtime {
     ) -> Element<'_, Message> {
         let target = self.target;
         let snapshot = &self.snapshot;
-        let entries = self.composer_menu(transitioning);
+        let entries = self.composer_menu(transitioning, waiting_for_workspace);
         let controls = self.composer_menu_controls(&entries);
         // Enter in the search takes the row it marks, which Up and Down move,
-        // so while the search has the keyboard that row shows the key. Once the
-        // keyboard moves into the rows, the row it is on is filled and Enter
-        // takes that one instead; without a search it opens there.
+        // so while the search has the keyboard that row is filled and shows
+        // the key. Once the keyboard moves into the rows, the row it is on is
+        // filled and Enter takes that one instead; without a search it opens
+        // there.
         let searchable = self.composer_menu_searchable();
         let chosen = (searchable && self.composer_search_focused)
             .then(|| self.composer_menu_choice(&entries, &controls))
@@ -854,7 +855,6 @@ impl Runtime {
             .enumerate()
             .map(|(index, ((entry, enabled), control))| match entry {
                 MenuEntry::Row(row) => {
-                    let enabled = enabled && !(waiting_for_workspace && row == ComposerRow::Fork);
                     let pressed = enabled.then(|| action(self.composer_row_action(row)));
                     let (icon, label, description, name): (_, Cow<'_, str>, Cow<'_, str>, _) =
                         match row {

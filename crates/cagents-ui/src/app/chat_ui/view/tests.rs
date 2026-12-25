@@ -869,7 +869,7 @@ fn saved_history_composer_offers_attachment_in_its_actions_without_enabling_send
         // menu starts keyboard focus on it.
         runtime.composer_actions = true;
         assert_eq!(
-            runtime.composer_action_rows(transitioning),
+            runtime.composer_action_rows(transitioning, false),
             [(ComposerRow::Attach, !transitioning)]
         );
         let mut element = runtime.view(
@@ -14982,10 +14982,10 @@ fn the_composer_menu_search_names_the_marked_row_to_assistive_technologies() {
     runtime.composer_actions = true;
     runtime.composer_search_focused = true;
     let row = runtime
-        .step_composer_menu(false, false)
+        .step_composer_menu(false, false, false)
         .expect("a second row to mark");
     let marked = {
-        let entries = runtime.composer_menu(false);
+        let entries = runtime.composer_menu(false, false);
         runtime.composer_menu_controls(&entries)[row].clone()
     };
     let marked = NodeId::from(A11yId::from(marked));

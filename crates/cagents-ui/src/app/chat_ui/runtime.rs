@@ -2910,12 +2910,18 @@ impl Runtime {
 
     /// Whether this conversation can be forked now: it is settled, between
     /// turns, with nothing of its own on the way that a fork would leave
-    /// behind. Fork and its fork points are offered on these terms, so a
-    /// press is never dropped for a reason they don't show.
-    pub(in crate::app) fn can_fork(&self, transitioning: bool) -> bool {
+    /// behind, and the projects a new chat goes in are loaded. Fork and its
+    /// fork points are offered on these terms, so a press is never dropped for
+    /// a reason they don't show.
+    pub(in crate::app) fn can_fork(
+        &self,
+        transitioning: bool,
+        waiting_for_workspace: bool,
+    ) -> bool {
         let snapshot = &self.snapshot;
         let parked = self.can_send_after_idle_resume();
-        self.composer_available(transitioning)
+        !waiting_for_workspace
+            && self.composer_available(transitioning)
             && (snapshot.ready || parked)
             && (!snapshot.exited || parked)
             && snapshot.read_only_reason.is_none()
@@ -2930,6 +2936,7 @@ impl Runtime {
     pub(in crate::app) fn composer_action_rows(
         &self,
         transitioning: bool,
+        waiting_for_workspace: bool,
     ) -> Vec<(ComposerRow, bool)> {
         let snapshot = &self.snapshot;
         let parked = self.can_send_after_idle_resume();
@@ -2964,7 +2971,7 @@ impl Runtime {
             (
                 snapshot.capabilities.branch,
                 ComposerRow::Fork,
-                self.can_fork(transitioning),
+                self.can_fork(transitioning, waiting_for_workspace),
             ),
             (
                 snapshot.capabilities.compact,
@@ -3079,7 +3086,11 @@ impl Runtime {
 
     /// The `+` menu in the order it lists its entries, narrowed by its
     /// search, each with whether it can be pressed now.
-    pub(super) fn composer_menu(&self, transitioning: bool) -> Vec<(MenuEntry<'_>, bool)> {
+    pub(super) fn composer_menu(
+        &self,
+        transitioning: bool,
+        waiting_for_workspace: bool,
+    ) -> Vec<(MenuEntry<'_>, bool)> {
         let query = self.composer_actions_search();
         // Every word searched for starts a word of what the row does.
         let found = |row: ComposerRow| {
@@ -3092,7 +3103,7 @@ impl Runtime {
         // Naming something changes only the draft, which stays editable
         // while a turn runs and while a message waits to go.
         let names = !transitioning && !self.closed_elsewhere && !self.disconnected;
-        self.composer_action_rows(transitioning)
+        self.composer_action_rows(transitioning, waiting_for_workspace)
             .into_iter()
             .filter(|(row, _)| found(*row))
             .map(|(row, enabled)| (MenuEntry::Row(row), enabled))
@@ -3142,15 +3153,27 @@ impl Runtime {
             .or_else(|| entries.iter().position(|(_, enabled)| *enabled))
     }
 
+    /// The row of the `+` menu its search marks, as it is listed now.
+    pub(super) fn composer_menu_marked(
+        &self,
+        transitioning: bool,
+        waiting_for_workspace: bool,
+    ) -> Option<usize> {
+        let entries = self.composer_menu(transitioning, waiting_for_workspace);
+        let controls = self.composer_menu_controls(&entries);
+        self.composer_menu_choice(&entries, &controls)
+    }
+
     /// Marks the next of the `+` menu's rows that can be pressed, or the
     /// previous one, wrapping around, and says which row it is.
     pub(super) fn step_composer_menu(
         &mut self,
         transitioning: bool,
+        waiting_for_workspace: bool,
         backwards: bool,
     ) -> Option<usize> {
         let (row, control) = {
-            let entries = self.composer_menu(transitioning);
+            let entries = self.composer_menu(transitioning, waiting_for_workspace);
             let controls = self.composer_menu_controls(&entries);
             let marked = self.composer_menu_choice(&entries, &controls)?;
             let count = entries.len();
