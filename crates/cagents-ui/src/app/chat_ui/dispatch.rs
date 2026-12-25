@@ -2209,6 +2209,7 @@ impl Cagents {
                 .map(cosmic::Action::App);
             }
             Action::LeaveFind(target) => {
+                self.rest_after_answer_key(target.card);
                 return Task::batch([
                     self.leave_find(target),
                     iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
@@ -3671,6 +3672,7 @@ impl Cagents {
                         runtime.select_subagent(selected);
                     }
                     if !opening {
+                        self.rest_after_answer_key(target.card);
                         return Task::batch([
                             self.resume_history_navigation(target),
                             Self::leave_subagent_bar(target.card),
@@ -4835,6 +4837,7 @@ impl Cagents {
                         .completion_token()
                         .map(|token| (token.line, token.start));
                 }
+                self.rest_after_answer_key(target.card);
             }
             Action::HandoffFinished(target, result) => {
                 return self.handle_chat_handoff_finished(target, result);

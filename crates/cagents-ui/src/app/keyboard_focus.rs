@@ -167,6 +167,12 @@ const fn acts_on_window(command: workspace_widget::GlobalShortcut) -> bool {
     )
 }
 
+/// Whether what happens now is likely the doing of an Enter, Escape or Space
+/// pressed a moment ago, or held, which a person may press once more.
+fn answer_key_just_pressed() -> bool {
+    crate::interaction::answer_key_pressed_within(chat_ui::SECOND_PRESS).is_some()
+}
+
 /// Asks after `wait` whether the typing has paused.
 fn typing_pause(landing: u64, wait: Duration) -> Task<Message> {
     cosmic::task::future(async move {
@@ -972,7 +978,7 @@ impl Cagents {
     pub(super) fn rest_pane_keys(&self, card: CardId) {
         match self.cards.get(&card) {
             Some(CardRuntime::Chat(runtime)) => runtime.rest_composer_keys(),
-            Some(CardRuntime::Terminal(_)) => {
+            Some(CardRuntime::Terminal(_)) if answer_key_just_pressed() => {
                 crate::interaction::rest_answer_key(chat_ui::SECOND_PRESS);
             }
             _ => {}
@@ -982,7 +988,7 @@ impl Cagents {
     /// [`Self::rest_pane_keys`] where the keyboard may as well have come by a
     /// step between panes or a shortcut, whose next key is one of its own.
     pub(super) fn rest_after_answer_key(&self, card: CardId) {
-        if crate::interaction::answer_key_pressed_last().is_some() {
+        if answer_key_just_pressed() {
             self.rest_pane_keys(card);
         }
     }

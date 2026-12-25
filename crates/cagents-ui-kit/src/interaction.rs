@@ -1257,8 +1257,9 @@ thread_local! {
     /// Whether the Space held down pressed a control, whose repeats then
     /// type nothing where the press took the keyboard.
     static SPACE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The last press, if it was of such a key: see [`answer_key_pressed_last`].
-    static ANSWER_KEY_LAST: std::cell::Cell<Option<AnswerKey>> =
+    /// The last press, if it was of such a key, and when: see
+    /// [`answer_key_pressed_last`].
+    static ANSWER_KEY_LAST: std::cell::Cell<Option<(AnswerKey, Instant)>> =
         const { std::cell::Cell::new(None) };
     /// The key whose second press does nothing, and until when: see
     /// [`rest_answer_key`].
@@ -1303,7 +1304,7 @@ fn note_answer_key(event: &Event) {
             ANSWER_KEY_RESTS.set(None);
         }
         Event::Keyboard(key @ keyboard::Event::KeyPressed { .. }) if !is_modifier_press(event) => {
-            ANSWER_KEY_LAST.set(AnswerKey::pressed(key));
+            ANSWER_KEY_LAST.set(AnswerKey::pressed(key).map(|key| (key, Instant::now())));
             if !answer_key_rests(key) {
                 ANSWER_KEY_RESTS.set(None);
             }
@@ -1317,7 +1318,17 @@ fn note_answer_key(event: &Event) {
 /// as one that steps between panes. While a press is being answered, it is
 /// that one.
 pub fn answer_key_pressed_last() -> Option<AnswerKey> {
-    ANSWER_KEY_LAST.get()
+    ANSWER_KEY_LAST.get().map(|(key, _)| key)
+}
+
+/// [`answer_key_pressed_last`], unless that press, or the last repeat of a key
+/// held down, is `age` old. What happens then may not be its doing: a dialog
+/// can close by itself long after.
+pub fn answer_key_pressed_within(age: Duration) -> Option<AnswerKey> {
+    ANSWER_KEY_LAST
+        .get()
+        .filter(|(_, at)| at.elapsed() < age)
+        .map(|(key, _)| key)
 }
 
 /// Has the Enter or Escape just pressed do nothing if it comes again within
@@ -1328,8 +1339,8 @@ pub fn rest_answer_key(second_press: Duration) {
     ANSWER_KEY_RESTS.set(
         ANSWER_KEY_LAST
             .get()
-            .filter(|key| *key != AnswerKey::Space)
-            .map(|key| (key, Instant::now() + second_press)),
+            .filter(|(key, _)| *key != AnswerKey::Space)
+            .map(|(key, _)| (key, Instant::now() + second_press)),
     );
 }
 

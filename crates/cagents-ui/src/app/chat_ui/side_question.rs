@@ -382,6 +382,7 @@ impl Cagents {
         if runtime.side_question.take().is_none() {
             return Task::none();
         }
+        self.rest_after_answer_key(target.card);
         iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
             .map(cosmic::Action::App)
     }

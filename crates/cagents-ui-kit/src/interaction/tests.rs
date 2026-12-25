@@ -58,6 +58,24 @@ fn a_resting_key_does_nothing_until_another_is_pressed() {
     assert!(!answer_key_rests(&named(Named::Enter)));
 }
 
+/// A key pressed a while ago is still the last press, and no longer what just
+/// did something.
+#[test]
+fn an_answer_key_did_only_what_happened_right_after_it() {
+    use super::{ANSWER_KEY_LAST, AnswerKey, answer_key_pressed_last, answer_key_pressed_within};
+    use std::time::{Duration, Instant};
+
+    let second_press = Duration::from_secs(60);
+    let escape = Some(AnswerKey::Escape);
+    ANSWER_KEY_LAST.set(Some((AnswerKey::Escape, Instant::now())));
+    assert_eq!(answer_key_pressed_within(second_press), escape);
+
+    let earlier = Instant::now() - Duration::from_secs(1);
+    ANSWER_KEY_LAST.set(Some((AnswerKey::Escape, earlier)));
+    assert_eq!(answer_key_pressed_within(Duration::from_millis(500)), None);
+    assert_eq!(answer_key_pressed_last(), escape);
+}
+
 /// Whichever press came last, a key's or the pointer's or a finger's or
 /// an assistive technology's action, and wherever it landed, is the one
 /// noted; releases, motion and modifiers change nothing.

@@ -1661,6 +1661,7 @@ impl Cagents {
                 find.open = false;
                 find.focused = false;
                 find.forget_place();
+                self.rest_after_answer_key(card);
                 return iced::widget::operation::focus(workspace_widget::card_focus_id(card))
                     .map(cosmic::Action::App);
             }

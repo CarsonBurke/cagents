@@ -112,12 +112,12 @@ impl Runtime {
 
     /// Has a second press of the key that brought the keyboard here do
     /// nothing, for as long as one may take. Where that was no Enter, Escape
-    /// or Space, or it isn't known which, the composer ignores Enter and
+    /// or Space, or none just pressed, the composer ignores Enter and
     /// Escape both. After a press of the mouse the next key is one of its
     /// own. What is typed in the composer still arrives.
     pub(in crate::app) fn rest_composer_keys(&self) {
         if key_moved_keyboard() {
-            self.rest_keys(crate::interaction::answer_key_pressed_last());
+            self.rest_keys(crate::interaction::answer_key_pressed_within(SECOND_PRESS));
         }
     }
 
