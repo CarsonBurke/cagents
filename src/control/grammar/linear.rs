@@ -101,7 +101,9 @@ pub enum Operation {
         #[arg(value_enum)]
         #[arg(help = "Issue field to change.")]
         field: Field,
-        #[arg(help = "New field value; use none to clear an optional field.")]
+        #[arg(
+            help = "New field value; none clears an assignee, project, parent, estimate or due date."
+        )]
         value: String,
     },
     /// Change an issue's workflow state.
