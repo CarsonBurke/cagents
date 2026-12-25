@@ -111,14 +111,12 @@ impl State {
         {
             reasons.push(crate::design::body(skip.why()).into());
         }
-        let diagnostic = firing.note();
-        reasons.extend(diagnostic.map(&reason));
+        reasons.extend(firing.note().map(&reason));
         // What else its agent's process reported.
         reasons.extend(
             run.run
                 .as_ref()
-                .and_then(|run| run.result.diagnostic.as_deref())
-                .filter(|other| diagnostic != Some(*other))
+                .and_then(|run| firing.also_reported(&run.result))
                 .map(&reason),
         );
         if firing.release_pending {
@@ -134,7 +132,7 @@ impl State {
                 && !run.chat_detached
                 && !run.definition.when.outlives_interruption();
             let note = stuck.or(if cut_off {
-                Some("Its automation is paused, because its agent may still be at work. End its agent, then enable the automation again.")
+                Some("Its automation is paused because this run was cut off. Check what its chat got done, end that chat, then enable the automation again.")
             } else if firing.awaits_subagents() {
                 // Its own note says what keeps it open.
                 None

@@ -71,7 +71,9 @@ pub(in crate::host) mod network;
 mod waits;
 pub(in crate::host) use automation::{Routed, route};
 use waits::{After, Begin, Followed};
-pub(in crate::host) use waits::{choosing_mode, plan, settings_chosen, waits_for_usage_until};
+pub(in crate::host) use waits::{
+    choosing_mode, folders_waited_in, plan, saved_limit, settings_chosen, waits_for_usage_until,
+};
 
 /// How old a stop may be and still be carried on where nobody was told that
 /// it will be. After longer, starting work again by itself would surprise the
@@ -1480,6 +1482,7 @@ impl<'a> Attempt<'a> {
         // An agent's run spreads over the accounts as a new agent does.
         let unattended = self.wait.run.is_some();
         let mut refreshed = None;
+        let mut closed = None;
         loop {
             let accounts = AccountSelection::current(self.host)?.unattended(unattended);
             let current = match handle {
@@ -1494,11 +1497,13 @@ impl<'a> Attempt<'a> {
                 return Ok(Go::Here);
             }
             let stays = self.wait.stays_on_account();
-            let (others, barred) = current
+            let (mut others, barred) = current
                 .as_ref()
                 .filter(|_| !stays)
                 .map(|current| accounts.others(provider, &current.id(), &reach))
                 .unwrap_or_default();
+            let closed: &Vec<_> = closed.get_or_insert_with(|| self.closed_to(source, &others));
+            others.retain(|other| !closed.contains(&other.id()));
             // One under an account cagents doesn't know has nothing to move
             // away from, and one that lost its connection nowhere to go.
             let own = others.is_empty();
@@ -1520,6 +1525,8 @@ impl<'a> Attempt<'a> {
                 .wait
                 .still_out(self.host, &accounts, again, model, effort)?;
             left.extend(apart.iter().cloned());
+            // Taken out of the others above, but still one that can be chosen.
+            left.extend(closed.iter().cloned());
             // The account to go on under, and whether only an old reading says
             // it has room, which counts for work that runs `unattended`.
             let pick = |unattended| {
@@ -1629,8 +1636,26 @@ impl<'a> Attempt<'a> {
                 } else {
                     refreshed.or(seen).unwrap_or(accounts.now())
                 },
+                closed: closed.clone(),
             }));
         }
+    }
+
+    /// Those of `others` that the conversation's saved history can't go to.
+    /// Moving it to one is refused each time, so it waits as if they weren't
+    /// there.
+    fn closed_to(&self, source: &chat::Session, others: &[Account]) -> Vec<AccountId> {
+        others
+            .iter()
+            .filter(|other| {
+                let reason = history_stays(source, other);
+                if let Some(reason) = &reason {
+                    tracing::info!(chat = %self.chat, %reason, "a limited conversation can't go on under another account");
+                }
+                reason.is_some()
+            })
+            .map(Account::id)
+            .collect()
     }
 
     /// The account the person chose, where that has room. Reads its usage once
@@ -1820,7 +1845,8 @@ impl<'a> Attempt<'a> {
             moving.source = chat;
             moving.successor = Some(successor);
         }
-        let started = match self.recover(source, original, replacement, kept) {
+        let given = &self.given_back(kept, &replacement);
+        let started = match self.recover(source, original, replacement, kept, given) {
             Ok(started) => started,
             Err(outcome) => {
                 // Where it stays, it has its console back.
@@ -1855,7 +1881,7 @@ impl<'a> Attempt<'a> {
             // The person still has the message, and sends it themselves.
             if let Err(error) = self
                 .handle(&started)
-                .and_then(|handle| self.restore(&handle, kept))
+                .and_then(|handle| self.restore(&handle, given))
             {
                 tracing::warn!(%chat, successor = %started.id, %error, "a moved conversation doesn't have the settings it had");
             }
@@ -1874,7 +1900,7 @@ impl<'a> Attempt<'a> {
         self.wait.session = started.clone();
         self.wait.on = Some(choice.account.id());
         self.went_on(&choice.account, choice.left, choice.score);
-        let after = match self.ask(&started, kept, prompt, false) {
+        let after = match self.ask(&started, given, prompt, false) {
             Ok(after) => {
                 tracing::info!(%chat, successor = %started.id, ?after, "a limited conversation went on under another account");
                 after
@@ -1936,6 +1962,7 @@ impl<'a> Attempt<'a> {
         original: &runtime::Handle,
         replacement: chat::Session,
         kept: &Kept,
+        given: &Kept,
     ) -> Result<chat::Session, Box<Outcome>> {
         let chat = self.chat;
         let gate = Arc::clone(
@@ -1946,7 +1973,8 @@ impl<'a> Attempt<'a> {
                 .control_gate,
         );
         let Some(shared) = gate.shared_or_exit() else {
-            return Err(Outcome::after(After::Stays).into());
+            // The next daemon goes on with it.
+            return Err(Outcome::after(After::Look).into());
         };
         if crate::host::client::ensure_control_open(self.host).is_err()
             || mailbox::defers_for_update(self.host)
@@ -1985,7 +2013,7 @@ impl<'a> Attempt<'a> {
                 || self.wrote()
                 || self.withdrawn()
         };
-        let owing = match self.owe(&conversation, kept) {
+        let owing = match self.owe(&conversation, given) {
             Ok(owing) => owing,
             Err(error) => {
                 // A daemon that takes over from this one wouldn't know of it.
@@ -2062,6 +2090,10 @@ impl<'a> Attempt<'a> {
         if self.during(|moving| moving.closed) {
             return Err(Outcome::after(After::Over).into());
         }
+        if self.wait.automation.is_some() {
+            // Nobody else would have it go on.
+            return Err(Outcome::after(After::Closed).into());
+        }
         if self.wait.run.is_some() {
             // The queue behind it, or its owner's next prompt, reopens it.
             return Err(Outcome::after(After::Stays).into());
@@ -2081,7 +2113,7 @@ impl<'a> Attempt<'a> {
                 }
                 if let Err(error) = self
                     .handle(&session)
-                    .and_then(|handle| self.restore(&handle, kept))
+                    .and_then(|handle| self.restore(&handle, given))
                 {
                     tracing::warn!(%chat, successor = %session.id, %error, "a reopened conversation doesn't have the settings it had");
                 }
@@ -2110,6 +2142,19 @@ impl<'a> Attempt<'a> {
     /// until something begins a turn there.
     fn restore(&self, handle: &runtime::Handle, kept: &Kept) -> Result<bool, String> {
         kept.give(handle, READY, CONFIRM, || self.is_current())
+    }
+
+    /// What the next process of the conversation, `session`, is given of
+    /// `kept`. A project that is off may leave less of the permission mode,
+    /// unless the person chose it for when the conversation goes on.
+    fn given_back(&self, kept: &Kept, session: &chat::Session) -> Kept {
+        let mut given = kept.clone();
+        if !self.wait.mode_chosen {
+            given.permission_mode = given.permission_mode.map(|mode| {
+                super::super::chat::mode_within_limits(self.host, &session.launch, mode)
+            });
+        }
+        given
     }
 
     /// `session` has the mode in `kept` and is about to begin a turn, in which
@@ -2537,6 +2582,9 @@ fn picked(
         return Err(WORKS_AGAIN.into());
     }
     stays_for(host, chat, &handle, left)?;
+    if let Some(reason) = history_stays(&session, &other) {
+        return Err(format!("{reason}."));
+    }
     let refused = refused_before_it_began(failure.as_deref());
     let unsent = (refused || left == Cause::SignIn)
         .then(|| unsaved(&session, &handle, refused))
@@ -2590,6 +2638,14 @@ fn unsaved(session: &chat::Session, handle: &runtime::Handle, refused: bool) -> 
         messages.push(point.turn().to_owned());
     }
     known.map(|known| Unsaved { known, messages })
+}
+
+/// Why the saved history of `source` can't go on under `account`, where trying
+/// again wouldn't change that.
+fn history_stays(source: &chat::Session, account: &Account) -> Option<String> {
+    let mut replacement = source.account_successor();
+    account.bind_launch(&mut replacement.launch.recipe).ok()?;
+    crate::account::handoff::stays(source, &replacement)
 }
 
 /// Refuses the person's move of `chat` where it would end or lose work, and
@@ -2897,9 +2953,10 @@ pub(super) fn interrupted_by(host: &SharedHost, chat: TerminalId, who: Who) {
 
 /// `chat` was closed for good, rather than parked, replaced or ended with the
 /// daemon. That counts as the person's Stop, so opening it again just to read
-/// it doesn't set it to work. The caller holds neither the host nor the
-/// registry.
+/// it doesn't set it to work: what it had scheduled goes too. The caller holds
+/// neither the host nor the registry.
 pub(in crate::host) fn closed_for_good(host: &SharedHost, chat: TerminalId) {
+    super::super::schedules::closed(host, chat);
     unfinished::closed(host, chat);
     unfinished::interrupted(host, chat, Who::Person);
     mailbox::interrupted(host, chat);
@@ -2983,15 +3040,15 @@ pub(in crate::host) fn closed_wherever(
 }
 
 /// The move of `agent`'s conversation that is to close the agent once it
-/// arrives, for a close by its owner to wait for. One that is already over has
-/// closed it.
+/// arrives, for whoever may close it to wait for. One that is already over
+/// has closed it.
 pub(in crate::host) fn closes_on_arrival(
     host: &SharedHost,
     authority: &Authority,
     agent: AgentId,
 ) -> Option<Whereabouts> {
     let courier = host.services().mailbox()?;
-    let owner = super::origin(host, authority).ok()?;
+    let closer = super::Answerer::of(host, authority).ok()?;
     let registry = registry(host).ok()?;
     let read = || {
         registry
@@ -3000,7 +3057,7 @@ pub(in crate::host) fn closes_on_arrival(
             .agent(agent)
             .ok()
     };
-    let agent = read().filter(|agent| agent.origin == owner)?;
+    let agent = read().filter(|agent| closer.may_answer(agent))?;
     let moving = courier.continuations().closes(agent.session?.id());
     // A move closes the agent before it ends, so one missed above has.
     (moving.is_some() || read()?.closed).then_some(Whereabouts {
@@ -3015,6 +3072,20 @@ pub(in crate::host) fn switched(host: &SharedHost, chat: TerminalId, successor: 
     if let Some(courier) = host.services().mailbox() {
         courier.continuations().state().went_on(chat, successor);
     }
+}
+
+/// The permission mode the person chose for when `chat` goes on after a limit.
+fn chosen_for_later(host: &SharedHost, chat: TerminalId) -> Result<Option<String>, String> {
+    let Some(registry) = host.services().execution_registry() else {
+        return Ok(None);
+    };
+    let wait = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .limit_wait_of(chat)?;
+    Ok(wait
+        .filter(|wait| wait.mode_chosen)
+        .and_then(|wait| wait.kept.permission_mode))
 }
 
 /// The settings of a conversation the person moves to another account
@@ -3032,11 +3103,15 @@ pub(in crate::host) struct Carried {
 
 impl Carried {
     /// Takes the settings of `source`, which runs in `original` and hasn't
-    /// been asked to close. A refusal leaves everything as it was.
+    /// been asked to close, to the process `next` launches. A project that is
+    /// off may leave less of the permission mode there, unless the person
+    /// chose it for when the conversation goes on. A refusal leaves everything as it was. The caller holds
+    /// neither the registry nor the host.
     pub(in crate::host) fn take(
         host: &SharedHost,
         source: &chat::Session,
         original: &runtime::Handle,
+        next: &chat::Launch,
     ) -> Result<Self, ProtocolError> {
         let refused =
             |message: &str| ProtocolError::new(ProtocolErrorCode::NotAdmitted, message, true);
@@ -3053,13 +3128,17 @@ impl Carried {
             kept: Kept::of(&snapshot),
             before: modes.get(&conversation),
         };
-        let owed = carried.last_chosen(host, source.id).and_then(|chosen| {
-            if chosen.is_some() {
-                carried.kept.permission_mode = chosen;
-            }
-            if carried.kept.permission_mode.is_none() {
+        let owed = chosen_for_later(host, source.id).and_then(|chosen| {
+            // The original may not have the one it is owed, or have confirmed it.
+            let had = carried.kept.permission_mode.take();
+            let Some(mode) = carried.before.clone().or_else(|| chosen.clone()).or(had) else {
                 return Ok(());
-            }
+            };
+            carried.kept.permission_mode = Some(if chosen.as_ref() == Some(&mode) {
+                mode
+            } else {
+                super::super::chat::mode_within_limits(host, next, mode)
+            });
             carried.owe(host, carried.kept.permission_mode.as_deref())
         });
         if let Err(error) = owed {
@@ -3068,24 +3147,6 @@ impl Carried {
             return Err(refused(SWITCH_MODE_NOT_SAVED));
         }
         Ok(carried)
-    }
-
-    /// The mode the person chose that the original doesn't have, or may not
-    /// have confirmed yet.
-    fn last_chosen(&self, host: &SharedHost, chat: TerminalId) -> Result<Option<String>, String> {
-        if self.before.is_some() {
-            return Ok(self.before.clone());
-        }
-        let Some(registry) = host.services().execution_registry() else {
-            return Ok(None);
-        };
-        let wait = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .limit_wait_of(chat)?;
-        Ok(wait
-            .filter(|wait| wait.mode_chosen)
-            .and_then(|wait| wait.kept.permission_mode))
     }
 
     fn owe(&self, host: &SharedHost, mode: Option<&str>) -> Result<(), String> {
@@ -3154,7 +3215,6 @@ fn close_there(host: &SharedHost, session: &chat::Session) -> Result<(), Protoco
         super::super::chat::CloseTarget::for_execution(&state, record, session)
     }?;
     super::super::chat::close_captured(host, target)?;
-    super::super::schedules::closed(host, session.id);
     closed_for_good(host, session.id);
     Ok(())
 }
@@ -3452,8 +3512,9 @@ fn keep_modes(host: &SharedHost) {
 }
 
 /// Owes the conversation of `agent`, opened again by a daemon that never saw
-/// the process it was in, the permission mode it had there. The new process
-/// has the one the agent was started with.
+/// the process it was in, the permission mode it had there, or what a project
+/// that is off leaves of it. The new process has the one the agent was started
+/// with.
 pub(super) fn owe_chosen_mode(
     host: &SharedHost,
     agent: &crate::agent_execution::Agent,
@@ -3464,6 +3525,7 @@ pub(super) fn owe_chosen_mode(
     let Some(mode) = with_registry(host, |registry| registry.agent_chosen_mode(agent.id))? else {
         return Ok(());
     };
+    let mode = super::super::chat::mode_within_limits(host, &session.launch, mode);
     let conversation =
         conversation(host, session.id).map_or_else(|| conversation_of(session), |(id, _)| id);
     // What they choose from here on comes after this.
@@ -3535,6 +3597,8 @@ pub(in crate::host) fn owe_ended_modes(
             // One it is still owed came first, and it never had that.
             && modes.get(&conversation).is_none()
         {
+            // The next daemon gives it back as it stands here.
+            let mode = super::super::chat::mode_within_limits(host, &session.launch, mode);
             modes.note(&conversation, Some(&mode));
             noted = true;
         }
@@ -3632,16 +3696,16 @@ fn notice(
     back: Option<i64>,
     calendar: &Calendar,
 ) -> String {
-    let to = to.unwrap_or("another account");
+    let on = format!("{}{}.", chat::CONTINUED_ON, to.unwrap_or("another account"));
     let from = from.unwrap_or("The last one");
     match cause {
         Cause::Usage => {}
-        Cause::SignIn => return format!("Continued on {to}. {from} is signed out."),
+        Cause::SignIn => return format!("{on} {from} is signed out."),
         Cause::Capacity => {
-            return format!("Continued on {to}. {from} had no capacity for the model.");
+            return format!("{on} {from} had no capacity for the model.");
         }
         Cause::Connection => {
-            return format!("Continued on {to}. {from} lost its connection.");
+            return format!("{on} {from} lost its connection.");
         }
     }
     let until = back
@@ -3649,8 +3713,8 @@ fn notice(
         .and_then(|at| timestamp_ms(at.saturating_mul(1000)))
         .and_then(|at| calendar.until(at));
     match until {
-        Some(until) => format!("Continued on {to}. {from} is out until {until}."),
-        None => format!("Continued on {to}. {from} is out."),
+        Some(until) => format!("{on} {from} is out until {until}."),
+        None => format!("{on} {from} is out."),
     }
 }
 

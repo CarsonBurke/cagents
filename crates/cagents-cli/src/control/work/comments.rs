@@ -195,11 +195,18 @@ fn names_pull_request(name: &str, pull_request: &cagents::work::PullRequest) -> 
             .eq_ignore_ascii_case(name.trim_end_matches('/'))
 }
 
-/// The one card `name` stands for: by its branch, its worktree's path, or its
-/// pull request's number or address.
+/// The one card `name` stands for: by its name on the board, its branch, its
+/// worktree's path, or its pull request's number or address.
 pub(super) fn named<'a>(items: &'a [Item], name: &str) -> Result<&'a Item, AppError> {
     let is_named = |item: &&Item| {
-        let its_branch = item.branch.as_deref() == Some(name);
+        let its_branch = match &item.key {
+            // Another pull request from a branch of this name has a card of
+            // its own, whose key adds the number.
+            ItemKey::Branch(identity) => {
+                cagents::work::branch_display(&cagents::work::branch_name(identity)) == name
+            }
+            ItemKey::Worktree(_) => item.branch.as_deref() == Some(name),
+        };
         let its_path = item
             .worktree
             .as_ref()
@@ -461,5 +468,39 @@ mod tests {
             assert_eq!(item.project, Path::new(project), "{name}");
         }
         assert!(named(&[card.clone(), card], "42").is_err());
+    }
+
+    #[test]
+    fn a_branch_names_its_own_card_beside_those_of_other_pull_requests() {
+        let card = |key: ItemKey, branch: &str, number: u64| {
+            let mut card = super::super::tests::item();
+            card.key = key;
+            card.branch = Some(branch.into());
+            let pull_request = card.pull_request.as_mut().unwrap();
+            pull_request.number = number;
+            pull_request.url = format!("https://github.com/me/repo/pull/{number}");
+            card
+        };
+        let branch = |key: &str| ItemKey::Branch(key.into());
+        let second_checkout = ItemKey::Worktree("/repo/.worktrees/second".into());
+        let items = [
+            card(branch("x"), "x", 20),
+            card(branch("x:21"), "x", 21),
+            card(branch("main"), "main", 5),
+            // From a fork, whose branch is called as the local one is.
+            card(branch("main:22"), "main", 22),
+            card(second_checkout.clone(), "second", 6),
+        ];
+        for (name, key) in [
+            ("x", branch("x")),
+            ("x:21", branch("x:21")),
+            ("#21", branch("x:21")),
+            ("main", branch("main")),
+            ("main:22", branch("main:22")),
+            ("second", second_checkout),
+        ] {
+            assert_eq!(named(&items, name).unwrap().key, key, "{name}");
+        }
+        assert!(named(&items, "x:20").is_err());
     }
 }

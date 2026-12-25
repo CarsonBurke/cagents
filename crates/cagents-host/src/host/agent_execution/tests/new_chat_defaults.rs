@@ -94,9 +94,9 @@ impl Starts {
         channel: ChannelId,
         sent: &SentFeedback<'_>,
     ) -> Agent {
-        let text = COMMENT.to_owned();
+        let text = candidates::FeedbackText::plain(COMMENT);
         let FeedbackDelivery::Started { agent, .. } =
-            candidates::deliver_new(&self.host, candidate, channel, sent, text, None, None)
+            candidates::deliver_new(&self.host, candidate, channel, sent, &text, None, None)
                 .unwrap()
         else {
             panic!("the comment's agent didn't start");
@@ -258,7 +258,7 @@ fn an_agents_feedback_starts_one_agent_of_its_own_within_its_mode() {
                 &candidate,
                 by,
                 sent.id,
-                COMMENT,
+                &candidates::FeedbackText::plain(COMMENT),
                 None,
                 None,
             )
@@ -269,6 +269,13 @@ fn an_agents_feedback_starts_one_agent_of_its_own_within_its_mode() {
             Some(FeedbackDelivery::Started { agent, .. }) if agent == started.id
         ));
         assert_eq!(previous(None), None);
+        // Nor does what the timeline says of it now.
+        let registry = registry(&starts.host).unwrap();
+        let current = |by| {
+            candidates::new_feedback(&registry.lock().unwrap(), candidate.id, by, sent.id).unwrap()
+        };
+        assert_eq!(current(by), previous(by));
+        assert_eq!(current(None), None);
     }
 }
 

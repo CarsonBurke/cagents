@@ -206,6 +206,92 @@ pub(super) fn close_project(
     Ok(())
 }
 
+/// Ends every run under way for `why`, once what a damaged registry said of
+/// some is lost: which of them already ran can't be told any more. With
+/// `pause`, what started them is lost as well, so each automation waits for
+/// the person to turn it on again, from then on. Each is left as one they can
+/// turn on, edit and remove.
+pub(super) fn end_after_damage(
+    tx: &Transaction<'_>,
+    why: &str,
+    pause: bool,
+    now_ms: u64,
+) -> Result<(), String> {
+    // The state's column has it as JSON.
+    tx.execute(
+        "UPDATE automation_firings SET state = '\"interrupted\"', record = json_set(record,
+             '$.state', 'interrupted', '$.finished_ms', ?1, '$.diagnostic', ?2)
+         WHERE state IN ('\"prechecking\"', '\"accepted\"', '\"running\"', '\"waiting\"')",
+        params![now_ms, why],
+    )
+    .and_then(|_| {
+        tx.execute(
+            "UPDATE automation_firings
+                 SET record = json_set(record, '$.release_pending', json('false'))
+             WHERE json_extract(record, '$.release_pending') = 1",
+            [],
+        )
+    })
+    .map_err(|error| error.to_string())?;
+    let records = tx
+        .prepare("SELECT record FROM automations WHERE deleted_ms IS NULL")
+        .map_err(|error| error.to_string())?
+        .query_map([], |row| row.get::<_, String>(0))
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+        .map_err(|error| error.to_string())?;
+    for record in records {
+        let mut automation: Automation = decode(&record)?;
+        automation.active_firing = None;
+        automation.also_active.clear();
+        // Only the run that did it, which is let go of, could lift it.
+        automation.blocked = None;
+        if let Some(agent) = automation.reuse_agent
+            && !row_exists(tx, "SELECT 1 FROM agents WHERE id=?1", [agent.to_string()])?
+        {
+            automation.reuse_agent = None;
+        }
+        if !row_exists(
+            tx,
+            "SELECT 1 FROM automation_revisions WHERE automation=?1 AND revision=?2",
+            params![automation.id.to_string(), automation.execution_revision],
+        )? {
+            tx.execute(
+                "INSERT INTO automation_revisions(automation,revision,definition,target_identity)
+                 VALUES(?1,?2,?3,?4)",
+                params![
+                    automation.id.to_string(),
+                    automation.execution_revision,
+                    encode(&automation.definition)?,
+                    encode(&TargetIdentity::from(automation.target_identity.clone()))?
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        let paused = pause && automation.enabled;
+        if paused {
+            automation.enabled = false;
+            automation.next = None;
+            automation.updated_ms = now_ms;
+        }
+        write_automation(tx, &automation)?;
+        if paused {
+            automation_merges::disarm(tx, automation.id)?;
+            automation_audit::record(tx, &automation, LifecycleCause::Disabled, None)?;
+        }
+    }
+    Ok(())
+}
+
+fn row_exists(
+    tx: &Transaction<'_>,
+    query: &str,
+    of: impl rusqlite::Params,
+) -> Result<bool, String> {
+    tx.prepare_cached(query)
+        .and_then(|mut statement| statement.exists(of))
+        .map_err(|error| error.to_string())
+}
+
 /// Whether an event in any project starts `automation`, such as one that
 /// answers the prompts of every project's agents, so it belongs to no single
 /// project.
@@ -1568,11 +1654,13 @@ impl Registry {
         let mut firing = read_firing(&tx, firing_id)?;
         let mut automation = read_automation(&tx, firing.automation)?;
         subagents_done(&mut firing);
-        let says = |note: &String| note != SLOT_WAITED;
-        // How a run that was stopped or failed ended matters more.
+        let told = |note: &String| note.starts_with(crate::automations::STOPPED_WITH_IT);
+        // How a run that was stopped or failed ended matters more. What one that
+        // succeeded says otherwise is that it waited for a slot, or what its
+        // run's own result keeps.
         if !automation.holds(firing.id)
             || firing.state != FiringState::Succeeded
-            || firing.diagnostic.as_ref().is_some_and(says)
+            || firing.diagnostic.as_ref().is_some_and(told)
         {
             return Ok(());
         }
@@ -1591,12 +1679,14 @@ impl Registry {
         tx.commit().map_err(|error| error.to_string())
     }
 
+    /// Pauses the automation of a run whose chat couldn't be closed, saying
+    /// `diagnostic`. Whether that is news.
     pub(crate) fn block_automation_release(
         &mut self,
         firing_id: Uuid,
         diagnostic: String,
         now_ms: u64,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1609,7 +1699,7 @@ impl Registry {
         if let Some(agent) = firing.agent
             && automation_chat_detached(&tx, agent)?
         {
-            return Ok(());
+            return Ok(false);
         }
         // That the run was cut off, with its agent maybe still at work, is why
         // its chat stays open, and what there is to see to.
@@ -1617,7 +1707,7 @@ impl Registry {
             && automation.blocked.is_some()
             && !automation.enabled
         {
-            return Ok(());
+            return Ok(false);
         }
         let mut diagnostic = diagnostic;
         crate::agent_execution::truncate(
@@ -1626,7 +1716,7 @@ impl Registry {
         );
         let awaited = subagents_done(&mut firing);
         if automation.blocked.as_ref() == Some(&diagnostic) && !automation.enabled && !awaited {
-            return Ok(());
+            return Ok(false);
         }
         automation.blocked = Some(diagnostic);
         // One off already, by this in other words or by its owner, stays so.
@@ -1650,7 +1740,8 @@ impl Registry {
                 Some(firing.id),
             )?;
         }
-        tx.commit().map_err(|e| e.to_string())
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
     }
 
     /// The execution service calls this inside its dispatch-claim transaction.
@@ -2174,7 +2265,7 @@ impl Registry {
         let interrupted_owned =
             state == FiringState::Interrupted && interruption_pauses(&tx, &firing)?;
         if interrupted_owned {
-            automation.blocked = Some("Its last run was cut off, and its agent may still be at work. End its agent, then enable the automation again.".into());
+            automation.blocked = Some("Its last run was cut off. Check what its chat got done, end that chat, then enable the automation again.".into());
             automation.enabled = false;
             automation.next = None;
             // Keep the exact firing as the unresolved owner even though its
@@ -2269,9 +2360,9 @@ impl Registry {
             .collect()
     }
 
-    /// The summary saved as `record`, with how the run it tells of stands now
-    /// and why the system paused it.
-    fn listed(&self, record: &str) -> Result<Summary, String> {
+    /// The summary saved as `record`, with how the run it tells of stands now.
+    /// A run held for its account changes without its automation.
+    pub(super) fn summary_now(&self, record: &str) -> Result<Summary, String> {
         let mut summary: Summary = decode(record)?;
         if summary.active_firing.is_some() {
             let automation = read_automation(&self.db, summary.id)?;
@@ -2280,6 +2371,12 @@ impl Registry {
                 summary.last_state = Some(firing.state);
             }
         }
+        Ok(summary)
+    }
+
+    /// As [`summary_now`](Self::summary_now), with why the system paused it.
+    fn listed(&self, record: &str) -> Result<Summary, String> {
+        let mut summary = self.summary_now(record)?;
         if !summary.enabled {
             summary.paused_because = self.why_paused(
                 summary.id,

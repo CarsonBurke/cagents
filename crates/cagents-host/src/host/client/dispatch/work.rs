@@ -41,6 +41,13 @@ pub(super) fn process(
             false,
         )
     })?;
+    // Reading the Linear key can have a locked keyring ask the person for its
+    // password, so only their own refresh tries again.
+    if matches!(request, crate::work::Request::Board { fresh: true, .. })
+        && host.client_standing().standing(client_id) == (None, false)
+    {
+        work.retry_tickets();
+    }
     let act = match &request {
         crate::work::Request::Remove(removal) => Some(Act::begin(
             host,

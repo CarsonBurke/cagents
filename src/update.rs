@@ -79,7 +79,7 @@ pub mod source;
 #[cfg(feature = "host")]
 pub mod stopped_turns;
 pub use confirmation::{
-    Choice as UpdateChoice, Confirmation as UpdateConfirmation, cancel, decide,
+    Choice as UpdateChoice, Confirmation as UpdateConfirmation, REVIEW_READY, cancel, decide,
 };
 pub mod impact;
 mod review;
@@ -379,6 +379,18 @@ impl UpdateError {
         }
     }
 
+    /// Why a window said it isn't ready for the update, when that is what
+    /// stopped it.
+    fn window_refusal(&self) -> Option<&str> {
+        let Self::Io(error) = self else {
+            return None;
+        };
+        error
+            .get_ref()?
+            .downcast_ref::<crate::instance::WindowRefusal>()
+            .map(|refusal| refusal.reason.as_str())
+    }
+
     /// The job's message for this failure. A refusal keeps every reason on
     /// one line there, the form readers of other versions parse.
     fn record_message(&self) -> String {
@@ -406,6 +418,13 @@ impl UpdateJob {
         )
         .then_some(self.confirmation.as_ref())
         .flatten()
+    }
+
+    /// Why a review the person already answered is asked again.
+    #[cfg(feature = "ui")]
+    pub fn review_notice(&self) -> Option<&str> {
+        (self.phase == UpdatePhase::AwaitingConfirmation && self.message != REVIEW_READY)
+            .then_some(self.message.as_str())
     }
 }
 
@@ -594,6 +613,16 @@ pub(crate) fn exclude_update_jobs(
         return Err(UpdateError::Busy);
     }
     Ok(lock)
+}
+
+/// Whether an update job runs for the installation that holds `executable`,
+/// whichever runtime directory it updates. Its worker keeps the lease while
+/// daemons change, and a crash or a reboot releases it. A worker refuses a
+/// lock file that is unsafe to observe, so nobody holds that one.
+pub(crate) fn job_runs(executable: &Path) -> bool {
+    locate(executable).is_ok_and(|layout| {
+        crate::instance::private_lock_is_held(&layout.prefix.join(".update/lock")).unwrap_or(false)
+    })
 }
 
 /// Left by `install.sh` in a version tree whose readiness it could not

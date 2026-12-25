@@ -137,7 +137,13 @@ fn feedback_of_a_full_agent_is_kept_shown_and_delivered_as_its_own() {
     assert_eq!(message.from.session, Some(sessions.shell));
     assert!(message.from.lineage.is_some());
     assert_eq!(message.to.lineage, Some(author.lineage));
-    assert!(message.body.contains("Please preserve ordering."));
+    let opening = format!("Context: an agent's feedback on candidate {id}.\n\n");
+    let told = message.body.strip_prefix(opening.as_str());
+    assert!(
+        told.is_some_and(|told| told.starts_with("Please preserve ordering.\n\n")),
+        "{}",
+        message.body
+    );
     assert_eq!(chat.prompt_count(), 0);
 
     // A retry sends nothing again, and nobody else can take over its ID.

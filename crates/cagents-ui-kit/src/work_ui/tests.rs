@@ -1486,10 +1486,16 @@ fn a_card_says_that_its_agent_stopped() {
         ..session(id, Some(Provider::Claude), state)
     };
     let failed = agent(1, ActivityState::Idle, Standing::Failed(Failure::Crashed));
+    let left_running = agent(
+        8,
+        ActivityState::LeftRunning,
+        Standing::Failed(Failure::Failed),
+    );
     let limited = agent(2, ActivityState::Working, Standing::Limited);
     let working = agent(3, ActivityState::Working, Standing::Working);
     for (session, words) in [
         (&failed, "Crashed"),
+        (&left_running, "Failed"),
         (&limited, "Out of usage"),
         (&working, "Working"),
         (

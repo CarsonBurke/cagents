@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Why a command sent to a chat whose provider ended is refused.
+const PROCESS_ENDED: &str = "Provider process exited; explicitly recover the exact session";
+
 impl LocalHandle {
     #[cfg(test)]
     pub(super) fn idle_frame_buffer_capacity(&self) -> usize {
@@ -482,6 +485,7 @@ impl LocalHandle {
                     history_error: None,
                     login_recovery: None,
                     change_files: Default::default(),
+                    request_ids: request_ids::RequestIds::new(),
                     login_probe,
                     dirty: false,
                     activity: ActivityState::Idle,
@@ -531,12 +535,13 @@ impl LocalHandle {
                         };
                         let child = child.and_then(|child| {
                             if let Some(child) = &child {
-                                *provider_process.lock().unwrap_or_else(|p| p.into_inner()) = Some(
-                                    crate::daemon::holder_registry::Process::read(
-                                        child.child.id() as i32
-                                    )
-                                    .map_err(|error| error.to_string())?,
-                                );
+                                let process = crate::daemon::holder_registry::Process::read(
+                                    child.child.id() as i32,
+                                )
+                                .map_err(|error| error.to_string())?;
+                                actor.request_ids.follow(&process);
+                                *provider_process.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(process);
                             }
                             Ok(child)
                         });
@@ -591,6 +596,13 @@ impl LocalHandle {
                     worked
                 };
                 draining.store(true, Ordering::Release);
+                // Those it never took up certainly did nothing, so they are
+                // refused too: their senders may give them again.
+                actor.refuse_queued(if cancelled {
+                    "Chat is closing"
+                } else {
+                    PROCESS_ENDED
+                });
                 let held = actor.native_holder.as_ref().filter(|_| !cancelled);
                 let memory = held.is_some_and(Holder::memory_exit);
                 let exit = held.and_then(Holder::provider_exit);
@@ -870,6 +882,12 @@ impl LocalHandle {
                 if parked {
                     actor.state.lock().unwrap_or_else(|p| p.into_inner()).provider_parked = true;
                 }
+                if closed
+                    && let Some(notice) = actor.adapter.unkept_change_at_exit()
+                    && let Err(error) = actor.record_note(notice)
+                {
+                    tracing::warn!(%error, "a settings change lost at exit could not be noted");
+                }
                 actor.apply(Event::Exited {
                     code: exit.and_then(|status| status.code()),
                 });
@@ -999,12 +1017,12 @@ impl LocalHandle {
 
     #[cfg(test)]
     pub fn command(&self, command: Command) -> Result<(), String> {
-        self.submit_command(None, command, false)
+        self.submit_command(None, command, false, false)
             .map_err(String::from)
     }
 
     pub(crate) fn try_command(&self, command: Command) -> Result<(), Rejection> {
-        self.submit_command(None, command, false)
+        self.submit_command(None, command, false, false)
     }
     /// Rechecks courier eligibility on the actor, immediately before preparing
     /// the prompt. A caller's earlier idle observation is only a hint. Refusal
@@ -1075,13 +1093,19 @@ impl LocalHandle {
         run: crate::model::RunId,
         command: Command,
     ) -> Result<(), Rejection> {
-        self.submit_command(Some(run), command, false)
+        self.submit_command(Some(run), command, false, false)
     }
 
-    /// Resolve only a current refusal, checked by the provider actor itself.
+    /// Resolve only a current refusal an agent gives, checked by the provider
+    /// actor itself. Any agent may refuse, also what only a person may allow.
     pub(crate) fn decline_answer(&self, command: Command) -> Result<(), String> {
-        self.submit_command(None, command, true)
+        self.submit_command(None, command, true, false)
             .map_err(String::from)
+    }
+
+    /// See [`super::Handle::answer_by_agent`].
+    pub(crate) fn answer_by_agent(&self, command: Command) -> Result<(), Rejection> {
+        self.submit_command(None, command, false, true)
     }
 
     /// Answers in the person's place only while the exact request is still
@@ -1132,6 +1156,7 @@ impl LocalHandle {
         run: Option<crate::model::RunId>,
         command: Command,
         decline_only: bool,
+        by_agent: bool,
     ) -> Result<(), Rejection> {
         if matches!(
             &command,
@@ -1170,6 +1195,7 @@ impl LocalHandle {
             run,
             command,
             decline_only,
+            by_agent,
         })
     }
 
@@ -1195,6 +1221,7 @@ impl LocalHandle {
                             run: None,
                             command,
                             decline_only: false,
+                            by_agent: false,
                         }),
                         Some(settled),
                     ),
@@ -1220,9 +1247,7 @@ impl LocalHandle {
         command: ActorCommand,
     ) -> Result<delivery::Reply, Rejection> {
         if self.is_completed() || self.0.draining.load(Ordering::Acquire) {
-            return Err(Rejection::Refused(
-                "Provider process exited; explicitly recover the exact session".into(),
-            ));
+            return Err(Rejection::Refused(PROCESS_ENDED.into()));
         }
         if self.0.stop.load(Ordering::Acquire) {
             return Err(Rejection::Refused("Chat is closing".into()));
@@ -1398,6 +1423,16 @@ impl LocalHandle {
             .map_err(|error| format!("Provider update readiness was not acknowledged: {error}"))
     }
 
+    /// What a permission mode the person chose waits for, and what they can
+    /// do about it, where that can take long.
+    pub(crate) fn mode_wait(&self) -> Result<Option<String>, String> {
+        let (reply, response) = crossbeam_channel::bounded(1);
+        self.ownership_command(ActorCommand::ModeWait(reply))?;
+        response
+            .try_recv()
+            .map_err(|error| format!("What the permission mode waits for was not said: {error}"))
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn verify_update_release(&self) -> Result<(), String> {
         self.ownership_command(ActorCommand::VerifyUpdateRelease)
@@ -1517,6 +1552,15 @@ impl LocalHandle {
         self.0.observe_next.store(true, Ordering::Release);
         state.generation
     }
+    /// See [`super::Handle::continue_from`]. What was presented so far is no
+    /// base for changes: a reader of the actor before this one can hold a
+    /// generation of the same number.
+    pub(super) fn continue_from(&self, generation: u64) {
+        let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.generation = state.generation.max(generation).saturating_add(1);
+        store.presented_generation = None;
+    }
     pub(crate) fn file_query(
         &self,
         command: &Command,
@@ -1552,6 +1596,20 @@ impl LocalHandle {
             }
         }
         Ok(found)
+    }
+    /// What the person wrote in the cached conversation after `since`, off
+    /// the actor and its store.
+    pub(crate) fn asked(&self, since: u64) -> Result<crate::chat::asked::Asked, String> {
+        // Read first: a page that arrives meanwhile only makes this say less.
+        let earlier = self
+            .0
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .has_provider_earlier();
+        let mut asked = self.0.cache_reader.asked(since)?;
+        asked.opening &= !earlier;
+        Ok(asked)
     }
     /// A diagnostic backing may need to clear itself on failure. Its
     /// caller must let that read run with the owning store.
@@ -1721,6 +1779,24 @@ impl LocalHandle {
             self.wake();
         }
         Some(snapshot)
+    }
+    /// The conversation with its newest messages, wherever its readers have
+    /// moved the window they share. That window and what was last published
+    /// of it stay as they are.
+    pub(crate) fn newest(&self) -> Result<Snapshot, String> {
+        let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
+        let mut snapshot = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Err(error) = store.publish_files(&mut snapshot) {
+            snapshot.error = Some(format!("Cannot read reported edits: {error}"));
+        }
+        store.newest_into(&mut snapshot)?;
+        snapshot.sampled_at = observed_at();
+        Ok(snapshot)
     }
     /// The last publication is retained for other readers of the same revision.
     /// Readers that missed it receive the authoritative full snapshot instead.
@@ -2222,6 +2298,7 @@ impl LocalHandle {
             generation: state.turn_generation,
             scheduled: Some(state.scheduled_turn),
             running: !self.is_completed() && !idle,
+            outcome: state.turn_outcome,
         }
     }
 

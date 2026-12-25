@@ -6,6 +6,8 @@ import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FileChange
 import dev.cagents.mobile.protocol.ItemBody
+import dev.cagents.mobile.protocol.Notice
+import dev.cagents.mobile.protocol.NoticeKind
 import dev.cagents.mobile.protocol.Welcome
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -26,6 +28,19 @@ class ConversationFeaturesTest {
         assertFalse(view(Welcome(api = 1, serverVersion = "9", features = setOf("teleport"))).details)
         assertTrue(view(Welcome(api = 1, serverVersion = "0.2.0", features = setOf("conversation_details"))).details)
         assertTrue(view(Welcome(api = 1, serverVersion = "0.1.3", conversationDetails = true)).details)
+    }
+
+    @Test
+    fun theOutcomesToReadAreThisChatsAndNoQuestions() {
+        val remote = RemoteState(
+            notices = listOf(
+                Notice("done", NoticeKind.Succeeded, session = "s"),
+                Notice("broke", NoticeKind.Failed, session = "s"),
+                Notice("asks", NoticeKind.Waiting, session = "s"),
+                Notice("elsewhere", NoticeKind.Succeeded, session = "t"),
+            ),
+        )
+        assertEquals(setOf("done", "broke"), ConversationView.of(remote, "desk", "s").outcomes)
     }
 
     @Test

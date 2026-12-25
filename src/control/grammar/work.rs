@@ -368,6 +368,7 @@ pub const FIELDS: &[&str] = &[
     "pull_request",
     "ticket",
     "holder",
+    "sent_back",
     "sessions",
     "active_at",
     "error",
