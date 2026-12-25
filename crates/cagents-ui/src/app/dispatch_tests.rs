@@ -283,17 +283,18 @@ fn a_dispatched_notice_survives_notices_raised_by_its_caller() {
     projection_oracle::assert_projected(&mut app);
 }
 
-/// A shortcut is held to the gates of the message it stands for, which its
-/// own key event or command does not pass through: a focus move waits out
-/// a save in the focused editor and an update being prepared.
-#[test]
-fn a_shortcut_is_held_to_the_gates_of_the_message_it_stands_for() {
-    let (mut app, first, _) = two_pane_app();
-    // The first pane becomes an editor whose save is in flight.
+/// Turns the pane `card` into an editor whose save is in flight, and returns
+/// what settles the save.
+fn open_saving_editor(
+    app: &mut Cagents,
+    card: CardId,
+) -> crate::repository_widget::RepositoryAction {
+    let (runtime, saved) =
+        crate::repository_widget::RepositoryRuntime::post_persist_failure_fixture(card);
     let state = Arc::make_mut(&mut app.durable)
         .cards
         .iter_mut()
-        .find(|state| state.id == first)
+        .find(|state| state.id == card)
         .unwrap();
     state.kind = CardKind::Repository(crate::model::RepositoryView {
         project: ProjectId::new(),
@@ -302,12 +303,18 @@ fn a_shortcut_is_held_to_the_gates_of_the_message_it_stands_for() {
         selected_file: None,
         reveal: None,
     });
-    app.cards.insert(
-        first,
-        CardRuntime::Repository(Box::new(
-            crate::repository_widget::RepositoryRuntime::post_persist_failure_fixture(first).0,
-        )),
-    );
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    saved
+}
+
+/// A shortcut is held to the gates of the message it stands for, which its
+/// own key event or command does not pass through: a focus move waits out
+/// a save in the focused editor and an update being prepared.
+#[test]
+fn a_shortcut_is_held_to_the_gates_of_the_message_it_stands_for() {
+    let (mut app, first, _) = two_pane_app();
+    drop(open_saving_editor(&mut app, first));
     drop(app.project_workspace(true));
     assert!(app.focused_repository_is_saving());
     for message in [
@@ -332,6 +339,42 @@ fn a_shortcut_is_held_to_the_gates_of_the_message_it_stands_for() {
     app.window_exit.update_prepared = false;
     drop(app.update(Message::RunCommand(Command::FocusPane2)));
     assert_ne!(app.workspace.focused(), Some(first));
+}
+
+/// What a command had to wait for is said for as long as it has to: until the
+/// save settles, or its pane is gone.
+#[test]
+fn a_refusal_to_wait_for_a_save_goes_when_the_save_ends() {
+    const WAIT: &str = "Wait for the file to finish saving, then try again.";
+    fn said(app: &Cagents) -> bool {
+        app.notices
+            .recent()
+            .map(|entry| &entry.notice)
+            .chain(&app.status)
+            .any(|notice| notice.message == WAIT)
+    }
+    // The settled save reloads the pane's diff on the runtime.
+    let executor = tests::current_thread_runtime();
+    let _entered = executor.enter();
+    let (mut app, first, _) = two_pane_app();
+    let saved = open_saving_editor(&mut app, first);
+    drop(app.project_workspace(true));
+    assert!(app.focused_repository_is_saving());
+    drop(app.update(Message::RunCommand(Command::FocusPane2)));
+    assert!(said(&app));
+    drop(app.update(Message::LifecycleSweep));
+    assert!(said(&app), "the save is still running");
+    drop(app.update(Message::Repository(saved)));
+    assert!(!app.focused_repository_is_saving());
+    assert!(!said(&app));
+
+    // A pane that is gone saves no more.
+    drop(open_saving_editor(&mut app, first));
+    drop(app.update(Message::RunCommand(Command::FocusPane2)));
+    assert!(said(&app));
+    app.cards.remove(&first);
+    app.resolve_card_notices();
+    assert!(!said(&app));
 }
 
 /// Switching between panes that are all running only moves which of them

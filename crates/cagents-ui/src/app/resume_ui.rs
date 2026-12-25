@@ -2830,7 +2830,7 @@ impl Cagents {
         self.resume_error(error);
         if self.resume_ui.open {
             // The first request can close the picker before its error is drawn.
-            self.status = Some(TransientNotice::error(Raised::Asked, error));
+            self.report_wait(Wait::Resume, TransientNotice::error(Raised::Asked, error));
         }
         true
     }

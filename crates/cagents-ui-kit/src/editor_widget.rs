@@ -1262,7 +1262,8 @@ pub fn indentation_edit(press: &KeyPress) -> Option<Edit> {
 pub enum FocusChange {
     /// From the keyboard, such as Tab, or a command run from it.
     Keyboard,
-    /// From the pointer, as a click in the text does.
+    /// From the pointer: a click in the text, or its motion into a pane that
+    /// focus follows it to.
     Pointer,
     Lost,
 }
@@ -2715,7 +2716,7 @@ where
             state.reported_focus = Some(state.focus.is_some());
             shell.publish(on_focus(if state.focus.is_none() {
                 FocusChange::Lost
-            } else if crate::interaction::pointer_pressed_last() {
+            } else if crate::interaction::pointer_used_last() {
                 FocusChange::Pointer
             } else {
                 FocusChange::Keyboard

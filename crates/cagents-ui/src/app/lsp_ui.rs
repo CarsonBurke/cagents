@@ -572,19 +572,24 @@ impl Cagents {
         match revealed {
             Ok(task) => repository_task(task),
             Err(refusal) => {
-                self.status = Some(TransientNotice::warning(
-                    Raised::Asked,
-                    match refusal {
-                        repository_widget::RevealRefusal::NotInBuffer => format!(
-                            "Line {} isn't in this file any more.",
-                            at.line.saturating_add(1)
+                let line = at.line.saturating_add(1);
+                match refusal {
+                    repository_widget::RevealRefusal::NotInBuffer => {
+                        self.status = Some(TransientNotice::warning(
+                            Raised::Asked,
+                            format!("Line {line} isn't in this file any more."),
+                        ));
+                    }
+                    repository_widget::RevealRefusal::Busy => self.report_wait(
+                        Wait::Line(card),
+                        TransientNotice::warning(
+                            Raised::Asked,
+                            format!(
+                                "Line {line} can be shown once the file finishes saving or comparing."
+                            ),
                         ),
-                        repository_widget::RevealRefusal::Busy => format!(
-                            "Line {} can be shown once the file finishes saving or comparing.",
-                            at.line.saturating_add(1)
-                        ),
-                    },
-                ));
+                    ),
+                }
                 Task::none()
             }
         }

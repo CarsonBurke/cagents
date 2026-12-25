@@ -788,7 +788,7 @@ impl EditorDocument {
 
     /// Asks the reader to choose between the buffer and the file as last
     /// read, which differ because of `origin`.
-    fn ask_about(&mut self, origin: DiskVersionOrigin) {
+    pub(super) fn ask_about(&mut self, origin: DiskVersionOrigin) {
         self.conflict = true;
         self.disk_version = Some(DiskVersion {
             text: self.saved_text.clone(),

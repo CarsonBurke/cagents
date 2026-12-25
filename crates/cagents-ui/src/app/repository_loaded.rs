@@ -177,23 +177,23 @@ impl Cagents {
             }
         };
         if self.project_ui.is_reopening(&repository) {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "This project is still opening. Try again when it finishes.",
-            ));
+            self.report_wait(
+                Wait::ProjectOpening(repository),
+                TransientNotice::warning(
+                    Raised::Asked,
+                    "This project is still opening. Try again when it finishes.",
+                ),
+            );
             return Task::none();
         }
-        if self.project_ui.removing.contains_key(&repository)
-            || self
-                .project_ui
-                .closing
-                .values()
-                .any(|key| *key == repository)
-        {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "Wait for this project to finish closing before reopening it.",
-            ));
+        if self.project_ui.is_closing(&repository) {
+            self.report_wait(
+                Wait::ProjectClosing(repository),
+                TransientNotice::warning(
+                    Raised::Asked,
+                    "Wait for this project to finish closing before reopening it.",
+                ),
+            );
             return Task::none();
         }
         if self.project_ui.closed.contains(&repository) {

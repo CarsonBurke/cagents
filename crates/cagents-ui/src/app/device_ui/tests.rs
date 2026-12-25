@@ -2963,6 +2963,14 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
         vec![row(&main, "main"), row(&linked, "feat/reporting")],
     );
     assert!(!app.recreating_device_worktree(&linked));
+    app.resolve_card_notices();
+    assert!(
+        !app.notices
+            .entries
+            .iter()
+            .any(|entry| entry.notice.message == WAIT_FOR_OPERATION),
+        "nothing is waited for any more"
+    );
     assert_eq!(app.missing_checkout(channel), None, "the banner is gone");
     // A reload that can't reach the device ends it too.
     load(&mut app, reload + 1, vec![row(&main, "main")]);

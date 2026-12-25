@@ -193,6 +193,35 @@ pub(super) enum NoticeKey {
     /// The pane that last left the channel this window shows, and the way to
     /// it or back.
     PaneMoved,
+    /// Something asked for that has to wait. The end of the wait withdraws it.
+    Wait(Wait),
+}
+
+/// What a refusal asks the reader to wait for. The advice is wrong once the
+/// wait is over, so its notice goes then: see [`Cagents::report_wait`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Wait {
+    /// The file in this pane is being saved.
+    Save(CardId),
+    /// The file in this pane is being saved or compared, which keeps a line
+    /// of it from being shown.
+    Line(CardId),
+    /// The terminal in this pane is starting.
+    TerminalStart(CardId),
+    /// This pane is opening, closing or changing views.
+    PaneChange(CardId),
+    /// The project at this repository is opening again.
+    ProjectOpening(PathBuf),
+    /// The project at this repository is closing.
+    ProjectClosing(PathBuf),
+    /// Work on another device.
+    DeviceOperation,
+    /// A chat is opening from the list of saved ones.
+    Resume,
+    /// An automation is opening from its notification.
+    AutomationNotice,
+    /// Files are being changed, or their recovery needs the reader.
+    FileChange,
 }
 
 impl NoticeKey {
@@ -213,7 +242,13 @@ impl NoticeKey {
             | Self::SharedWorktreeClose(card)
             | Self::CloseWaiting(card)
             | Self::PrCheckout(card)
-            | Self::AskedLines(card) => Some(*card),
+            | Self::AskedLines(card)
+            | Self::Wait(
+                Wait::Save(card)
+                | Wait::Line(card)
+                | Wait::TerminalStart(card)
+                | Wait::PaneChange(card),
+            ) => Some(*card),
             _ => None,
         }
     }

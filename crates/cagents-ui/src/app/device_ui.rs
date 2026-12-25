@@ -18,6 +18,8 @@ pub(super) use types::{MENU_CONTROL_ID, POPOVER_WIDTH, SidebarRoute, sidebar_rou
 const FILE_LIST_SCROLL: &str = "device.files.scroll";
 /// Shown until the open file is edited again.
 const SAVED_ON_DEVICE: &str = "Saved on device";
+/// Why a device isn't asked for something else.
+const WAIT_FOR_OPERATION: &str = "Wait for the current device operation to finish, then try again.";
 /// Beside the open file's Save while its text is on its way.
 const SAVING: &str = "Saving…";
 const FILE_ROW_PADDING_Y: f32 = 6.0;
@@ -198,6 +200,12 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Takes back what the dialog said about waiting for a device.
+    pub(super) fn withdraw_wait(&mut self) {
+        self.notice
+            .take_if(|notice| notice.as_str() == WAIT_FOR_OPERATION);
+    }
+
     /// The commit messages typed in this window and not committed.
     pub(super) fn unsent_commits(&self) -> Vec<crate::model::UnsentDeviceCommit> {
         let typed = (!self.commit_message.is_empty()).then(|| crate::model::UnsentDeviceCommit {
@@ -1532,17 +1540,11 @@ impl Cagents {
         &mut self,
         missing: channel_ui::missing_checkout::Missing,
     ) -> Task<Message> {
-        // One made a moment ago is still being read back.
-        let reading_back = self
-            .device_ui
-            .recreating
-            .as_ref()
-            .is_some_and(|recreating| self.recreating_device_worktree(&recreating.path));
-        if self.device_ui.busy || reading_back {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "Wait for the current device operation to finish, then try again.",
-            ));
+        if self.device_operation_pending() {
+            self.report_wait(
+                Wait::DeviceOperation,
+                TransientNotice::warning(Raised::Asked, WAIT_FOR_OPERATION),
+            );
             return Task::none();
         }
         let Some(project) = self
@@ -1567,6 +1569,17 @@ impl Cagents {
             reloading: false,
         });
         self.start_device_operation(operation, DirectoryRead::default())
+    }
+
+    /// Whether a device is at work for this window. A worktree it made a
+    /// moment ago is still being read back.
+    pub(super) fn device_operation_pending(&self) -> bool {
+        self.device_ui.busy
+            || self
+                .device_ui
+                .recreating
+                .as_ref()
+                .is_some_and(|recreating| self.recreating_device_worktree(&recreating.path))
     }
 
     /// Whether the device is recreating the worktree at `path`: asked to, or
@@ -2057,11 +2070,13 @@ impl Cagents {
                 Action::Device(_) | Action::OpenDeviceWindow(_) | Action::FinishSwitch
             )
         {
-            let reason = "Wait for the current device operation to finish, then try again.";
             if self.device_ui.open {
-                self.device_ui.notice = Some(reason.into());
+                self.device_ui.notice = Some(WAIT_FOR_OPERATION.into());
             }
-            self.status = Some(TransientNotice::warning(Raised::Asked, reason));
+            self.report_wait(
+                Wait::DeviceOperation,
+                TransientNotice::warning(Raised::Asked, WAIT_FOR_OPERATION),
+            );
             return Task::none();
         }
         if self.device_ui.busy

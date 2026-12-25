@@ -286,6 +286,11 @@ impl State {
             || (!channel.shared && self.closing.contains_key(&channel.project_id))
     }
 
+    /// Whether the project at `repository` is closing or being removed.
+    pub(super) fn is_closing(&self, repository: &Path) -> bool {
+        self.removing.contains_key(repository) || self.closing.values().any(|key| key == repository)
+    }
+
     pub(super) fn is_reopening(&self, repository: &Path) -> bool {
         self.reopening
             .values()

@@ -2522,12 +2522,17 @@ pub(super) fn editable_document_view<'a>(
     document: &'a EditorDocument,
     tab: TabFocus<'_>,
 ) -> Element<'a, RepositoryAction> {
-    let mut error_rows: Vec<Element<'a, RepositoryAction>> =
-        disk_notice(card, runtime, document).into_iter().collect();
     // Tab indents here, so a reader who arrived by Tab learns how to go on.
-    if runtime.keyboard_focus && !tab.moves && !runtime.retains_reload_buffer() {
-        error_rows.push(tab_exit_hint(tab));
-    }
+    let hint = if runtime.keyboard_focus && !tab.moves && !runtime.retains_reload_buffer() {
+        tab_exit_hint(tab)
+    } else {
+        iced::widget::Space::new().into()
+    };
+    // The notices are below the hint, whose place is kept while it is away: a
+    // press on one of their buttons can bring or take the keyboard, and the
+    // button must stay where it is, and stay pressed, until the release.
+    let mut error_rows = vec![hint];
+    error_rows.extend(disk_notice(card, runtime, document));
     let tab_moves = tab.moves;
     let reading = runtime.retains_reload_buffer();
     let comparison = runtime.current_disk_comparison();
