@@ -1307,9 +1307,10 @@ impl Session {
     }
 
     /// Whether this retired session has connections that the device no
-    /// longer answers.
+    /// longer answers. One that is done at both ends needs no answer, only
+    /// its owner to read the rest.
     fn strands(&self, now: Instant) -> bool {
-        self.retiring && !self.connected.is_empty() && self.silent(now)
+        self.retiring && self.silent(now) && self.connected.values().any(|open| open.relay.shared())
     }
 
     /// Notes whether the device answers on one of the `newer` sessions since

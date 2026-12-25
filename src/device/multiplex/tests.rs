@@ -1939,6 +1939,26 @@ fn a_wake_asks_at_once_and_gives_up_sooner_only_on_silence() {
     assert_eq!(session.ping.map(|ping| ping.token), Some(2));
 }
 
+/// A connection that is done at both ends isn't kept waiting by a device
+/// that fell silent, so no other session is dialled for it.
+#[test]
+fn a_finished_connection_is_not_stranded_by_a_silent_device() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = greeted(directory.path());
+    session.retiring = true;
+    let (socket, _owner) = UnixStream::pair().unwrap();
+    let mut relay = Relay::new(socket).unwrap();
+    relay.read_done = true;
+    let status = session.status.clone();
+    session.connected.insert(1, Connected { relay, status });
+    let now = Instant::now();
+    session.ask(now, 1, PING_DEADLINE);
+    assert!(!session.strands(now));
+    assert!(session.strands(now + PING_DEADLINE));
+    session.connected.get_mut(&1).unwrap().relay.peer_done = true;
+    assert!(!session.strands(now + PING_DEADLINE));
+}
+
 /// The link died while the computer slept: its connections end, and a new
 /// one opens, sooner than the ordinary check would even have given it up.
 #[test]
