@@ -20,14 +20,36 @@ pub(super) struct State {
 /// Whether this device window's daemon, which it can use, is worth updating.
 #[derive(Default)]
 struct Release {
-    /// The daemon answering now was asked what it runs.
-    asked: bool,
+    /// What was last asked about the daemon answering now.
+    asked: Option<Question>,
     /// The older release it runs.
     older: Option<String>,
     /// What to do on the device instead, when this computer can't update it.
     blocked: Option<Blocked>,
     /// Dismissed for as long as this window is open.
     dismissed: bool,
+}
+
+/// What there is to ask about a device window's daemon as it answers now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Question {
+    /// This window can use it: whether its release lacks what this one offers.
+    Release,
+    /// It speaks this older protocol: whether this computer can update it.
+    Update(u16),
+}
+
+impl Question {
+    fn of(health: &crate::daemon_health::State) -> Option<Self> {
+        match health {
+            crate::daemon_health::State::Responsive => Some(Self::Release),
+            crate::daemon_health::State::Incompatible { actual, .. } => {
+                matches!(Need::of_protocol(*actual), Need::Update(_))
+                    .then_some(Self::Update(*actual))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// What a device needs before this computer can use it.
@@ -59,7 +81,7 @@ impl Need {
 
     /// Whether the device updates a running cagents, whose turns it can
     /// interrupt or wait for.
-    fn finds_turns(&self) -> bool {
+    pub(super) fn finds_turns(&self) -> bool {
         matches!(self, Self::Update(_) | Self::Behind(_))
     }
 
@@ -145,7 +167,7 @@ impl Cancel {
         }
     }
 
-    fn when_idle(self, when_idle: bool) -> Self {
+    pub(super) fn when_idle(self, when_idle: bool) -> Self {
         Self { when_idle, ..self }
     }
 
@@ -270,6 +292,9 @@ pub enum Action {
     /// This window's device runs this older release, which this computer can
     /// update, or names the command that does.
     Behind(String, Option<Blocked>),
+    /// This window's device runs a cagents it can't use, and this computer
+    /// can't update it.
+    Blocked(Blocked),
     Start(String),
     /// Start it, and have the device let its chats finish their turns first.
     StartWhenIdle(String),
@@ -360,7 +385,7 @@ impl Cagents {
             crate::daemon_health::State::Incompatible { actual, .. } => Some(Subject {
                 device: &device.name,
                 need: Need::of_protocol(actual),
-                blocked: None,
+                blocked: state.release.blocked.as_ref(),
                 offer: false,
             }),
             crate::daemon_health::State::Responsive if !state.release.dismissed => {
@@ -375,24 +400,35 @@ impl Cagents {
         }
     }
 
-    /// Asks a device window's daemon, each time it comes to answer, which
-    /// release it runs: one this window can use may still lack what it offers.
-    /// An offer already made no longer holds once it answers anew.
+    /// Asks about a device window's cagents each time its daemon comes to
+    /// answer, or to answer with one this window can't use. An offer already
+    /// made no longer holds once it answers anew.
     pub(super) fn check_device_release(&mut self) -> Task<Message> {
+        let asks = Question::of(&self.daemon_health_ui.health);
         let release = &mut self.device_update_ui.release;
-        if self.daemon_health_ui.health.unavailable() {
-            release.asked = false;
+        if std::mem::replace(&mut release.asked, asks) == asks || !crate::device::is_remote() {
             return Task::none();
         }
-        if !crate::device::is_remote() || std::mem::replace(&mut release.asked, true) {
+        let Some(asks) = asks else {
             return Task::none();
-        }
+        };
         release.older = None;
-        cosmic::iced::Task::future(read_release()).and_then(|(version, blocked)| {
-            Task::done(cosmic::Action::App(Message::DeviceUpdate(Action::Behind(
-                version, blocked,
-            ))))
+        release.blocked = None;
+        cosmic::iced::Task::future(async move {
+            match asks {
+                Question::Release => read_release()
+                    .await
+                    .map(|(version, blocked)| Action::Behind(version, blocked)),
+                Question::Update(_) => {
+                    let Checked { need, blocked, .. } = check_update().await?;
+                    matches!(need, Some(Need::Update(_)))
+                        .then_some(blocked)
+                        .flatten()
+                        .map(Action::Blocked)
+                }
+            }
         })
+        .and_then(|action| Task::done(cosmic::Action::App(Message::DeviceUpdate(action))))
     }
 
     fn device_update_running(&self) -> Option<&str> {
@@ -482,10 +518,23 @@ impl Cagents {
                 });
                 Task::none()
             }
+            // Each answers what was asked of the health it is shown in, which
+            // may have changed since; it is then asked anew.
             Action::Behind(version, blocked) => {
-                let release = &mut self.device_update_ui.release;
-                release.older = Some(version);
-                release.blocked = blocked;
+                if !self.daemon_health_ui.health.unavailable() {
+                    let release = &mut self.device_update_ui.release;
+                    release.older = Some(version);
+                    release.blocked = blocked;
+                }
+                Task::none()
+            }
+            Action::Blocked(blocked) => {
+                if matches!(
+                    self.daemon_health_ui.health,
+                    crate::daemon_health::State::Incompatible { .. }
+                ) {
+                    self.device_update_ui.release.blocked = Some(blocked);
+                }
                 Task::none()
             }
             Action::Start(device) => self.start_device_update(device, false),
@@ -619,13 +668,14 @@ impl Cagents {
             &subject.need,
             subject.blocked,
             status,
-            (
-                startable.then(|| Message::DeviceUpdate(Action::Start(device.to_owned()))),
-                subject.need.finds_turns().then(|| {
+            Start {
+                now: startable.then(|| Message::DeviceUpdate(Action::Start(device.to_owned()))),
+                when_idle: subject.need.finds_turns().then(|| {
                     startable
                         .then(|| Message::DeviceUpdate(Action::StartWhenIdle(device.to_owned())))
                 }),
-            ),
+                beneath: false,
+            },
             ((subject.offer || matches!(subject.need, Need::Behind(_))) && !running)
                 .then_some(enabled.then_some(Message::DeviceUpdate(Action::Dismiss))),
             (
@@ -636,11 +686,21 @@ impl Cagents {
     }
 }
 
+/// How a [`strip`] begins the update.
+pub(super) struct Start<M> {
+    pub now: Option<M>,
+    /// When given, adds a button for an update that waits for the device's
+    /// chats, enabled when it holds a message.
+    pub when_idle: Option<Option<M>>,
+    /// Whether two buttons go beneath the text, where they would leave too
+    /// little room beside it.
+    pub beneath: bool,
+}
+
 /// Says which side is older, or that `device` has no cagents, and offers to
-/// send this computer's there: `start` begins it, beside `when_idle`, when
-/// given, which begins one that waits for the device's chats. `dismiss`, when
-/// given, adds a close button. (Both are enabled when they hold a message.)
-/// `status` follows the update once it has started, and `cancel` cancels it
+/// send this computer's there, which `start` begins. `dismiss`, when given,
+/// adds a close button (enabled when it holds a message). `status` follows the
+/// update once it has started, and `cancel` cancels it
 /// for as long as the stage beside it says it can be. A window's strip and the
 /// screen a device window shows when it cannot reopen both show this.
 pub(super) fn strip<'a, M: Clone + 'static>(
@@ -648,10 +708,15 @@ pub(super) fn strip<'a, M: Clone + 'static>(
     need: &Need,
     blocked: Option<&Blocked>,
     status: Option<&RunStatus>,
-    (start, when_idle): (Option<M>, Option<Option<M>>),
+    start: Start<M>,
     dismiss: Option<Option<M>>,
     (cancelling, cancel): (CancelStage, Option<M>),
 ) -> Element<'a, M> {
+    let Start {
+        now: start,
+        when_idle,
+        beneath,
+    } = start;
     let ours = crate::terminal_ipc::PROTOCOL_VERSION;
     let installing = *need == Need::Install;
     let sendable = need.sendable() && blocked.is_none();
@@ -733,7 +798,14 @@ pub(super) fn strip<'a, M: Clone + 'static>(
     };
     // What stops this computer sending its cagents replaces the advice to.
     let (detail, command) = match (status, blocked) {
-        (None, Some(blocked)) if need.sendable() => {
+        // One pressed before this was known fails for the same reason.
+        (
+            None
+            | Some(RunStatus::Failed {
+                unsettled: None, ..
+            }),
+            Some(blocked),
+        ) if need.sendable() => {
             (Some(blocked.reason.clone()), blocked.command.clone())
         }
         (None, None) if when_idle.is_some() => (
@@ -759,6 +831,7 @@ pub(super) fn strip<'a, M: Clone + 'static>(
                 .into(),
         );
     }
+    let mut buttons: Vec<Element<'a, M>> = Vec::new();
     if let Some(RunStatus::Failed {
         report: Some(report),
         unsettled: None,
@@ -788,14 +861,6 @@ pub(super) fn strip<'a, M: Clone + 'static>(
             CancelStage::Watching | CancelStage::Offered | CancelStage::Asked => {}
         }
     }
-    let mut row = widget::row::with_children(vec![
-        widget::column::with_children(text)
-            .spacing(space::XXS)
-            .width(Length::Fill)
-            .into(),
-    ])
-    .spacing(space::S)
-    .align_y(Alignment::Center);
     if sendable {
         let offered = if installing {
             format!("Install on {device}")
@@ -813,16 +878,17 @@ pub(super) fn strip<'a, M: Clone + 'static>(
         let when_idle = when_idle.filter(|_| !running && !unsettled);
         let chooses = when_idle.is_some();
         if let Some(when_idle) = when_idle {
-            row = row.push(
+            buttons.push(
                 crate::ui_controls::button::secondary("Update when idle")
                     .id(widget::Id::new("device-update.when-idle"))
                     .name(format!(
                         "Update {device} to this computer's cagents once its chats finish their turns"
                     ))
-                    .on_press_maybe(when_idle),
+                    .on_press_maybe(when_idle)
+                    .into(),
             );
         }
-        row = row.push(
+        buttons.push(
             crate::ui_controls::button::primary(offered)
                 .instead("Check again", unsettled)
                 .instead("Update now", chooses)
@@ -835,12 +901,13 @@ pub(super) fn strip<'a, M: Clone + 'static>(
                 } else {
                     format!("Update {device} to this computer's cagents")
                 })
-                .on_press_maybe(start.filter(|_| !running)),
+                .on_press_maybe(start.filter(|_| !running))
+                .into(),
         );
     }
     if running && matches!(cancelling, CancelStage::Offered | CancelStage::Asked) {
         let asked = cancelling == CancelStage::Asked;
-        row = row.push(
+        buttons.push(
             crate::ui_controls::button::secondary("Cancel")
                 .instead("Cancelling…", asked)
                 .name(if asked {
@@ -848,9 +915,28 @@ pub(super) fn strip<'a, M: Clone + 'static>(
                 } else {
                     format!("Cancel the update of {device}")
                 })
-                .on_press_maybe(cancel.filter(|_| !asked)),
+                .on_press_maybe(cancel.filter(|_| !asked))
+                .into(),
         );
     }
+    if beneath && buttons.len() > 1 {
+        text.push(
+            widget::container(
+                widget::row::with_children(std::mem::take(&mut buttons)).spacing(space::S),
+            )
+            .padding([space::XS, 0.0, 0.0, 0.0])
+            .into(),
+        );
+    }
+    let mut row = widget::row::with_children(vec![
+        widget::column::with_children(text)
+            .spacing(space::XXS)
+            .width(Length::Fill)
+            .into(),
+    ])
+    .extend(buttons)
+    .spacing(space::S)
+    .align_y(Alignment::Center);
     // Nothing to dismiss while the update runs.
     if let Some(dismiss) = dismiss {
         row = row.push(
@@ -880,6 +966,15 @@ async fn read_release() -> Option<(String, Option<Blocked>)> {
     if !crate::device::provision::is_older_release(&version, crate::version()) {
         return None;
     }
+    let Checked { need, blocked, .. } = check_update().await?;
+    match need {
+        Some(Need::Behind(version)) => Some((version, blocked)),
+        _ => None,
+    }
+}
+
+/// What an update of this window's device would do, when it can be told.
+async fn check_update() -> Option<Checked> {
     let device = crate::device::selected()?.name.as_str();
     let (_, output) = tokio::task::spawn_blocking(move || {
         device_ui::cli_json(&["device", "update", device, "--check"])
@@ -887,11 +982,7 @@ async fn read_release() -> Option<(String, Option<Blocked>)> {
     .await
     .ok()?
     .ok()?;
-    let Checked { need, blocked, .. } = checked(&output)?;
-    match need {
-        Some(Need::Behind(version)) => Some((version, blocked)),
-        _ => None,
-    }
+    checked(&output)
 }
 
 async fn served_release() -> Option<String> {

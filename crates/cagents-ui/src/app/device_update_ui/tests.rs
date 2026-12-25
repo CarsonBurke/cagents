@@ -170,9 +170,57 @@ fn a_usable_device_on_an_older_release_is_offered_its_update_once() {
     let _ = app.update_device_update(Action::Start("build-host".into()));
     assert!(app.device_update_ui.run.is_none());
 
+    // Neither does one this window can't use at all, which says what to do
+    // instead.
+    let actual = 208;
+    app.device_update_ui.release = Release::default();
+    let instead = || Blocked {
+        reason: "Run this on the Mac:".into(),
+        command: Some("install cagents".into()),
+    };
+    let blocked = |app: &Cagents| {
+        app.device_update_subject()
+            .and_then(|subject| subject.blocked.cloned())
+    };
+    // An answer about a service that came back usable meanwhile says nothing.
+    let _ = app.update_device_update(Action::Blocked(instead()));
+    assert_eq!(app.device_update_ui.release.blocked, None);
+    app.daemon_health_ui.health = crate::daemon_health::State::Incompatible {
+        since: std::time::SystemTime::UNIX_EPOCH,
+        actual,
+    };
+    assert_eq!(need(&app), Some(Need::Update(Some(actual))));
+    assert_eq!(blocked(&app), None);
+    // Nor does one about a service that was usable then.
+    let _ = app.update_device_update(Action::Behind("0.0.1".into(), None));
+    assert_eq!(app.device_update_ui.release.older, None);
+    let _ = app.update_device_update(Action::Blocked(instead()));
+    assert_eq!(blocked(&app), Some(instead()));
+    let _ = app.update_device_update(Action::Start("build-host".into()));
+    let _ = app.update_device_update(Action::StartWhenIdle("build-host".into()));
+    assert!(app.device_update_ui.run.is_none());
+    app.daemon_health_ui.health = crate::daemon_health::State::Responsive;
+    let _ = app.update_device_update(Action::Behind("0.0.1".into(), None));
+    assert_eq!(need(&app), Some(Need::Behind("0.0.1".into())));
+
     let _ = app.update_device_update(Action::Dismiss);
     let _ = app.update_device_update(Action::Behind("0.0.1".into(), None));
     assert_eq!(need(&app), None);
+}
+
+/// A window asks about its device's cagents again when what answers changes,
+/// and only what this computer may be able to update.
+#[test]
+fn a_device_is_asked_about_each_version_that_answers_once() {
+    use crate::daemon_health::State;
+    let since = std::time::SystemTime::UNIX_EPOCH;
+    let speaks = |actual| Question::of(&State::Incompatible { since, actual });
+    assert_eq!(Question::of(&State::Responsive), Some(Question::Release));
+    assert_eq!(speaks(208), Some(Question::Update(208)));
+    assert_eq!(speaks(crate::terminal_ipc::PROTOCOL_VERSION + 1), None);
+    // It can only be updated once its service has stopped.
+    assert_eq!(speaks(263), None);
+    assert_eq!(Question::of(&State::Unreachable { since }), None);
 }
 
 #[test]

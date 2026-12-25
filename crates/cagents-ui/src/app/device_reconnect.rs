@@ -8,7 +8,7 @@
 
 use super::device_ui::{OpenFailure, cli_json, diagnose};
 use super::device_update_ui::{
-    Blocked, Cancel, CancelStage, Event, Failure, Need, RunStatus, Success, error_message,
+    Blocked, Cancel, CancelStage, Event, Failure, Need, RunStatus, Start, Success, error_message,
     run_update, strip,
 };
 use super::*;
@@ -23,6 +23,9 @@ const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
 /// How often the screen tries again by itself while a device it found awake
 /// can't take the window yet.
 const WAKING_TRIES: u8 = 3;
+
+/// Room for both ways to update without scrolling.
+const MIN_SIZE: iced::Size = iced::Size::new(480.0, 380.0);
 
 /// What a look found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +69,8 @@ pub enum ReconnectMessage {
     Looked(u64, Look),
     Connected(Result<(), (String, Option<Reachability>)>),
     StartUpdate,
+    /// Start it, and have the device let its chats finish their turns first.
+    StartUpdateWhenIdle,
     UpdateProgress(String),
     CancelUpdate,
     /// The update can't be cancelled any more.
@@ -158,6 +163,43 @@ impl Reconnect {
             .unwrap_or_else(|error| Err((error.to_string(), None)));
             ReconnectMessage::Connected(result)
         })
+    }
+
+    /// With `when_idle` the device lets its chats finish their turns first.
+    fn start_update(&mut self, when_idle: bool) -> Task<ReconnectMessage> {
+        if self.opening_here {
+            return Task::none();
+        }
+        let Phase::Needs {
+            need,
+            blocked: None,
+            status,
+        } = &mut self.phase
+        else {
+            return Task::none();
+        };
+        if !need.sendable()
+            || when_idle && !need.finds_turns()
+            || matches!(status, Some(RunStatus::Running(_)))
+        {
+            return Task::none();
+        }
+        let device = self.request.device.clone();
+        let follow = status
+            .as_ref()
+            .and_then(|status| status.unsettled().cloned());
+        *status = Some(RunStatus::Running(format!("Checking {device}…")));
+        self.notice = None;
+        self.cancel = Cancel::of(follow.as_ref()).when_idle(when_idle);
+        let control = self.cancel.control();
+        Task::stream(run_update(device, follow, when_idle, control).map(|event| {
+            cosmic::Action::App(match event {
+                Event::Committed => ReconnectMessage::UpdateCommitted,
+                Event::Cancelled(message) => ReconnectMessage::UpdateCancelled(message),
+                Event::Line(line) => ReconnectMessage::UpdateProgress(line),
+                Event::Finished(result) => ReconnectMessage::UpdateFinished(result),
+            })
+        }))
     }
 
     /// Looks again in a while, leaving the screen and its buttons as they are.
@@ -257,7 +299,10 @@ impl Reconnect {
         self.updating()
             && matches!(
                 self.cancel.stage(),
-                CancelStage::Watching | CancelStage::Withdrawn | CancelStage::TooLate
+                CancelStage::Watching
+                    | CancelStage::Withdrawn
+                    | CancelStage::TooLate
+                    | CancelStage::Waiting
             )
     }
 }
@@ -385,38 +430,8 @@ impl cosmic::Application for Reconnect {
             ReconnectMessage::Connected(Err((reason, reachability))) => {
                 self.diagnose(reason, reachability)
             }
-            ReconnectMessage::StartUpdate => {
-                if self.opening_here {
-                    return Task::none();
-                }
-                let Phase::Needs {
-                    need,
-                    blocked: None,
-                    status,
-                } = &mut self.phase
-                else {
-                    return Task::none();
-                };
-                if !need.sendable() || matches!(status, Some(RunStatus::Running(_))) {
-                    return Task::none();
-                }
-                let device = self.request.device.clone();
-                let follow = status
-                    .as_ref()
-                    .and_then(|status| status.unsettled().cloned());
-                *status = Some(RunStatus::Running(format!("Checking {device}…")));
-                self.notice = None;
-                self.cancel = Cancel::of(follow.as_ref());
-                let control = self.cancel.control();
-                Task::stream(run_update(device, follow, false, control).map(|event| {
-                    cosmic::Action::App(match event {
-                        Event::Committed => ReconnectMessage::UpdateCommitted,
-                        Event::Cancelled(message) => ReconnectMessage::UpdateCancelled(message),
-                        Event::Line(line) => ReconnectMessage::UpdateProgress(line),
-                        Event::Finished(result) => ReconnectMessage::UpdateFinished(result),
-                    })
-                }))
-            }
+            ReconnectMessage::StartUpdate => self.start_update(false),
+            ReconnectMessage::StartUpdateWhenIdle => self.start_update(true),
             ReconnectMessage::UpdateProgress(line) => {
                 if let Phase::Needs {
                     status: Some(RunStatus::Running(latest)),
@@ -587,10 +602,15 @@ impl cosmic::Application for Reconnect {
                     need,
                     blocked.as_ref(),
                     status.as_ref(),
-                    (
-                        (!self.opening_here).then_some(ReconnectMessage::StartUpdate),
-                        None,
-                    ),
+                    Start {
+                        now: (!self.opening_here).then_some(ReconnectMessage::StartUpdate),
+                        // Its background service answered, or was started by
+                        // the window that couldn't open: chats may run there.
+                        when_idle: need.finds_turns().then(|| {
+                            (!self.opening_here).then_some(ReconnectMessage::StartUpdateWhenIdle)
+                        }),
+                        beneath: true,
+                    },
                     None,
                     (self.cancel.stage(), Some(ReconnectMessage::CancelUpdate)),
                 ));
@@ -606,7 +626,8 @@ impl cosmic::Application for Reconnect {
                 .into(),
             );
         }
-        if self.handed_over() {
+        // The strip says it of one that waits for the device's chats.
+        if self.handed_over() && self.cancel.stage() != CancelStage::Waiting {
             rows.push(design::caption("This goes on if you close this window.").into());
         }
         if matches!(self.phase, Phase::Failed(_) | Phase::Needs { .. })
@@ -664,8 +685,8 @@ pub fn run_device_reconnect(request: Request) -> Result<(), Box<dyn std::error::
     iced::daemon(
         move || {
             let (window, open) = window::open(window::Settings {
-                size: iced::Size::new(640.0, 340.0),
-                min_size: Some(iced::Size::new(480.0, 300.0)),
+                size: iced::Size::new(640.0, 400.0),
+                min_size: Some(MIN_SIZE),
                 exit_on_close_request: false,
                 icon: Some(application_window_icon()),
                 // It stands in for the window it reopens, under the same
@@ -1033,6 +1054,38 @@ mod tests {
         assert!(watching.can_close());
         assert!(watching.handed_over());
         assert!(!watching.cancels_first());
+    }
+
+    /// The versions differ but the device's chats run on, so an update can
+    /// wait for them there as well as from an open window.
+    #[test]
+    fn an_update_can_wait_for_the_devices_chats() {
+        let needs = |need| {
+            screen(Phase::Needs {
+                need,
+                blocked: None,
+                status: None,
+            })
+        };
+        let mut waiting = needs(Need::Update(Some(1)));
+        let _ = waiting.update(ReconnectMessage::StartUpdateWhenIdle);
+        assert!(waiting.updating());
+        assert!(waiting.cancels_first());
+        let _ = waiting.update(ReconnectMessage::UpdateCommitted);
+        assert_eq!(waiting.cancel.stage(), CancelStage::Waiting);
+        assert!(waiting.handed_over());
+        assert!(waiting.can_close());
+        assert!(!waiting.cancels_first());
+        let _ = waiting.update(ReconnectMessage::UpdateFinished(Ok(Success {
+            unchanged: false,
+            note: None,
+        })));
+        assert!(matches!(waiting.phase, Phase::Connecting));
+
+        // A first install finds no chats.
+        let mut install = needs(Need::Install);
+        let _ = install.update(ReconnectMessage::StartUpdateWhenIdle);
+        assert!(!install.updating());
     }
 
     /// Following a lost link can take most of an hour, and closing during it

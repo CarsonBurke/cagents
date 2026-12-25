@@ -374,15 +374,18 @@ stays beside the old one, so the next update needn't send it. Closing the
 window cancels too. Once the device takes over, or a first install starts to
 unpack, the update can't be cancelled, and goes on if you close the window.
 
-Above the workspace the window offers **Update now** and **Update when idle**.
-The second is `--wait-for-idle`: the device installs the update once its chats
-finish their turns, and holds new messages to them until then. It can't be
-cancelled from this computer once the device has taken over. The device does
-the waiting, so it goes on when the window closes or the connection is lost.
-But when something there changes that the update has to ask about again, such as
-another terminal it would stop, and nobody is connected to answer, it ends after
-30 minutes with nothing installed. A chat still working after 2 hours ends the
-update with nothing interrupted and nothing installed. A Mac whose cagents is older than 0.2.7 can't be asked to
+Above the workspace the window offers **Update now** and **Update when idle**,
+as does the screen shown when the window can't reconnect. Where this computer
+can't update the device, both say why instead, with the command to run on a Mac
+that needs the installer first. **Update when idle** is `--wait-for-idle`: the
+device installs the update once its chats finish their turns, and holds new
+messages to them until then. It can't be cancelled from this computer once the
+device has taken over. The device does the waiting, so it goes on when the
+window closes or the connection is lost. But when something there changes that
+the update has to ask about again, such as another terminal it would stop, and
+nobody is connected to answer, it ends after 30 minutes with nothing installed.
+A chat still working after 2 hours ends the update with nothing interrupted and
+nothing installed. A Mac whose cagents is older than 0.2.7 can't be asked to
 wait.
 
 From the handover on, the device installs the update by itself. If the
