@@ -493,5 +493,25 @@ class SetupTests(unittest.TestCase):
         self.assertIn("no network access", self.curl_after_setup(prepared=False))
 
 
+class EndingProcessesTests(unittest.TestCase):
+    def signals(self, *searches):
+        with (
+            unittest.mock.patch.object(torture, "discover_root_processes", side_effect=searches),
+            unittest.mock.patch.object(torture, "signal_owned_process") as sent,
+            unittest.mock.patch.object(torture.time, "sleep"),
+        ):
+            torture.end_root_processes(Path("/var/tmp/tr12345678"))
+        return [(call.args[0], call.args[1].name) for call in sent.call_args_list]
+
+    def test_a_process_started_by_one_that_is_ending_is_ended_too(self):
+        self.assertEqual(
+            self.signals(["service"], ["service", "helper"], ["provider"], []),
+            [("service", "SIGTERM"), ("service", "SIGKILL"), ("helper", "SIGKILL"), ("provider", "SIGKILL")],
+        )
+
+    def test_nothing_is_signalled_where_nothing_runs(self):
+        self.assertEqual(self.signals([]), [])
+
+
 if __name__ == "__main__":
     unittest.main()
