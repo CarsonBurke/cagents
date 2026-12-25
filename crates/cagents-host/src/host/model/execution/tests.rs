@@ -2181,7 +2181,7 @@ fn a_follow_up_waits_for_a_free_agent_slot() {
     let retry = submit(&mut registry, "first");
     assert!(!retry.created);
     assert_eq!(retry.run, first.run);
-    assert!(!registry.take_agent_slot(first.run.id).unwrap());
+    assert!(!registry.take_agent_slot(first.run.id, 5).unwrap());
     // Nor is either sent without one, whoever asks, as an agent's console or
     // a finished sign-in does for the run it accepted.
     for waiting in [&first, &second] {
@@ -2216,7 +2216,7 @@ fn a_follow_up_waits_for_a_free_agent_slot() {
             .any(|queued| queued.run.id == first.run.id)
     );
     finish_capacity_run(&mut registry, &others[0]);
-    assert!(registry.take_agent_slot(first.run.id).unwrap());
+    assert!(registry.take_agent_slot(first.run.id, 6).unwrap());
     for waiting in [&first, &second] {
         let run = registry.agent_run(waiting.run.id).unwrap();
         assert_eq!(run.result.diagnostic, None);
@@ -2278,7 +2278,7 @@ fn a_new_agent_waits_for_a_free_agent_slot() {
         waiting_agent(&mut registry, &automation, &request, "scheduled"),
         Err(AcceptanceError::LimitReached(_))
     ));
-    assert!(!registry.take_agent_slot(new.run.id).unwrap());
+    assert!(!registry.take_agent_slot(new.run.id, 5).unwrap());
 
     drop(registry);
     let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
@@ -2288,7 +2288,7 @@ fn a_new_agent_waits_for_a_free_agent_slot() {
     let queued = registry.queued_agent_runs().unwrap();
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].run, new.run);
-    assert!(registry.take_agent_slot(new.run.id).unwrap());
+    assert!(registry.take_agent_slot(new.run.id, 6).unwrap());
     assert_eq!(registry.agent_update_holds(None).unwrap().len(), 1);
 }
 
@@ -6733,6 +6733,306 @@ fn a_question_reaches_its_recipient_while_every_slot_is_taken() {
         hand_message(&mut registry, &asked.agent, &source, &question, 8),
         MessageHandoff::Accepted(_)
     ));
+}
+
+/// With every slot taken, a question already queued as a run behind a prompt
+/// waiting for a slot admits the agent past the limit while the sender still
+/// waits. Ordinary follow-ups, ordinary messages, expired questions, and
+/// unrelated agents still respect the slot limit.
+#[test]
+fn a_delivered_question_behind_a_slot_waiting_prompt_admits_the_agent_past_the_limit() {
+    use crate::agent_execution::mailbox::Message;
+    use crate::model::MessageId;
+
+    let (mut registry, _directory, mut request) = fixture();
+    registry.use_concurrency(concurrency::Setting::fixed(1));
+    let finish_idle = |registry: &mut Registry, accepted: &Accepted, at: u64| {
+        let run = registry.agent_run(accepted.run.id).unwrap();
+        registry
+            .update_agent_run(
+                run.id,
+                run.revision,
+                Update::Finished {
+                    state: State::Succeeded,
+                    result: Default::default(),
+                },
+                at,
+            )
+            .unwrap();
+    };
+    let (asked, source) = agent_in_a_turn(&mut registry, &request);
+    finish_idle(&mut registry, &asked, 2);
+    request.idempotency_key = "bystander".into();
+    let (bystander, _bystander_source) = agent_in_a_turn(&mut registry, &request);
+    finish_idle(&mut registry, &bystander, 3);
+    request.idempotency_key = "asker".into();
+    registry.submit_agent(&Origin::User, &request, 4).unwrap();
+
+    let submit_waiting = |registry: &mut Registry, agent: AgentId, key: &str, at: u64| {
+        registry
+            .submit_agent_with_spec(
+                &Origin::User,
+                &follow_up(agent, key),
+                Selection {
+                    waits_for_slot: true,
+                    ..Default::default()
+                },
+                None,
+                at,
+            )
+            .unwrap()
+    };
+    let first = submit_waiting(&mut registry, asked.agent.id, "first", 5);
+    let second = submit_waiting(&mut registry, asked.agent.id, "second", 5);
+    let bystander_wait = submit_waiting(&mut registry, bystander.agent.id, "bystander-wait", 5);
+    assert_eq!(first.run.result.diagnostic.as_deref(), Some(WAITS_FOR_SLOT));
+    assert!(!registry.take_agent_slot(first.run.id, 6).unwrap());
+
+    // An ordinary message handed behind `first` does not bypass the slot limit.
+    let report = pending_message(&mut registry, &source, "When you can", 6);
+    let MessageHandoff::Accepted(report_run) =
+        hand_message(&mut registry, &asked.agent, &source, &report, 6)
+    else {
+        panic!("a message queued behind a waiting prompt becomes a waiting run");
+    };
+    assert_eq!(
+        report_run.run.result.diagnostic.as_deref(),
+        Some(WAITS_FOR_SLOT)
+    );
+    assert!(!registry.take_agent_slot(first.run.id, 7).unwrap());
+
+    // A question handed behind `first` counts as delivered, and admits `asked`
+    // past the limit while the sender still waits — but not after the deadline
+    // and not for unrelated agents.
+    let question = Message {
+        id: MessageId::new(),
+        body: "Which one?".into(),
+        wait_until_ms: Some(100),
+        created_ms: 7,
+        ..report
+    };
+    registry.post_message(&question).unwrap();
+    let MessageHandoff::Accepted(question_run) =
+        hand_message(&mut registry, &asked.agent, &source, &question, 7)
+    else {
+        panic!("a question queued behind a waiting prompt becomes a waiting run");
+    };
+    assert_eq!(
+        question_run.run.result.diagnostic.as_deref(),
+        Some(WAITS_FOR_SLOT)
+    );
+    assert!(!registry.take_agent_slot(first.run.id, 100).unwrap());
+    assert!(!registry.take_agent_slot(bystander_wait.run.id, 8).unwrap());
+    assert!(registry.take_agent_slot(first.run.id, 8).unwrap());
+
+    for run_id in [
+        first.run.id,
+        second.run.id,
+        report_run.run.id,
+        question_run.run.id,
+    ] {
+        assert_eq!(registry.agent_run(run_id).unwrap().result.diagnostic, None);
+    }
+    assert_eq!(
+        registry
+            .agent_run(bystander_wait.run.id)
+            .unwrap()
+            .result
+            .diagnostic
+            .as_deref(),
+        Some(WAITS_FOR_SLOT)
+    );
+}
+
+/// With every slot taken, a pending question left in an agent's inbox behind a
+/// prompt waiting for a slot also admits that prompt past the limit while the
+/// sender still waits.
+#[test]
+fn a_pending_question_behind_a_slot_waiting_prompt_admits_the_agent_past_the_limit() {
+    use crate::agent_execution::mailbox::Message;
+    use crate::model::MessageId;
+
+    let (mut registry, _directory, mut request) = fixture();
+    registry.use_concurrency(concurrency::Setting::fixed(1));
+    let (asked, source) = agent_in_a_turn(&mut registry, &request);
+    let run = registry.agent_run(asked.run.id).unwrap();
+    registry
+        .update_agent_run(
+            run.id,
+            run.revision,
+            Update::Finished {
+                state: State::Succeeded,
+                result: Default::default(),
+            },
+            2,
+        )
+        .unwrap();
+    request.idempotency_key = "asker".into();
+    registry.submit_agent(&Origin::User, &request, 3).unwrap();
+
+    let first = registry
+        .submit_agent_with_spec(
+            &Origin::User,
+            &follow_up(asked.agent.id, "first"),
+            Selection {
+                waits_for_slot: true,
+                ..Default::default()
+            },
+            None,
+            4,
+        )
+        .unwrap();
+    assert_eq!(first.run.result.diagnostic.as_deref(), Some(WAITS_FOR_SLOT));
+
+    let report = pending_message(&mut registry, &source, "FYI", 5);
+    assert!(!registry.take_agent_slot(first.run.id, 6).unwrap());
+
+    let question = Message {
+        id: MessageId::new(),
+        body: "Which one?".into(),
+        wait_until_ms: Some(100),
+        created_ms: 6,
+        ..report
+    };
+    registry.post_message(&question).unwrap();
+
+    assert!(!registry.take_agent_slot(first.run.id, 100).unwrap());
+    assert!(registry.take_agent_slot(first.run.id, 7).unwrap());
+    assert_eq!(
+        registry.agent_run(first.run.id).unwrap().result.diagnostic,
+        None
+    );
+}
+
+/// A dropped, answered, or read question behind a slot-waiting prompt no
+/// longer lets that prompt bypass the agent slot limit.
+#[test]
+fn a_settled_question_behind_a_slot_waiting_prompt_still_waits_for_a_slot() {
+    use crate::agent_execution::mailbox::{Message, Party, Receipt, State as Mail};
+    use crate::model::MessageId;
+
+    let (mut registry, _directory, mut request) = fixture();
+    registry.use_concurrency(concurrency::Setting::fixed(1));
+    let (asked, source) = agent_in_a_turn(&mut registry, &request);
+    let run = registry.agent_run(asked.run.id).unwrap();
+    registry
+        .update_agent_run(
+            run.id,
+            run.revision,
+            Update::Finished {
+                state: State::Succeeded,
+                result: Default::default(),
+            },
+            2,
+        )
+        .unwrap();
+    request.idempotency_key = "asker".into();
+    registry.submit_agent(&Origin::User, &request, 3).unwrap();
+
+    let first = registry
+        .submit_agent_with_spec(
+            &Origin::User,
+            &follow_up(asked.agent.id, "first"),
+            Selection {
+                waits_for_slot: true,
+                ..Default::default()
+            },
+            None,
+            4,
+        )
+        .unwrap();
+    let lineage = crate::agent_execution::Lineage(source.id());
+    let make_question = |body: &str, created_ms: u64| Message {
+        id: MessageId::new(),
+        from: Party::user(),
+        to: Party {
+            lineage: Some(lineage),
+            session: Some(source.id()),
+            title: None,
+            device: None,
+        },
+        reply_to: None,
+        body: body.into(),
+        wait_until_ms: Some(100),
+        state: Mail::Pending,
+        created_ms,
+    };
+    let reply_to = |question: &Message, created_ms: u64| Message {
+        id: MessageId::new(),
+        from: Party {
+            lineage: Some(lineage),
+            session: Some(source.id()),
+            title: None,
+            device: None,
+        },
+        to: Party::user(),
+        reply_to: Some(question.id),
+        body: "Option A".into(),
+        wait_until_ms: None,
+        state: Mail::Pending,
+        created_ms,
+    };
+
+    // 1. A question whose queued run was dropped does not bypass the limit.
+    let dropped_q = make_question("Dropped?", 5);
+    registry.post_message(&dropped_q).unwrap();
+    let MessageHandoff::Accepted(dropped_run) =
+        hand_message(&mut registry, &asked.agent, &source, &dropped_q, 5)
+    else {
+        panic!("expected queued run for dropped question");
+    };
+    assert!(
+        registry
+            .drop_waiting_run(
+                asked.agent.id,
+                dropped_run.run.id,
+                false,
+                "Removed",
+                "helper",
+                None,
+                Some(source.id()),
+                6,
+            )
+            .unwrap()
+            .is_some()
+    );
+    assert!(!registry.take_agent_slot(first.run.id, 7).unwrap());
+
+    // 2. A delivered question that already has an answer does not bypass.
+    let answered_run_q = make_question("Answered run?", 8);
+    registry.post_message(&answered_run_q).unwrap();
+    let MessageHandoff::Accepted(_) =
+        hand_message(&mut registry, &asked.agent, &source, &answered_run_q, 8)
+    else {
+        panic!("expected queued run for answered question");
+    };
+    registry
+        .post_message(&reply_to(&answered_run_q, 9))
+        .unwrap();
+    assert!(!registry.take_agent_slot(first.run.id, 10).unwrap());
+
+    // 3. A pending question that already has an answer does not bypass.
+    let answered_pending_q = make_question("Answered pending?", 11);
+    registry.post_message(&answered_pending_q).unwrap();
+    registry
+        .post_message(&reply_to(&answered_pending_q, 12))
+        .unwrap();
+    assert!(!registry.take_agent_slot(first.run.id, 13).unwrap());
+
+    // 4. A pending question that was already read does not bypass.
+    let read_pending_q = make_question("Already read?", 14);
+    registry.post_message(&read_pending_q).unwrap();
+    registry
+        .acknowledge_messages(
+            Some(lineage),
+            Some(source.id()),
+            &Receipt {
+                ids: vec![read_pending_q.id],
+            },
+            15,
+        )
+        .unwrap();
+    assert!(!registry.take_agent_slot(first.run.id, 16).unwrap());
 }
 
 /// `count` agents of one caller, each cut off in the process `session` makes.
