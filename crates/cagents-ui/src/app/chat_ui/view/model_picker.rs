@@ -469,42 +469,127 @@ pub(super) fn effort_segment_label(effort: &str) -> Cow<'_, str> {
     }
 }
 
-/// The reasoning effort `model` offers, as one row of segments: the
-/// provider's default, then each level. `chosen` is selected.
+/// Maximum number of reasoning choices (including Default) shown as a single
+/// horizontal segmented row before switching to full-width option rows.
+const REASONING_MAX_SEGMENTS: usize = 6;
+/// Maximum character length for any single segment label in the horizontal row.
+const REASONING_MAX_SEGMENT_LABEL_CHARS: usize = 8;
+/// Maximum combined character count across all horizontal segment labels so
+/// segments stay readable inside [`design::MODEL_POPUP_WIDTH`].
+const REASONING_MAX_SEGMENT_TOTAL_CHARS: usize = 32;
+/// Maximum height of the scrollable full-width reasoning list when a provider
+/// advertises too many or too-long reasoning labels for one segmented row.
+const REASONING_LIST_CEILING: f32 = 168.0;
+
+/// Whether `rows` fit comfortably on a single horizontal segmented row inside
+/// the model picker without crushing segment labels.
+fn reasoning_fits_in_segments(rows: &[(Option<&str>, Cow<'_, str>)]) -> bool {
+    if rows.len() > REASONING_MAX_SEGMENTS {
+        return false;
+    }
+    let mut total_chars = 0usize;
+    for (effort, _) in rows {
+        let label = effort.map_or(Cow::Borrowed("Default"), effort_segment_label);
+        let len = label.chars().count();
+        if len > REASONING_MAX_SEGMENT_LABEL_CHARS {
+            return false;
+        }
+        total_chars += len;
+    }
+    total_chars <= REASONING_MAX_SEGMENT_TOTAL_CHARS
+}
+
+/// The reasoning effort `model` offers: one row of segments when the choices
+/// fit comfortably across the picker, or full-width scrollable option rows for
+/// larger catalogs or long provider-defined labels. `chosen` is selected.
 pub(super) fn reasoning_control<'a>(
     target: Target,
     model: &'a chat::Model,
     default: Option<&str>,
     chosen: Option<&str>,
 ) -> Element<'a, Message> {
-    let segments = reasoning_rows(model, default)
+    let rows = reasoning_rows(model, default);
+    let choice_id = |index: usize, effort: Option<&str>| {
+        card_control_id(
+            target.card,
+            &match effort {
+                None => "chat-reasoning-choice-default".into(),
+                Some(_) => format!("chat-reasoning-choice-{}", index - 1),
+            },
+        )
+    };
+    if reasoning_fits_in_segments(&rows) {
+        let segments = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, (effort, title))| {
+                let selected = effort == chosen;
+                let label = effort.map_or(Cow::Borrowed("Default"), effort_segment_label);
+                let mut segment = crate::ui_controls::Segment::new(label, selected)
+                    .name(title.clone())
+                    .id(choice_id(index, effort))
+                    .on_press(action(Action::Reasoning(
+                        target,
+                        model.id.clone(),
+                        effort.map(str::to_owned),
+                    )));
+                // The default's segment is too narrow to say which level it is.
+                if effort.is_none() && default.is_some() {
+                    segment = segment.tooltip(title);
+                }
+                segment
+            })
+            .collect();
+        return crate::ui_controls::segmented_full_width(segments, true);
+    }
+
+    let options: Vec<Element<'a, Message>> = rows
         .into_iter()
         .enumerate()
         .map(|(index, (effort, title))| {
             let selected = effort == chosen;
-            let label = effort.map_or(Cow::Borrowed("Default"), effort_segment_label);
-            let mut segment = crate::ui_controls::Segment::new(label, selected)
-                .name(title.clone())
-                .id(card_control_id(
-                    target.card,
-                    &match effort {
-                        None => "chat-reasoning-choice-default".into(),
-                        Some(_) => format!("chat-reasoning-choice-{}", index - 1),
-                    },
-                ))
-                .on_press(action(Action::Reasoning(
+            let (visible_title, tag) = match (effort, default_display_parts(title.as_ref())) {
+                (None, Some(resolved)) => (
+                    Cow::Owned(resolved.to_owned()),
+                    Some(Cow::Borrowed("Default")),
+                ),
+                _ => (title.clone(), None),
+            };
+            picker_choice_row(
+                visible_title,
+                None,
+                tag,
+                false,
+                title,
+                choice_id(index, effort),
+                selected,
+                action(Action::Reasoning(
                     target,
                     model.id.clone(),
                     effort.map(str::to_owned),
-                )));
-            // The default's segment is too narrow to say which level it is.
-            if effort.is_none() && default.is_some() {
-                segment = segment.tooltip(title);
-            }
-            segment
+                )),
+            )
         })
         .collect();
-    crate::ui_controls::segmented_full_width(segments, true)
+    widget::container(crate::interaction::overflow_fade_y(
+        widget::scrollable(crate::ui_controls::pointer_moves_focus(
+            widget::column::with_children(options)
+                .spacing(design::POPOVER_ROW_GAP)
+                .padding(design::with_vertical_rail(
+                    iced::Padding::ZERO.bottom(space::XS),
+                )),
+        ))
+        .id(card_control_id(target.card, "chat-reasoning-list"))
+        .direction(iced::widget::scrollable::Direction::Vertical(
+            design::scrollbar(),
+        ))
+        .height(Length::Shrink),
+        design::floating_fill,
+    ))
+    .max_height(REASONING_LIST_CEILING)
+    .width(Length::Fill)
+    .clip(true)
+    .into()
 }
 
 /// The search field and the models `query` names among `offers`, under a
