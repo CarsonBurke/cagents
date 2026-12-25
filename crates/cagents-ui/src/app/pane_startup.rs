@@ -1743,6 +1743,9 @@ impl Cagents {
     /// `localhost`. The browser loads an entry it doesn't hold afresh, and
     /// only once its port is carried. `None` once it has said why that can't
     /// be.
+    ///
+    /// A step the browser has yet to report counts, so a second Back pressed
+    /// at once opens the port of the page after the first's.
     #[cfg(target_os = "linux")]
     pub(super) fn carry_history_step(
         &mut self,
@@ -1751,28 +1754,66 @@ impl Cagents {
     ) -> Option<Task<Message>> {
         use crate::device::loopback;
 
-        let saved = match self.card_state(card).map(|state| &state.kind) {
-            Some(CardKind::Browser(session)) => Some(session),
+        let Some(device) = crate::device::selected() else {
+            return Some(Task::none());
+        };
+        let under_way = match self.cards.get(&card) {
+            Some(CardRuntime::Browser(browser)) => browser.stepping,
             _ => None,
         };
-        let target = self
-            .browser_stand_in(card)
-            .or(saved)
-            .and_then(|session| {
-                let index = session.history_index.checked_add_signed(delta)?;
-                session.history.get(index)
-            })
-            .filter(|url| {
-                crate::device::selected()
-                    .is_some_and(|device| loopback::carried(device, url).is_none())
-            })
-            .cloned();
-        match target {
-            Some(url) => self
-                .carry_device_port(url, loopback::open_shown)
-                .map(|carried| carried.task),
-            None => Some(Task::none()),
+        let target = self.browser_session(card).and_then(|session| {
+            let from = under_way.unwrap_or(session.history_index);
+            let index = from.checked_add_signed(delta)?;
+            Some((index, session.history.get(index)?.clone()))
+        });
+        let Some((index, url)) = target else {
+            return Some(Task::none());
+        };
+        let task = if loopback::carried(device, &url).is_some() {
+            Task::none()
+        } else {
+            self.carry_device_port(url, loopback::open_shown)?.task
+        };
+        if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
+            browser.stepping = Some(index);
         }
+        Some(task)
+    }
+
+    /// Browser pane `card` reports its history, not saved yet. A step under
+    /// way stays so while the reports are of the same entries and still on
+    /// the way to its own.
+    #[cfg(target_os = "linux")]
+    pub(super) fn history_step_reported(&mut self, card: CardId, entries: &[Url], current: usize) {
+        let Some(CardRuntime::Browser(browser)) = self.cards.get(&card) else {
+            return;
+        };
+        let Some(to) = browser.stepping else {
+            return;
+        };
+        let on_the_way = self.browser_session(card).is_some_and(|session| {
+            let from = session.history_index;
+            let between = if to < from {
+                to + 1..from + 1
+            } else {
+                from..to
+            };
+            session.history == entries && between.contains(&current)
+        });
+        if !on_the_way && let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
+            browser.stepping = None;
+        }
+    }
+
+    /// The session browser pane `card` runs: its saved one, or the one that
+    /// stands in for it.
+    #[cfg(target_os = "linux")]
+    fn browser_session(&self, card: CardId) -> Option<&BrowserSession> {
+        self.browser_stand_in(card)
+            .or_else(|| match &self.card_state(card)?.kind {
+                CardKind::Browser(session) => Some(session),
+                _ => None,
+            })
     }
 
     /// Opens `url`, a browser pane's saved page, in the system browser.

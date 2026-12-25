@@ -1595,9 +1595,11 @@ mod action_tests {
         };
         let last = || spawns.spawns().last().unwrap().0.clone();
 
-        // A page before it, on another of the device's ports.
+        // Two pages before it, each on another of the device's ports.
         let taken_too = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let earlier = at(taken_too.local_addr().unwrap().port(), "a");
+        let taken_first = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let first = at(taken_first.local_addr().unwrap().port(), "first");
         let device = crate::device::selected().unwrap();
         let carried = |url: &Url| crate::device::loopback::carried(device, url);
 
@@ -1606,8 +1608,8 @@ mod action_tests {
             unreachable!()
         };
         saved.current_url = at(there, "b");
-        saved.history = vec![earlier.clone(), at(there, "b")];
-        saved.history_index = 1;
+        saved.history = vec![first.clone(), earlier.clone(), at(there, "b")];
+        saved.history_index = 2;
         let saved = saved.clone();
         app.remember_persons_browser(saved.id);
         // With no port to open here, its page can't start: the address would
@@ -1622,7 +1624,10 @@ mod action_tests {
         let here = last().url.port().unwrap();
         assert_ne!(here, there, "that port is this computer's own server");
         assert_eq!(last().url, at(here, "b"));
-        assert_eq!(last().history, [earlier.clone(), at(here, "b")]);
+        assert_eq!(
+            last().history,
+            [first.clone(), earlier.clone(), at(here, "b")]
+        );
         assert_eq!(session(&app, page), saved);
         assert_eq!(carried(&earlier), None, "one port is open");
 
@@ -1638,6 +1643,29 @@ mod action_tests {
         let back = carried(&earlier).expect("Back opens its page's port");
         assert_ne!(back.port(), earlier.port());
         assert_eq!(back.path(), "/a");
+
+        // Pressed again before the browser reports the first step, it opens
+        // the port of the page before that. The reports catch up one by one.
+        assert_eq!(carried(&first), None);
+        assert_eq!(session(&app, page).history_index, 2);
+        let _carrying_first = app.update(Message::BrowserBack(page));
+        let start = carried(&first).expect("the second Back opens its page's port");
+        assert_eq!(start.path(), "/first");
+        let stepping = |app: &Cagents| match app.cards.get(&page) {
+            Some(CardRuntime::Browser(browser)) => browser.stepping,
+            _ => panic!("the restored pane has no page"),
+        };
+        for (current, under_way) in [(1, Some(0)), (0, None)] {
+            drop(app.handle_browser_event(
+                page,
+                BrowserEvent::HistoryChanged {
+                    entries: vec![start.clone(), back.clone(), at(here, "b")],
+                    current,
+                },
+            ));
+            assert_eq!(session(&app, page).history_index, current);
+            assert_eq!(stepping(&app), under_way);
+        }
 
         // Where its page goes is saved as the device writes it too, while the
         // address bar shows where it is here.
@@ -1785,12 +1813,16 @@ mod action_tests {
         let any = Url::parse(&format!("http://0.0.0.0:{port}/app")).unwrap();
         let asked = Instant::now();
         let _carried_too = app.update(window(page, any.clone(), true, asked));
-        assert_eq!(last(), at(port), "nothing else took the port");
-        assert_eq!(sent(&app), [at(port)]);
+        // Free a moment ago, so most likely the port itself. Where another
+        // program took it since, one stands for it, and no window that names
+        // the port is there already.
+        let shown = last();
+        assert_eq!(sent(&app), [shown.clone()]);
         drop(app.update(window(page, any.clone(), true, asked)));
-        assert_eq!(sent(&app), [at(port)]);
+        assert_eq!(sent(&app), [shown.clone()]);
         drop(app.update(window(page, any, true, Instant::now())));
-        assert!(sent(&app).is_empty());
+        assert_eq!(last(), shown);
+        assert_eq!(sent(&app).is_empty(), shown == at(port));
 
         // The page's menu, here and in the system browser.
         drop(app.update(Message::OpenBrowserFromPage(at(there))));
