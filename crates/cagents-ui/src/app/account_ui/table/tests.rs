@@ -415,41 +415,83 @@ fn a_provider_warning_tones_only_the_window_it_leads_with() {
     // 80% of the week left is not running low because the session is.
     assert_eq!(account.usage_tone(week, 1_000), ChipTone::Current);
 
-    // Without a forecast, the session warns with its reset beside a glyph,
-    // which a screen reader hears in words; the week does nothing of the
-    // kind.
-    let session_meter = |window: &UsageWindow, narrow: bool| {
+    // Without a forecast, a non-lead shorter limit does not get a "Running
+    // low" badge or accessible label even at 5% left; it only colours its own
+    // countdown words. A leading window (such as the week when low, or a
+    // session-only account) carries "Running low" and its reset beside a glyph.
+    let window_meter = |acc: &AccountState, window: &UsageWindow, narrow: bool| {
         meter(
             Ok(window),
             None,
             None,
             1_000,
             AccountUsageDisplay::Left,
-            Some(&account),
+            Some(acc),
             false,
             narrow,
         )
     };
-    let label = |window| {
-        accessible(session_meter(window, false), iced::Size::new(240.0, 60.0))
-            .into_iter()
-            .map(|(label, _, _)| label)
-            .collect::<Vec<_>>()
-            .join("\n")
+    let label = |acc: &AccountState, window| {
+        accessible(
+            window_meter(acc, window, false),
+            iced::Size::new(240.0, 60.0),
+        )
+        .into_iter()
+        .map(|(label, _, _)| label)
+        .collect::<Vec<_>>()
+        .join("\n")
     };
-    assert!(label(session).contains("Running low"), "{}", label(session));
-    assert!(!label(week).contains("Running low"), "{}", label(week));
-    let countdown = reset_countdown(session, 1_000).unwrap();
+    assert!(
+        !label(&account, session).contains("Running low"),
+        "{}",
+        label(&account, session)
+    );
+    assert!(
+        !label(&account, week).contains("Running low"),
+        "{}",
+        label(&account, week)
+    );
+    let session_countdown = reset_countdown(session, 1_000).unwrap();
+    let texts = rendered_texts(window_meter(&account, session, false), METER_WIDTH);
+    assert!(texts.contains(&session_countdown), "{texts:?}");
+    assert!(
+        !texts.iter().any(|text| text.starts_with("resets ")),
+        "shorter limit does not show a Running low warning badge: {texts:?}"
+    );
+
+    // When the leading window itself (here, the week) is low, it warns with
+    // its reset beside a glyph, which a screen reader hears as "Running low".
+    let mut low_week = account_with(Provider::Codex, 11, Some((0.2, resets_at)));
+    {
+        let snapshot = low_week.usage_for_test().snapshot.as_mut().unwrap();
+        snapshot.status = UsageStatus::Warning;
+        snapshot.windows.push(UsageWindow {
+            key: "week".into(),
+            kind: account::WindowKind::Weekly,
+            label: "Week".into(),
+            used: 0.95,
+            resets_at: Some(resets_at + 86_400),
+            span_secs: None,
+            binding: false,
+        });
+    }
+    let lead_week = &figures(&low_week).unwrap().windows[1];
+    assert!(
+        label(&low_week, lead_week).contains("Running low"),
+        "{}",
+        label(&low_week, lead_week)
+    );
+    let countdown = reset_countdown(lead_week, 1_000).unwrap();
     let unscheduled = UsageWindow {
         resets_at: None,
-        ..session.clone()
+        ..lead_week.clone()
     };
     let passed = UsageWindow {
         resets_at: Some(0),
-        ..session.clone()
+        ..lead_week.clone()
     };
     for narrow in [false, true] {
-        let texts = rendered_texts(session_meter(session, narrow), METER_WIDTH);
+        let texts = rendered_texts(window_meter(&low_week, lead_week, narrow), METER_WIDTH);
         let warns = if narrow {
             countdown.clone()
         } else {
@@ -461,10 +503,10 @@ fn a_provider_warning_tones_only_the_window_it_leads_with() {
             "{narrow}: {texts:?}"
         );
         // A reading may still carry a reset that has passed.
-        let texts = rendered_texts(session_meter(&passed, narrow), METER_WIDTH);
+        let texts = rendered_texts(window_meter(&low_week, &passed, narrow), METER_WIDTH);
         assert!(texts.contains(&"reset".to_owned()), "{narrow}: {texts:?}");
         // With no reset to give, the word stands in for it.
-        let texts = rendered_texts(session_meter(&unscheduled, narrow), METER_WIDTH);
+        let texts = rendered_texts(window_meter(&low_week, &unscheduled, narrow), METER_WIDTH);
         assert!(texts.contains(&"low".to_owned()), "{narrow}: {texts:?}");
     }
 
@@ -718,7 +760,7 @@ fn rows_sort_by_headroom_reset_or_name_with_unknowns_last() {
 }
 
 #[test]
-fn session_out_account_keeps_its_week_bar_and_sorts_behind_usable_accounts() {
+fn session_out_account_keeps_its_week_bar_and_stays_in_week_order() {
     let mut usable = account_with(Provider::Claude, 1, Some((0.2, 500)));
     usable
         .usage_for_test()
@@ -753,15 +795,34 @@ fn session_out_account_keeps_its_week_bar_and_sorts_behind_usable_accounts() {
         now_ms: 1_000,
         ..State::default()
     };
-    // Usable account (48% week) sorts ahead of session-blocked account (62% week).
+    // The shorter limit never moves an account: 62% week stays ahead of 48%
+    // week even while its session is out.
     let sorted: Vec<u128> = rows(&state, Provider::Claude, Sort::Headroom)
         .iter()
         .map(|row| row.account.registry_key().unwrap().as_u128())
         .collect();
-    assert_eq!(sorted, [1, 2]);
+    assert_eq!(sorted, [2, 1]);
     // Session-out account with 62% week left keeps its meter bars rather than
     // collapsing into a single "Out of usage" problem banner.
     assert!(problem(&state, &state.accounts[0], state.now_ms).is_none());
+    // Its session meter says "out · …" without a "Running low" badge or label.
+    let session_win = &figures(&state.accounts[0]).unwrap().windows[0];
+    let session_el = meter(
+        Ok(session_win),
+        None,
+        None,
+        state.now_ms,
+        AccountUsageDisplay::Left,
+        Some(&state.accounts[0]),
+        false,
+        false,
+    );
+    let labels = accessible(session_el, iced::Size::new(240.0, 60.0))
+        .into_iter()
+        .map(|(label, _, _)| label)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!labels.contains("Running low"), "{labels}");
 }
 
 #[test]

@@ -143,8 +143,10 @@ fn one_line<'a>(
     design::caption(text).wrapping(cosmic::iced::widget::text::Wrapping::None)
 }
 
-/// How soon an account that warns stops work: one that is out before one
-/// that is running low, and of those, the one with the least left.
+/// Whether `account` belongs in "Running low" (its main week runs low or is
+/// spent, its provider refuses work beyond what the meters explain, or it
+/// needs signing in) and its sort key within that group. The shorter limit
+/// never moves an account or puts it in "Running low".
 fn account_attention(account: &AccountState, now: Millis) -> (bool, bool, (u8, f32)) {
     let Some(snapshot) = &account.usage().snapshot else {
         return (false, false, (3, 0.0));
@@ -169,33 +171,16 @@ fn account_attention(account: &AccountState, now: Millis) -> (bool, bool, (u8, f
             .lead
             .map_or(ChipTone::Stale, |window| account.usage_tone(window, now))
     };
-    let shorter_stale = summary
-        .shorter
-        .is_some_and(|(window, _)| window_is_stale(snapshot, window, now));
-    let shorter_out =
-        !shorter_stale && matches!(summary.shorter, Some((_, account::ShorterState::Out)));
-    let shorter_warns = !shorter_stale && summary.shorter_warns();
-    let warns = lead_tone.warns() || shorter_warns;
-    let exhausted = lead_tone == ChipTone::Exhausted || shorter_out;
+    let warns = lead_tone.warns();
+    let exhausted = lead_tone == ChipTone::Exhausted;
     let lead_used = summary.lead.map_or(1.0, |window| window.used);
-    let used = match summary.shorter.filter(|_| shorter_warns) {
-        Some((shorter, _)) => lead_used.max(shorter.used),
-        None => lead_used,
-    };
     let lead_group = match lead_tone {
         ChipTone::Attention => 0,
         ChipTone::Exhausted => 1,
         ChipTone::Low => 2,
         ChipTone::Current | ChipTone::Stale => 3,
     };
-    let shorter_group = if shorter_out {
-        1
-    } else if shorter_warns {
-        2
-    } else {
-        3
-    };
-    (warns, exhausted, (lead_group.min(shorter_group), -used))
+    (warns, exhausted, (lead_group, -lead_used))
 }
 
 impl Cagents {
@@ -401,15 +386,14 @@ impl Cagents {
         named
     }
 
-    /// Whether `account` belongs in "Running low": its main week is low, its
-    /// shorter limit is next to its end (or used up), or it needs sign-in.
-    /// Never because a special allowance ran out.
+    /// Whether `account` belongs in "Running low": its main week is low or
+    /// spent, its provider refuses work beyond its meters, or it needs sign-in.
+    /// Never because a shorter limit or special allowance ran out.
     fn account_warns(&self, account: &AccountState, now: Millis) -> bool {
         account_attention(account, now).0
     }
 
-    /// Whether `account` has stopped work right now (its main week is
-    /// exhausted/limited or its shorter limit is used up).
+    /// Whether `account`'s main week is spent (or limited beyond its meters).
     fn account_exhausted(&self, account: &AccountState, now: Millis) -> bool {
         account_attention(account, now).1
     }

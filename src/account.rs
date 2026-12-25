@@ -386,6 +386,11 @@ pub struct UsageSummary<'a> {
     pub waiting: Option<&'a UsageWindow>,
     pub refilled: bool,
     pub limited_beyond: bool,
+    /// Whether the account belongs in "Running low" / needs attention: its
+    /// main leading window is past [`WARNING_FRACTION`], the provider refuses
+    /// work beyond what the meters explain, the provider warns without any
+    /// window explaining it, or it needs signing in. Never because a shorter
+    /// limit or special allowance ran out.
     pub needs_attention: bool,
 }
 
@@ -2166,12 +2171,8 @@ fn summarize<'a>(
     let any_window_warns = windows
         .clone()
         .any(|(w, reset)| !reset && w.used > WARNING_FRACTION);
-    let needs_attention = current_standing == UsageStatus::Limited
+    let needs_attention = limited_beyond
         || lead.is_some_and(|w| w.used > WARNING_FRACTION)
-        || matches!(
-            shorter,
-            Some((_, ShorterState::Critical | ShorterState::Out))
-        )
         || (current_standing == UsageStatus::Warning && !any_window_warns);
     UsageSummary {
         standing: current_standing,
@@ -2825,14 +2826,22 @@ mod tests {
                 600_000,
             ),
         ]);
-        // Main week leads even when 3p is 0% left and Gemini 5-hour is 6% left.
-        let lead = usage.lead_window(0).unwrap();
+        // Main week leads even when 3p is 0% left and Gemini 5-hour is 6% left,
+        // and neither a spent special pool nor a critical shorter limit puts
+        // an account with a healthy week in "Running low" / needs_attention.
+        let summary = usage.summary(0);
+        let lead = summary.lead.unwrap();
         assert_eq!(lead.key, "agy:Gemini Models:gemini-weekly");
         assert_eq!(summary_label(lead), "Weekly");
         assert!(!is_special_allowance(lead));
+        assert!(!summary.needs_attention);
         let shorter = usage.shorter_window(lead, 0).unwrap();
         assert_eq!(shorter.key, "agy:Gemini Models:gemini-5h");
         assert_eq!(summary_label(shorter), "5-hour");
+        // Once the main week itself runs low, needs_attention turns on.
+        let mut low_week = usage.clone();
+        low_week.windows[1].used = 0.85;
+        assert!(low_week.summary(0).needs_attention);
 
         // A chat on a Claude/GPT model through Antigravity leads with 3p's week.
         let special = usage
@@ -2914,6 +2923,7 @@ mod tests {
             "session"
         );
         assert!(!claude.limited_beyond(claude.lead_window(0), 0));
+        assert!(!claude.summary(0).needs_attention);
     }
 
     #[test]

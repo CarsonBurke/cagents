@@ -3115,15 +3115,23 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
             on_claude.contains("Account agy/system: 0% of Claude and GPT models · Weekly left"),
             "{on_claude}"
         );
-        // Once Gemini's 5-hour window is nearly gone, the Gemini agent shows
-        // Gemini's week followed by the 5-hour warning.
+        // Gemini's 5-hour window running low does not trigger an account
+        // warning while Gemini's week still has 31% left.
         agy.account.as_mut().unwrap().remaining[0].window.used = 0.94;
         agy.account.as_mut().unwrap().remaining[0].remaining_fraction = 0.06;
-        let low_5h = with_standing(status.into(), Some(&agy), Some("gemini-3.8-flash"), 0);
+        assert_eq!(
+            with_standing(status.into(), Some(&agy), Some("gemini-3.8-flash"), 0),
+            status
+        );
+        // Once Gemini's week itself runs low, the Gemini agent reports the
+        // week followed by the 5-hour warning.
+        agy.account.as_mut().unwrap().remaining[1].window.used = 0.85;
+        agy.account.as_mut().unwrap().remaining[1].remaining_fraction = 0.15;
+        let low_week = with_standing(status.into(), Some(&agy), Some("gemini-3.8-flash"), 0);
         assert!(
-            low_5h.contains("Account agy/system: 31% of Weekly left")
-                && low_5h.contains("; 5-hour: 6% left"),
-            "{low_5h}"
+            low_week.contains("Account agy/system: 15% of Weekly left")
+                && low_week.contains("; 5-hour: 6% left"),
+            "{low_week}"
         );
     }
 
