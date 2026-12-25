@@ -2230,3 +2230,136 @@ fn undoing_a_finished_discard_leaves_a_file_that_was_shortened_since() {
     );
     assert_eq!(fs::read(worktree.join("modified")).unwrap(), b"commit");
 }
+
+/// A discard of `modified` alone that Git was stopped in the middle of.
+fn stopped_mid_file(worktree: &Path) -> String {
+    let mut request = mixed_changes(worktree);
+    request.untracked.clear();
+    request.tracked.truncate(1);
+    let service = RepositoryService::new("git", Arc::new(StopsMidFile(worktree.to_path_buf())));
+    let discarded = Index::new(&service)
+        .discard_undoably(&request, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(fs::read(worktree.join("modified")).unwrap(), b"commit");
+    discarded.recovery.unwrap()
+}
+
+/// Where the discard `id` keeps its copies.
+fn batch_directory(worktree: &Path, id: &str) -> PathBuf {
+    let checkout = DiscardCheckout::open(worktree, None).unwrap();
+    Store::existing(checkout.root(), checkout.admin())
+        .unwrap()
+        .iter()
+        .find_map(|store| store.for_restore(checkout.root(), id).unwrap())
+        .map(|(batch, _)| batch.path().to_path_buf())
+        .unwrap()
+}
+
+/// Undoes the discard `id`, which leaves the file at `modified` alone.
+fn refuses_to_replace_modified(worktree: &Path, id: &str) {
+    let service = service();
+    let restored = Index::new(&service)
+        .restore_discarded(worktree, None, id, &CancellationToken::new())
+        .unwrap();
+    assert!(
+        matches!(&restored.outcome, MutationOutcome::NotApplied { failure }
+            if failure.to_string().contains("changed after it was discarded")),
+        "{restored:?}"
+    );
+    assert_eq!(restored.recovery.as_deref(), Some(id));
+}
+
+/// It could have finished, and someone have shortened the file since.
+#[test]
+fn a_discard_saved_by_an_earlier_version_never_passes_for_one_cut_short() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let recovery = stopped_mid_file(&worktree);
+    fs::remove_file(batch_directory(&worktree, &recovery).join("unfinished")).unwrap();
+
+    refuses_to_replace_modified(&worktree, &recovery);
+    assert_eq!(fs::read(worktree.join("modified")).unwrap(), b"commit");
+}
+
+#[test]
+fn a_cut_off_file_someone_made_executable_stays() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let recovery = stopped_mid_file(&worktree);
+    let modified = worktree.join("modified");
+    let executable = (fs::metadata(&modified).unwrap().mode() & 0o777) ^ 0o100;
+    fs::set_permissions(&modified, fs::Permissions::from_mode(executable)).unwrap();
+
+    refuses_to_replace_modified(&worktree, &recovery);
+    assert_eq!(fs::read(&modified).unwrap(), b"commit");
+    assert_eq!(fs::metadata(&modified).unwrap().mode() & 0o777, executable);
+}
+
+/// Not even one that leads to a file with the same beginning.
+#[test]
+fn a_symlink_in_place_of_a_cut_off_file_stays() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let recovery = stopped_mid_file(&worktree);
+    let modified = worktree.join("modified");
+    fs::rename(&modified, worktree.join("beside")).unwrap();
+    std::os::unix::fs::symlink("beside", &modified).unwrap();
+
+    refuses_to_replace_modified(&worktree, &recovery);
+    assert_eq!(fs::read_link(&modified).unwrap(), Path::new("beside"));
+    assert_eq!(fs::read(worktree.join("beside")).unwrap(), b"commit");
+}
+
+/// Runs Git for real, and cancels once it has written the whole files that a
+/// cut off one is compared with.
+struct CancelsOnceCompared;
+
+impl ProcessExecutor for CancelsOnceCompared {
+    fn execute(
+        &self,
+        command: &CommandSpec,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, ProcessFailure> {
+        let output = cagents::process::SystemProcessExecutor.execute(command, cancellation)?;
+        if command
+            .arguments
+            .iter()
+            .any(|given| given == "checkout-index")
+        {
+            cancellation.cancel();
+        }
+        Ok(output)
+    }
+}
+
+/// The background service can stop after the saved copy is back and before
+/// the beginning that Git left has gone from beside the copies.
+#[test]
+fn an_undo_that_stopped_before_dropping_a_cut_off_file_can_be_cleared() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let recovery = stopped_mid_file(&worktree);
+    let modified = worktree.join("modified");
+    let batch = batch_directory(&worktree, &recovery);
+    let hurried = RepositoryService::new("git", Arc::new(CancelsOnceCompared));
+    let restored = Index::new(&hurried)
+        .restore_discarded(&worktree, None, &recovery, &CancellationToken::new())
+        .unwrap();
+    assert!(
+        matches!(&restored.outcome, MutationOutcome::NotApplied { failure }
+            if failure.to_string().contains("cancelled")),
+        "{restored:?}"
+    );
+    assert_eq!(fs::read(&modified).unwrap(), b"commit");
+    fs::rename(&modified, batch.join("replaced-0")).unwrap();
+    fs::rename(batch.join("0"), &modified).unwrap();
+
+    let service = service();
+    let index = Index::new(&service);
+    let restored = index
+        .restore_discarded(&worktree, None, &recovery, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(restored.recovery, None, "{restored:?}");
+    assert!(!batch.exists(), "{restored:?}");
+    assert_eq!(fs::read(&modified).unwrap(), b"an hour of work\n");
+}

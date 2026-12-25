@@ -29,9 +29,9 @@ const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MANIFEST: &str = "original-paths";
 const PENDING: &str = "pending";
 const LEFT: &str = "left-by-git";
-/// Says that Git wrote every tracked file to its end. Without it, Git may have
-/// been stopped in the middle of one.
-const FINISHED: &str = "finished";
+/// Says that Git may have been stopped in the middle of a tracked file. It is
+/// there from before Git starts until Git says that it wrote every one.
+const UNFINISHED: &str = "unfinished";
 /// Prefixes a checkout of what Git is about to write, only ever read back.
 const EXPORT: &str = "export-";
 /// Prefixes the file an undo took away from a slot's path to make room.
@@ -549,25 +549,21 @@ impl Batch {
     /// Records what Git will write at each saved tracked path, by position,
     /// before it does. Undo replaces exactly that, so it needs no word from a
     /// discard that was interrupted, and takes nobody else's write for Git's.
+    /// From here on the discard counts as unfinished: see [`git_stopped`].
     pub(super) fn expect(&self, written: &[(usize, String)]) -> io::Result<()> {
         self.flush(written.iter().map(|(position, _)| *position))?;
-        let receipt = written
-            .iter()
-            .map(|(position, written)| format!("{position} {written}\n"))
-            .collect::<String>();
-        let (mut file, temporary) =
-            fs_safety::create_temporary_in(&self.directory, 0o600).map_err(io::Error::other)?;
-        file.write_all(receipt.as_bytes())?;
-        file.sync_all()?;
-        fs_safety::rename_within(&self.directory, &temporary, OsStr::new(LEFT))
+        fs_safety::open_or_create_within(&self.directory, OsStr::new(UNFINISHED), 0o600)
             .map_err(io::Error::other)?;
-        fs_safety::sync_directory(&self.directory)
+        // Makes the entry above durable too.
+        record_left(&self.directory, written)
     }
 
-    /// Records that Git said it wrote every file. Losing this only makes undo
-    /// look closer at a file that changed since.
+    /// Records that Git wrote every file, or never began. Losing this only
+    /// makes undo look closer at a file that changed since.
     pub(super) fn git_finished(&self) {
-        let _ = fs_safety::open_or_create_within(&self.directory, OsStr::new(FINISHED), 0o600);
+        let _ = fs_safety::unlink_within(&self.directory, OsStr::new(UNFINISHED))
+            .map_err(io::Error::other)
+            .and_then(|()| fs_safety::sync_directory(&self.directory));
     }
 
     /// Makes the copies [`Self::save`] took durable, before Git replaces the
@@ -1217,9 +1213,28 @@ fn retained_paths(batch: &Root, checkout: &Root) -> io::Result<Option<Vec<(OsStr
     Ok(Some(paths))
 }
 
-/// Whether Git wrote every tracked file of the batch to its end.
-pub(super) fn git_finished(batch: &Root) -> bool {
-    fs_safety::metadata_beneath(batch, Path::new(FINISHED)).is_ok()
+/// Whether Git may have been stopped in the middle of a tracked file of the
+/// batch. An earlier version's batch doesn't say, and so doesn't count.
+pub(super) fn git_stopped(batch: &Root) -> bool {
+    fs_safety::metadata_beneath(batch, Path::new(UNFINISHED)).is_ok()
+}
+
+/// Durably records what Git leaves at each tracked path, by slot, in place of
+/// any earlier record.
+pub(super) fn record_left<'a, S: std::fmt::Display + 'a>(
+    batch: &Root,
+    left: impl IntoIterator<Item = &'a (S, String)>,
+) -> io::Result<()> {
+    let receipt = left
+        .into_iter()
+        .map(|(slot, left)| format!("{slot} {left}\n"))
+        .collect::<String>();
+    let (mut file, temporary) =
+        fs_safety::create_temporary_in(batch, 0o600).map_err(io::Error::other)?;
+    file.write_all(receipt.as_bytes())?;
+    file.sync_all()?;
+    fs_safety::rename_within(batch, &temporary, OsStr::new(LEFT)).map_err(io::Error::other)?;
+    fs_safety::sync_directory(batch)
 }
 
 /// What Git wrote at each tracked path of the batch, by slot. A path without

@@ -835,9 +835,14 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                         }
                         outcome => Some(outcome),
                     },
-                    Err(reason) => Some(MutationOutcome::NotApplied {
-                        failure: MutationFailure::Rejected { reason },
-                    }),
+                    Err(reason) => {
+                        if let Some((_, batch)) = &recovery {
+                            batch.git_finished();
+                        }
+                        Some(MutationOutcome::NotApplied {
+                            failure: MutationFailure::Rejected { reason },
+                        })
+                    }
                 }
             };
             if let Some((_, batch)) = &mut recovery
@@ -1155,7 +1160,7 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
         Ok(export)
     }
 
-    /// The paths Git was stopped in the middle of writing, among those an undo
+    /// The slots Git was stopped in the middle of writing, among those an undo
     /// `refused`, each with the [`discard_recovery::fingerprint`] of what it
     /// got to. All of that is in the index as well, so replacing it loses
     /// nothing.
@@ -1166,12 +1171,12 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
         refused: &[RefusedUndo],
         left: &HashMap<OsString, String>,
         cancellation: &CancellationToken,
-    ) -> Result<HashMap<RepoPath, String>, String> {
+    ) -> Result<HashMap<OsString, String>, String> {
         let suspects = refused
             .iter()
-            .filter_map(|refused| Some((&refused.path, left.get(&refused.slot)?)))
-            .filter(|(path, _)| {
-                fs_safety::metadata_beneath(checkout.root(), path.as_path())
+            .filter_map(|refused| Some((refused, left.get(&refused.slot)?)))
+            .filter(|(refused, _)| {
+                fs_safety::metadata_beneath(checkout.root(), refused.path.as_path())
                     .is_ok_and(|there| there.is_file())
             })
             .collect::<Vec<_>>();
@@ -1181,7 +1186,7 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
         self.may_go_on("restore", "looking for a cut off file", cancellation)?;
         let paths = suspects
             .iter()
-            .map(|(path, _)| (*path).clone())
+            .map(|(refused, _)| refused.path.clone())
             .collect::<Vec<_>>();
         let selection = paths
             .iter()
@@ -1200,14 +1205,14 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
         let written = Root::open_local(export.path()).map_err(|error| error.to_string())?;
         Ok(suspects
             .into_iter()
-            .filter(|(path, left)| {
+            .filter(|(refused, left)| {
                 // The index may hold something else by now.
-                discard_recovery::fingerprint(&written, path.as_path())
+                discard_recovery::fingerprint(&written, refused.path.as_path())
                     .is_ok_and(|whole| whole == **left)
             })
-            .filter_map(|(path, _)| {
+            .filter_map(|(RefusedUndo { slot, path, .. }, _)| {
                 let there = discard_recovery::beginning(&written, checkout.root(), path);
-                Some((path.clone(), there.ok()??))
+                Some((slot.clone(), there.ok()??))
             })
             .collect())
     }
@@ -1275,7 +1280,7 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                 },
             }));
         };
-        let left = discard_recovery::left_by_git(&batch).map_err(io_error)?;
+        let mut left = discard_recovery::left_by_git(&batch).map_err(io_error)?;
         let mut put_back = |slot: &OsStr, path: &RepoPath, left: Option<&str>| {
             self.may_go_on("restore", "moving the file", cancellation)
                 .and_then(|()| {
@@ -1297,16 +1302,29 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                 Err(reason) => refused.push(RefusedUndo { slot, path, reason }),
             }
         }
-        let cut_off = if discard_recovery::git_finished(&batch) {
-            HashMap::new()
-        } else {
+        let mut cut_off = if discard_recovery::git_stopped(&batch) {
             // Without an answer from Git, each keeps the reason it has.
             self.cut_off(&checkout, &store, &refused, &left, cancellation)
                 .unwrap_or_default()
+        } else {
+            HashMap::new()
         };
+        if !cut_off.is_empty() {
+            // An undo that is interrupted while it holds such a file aside has
+            // to be known for one that took Git's, or the file would pass for
+            // someone's and keep these copies from ever being cleared.
+            left.extend(cut_off.clone());
+            let record = left
+                .iter()
+                .map(|(slot, left)| (slot.display(), left.clone()))
+                .collect::<Vec<_>>();
+            if discard_recovery::record_left(&batch, &record).is_err() {
+                cut_off.clear();
+            }
+        }
         let mut failures = Vec::new();
         for RefusedUndo { slot, path, reason } in refused {
-            let outcome = match cut_off.get(&path) {
+            let outcome = match cut_off.get(&slot) {
                 Some(there) => put_back(&slot, &path, Some(there)),
                 None => Err(reason),
             };
