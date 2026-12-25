@@ -205,8 +205,8 @@ fn configured_ports(config: &Path) -> Vec<u16> {
 }
 
 /// The values of `wanted` in `config`, with the files it includes read
-/// where they are included, up to the first `Match`: after it, settings
-/// apply only to some connections.
+/// where they are included. Each file is read up to its first `Match`:
+/// after it, that file's settings apply only to some connections.
 fn sshd_settings(config: &Path, wanted: &str) -> Vec<String> {
     let mut values = Vec::new();
     let mut files = 0;
@@ -214,21 +214,16 @@ fn sshd_settings(config: &Path, wanted: &str) -> Vec<String> {
     values
 }
 
-/// Adds `file`'s values of `wanted` to `values`; false once a `Match` ends
-/// the settings that apply to every connection.
-fn read_sshd_settings(
-    file: &Path,
-    wanted: &str,
-    values: &mut Vec<String>,
-    files: &mut usize,
-) -> bool {
+/// Adds `file`'s values of `wanted` to `values`, up to its first `Match`. As
+/// for sshd, a `Match` in an included file ends with that file.
+fn read_sshd_settings(file: &Path, wanted: &str, values: &mut Vec<String>, files: &mut usize) {
     // sshd refuses deeper nesting; this bounds a loop of includes.
     *files += 1;
     if *files > 64 {
-        return true;
+        return;
     }
     let Ok(text) = fs::read_to_string(file) else {
-        return true;
+        return;
     };
     for line in text.lines() {
         let mut words = line.split_whitespace();
@@ -236,7 +231,7 @@ fn read_sshd_settings(
             continue;
         };
         if keyword.eq_ignore_ascii_case("Match") {
-            return false;
+            return;
         }
         if keyword.eq_ignore_ascii_case(wanted) {
             values.extend(words.next().map(str::to_owned));
@@ -254,14 +249,11 @@ fn read_sshd_settings(
                     .collect();
                 matched.sort();
                 for included in matched {
-                    if !read_sshd_settings(&included, wanted, values, files) {
-                        return false;
-                    }
+                    read_sshd_settings(&included, wanted, values, files);
                 }
             }
         }
     }
-    true
 }
 
 /// TCP ports something listens on, from `/proc/net/tcp` and `tcp6`.
@@ -575,6 +567,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let included = root.path().join("conf.d");
         fs::create_dir(&included).unwrap();
+        // A `Match` ends with its file, for the next one and for the rest of
+        // the file that includes them.
+        fs::write(
+            included.join("05-match.conf"),
+            "Match User nobody\nPort 4444\n",
+        )
+        .unwrap();
         fs::write(included.join("10-port.conf"), "Port 2222\n").unwrap();
         let config = root.path().join("sshd_config");
         fs::write(
