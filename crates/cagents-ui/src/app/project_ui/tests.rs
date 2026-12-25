@@ -5553,12 +5553,9 @@ fn selected_worktrees_go_only_on_their_reviews() {
     consented(&app);
 }
 
-#[test]
-fn dismissed_worktrees_go_only_on_their_reviews() {
+fn candidates_in(worktrees: &[SidebarWorktree; 2]) -> [crate::candidates::Candidate; 2] {
     use crate::candidates::{Candidate, CandidateId, State};
-    use candidates_selection_ui::Action as Group;
-    let (mut app, _directory, _, worktrees) = two_worktrees();
-    let candidates = worktrees.each_ref().map(|worktree| Candidate {
+    worktrees.each_ref().map(|worktree| Candidate {
         id: CandidateId::new_v4(),
         title: "Fix".into(),
         description: String::new(),
@@ -5574,7 +5571,76 @@ fn dismissed_worktrees_go_only_on_their_reviews() {
         last_viewed_ms: None,
         worktree_gone: false,
         session_ended: false,
-    });
+    })
+}
+
+/// A deletion's check, as the runtime runs it.
+type RunningCheck =
+    iced::futures::stream::BoxStream<'static, iced::runtime::Action<cosmic::Action<Message>>>;
+
+fn running(check: Task<Message>) -> RunningCheck {
+    iced::runtime::task::into_stream(check).expect("a check starts")
+}
+
+/// Whether `check`, which has no turn, still runs once it has nothing more
+/// to say.
+async fn still_runs(check: &mut RunningCheck) -> bool {
+    use cosmic::iced::futures::StreamExt;
+    loop {
+        match tokio::time::timeout(Duration::from_millis(100), check.next()).await {
+            Ok(Some(iced::runtime::Action::Output(cosmic::Action::App(Message::ProjectUi(
+                Action::DeletionChecked { .. },
+            ))))) => panic!("a check without a turn answered"),
+            Ok(Some(_)) => {}
+            Ok(None) => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
+/// A check runs for as long as the question that asked is open. Closing the
+/// question ends it, also while it still waits for its turn, and so does
+/// asking again.
+#[tokio::test]
+async fn a_check_ends_with_its_question() {
+    use candidates_selection_ui::Action as Dismissal;
+    // No check gets a turn, so none ends by itself or asks a daemon.
+    let _turns = worktree_deletion::every_review_turn().await;
+    let (mut app, _directory, project, worktrees) = two_worktrees();
+    let mut first = running(app.handle_project_action(Action::Command {
+        project_id: project,
+        worktree_id: Some(worktrees[0].id),
+        command: ProjectCommand::Delete,
+    }));
+    assert!(still_runs(&mut first).await);
+    let mut again = running(app.handle_project_action(Action::CheckDeletionAgain));
+    assert!(!still_runs(&mut first).await);
+    assert!(still_runs(&mut again).await);
+    drop(app.handle_project_action(Action::Dismiss));
+    assert!(!still_runs(&mut again).await);
+
+    drop(app.ask_candidates_dismissal(candidates_in(&worktrees).into()));
+    let mut dismissal = running(app.update_candidates_selection(Dismissal::DeleteWorktrees(true)));
+    assert!(still_runs(&mut dismissal).await);
+    drop(app.update_candidates_selection(Dismissal::Dismiss));
+    assert!(!still_runs(&mut dismissal).await);
+}
+
+#[tokio::test]
+async fn a_groups_checks_end_with_its_question() {
+    let _turns = worktree_deletion::every_review_turn().await;
+    let (mut app, _directory) = sidebar_selection_ui::tests::select_worktrees();
+    let mut group = running(app.begin_sidebar_group_delete());
+    assert!(still_runs(&mut group).await);
+    drop(app.update_sidebar_selection(sidebar_selection_ui::Action::Dismiss));
+    assert!(!still_runs(&mut group).await);
+}
+
+#[test]
+fn dismissed_worktrees_go_only_on_their_reviews() {
+    use candidates_selection_ui::Action as Group;
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    let candidates = candidates_in(&worktrees);
     let ids = candidates.each_ref().map(|candidate| candidate.id);
     drop(app.ask_candidates_dismissal(candidates.into()));
     drop(app.update_candidates_selection(Group::DeleteWorktrees(true)));
