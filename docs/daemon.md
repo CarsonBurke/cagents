@@ -607,6 +607,12 @@ refuses to start. That includes a reboot during an update when nothing recorded
 the computer: before a version that records it had claimed the data, or after an
 unreadable claim was moved aside.
 
+Cleanup reads the archives too, for the sessions they name. One that this
+version can't decode is skipped with a warning, once per daemon. While it is
+there, cleanup removes no ended conversation's receipts or ownership records,
+as it may name any of them. An archive that can't be listed or read stops that
+pass, which tries again later.
+
 The daemon also stops itself rather than stay wedged. Everything it hosts
 serializes on one internal lock; if a single hold keeps another thread waiting
 for two minutes, the daemon aborts immediately, leaving

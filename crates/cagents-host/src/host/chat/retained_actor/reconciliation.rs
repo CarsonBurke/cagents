@@ -403,7 +403,15 @@ pub(in crate::host) fn collect_ended_actors(
     }
     let sequence = model.saved_session_inventory_sequence()?;
     let mut saved = model.retained_session_inventory()?;
-    crate::host::notifications::orphaned::include_update_records(&evidence, &mut saved)?;
+    if !crate::host::notifications::orphaned::include_update_records(&evidence, &mut saved)? {
+        // An archive that can't be decoded may name any of these, and what
+        // goes with one can be the last record of its conversation's ID or of
+        // input it never sent.
+        pass.referenced = ended.iter().map(|actor| actor.actor).collect();
+        pass.unreferenced.clear();
+        pass.read_at = Some(Instant::now());
+        return Ok(0);
+    }
     pass.referenced = ended
         .iter()
         .filter(|actor| saved.contains(&actor.allocation))
