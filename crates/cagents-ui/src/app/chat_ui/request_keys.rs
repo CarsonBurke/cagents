@@ -1025,6 +1025,52 @@ mod tests {
         assert_eq!(chat.runtime().snapshot.requests.len(), 1);
     }
 
+    /// The box is drawn again after each key, from what the answer became.
+    #[test]
+    fn an_answer_typed_past_an_option_keeps_every_letter() {
+        for multiple in [false, true] {
+            let mut asked = question("one");
+            asked.fields[0].choices[0].id = "No".into();
+            asked.fields[0].choices[1].id = "Not".into();
+            asked.fields[0].multiple = multiple;
+            let mut second = asked.fields[0].clone();
+            second.id = "second".into();
+            asked.fields.push(second);
+            let mut chat = Chat::asked(std::slice::from_ref(&asked));
+            let sent = |chat: &Chat| -> Vec<Vec<String>> {
+                chat.runtime()
+                    .answers_with(&asked, "allow")
+                    .into_iter()
+                    .map(|answer| answer.values)
+                    .collect()
+            };
+
+            let first = view::question_text_id(chat.target, &asked, 0);
+            let typed = ["N", "o", "t", " ", "y", "e", "t"].map(|key| keys([letter(key)]));
+            chat.plays(focus(first), typed);
+            assert_eq!(
+                sent(&chat),
+                [vec!["Not yet"], vec![]],
+                "several: {multiple}"
+            );
+            let erase = keys([key(Named::Backspace, Code::Backspace, false)]);
+            chat.plays(Task::none(), vec![erase; 5]);
+            assert_eq!(sent(&chat), [vec!["No"], vec![]], "several: {multiple}");
+            chat.plays(Task::none(), [keys([letter("w")])]);
+
+            let second = view::question_text_id(chat.target, &asked, 1);
+            chat.plays(focus(second), ["N", "o"].map(|key| keys([letter(key)])));
+            assert_eq!(sent(&chat), [["Now"], ["No"]], "several: {multiple}");
+            let runtime = chat.runtime();
+            assert!(
+                runtime
+                    .answers
+                    .values()
+                    .all(|value| value.chosen.is_empty())
+            );
+        }
+    }
+
     /// An agent writes a question's answers, and may write one twice or leave
     /// it empty. Each is still a control of its own.
     #[test]

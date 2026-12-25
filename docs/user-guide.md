@@ -680,8 +680,10 @@ isn't met, or a repository your account can't merge in holds it back, and the
 question says what to do. Rules an administrator could pass over are left to
 GitHub.
 
-Only you can merge this way. cagents never merges by itself, and it refuses
-agents, whatever their permissions, on this computer and on linked ones.
+Only you can merge this way: cagents refuses agents, whatever their permissions,
+on this computer and on linked ones. That covers merging from cagents only. An
+agent that may run `gh` can still merge with it, as one can for work you marked
+[**Steward and merge**](#automations-that-work-through-the-steward-queue).
 
 From your phone, open the pull request under **Work** and press **Merge…**. It
 asks the same question and follows the same rules. A phone you paired before it
@@ -693,9 +695,12 @@ menu.
 **Check out pull request** in the PR header opens the pull request's own branch in
 a worktree. Commits that you or an agent push from there go to that pull request.
 If you can't push to it, or its branch was deleted, you get a local `pr/N` branch
-instead. If a worktree already has the branch, you can update it or keep your
-local work. The checkout you had stays as it is. In ceditor, **Worktrees** at the
-bottom says how recent checkouts went, with **Open worktree**.
+instead, as you do if your own branch of that name has commits the pull request
+doesn't, or doesn't track the pull request, as `main` doesn't when a fork's pull
+request comes from its `main`. If a worktree already has the branch, you can
+update it or keep your local work. The checkout you had stays as it is. In
+ceditor, **Worktrees** at the bottom says how recent checkouts went, with **Open
+worktree**.
 
 ## Worktrees
 
@@ -744,8 +749,16 @@ in your clone, without a change to `.gitignore`.
 
 If cagents stops while a worktree is being made, it checks what was created when
 it starts again, and never repeats the command by itself. If it can't tell what
-was created, look before you try again. **Cancel** stops the
-command but may leave files behind.
+was created, look before you try again. **Cancel** stops the command. When the
+files couldn't all be written, or you cancelled, Git removes the folder and keeps
+the branch it made; the message says so, and creating the worktree again uses
+that branch.
+
+For a pull request, check it out again, also after a restart. Cagents finishes
+what Git had begun and opens the worktree, with your own files in it kept, or
+names the folder or files in the way and what to do. A file that you deleted
+there comes back if the pull request changes it and Cagents has to finish the
+update.
 
 ## Linear tickets from the CLI
 
@@ -1262,6 +1275,11 @@ A worktree goes only if all of this holds:
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
   untracked files, stashed changes or ignored files outside folders that tools
   recreate
+- every commit that was ever checked out in it is on a branch, a tag or the
+  default branch. A commit made on no branch keeps it, and so does one you
+  amended, rebased or reset away, since only Git's logs still know those. If the
+  worktree's own log is missing or incomplete, it stays. Git trims that log
+  after 90 days by default, so an older worktree may stay for that reason
 
 Its branch always stays, so `git worktree add` brings the worktree back. Files
 in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
@@ -1269,14 +1287,27 @@ not kept.
 
 The daemon looks every 10 minutes and deletes one worktree at a time, with a
 rest after each.
-Turning the setting off stops it before the next one.
+Turning the setting off stops it before the next one. Before a worktree goes,
+the daemon writes the time, its path, its branch and its last commit in
+`${XDG_STATE_HOME:-$HOME/.local/state}/cagents/deleted-worktrees.log`. If it
+can't write there, the worktree stays.
 
-Everything is checked again right before the deletion. A program outside cagents
-that starts writing into the worktree in the moment Git deletes it can still
-lose what it writes. The daemon also can't see a container that has the folder
+Everything is checked again right before the deletion, and once more after the
+folder has been taken away: if anything was written in it meanwhile, the worktree
+is put back as it was. The daemon can't see a container that has the folder
 mounted, another user's programs, or another computer that shares the disk.
 Lock a worktree that any of these uses, with `git worktree lock`, or leave the
 setting off.
+
+### If a deletion is interrupted
+
+A worktree is deleted all at once. Its folder first gets a hidden name beside
+where it was (`.cagents-deleted-…`), so it is gone immediately and its files are
+deleted in the background, however many there are. If the daemon stops or the
+computer loses power before that begins, the worktree is put back whole. If it
+had begun, and what a snapshot keeps was already safely on the disk, the daemon
+deletes the rest. Either happens by itself the next time the daemon looks at the
+project.
 
 ### Restore what a removal kept
 
@@ -1383,7 +1414,9 @@ that its own first command turned down sends none.
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory. If it exits with zero, the prompt is sent; any other exit skips the
 run. If it runs out of time, the run fails. If cagents stops while the command runs,
-the run is recorded as interrupted and isn't sent again. At most four such
+the run is recorded as interrupted and isn't sent again; where it can't tell whether
+the command has ended, the automation is paused until the computer restarts. On
+macOS such a command can't run yet, so the run fails. At most four such
 commands run at once; a scheduled run that is due meanwhile waits up to 15 minutes.
 
 A run that finds too many agents at work isn't failed. It reads
@@ -1439,9 +1472,11 @@ use another for a run yet to start, press **Cancel run**, choose Auto, then pres
 stopped continues in the same chat with a short prompt saying what happened; its own
 prompt is never sent twice.
 
-Pausing or resuming an automation, or closing its project, ends a run of it that is
-waiting. A run you start with **Run now…** while the automation is paused still goes
-on after its wait.
+Pausing an automation, or closing its project, ends a run of it that is
+waiting, and the run says so. One that is working goes on, but if something stops it
+before it is done, it ends there instead of waiting. A run you start with
+**Run now…** while the automation is paused still goes on after its wait,
+also when you enable the automation meanwhile.
 
 ### Keep one chat across runs
 
@@ -1683,9 +1718,12 @@ new one; change that under **Start over when idle for**.
 A saved command is instructions you start an agent on again and again, such as
 "review this pull request" or "triage this issue". Press **Ctrl+P**, or the
 **Saved commands** button beside **Worktrees** at the top right, to open the palette
-on them. Choose one and press **Enter**: it runs in the current project, on the
-pull request of the current worktree when it needs one. A command that needs
-something the palette cannot tell from where you are, such as an issue number
+on them. Choose one and press **Enter**. When it needs a pull request or an issue,
+it takes the one open in the focused pane, also in a browser pane. A pull request
+of another of your projects runs in that project. With none open there, the command
+runs in the current project, on the pull request of the current worktree when it
+needs one. A command that needs something
+the palette cannot tell from where you are, such as an issue number
 or a note you type, asks for it in the palette first.
 
 Once started, the palette shows where the run went, as provider, account and
@@ -1769,10 +1807,15 @@ copies, Codex's independent configuration option, and keyring isolation.
 
 ### After you remove an account
 
-Close the chats and terminals that use an account before you remove it. Removing
-a Claude or Codex account signs it out and moves it to **Archived**. Its files
-stay on the computer it is on, where you can restore it and sign in again. If the
-account has saved chats, the dialog offers to
+Close the chats and terminals that use an account before you remove it. An agent
+that has no pane, such as one waiting for a free slot to start on the account, also
+keeps it from being removed. The refusal names the agent and its channel, says how
+many there are, and gives the command that closes it: `cagents agent close` works
+only from where the agent was started. Deleting its channel also ends an agent that
+has not started, within about 15 seconds, and closes the channel's chats and
+terminals. Removing a Claude or Codex account signs it out and
+moves it to **Archived**. Its files stay on the computer it is on, where you can
+restore it and sign in again. If the account has saved chats, the dialog offers to
 [copy them to another account](account-configuration.md#archiving-a-managed-account)
 of the same provider. For a linked home or an Antigravity account, the menu says
 **Forget** instead: that only takes it out of cagents, and its sign-in and files
@@ -1898,10 +1941,9 @@ the moment an alert is sent can lose or repeat it.
 
 - Images open as previews. File, view, edit, and diff controls sit in a toolbar
   above the content.
-- Working-tree diffs edit the real file buffer with the same selection, IME,
-  and safe-save behavior; removed content is selectable read-only context.
-  Staged and historical content are read-only. Syntax highlighting is kept in
-  file and diff views.
+- Diffs aren't typed in. To change a line, right-click it in a working-tree diff
+  and choose **Open in editor**. Syntax highlighting is kept in file and diff
+  views.
 - Select text in a diff as in the editor: drag, double-click a word,
   triple-click a line, **Shift+click** to extend, **Ctrl+A** for all of it. In
   a split diff the selection stays on the side it began on. **Ctrl+C** copies
@@ -2077,6 +2119,12 @@ last it said, beside its other chat records on this computer. They go when you
 end the chat, or after 180 days for one that ended with its project, channel or
 worktree. Nothing is kept this way for an agent in a terminal.
 
+Opening **Resume chat**, or searching your chats from your phone, also copies what
+was said in your Claude, Codex and Oh My Pi chats, those from terminals and from
+outside cagents too, to `messages.sqlite3` in cagents' cache folder on the same
+computer. This makes what was said in them searchable. What was said in a chat its
+provider has deleted is removed after you next open or search them.
+
 Use **Resume chat** to inspect the saved chats Cagents can
 identify. For a session available to `cagents transcript`, `--json --full
 --tools` exports a page of messages and tool output. Follow `--before` with the
@@ -2190,13 +2238,17 @@ not taken back.
 **Stop** also takes back everything waiting, so nothing you wrote before it
 starts work by itself: the messages return to the composer in the order you
 wrote them, above anything typed since, with their attachments. A message that
-reads **Sent** is already with the agent and can't be taken back. What you write
+reads **Sent** is already with the agent and can't be taken back. If Codex
+hadn't read it when you pressed **Stop**, the chat shows it again and says so,
+and it's yours to send again. Newer versions of Oh My Pi give such a message
+back too; older ones still read it, and the chat says that. What you write
 after pressing it goes once the turn has stopped: the composer then says **Send
 once it has stopped**. When the turn is stopped from another window, your phone
 or the command line, the messages stay in the queue. They read **Waits for you
 after the stop** while it stops and **Waiting for you** once it has. **Send
 now** sends them then, and so does the next message you send, also one written
-while the turn is stopping. A turn that ends by itself sends the queue as usual.
+while the turn is stopping. A command such as `/compact` leaves them waiting. A
+turn that ends by itself sends the queue as usual.
 
 ### Branches and child agents
 
@@ -2597,6 +2649,14 @@ when something arrives below where you are reading, to jump to the latest.
   mouse-aware terminal applications. Empty rows and right-side padding do not
   start selections.
 
+On a Mac, what Option does in a terminal depends on the keyboard layout. On
+**ABC**, **U.S.** and **U.S. International** it is Alt, so Option+B goes back a
+word in most shells. On every other layout, **ABC – Extended** and
+**U.S. International – PC** included, it types that layout's further characters,
+such as `{` or `@` on a German one. With an arrow key or Backspace it is Alt on
+every layout. This holds for terminals on your other devices too, whatever
+system they run. In a window on Linux, Alt is always Alt.
+
 A program that rings the bell or asks for a notification (OSC 9 or OSC 777)
 marks its pane as having something new until you look at it.
 
@@ -2702,10 +2762,12 @@ views, and without its chats, terminals and browser. It needs no background
 service.
 
 ```sh
-scripts/install-ceditor                   # installs to ~/.local; --prefix PATH elsewhere
 ceditor /path/to/project
-scripts/run-ceditor-development /path/to/project   # isolated development identity
 ```
+
+It comes with cagents on Linux. To use it without cagents, see
+[Installation](installation.md#install-standalone-ceditor-on-linux). There is no
+Mac version.
 
 - Open tabs, their order, and the active tab restore on launch; explicit paths
   are also opened, and a new session with no paths browses the current

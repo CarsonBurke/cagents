@@ -109,26 +109,13 @@ impl Cagents {
         if let Some(session) = self.blocked_draft_discard(card) {
             return Some((dialog_ui::Question::DiscardUnsentMessage, session));
         }
-        let Some((session, _)) = self.chat_working_session(card) else {
-            return self.attachments_to_discard(card);
-        };
+        let (session, _) = self.chat_working_session(card)?;
         if self.chat_first_message_on_its_way(card).is_some() {
             Some((dialog_ui::Question::StopSendingFirstMessage, session))
         } else {
             self.asks(QUESTION)
                 .then_some((dialog_ui::Question::StopWorkingChat, session))
-                .or_else(|| self.attachments_to_discard(card))
         }
-    }
-
-    /// The question about attachments the chat's computer didn't receive, for
-    /// a close nothing else asks about. Any other question mentions them.
-    fn attachments_to_discard(&self, card: CardId) -> Option<(dialog_ui::Question, TerminalId)> {
-        let Some(CardKind::Chat(session)) = self.card_state(card).map(|state| &state.kind) else {
-            return None;
-        };
-        (!self.chat_close_owned(card) && self.close_loses_attachments(card))
-            .then_some((dialog_ui::Question::DiscardUnsentAttachments, session.id))
     }
 
     pub(super) fn ask_before_chat_close(&mut self, card: CardId) -> Option<Task<Message>> {
@@ -325,10 +312,6 @@ impl Cagents {
             intent.question
         });
         let discard_draft = question == dialog_ui::Question::DiscardUnsentMessage;
-        let discard_attachments = question == dialog_ui::Question::DiscardUnsentAttachments;
-        let loses_attachments = !discard_attachments
-            && !discard_draft
-            && intent.is_some_and(|intent| self.close_loses_attachments(intent.card));
         // Read as the dialog is drawn, since the turn may end, or stop on a
         // question, while the person decides.
         let working = intent.and_then(|intent| self.chat_working_session(intent.card));
@@ -342,11 +325,6 @@ impl Cagents {
         let verb = if finished { "End" } else { "Stop" };
         let title = if discard_draft {
             "Discard this message?".to_owned()
-        } else if discard_attachments {
-            name.map_or_else(
-                || "Discard attachments?".to_owned(),
-                |name| format!("Discard attachments for \u{201c}{name}\u{201d}?"),
-            )
         } else {
             name.map_or_else(
                 || format!("{verb} this chat?"),
@@ -355,8 +333,6 @@ impl Cagents {
         };
         let body: Cow<'static, str> = if discard_draft {
             "Closing this tab discards your unsent message.".into()
-        } else if discard_attachments {
-            "Closing this chat discards the attachments its computer hasn't received.".into()
         } else if first_message.is_some() {
             "Its first message is still on its way. Closing it stops the chat, discards that message and closes it in every window.".into()
         } else if let Some((sentence, _)) = background {
@@ -381,8 +357,7 @@ impl Cagents {
         let kept = intent
             .filter(|intent| intent.keeps_unsent)
             .and(match question {
-                dialog_ui::Question::StopWorkingChat
-                | dialog_ui::Question::DiscardUnsentAttachments => {
+                dialog_ui::Question::StopWorkingChat => {
                     Some("Unsent and queued messages come back when you reopen this chat in this window.")
                 }
                 dialog_ui::Question::StopSendingFirstMessage => Some(
@@ -397,12 +372,6 @@ impl Cagents {
                     [
                         Some(crate::design::title(title).into()),
                         Some(crate::design::body(body).into()),
-                        loses_attachments.then(|| {
-                            crate::design::body(
-                                "Attachments its computer hasn't received are discarded.",
-                            )
-                            .into()
-                        }),
                         kept.map(|kept| crate::design::body(kept).into()),
                     ]
                     .into_iter()
@@ -416,7 +385,7 @@ impl Cagents {
                         .map(|confirmation| self.dont_ask_again_control(confirmation, true)),
                     crate::ui_controls::button::secondary(if discard_draft {
                         "Cancel"
-                    } else if finished || discard_attachments {
+                    } else if finished {
                         "Keep open"
                     } else {
                         "Keep working"
@@ -425,8 +394,6 @@ impl Cagents {
                     .on_press(Message::CancelChatClose),
                     crate::ui_controls::button::destructive(if discard_draft {
                         "Discard"
-                    } else if discard_attachments {
-                        "Discard and close"
                     } else if settled {
                         "Close"
                     } else {
