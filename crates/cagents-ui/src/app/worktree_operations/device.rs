@@ -16,8 +16,7 @@ const MAX_DOUBLINGS: u32 = 5;
 const RELIST: Duration = Duration::from_secs(60);
 
 /// How long the window that started a creation has to set the worktree up
-/// before one opened since does it. The device hands the setup out once,
-/// whoever asks first, and that window is the one the user is waiting at.
+/// before another that saw it finish offers to.
 const SETUP_GRACE: Duration = Duration::from_secs(15);
 
 /// What this window knows of the creations its device runs for any window.
@@ -32,9 +31,22 @@ pub(in crate::app) struct DeviceCreations {
     unplaced: HashSet<PathBuf>,
     /// Creations the user is done with here, which the device still lists.
     forgotten: HashSet<OperationId>,
+    /// Setups this window has dealt with: it offered them, asked the device
+    /// for them, or made another worktree in their place.
+    seen_setups: HashSet<OperationId>,
 }
 
 impl DeviceCreations {
+    /// Whether this window deals with the setup of `operation` only now.
+    pub(super) fn see_setup(&mut self, operation: OperationId) -> bool {
+        self.seen_setups.insert(operation)
+    }
+
+    /// If the device still has that setup, it is offered once more.
+    pub(in crate::app) fn setup_failed(&mut self, operation: OperationId) {
+        self.seen_setups.remove(&operation);
+    }
+
     pub(super) fn forget(&mut self, operation: OperationId) {
         self.forgotten.insert(operation);
     }
@@ -234,7 +246,7 @@ impl Cagents {
             self.device_ui.creations.unplaced.clear();
         }
         let mut finished = Vec::new();
-        let mut setups = Vec::new();
+        let mut waiting = Vec::new();
         let mut followed = Vec::new();
         for operation in operations {
             let (id, repository) = match &operation {
@@ -260,14 +272,8 @@ impl Cagents {
                     report,
                     setup_waits,
                 } => {
-                    // One this window still follows ends there, and one whose
-                    // setup waits here runs it once its worktree is opened.
-                    let following = self
-                        .worktree_operations
-                        .get(&id)
-                        .is_some_and(|operation| !operation.finished || operation.setup_waits);
-                    if setup_waits && !following {
-                        setups.push((*report).clone());
+                    if setup_waits {
+                        waiting.push(id);
                     }
                     finished.push(*report);
                     continue;
@@ -312,20 +318,58 @@ impl Cagents {
             followed.push(self.follow_device_worktree(id));
         }
         followed.push(self.restore_worktree_operations(Ok(finished)));
-        // The window that started these closed before it could set them up.
-        followed.extend(setups.into_iter().filter_map(|report| {
-            let intent = report.request?.setup_intent?;
-            let Some(WorktreeCreationOutcome::Created { worktree, .. }) = report.outcome else {
-                return None;
-            };
-            Some(self.prepare_worktree_setup_task(
-                report.operation_id,
-                worktree.path,
-                &intent,
-                SETUP_GRACE,
-            ))
-        }));
+        self.offer_waiting_setups(&waiting);
         Task::batch(followed)
+    }
+
+    /// Offers the setups the device lists as `waiting` whose window seems
+    /// gone, and withdraws the offers of those another window has run since.
+    /// The device hands each out once, so of two windows only one runs it.
+    fn offer_waiting_setups(&mut self, waiting: &[OperationId]) {
+        let ran: Vec<_> = self
+            .worktree_operations
+            .iter()
+            .filter(|&(&id, operation)| {
+                operation.setup_waits
+                    && !waiting.contains(&id)
+                    && self.notice_stands(NoticeKey::WorktreeSetup(id))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ran {
+            if let Some(operation) = self.worktree_operations.get_mut(&id) {
+                operation.setup_waits = false;
+            }
+            self.device_ui.creations.seen_setups.remove(&id);
+            self.resolve_notice(NoticeKey::WorktreeSetup(id));
+        }
+        for &id in waiting {
+            let Some(operation) = self.worktree_operations.get_mut(&id) else {
+                continue;
+            };
+            let asks = operation
+                .request
+                .as_ref()
+                .and_then(|request| request.setup_intent.as_ref())
+                .is_some_and(sets_up);
+            // One this window started is offered with its worktree.
+            let left_alone = !operation.setup_waits
+                || (operation.elsewhere
+                    && operation.completed_elapsed.is_some_and(|took| {
+                        operation.started.elapsed() >= took.saturating_add(SETUP_GRACE)
+                    }));
+            if !operation.finished
+                || !operation.listed
+                || !asks
+                || !left_alone
+                || !self.device_ui.creations.see_setup(id)
+            {
+                continue;
+            }
+            operation.setup_waits = true;
+            let notice = unset_up_notice(id, &operation.label);
+            self.report_notice(notice);
+        }
     }
 }
 

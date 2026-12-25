@@ -745,6 +745,7 @@ pub enum Message {
     RunWorktreeSetup(crate::model::OperationId),
     OpenCreatedWorktree(crate::model::OperationId),
     WorktreeSetupPrepared {
+        creation: crate::model::OperationId,
         worktree: PathBuf,
         result: Result<Box<crate::worktree_setup::SetupPreparation>, String>,
     },

@@ -926,7 +926,6 @@ impl Cagents {
         operation: crate::model::OperationId,
         worktree: PathBuf,
         intent: &crate::repository::WorktreeSetupIntent,
-        delay: Duration,
     ) -> Task<Message> {
         if intent.skip {
             return Task::none();
@@ -941,7 +940,6 @@ impl Cagents {
             .filter(|_| !crate::device::is_remote())
             .map(|session| session.operation_store());
         cosmic::task::future(async move {
-            tokio::time::sleep(delay).await;
             let target = worktree.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let Some(journal) = journal else {
@@ -970,6 +968,7 @@ impl Cagents {
             .map_err(|error| error.to_string())
             .and_then(|result| result);
             Message::WorktreeSetupPrepared {
+                creation: operation,
                 worktree,
                 result: result.map(Box::new),
             }
@@ -978,6 +977,7 @@ impl Cagents {
 
     pub(super) fn finish_worktree_setup_prepare(
         &mut self,
+        creation: OperationId,
         worktree: PathBuf,
         result: Result<crate::worktree_setup::SetupPreparation, String>,
     ) -> Task<Message> {
@@ -996,6 +996,8 @@ impl Cagents {
                 Task::none()
             }
             Err(error) => {
+                // A device that couldn't answer lists the setup as waiting.
+                self.device_ui.creations.setup_failed(creation);
                 let place = if crate::device::is_remote() {
                     "a terminal on the device"
                 } else {
@@ -2460,6 +2462,7 @@ mod tests {
                         .message
                         .contains("changed while it was being made")
                 );
+                assert!(app.notice_stands(NoticeKey::WorktreeCreate(id)));
             }
             if matches!(boundary, "submit" | "resolved") {
                 assert!(app.worktree_operations.is_empty());
@@ -4790,6 +4793,7 @@ mod tests {
         };
         let terminals = app.cards.len();
         drop(app.update(Message::WorktreeSetupPrepared {
+            creation: OperationId::new(),
             worktree: "/tmp/worktree".into(),
             result: Ok(Box::new(prepared)),
         }));
@@ -4833,6 +4837,7 @@ mod tests {
     fn a_setup_that_failed_names_the_command_that_does_it() {
         let mut app = fixture().app;
         drop(app.update(Message::WorktreeSetupPrepared {
+            creation: OperationId::new(),
             worktree: "/tmp/my worktree".into(),
             result: Err("The disk is full.".into()),
         }));
@@ -5023,6 +5028,7 @@ mod tests {
         assert!(app.project_ui.dismissed_creations.is_empty());
 
         drop(app.update(Message::WorktreeSetupPrepared {
+            creation: OperationId::new(),
             worktree: "/srv/trees/topic-one".into(),
             result: Err("The disk is full.".into()),
         }));

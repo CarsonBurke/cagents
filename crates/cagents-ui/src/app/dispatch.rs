@@ -2667,8 +2667,12 @@ impl Cagents {
             }
             Message::RunWorktreeSetup(creation) => self.run_worktree_setup(creation),
             Message::OpenCreatedWorktree(creation) => self.open_created_worktree(creation),
-            Message::WorktreeSetupPrepared { worktree, result } => {
-                self.finish_worktree_setup_prepare(worktree, result.map(|prep| *prep))
+            Message::WorktreeSetupPrepared {
+                creation,
+                worktree,
+                result,
+            } => {
+                self.finish_worktree_setup_prepare(creation, worktree, result.map(|prep| *prep))
             }
             Message::WorktreeInputResolved {
                 project_id,
@@ -2697,11 +2701,7 @@ impl Cagents {
                 warnings,
             } => {
                 if !self.pr_creation_origin_is_current(&origin) {
-                    self.status = Some(TransientNotice::warning(Raised::Asked, format!(
-                        "The checkout is ready, but the pull request changed while it was being made. Look it over before you use it: {}",
-                        worktree.path.display()
-                    )));
-                    return Task::none();
+                    return self.offer_outdated_checkout(creation, origin.project, &worktree.path);
                 }
                 self.dispatch(Message::WorktreeCreated {
                     creation,
