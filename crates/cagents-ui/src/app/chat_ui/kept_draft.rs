@@ -2749,6 +2749,79 @@ pub(in crate::app) mod tests {
         assert!(!runtime.may_have_arrived());
     }
 
+    /// Local composer commands (such as `/permissions` and `/resume`) clear or
+    /// swap the text via `finish_history_walk_after_send(&[])` while leaving
+    /// attachments in the composer; a doubtful attachment kept there must keep
+    /// its warning, whether or not an unmarked draft returns from `set_aside`.
+    #[test]
+    fn local_command_keeps_warning_on_retained_doubtful_attachment() {
+        let project = tempfile::tempdir().unwrap();
+        let notes = project.path().join("notes.txt");
+        std::fs::write(&notes, "notes").unwrap();
+        let file = Attachment::file(&notes);
+
+        // 1. No set-aside draft: clearing the command text keeps the file mark.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        closed_while_sending(&mut app, project.path(), 1, "", vec![file.clone()]);
+        let open = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        write(&mut app, open, "/permissions");
+        drop(app.return_kept_text(open));
+        let target = chat_runtime(&app, open).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(
+            runtime.composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+        runtime.finish_history_walk_after_send(&[]);
+        runtime.settle_composer_note();
+        assert!(runtime.composer.text().trim().is_empty());
+        assert_eq!(runtime.attachments, [file.clone()]);
+        assert_eq!(
+            runtime.composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+        assert!(runtime.remove_attachment(0));
+        runtime.settle_composer_note();
+        assert_eq!(runtime.composer_note(), None);
+        assert!(!runtime.may_have_arrived());
+
+        // 2. Unmarked set-aside draft: returning it keeps the retained file's
+        // warning without marking the returning text itself.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        closed_while_sending(&mut app, project.path(), 1, "", vec![file.clone()]);
+        let open = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        write(&mut app, open, "waiting draft");
+        let target = chat_runtime(&app, open).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .remember("/permissions".into());
+        drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+        edit(
+            &mut app,
+            open,
+            text_editor::Action::Edit(text_editor::Edit::Insert(' ')),
+        );
+        drop(app.return_kept_text(open));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(
+            runtime.composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+        runtime.finish_history_walk_after_send(&[]);
+        runtime.settle_composer_note();
+        assert_eq!(runtime.composer.text().trim(), "waiting draft");
+        assert_eq!(runtime.attachments, [file]);
+        assert_eq!(
+            runtime.composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+        assert!(runtime.remove_attachment(0));
+        runtime.settle_composer_note();
+        assert_eq!(runtime.composer.text().trim(), "waiting draft");
+        assert_eq!(runtime.composer_note(), None);
+        assert!(!runtime.may_have_arrived());
+    }
+
     /// A message with a file can't be found in the conversation by its words,
     /// so it comes back saying it may have arrived. That holds through
     /// another restart, and ends with the draft.

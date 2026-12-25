@@ -470,6 +470,17 @@ impl Runtime {
         });
     }
 
+    /// Whether the live composer currently holds attachments that may have been
+    /// sent already.
+    pub(super) fn live_maybe_sent_files(&self) -> bool {
+        !self.attachments.is_empty()
+            && self
+                .composer_notes
+                .sent
+                .as_ref()
+                .is_some_and(MaybeSent::has_files)
+    }
+
     /// Takes the current draft's maybe-sent mark when its text or files still
     /// hold that message, clearing its cached revision so it can wait aside.
     pub(super) fn take_live_maybe_sent(&mut self) -> Option<MaybeSent> {

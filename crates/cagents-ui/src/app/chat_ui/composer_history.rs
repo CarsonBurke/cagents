@@ -256,6 +256,7 @@ impl Runtime {
         self.rest_queue_key();
         self.placed_offer = None;
         let parked = self.history.finish_send(sent);
+        let kept_files = parked.is_none() && self.live_maybe_sent_files();
         // An empty draft doesn't hold back one that waits.
         if let Some(draft) = parked.filter(|draft| {
             !draft.editor.composer.is_empty()
@@ -270,10 +271,11 @@ impl Runtime {
             self.merge_attachments(prompt.attachments);
             self.replace_draft(composer);
             self.draft_echo = None;
-            self.restore_maybe_sent(mark);
+            self.restore_maybe_sent(kept_files.then(composer_note::MaybeSent::files_only));
+            self.merge_maybe_sent(mark);
         } else {
             self.replace_draft(text_editor::Content::new());
-            self.end_may_have_arrived();
+            self.restore_maybe_sent(kept_files.then(composer_note::MaybeSent::files_only));
             self.draft_echo = None;
         }
     }
