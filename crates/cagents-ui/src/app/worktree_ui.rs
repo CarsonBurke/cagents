@@ -1295,11 +1295,12 @@ impl Cagents {
         if !own_strip {
             // Nothing of the strip's camera belongs to the scope.
         } else if let Some(id) = self.durable.active_channel {
+            // Where it is going, if it is left on its way there.
             self.channel_offsets
-                .insert(id, self.workspace.camera().offset());
+                .insert(id, self.workspace.camera().target());
         } else if let Some(path) = &self.active_workspace {
             self.worktree_offsets
-                .insert(path.clone(), self.workspace.camera().offset());
+                .insert(path.clone(), self.workspace.camera().target());
             if let Some(focused) = focused {
                 self.worktree_focus.insert(path.clone(), focused);
             } else {
@@ -2624,7 +2625,7 @@ impl Cagents {
             // into its parent root. Carry its camera/focus into that same scope.
             let key = if promoted { &path } else { previous };
             self.worktree_offsets
-                .insert(key.clone(), self.workspace.camera().offset());
+                .insert(key.clone(), self.workspace.camera().target());
             if let Some(focused) = self.remembered_focus() {
                 self.worktree_focus.insert(key.clone(), focused);
             } else {
@@ -2736,7 +2737,7 @@ impl Cagents {
         // Focus selects the initial position only on the first visit. Returning
         // to a strip restores its actual offset, even if focus is offscreen.
         let offset = offset.unwrap_or_else(|| self.workspace.camera().target());
-        self.workspace.native_scroll(offset, width);
+        self.workspace.restore_scroll(offset);
         // The cards this strip shows, and those the strip being left showed.
         // Every surface was just hidden, so a card on screen both before and
         // after is told again to show itself. Every other card stays where

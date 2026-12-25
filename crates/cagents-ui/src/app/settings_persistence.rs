@@ -368,10 +368,10 @@ impl Cagents {
         if !self.slots_ui.installed {
             if let Some(channel) = self.durable.active_channel {
                 view.channel_offsets
-                    .insert(channel, self.workspace.camera().offset());
+                    .insert(channel, self.workspace.camera().target());
             } else if let Some(path) = &self.active_workspace {
                 view.worktree_offsets
-                    .insert(path.clone(), self.workspace.camera().offset());
+                    .insert(path.clone(), self.workspace.camera().target());
             }
         }
         #[cfg(test)]

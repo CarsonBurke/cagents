@@ -1986,6 +1986,25 @@ fn navigating_past_an_end_of_the_strip_leaves_the_keyboard_where_it_is() {
     assert_eq!(workspace.take_widget_focus_request(), Some(ids[2]));
 }
 
+/// A strip shown again is built at its start and heads for its focused pane.
+/// Left scrolled to its start, it goes back there all the same.
+#[test]
+fn a_strip_left_at_its_start_is_put_back_there() {
+    for left_at in [0.0, 700.0] {
+        let mut workspace = workspace_with_widths(&[CardWidth::Fixed(500.0); 8], 0.0);
+        let far = workspace.order().last().unwrap();
+        workspace.focus(far).unwrap();
+        workspace.resize_viewport(1_000.0);
+        assert!(workspace.camera().is_animating());
+
+        workspace.restore_scroll(left_at);
+        assert!(!workspace.camera().is_animating());
+        assert_eq!(workspace.camera().offset(), left_at);
+        assert_eq!(workspace.visibility(far), Some(VisibilityClass::Offscreen));
+        assert_eq!(workspace.focused(), Some(far));
+    }
+}
+
 #[test]
 fn a_far_destination_mounts_and_takes_the_keyboard_before_the_camera_arrives() {
     let mut workspace = workspace_with_widths(&[CardWidth::Fixed(500.0); 12], 1_000.0);

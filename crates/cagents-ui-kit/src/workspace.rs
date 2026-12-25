@@ -2276,6 +2276,17 @@ impl Workspace {
         self.native_scroll_sample(offset, viewport_width, true)
     }
 
+    /// Puts the strip where it was left, at `offset`. A glide towards the
+    /// focused pane ends there even when the strip already stands at `offset`,
+    /// which [`Self::native_scroll`] takes as the scrollable repeating itself.
+    pub fn restore_scroll(&mut self, offset: f32) -> ViewportUpdate {
+        let before = self.camera.offset();
+        let maximum = self.presentation_geometry().max_offset(self.viewport_width);
+        self.scroll_sync = None;
+        self.camera.jump_to(finite_nonnegative(offset).min(maximum));
+        self.refresh_visibility((self.camera.offset() - before).abs() > f32::EPSILON)
+    }
+
     /// Native layout/clamping acknowledges geometry, not a decision to scroll
     /// away from the focused pane. Only real input may interrupt its reveal.
     pub fn native_layout_scroll(&mut self, offset: f32, viewport_width: f32) -> ViewportUpdate {
