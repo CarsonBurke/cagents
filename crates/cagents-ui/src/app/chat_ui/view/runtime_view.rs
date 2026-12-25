@@ -3776,6 +3776,7 @@ impl Runtime {
                 })
                 .into()
         };
+        let editor = self.with_field_menu(editor, target, read_only);
         // Commands are reached by typing `/`, which is how every agent surface
         // a user arrives from works and what the composer already answers to.
         // A dropdown listing them duplicated that path in a control that was

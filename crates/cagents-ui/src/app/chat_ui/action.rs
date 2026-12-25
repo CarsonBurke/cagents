@@ -699,6 +699,8 @@ pub enum Action {
     ComposerUndo(Target, bool),
     /// The composer's selection is about to be copied or cut.
     ComposerCopied(Target),
+    /// Copies what is selected in the composer, or cuts it when `true`.
+    CopyFromComposer(Target, bool),
     /// Opens the tray's `index`th image in the image viewer.
     OpenAttachment(Target, usize),
     /// The full-size pixels of a draft image the tray asked to open.
@@ -1248,6 +1250,7 @@ impl Action {
             Self::ToggleLocalQuote(..) => "ToggleLocalQuote",
             Self::ComposerUndo(..) => "ComposerUndo",
             Self::ComposerCopied(..) => "ComposerCopied",
+            Self::CopyFromComposer(..) => "CopyFromComposer",
             Self::OpenAttachment(..) => "OpenAttachment",
             Self::AttachmentOpened(..) => "AttachmentOpened",
             Self::Model(..) => "Model",

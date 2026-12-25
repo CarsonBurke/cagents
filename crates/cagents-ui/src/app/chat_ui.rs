@@ -186,6 +186,7 @@ mod disclosure;
 mod edits;
 mod failed_reply;
 mod failure;
+mod field_menu;
 mod file_suggestions;
 mod filed_turn;
 mod find_navigation;

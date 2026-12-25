@@ -545,6 +545,18 @@ impl Cagents {
         Task::none()
     }
 
+    /// What is selected in the draft, about to be copied, noting the images
+    /// it names so that a paste into another draft brings them along.
+    fn note_composer_copy(&mut self, target: Target) -> Option<String> {
+        let runtime = self.chat_runtime(target)?;
+        let text = runtime.composer.selection();
+        let copied = text
+            .clone()
+            .and_then(|text| draft_images::Copied::of(text, &runtime.attachments));
+        self.chat_ui.copied_images = copied;
+        text
+    }
+
     pub(super) fn handle_chat_action(&mut self, action: Action) -> Task<Message> {
         if let Some(target) = action.device_files_target() {
             if let Action::Attach(_) = action {
@@ -1613,7 +1625,7 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                // The editor's own menu pastes here rather than through
+                // A middle click pastes here rather than through
                 // `Action::Paste`.
                 if let (text_editor::Action::Edit(text_editor::Edit::Paste(text)), Some(copied)) =
                     (&action, &self.chat_ui.copied_images)
@@ -4258,13 +4270,21 @@ impl Cagents {
                 }
             }
             Action::ComposerCopied(target) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    let copied = runtime
-                        .composer
-                        .selection()
-                        .and_then(|text| draft_images::Copied::of(text, &runtime.attachments));
-                    self.chat_ui.copied_images = copied;
+                self.note_composer_copy(target);
+            }
+            Action::CopyFromComposer(target, cut) => {
+                let Some(text) = self
+                    .note_composer_copy(target)
+                    .filter(|text| !text.is_empty())
+                else {
+                    return Task::none();
+                };
+                let copy = text_copy::Intent::begin().write_literal(text);
+                if !cut {
+                    return copy;
                 }
+                let delete = text_editor::Action::Edit(text_editor::Edit::Delete);
+                return Task::batch([copy, self.handle_chat_ui(Action::Composer(target, delete))]);
             }
             Action::ComposerUndo(target, redo) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {

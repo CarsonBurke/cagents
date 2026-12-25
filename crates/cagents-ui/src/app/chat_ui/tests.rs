@@ -36343,7 +36343,7 @@ fn chat_copy_clipboard_action(task: Task<Message>) -> iced::runtime::clipboard::
         })
 }
 
-fn assert_chat_copy_task_writes(task: Task<Message>, expected: &str) {
+pub(super) fn assert_chat_copy_task_writes(task: Task<Message>, expected: &str) {
     let contents = clipboard_text(iced::runtime::Action::Clipboard(
         chat_copy_clipboard_action(task),
     ));

@@ -1,8 +1,8 @@
 //! A draft's `[Image N]` references and its attachments stay one object
 //! through the composer's real edit, undo, paste and tray paths (#3259).
 use super::tests::{
-    chat_runtime, composer_key_messages, draft_chat, draft_chat_for_provider, live_chat,
-    task_focuses, write,
+    assert_chat_copy_task_writes, chat_runtime, composer_key_messages, draft_chat,
+    draft_chat_for_provider, live_chat, task_focuses, write,
 };
 use super::*;
 use crate::app::chat_ui::test_support::{a11y_nodes, laid_out, operated};
@@ -1889,5 +1889,156 @@ fn space_on_a_read_only_inline_chip_opens_its_preview() {
             "Space on a read-only chip should open its preview: {:?}",
             sent[0]
         );
+    });
+}
+
+/// The menu's Copy and Cut take a reference with its image, as their keys
+/// do, and undo gives back what Cut took.
+#[test]
+fn the_composer_menu_copies_and_cuts_a_reference_with_its_image() {
+    let _admission = attachment_draft::test_admission();
+    let _order = text_copy::isolated_context();
+    chat::attachment_assets::with_test_image(|image| {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let source = draft_with_images(&mut app, "Here ", std::slice::from_ref(&image));
+        let reference = token(&image);
+        let full = chat_runtime(&app, source.card).composer.text();
+        let start = full.find(&reference).unwrap();
+        for cut in [false, true] {
+            app.chat_ui.copied_images = None;
+            place(&mut app, source, start + reference.len(), Some(start));
+            let task = app.handle_chat_ui(Action::CopyFromComposer(source, cut));
+            assert_chat_copy_task_writes(task, &reference);
+            let left = chat_runtime(&app, source.card);
+            assert_eq!(left.composer.text().contains(&reference), !cut);
+            assert_eq!(left.attachments.is_empty(), cut);
+
+            let card = draft_chat(&mut app);
+            let other = chat_runtime(&app, card).target;
+            let ticket = app.chat_runtime_mut(other).unwrap().begin_text_paste();
+            drop(app.handle_chat_ui(Action::PastedText(ticket, Ok(Some(reference.clone())))));
+            assert_eq!(
+                chat_runtime(&app, card).attachments,
+                std::slice::from_ref(&image),
+                "cut: {cut}"
+            );
+        }
+        drop(app.handle_chat_ui(Action::ComposerUndo(source, false)));
+        let restored = chat_runtime(&app, source.card);
+        assert_eq!(restored.composer.text(), full);
+        assert_eq!(restored.attachments, [image]);
+    });
+}
+
+#[test]
+fn the_composer_menu_offers_only_what_would_do_something() {
+    use field_menu::Entry;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
+    let offered =
+        |app: &Cagents, read_only| chat_runtime(app, card).field_entries(target, read_only);
+    let all = |read_only| Entry::SelectAll { target, read_only };
+    assert_eq!(offered(&app, false), [Entry::Paste(target)]);
+    assert!(offered(&app, true).is_empty());
+    write(&mut app, card, "Look here");
+    assert_eq!(offered(&app, false), [Entry::Paste(target), all(false)]);
+    assert_eq!(offered(&app, true), [all(true)]);
+    place(&mut app, target, 4, Some(0));
+    assert_eq!(
+        offered(&app, false),
+        [
+            Entry::Cut(target),
+            Entry::Copy(target),
+            Entry::Paste(target),
+            all(false)
+        ]
+    );
+    assert_eq!(offered(&app, true), [Entry::Copy(target), all(true)]);
+}
+
+/// A right click in the message, on its text or on an image in it, opens the
+/// menu and leaves the draft, its caret and its selection as they were.
+#[test]
+fn a_right_click_in_the_composer_opens_its_menu() {
+    use iced::mouse;
+    use iced::runtime::user_interface::{Cache, UserInterface};
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "Look ", &[image]);
+        let card = target.card;
+        let (_, chip) = chip_node(&app, card, chip_id(&app, target, 0, 0)).unwrap();
+        let chip = crate::app::chat_ui::test_support::centre(chip);
+        place(&mut app, target, 4, Some(0));
+        let app = &app;
+        for at in [chip, chip + iced::Vector::new(200.0, 0.0)] {
+            // The menu's own place is its widget's to choose, so press where
+            // it could be until an entry answers.
+            let chosen = (-13..=13).any(|step| {
+                let mut renderer = crate::app::tests::headless_renderer();
+                let mut cache = Cache::new();
+                let mut frame = |events: &[iced::Event], pointer: iced::Point| {
+                    let mut messages: Vec<Message> = Vec::new();
+                    let mut ui = UserInterface::build(
+                        app.chat_view(card),
+                        VIEWPORT,
+                        std::mem::take(&mut cache),
+                        &mut renderer,
+                    );
+                    let _ = ui.update(
+                        events,
+                        mouse::Cursor::Available(pointer),
+                        &mut renderer,
+                        &mut iced::advanced::clipboard::Null,
+                        &mut messages,
+                    );
+                    cache = ui.into_cache();
+                    messages
+                };
+                let pressed = |button| iced::Event::Mouse(mouse::Event::ButtonPressed(button));
+                let released = |button| iced::Event::Mouse(mouse::Event::ButtonReleased(button));
+                frame(&[], at);
+                let clicked = frame(
+                    &[
+                        pressed(mouse::Button::Right),
+                        released(mouse::Button::Right),
+                    ],
+                    at,
+                );
+                assert!(
+                    !clicked.iter().any(|message| matches!(
+                        message,
+                        Message::ChatUi(
+                            Action::Composer(..)
+                                | Action::ComposerCursor(..)
+                                | Action::OpenAttachment(..)
+                        )
+                    )),
+                    "{clicked:?}"
+                );
+                frame(
+                    &[iced::Event::Window(iced::window::Event::RedrawRequested(
+                        std::time::Instant::now(),
+                    ))],
+                    at,
+                );
+                let entry = at + iced::Vector::new(40.0, step as f32 * 12.0);
+                frame(&[], entry);
+                let mut messages = frame(&[pressed(mouse::Button::Left)], entry);
+                messages.extend(frame(&[released(mouse::Button::Left)], entry));
+                messages.iter().any(|message| {
+                    matches!(
+                        message,
+                        Message::ChatUi(
+                            Action::CopyFromComposer(..)
+                                | Action::Paste(_)
+                                | Action::Composer(_, text_editor::Action::SelectAll)
+                        )
+                    )
+                })
+            });
+            assert!(chosen, "no menu at {at:?}");
+        }
     });
 }
