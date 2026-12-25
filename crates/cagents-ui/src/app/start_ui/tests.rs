@@ -385,6 +385,15 @@ fn a_login_typed_into_an_address_is_not_kept() {
         ("https://hunter2@host/o/r", ""),
         ("https://hunter2host/o/r", ""),
         ("", ""),
+        ("GIT_TOKEN", "GIT_TOKEN"),
+        ("GIT_TOKEN=", ""),
+        ("GIT_TOKEN=hunter2", ""),
+        ("GIT_TOKEN", ""),
+        ("", ""),
+        ("-chttp.extraHeader", "-chttp.extraHeader"),
+        ("-chttp.extraHeader=", ""),
+        ("-chttp.extraHeader=hunter2", ""),
+        ("", ""),
         ("https://host/o/r", "https://host/o/r"),
     ] {
         clone_action(&mut app, clone::Action::Address(clone::Typed(typed.into())));
