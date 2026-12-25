@@ -4301,6 +4301,9 @@ pub(super) fn begin_work(
 /// How long new work waits for a conversation that is pausing or changing
 /// accounts.
 const SETTLING: Duration = Duration::from_secs(6);
+/// Why an answer that waited isn't sent.
+const ANSWER_RIGHTS_CHANGED: &str =
+    "Not sent. This session's permissions changed while the answer waited. Answer again.";
 /// Why a conversation between two accounts takes no message yet.
 const CHANGING_ACCOUNTS: &str = "The conversation is changing accounts. Send again once it has.";
 
@@ -4460,6 +4463,32 @@ pub(super) fn submit_answer(
         continuation::restored(host, chat, handle, until, until, true)?;
     }
     submit_begun(begin_work(host, chat, handle), submit)
+}
+
+/// Whether `action` allows more than `request` asks. An approved plan sets the
+/// mode its turn goes on in, and an answer that lasts covers later requests.
+/// Both wait for the mode chosen last, whoever gives them.
+fn answer_widens(request: &chat::Request, action: &str) -> bool {
+    !chat::declines(action)
+        && (chat::plan_approval_mode(action).is_some() || !request.answers_alone(action))
+}
+
+/// What a caller's answer was checked against. An answer can wait for its
+/// chat's mode after that, while the caller's own permissions change.
+struct AnswerRights {
+    ceiling: Option<crate::agent_execution::permission::Ceiling>,
+    reaches_any: bool,
+}
+
+impl AnswerRights {
+    fn still_hold(&self, host: &SharedHost, authority: &Authority) -> Result<(), Rejection> {
+        let ceiling = caller_ceiling(host, authority).map_err(Rejection::Refused)?;
+        let answerer = Answerer::of(host, authority).map_err(Rejection::Refused)?;
+        if ceiling == self.ceiling && answerer.reaches_any() == self.reaches_any {
+            return Ok(());
+        }
+        Err(Rejection::Refused(ANSWER_RIGHTS_CHANGED.into()))
+    }
 }
 
 fn submit_begun(
@@ -6294,6 +6323,10 @@ fn control(
             let choice = offered(request, &action)?;
             let provider = target.provider();
             let caller = caller_ceiling(host, authority)?;
+            let rights = AnswerRights {
+                ceiling: caller.clone(),
+                reaches_any: answerer.reaches_any(),
+            };
             let answers = resolve_answer_fields(request, answers)?;
             // An agent that runs with nothing asking gives any answer the
             // request offers: it may do what each of them allows by itself.
@@ -6354,6 +6387,7 @@ fn control(
                 }
                 None => ceiling.approval_refusal(),
             };
+            let widens = answer_widens(request, &action);
             let command = Command::Answer {
                 request_id: request_id.clone(),
                 action,
@@ -6372,10 +6406,18 @@ fn control(
                         .or_else(|| ceiling.as_ref().map(refusal))
                         .unwrap_or_else(|| settled_run_refusal(&target))
                 })?;
-            } else if limited {
-                handle.answer_by_agent(command)?;
             } else {
-                handle.command(command)?;
+                let chat = target.session().ok_or(NO_LIVE_PROVIDER)?;
+                submit_answer(host, chat, handle, widens, || {
+                    if widens {
+                        rights.still_hold(host, authority)?;
+                    }
+                    if limited {
+                        handle.answer_by_agent(command)
+                    } else {
+                        handle.try_command(command)
+                    }
+                })?;
             }
             if let Some(synchronization) = synchronization {
                 torture_fault::hit(torture_fault::APPROVAL_AFTER_PROVIDER_BEFORE_SYNC);
@@ -6858,11 +6900,12 @@ pub(super) fn console(
     }
     let reads = matches!(command, crate::agent_execution::ConsoleCommand::Read { .. });
     let operator = Operator::of(host, authority, terminal.id, peer, reads);
-    operate_console(host, &registry, &agent, command, operator)
+    operate_console(host, authority, &registry, &agent, command, operator)
 }
 
 fn operate_console(
     host: &SharedHost,
+    authority: &Authority,
     registry: &SharedRegistry,
     agent: &Agent,
     command: crate::agent_execution::ConsoleCommand,
@@ -7004,6 +7047,7 @@ fn operate_console(
             }
             let gate = agent_gate(host, id);
             let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+            let mut widens = false;
             if let Command::Answer {
                 request_id, action, ..
             } = &command
@@ -7016,6 +7060,7 @@ fn operate_console(
                     .find(|request| request.id == *request_id)
                     .ok_or(chat::PROMPT_GONE)?;
                 let choice = offered(request, action)?;
+                widens = answer_widens(request, action);
                 if let Some(withheld) = operator.withheld(id, agent.spec.provider, request, choice)
                 {
                     if !withheld.may_decline {
@@ -7061,6 +7106,16 @@ fn operate_console(
             // Asking for another plan begins a turn, as a message does.
             let told = if matches!(command, Command::RevisePlan { .. }) {
                 submit_work(Some(host), terminal.id, &handle, || {
+                    handle.try_command(command)
+                })
+            } else if widens {
+                submit_answer(host, terminal.id, &handle, true, || {
+                    // The mode that arrived can be the agent's own.
+                    if let Operator::Caller(rights) = operator
+                        && rights != console_operator::Rights::of(host, authority)
+                    {
+                        return Err(Rejection::Refused(ANSWER_RIGHTS_CHANGED.into()));
+                    }
                     handle.try_command(command)
                 })
             } else {
