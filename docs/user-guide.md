@@ -761,7 +761,8 @@ If a worktree can't be created, a notice names the branch and says why, wherever
 you are in the window. **Edit…** in it, or on the failed row, opens the dialog
 again with what you typed. When a checkout failed, or **Cancel** stopped it, Git
 removes its folder and keeps the branch it made; the message says so, and
-creating the worktree again uses that branch.
+creating the worktree again uses that branch. If Git couldn't finish that, the
+message says to check the folder, and to use another name.
 
 If cagents stops while a worktree is being made, it checks what was created when
 it starts again, and never repeats the command by itself. If it can't tell what
