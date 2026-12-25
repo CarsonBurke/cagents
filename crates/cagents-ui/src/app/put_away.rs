@@ -7,7 +7,8 @@
 //! one. So do a notification, search and Reopen closed pane. A chat that is
 //! done and seen closes as it always did. Ending one that still works is its
 //! own action, End chat. One this window can't ask about for now, as while its
-//! connection is lost, may be at work, so it only loses its tab too.
+//! connection is lost or its projects load, may be at work, so it only loses
+//! its tab too.
 //!
 //! Which tabs are away belongs to this window and is saved with it. The strip
 //! still holds the pane, hidden as a closing one is, so everything that counts
@@ -94,7 +95,7 @@ impl Cagents {
                     && !self.chat_close_owned(card)
                     && !self.holds_reopen(card)
                     && !self.reopen_pending(card)
-                    && !self.chat_awaiting_admission(card) =>
+                    && (!self.chat_awaiting_admission(card) || self.chat_awaits_its_view(card)) =>
             {
                 activity.is_some_and(goes_on)
                     || self.chat_working_session(card).is_some()

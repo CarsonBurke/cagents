@@ -1184,6 +1184,32 @@ impl Cagents {
         matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime)) if runtime.awaiting_admission())
     }
 
+    /// Whether `card` waits to be admitted to a view that lists it with the
+    /// conversation it holds, as while projects load or the service has just
+    /// been replaced. That conversation may be at work, and closing the pane
+    /// takes it out of every window, unlike saved text no view lists.
+    pub(in crate::app) fn chat_awaits_its_view(&self, card: CardId) -> bool {
+        self.chat_awaiting_admission(card)
+            && !self.is_retained_chat_copy(card)
+            && !self.shared_views.quarantined.contains(&card)
+            && self.card_state(card).is_some_and(|state| {
+                let CardKind::Chat(held) = &state.kind else {
+                    return false;
+                };
+                !held.is_unstarted()
+                    && self
+                        .workspace_model
+                        .views
+                        .iter()
+                        .flat_map(|view| &view.panes)
+                        .any(|pane| {
+                            pane.id == card
+                                && matches!(&pane.kind, CardKind::Chat(listed)
+                                    if listed.id == held.id)
+                        })
+            })
+    }
+
     /// A local-only pane holding its exact saved source is an inert draft.
     /// Its custody survives the pane that originally held the conversation.
     pub(in crate::app) fn is_retained_chat_copy(&self, card: CardId) -> bool {

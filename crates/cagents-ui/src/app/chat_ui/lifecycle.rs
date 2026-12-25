@@ -3181,10 +3181,10 @@ impl Cagents {
     }
     /// The conversation a close of `card` would stop while it is working, or
     /// while something it left running goes on, and whether that is known.
-    /// This window may be unable to tell: it is still attaching, lost the
-    /// connection and is getting it back, can't reach the daemon, failed to
-    /// attach to a start made elsewhere, or still holds the draft that start
-    /// came from.
+    /// This window may be unable to tell: it is still attaching, waits for
+    /// the view that lists the pane, lost the connection and didn't get it
+    /// back, can't ask the service on the chat's device, failed to attach to
+    /// a start made elsewhere, or still holds the draft that start came from.
     pub(in crate::app) fn chat_working_session(&self, card: CardId) -> Option<(TerminalId, bool)> {
         let Some(CardKind::Chat(session)) = self.card_state(card).map(|state| &state.kind) else {
             return None;
@@ -3232,10 +3232,15 @@ impl Cagents {
                     }
                 }
             }
+            Some(CardRuntime::Chat(runtime))
+                if !runtime.latest_snapshot().exited && self.chat_awaits_its_view(card) =>
+            {
+                false
+            }
             _ if self.chat_out_of_reach(card) => false,
-            // A pane whose provider stopped, or whose connection nothing is
-            // bringing back, says so already, and closing is how the reader
-            // clears it.
+            // A pane whose provider stopped, or that was told why it can't
+            // be brought back, says so already, and closing is how the
+            // reader clears it.
             Some(CardRuntime::Chat(runtime))
                 if runtime.disconnected
                     || runtime
@@ -3329,7 +3334,10 @@ impl Cagents {
         if let Some(closed) = self.close_fenced_card(card) {
             return closed;
         }
-        if self.chat_awaiting_admission(card) {
+        // Saved text no view lists has no conversation of its own to stop.
+        // One a view lists leaves every window, so it is stopped below.
+        let awaits_view = self.chat_awaits_its_view(card);
+        if self.chat_awaiting_admission(card) && !awaits_view {
             return self.remove_chat_card(card, None).unwrap_or_else(Task::none);
         }
         // A reopened conversation still being prepared has started nothing
@@ -3441,8 +3449,15 @@ impl Cagents {
         // Capture the retirement capability before the synchronous removal
         // drops the surface. In-flight operations move to the detached ledger
         // only after commit succeeds, and retire when their own answer lands.
-        let pending = self.chat_ui.phases.contains_key(&card);
-        if !pending && self.chat_ui.close_refused.contains(&session.id) {
+        // An attachment made while projects load only reads what already
+        // runs and retires nothing when it lands, so this close does.
+        let pending = self.chat_ui.phases.get(&card).is_some_and(|phase| {
+            !matches!(phase, Phase::Starting(attempt)
+                if attempt.reopening_admission.is_some())
+        });
+        // A pane its view has yet to admit could be attached under a close
+        // held on it, so it goes now and a refusal is reported instead.
+        if !pending && !awaits_view && self.chat_ui.close_refused.contains(&session.id) {
             let handle = match self.cards.get(&card) {
                 Some(CardRuntime::Chat(runtime)) if runtime.connected() => runtime
                     .handle()

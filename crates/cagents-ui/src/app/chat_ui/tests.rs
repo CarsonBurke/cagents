@@ -44695,6 +44695,66 @@ fn only_the_primarys_panes_attach_through_reopening_admission() {
     }
 }
 
+/// A chat its view lists may be at work while this window waits to be let
+/// back in, as while projects load. Ending it asks first and then stops it,
+/// whether or not an attachment is out for it; its tab alone ends nothing
+/// (#9818). Saved text no view lists has nothing to ask about or to stop.
+#[test]
+fn a_chat_waiting_for_its_view_asks_and_is_stopped_when_closed() {
+    let proof = crate::model::HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("admission-host"),
+        boot_id: crate::model::BootId::new("admission-boot"),
+        host_incarnation: crate::model::HostIncarnation::new("admission-incarnation"),
+    };
+    let waiting = |listed: bool, lost: bool| {
+        let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+        if listed {
+            share_close_source(&mut app, card);
+        }
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.connection = Connection::AwaitingAdmission;
+        runtime.disconnected = lost;
+        app.sidebar_state.clear_agent_activity(card);
+        (app, card)
+    };
+    for (lost, attaching) in [(false, false), (true, false), (true, true)] {
+        let case = format!("lost {lost}, attaching {attaching}");
+        let (mut app, card) = waiting(true, lost);
+        let source = chat_runtime(&app, card).session.clone();
+        if attaching {
+            drop(app.attach_reopening_chat(
+                card,
+                source.clone(),
+                crate::workspace_model::views::Scope::Channel(crate::model::ChannelId::new()),
+                proof.clone(),
+            ));
+            assert!(app.chat_ui.phases.contains_key(&card), "{case}");
+        }
+        assert_eq!(
+            app.chat_working_session(card),
+            Some((source.id, false)),
+            "{case}"
+        );
+        drop(app.update(Message::EndCard(card)));
+        assert!(app.chat_close_asked(card), "{case}");
+        drop(app.update(Message::ConfirmChatClose));
+        assert!(!app.card_state(card).unwrap().existence.is_open(), "{case}");
+        assert!(app.background_close_for_test(card).is_some(), "{case}");
+        assert!(app.chat_ui.abandoned.is_empty(), "{case}");
+    }
+
+    let (mut app, card) = waiting(true, true);
+    drop(app.update(Message::CloseCard(card)));
+    assert!(app.card_state(card).unwrap().existence.is_open());
+    assert!(app.is_put_away(card));
+    assert!(app.background_close_for_test(card).is_none());
+
+    let (mut app, card) = waiting(false, true);
+    drop(app.begin_chat_close(card));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+    assert!(app.background_close_for_test(card).is_none());
+}
+
 /// Claude Code's to-do list is the plan the card above the transcript pins,
 /// so its call draws no row of its own; one that failed changed nothing and
 /// says so, and another provider's tool of that name is only a tool.
