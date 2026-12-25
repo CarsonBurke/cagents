@@ -12762,3 +12762,156 @@ fn a_chat_whose_provider_ended_goes_on_in_the_narrower_of_shown_and_chosen() {
     assert_eq!(keeps(Some("untrusted/workspace-write"), narrow), None);
     assert_eq!(keeps(Some("unheard/of"), narrow), None);
 }
+
+/// Non-automation `agent send` queued behind sign-in stays held (does not
+/// cascade queued prompts behind it), reports the wait reason in `status`,
+/// and resumes once on `Event::LoginRecovered`.
+#[test]
+fn a_queued_agent_send_behind_sign_in_stays_held_and_resumes_once_on_login_recovery() {
+    if isolated("host::agent_execution::continuation::tests::a_queued_agent_send_behind_sign_in_stays_held_and_resumes_once_on_login_recovery").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    agent
+        .chat
+        .accounts
+        .keep(&agent.chat.accounts.default, UsageStatus::NeedsLogin, 0.0);
+    let first = agent.submit("SIGNED_OUT");
+    eventually("the signed-out run being held", || agent.is_held(first));
+    let second = agent.submit("Follow up after sign-in");
+    agent.chat.scan();
+
+    // Run 1 stays held and Run 2 stays queued behind it without cascading.
+    assert!(agent.is_held(first));
+    assert_eq!(
+        agent.registry(|registry| registry.run_ahead_of(second).unwrap()),
+        Some(first)
+    );
+    assert_eq!(agent.chat.prompts().len(), 2);
+
+    // `Operation::Status` surfaces the held head's wait reason on Run 2.
+    let Reply::Status { run, .. } = process(
+        &agent.chat.host,
+        Authority::default(),
+        Operation::Status(agent.agent),
+    )
+    .unwrap() else {
+        panic!("expected status reply");
+    };
+    assert_eq!(run.id, second);
+    assert_eq!(run.state, RunState::Accepted);
+    let diagnostic = run.result.diagnostic.as_deref().unwrap_or_default();
+    assert!(
+        diagnostic.starts_with("Queued behind an earlier run: Waiting for Claude Code sign-in"),
+        "{diagnostic}"
+    );
+
+    // Recovering login wakes the held head via `Event::LoginRecovered`, carries
+    // it on once with `CONTINUE_SIGNED_IN`, and then advances Run 2.
+    let handle = agent.chat.handle(agent.chat.chat.id);
+    std::fs::write(agent.chat.root.join("signed-in"), "").unwrap();
+    agent.chat.command(
+        agent.chat.chat.id,
+        Command::ResumeAfterLogin {
+            failure: handle.failure().unwrap(),
+            expected: None,
+        },
+    );
+    eventually("login recovery clearing the failure", || {
+        handle.failure().is_none()
+    });
+    agent.chat.scan();
+
+    assert_eq!(
+        run_ended(&agent.chat.host, first).state,
+        RunState::Succeeded
+    );
+    assert_eq!(
+        run_ended(&agent.chat.host, second).state,
+        RunState::Succeeded
+    );
+    let prompts = agent.chat.prompts();
+    assert_eq!(prompts.len(), 4, "{prompts:?}");
+    assert!(prompts[2].contains(chat::CONTINUE_SIGNED_IN), "{prompts:?}");
+    assert!(
+        prompts[3].contains("Follow up after sign-in"),
+        "{prompts:?}"
+    );
+}
+
+/// Non-automation `agent send` queued behind a missing/unexecutable CLI holds
+/// Run 1 with a clear wait diagnostic (does not cascade Run 2+), and resumes
+/// both prompts once the CLI is executable again.
+#[test]
+fn a_queued_agent_send_behind_a_missing_cli_stays_held_and_resumes_once_restored() {
+    use std::os::unix::fs::PermissionsExt;
+    if isolated("host::agent_execution::continuation::tests::a_queued_agent_send_behind_a_missing_cli_stays_held_and_resumes_once_restored").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    agent
+        .chat
+        .accounts
+        .keep(&agent.chat.accounts.default, UsageStatus::Ok, 0.1);
+    let id = agent.chat.chat.id;
+    agent.chat.save_pane(agent.chat.session(id));
+    pause(&agent.chat.handle(id));
+
+    // Break the provider executable so reopening fails before any prompt goes.
+    let cli = agent.chat.root.join("bin/claude");
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let first = agent.submit("First prompt after CLI broke");
+    eventually("the launch-failed run being held", || agent.is_held(first));
+    let second = agent.submit("Second prompt behind launch failure");
+    agent.chat.scan();
+
+    assert!(agent.is_held(first));
+    assert_eq!(
+        agent.registry(|registry| registry.run_ahead_of(second).unwrap()),
+        Some(first)
+    );
+    let Reply::Status { run, .. } = process(
+        &agent.chat.host,
+        Authority::default(),
+        Operation::Status(agent.agent),
+    )
+    .unwrap() else {
+        panic!("expected status reply");
+    };
+    assert_eq!(run.id, second);
+    assert_eq!(run.state, RunState::Accepted);
+    let diagnostic = run.result.diagnostic.as_deref().unwrap_or_default();
+    assert!(
+        diagnostic.starts_with(
+            "Queued behind an earlier run: Waiting because Claude Code could not start"
+        ),
+        "{diagnostic}"
+    );
+
+    // Restoring the CLI lets the courier release Run 1 and then Run 2, once each.
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    agent.chat.scan();
+
+    assert_eq!(
+        run_ended(&agent.chat.host, first).state,
+        RunState::Succeeded
+    );
+    assert_eq!(
+        run_ended(&agent.chat.host, second).state,
+        RunState::Succeeded
+    );
+    let prompts = agent.chat.prompts();
+    let count = |needle: &str| {
+        prompts
+            .iter()
+            .filter(|prompt| prompt.contains(needle))
+            .count()
+    };
+    assert_eq!(count("First prompt after CLI broke"), 1, "{prompts:?}");
+    assert_eq!(
+        count("Second prompt behind launch failure"),
+        1,
+        "{prompts:?}"
+    );
+}

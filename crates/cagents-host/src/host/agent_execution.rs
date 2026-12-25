@@ -1585,7 +1585,8 @@ fn start_with_interrupt(
         run: run.clone(),
         created: true,
     };
-    // Ends a run that can't go on with the turn it was cut off in.
+    // Ends a run that can't go on with the turn it was cut off in, or leaves
+    // it queued when a launch failure held it instead of draining the queue.
     let agent_id = agent.id;
     let give_up = |chat: Option<&chat::Session>, error: String| {
         if cut_off
@@ -1598,7 +1599,15 @@ fn start_with_interrupt(
             host.execution().reopening_ended(agent_id);
             return Ok((Start::Sent { resumed: false }, None));
         }
-        Err(fail(error))
+        let error = fail(error);
+        if registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_run_is_held(id)?
+        {
+            return Ok((Start::Queued { behind: None }, None));
+        }
+        Err(error)
     };
     match provider {
         Some(Provider::Busy(target)) => Ok((Start::Queued { behind: None }, target)),
@@ -4039,6 +4048,18 @@ fn note_cut(registry: &Registry, run: &mut Run) -> Result<(), String> {
     Ok(())
 }
 
+/// Tells whoever reads an accepted `run` why it (or the held run ahead of it)
+/// is waiting.
+fn note_wait(registry: &Registry, run: &mut Run) -> Result<(), String> {
+    if let Some(said) = registry.agent_run_wait_diagnostic(run)? {
+        run.result.diagnostic = Some(match run.result.diagnostic.take() {
+            Some(other) => format!("{other}\n{said}"),
+            None => said,
+        });
+    }
+    Ok(())
+}
+
 /// A live parent turn can be working ahead of the standing run. Preserve
 /// a blocking interruption so an owner can still resolve it.
 pub(super) fn agent_state(host: &SharedHost, agent: &Agent, recorded: State) -> State {
@@ -5472,6 +5493,7 @@ pub(super) fn process(
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             note_takeover(&registry, &mut run)?;
             note_cut(&registry, &mut run)?;
+            note_wait(&registry, &mut run)?;
             Ok(Reply::Status { agent, run })
         }
         Operation::Run(id) => {
@@ -5485,6 +5507,7 @@ pub(super) fn process(
             }
             note_takeover(&registry, &mut run)?;
             note_cut(&registry, &mut run)?;
+            note_wait(&registry, &mut run)?;
             Ok(Reply::Status { agent, run })
         }
         Operation::Submitted(key) => {

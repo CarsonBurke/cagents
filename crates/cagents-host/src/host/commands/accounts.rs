@@ -229,7 +229,7 @@ fn stop(accounts: &AccountSelection, spec: &Spec, account: &Account) -> Option<A
             .stopped_when_read(account, model, effort)
             .map(|cause| match cause {
                 Cause::SignIn => AdmissionBlock::LoginNeeded,
-                Cause::Usage | Cause::Capacity | Cause::Connection => out(),
+                Cause::Usage | Cause::Start | Cause::Capacity | Cause::Connection => out(),
             }),
     }
 }
