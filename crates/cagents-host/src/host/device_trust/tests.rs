@@ -56,6 +56,29 @@ fn refused(host: &SharedHost, client: ClientId, request: crate::terminal::ipc::C
     assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
 }
 
+/// Reviewing a candidate and settling it, asked with `authority`.
+fn reviews(authority: &Authority) -> Vec<crate::terminal::ipc::ClientRequest> {
+    use crate::candidates::{Feedback, FeedbackDestination, Request as Candidates};
+    let id = uuid::Uuid::new_v4();
+    [
+        Candidates::Feedback {
+            id,
+            feedback_id: uuid::Uuid::new_v4(),
+            feedback: Feedback::Comment("Please revise".into()),
+            destination: FeedbackDestination::Author,
+        },
+        Candidates::EnsureChannel { id },
+        Candidates::Discard { id },
+        Candidates::MarkViewed { id, through_ms: 1 },
+    ]
+    .into_iter()
+    .map(|request| crate::terminal::ipc::ClientRequest::Candidates {
+        authority: authority.clone(),
+        request,
+    })
+    .collect()
+}
+
 fn store() -> (tempfile::TempDir, PathBuf) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("data").join("device-trust.json");
@@ -530,6 +553,9 @@ fn forgetting_or_rekeying_a_peer_ends_its_open_connections_at_once() {
         assert!(peer_origin(&host, authority).unwrap().is_err());
         assert!(delivery.is_closed(), "closed at once, not when it lapses");
         refused(&host, client, crate::terminal::ipc::ClientRequest::List);
+        for request in reviews(authority) {
+            refused(&host, client, request);
+        }
     }
     assert!(peer_origin(&host, &c).unwrap().is_ok());
     assert!(!deliveries[2].is_closed());
@@ -616,7 +642,10 @@ fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
             authority: Authority::default(),
             operation: crate::agent_execution::Operation::List,
         },
-    ] {
+    ]
+    .into_iter()
+    .chain(reviews(&Authority::default()))
+    {
         let error =
             super::super::agent_execution::terminals::admit(&host, client, &request).unwrap_err();
         assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
@@ -626,10 +655,39 @@ fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
             "{request:?}"
         );
     }
+    // Full approvals there make it no agent with Full approvals here, so what
+    // it asks with its own capability is refused where candidates are kept.
+    let candidates = path.with_file_name("candidates.sqlite3");
+    let candidates = super::super::candidates::Handle::at(&candidates).unwrap();
+    host.services().set_candidates(Some(candidates.clone()));
+    for request in reviews(&authority) {
+        let error =
+            super::super::client::process_request(&host, client, request.clone()).unwrap_err();
+        assert_eq!(
+            error.code,
+            ProtocolErrorCode::PermissionDenied,
+            "{request:?}"
+        );
+    }
+    let given = crate::candidates::items::ItemRequest::Give {
+        comments: Vec::new(),
+        session: None,
+    };
+    let error = candidates
+        .process_items(&host, authority.clone(), given)
+        .unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+    assert_eq!(
+        super::super::agent_execution::terminals::full_agent(&host, &authority),
+        Ok(false)
+    );
     // Nor does the connection that relays its mail, or it itself, merge, remove
     // or restore a worktree, or approve a project's setup commands.
     let relay: ClientId = 8;
     host.peers().lock().issue_relay(relay, peer);
+    for request in reviews(&authority) {
+        refused(&host, relay, request);
+    }
     for client in [client, relay] {
         let error = super::super::agent_execution::terminals::admit_person_or_full(&host, client)
             .unwrap_err();
@@ -708,4 +766,37 @@ fn a_linked_computers_lists_keep_one_pace_and_their_failures_are_told_once() {
     peers.revoke(peer);
     assert!(!peers.listing_began_failing(peer, true));
     assert_eq!(peers.take_listing_turn(peer, now, pace), Ok(()));
+}
+
+#[test]
+fn a_peer_without_a_readable_label_is_named_another_computer() {
+    let (_directory, path) = store();
+    let peer = uuid::Uuid::new_v4();
+
+    // Missing trust store and unknown peer both fall back to "another computer".
+    assert_eq!(computer_at(&path, peer), ANOTHER_COMPUTER);
+
+    for blank in ["", "   ", "; []"] {
+        process_at(
+            &path,
+            Request::RegisterPeer {
+                peer,
+                label: blank.into(),
+                key: key(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(computer_at(&path, peer), ANOTHER_COMPUTER, "{blank:?}");
+    }
+
+    register(&path, peer, key(1));
+    assert_eq!(computer_at(&path, peer), "laptop");
+
+    process_at(&path, Request::ForgetPeer { peer }).unwrap();
+    assert_eq!(computer_at(&path, peer), ANOTHER_COMPUTER);
+
+    // An unreadable or corrupt trust store also falls back rather than failing.
+    register(&path, peer, key(1));
+    std::fs::write(&path, "{not json").unwrap();
+    assert_eq!(computer_at(&path, peer), ANOTHER_COMPUTER);
 }

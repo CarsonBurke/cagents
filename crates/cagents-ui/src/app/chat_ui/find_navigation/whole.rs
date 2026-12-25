@@ -168,12 +168,45 @@ pub struct Ask {
     pub after: Duration,
 }
 
+/// Which kinds of authors appear among the listed matches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::app::chat_ui) struct Authors(u8);
+
+impl Authors {
+    const ALL: [Author; 4] = [Author::Person, Author::Agent, Author::Step, Author::Output];
+
+    const fn bit(author: Author) -> u8 {
+        1 << match author {
+            Author::Person => 0,
+            Author::Agent => 1,
+            Author::Step => 2,
+            Author::Output => 3,
+        }
+    }
+
+    fn insert(&mut self, author: Author) {
+        self.0 |= Self::bit(author);
+    }
+
+    fn contains(self, author: Author) -> bool {
+        self.0 & Self::bit(author) != 0
+    }
+
+    pub(in crate::app::chat_ui) fn iter(self) -> impl Iterator<Item = Author> {
+        Self::ALL
+            .into_iter()
+            .filter(move |author| self.contains(*author))
+    }
+}
+
 #[derive(Debug, Default)]
 pub(in crate::app::chat_ui) struct Whole {
     hits: BTreeMap<u64, Hit>,
     /// The places of the matches that are counted and stepped through, from
     /// the newest.
     listed: Vec<u64>,
+    /// Which kinds of authors appear among `listed`.
+    listed_authors: Authors,
     /// Changes whenever a match or its place in `listed` does.
     listing: u64,
     /// How many of the matches the person or the agent wrote, rather than a
@@ -440,6 +473,7 @@ impl Whole {
     /// Lists the matches anew.
     fn list(&mut self) {
         self.listed.clear();
+        self.listed_authors = Authors::default();
         self.said = 0;
         self.list_from(None);
     }
@@ -451,6 +485,9 @@ impl Whole {
             self.said += usize::from(said);
             if said || !self.said_only {
                 self.listed.push(*at);
+                if let Some(author) = hit.row.author {
+                    self.listed_authors.insert(author);
+                }
             }
         }
         self.keep_row();
@@ -1145,6 +1182,10 @@ impl Whole {
     /// How many matches are listed.
     pub(in crate::app::chat_ui) fn len(&self) -> usize {
         self.listed.len()
+    }
+    /// Which kinds of authors appear among the listed matches.
+    pub(in crate::app::chat_ui) fn listed_authors(&self) -> Authors {
+        self.listed_authors
     }
     /// How many matches the person or the agent wrote, and how many are in
     /// commands and their output.

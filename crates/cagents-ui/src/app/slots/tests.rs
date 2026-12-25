@@ -1738,3 +1738,287 @@ fn narrow_workspace_compacts_add_slot_control_while_preserving_its_accessible_na
     assert!(app.slots_add_compact());
     assert!(buttons(&app).iter().any(|label| label == "Add slot"));
 }
+
+struct ThreeWorktreeSlotsFixture {
+    app: Cagents,
+    saved_view: String,
+    ch_1: ChannelId,
+    card_1: CardId,
+    card_2: CardId,
+    card_3: CardId,
+    wt1: PathBuf,
+    wt3: PathBuf,
+    _directory: tempfile::TempDir,
+}
+
+fn three_worktree_slots_fixture() -> ThreeWorktreeSlotsFixture {
+    let directory = tempfile::tempdir().unwrap();
+    let wt1 = directory.path().join("alpha-main");
+    let wt2 = directory.path().join("alpha-wt2");
+    let wt3 = directory.path().join("alpha-wt3");
+    for path in [&wt1, &wt2, &wt3] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let project = ProjectId::new();
+    let worktree = |path: &Path, branch: &str| {
+        SidebarWorktree::new(
+            WorktreeId::new(),
+            path.to_path_buf(),
+            Some(branch.into()),
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+    };
+    *app.sidebar_model.projects = vec![SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "alpha".into(),
+        wt1.join(".git"),
+        vec![
+            worktree(&wt1, "main"),
+            worktree(&wt2, "wt2"),
+            worktree(&wt3, "wt3"),
+        ],
+        Vec::new(),
+    )];
+    app.settings.set_experiment(Experiment::WorkspaceView, true);
+    app.settings.panes_side_by_side = 3;
+
+    let [card_1, card_2, card_3] = [terminal(&wt1), terminal(&wt2), terminal(&wt3)];
+    let [card_1_id, card_2_id, card_3_id] = [card_1.id, card_2.id, card_3.id];
+    let [ch_1, ch_2, ch_3] = [ChannelId::new(), ChannelId::new(), ChannelId::new()];
+    let channel = |id, ordinal, title: &str, card: CardId, checkout: &Path| ProjectChannel {
+        id,
+        project_id: project,
+        title: title.into(),
+        title_source: Default::default(),
+        ordinal,
+        shared: false,
+        focused: Some(card),
+        cards: vec![card],
+        checkout: Some(checkout.to_path_buf()),
+    };
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.channels = vec![
+        channel(ch_1, 0, "One", card_1_id, &wt1),
+        channel(ch_2, 1, "Two", card_2_id, &wt2),
+        channel(ch_3, 2, "Three", card_3_id, &wt3),
+    ];
+    durable.active_channel = Some(ch_1);
+    durable.active_worktree = Some(wt1.clone());
+    durable.focused = Some(card_1_id);
+    durable.cards = vec![card_1, card_2, card_3].into();
+
+    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    app.workspace.resize_viewport(1200.0);
+    drop(app.restore_window_view(None, None));
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenInNewSlot(
+        SelectionRow::Channel(ch_2),
+    ))));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenInNewSlot(
+        SelectionRow::Channel(ch_3),
+    ))));
+    // Return active_channel to ch_1 while keeping all three slots, then focus slot 3.
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: ch_1,
+    })));
+    drop(app.update(Message::FocusCard(card_3_id)));
+    assert!(app.slots_shown());
+    assert_eq!(
+        app.slots_ui.slots.cards(),
+        [card_1_id, card_2_id, card_3_id]
+    );
+    assert_eq!(app.durable.active_channel, Some(ch_1));
+    assert_eq!(app.workspace.focused(), Some(card_3_id));
+    assert_eq!(app.durable.focused, Some(card_3_id));
+    assert_eq!(
+        app.sidebar_state
+            .active_worktree()
+            .map(|key| key.canonical_path.as_path()),
+        Some(wt3.as_path())
+    );
+
+    let mut sidebar = serde_json::to_value(app.sidebar_state.saved_view()).unwrap();
+    sidebar["files_query"] = serde_json::json!("slot-three");
+    sidebar["changes_tab"] = serde_json::json!("History");
+    sidebar["expanded_directories"] = serde_json::json!(["src"]);
+    sidebar["toggled_sections"] = serde_json::json!(["Untracked"]);
+    app.sidebar_state
+        .restore_view(serde_json::from_value(sidebar).unwrap());
+
+    let saved_view = serde_json::to_string(&app.capture_window_view()).unwrap();
+    ThreeWorktreeSlotsFixture {
+        app,
+        saved_view,
+        ch_1,
+        card_1: card_1_id,
+        card_2: card_2_id,
+        card_3: card_3_id,
+        wt1,
+        wt3,
+        _directory: directory,
+    }
+}
+
+#[test]
+fn restarting_in_workspace_preserves_focused_slot_and_worktree_panel_state() {
+    let ThreeWorktreeSlotsFixture {
+        app,
+        saved_view,
+        ch_1,
+        card_1,
+        card_2,
+        card_3,
+        wt3,
+        ..
+    } = three_worktree_slots_fixture();
+    let view: WindowView = serde_json::from_str(&saved_view).unwrap();
+
+    let mut restored = super::super::tests::context_inspector_test_app(false);
+    restored.sidebar_model = app.sidebar_model.clone();
+    restored.settings = app.settings.clone();
+    restored.durable = Arc::clone(&app.durable);
+    restored.workspace = Cagents::rebuild_workspace(&restored.durable);
+    restored.workspace.resize_viewport(1200.0);
+    drop(restored.restore_window_view(Some(view), None));
+
+    assert!(restored.slots_shown());
+    assert_eq!(strip(&restored), [card_1, card_2, card_3]);
+    assert_eq!(restored.durable.active_channel, Some(ch_1));
+    assert_eq!(restored.workspace.focused(), Some(card_3));
+    assert_eq!(restored.durable.focused, Some(card_3));
+    assert_eq!(restored.slots_target(), Some(card_3));
+    assert_eq!(
+        restored
+            .sidebar_state
+            .active_worktree()
+            .map(|key| key.canonical_path.as_path()),
+        Some(wt3.as_path())
+    );
+    assert_eq!(restored.sidebar_state.files_query(), "slot-three");
+    assert_eq!(
+        restored.sidebar_state.changes_tab(),
+        sidebar::ChangesTab::History
+    );
+    assert_eq!(restored.sidebar_state.expanded_display_paths(), ["src"]);
+    assert_eq!(
+        serde_json::to_value(restored.sidebar_state.saved_view()).unwrap()["toggled_sections"],
+        serde_json::json!(["Untracked"])
+    );
+}
+
+#[test]
+fn restarting_in_workspace_falls_back_cleanly_when_saved_focus_is_unavailable_or_slots_are_disabled()
+ {
+    let ThreeWorktreeSlotsFixture {
+        app,
+        saved_view,
+        ch_1,
+        card_1,
+        card_2,
+        card_3,
+        wt1,
+        ..
+    } = three_worktree_slots_fixture();
+
+    // Closed focused slot drops out of the workspace, falls back to slot 1,
+    // and does not leak WT 3's panel state onto WT 1.
+    let mut closed_focus = super::super::tests::context_inspector_test_app(false);
+    closed_focus.sidebar_model = app.sidebar_model.clone();
+    closed_focus.settings = app.settings.clone();
+    closed_focus.durable = Arc::clone(&app.durable);
+    Arc::make_mut(&mut closed_focus.durable)
+        .cards
+        .iter_mut()
+        .find(|card| card.id == card_3)
+        .unwrap()
+        .existence = Existence::Closed {
+        tombstone: crate::model::Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: None,
+        },
+    };
+    closed_focus.workspace = Cagents::rebuild_workspace(&closed_focus.durable);
+    closed_focus.workspace.resize_viewport(1200.0);
+    let view: WindowView = serde_json::from_str(&saved_view).unwrap();
+    drop(closed_focus.restore_window_view(Some(view), None));
+    assert!(closed_focus.slots_shown());
+    assert_eq!(closed_focus.slots_ui.slots.cards(), [card_1, card_2]);
+    assert_eq!(strip(&closed_focus), [card_1, card_2]);
+    assert_eq!(closed_focus.workspace.focused(), Some(card_1));
+    assert_eq!(closed_focus.durable.focused, Some(card_1));
+    assert_eq!(
+        closed_focus
+            .sidebar_state
+            .active_worktree()
+            .map(|key| key.canonical_path.as_path()),
+        Some(wt1.as_path())
+    );
+    assert_eq!(closed_focus.sidebar_state.files_query(), "");
+    assert_eq!(
+        closed_focus.sidebar_state.changes_tab(),
+        sidebar::ChangesTab::default()
+    );
+    assert!(
+        closed_focus
+            .sidebar_state
+            .expanded_display_paths()
+            .is_empty()
+    );
+
+    // Open saved_focused outside any restored slot falls back to slot 1.
+    let mut unslotted_focus = super::super::tests::context_inspector_test_app(false);
+    unslotted_focus.sidebar_model = app.sidebar_model.clone();
+    unslotted_focus.settings = app.settings.clone();
+    unslotted_focus.durable = Arc::clone(&app.durable);
+    let outside = terminal(&wt1);
+    let outside_id = outside.id;
+    let durable = Arc::make_mut(&mut unslotted_focus.durable);
+    durable.cards.push(outside);
+    durable.focused = Some(outside_id);
+    unslotted_focus.workspace = Cagents::rebuild_workspace(&unslotted_focus.durable);
+    unslotted_focus.workspace.resize_viewport(1200.0);
+    let view: WindowView = serde_json::from_str(&saved_view).unwrap();
+    drop(unslotted_focus.restore_window_view(Some(view), None));
+    assert!(unslotted_focus.slots_shown());
+    assert_eq!(strip(&unslotted_focus), [card_1, card_2, card_3]);
+    assert_eq!(unslotted_focus.workspace.focused(), Some(card_1));
+    assert_eq!(unslotted_focus.durable.focused, Some(card_1));
+
+    // With the workspace experiment disabled, restore falls back to active_channel
+    // and drops WT 3's panel state rather than applying it to WT 1.
+    let mut non_slots = super::super::tests::context_inspector_test_app(false);
+    non_slots.sidebar_model = app.sidebar_model.clone();
+    non_slots.settings = app.settings.clone();
+    non_slots
+        .settings
+        .set_experiment(Experiment::WorkspaceView, false);
+    non_slots.durable = Arc::clone(&app.durable);
+    non_slots.workspace = Cagents::rebuild_workspace(&non_slots.durable);
+    non_slots.workspace.resize_viewport(1200.0);
+    let view: WindowView = serde_json::from_str(&saved_view).unwrap();
+    drop(non_slots.restore_window_view(Some(view), None));
+    assert!(!non_slots.slots_shown());
+    assert_eq!(non_slots.durable.active_channel, Some(ch_1));
+    assert_eq!(strip(&non_slots), [card_1]);
+    assert_eq!(non_slots.workspace.focused(), Some(card_1));
+    assert_eq!(
+        non_slots
+            .sidebar_state
+            .active_worktree()
+            .map(|key| key.canonical_path.as_path()),
+        Some(wt1.as_path())
+    );
+    assert_eq!(non_slots.sidebar_state.files_query(), "");
+    assert_eq!(
+        non_slots.sidebar_state.changes_tab(),
+        sidebar::ChangesTab::default()
+    );
+    assert!(non_slots.sidebar_state.expanded_display_paths().is_empty());
+}

@@ -639,7 +639,7 @@ fn candidate_in_a_channel(
 
 #[test]
 fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text() {
-    use crate::candidates::FeedbackDelivery;
+    use crate::{candidates::FeedbackDelivery, host::candidates::SentFeedback};
 
     if isolated("candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text")
         .is_some()
@@ -662,7 +662,11 @@ fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text
         &host,
         &candidate,
         channel,
-        feedback_id,
+        &SentFeedback {
+            id: feedback_id,
+            by: None,
+            authority: &Authority::default(),
+        },
         &feedback,
         None,
         None,
@@ -682,8 +686,16 @@ fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text
         Some(Account::system(Provider::Claude).id())
     );
     assert_eq!(
-        candidates::previous_new_feedback(&host, &candidate, feedback_id, &feedback, None, None)
-            .unwrap(),
+        candidates::previous_new_feedback(
+            &host,
+            &candidate,
+            None,
+            feedback_id,
+            &feedback,
+            None,
+            None
+        )
+        .unwrap(),
         Some(FeedbackDelivery::Started {
             agent,
             session: Some(session)
@@ -15019,23 +15031,34 @@ fn answer_fields_resolve_exact_ids_and_unique_short_headers() {
     let error = resolve_answer_fields(&ambiguous, vec![answer("Style", "Brief")]).unwrap_err();
     assert_eq!(
         error,
-        "Request fw-qreq-1 has multiple fields labeled Style; use the full field key: \"Which header style?\", \"Which footer style?\""
+        "Request fw-qreq-1 has multiple fields labeled Style; use the full field key: 'Which header style?', 'Which footer style?'"
     );
     let error = resolve_answer_fields(&ambiguous, vec![answer("style", "Brief")]).unwrap_err();
     assert_eq!(
         error,
-        "Request fw-qreq-1 has multiple fields labeled style; use the full field key: \"Which header style?\", \"Which footer style?\""
+        "Request fw-qreq-1 has multiple fields labeled style; use the full field key: 'Which header style?', 'Which footer style?'"
     );
     // Unknown field on a request with duplicate headers names the full keys, not the ambiguous label.
     let error = resolve_answer_fields(&ambiguous, vec![answer("Other", "x")]).unwrap_err();
     assert_eq!(
         error,
-        "Request fw-qreq-1 has no field Other; accepted fields: \"Which header style?\", \"Which footer style?\""
+        "Request fw-qreq-1 has no field Other; accepted fields: 'Which header style?', 'Which footer style?'"
     );
     // Full keys still succeed even when headers collide.
     assert_eq!(
         resolve_answer_fields(&ambiguous, vec![answer("Which header style?", "Brief")]).unwrap(),
         vec![answer("Which header style?", "Brief")]
+    );
+
+    // Keys with apostrophes or shell metacharacters are shell-quoted so they can be pasted.
+    let metachars = chat::Request {
+        fields: vec![field("What's the $target?", "")],
+        ..request.clone()
+    };
+    let error = resolve_answer_fields(&metachars, vec![answer("Other", "x")]).unwrap_err();
+    assert_eq!(
+        error,
+        "Request fw-qreq-1 has no field Other; accepted field: 'What'\\''s the $target?'"
     );
 
     // Exact field.id always takes precedence over another field's label.

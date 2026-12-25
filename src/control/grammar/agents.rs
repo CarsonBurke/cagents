@@ -237,8 +237,8 @@ pub enum AgentCommand {
 // flattens these options (see `deferred_commands_keep_their_own_summaries`).
 #[derive(Debug, clap::Args)]
 pub struct PromptArgs {
-    /// The prompt, which may begin with `-`; a lone `-` reads standard input.
-    #[arg(value_name = "PROMPT", allow_hyphen_values = true)]
+    /// The prompt; pass `--` before text beginning with `-`, or a lone `-` to read standard input.
+    #[arg(value_name = "PROMPT")]
     pub text: Option<String>,
     /// Read the prompt from this file, or from standard input for `-`.
     #[arg(

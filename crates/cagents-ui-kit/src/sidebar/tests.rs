@@ -22262,11 +22262,8 @@ fn files_filter_toggle_uses_filter_icon_and_keeps_labels() {
     let renderer = headless_renderer();
     let model = panel_model();
     let mut state = panel_state(&model);
-    let closed = files_inspector_panel(&model, &state, false);
-    let closed_names = accessible_names(
-        &renderer,
-        widget::row::with_children(closed.controls).into(),
-    );
+    let closed = files_inspector_panel(&model, &state, false).controls;
+    let closed_names = accessible_names(&renderer, widget::row::with_children(closed).into());
     assert!(
         closed_names.iter().any(|name| name == "Filter files"),
         "{closed_names:?}"

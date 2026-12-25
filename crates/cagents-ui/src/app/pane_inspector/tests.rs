@@ -936,6 +936,8 @@ fn hiding_all_returns_focus_from_the_focused_overlay_to_its_toggle() {
 fn hiding_all_returns_focus_from_a_focused_docked_inspector_to_its_pane() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, card) = worktree_app();
+    // A terminal has the keyboard only in a window that does.
+    app.refresh_ui.focused = true;
     let surface = super::super::tests::unconnected_surface(dir.path(), TerminalId::new());
     app.cards.insert(card, CardRuntime::Terminal(surface));
     drop(app.workspace.resize_viewport(1600.0));
@@ -984,6 +986,8 @@ fn hiding_all_returns_focus_from_a_focused_docked_inspector_to_its_pane() {
 fn hiding_all_returns_focus_from_a_secondary_docked_inspector_to_its_pane() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, secondary) = split_app();
+    // A terminal has the keyboard only in a window that does.
+    app.refresh_ui.focused = true;
     drop(app.clone_focused_pane());
     let primary = app.workspace.focused().unwrap();
     assert_ne!(primary, secondary);
@@ -1028,6 +1032,8 @@ fn hiding_all_returns_focus_from_a_secondary_docked_inspector_to_its_pane() {
 fn hiding_all_with_a_focused_overlay_keeps_outside_focus_and_returns_secondary_docked_focus() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, secondary) = worktree_app();
+    // A terminal has the keyboard only in a window that does.
+    app.refresh_ui.focused = true;
     app.card_state_mut(secondary).unwrap().width_fraction = 0.65;
     app.workspace
         .set_card_width(secondary, crate::workspace::CardWidth::Fraction(0.65))
@@ -1168,6 +1174,8 @@ fn hiding_all_records_owed_chat_keyboard_only_when_closing_inspector_held_focus(
 fn closing_a_docked_inspector_directly_returns_focus_to_its_pane() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, card) = worktree_app();
+    // A terminal has the keyboard only in a window that does.
+    app.refresh_ui.focused = true;
     let surface = super::super::tests::unconnected_surface(dir.path(), TerminalId::new());
     app.cards.insert(card, CardRuntime::Terminal(surface));
     drop(app.workspace.resize_viewport(1600.0));
