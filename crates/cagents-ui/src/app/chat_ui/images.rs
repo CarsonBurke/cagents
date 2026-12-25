@@ -927,6 +927,8 @@ impl Runtime {
         }
         gallery.opener = opener;
         self.image_viewer = Some(gallery);
+        // The transcript it covers isn't redrawn until it closes.
+        self.figures.covered();
     }
 }
 
@@ -1551,6 +1553,13 @@ fn next_viewer_serial() -> u64 {
     SERIAL.fetch_add(1, Ordering::Relaxed)
 }
 
+/// A viewer's read of its picture, stopped when this is dropped.
+struct Reading {
+    _task: iced::task::Handle,
+    /// The memory it waits for, until enough was given back for it.
+    lacking: Option<Pressure>,
+}
+
 pub(in crate::app) struct Gallery {
     entries: Vec<Entry>,
     selected: usize,
@@ -1569,7 +1578,7 @@ pub(in crate::app) struct Gallery {
     /// The pending read or reveal ticket. Zero accepts no completion.
     serial: u64,
     /// The read of the shown entry's whole picture, stopped with the gallery.
-    reading: Option<iced::task::Handle>,
+    reading: Option<Reading>,
     /// The answer the images are shown by, when they are one's.
     answer: Option<figure::Answer>,
     suspended: bool,
@@ -1914,6 +1923,10 @@ impl Gallery {
     pub(in crate::app) fn read(&mut self, host: ViewerHost) -> Task<Message> {
         self.read_whole(host, None)
     }
+    /// The memory its read waits for, until enough was given back for it.
+    fn lacking(&self) -> Option<&Pressure> {
+        self.reading.as_ref()?.lacking.as_ref()
+    }
     /// [`Self::read`], once the memory `wait` names is free.
     fn read_whole(&mut self, host: ViewerHost, wait: Option<Pressure>) -> Task<Message> {
         let entry = &self.entries[self.selected];
@@ -1929,11 +1942,15 @@ impl Gallery {
         let serial = next_viewer_serial();
         self.serial = serial;
         let id = entry.id.clone();
+        let lacking = wait.clone().filter(Pressure::retained);
         let (task, handle) = cosmic::task::future(async move {
-            // Previews have made what room they can. Another read can still
-            // take it first, and they are then asked again.
-            if let Some(pressure) = wait {
-                pressure.available().await;
+            // Previews make what room they can. Another read can still take
+            // it first, and they are then asked again.
+            if let Some(pressure) = wait
+                && let Err(pressure) = pressure.freed().await
+            {
+                let deferred = Viewed::Loaded(Loaded::Deferred(pressure));
+                return action(Action::ViewerLoaded(host, serial, id, deferred));
             }
             let loaded = run_worker(move || source.read())
                 .await
@@ -1941,7 +1958,10 @@ impl Gallery {
             action(Action::ViewerLoaded(host, serial, id, loaded))
         })
         .abortable();
-        self.reading = Some(handle.abort_on_drop());
+        self.reading = Some(Reading {
+            _task: handle.abort_on_drop(),
+            lacking,
+        });
         task
     }
     /// Where the shown picture's whole pixels are read from, if anywhere.
@@ -1985,6 +2005,7 @@ impl Gallery {
         if !self.awaits(serial, id) {
             return;
         }
+        self.reading = None;
         let entry = &mut self.entries[self.selected];
         match loaded.into() {
             Viewed::Loaded(loaded) => {
@@ -2633,6 +2654,44 @@ impl Cagents {
             ViewerHost::Dialog => self.chat_ui.image_dialog.as_mut(),
         }
     }
+    /// Makes room for the picture the viewer `host` shows, if its read lacks
+    /// memory, and says whether it still does. The reader asked for the whole
+    /// picture, so, like a preview they asked for, it outranks the previews
+    /// transcripts read on their own: theirs go, those out of sight first and
+    /// the pane's own last, until it fits.
+    fn make_viewer_room(&mut self, host: ViewerHost) -> bool {
+        let Some(pressure) = self.image_viewer(host).and_then(Gallery::lacking) else {
+            return false;
+        };
+        let own = match host {
+            ViewerHost::Pane(target) => Some(target),
+            ViewerHost::Dialog => None,
+        };
+        let mut missing = self.release_unseen_figures(pressure.missing(), own);
+        let mut panes: Vec<_> = self
+            .cards
+            .values_mut()
+            .filter_map(|card| match card {
+                CardRuntime::Chat(runtime) => Some(runtime),
+                _ => None,
+            })
+            .collect();
+        panes.sort_by_key(|runtime| Some(runtime.target) == own);
+        for runtime in panes {
+            if missing == 0 {
+                break;
+            }
+            missing = evict_ready(runtime, missing);
+        }
+        if missing == 0
+            && let Some(reading) = self
+                .image_viewer_mut(host)
+                .and_then(|gallery| gallery.reading.as_mut())
+        {
+            reading.lacking = None;
+        }
+        missing > 0
+    }
     /// Answers a viewer control or key: `None` for an action that isn't one.
     pub(super) fn image_viewer_action(&mut self, action: &Action) -> Option<Task<Message>> {
         match *action {
@@ -2715,10 +2774,6 @@ impl Cagents {
                 }
                 Some(read)
             }
-            // The reader asked for the whole picture, so, like a preview they
-            // asked for, it outranks the previews transcripts read on their
-            // own: theirs go, those out of sight first and the pane's own
-            // last, until it fits.
             Action::ViewerLoaded(
                 host,
                 serial,
@@ -2731,34 +2786,13 @@ impl Cagents {
                 {
                     return Some(Task::none());
                 }
-                if pressure.retained() {
-                    let own = match host {
-                        ViewerHost::Pane(target) => Some(target),
-                        ViewerHost::Dialog => None,
-                    };
-                    let mut missing = self.release_unseen_figures(pressure.missing(), own);
-                    let mut panes: Vec<_> = self
-                        .cards
-                        .values_mut()
-                        .filter_map(|card| match card {
-                            CardRuntime::Chat(runtime) => Some(runtime),
-                            _ => None,
-                        })
-                        .collect();
-                    panes.sort_by_key(|runtime| Some(runtime.target) == own);
-                    for runtime in panes {
-                        if missing == 0 {
-                            break;
-                        }
-                        missing = evict_ready(runtime, missing);
-                    }
-                }
-                Some(
-                    self.image_viewer_mut(host)
-                        .map_or_else(Task::none, |gallery| {
-                            gallery.read_whole(host, Some(pressure.clone()))
-                        }),
-                )
+                let read = self
+                    .image_viewer_mut(host)
+                    .map_or_else(Task::none, |gallery| {
+                        gallery.read_whole(host, Some(pressure.clone()))
+                    });
+                self.make_image_room();
+                Some(read)
             }
             Action::ViewerLoaded(host, serial, ref id, ref loaded) => {
                 if let Some(gallery) = self.image_viewer_mut(host) {

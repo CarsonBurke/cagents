@@ -3850,11 +3850,11 @@ impl Cagents {
             Action::FigureLoaded(target, id, attempt, outcome) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     let next = images::figure::complete(runtime, id, attempt, outcome);
-                    self.make_figure_room(target);
+                    self.make_image_room();
                     return next;
                 }
             }
-            Action::MakeFigureRoom(target) => self.make_figure_room(target),
+            Action::MakeImageRoom => self.make_image_room(),
             Action::ProbeFigures(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     return images::figure::probe(runtime);

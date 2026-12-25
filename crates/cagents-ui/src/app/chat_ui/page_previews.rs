@@ -500,7 +500,7 @@ impl Runtime {
             Some(selectable_prose::prepare_nearby),
             |shell| {
                 self.page_previews.report_sight(self.target, shell);
-                self.figures.redrawn(self.target, shell);
+                self.figures.redrawn(shell);
                 flow_layout::publish_nearby(shell);
             },
         )
@@ -534,7 +534,7 @@ impl Runtime {
             Some(selectable_prose::prepare_nearby),
             move |shell| {
                 PagePreviews::report_sight_from(&sight_after, target, shell);
-                figures_after.redrawn(target, shell);
+                figures_after.redrawn(shell);
                 flow_layout::publish_nearby(shell);
             },
         )
@@ -567,7 +567,7 @@ impl Runtime {
             Some(selectable_prose::prepare_nearby),
             move |shell| {
                 PagePreviews::report_sight_from(&sight_after, target, shell);
-                figures_after.redrawn(target, shell);
+                figures_after.redrawn(shell);
                 flow_layout::publish_nearby(shell);
             },
         )
@@ -598,7 +598,7 @@ impl Runtime {
             Some(selectable_prose::prepare_nearby),
             move |shell| {
                 PagePreviews::report_sight_from(&sight_after, target, shell);
-                figures_after.redrawn(target, shell);
+                figures_after.redrawn(shell);
                 flow_layout::publish_nearby(shell);
             },
         )

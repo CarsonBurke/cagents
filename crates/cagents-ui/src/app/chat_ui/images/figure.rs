@@ -177,8 +177,11 @@ struct Store {
     tick: u64,
     /// How often the transcript was redrawn.
     frame: u64,
-    /// The pictures waiting for memory that nothing has yet made room for.
+    /// The pictures waiting for memory.
     short: Vec<sight::Short>,
+    /// A picture somewhere, in a viewer or in any pane, lacks memory that one
+    /// here could give it once out of sight.
+    wanted: bool,
     /// The conversation was hidden when last synced.
     hidden: bool,
     /// Device images waiting to be asked about together.
@@ -264,7 +267,7 @@ fn unanswered(entry: &mut Entry) {
 /// What an image needs once a worker's answer is recorded.
 enum Next {
     Nothing,
-    /// To load again once memory another preview holds is given back.
+    /// To load once memory other pictures hold is given back.
     Wait(Pressure),
     /// To be looked at again after [`RETRY`], should it still be in view.
     Recheck,
@@ -474,9 +477,14 @@ impl Figures {
     fn begin(&self, id: u64, child: bool, remote: bool) -> Option<Request> {
         let mut store = self.store();
         store.tick += 1;
-        let tick = store.tick;
+        let (tick, frame) = (store.tick, store.frame);
         let entry = store.entries.get_mut(&id)?;
         if entry.key.child != child {
+            return None;
+        }
+        // The memory it waited for is free, but it has left sight since.
+        if matches!(entry.state, State::Waiting { .. }) && entry.seen != frame {
+            store.wait_ends(id);
             return None;
         }
         entry.used = tick;
@@ -545,6 +553,7 @@ impl Figures {
     /// Records a worker's answer, and says what the image needs next.
     fn complete(&self, id: u64, attempt: u64, outcome: Outcome) -> Next {
         let mut store = self.store();
+        let frame = store.frame;
         let Some(entry) = store.entries.get_mut(&id) else {
             return Next::Nothing;
         };
@@ -601,13 +610,15 @@ impl Figures {
             // A preview already shown stays while the newer file waits for
             // memory; it is checked again the next time it is seen.
             Outcome::Deferred(_) if checking => false,
+            Outcome::Deferred(_) if entry.seen != frame => {
+                store.wait_ends(id);
+                return Next::Nothing;
+            }
             Outcome::Deferred(pressure) => {
-                let size = match entry.state {
-                    State::Loading { size } | State::Waiting { size } => size,
-                    _ => None,
-                };
-                entry.state = State::Waiting { size };
-                store.changed();
+                if let State::Loading { size } = entry.state {
+                    entry.state = State::Waiting { size };
+                    store.changed();
+                }
                 if pressure.retained() {
                     store.wait(id, pressure.clone());
                 }
@@ -1128,8 +1139,13 @@ pub(in crate::app::chat_ui) fn complete(
     match next {
         Next::Nothing => Task::none(),
         Next::Wait(pressure) => cosmic::task::future(async move {
-            pressure.available().await;
-            action(Action::LoadFigure(target, id))
+            action(match pressure.freed().await {
+                Ok(()) => Action::LoadFigure(target, id),
+                // Not enough yet: it asks for more, if still in sight.
+                Err(pressure) => {
+                    Action::FigureLoaded(target, id, attempt, Outcome::Deferred(pressure))
+                }
+            })
         }),
         Next::Recheck => cosmic::task::future(async move {
             tokio::time::sleep(RETRY).await;
