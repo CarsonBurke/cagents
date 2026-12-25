@@ -480,12 +480,9 @@ fn an_answer_must_choose_an_offered_action_and_known_fields() {
             values: vec!["main".into()],
         }],
     };
-    assert_eq!(
-        answerable(&snapshot, answer("gone", "submit", "branch"))
-            .unwrap_err()
-            .code,
-        api::ErrorCode::NotFound
-    );
+    let gone = answerable(&snapshot, answer("gone", "submit", "branch")).unwrap_err();
+    assert_eq!(gone.code, api::ErrorCode::NotFound);
+    assert_eq!(gone.message, chat::PROMPT_GONE);
     assert_eq!(
         answerable(&snapshot, answer("q", "allow", "branch"))
             .unwrap_err()

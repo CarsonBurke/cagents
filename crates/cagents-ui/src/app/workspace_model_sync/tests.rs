@@ -21,6 +21,7 @@ fn receipt_response(model: WorkspaceModel) -> ServerResponse {
 
 use super::test_server::{
     connected, connected_with_closed, observed, published, publisher_connection, publisher_reply,
+    retitle,
 };
 
 #[test]
@@ -2890,7 +2891,7 @@ fn model_read_publishes_new_managed_chat_before_initialized_view_projection() {
                 | ModelEdit::SuggestChannelTitle { .. }
                 | ModelEdit::SuggestConversationTitle { .. } => {
                     let mut host = model.clone();
-                    host.fold(sequence, edit);
+                    retitle(&mut host, edit);
                     EditEffects {
                         channels: vec![host.channel(target).unwrap().clone()],
                         ..Default::default()
@@ -3276,6 +3277,41 @@ fn scoped_absence_removes_newer_window_data_and_preserves_later_recreation() {
         vec![at(30)],
         "a delayed absence cannot erase a recreated scope"
     );
+}
+
+/// A run queued for an agent leaves the agent's record as it was, so only the
+/// edge says that something waits for its conversation now.
+#[test]
+fn a_queued_run_is_read_though_its_agent_did_not_change() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let card = super::super::chat_ui::tests::live_chat(&mut app, None);
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+        panic!("the card holds a chat");
+    };
+    let mut agent = super::super::channel_ui::close_tests::agent(&runtime.session);
+    agent.origin = crate::agent_execution::Origin::User;
+    app.workspace_model.agents.push(agent.clone());
+    let mut other = agent.clone();
+    other.id = crate::model::AgentId::new();
+    other.session = None;
+    app.workspace_model.agents.push(other.clone());
+    let mut sequence = 0;
+    let mut edge = |agent| {
+        sequence += 1;
+        let changes = EdgeChanges {
+            effects: EditEffects {
+                agents: vec![agent],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        app.install_edge(sequence, &ModelEdit::AgentsChanged, changes, true)
+            .unwrap()
+    };
+    let queued = edge(agent);
+    assert!(!queued.changed);
+    assert!(queued.task.units() > 0, "the chat reads what waits");
+    assert_eq!(edge(other).task.units(), 0, "no pane here shows it");
 }
 
 #[test]
@@ -11545,7 +11581,7 @@ fn a_rename_cleared_in_another_window_first_ends_its_wait_at_the_receipt() {
         .expect("the rename is published");
     model.sequence += 1;
     let renamed = model.sequence;
-    model.fold(renamed, &rename);
+    retitle(&mut model, &rename);
     let held = model.clone();
     // Another window clears the name before the registry sends a model.
     let clear = ModelEdit::RetitleChannel {
@@ -11554,7 +11590,7 @@ fn a_rename_cleared_in_another_window_first_ends_its_wait_at_the_receipt() {
     };
     model.sequence += 1;
     let cleared = model.sequence;
-    model.fold(cleared, &clear);
+    retitle(&mut model, &clear);
 
     a.workspace_model = model.clone().into();
     a.workspace_model.views.push(View::empty(channel));
@@ -11614,7 +11650,7 @@ fn window_with_unnamed_channel() -> (Cagents, ChannelId, WorkspaceModel, TestMod
 fn commit(model: &mut WorkspaceModel, edit: ModelEdit) -> (ModelUpdate, ModelUpdate) {
     model.sequence += 1;
     let sequence = model.sequence;
-    model.fold(sequence, &edit);
+    retitle(model, &edit);
     let effects = EditEffects {
         channels: model.channels.clone(),
         ..Default::default()

@@ -50,6 +50,53 @@ fn a_footer_picker_opened_with_enter_takes_the_keyboard_and_gives_it_back() {
     }
 }
 
+/// The permission menu keeps the arrows and Tab to itself, so they reach its
+/// Make default too, between the last mode and Close, and Enter presses it.
+/// During a turn, which no mode can be chosen in, it is there all the same.
+#[test]
+fn the_arrows_reach_make_default_in_the_permission_menu() {
+    for busy in [false, true] {
+        let mut app = context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Codex, Some("session"));
+        drop(app.workspace.resize_viewport(1600.0));
+        let snapshot = Arc::make_mut(&mut super::tests::chat_runtime_mut(&mut app, card).snapshot);
+        snapshot.ready = true;
+        snapshot.busy = busy;
+        snapshot.capabilities.permission_modes = vec!["readOnly".into(), "workspaceWrite".into()];
+        snapshot.permission_mode = Some("workspaceWrite".into());
+        let make_default = card_control_id(card, "chat-make-default");
+        let close = card_control_id(card, "chat-permission-close");
+
+        let mut keyboard = Keyboard::new(&mut app);
+        keyboard.focus(&card_control_id(card, PERMISSION_PICKER_CONTROL));
+        keyboard.press(Named::Enter);
+        let entered = if busy {
+            close.clone()
+        } else {
+            card_control_id(card, "chat-permission-mode-workspaceWrite")
+        };
+        assert_eq!(keyboard.focused(), Some(entered), "busy: {busy}");
+        keyboard.press(Named::ArrowDown);
+        assert_eq!(keyboard.focused(), Some(make_default.clone()));
+        let (pressed, _) = keyboard.deliver(Named::Enter);
+        assert!(
+            matches!(
+                pressed.as_slice(),
+                [Message::ChatUi(Action::MakeDefault(
+                    _,
+                    DefaultPart::PermissionMode
+                ))]
+            ),
+            "{} messages",
+            pressed.len()
+        );
+        keyboard.press(Named::ArrowDown);
+        assert_eq!(keyboard.focused(), Some(close));
+        keyboard.press(Named::ArrowUp);
+        assert_eq!(keyboard.focused(), Some(make_default));
+    }
+}
+
 /// A click opens them without moving the keyboard to a choice.
 #[test]
 fn a_footer_picker_opened_with_a_click_leaves_the_keyboard_alone() {
@@ -165,6 +212,158 @@ fn a_composer_menu_row_pressed_with_enter_returns_the_keyboard_to_the_draft() {
         keyboard.focused(),
         Some(card_control_id(card, "chat-composer"))
     );
+}
+
+/// Down in the menu's search marks the next row that can be pressed, which
+/// Enter then takes and a screen reader is told of. The keyboard stays in the
+/// search, and what is typed there starts from the first match again.
+#[test]
+fn the_arrows_in_the_composer_menu_choose_what_enter_takes() {
+    let (mut app, card) = draft(Provider::Claude);
+    let actions = card_control_id(card, "chat-actions");
+    let search = card_control_id(card, COMPOSER_SEARCH);
+    let mut keyboard = Keyboard::new(&mut app);
+    let marked = |app: &Cagents| {
+        let runtime = chat_runtime(app, card);
+        let entries = runtime.composer_menu(false, false);
+        let controls = runtime.composer_menu_controls(&entries);
+        controls[runtime.composer_menu_choice(&entries, &controls).unwrap()].clone()
+    };
+    let [first, second, last] = {
+        let runtime = chat_runtime(keyboard.app, card);
+        let entries = runtime.composer_menu(false, false);
+        let mut rows = runtime
+            .composer_menu_controls(&entries)
+            .into_iter()
+            .zip(&entries)
+            .filter_map(|(control, (_, enabled))| enabled.then_some(control));
+        [
+            rows.next().unwrap(),
+            rows.next().unwrap(),
+            rows.next_back().unwrap(),
+        ]
+    };
+    assert_eq!(first, card_control_id(card, ComposerRow::Attach.id()));
+    assert_eq!(second, card_control_id(card, ComposerRow::Plan.id()));
+
+    keyboard.click(&actions);
+    assert_eq!(keyboard.focused(), Some(search.clone()));
+    assert_eq!(marked(keyboard.app), first);
+    keyboard.press(Named::ArrowUp);
+    assert_eq!(marked(keyboard.app), last, "around the end");
+    keyboard.press(Named::ArrowDown);
+    keyboard.press(Named::ArrowDown);
+    assert_eq!(marked(keyboard.app), second);
+    let target = chat_runtime(keyboard.app, card).target;
+    keyboard.update(Message::ChatUi(Action::ComposerActionsQuery(
+        target,
+        String::new(),
+    )));
+    assert_eq!(marked(keyboard.app), first);
+    keyboard.press(Named::ArrowDown);
+    assert_eq!(keyboard.focused(), Some(search));
+
+    keyboard.press(Named::Enter);
+    let runtime = chat_runtime(keyboard.app, card);
+    assert!(!runtime.composer_actions);
+    assert_eq!(runtime.chosen_permission_mode(), Some(PLAN_MODE));
+    assert_eq!(
+        keyboard.focused(),
+        Some(card_control_id(card, "chat-composer"))
+    );
+}
+
+/// How far the `+` menu's list is scrolled in the window.
+fn composer_rows_scrolled(keyboard: &mut Keyboard<'_>, card: CardId) -> f32 {
+    use cosmic::iced::advanced::widget::{Operation, operation};
+    struct Scrolled {
+        id: widget::Id,
+        to: Arc<std::sync::Mutex<Option<f32>>>,
+    }
+    impl<T: Send + 'static> Operation<T> for Scrolled {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            _content_bounds: iced::Rectangle,
+            translation: iced::Vector,
+            _state: &mut dyn operation::Scrollable,
+        ) {
+            if id == Some(&self.id) {
+                *self.to.lock().expect("one thread reads it") = Some(translation.y);
+            }
+        }
+    }
+    let to = Arc::default();
+    keyboard.run(cosmic::iced::advanced::widget::operate(Scrolled {
+        id: card_control_id(card, COMPOSER_ROWS),
+        to: Arc::clone(&to),
+    }));
+    let scrolled = *to.lock().expect("one thread reads it");
+    scrolled.expect("the menu's list is in the window")
+}
+
+/// What is typed in the menu's search marks its first match, and Enter takes
+/// it. The list goes back up to it from the row the arrows had left it at.
+#[test]
+fn a_search_in_the_composer_menu_shows_the_row_enter_takes() {
+    let mut app = context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, Some("session"));
+    drop(app.workspace.resize_viewport(1600.0));
+    let target = chat_runtime(&app, card).target;
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.ready = true;
+    // More than the list has room for, before the search and after it.
+    snapshot.commands = (0..80)
+        .map(|index| chat::SlashCommand {
+            name: format!("/walk-{index:02}"),
+            description: String::new(),
+        })
+        .collect();
+    let mut keyboard = Keyboard::new(&mut app);
+    keyboard.click(&card_control_id(card, "chat-actions"));
+    assert_eq!(composer_rows_scrolled(&mut keyboard, card), 0.0);
+    keyboard.press(Named::ArrowUp);
+    assert!(composer_rows_scrolled(&mut keyboard, card) > 0.0);
+
+    let query = Action::ComposerActionsQuery(target, "walk".into());
+    keyboard.update(Message::ChatUi(query));
+    let marked = chat_runtime(keyboard.app, card).composer_menu_marked(false, false);
+    assert_eq!(marked, Some(0));
+    assert_eq!(composer_rows_scrolled(&mut keyboard, card), 0.0);
+}
+
+/// While the projects load, Fork is drawn as one that can't be pressed, and
+/// the arrows pass it by.
+#[test]
+fn the_arrows_in_the_composer_menu_pass_fork_by_while_projects_load() {
+    let mut app = context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, Some("session"));
+    drop(app.workspace.resize_viewport(1600.0));
+    let target = chat_runtime(&app, card).target;
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.ready = true;
+    snapshot.capabilities.branch = true;
+    let fork = card_control_id(card, ComposerRow::Fork.id());
+    // Whether the arrows come to Fork on their way around the menu.
+    let reached = |app: &mut Cagents| {
+        drop(app.handle_chat_ui(Action::ComposerActions(target, true)));
+        let rows = chat_runtime(app, card).composer_menu(false, false).len();
+        (0..rows).any(|_| {
+            drop(app.handle_chat_ui(Action::ComposerActionsStep(target, false)));
+            chat_runtime(app, card).composer_marked.as_ref() == Some(&fork)
+        })
+    };
+    assert!(reached(&mut app));
+    app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+    assert!(!reached(&mut app));
+    let marked = &chat_runtime(&app, card).composer_marked;
+    assert!(marked.is_some(), "the other rows are still walked");
 }
 
 /// Fork's chooser takes the place of the row that opened it, and Back puts
@@ -299,6 +498,68 @@ fn a_key_that_chooses_in_a_footer_picker_twice_sends_no_draft() {
     }
 }
 
+/// An effort leaves the picker open, unless the model it was for has changed:
+/// the picker then closes, and its keyboard goes to the message.
+#[test]
+fn an_effort_chosen_by_key_twice_sends_no_draft() {
+    let (mut app, card) = draft(Provider::Codex);
+    let runtime = super::tests::chat_runtime_mut(&mut app, card);
+    runtime.replace_draft(text_editor::Content::with_text("Half a message"));
+    let target = runtime.target;
+    let mut window = Keyboard::new(&mut app);
+    window.press(Named::Shift);
+    window.update(Message::ChatUi(Action::ModelPicker(target, true)));
+    window.update(Message::ChatUi(Action::Reasoning(
+        target,
+        "a-model-that-went".into(),
+        Some("high".into()),
+    )));
+    assert!(chat_runtime(window.app, card).model_picker.is_none());
+    let composer = card_control_id(card, "chat-composer");
+    assert_eq!(window.focused(), Some(composer));
+    assert!(chat_runtime(window.app, card).composer_keys_rest());
+
+    window.press(Named::Enter);
+    let runtime = chat_runtime(window.app, card);
+    assert_eq!(runtime.composer.text().trim_end(), "Half a message");
+    assert!(runtime.queued.is_none() && !window.app.chat_start_pending(card));
+}
+
+/// Its own transcript opens over the same message box, and going back from it
+/// is a key's work too.
+#[test]
+fn a_key_that_chooses_a_subagent_or_goes_back_twice_sends_nothing() {
+    let (mut app, card, target) =
+        super::tests::live_app_for(Provider::Codex, Some("subagent-keys"));
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut window = Keyboard::new(&mut app);
+    window.press(Named::Shift);
+    let runtime = super::tests::chat_runtime_mut(window.app, card);
+    runtime.replace_draft(text_editor::Content::with_text("Half a message"));
+    Arc::make_mut(&mut runtime.snapshot).subagents = vec![super::tests::subagent(
+        "child",
+        chat::ToolStatus::Running,
+        Vec::new(),
+    )];
+    runtime.picker_keyboard = true;
+    let composer = card_control_id(card, "chat-composer");
+    for chosen in [Some("child".to_owned()), None] {
+        window.update(Message::ChatUi(Action::SelectSubagent(
+            target,
+            chosen.clone(),
+        )));
+        window.focus(&composer);
+        assert_eq!(chat_runtime(window.app, card).selected_subagent, chosen);
+        assert!(chat_runtime(window.app, card).composer_keys_rest());
+
+        window.press(Named::Enter);
+        let runtime = chat_runtime(window.app, card);
+        assert_eq!(runtime.composer.text().trim_end(), "Half a message");
+        assert!(runtime.commands.is_idle() && runtime.queued.is_none());
+        runtime.composer_rests.set(None);
+    }
+}
+
 /// The list of projects takes the keyboard only from someone on it.
 #[test]
 fn a_project_list_opened_with_a_click_rings_no_choice() {
@@ -364,4 +625,105 @@ fn escape_in_the_accounts_popup_a_chat_opened_returns_to_the_message() {
         assert!(!window.app.accounts_popup_is_open());
         assert_eq!(window.focused(), Some(composer.clone()));
     }
+}
+
+/// What `key` asks the chats for in `window`, without it being done.
+fn asks_for(window: &mut Keyboard<'_>, key: Named) -> Vec<&'static str> {
+    let (messages, _) = window.deliver(key);
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::ChatUi(action) => Some(action.name()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Deleting the channel on screen shows the next one. The Enter that agreed to
+/// it, pressed twice, doesn't send the draft waiting there.
+#[test]
+fn an_enter_that_deleted_a_channel_sends_no_draft_in_the_next() {
+    use crate::app::{
+        DurableChange,
+        channel_ui::{Action as Channel, tests::channel_with_a_conversation},
+    };
+    let (mut app, doomed, survivor, _) = channel_with_a_conversation();
+    app.settings.chat_enter_sends = true;
+    drop(app.workspace.resize_viewport(1600.0));
+    drop(app.show_channel(survivor, DurableChange::Navigation));
+    let card = draft_chat_for_provider(&mut app, Provider::Claude);
+    super::tests::chat_runtime_mut(&mut app, card)
+        .replace_draft(text_editor::Content::with_text("Half a message"));
+    drop(app.show_channel(doomed, DurableChange::Navigation));
+    assert_eq!(app.durable.active_channel, Some(doomed));
+
+    let mut window = Keyboard::new(&mut app);
+    let question = window.app.handle_channel_ui(Channel::Delete(doomed));
+    window.run(question);
+    window.focus(&widget::Id::new("dialog.channel.confirm"));
+    // What it asks the daemon for isn't run, and so nor is the focus that
+    // moves with it.
+    let (messages, heard) = window.deliver(Named::Enter);
+    for message in messages.into_iter().chain([heard]) {
+        drop(window.app.update(message));
+    }
+    assert_eq!(window.app.durable.active_channel, Some(survivor));
+    assert_eq!(window.app.workspace.focused(), Some(card));
+    window.focus(&card_control_id(card, "chat-composer"));
+
+    let again = asks_for(&mut window, Named::Enter);
+    assert!(again.contains(&"RequestKeyIgnored"), "{again:?}");
+    assert!(!again.contains(&"Submit"), "{again:?}");
+
+    chat_runtime(window.app, card).composer_rests.set(None);
+    let later = asks_for(&mut window, Named::Enter);
+    assert!(later.contains(&"Submit"), "{later:?}");
+}
+
+/// Only a key that answers or closes something rests the pane it leads to.
+/// After a step between panes the next key is one of its own.
+#[test]
+fn a_step_between_panes_rests_no_key() {
+    let mut app = context_inspector_test_app(false);
+    live_chat_for_provider(&mut app, Provider::Claude, Some("left"));
+    let right = live_chat_for_provider(&mut app, Provider::Codex, Some("right"));
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut window = Keyboard::new(&mut app);
+    for (key, rests) in [
+        (Named::Tab, false),
+        (Named::Enter, true),
+        (Named::ArrowRight, false),
+        (Named::Escape, true),
+    ] {
+        drop(window.deliver(key));
+        let shown = window.app.focus_pane_keyboard(right);
+        window.run(shown);
+        let runtime = chat_runtime(window.app, right);
+        assert_eq!(runtime.composer_keys_rest(), rests, "{key:?}");
+        runtime.composer_rests.set(None);
+    }
+}
+
+/// Escape closes the sidebar's search from the sidebar's own controls. Pressed
+/// in a chat it is the chat's, and the search stays as it was.
+#[test]
+fn an_escape_pressed_in_a_chat_leaves_the_sidebars_search_open() {
+    use crate::app::sidebar;
+    let (mut app, card) = draft(Provider::Codex);
+    super::new_chat_scope_tests::add_project(&mut app, "acme-api", "/workspace/acme-api");
+    let toggle = sidebar::search_toggle_focus_id();
+    let mut window = Keyboard::new(&mut app);
+    window.update(Message::FocusProjectSearch);
+    assert_eq!(window.focused(), Some(sidebar::search_focus_id()));
+
+    let control = card_control_id(card, PERMISSION_PICKER_CONTROL);
+    window.focus(&control);
+    window.press(Named::Escape);
+    assert!(window.app.sidebar_state.controls_expanded());
+    assert_eq!(window.focused(), Some(control));
+
+    window.focus(&toggle);
+    window.press(Named::Escape);
+    assert!(!window.app.sidebar_state.controls_expanded());
+    assert_eq!(window.focused(), Some(toggle));
 }

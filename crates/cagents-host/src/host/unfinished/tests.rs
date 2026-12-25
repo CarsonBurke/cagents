@@ -838,3 +838,147 @@ fn an_agent_without_its_console_is_told_of_until_it_reconnects() {
     host.lock().unwrap().settle_native_adoption(failed.id);
     assert!(handle.chats(&host).is_empty());
 }
+
+/// A chat the person stopped isn't set to work again because the disk lost
+/// something else about it.
+#[test]
+fn a_damaged_record_opens_with_what_can_be_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let chat = TerminalId::new();
+    let latest = crate::chat::latest::Latest {
+        asked: "Read the fixture".into(),
+        said: "Done".into(),
+        ..Default::default()
+    };
+    let mut store = store::Store::open(&path).unwrap();
+    store
+        .write(
+            &[],
+            &[(chat, Some(Who::Person))],
+            &[(chat, Some(latest))],
+            now(),
+        )
+        .unwrap();
+    drop(store);
+    crate::host::damaged::tests::with_each_part_damaged(&path, |part, path| {
+        drop(Handle::at(path).unwrap_or_else(|error| panic!("{part} is damaged: {error}")));
+        let mut store = store::Store::open(path).unwrap();
+        let halted = store.load_halted().unwrap().contains_key(&chat);
+        let latest = store.load_latest(now()).unwrap().len();
+        let expected = match part {
+            "halted" => (false, 1),
+            "latest" => (true, 0),
+            "sqlite_schema" => (false, 0),
+            _ => (true, 1),
+        };
+        assert_eq!((halted, latest), expected, "{part}");
+    });
+}
+
+/// Does `act` while something else keeps the record from being written for a
+/// moment, so that what is there right after was waited for.
+pub(in crate::host) fn on_a_busy_disk<T>(path: &Path, act: impl FnOnce() -> T) -> T {
+    let other = rusqlite::Connection::open(path).unwrap();
+    other
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let freed = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        other.execute_batch("COMMIT").unwrap();
+    });
+    let done = act();
+    freed.join().unwrap();
+    done
+}
+
+/// How many rows a daemon that started now would find of those `rows` names,
+/// a table and what follows it.
+pub(in crate::host) fn on_disk(path: &Path, rows: &str) -> i64 {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(&format!("SELECT count(*) FROM {rows}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+/// The daemon can be killed as soon as it answered.
+#[test]
+fn what_someone_says_of_a_chat_is_on_disk_when_it_is_answered() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    let host = crate::host::service::test_host();
+    host.services().set_unfinished(Some(handle.clone()));
+    let chat = session(None);
+    on_a_busy_disk(&path, || {
+        interrupted(&host, chat.id, Who::Person);
+        assert_eq!(on_disk(&path, "halted"), 1);
+    });
+    on_a_busy_disk(&path, || {
+        wrote(&host, chat.id, Who::Person, stops(&host));
+        assert_eq!(on_disk(&path, "halted"), 0);
+    });
+
+    let _ = handle.observe(&chat, Some(true), None);
+    assert!(handle.ended(chat.id, false, None));
+    handle.keep();
+    assert_eq!(on_disk(&path, "unfinished WHERE state = 'crashed'"), 1);
+    on_a_busy_disk(&path, || {
+        handle.serve(&host, Request::Settle(vec![chat.id]));
+        assert_eq!(on_disk(&path, "unfinished WHERE state = 'settled'"), 1);
+    });
+}
+
+/// A Stop on the thread that reads a connection waits for one write.
+#[test]
+fn a_stop_is_written_together_with_what_it_ends() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    let host = crate::host::service::test_host();
+    host.services().set_unfinished(Some(handle.clone()));
+    let chat = session(None);
+    let _ = handle.observe(&chat, Some(true), None);
+    handle.keep();
+    let writes = handle.lock().taken;
+    interrupting(&host, chat.id, Who::Person);
+    assert!(!handle.lock().pending, "it waits for the turn's stop");
+    assert!(handle.stop(chat.id, 1));
+    handle.keep();
+    assert_eq!(handle.lock().taken, writes + 1);
+    assert_eq!(on_disk(&path, "halted"), 1);
+    assert_eq!(on_disk(&path, "unfinished"), 0);
+}
+
+/// Nobody waits for a record that is written no more.
+#[test]
+fn nothing_waits_once_the_writer_is_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, writer) = Handle::at(&directory.path().join(FILE_NAME)).unwrap();
+    drop(writer);
+    handle.halt(TerminalId::new(), Who::Person);
+    let asked = std::time::Instant::now();
+    handle.keep();
+    assert!(asked.elapsed() < KEEP_WAIT);
+}
+
+/// A daemon lost while someone closes a chat cut nothing off, and one whose
+/// close failed still can be.
+#[test]
+fn a_chat_being_closed_is_at_work_on_disk_only_if_it_stays() {
+    let mut chat = Daemon::new();
+    chat.works();
+    chat.runs(&["Run host tests"]);
+    let id = chat.1.id;
+    chat.0.unwritten.clear();
+    chat.0.set_closing(id, true);
+    assert!(chat.0.unwritten.contains(&id));
+    assert_eq!(chat.0.on_disk(id), None);
+    chat.0.unwritten.clear();
+    chat.0.set_closing(id, false);
+    assert!(chat.0.unwritten.contains(&id));
+    assert_eq!(chat.0.on_disk(id).as_ref(), chat.0.entries.get(&id));
+}

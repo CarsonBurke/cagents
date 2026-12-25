@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 const MAX_ENTRIES: usize = 512;
 const MAX_ENTRY_BYTES: usize = 4096;
 const MAX_SETTINGS_BYTES: usize = 128 * 1024;
-const FLAG_SOURCE: &str = "flagSettings";
+pub(super) const FLAG_SOURCE: &str = "flagSettings";
 
 #[derive(Debug, Clone)]
 pub(super) struct Snapshot {

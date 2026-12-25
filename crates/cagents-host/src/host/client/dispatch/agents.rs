@@ -48,6 +48,15 @@ pub(super) fn process(
         host.watchers()
             .mobile_snapshot_started(client_id, crate::terminal_ipc::MobileWatch::Sessions);
     }
+    if let crate::agent_execution::Operation::Console { agent, command } = operation {
+        let peer = host
+            .client_standing()
+            .peer_process(client_id)
+            .map(|process| (client_id, process));
+        let reply = crate::host::agent_execution::console(host, &authority, agent, command, peer)
+            .map_err(agent_acceptance_refusal)?;
+        return Ok((ServerResponse::Agent(reply), Vec::new(), false));
+    }
     let peer = matches!(operation, crate::agent_execution::Operation::Hook(_))
         .then(|| host.client_standing().peer_pid(client_id))
         .flatten();

@@ -17,7 +17,7 @@
 //! ends the wait: each changes the row only as they last read it.
 
 use super::{
-    super::directory,
+    super::{directory, ownership},
     Asked, Attempt, Continuations, FOLLOW_UP_FIRST, Kept, Lineage, MODE_NOT_SAVED, NEAR_RESET,
     Outcome, RECENT, RECHECK, RETRY, Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State,
     Stop, Turn, Who,
@@ -44,6 +44,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -356,11 +357,13 @@ impl Continuations {
         limits: &BTreeMap<TerminalId, UsageLimit>,
         now: u64,
     ) -> Result<Look, String> {
-        if let Some(run) = wait.run
-            && !held.values().any(|held| held.run == run && held.may_go_on)
-        {
-            // Whoever ended it, or took the agent over, decides what is next.
-            return Ok(Look::Over(wait.into(), None));
+        if let Some(run) = wait.run {
+            match held.values().find(|held| held.run == run) {
+                Some(held) if held.waits_for_newer => return Ok(Look::At(None)),
+                Some(held) if held.may_go_on => {}
+                // Whoever ended it, or took the agent over, decides what is next.
+                _ => return Ok(Look::Over(wait.into(), None)),
+            }
         }
         let live = match hosted(host, &wait)? {
             Some((_, Availability::Retiring, _)) => {
@@ -957,6 +960,7 @@ impl Attempt<'_> {
                 account: self.wait.on.clone(),
                 until_ms: Some(back),
                 seen_ms: back,
+                closed: Vec::new(),
             });
             if let Some(automation) = &mut self.wait.automation {
                 *automation = AutomationWait {
@@ -990,6 +994,9 @@ impl Attempt<'_> {
                 .chat_presentation()
                 .availability_and_handle(from)
                 .is_some_and(|(availability, _)| availability == Availability::Running);
+        // One that runs goes on as it is.
+        let given = (!runs).then(|| self.given_back(kept, &source));
+        let kept = given.as_ref().unwrap_or(kept);
         if !runs && !self.begin.pressed {
             match went_on(&self.wait, &source.launch, None) {
                 Some(true) => return Err(Outcome::after(After::Over).into()),
@@ -1333,6 +1340,7 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
     let mut left = wait.still_out(host, &accounts, here, model, effort)?;
     left.insert(on.clone());
     left.extend(barred.iter().map(Account::id));
+    left.extend(waits.closed.iter().cloned());
     // Close to the reset, an agent isn't moved by an old reading alone.
     let near = waits
         .until_ms
@@ -1388,11 +1396,7 @@ pub(in crate::host) fn waits_for_usage_until(
 }
 
 fn holds_messages_until(wait: &LimitWait, now: u64) -> Option<u64> {
-    let at_most = if wait.automation.is_none() && wait.until_ms().is_none() {
-        after(wait.stopped_ms, OVERDUE)
-    } else {
-        overdue_after(wait).unwrap_or(u64::MAX)
-    };
+    let at_most = held_for_until(wait);
     (goes_on_with_usage(wait, now) && now <= at_most).then_some(at_most)
 }
 
@@ -1426,6 +1430,33 @@ pub(in crate::host) fn saved_limit(
         directory::until_it_goes_on(&mut limit, until);
     }
     Some((limit, wait.stopped_ms))
+}
+
+/// Until when other work waits at most for `wait` to be over.
+fn held_for_until(wait: &LimitWait) -> u64 {
+    if wait.automation.is_none() && wait.until_ms().is_none() {
+        after(wait.stopped_ms, OVERDUE)
+    } else {
+        overdue_after(wait).unwrap_or(u64::MAX)
+    }
+}
+
+/// The folders of the stopped conversations that go on by themselves, whether
+/// or not they have a process now, so that no other agent is started there in
+/// the meantime. Like a message, that waits no longer than a day where nobody
+/// knows when usage is back.
+pub(in crate::host) fn folders_waited_in(
+    registry: &Registry,
+    now: u64,
+) -> Result<Vec<PathBuf>, String> {
+    Ok(registry
+        .limit_waits()?
+        .into_iter()
+        .filter(|wait| {
+            wait.phase == WaitPhase::Waiting && !overdue(wait, now) && now <= held_for_until(wait)
+        })
+        .map(|wait| wait.session.launch.recipe.working_directory)
+        .collect())
 }
 
 /// The person interrupted `chat`, so it doesn't go on by itself. An agent's
@@ -1628,6 +1659,10 @@ fn decide(
     chat: TerminalId,
     change: LimitWaitChange,
 ) -> Result<(), String> {
+    // One that was cut off waits for no usage, and has a row of its own.
+    if change == LimitWaitChange::Stop && ownership::stop_cut_run(host, chat)? {
+        return Ok(());
+    }
     let stops = unfinished::stops(host);
     let lineage = lineage_of(host, chat)?;
     let continuations = courier.continuations();
@@ -1786,7 +1821,7 @@ impl Continuations {
             return Ok(false);
         };
         if !matches!(provider, Provider::Claude | Provider::Codex)
-            || super::super::current_chat_limit(provider, &handle).is_none()
+            || super::super::current_chat_limit(host, provider, &handle).is_none()
             || with_registry(host, |registry| {
                 Ok(match registry.agent_for_session(chat)? {
                     Some(agent) => !agent.closed && !registry.agent_is_interactive(agent.id)?,

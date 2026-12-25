@@ -147,6 +147,70 @@ fn the_keyboard_returns_to_the_terminal_it_came_from() {
     opens_and_returns(app, card);
 }
 
+/// What `event` asks the chats for in `window`, without it being done.
+fn asks_for(window: &mut Window<'_>, event: keyboard::Event) -> Vec<&'static str> {
+    let (messages, _) = window.deliver_event(event);
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::ChatUi(action) => Some(action.name()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Enter sends from the box and Escape closes it. Pressed twice, neither sends
+/// the draft in the chat the keyboard went back to, nor stops its turn.
+#[test]
+fn a_key_that_closed_the_box_does_nothing_in_the_chat_pressed_again() {
+    for key in [Named::Enter, Named::Escape] {
+        let (mut app, _, card) = in_a_chat();
+        app.settings.chat_enter_sends = true;
+        chat_runtime_mut(&mut app, card)
+            .replace_draft(text_editor::Content::with_text("Half a message"));
+        let pane = card_control_id(card, "chat-composer");
+        let mut window = Window::new(&mut app);
+        window.focus(&pane);
+        press(&mut window, [shortcut()]);
+        write(&mut window, "hello");
+        press(&mut window, [named(key)]);
+        assert!(!window.app.quick_chat.is_shown());
+        assert_eq!(window.focused().as_ref(), Some(&pane));
+
+        let again = asks_for(&mut window, named(key));
+        assert!(again.contains(&"RequestKeyIgnored"), "{key:?}: {again:?}");
+        assert!(!again.contains(&"Submit"), "{key:?}: {again:?}");
+
+        chat_runtime(window.app, card).composer_rests.set(None);
+        let later = asks_for(&mut window, named(Named::Enter));
+        assert!(later.contains(&"Submit"), "{key:?}: {later:?}");
+    }
+}
+
+/// The Escape that closed the box, pressed twice or held down, isn't for the
+/// program in the terminal behind it. Any other key is, and the next Escape.
+#[test]
+fn an_escape_that_closed_the_box_reaches_no_terminal_pressed_again() {
+    let (mut app, card, _directory) = in_a_terminal();
+    add_project(&mut app, "acme-api", API);
+    let terminal = app.card_keyboard_focus(card);
+    let mut window = Window::new(&mut app);
+    window.focus(&terminal);
+    press(&mut window, [shortcut(), named(Named::Escape)]);
+    assert!(!window.app.quick_chat.is_shown());
+    assert_eq!(window.focused(), Some(terminal));
+    for repeat in [true, false] {
+        let escape = KeyPress::named(Named::Escape).repeat(repeat).event();
+        let again = asks_for(&mut window, escape);
+        assert!(again.contains(&"RequestKeyIgnored"), "{repeat}: {again:?}");
+    }
+
+    for key in [typed('x'), named(Named::Escape)] {
+        let taken = asks_for(&mut window, key.clone());
+        assert!(!taken.contains(&"RequestKeyIgnored"), "{key:?}: {taken:?}");
+    }
+}
+
 #[test]
 fn the_keyboard_returns_to_the_editor_it_came_from() {
     let (mut app, card) = editing_repository_app();
@@ -218,7 +282,10 @@ fn escape_keeps_the_message_for_the_next_time() {
     let target = shown(window.app).target;
     window.update(Message::ChatUi(Action::ChooseProject(target, api)));
     assert_eq!(text(window.app), "Fix the checkout");
+    // The Escape is a press of its own, not the one that chose, again.
+    shown(window.app).composer_rests.set(None);
     press(&mut window, [named(Named::Escape)]);
+    assert!(!window.app.quick_chat.is_shown());
 
     press(&mut window, [shortcut()]);
     assert_eq!(text(window.app), "Fix the checkout");
@@ -238,6 +305,63 @@ fn escape_keeps_the_message_for_the_next_time() {
     next.restore_quick_chat(&mut unsent);
     drop(next.open_quick_chat());
     assert_eq!(text(&next), "Fix the checkout");
+}
+
+/// A clicked desktop notification opens its chat, whatever small thing is open
+/// over the window, and takes nothing the person wrote.
+#[test]
+fn a_clicked_notification_opens_its_chat_in_the_boxs_place() {
+    use crate::app::chrome_ui;
+    let clicked = |app: &Cagents, card| {
+        let session = crate::app::notification_ui::card_session(app.card_state(card).unwrap());
+        Message::NotificationUi(crate::app::notification_ui::Action::Activated(
+            crate::notifications::Target::Session(session.unwrap()),
+        ))
+    };
+    let (mut app, _, other) = in_a_chat();
+    let card = draft_chat_in(&mut app, Provider::Claude, Path::new(API));
+    drop(app.workspace.resize_viewport(1600.0));
+    let origin = app.card_keyboard_focus(card);
+    let mut window = Window::new(&mut app);
+    window.focus(&origin);
+    press(&mut window, [shortcut()]);
+    write(&mut window, "Fix the checkout");
+    let click = clicked(window.app, other);
+    window.update(click);
+    assert!(!window.app.quick_chat.is_shown());
+    assert_eq!(window.app.workspace.focused(), Some(other));
+    assert_ne!(window.focused(), Some(origin), "the keyboard went along");
+
+    // Its own chat is in front already, so only the box closes.
+    let origin = window.app.card_keyboard_focus(other);
+    window.focus(&origin);
+    press(&mut window, [shortcut()]);
+    assert_eq!(text(window.app), "Fix the checkout");
+    let click = clicked(window.app, other);
+    window.update(click);
+    assert!(!window.app.quick_chat.is_shown());
+    assert_eq!(window.focused(), Some(origin));
+
+    // A menu makes way as well.
+    drop(window.app.update_chrome(chrome_ui::Action::ToggleNewTab));
+    assert!(window.app.chrome_ui.is_open());
+    let click = clicked(window.app, card);
+    window.update(click);
+    assert!(!window.app.chrome_ui.is_open());
+    assert_eq!(window.app.workspace.focused(), Some(card));
+
+    // A rename is something being written: the chat waits, and the click is
+    // answered.
+    drop(window.app.update_chrome(chrome_ui::Action::Rename(card)));
+    assert!(window.app.chrome_ui.is_renaming());
+    let click = clicked(window.app, other);
+    window.update(click);
+    assert!(window.app.chrome_ui.is_renaming());
+    assert_eq!(window.app.workspace.focused(), Some(card));
+    assert_eq!(
+        window.app.notices.recent().next().unwrap().notice.message,
+        "Finish what is open in this window, and what you clicked opens."
+    );
 }
 
 #[test]

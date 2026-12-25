@@ -1952,6 +1952,23 @@ class Evidence(EvidenceFixture):
         self.assertEqual(self.run_tool("env", str(fixture / "bin/cagentsd"), "-Ic", name).stdout,
                          "workstation False cpu=1,memory=2,disk=3\n")
 
+    def test_only_the_app_believes_the_computer_slept(self) -> None:
+        self.built()
+        self.run_tool("start", "after")
+        fixture = self.task / "fixture"
+        gap = ("import time; "
+               "print(time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC))")
+        for name in ("cagents-ui", "cagentsd"):
+            (fixture / "bin" / name).symlink_to("/usr/bin/python3")
+
+        def slept(name: str) -> float:
+            return float(self.run_tool("env", str(fixture / "bin" / name), "-Ic", gap).stdout)
+
+        before = slept("cagents-ui")
+        (fixture / "slept-seconds").write_text("3600\n")
+        self.assertAlmostEqual(slept("cagents-ui") - before, 3600, delta=1)
+        self.assertAlmostEqual(slept("cagentsd"), before, delta=1)
+
     def test_account_alias_key_is_private_and_matches_across_sides(self) -> None:
         self.built("before")
         self.built("after")
@@ -3481,6 +3498,44 @@ exec(compile(code, "native-evidence copy helper", "exec"))
             "-f owner=Octo-Org -f name=app -F number=7").stdout)["data"]["repository"]["pullRequest"]
         self.assertEqual([event["createdAt"] for event in history["timelineItems"]["nodes"]],
                          ["2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z"])
+        # On-demand PR status (`cagents gh pr-status`): seeded open and merged
+        # PRs answer with their head commit rollup, and a missing PR answers
+        # with GitHub's NOT_FOUND GraphQL error.
+        pr_status_query = ("query CagentsPrStatus($owner:String!,$name:String!,$number:Int!)"
+                           "{rateLimit{cost} repository(owner:$owner,name:$name){pullRequest(number:$number){number}}}")
+        status_open = self.fixture_shell(
+            f"gh api graphql --include --hostname github.com -f 'query={pr_status_query}' "
+            "-f owner=Octo-Org -f name=app -F number=7")
+        status_head, status_body = status_open.stdout.split("\n\n", 1)
+        self.assertTrue(status_head.startswith("HTTP/2.0 200 OK\n"))
+        status_data = json.loads(status_body)["data"]
+        self.assertEqual(status_data["rateLimit"], {"cost": 1})
+        status_pr = status_data["repository"]["pullRequest"]
+        self.assertEqual((status_pr["number"], status_pr["state"], status_pr["isDraft"],
+                          status_pr["mergeable"], status_pr["mergeStateStatus"], status_pr["reviewDecision"]),
+                         (7, "OPEN", False, "MERGEABLE", "CLEAN", None))
+        status_commit = status_pr["commits"]["nodes"][0]["commit"]
+        self.assertEqual(status_commit["oid"], status_pr["headRefOid"])
+        self.assertEqual(status_commit["statusCheckRollup"]["state"], "SUCCESS")
+        self.assertEqual(status_commit["statusCheckRollup"]["contexts"],
+                         {"pageInfo": {"hasNextPage": False, "endCursor": None},
+                          "nodes": [{"__typename": "CheckRun", "name": "test", "status": "COMPLETED",
+                                     "conclusion": "SUCCESS",
+                                     "checkSuite": {"workflowRun": {"workflow": {"name": "CI"}}}}]})
+        status_merged = json.loads(self.fixture_shell(
+            f"gh api graphql --hostname github.com -f 'query={pr_status_query}' "
+            "-f owner=Octo-Org -f name=app -F number=8").stdout)["data"]["repository"]["pullRequest"]
+        self.assertEqual((status_merged["number"], status_merged["state"], status_merged["mergeable"],
+                          status_merged["mergeStateStatus"],
+                          status_merged["commits"]["nodes"][0]["commit"]["statusCheckRollup"]),
+                         (8, "MERGED", "UNKNOWN", "UNKNOWN", None))
+        status_missing = self.fixture_shell(
+            f"gh api graphql --include --hostname github.com -f 'query={pr_status_query}' "
+            "-f owner=Octo-Org -f name=app -F number=99", check=False)
+        self.assertEqual(status_missing.returncode, 1)
+        self.assertIn("Could not resolve to a PullRequest with the number of 99.", status_missing.stderr)
+        _, missing_body = status_missing.stdout.split("\n\n", 1)
+        self.assertEqual(json.loads(missing_body)["errors"][0]["type"], "NOT_FOUND")
         # Its probe: the viewer's latest changes, free to ask again while unchanged,
         # dated by the forge's clock as GitHub dates its answers.
         probe = "gh api --include --hostname github.com --method GET " \

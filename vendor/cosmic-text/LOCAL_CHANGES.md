@@ -121,6 +121,19 @@ inline_padding_survives_a_same_font_ligature_edge and
 inline_padding_of_ltr_code_in_an_rtl_paragraph cover it. Monospace width matching rounds advances to the cell width, so the
 room is not meant for monospace-matched editors.
 
+Breaks in inline code
+
+Under Wrap::WordOrGlyph a word wider than the line is broken at the last glyph
+that fits, which cut a name such as receipts_account_created_idx two letters
+from its end. In a span with inline padding, which cagents gives to inline code
+alone, such a word is broken after the last separator that fits (`_`, `/`, `.`,
+`-` or `::`), and at the last glyph only where no separator does.
+ShapeLine::mark_code_breaks marks ShapeGlyph::break_after once per shaped line;
+layout_to_buffer goes back to the last mark. Words that fit a line, other spans,
+other wrap modes and spans against their paragraph's direction wrap as upstream.
+tests/richtext_layout.rs a_long_name_in_code_breaks_after_its_separators
+covers it.
+
 Inline box (cagents#6610)
 
 Attrs::inline_box lays a span out as one atomic box of a width in EM, like a
@@ -268,6 +281,10 @@ bound. Where two words meet with nothing between, as Chinese characters do, the
 selection still takes both. Covered by `a_double_click_takes_only_the_word_under_it`
 in cagents-ui-kit, for each of its two editors. Remove this patch when upstream
 keeps to the word.
+
+The two bounds are the public `word_selection_start` and `word_selection_end`,
+so that libcosmic's single-line `text_input`, which has no `Buffer` editor,
+selects the same word (see vendor/libcosmic/PATCH.md).
 
 A caret that reaches the word's edge therefore no longer takes the next word, so
 extending the selection has to start from that edge: `Action::Select` in

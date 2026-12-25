@@ -1654,11 +1654,13 @@ impl Registry {
         let mut firing = read_firing(&tx, firing_id)?;
         let mut automation = read_automation(&tx, firing.automation)?;
         subagents_done(&mut firing);
-        let says = |note: &String| note != SLOT_WAITED;
-        // How a run that was stopped or failed ended matters more.
+        let told = |note: &String| note.starts_with(crate::automations::STOPPED_WITH_IT);
+        // How a run that was stopped or failed ended matters more. What one that
+        // succeeded says otherwise is that it waited for a slot, or what its
+        // run's own result keeps.
         if !automation.holds(firing.id)
             || firing.state != FiringState::Succeeded
-            || firing.diagnostic.as_ref().is_some_and(says)
+            || firing.diagnostic.as_ref().is_some_and(told)
         {
             return Ok(());
         }
@@ -1677,12 +1679,14 @@ impl Registry {
         tx.commit().map_err(|error| error.to_string())
     }
 
+    /// Pauses the automation of a run whose chat couldn't be closed, saying
+    /// `diagnostic`. Whether that is news.
     pub(crate) fn block_automation_release(
         &mut self,
         firing_id: Uuid,
         diagnostic: String,
         now_ms: u64,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1695,7 +1699,7 @@ impl Registry {
         if let Some(agent) = firing.agent
             && automation_chat_detached(&tx, agent)?
         {
-            return Ok(());
+            return Ok(false);
         }
         // That the run was cut off, with its agent maybe still at work, is why
         // its chat stays open, and what there is to see to.
@@ -1703,7 +1707,7 @@ impl Registry {
             && automation.blocked.is_some()
             && !automation.enabled
         {
-            return Ok(());
+            return Ok(false);
         }
         let mut diagnostic = diagnostic;
         crate::agent_execution::truncate(
@@ -1712,7 +1716,7 @@ impl Registry {
         );
         let awaited = subagents_done(&mut firing);
         if automation.blocked.as_ref() == Some(&diagnostic) && !automation.enabled && !awaited {
-            return Ok(());
+            return Ok(false);
         }
         automation.blocked = Some(diagnostic);
         // One off already, by this in other words or by its owner, stays so.
@@ -1736,7 +1740,8 @@ impl Registry {
                 Some(firing.id),
             )?;
         }
-        tx.commit().map_err(|e| e.to_string())
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
     }
 
     /// The execution service calls this inside its dispatch-claim transaction.
@@ -2260,7 +2265,7 @@ impl Registry {
         let interrupted_owned =
             state == FiringState::Interrupted && interruption_pauses(&tx, &firing)?;
         if interrupted_owned {
-            automation.blocked = Some("Its last run was cut off, and its agent may still be at work. End its agent, then enable the automation again.".into());
+            automation.blocked = Some("Its last run was cut off. Check what its chat got done, end that chat, then enable the automation again.".into());
             automation.enabled = false;
             automation.next = None;
             // Keep the exact firing as the unresolved owner even though its
@@ -2355,9 +2360,9 @@ impl Registry {
             .collect()
     }
 
-    /// The summary saved as `record`, with how the run it tells of stands now
-    /// and why the system paused it.
-    fn listed(&self, record: &str) -> Result<Summary, String> {
+    /// The summary saved as `record`, with how the run it tells of stands now.
+    /// A run held for its account changes without its automation.
+    pub(super) fn summary_now(&self, record: &str) -> Result<Summary, String> {
         let mut summary: Summary = decode(record)?;
         if summary.active_firing.is_some() {
             let automation = read_automation(&self.db, summary.id)?;
@@ -2366,6 +2371,12 @@ impl Registry {
                 summary.last_state = Some(firing.state);
             }
         }
+        Ok(summary)
+    }
+
+    /// As [`summary_now`](Self::summary_now), with why the system paused it.
+    fn listed(&self, record: &str) -> Result<Summary, String> {
+        let mut summary = self.summary_now(record)?;
         if !summary.enabled {
             summary.paused_because = self.why_paused(
                 summary.id,
@@ -3973,7 +3984,7 @@ fn still_current(automation: &Automation, firing: &Firing) -> bool {
 
 fn slot_wait_diagnostic(refusal: &crate::agent_execution::concurrency::LimitReached) -> String {
     format!(
-        "Waiting for an agent slot: {} of the {} agent runs allowed at once are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run keeps its slot until its agent is closed.",
+        "Waiting for an agent slot: {} of the {} agent runs allowed at once are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run whose process may still be running keeps its slot until its agent is closed.",
         refusal.running, refusal.limit
     )
 }

@@ -49,6 +49,7 @@ mod device_health;
 mod device_keys;
 mod device_load_ui;
 mod device_mirrors;
+mod device_project_trust;
 mod device_reconnect;
 mod device_refusals;
 mod device_source_watch;
@@ -126,6 +127,8 @@ use lsp_ui::{LspInspectorState, PendingLspJump};
 pub use message::{Message, SourceControlRead};
 use notice_row::{Listed, NoticeAction, NoticeContent, actions_view};
 use notices::*;
+pub use opening::Opening;
+use overlay_stack::ModalLayer;
 use projection_state::*;
 use repository_load::*;
 use routing::*;
@@ -145,6 +148,7 @@ pub use worktree_pr_refresh::{ArchivedPrRefresh, ArchivedWorktreePr, LoadedRepos
 mod macos_window;
 mod merge_pull_request;
 mod notification_ui;
+mod opening;
 mod operation_recovery_ui;
 mod overlay_stack;
 mod palette_ui;
@@ -917,10 +921,12 @@ impl Cagents {
                 }),
             ),
         };
-        if strict && let Some(failure) = &status {
-            return Err(failure.cause.clone());
+        // Never a reason not to open: settings hold no pane or draft, and the
+        // file is left as it is.
+        if let Some(failure) = &status {
+            tracing::warn!(cause = %failure.cause, "opening with the default settings");
         }
-        let status = Vec::from_iter(status);
+        let mut status = Vec::from_iter(status);
         if settings.experiment(settings::Experiment::MultiDeviceWindow) {
             crate::device::offer_local_identity();
         }
@@ -985,6 +991,11 @@ impl Cagents {
                     return Err(format!("could not restore this window: {error}"));
                 }
                 tracing::error!(%error, "this window's saved state could not be opened");
+                status.push(StartupFailure {
+                    headline: "Couldn't open this window's saved panes and projects, so it opened without them.",
+                    cause: error.to_string(),
+                    key: None,
+                });
                 let save_health = SaveHealthState::writer_unavailable(default_database_path);
                 (
                     None,
@@ -1014,13 +1025,19 @@ impl Cagents {
             restore_warnings,
             unread_device_layouts,
             damaged_copy,
+            keeps_stopping: false,
             settings_problem,
         })
     }
 
     /// `repair` is whether to replace a damaged database of the window, rather
-    /// than fail to open it.
-    pub fn load_startup(first_frame_probe: bool, repair: bool) -> Result<Startup, String> {
+    /// than fail to open it, and `keeps_stopping` whether to open it on Home
+    /// because it [stopped](Opening) with what it showed last.
+    pub fn load_startup(
+        first_frame_probe: bool,
+        repair: bool,
+        keeps_stopping: bool,
+    ) -> Result<Startup, String> {
         #[cfg(feature = "latency-harness")]
         if crate::latency_fixture::Fixture::from_env().is_some() {
             return Ok(Startup {
@@ -1032,25 +1049,31 @@ impl Cagents {
         }
         let strict = first_frame_probe || instance::ui_launch_handshake_requested();
         let mut bootstrap = Self::bootstrap(strict, repair)?;
-        let view = bootstrap
-            .session
-            .as_ref()
-            .map(|session| {
-                session
-                    .operation_store()
-                    .load_window_view()
-                    .map_err(|error| error.to_string())?
-                    .map(|value| {
-                        serde_json::from_str::<WindowView>(&value)
-                            .map_err(|error| error.to_string())
-                    })
-                    .transpose()
-            })
-            .transpose();
-        let window_view = match view {
-            Ok(view) => view.flatten(),
+        let saved = bootstrap.session.as_ref().map_or(Ok(None), |session| {
+            session
+                .operation_store()
+                .load_window_view()
+                .map_err(|error| error.to_string())
+        });
+        let saved = match saved {
             Err(error) if strict => return Err(format!("could not restore window view: {error}")),
+            saved => saved,
+        };
+        // A layout this version can't use is no reason not to open: starting
+        // again would not mend it.
+        let view = saved.and_then(|value| {
+            value
+                .map(|value| serde_json::from_str::<WindowView>(&value))
+                .transpose()
+                .map_err(|error| error.to_string())
+        });
+        let mut window_view = match view {
+            Ok(view) => view,
             Err(error) => {
+                // The next save replaces it, and another version may read it.
+                if let Some(session) = &bootstrap.session {
+                    session.operation_store().keep_unread_window_view();
+                }
                 bootstrap.status.push(StartupFailure {
                     headline: "Couldn't restore this window's layout, so it opened with the default one.",
                     cause: error,
@@ -1059,6 +1082,11 @@ impl Cagents {
                 None
             }
         };
+        if keeps_stopping {
+            tracing::warn!("this window kept stopping as it opened, so it opens on Home");
+            show_home(&mut bootstrap.workspace, window_view.as_mut());
+            bootstrap.keeps_stopping = true;
+        }
         // A window that keeps no state records nothing for the others.
         let pull_request_memory = if bootstrap.session.is_some() {
             pull_request_ui::PullRequestMemory::opening()
@@ -1085,19 +1113,6 @@ impl Cagents {
         view: Option<WindowView>,
         scope_project: Option<ProjectId>,
     ) -> Task<Message> {
-        let restored = self.restore_window_view_and_scope(view, scope_project);
-        // The scope was shown first, so a removed one falls back as it
-        // would anywhere; then the workspace, if the window showed it.
-        self.slots_ui.ready = true;
-        let workspace = self.reconcile_slots().unwrap_or_else(Task::none);
-        Task::batch([restored, workspace])
-    }
-
-    fn restore_window_view_and_scope(
-        &mut self,
-        view: Option<WindowView>,
-        scope_project: Option<ProjectId>,
-    ) -> Task<Message> {
         if let Some(view) = &view {
             self.worktree_offsets.clone_from(&view.worktree_offsets);
             self.channel_offsets.clone_from(&view.channel_offsets);
@@ -1113,9 +1128,20 @@ impl Cagents {
             self.durable.active_worktree.clone(),
             self.durable.active_channel,
         );
+        // The window's saved slots are loaded now, so restoring the saved
+        // scope installs the workspace strip directly when it was shown. That
+        // preserves `durable.focused` and binds source control to the
+        // restored focused slot before the sidebar view is applied.
+        self.slots_ui.ready = true;
         let scope = self.restore_workspace_scope(view.is_some(), scope_project);
+        let workspace = self.reconcile_slots().unwrap_or_else(Task::none);
+        let entered_from = if self.slots_shown() {
+            self.ensure_slots_entered_from()
+        } else {
+            Task::none()
+        };
         let Some(view) = view else {
-            return scope;
+            return Task::batch([scope, workspace, entered_from]);
         };
         // Binding the restored scope cleared the panel's worktree-local
         // state, which the view now puts back, but only when the window
@@ -1131,12 +1157,16 @@ impl Cagents {
         let kept_binding = view.sidebar_binding.as_ref().is_none_or(|binding| {
             binding.worktree.as_ref() == self.sidebar_state.active_worktree()
         });
-        self.sidebar_state
-            .restore_view(if kept_scope && kept_binding {
-                view.sidebar
-            } else {
-                view.sidebar.without_worktree_panel()
-            });
+        let keep_worktree_panel = if self.slots_shown() && view.sidebar_binding.is_some() {
+            kept_binding
+        } else {
+            kept_scope && kept_binding
+        };
+        self.sidebar_state.restore_view(if keep_worktree_panel {
+            view.sidebar
+        } else {
+            view.sidebar.without_worktree_panel()
+        });
         // A page this build no longer has, such as Experimental once its
         // last experiment retires, leaves the current one.
         if let Some(category) = view.settings_category.filter(|category| category.shown()) {
@@ -1158,7 +1188,7 @@ impl Cagents {
             }
             _ => Task::none(),
         };
-        Task::batch([scope, reload])
+        Task::batch([scope, workspace, entered_from, reload])
     }
 
     fn rebuild_workspace(state: &WorkspaceState) -> Workspace {
@@ -1547,6 +1577,7 @@ impl Application for Cagents {
             restore_warnings,
             unread_device_layouts,
             damaged_copy,
+            keeps_stopping,
             settings_problem,
         } = startup.bootstrap;
         reconcile_restored_projects(&mut projects, &mut worktrees, &durable.project_order);
@@ -1638,7 +1669,9 @@ impl Application for Cagents {
             );
         }
         let activation_rx = activation_rx.unwrap_or_else(|| async_channel::unbounded().1);
-        let settings_ui = settings_ui::State::from_settings(&settings);
+        let mut settings_ui = settings_ui::State::from_settings(&settings);
+        settings_ui.device_trust = crate::device::selected()
+            .map(|device| device_project_trust::State::new(device.name.clone()));
         let shared_views = shared_views::State::for_workspace(&durable);
         let project_ui = project_ui::State::for_workspace(&durable, &projects);
         let workspace_history = crate::tab_history::TabHistory::from_recent(
@@ -1878,6 +1911,9 @@ impl Application for Cagents {
         };
         if let Some(kept) = damaged_copy {
             app.notices.record(damaged_window_notice(&kept));
+        }
+        if keeps_stopping {
+            app.notices.record(keeps_stopping_notice());
         }
         // One notice per lost card, not a single joined line, so distinct
         // failures stay distinct. The alternative this replaces was losing
@@ -2126,9 +2162,10 @@ impl Application for Cagents {
                 UiActivationSource(self.activation_rx.clone()),
                 ui_activation_stream,
             )
-            .map(|activation| match activation.update {
-                Some(request) => Message::UiUpdate(request),
-                None => match (activation.session, activation.notice) {
+            .map(|activation| match (activation.update, activation.held) {
+                (Some(request), _) => Message::UiUpdate(request),
+                (None, Some(held)) => Message::Device(device_ui::Action::WindowHeld(held)),
+                (None, None) => match (activation.session, activation.notice) {
                     (Some(session), _) => Message::ActivateSession {
                         session,
                         token: activation.token,
@@ -2403,16 +2440,17 @@ impl Application for Cagents {
         // shown project whose conversation no pane holds. Always present, as
         // the bars below are, so their coming and going does not shift the
         // strip's widget state.
-        let workspace: Element<'_, Message> = widget::column::with_children(vec![
-            self.missing_checkout_banner(),
-            self.automation_request_notice(),
-            workspace,
-            #[cfg(target_os = "linux")]
-            self.browser_downloads_strip(),
-        ])
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into();
+        let workspace = self.hand_on_from_missing_checkout(
+            widget::column::with_children(vec![
+                self.missing_checkout_banner(),
+                self.automation_request_notice(),
+                workspace,
+                #[cfg(target_os = "linux")]
+                self.browser_downloads_strip(),
+            ])
+            .width(Length::Fill)
+            .height(Length::Fill),
+        );
         drop(workspace_part);
         let workspace = crate::ui_trace::region("workspace", workspace);
         let chrome_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "chrome");
@@ -2429,6 +2467,7 @@ impl Application for Cagents {
         let bar = self
             .status_bar()
             .unwrap_or_else(|| iced::widget::Space::new().height(Length::Shrink).into());
+        let (switch, switch_advice) = self.device_switch_said();
         let surface: Element<'_, Message> = widget::column::with_children(vec![
             surface,
             self.operation_recovery_banner(),
@@ -2437,6 +2476,12 @@ impl Application for Cagents {
             self.update_resume_banner(),
             self.dictation_banner(),
             bar,
+            crate::interaction::said(widget::Id::new("device.switch.said"), switch),
+            // Chats that start and panes that save hold it for a moment each.
+            crate::interaction::said_on_change(
+                widget::Id::new("device.switch.advice.said"),
+                switch_advice,
+            ),
         ])
         .width(Length::Fill)
         .height(Length::Fill)
@@ -2658,6 +2703,10 @@ impl Application for Cagents {
                 oracle_message,
             },
         );
+        let task = match self.finish_awaited_window_close() {
+            Some(close) => Task::batch([task, close]),
+            None => task,
+        };
         let task = if self
             .window_exit
             .window_close_save
@@ -2674,6 +2723,7 @@ impl Application for Cagents {
             task
         };
         self.cancel_stale_terminal_transfers();
+        self.sync_device_protections();
         self.cancel_stale_device_opens();
         // An agent can come to wait, or be answered, without owing the
         // projection that names the window.
@@ -2693,6 +2743,7 @@ impl Application for Cagents {
             Some(focus) => Task::batch([task, focus]),
             None => task,
         };
+        self.explain_first_send_holds();
         self.sync_refresh_reconciliation_deadline();
         self.attention_scope_changed = enclosing_scope_changed;
         self.note_shell();
@@ -2816,6 +2867,8 @@ fn spawn_browser(
             opener: None,
             typing: None,
             address_error: false,
+            unverified: false,
+            cut_off: false,
             cursor: None,
             handle,
             ime: None,

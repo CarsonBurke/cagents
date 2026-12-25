@@ -72,7 +72,8 @@ pub(super) fn acquire(
     accepts: impl FnOnce(&Record) -> bool,
 ) -> io::Result<StateClaim> {
     let directory = open_directory(path)?;
-    acquire_with(
+    let mut earlier = None;
+    let lock = acquire_with(
         path,
         ours,
         Claimant::Daemon,
@@ -87,6 +88,7 @@ pub(super) fn acquire(
                     "The saved work no longer belongs to the update's acknowledged source",
                 ));
             }
+            earlier = previous.into_earlier(ours);
             let host_session = ours.host_session.as_ref().ok_or_else(invalid)?;
             publish(
                 &directory,
@@ -98,7 +100,14 @@ pub(super) fn acquire(
                 },
             )
         },
-    )
+    )?;
+    // The claim's own bytes stay as the source left them, so what they say
+    // of the boot and computer both share still holds.
+    Ok(StateClaim {
+        lock,
+        earlier,
+        serving: None,
+    })
 }
 
 fn open_directory(path: &Path) -> io::Result<Root> {

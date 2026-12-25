@@ -1501,6 +1501,39 @@ fn codex_writer_identity_uses_executable_and_recognizes_script_launchers() {
     }
 }
 
+/// On macOS a standalone Codex conversation is restored on this proof alone.
+/// It stops on a Codex that has left the conversation too, so an update must
+/// count the conversation among those such an agent refuses.
+#[test]
+fn a_codex_that_left_a_conversation_stops_its_standalone_restore() {
+    use crate::upgrade::handoff::{Chat, Checkpoint};
+    let thread = uuid::Uuid::new_v4();
+    let mut source = codex_card(Path::new("/tmp"), NativeContinuity::ReconnectOnly);
+    source.launch.session_id = Some(thread.to_string());
+    assert!(source.terminal.is_none());
+    let (id, proof) = (source.id, source.proof.clone().unwrap());
+    let checkpoint = Checkpoint::new(
+        proof,
+        Vec::new(),
+        Vec::new(),
+        vec![Chat {
+            launch: source.launch.clone(),
+            source,
+            previous_sources: Vec::new(),
+        }],
+    );
+    assert_eq!(
+        checkpoint.restarted_conversations(),
+        [(id, Provider::Codex, thread)]
+    );
+    assert!(codex_writer_arguments(
+        Path::new("/usr/bin/codex"),
+        format!("codex\0resume\0{thread}\0").as_bytes(),
+        format!("cagents-codex-{id}").as_bytes(),
+        Some(&thread.to_string()),
+    ));
+}
+
 #[test]
 fn codex_supported_script_launcher_is_a_writer_before_a_server_exists() {
     let root = inspection_tempdir();
@@ -1885,6 +1918,47 @@ fn codex_proof_finds_a_writer_among_the_processes_it_found_starting() {
     );
 }
 
+/// Linux cuts a process name at 15 bytes, which can split a character. Any
+/// user's program can have such a name.
+#[test]
+fn codex_proof_reads_past_a_name_cut_inside_a_character() {
+    let processes = fake_table();
+    starting_process(processes.path(), 4242);
+    let process = processes.path().join("4242");
+    let status = |uid: u32| {
+        let ids = format!("\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n");
+        [&b"Name:\t\xd0"[..], ids.as_bytes()].concat()
+    };
+    let judge = |uid: u32| {
+        std::fs::write(process.join("status"), status(uid)).unwrap();
+        unrelated_judge().judge(&process, |_| Err("its arguments were read".into()))
+    };
+    let uid = crate::daemon::current_uid();
+    assert!(matches!(
+        judge(uid.wrapping_add(1)),
+        Ok(Judgement::Unrelated)
+    ));
+    assert!(matches!(judge(uid), Err(reason) if reason == "its arguments were read"));
+
+    let thread = process.join("task/4242");
+    let stat = |state: &str| {
+        let fields = format!(") {state} 1 4242 4242 0 0 0 0");
+        [&b"4242 (\xd0"[..], fields.as_bytes()].concat()
+    };
+    std::fs::write(thread.join("stat"), stat("Z")).unwrap();
+    assert_eq!(thread_ended(&thread), Ok(true));
+    std::fs::write(thread.join("stat"), stat("S")).unwrap();
+    for (pending, ended) in [(0, false), (1 << (libc::SIGKILL - 1), true)] {
+        let mask = format!("\nSigPnd:\t{pending:016x}\n");
+        std::fs::write(
+            thread.join("status"),
+            [&b"Name:\t\xd0"[..], mask.as_bytes()].concat(),
+        )
+        .unwrap();
+        assert_eq!(thread_ended(&thread), Ok(ended));
+    }
+}
+
 /// A process still starting outranks a reason the table could not be
 /// read; once it settles, that reason is the answer.
 #[test]
@@ -1917,6 +1991,44 @@ fn codex_proof_reports_a_process_starting_before_other_unreadable_state() {
             reason: "Cannot read a process's user".into()
         }
     );
+}
+
+/// Linux cuts a process name to 15 bytes, here inside a character, and prints
+/// it as it is. Neither another user's process nor one of this user's that is
+/// exiting says anything about the pane.
+#[test]
+fn codex_proof_reads_past_a_process_name_cut_inside_a_character() {
+    let root = inspection_tempdir();
+    let holders = inspection_tempdir();
+    let [card, _] = codex_cards(root.path());
+    let processes = fake_table();
+    let uid = crate::daemon::current_uid();
+    let status = |uid: u32| {
+        let mut status = b"Name:\tabc\xd0\n".to_vec();
+        status.extend(format!("Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n").bytes());
+        status
+    };
+    let other = processes.path().join("4242");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("status"), status(uid + 1)).unwrap();
+
+    starting_process(processes.path(), 4243);
+    let exiting = processes.path().join("4243");
+    std::fs::write(exiting.join("status"), status(uid)).unwrap();
+    let thread = exiting.join("task/4243");
+    let mut stat = b"4243 (abc\xd0".to_vec();
+    stat.extend(b") S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0");
+    std::fs::write(thread.join("stat"), stat).unwrap();
+    let mut pending = b"Name:\tabc\xd0\n".to_vec();
+    pending.extend(b"SigPnd: 100\nShdPnd: 0\n");
+    std::fs::write(thread.join("status"), pending).unwrap();
+
+    let table = ExecutionEvidence {
+        processes: processes.path().into(),
+        exec_settle: Duration::ZERO,
+        ..evidence(holders.path(), Vec::new())
+    };
+    assert_eq!(table.codex_execution(&card), CodexExecution::Ended);
 }
 
 #[test]

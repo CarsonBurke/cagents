@@ -3,11 +3,9 @@
 //!
 //! A reservation is installed under the short control writer, so every launch
 //! admitted before it has already published its hosted record; launches after
-//! it see the reservation in `ensure_outside`. Unlike automatic cleanup, which
-//! waits for global quiescence, this lets the user remove one worktree while
-//! sessions elsewhere keep running. The removal itself runs outside control
-//! admission, so a daemon upgrade or shutdown is refused until it finishes,
-//! as for an account operation.
+//! it see the reservation in `ensure_outside`. Sessions elsewhere keep running.
+//! The removal itself runs outside control admission, so a daemon upgrade or
+//! shutdown is refused until it finishes, as for an account operation.
 use super::state::SharedHost;
 use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
 use std::{
@@ -295,7 +293,7 @@ impl Scope {
                     ));
                 }
             }
-            for session in state.chat_spawning.values() {
+            for session in state.chat_spawning.all() {
                 hosted.push((
                     "A starting chat",
                     session.launch.recipe.working_directory.clone(),
@@ -717,14 +715,7 @@ fn closing_processes(proc: &Path, daemon: u32, scope: &Path) -> io::Result<Vec<u
         else {
             continue;
         };
-        // "<pid> (<name>) <state> <parent> …", where the name may hold anything.
-        let parent = std::fs::read_to_string(entry.path().join("stat"))
-            .ok()
-            .and_then(|stat| {
-                let (_, fields) = stat.rsplit_once(')')?;
-                fields.split_whitespace().nth(1)?.parse::<u32>().ok()
-            });
-        if let Some(parent) = parent {
+        if let Ok(parent) = crate::process::stat::parent_of(&entry.path()) {
             parents.insert(pid, parent);
         }
     }
@@ -892,7 +883,7 @@ fn occupant(proc: &Path, scope: &Path, own: &[u32]) -> io::Result<Option<(u32, S
             }
         }
         if found {
-            let name = std::fs::read_to_string(process.join("comm"))
+            let name = crate::process::stat::read_lossy(process.join("comm"))
                 .map(|name| name.trim_end().to_owned())
                 .unwrap_or_else(|_| "A process".into());
             return Ok(Some((pid, name)));

@@ -485,8 +485,8 @@ pub(super) struct State {
     /// for it while the window rejoins the conversation (see
     /// `Runtime::own_error`).
     local_withheld: bool,
-    /// Whether the pane's line above the composer disclosed the local error
-    /// (see `Runtime::connection_offer_discloses_error`).
+    /// Whether the pane's controls above the composer disclosed the local
+    /// error (see `Runtime::pane_discloses_error`).
     local_disclosed: bool,
     /// The item that closed the transcript when the local error was first
     /// reported, with that error: where a local error that no note places
@@ -1317,7 +1317,7 @@ impl State {
             })
             .map_or(context.as_str(), |index| note_contexts[index].as_str());
         state.local_withheld = runtime.error_withheld();
-        state.local_disclosed = runtime.connection_offer_discloses_error();
+        state.local_disclosed = runtime.pane_discloses_error();
         state.local_error = if runtime.failure_ui.local_error.as_deref() == runtime.error.as_deref()
         {
             runtime.failure_ui.local_error.clone()
@@ -1388,9 +1388,10 @@ impl State {
         let recovering = runtime.auth_error().is_some();
         // The line above the composer says what the conversation waits for.
         let limit_told = runtime.limit_wait_shown();
-        // The pane's line above the composer says it isn't connected, and
-        // discloses why.
+        // The pane's controls above the composer say when it isn't connected
+        // or its agent CLI isn't installed, and disclose why.
         let unconnected = runtime.connection_offer_stands();
+        let missing_cli = runtime.missing_cli_failed();
         for incident in &mut state.incidents {
             // Drawn where the latest attempt failed.
             if let Some((attempts, first_item)) = exchanges.repeated(incident) {
@@ -1399,7 +1400,7 @@ impl State {
             }
             incident.live_limit_children =
                 live_child_limits.remove(&incident.key).unwrap_or_default();
-            incident.active_recovery = unconnected
+            incident.active_recovery = (unconnected || missing_cli)
                 && !matches!(
                     incident.kind,
                     Some(
@@ -1800,7 +1801,7 @@ impl Runtime {
     pub(super) fn reconcile_failure_ui(&mut self) -> bool {
         if self.failure_ui.local_error.as_deref() == self.error.as_deref()
             && self.failure_ui.local_withheld == self.error_withheld()
-            && self.failure_ui.local_disclosed == self.connection_offer_discloses_error()
+            && self.failure_ui.local_disclosed == self.pane_discloses_error()
         {
             return false;
         }
@@ -2205,11 +2206,10 @@ impl Runtime {
         .view();
         let heading = if let Some(reopen) = blocked_start {
             if self.is_draft() {
-                reopen.draft_headline()
+                reopen.draft_headline().to_owned()
             } else {
-                reopen.headline()
+                reopen.headline(&self.computer()).into_owned()
             }
-            .to_owned()
         } else {
             summary
         };
