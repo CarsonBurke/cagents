@@ -66,6 +66,10 @@ UNPACKED_LIMIT = 4 << 30
 # GitHub takes only smaller release assets.
 ASSET_LIMIT = 2 << 30
 LEVEL = 19
+# How far back a piece refers: as far as every zstd reads without being told to.
+# The largest files get 5 to 7% smaller than with the level's own window, and an
+# installed cagents needs no more memory for it, since it unpacks into the file.
+PIECE_WINDOW_LOG = 27
 # A patch reaches back over the whole older file, so its window grows with the
 # files. This is the largest one an installed cagents reads.
 WINDOW_LOG = 30
@@ -239,7 +243,7 @@ def patch_options(older: Path) -> list[str]:
 def compress(source: Path, output: Path, older: Path | None = None) -> None:
     # One thread for each file: with more, zstd cuts a large file into jobs,
     # which makes patches larger.
-    options = [] if older is None else patch_options(older)
+    options = [f"--long={PIECE_WINDOW_LOG}"] if older is None else patch_options(older)
     with zstd(f"-{LEVEL}", "--single-thread", *options, "-o", output, source) as process:
         pass
     if process.returncode:

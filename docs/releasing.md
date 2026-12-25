@@ -156,7 +156,7 @@ signed; `SHA256SUMS` leaves both files out.
 
 - `cagents-V-TARGET.pieces` holds the archive's files compressed one by one,
   end to end, so that each can be fetched with a byte range. A *piece* is one
-  zstd frame (level 19) of a whole file; equal files share one.
+  zstd frame (`zstd -19 --long=27`) of a whole file; equal files share one.
 - `cagents-V-TARGET.files.json` names the release and lists every file, sorted
   by path, with its mode, size and SHA-256. `piece` gives the offset, size and
   SHA-256 of the compressed bytes. `part` says what an installation may leave
