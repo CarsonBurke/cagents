@@ -284,7 +284,8 @@ fn is_escape(event: &keyboard::Event) -> bool {
 }
 
 /// Finds the control that has the keyboard, if it has an [`Id`] to give the
-/// keyboard back by.
+/// keyboard back by. Text pressed to select it is none: given the keyboard, it
+/// would draw a ring that nobody on the pointer asked for.
 #[derive(Default)]
 struct Held(Option<Id>);
 
@@ -299,7 +300,7 @@ impl Operation for Held {
         _bounds: Rectangle,
         state: &mut dyn operation::Focusable,
     ) {
-        if self.0.is_none() && state.is_focused() {
+        if self.0.is_none() && state.is_focused() && state.is_control() {
             self.0 = id.cloned();
         }
     }
@@ -1140,6 +1141,35 @@ mod tests {
             &pressed("a", keyboard::Modifiers::empty())
         ));
         assert!(trace.in_text_field(&zoom));
+    }
+
+    /// A press on a divider gives the keyboard back to the field that had it,
+    /// and none to text pressed before to select it, though it has an ID too.
+    #[test]
+    fn a_divider_gives_the_keyboard_back_to_a_control_alone() {
+        /// What has the keyboard, and whether it is a control.
+        struct Holder(bool);
+        impl operation::Focusable for Holder {
+            fn is_focused(&self) -> bool {
+                true
+            }
+            fn focus(&mut self) {}
+            fn unfocus(&mut self) {}
+            fn is_control(&self) -> bool {
+                self.0
+            }
+        }
+
+        let id = Id::unique();
+        for (control, given) in [(true, Some(id.clone())), (false, None)] {
+            let mut held = Held::default();
+            held.focusable(
+                Some(&id),
+                Rectangle::with_size(Size::new(10.0, 10.0)),
+                &mut Holder(control),
+            );
+            assert_eq!(held.0, given, "a control: {control}");
+        }
     }
 
     /// Two controls: a row hands a press to both, taken or not, and `Deaf`

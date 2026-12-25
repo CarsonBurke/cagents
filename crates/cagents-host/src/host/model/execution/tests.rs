@@ -6123,6 +6123,9 @@ fn any_one_caller_may_have_every_slot_with_uncertain_or_active_runs() {
                 }
                 _ => {
                     registry
+                        .bind_agent(accepted.agent.id, None, source_since_boot())
+                        .unwrap();
+                    registry
                         .update_agent_run(
                             accepted.run.id,
                             1,
@@ -6160,6 +6163,141 @@ fn any_one_caller_may_have_every_slot_with_uncertain_or_active_runs() {
         );
         assert_eq!(registry.model().unwrap(), before);
         assert_eq!(registry.agents(Some(&origin)).unwrap().len(), limit);
+    }
+}
+
+/// A process this start of the computer issued, which may still run.
+fn source_since_boot() -> HostedSession {
+    let mut session = source();
+    let HostedSession::Chat(chat) = &mut session else {
+        unreachable!()
+    };
+    chat.proof.as_mut().unwrap().boot_id = crate::model::current_boot_id().unwrap();
+    session
+}
+
+/// `count` agents of one caller, each cut off in the process `session` makes.
+fn cut_off_agents(
+    registry: &mut Registry,
+    request: &Submit,
+    count: usize,
+    session: impl Fn() -> HostedSession,
+) -> Vec<Accepted> {
+    let agents: Vec<_> = (0..count)
+        .map(|index| {
+            let request = Submit {
+                idempotency_key: format!("cut-off-{index}"),
+                ..request.clone()
+            };
+            let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+            assert!(registry.claim_agent_dispatch(&accepted, 2).unwrap());
+            registry
+                .bind_agent(accepted.agent.id, None, session())
+                .unwrap();
+            accepted
+        })
+        .collect();
+    registry.interrupt_unproven_agent_runs(3).unwrap();
+    for agent in &agents {
+        assert_eq!(
+            registry.agent_run(agent.run.id).unwrap().state,
+            State::Interrupted
+        );
+    }
+    agents
+}
+
+/// Agents cut off before the computer last started left no process, so they
+/// keep no slot from a new one. Nothing is sent to them again until their
+/// owner says so, and that takes a slot like any other run.
+#[test]
+fn agents_cut_off_before_a_restart_of_the_computer_hold_no_slot() {
+    let (mut registry, _directory, mut request) = fixture();
+    registry.use_concurrency(concurrency::Setting::fixed(20));
+    let cut_off = cut_off_agents(&mut registry, &request, 20, source);
+
+    request.idempotency_key = "after-restart".into();
+    let first = registry.submit_agent(&Origin::User, &request, 10).unwrap();
+    assert!(first.created);
+    for agent in &cut_off {
+        let id = agent.agent.id;
+        assert!(registry.agent_has_unverified_run(id).unwrap());
+        let refused = registry
+            .submit_agent(&Origin::User, &follow_up(id, &format!("plain-{id}")), 11)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(&agent.run.id.to_string()), "{refused}");
+    }
+
+    let go_on = |registry: &mut Registry, cut: &Accepted| {
+        registry.submit_agent_with_spec(
+            &Origin::User,
+            &follow_up(cut.agent.id, &format!("go-on-{}", cut.agent.id)),
+            Selection::default(),
+            Some(cut.run.id),
+            12,
+        )
+    };
+    for cut in &cut_off[..19] {
+        go_on(&mut registry, cut).unwrap();
+    }
+    let AcceptanceError::LimitReached(refusal) = go_on(&mut registry, &cut_off[19]).unwrap_err()
+    else {
+        panic!("continuing one that holds no slot goes past the limit");
+    };
+    assert_eq!((refusal.running, refusal.limit), (20, 20));
+    finish_capacity_run(&mut registry, &first);
+    go_on(&mut registry, &cut_off[19]).unwrap();
+}
+
+/// A run cut off since the computer started may still have its process. It
+/// keeps its slot until that process is proved to have stopped, and doesn't
+/// take one again when the conversation runs again.
+#[test]
+fn a_cut_off_run_keeps_its_slot_until_its_process_is_gone() {
+    for in_another in [true, false] {
+        let (mut registry, _directory, mut request) = fixture();
+        registry.use_concurrency(concurrency::Setting::fixed(1));
+        let cut_off = cut_off_agents(&mut registry, &request, 1, source_since_boot);
+        let id = cut_off[0].agent.id;
+        request.idempotency_key = "another".into();
+        let AcceptanceError::LimitReached(refusal) = registry
+            .submit_agent(&Origin::User, &request, 10)
+            .unwrap_err()
+        else {
+            panic!("its process may still run");
+        };
+        assert_eq!(refusal.holders[0].run, cut_off[0].run.id);
+
+        let previous = registry.agent(id).unwrap().session.unwrap();
+        assert!(registry.stop_agent_process(&previous, 11).unwrap());
+        let another = registry.submit_agent(&Origin::User, &request, 12).unwrap();
+        finish_capacity_run(&mut registry, &another);
+
+        let HostedSession::Chat(previous) = previous else {
+            unreachable!()
+        };
+        if in_another {
+            let mut successor = previous.clone();
+            successor.proof.as_mut().unwrap().host_incarnation =
+                crate::model::HostIncarnation::new("reopened");
+            assert!(
+                registry
+                    .adopt_successor(&previous, &successor, None)
+                    .unwrap()
+            );
+        } else {
+            assert!(registry.agent_process_runs_again(id, &previous).unwrap());
+        }
+        assert!(!registry.agent_process_ended(id).unwrap());
+        assert!(registry.agent_has_unverified_run(id).unwrap());
+        request.idempotency_key = "after-reopening".into();
+        assert!(
+            registry
+                .submit_agent(&Origin::User, &request, 40)
+                .unwrap()
+                .created
+        );
     }
 }
 
@@ -6214,8 +6352,7 @@ fn the_run_limit_spans_user_child_and_automation_origins() {
 }
 
 /// An agent whose run was interrupted stands at that run, though a
-/// prompt queued behind it is later: the interrupted run keeps its slot
-/// and the agent waits for an acknowledgment. This is what
+/// prompt queued behind it is later: the agent waits for an acknowledgment. This is what
 /// `agent close --interrupted` looks for.
 #[test]
 fn an_interrupted_run_is_where_its_agent_stands_despite_a_later_queued_run() {
@@ -7104,6 +7241,8 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
         .submit_agent(&Origin::User, &follow_up(agent, "before-restart"), 11)
         .unwrap();
     assert!(registry.claim_agent_dispatch(&head, 12).unwrap());
+    let pending = source_since_boot();
+    registry.reserve_agent_launch(agent, &pending).unwrap();
     registry.interrupt_unproven_agent_runs(13).unwrap();
     let interrupted = registry.agent_run(head.run.id).unwrap();
     for index in 1..concurrency::DEFAULT_TOTAL {
@@ -7134,7 +7273,7 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
         refuse.contains("interrupted without proof of its outcome"),
         "{refuse}"
     );
-    assert!(refuse.contains(&format!("--acknowledge-interrupted {}", interrupted.id)));
+    assert!(refuse.contains(&interrupted.id.to_string()), "{refuse}");
 
     let submit = |registry: &mut Registry, origin: &Origin, acknowledges| {
         registry.submit_agent_with_spec(
@@ -7154,8 +7293,6 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
     );
     assert!(submit(&mut registry, &Origin::User, queued.run.id).is_err());
 
-    let pending = source();
-    registry.reserve_agent_launch(agent, &pending).unwrap();
     assert!(
         submit(&mut registry, &Origin::User, interrupted.id)
             .unwrap_err()
@@ -7163,9 +7300,12 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
             .contains("unresolved provider launch")
     );
     assert_eq!(registry.standing_agent_run(agent).unwrap(), interrupted);
-    registry
-        .clear_quiescent_agent_launch(agent, &pending)
-        .unwrap();
+    registry.bind_agent(agent, None, pending).unwrap();
+    let refuse = registry
+        .submit_agent(&Origin::User, &request, 15)
+        .unwrap_err()
+        .to_string();
+    assert!(refuse.contains(&interrupted.id.to_string()), "{refuse}");
 
     // Both a discarded queued run and the slot transfer wait for the
     // continuation to commit successfully.
@@ -7225,7 +7365,9 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
     let retry = submit(&mut registry, &Origin::User, interrupted.id).unwrap();
     assert!(!retry.created);
     assert_eq!(retry.run, accepted.run);
-    assert!(registry.submit_agent(&Origin::User, &request, 18).is_err());
+    let unnamed = registry.submit_agent(&Origin::User, &request, 18).unwrap();
+    assert!(!unnamed.created);
+    assert_eq!(unnamed.run, accepted.run);
 
     finish_capacity_run(&mut registry, &accepted);
     assert!(
@@ -7306,11 +7448,15 @@ fn an_old_acknowledgment_cannot_clear_a_new_interruption() {
         ..follow_up.clone()
     };
     let stale = continue_run(&mut registry, &different, first.run.id).unwrap_err();
-    assert!(
-        stale
-            .to_string()
-            .contains(&format!("--acknowledge-interrupted {}", second.run.id))
-    );
+    assert!(stale.to_string().contains(&second.run.id.to_string()));
+    // A retry that names no run finds what was accepted; one that names
+    // another run asks for something else.
+    let unnamed = registry
+        .previous_agent_acceptance(&Origin::User, &follow_up)
+        .unwrap()
+        .unwrap();
+    assert_eq!(unnamed.run.id, second.run.id);
+    assert!(continue_run(&mut registry, &follow_up, second.run.id).is_err());
     let third = continue_run(&mut registry, &different, second.run.id).unwrap();
     drop(registry);
     let db = directory.path().join("model.sqlite3");

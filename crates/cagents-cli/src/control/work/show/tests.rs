@@ -245,11 +245,12 @@ fn an_agent_in_the_worktree_is_listed_as_only_there() {
 SESSION   PROVIDER  STATE    CONTEXT
 1a2b3c4d  claude    working  in its worktree; \"Fix login\"
 
-No chat or terminal on this computer is known to have worked on it.
+No edits, commits, pushes or pull request activity have been recorded yet.
 What an agent does shows here within a minute."
         ),
         "{listed}"
     );
+    assert!(!listed.contains(NOBODY), "{listed}");
     let json = show_json(&shown, NOW);
     assert_eq!(
         json["in_worktree"],
@@ -266,6 +267,75 @@ What an agent does shows here within a minute."
         ..shown
     };
     assert!(text(&asked_by_it).contains("me; in its worktree"));
+}
+
+#[test]
+fn a_worktree_chat_with_no_recorded_work_does_not_contradict_its_table() {
+    let session = HOLDER.parse().unwrap();
+    let idle_card = Shown {
+        branch: Some("feat/config-reload".into()),
+        worktree: Some("/work/app/.worktrees/config-reload".into()),
+        column: Some(Column::Active),
+        pull_request: None,
+        holder: None,
+        others: Vec::new(),
+        present: vec![Occupant {
+            session,
+            lineage: Lineage(session),
+            provider: Some(Provider::Claude),
+            title: Some("cfg-reload · Add hot config reload settings".into()),
+            state: Standing::Idle,
+        }],
+        ..Shown::default()
+    };
+    let listed = text(&idle_card);
+    assert_eq!(
+        listed,
+        "\
+feat/config-reload
+active, no pull request found, in /work/app/.worktrees/config-reload
+
+SESSION   PROVIDER  STATE  CONTEXT
+1a2b3c4d  claude    idle   in its worktree; \"cfg-reload · Add hot config reload settings\"
+
+No edits, commits, pushes or pull request activity have been recorded yet."
+    );
+    assert!(!listed.contains(NOBODY), "{listed}");
+    assert!(!listed.contains("within a minute"), "{listed}");
+
+    let incomplete_with_chat = Shown {
+        pull_request: Some(PullRequest::numbered(7)),
+        forge_error: Some("could not resolve host".into()),
+        ..idle_card.clone()
+    };
+    let incomplete_text = text(&incomplete_with_chat);
+    assert!(!incomplete_text.contains(UNSURE), "{incomplete_text}");
+    assert!(!incomplete_text.contains(NOBODY), "{incomplete_text}");
+    assert!(
+        incomplete_text.contains(NO_RECORDED_WORK),
+        "{incomplete_text}"
+    );
+    assert!(
+        incomplete_text.ends_with(
+            "GitHub could not be read, so someone may be missing: could not resolve host"
+        ),
+        "{incomplete_text}"
+    );
+
+    let empty_card = Shown {
+        present: Vec::new(),
+        ..idle_card
+    };
+    let empty_text = text(&empty_card);
+    assert_eq!(
+        empty_text,
+        "\
+feat/config-reload
+active, no pull request found, in /work/app/.worktrees/config-reload
+
+No chat or terminal on this computer is known to have worked on it."
+    );
+    assert!(!empty_text.contains(NO_RECORDED_WORK), "{empty_text}");
 }
 
 #[test]

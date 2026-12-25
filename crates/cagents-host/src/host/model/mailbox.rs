@@ -10,7 +10,7 @@ use crate::{
         AcceptanceError, Lineage,
         mailbox::{Inbox, MAX_PENDING, Message, Party, Receipt, State},
     },
-    model::{MessageId, TerminalId},
+    model::{MIN_ID_PREFIX, MessageId, TerminalId, id_prefix},
 };
 use rusqlite::{
     Connection, Row, TransactionBehavior, params,
@@ -77,6 +77,23 @@ pub(super) fn return_run_message_in(
         params![run.to_string(), MESSAGE_RUN_KEY],
     )
     .map(|changed| changed == 1)
+    .map_err(Into::into)
+}
+
+/// Counts the message `run` was made of as read, in the transaction that ends
+/// the run for good: [`return_run_message_in`] then returns it to no queue.
+pub(super) fn read_run_message_in(
+    db: &Connection,
+    run: crate::model::RunId,
+) -> Result<(), super::ExecutionError> {
+    db.execute(
+        "UPDATE messages SET state = 'read'
+         WHERE state = 'delivered' AND delivery_claim IS NULL AND id = (
+             SELECT substr(idempotency_key, length(?2) + 1) FROM agent_runs
+             WHERE id = ?1 AND substr(idempotency_key, 1, length(?2)) = ?2)",
+        params![run.to_string(), MESSAGE_RUN_KEY],
+    )
+    .map(|_| ())
     .map_err(Into::into)
 }
 
@@ -854,10 +871,12 @@ impl Registry {
         session: Option<TerminalId>,
         handle: &str,
     ) -> Result<Message, AcceptanceError> {
-        let handle = handle.to_ascii_lowercase();
-        if !handle.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-            return Err(format!("No message {handle} was left for you").into());
-        }
+        let Some(handle) = id_prefix(handle) else {
+            return Err(format!(
+                "No message {handle} was left for you; name one by at least {MIN_ID_PREFIX} characters of its ID"
+            )
+            .into());
+        };
         let mut statement = self
             .db
             .prepare_cached(&format!(
@@ -3101,7 +3120,10 @@ mod tests {
         // Another lineage, the user, and a pattern are refused.
         assert!(registry.received_message(Some(a), prefix).is_err());
         assert!(registry.received_message(None, prefix).is_err());
-        assert!(registry.received_message(Some(b), "%").is_err());
+        // So is too little of the ID to mean that message.
+        for handle in ["%", "", &prefix[..1], &prefix[..3]] {
+            assert!(registry.received_message(Some(b), handle).is_err());
+        }
     }
 
     #[test]

@@ -205,14 +205,6 @@ impl Failure {
     pub(super) fn remote(activity: Activity) -> String {
         activity.refusal(true, true)
     }
-
-    pub(super) fn into_notice(self, raised: Raised) -> TransientNotice {
-        let notice = TransientNotice::error(raised, self.message);
-        match self.details {
-            Some(details) => notice.with_details(details),
-            None => notice,
-        }
-    }
 }
 
 /// [`Failure::control`] for a surface that holds a single message, as
@@ -363,10 +355,8 @@ mod tests {
             assert_eq!(failure.message, expected);
             assert!(!failure.message.contains("PermissionDenied"));
             assert!(!failure.message.contains("Invalid agent session authority"));
-            let notice = failure.into_notice(Raised::Asked);
-            assert_eq!(notice.message, expected);
             assert!(
-                notice
+                failure
                     .details
                     .unwrap()
                     .contains("Invalid agent session authority")

@@ -27,14 +27,40 @@ use std::path::PathBuf;
 const NOBODY: &str = "No chat or terminal on this computer is known to have worked on it.";
 /// Said there instead when it could not be looked up by all of its names.
 const UNSURE: &str = "The lookup of who worked on it was incomplete, and found nobody.";
+/// Said beneath a table that lists only chats open in the worktree, before
+/// any edits, commits, pushes or pull request activity have been recorded.
+const NO_RECORDED_WORK: &str =
+    "No edits, commits, pushes or pull request activity have been recorded yet.";
 
 pub(super) fn show(
     subject: &str,
     project: Option<PathBuf>,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
-    let mut daemon = Daemon::connect(context, false)?;
-    let subject = match Subject::parse(subject) {
+    let shown = read(
+        &mut Daemon::connect(context, false)?,
+        Subject::parse(subject),
+        project,
+        context,
+    )?;
+    let now_ms = cagents::chat::now_ms().unwrap_or_default();
+    Ok(format::listing_output(
+        "work.show",
+        shown,
+        human_output(),
+        |shown| show_human(&shown, &format::program(), budget::line_width(), now_ms),
+        |shown| show_json(&shown, now_ms),
+    ))
+}
+
+/// What the daemon says of `subject`, in the project a command covers.
+pub(super) fn read(
+    daemon: &mut Daemon,
+    subject: Subject,
+    project: Option<PathBuf>,
+    context: &ServiceRequestContext,
+) -> Result<Shown, AppError> {
+    let subject = match subject {
         Subject::Card(name) => Subject::Card(item_argument(name)),
         pull_request => pull_request,
     };
@@ -42,7 +68,7 @@ pub(super) fn show(
         None if names_its_project(&subject) => Scope::All,
         project => daemon.scope(project)?,
     };
-    let shown = daemon
+    daemon
         .client
         .work_show(
             context.authority.clone(),
@@ -57,15 +83,7 @@ pub(super) fn show(
                     "The running cagents background service predates `cagents work show`.",
                 ),
             )
-        })?;
-    let now_ms = cagents::chat::now_ms().unwrap_or_default();
-    Ok(format::listing_output(
-        "work.show",
-        shown,
-        human_output(),
-        |shown| show_human(&shown, &format::program(), budget::line_width(), now_ms),
-        |shown| show_json(&shown, now_ms),
-    ))
+        })
 }
 
 /// Whether `subject` says which repository or worktree it is, wherever this
@@ -216,12 +234,14 @@ fn show_human(shown: &Shown, program: &str, width: usize, now_ms: u64) -> String
         sessions.push_str(&more);
     }
     let unheld = if unworked && !shown.present.is_empty() {
-        Some(nobody.to_owned())
-    } else {
-        (shown.holder.is_none() && !unworked).then(|| {
+        Some(NO_RECORDED_WORK.to_owned())
+    } else if !unworked && shown.holder.is_none() {
+        Some(
             "No chat or terminal is known to have opened it, pushed to its branch or edited files there."
-                .to_owned()
-        })
+                .to_owned(),
+        )
+    } else {
+        None
     };
     // Nobody is waited for while a turn runs, so its work shows once it is
     // read, within a minute.

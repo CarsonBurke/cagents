@@ -672,15 +672,14 @@ impl HostedSession {
     /// Equality alone also compares absent proofs. Explicit live activation
     /// requires a complete issued proof before comparing current descriptors.
     pub fn has_complete_proof(&self) -> bool {
+        self.proof().is_some_and(|proof| proof.is_complete())
+    }
+
+    /// Which daemon, on which start of the computer, issued this process.
+    pub fn proof(&self) -> Option<crate::model::HostSessionProof> {
         match self {
-            Self::Chat(session) => session
-                .proof
-                .as_ref()
-                .is_some_and(crate::model::HostSessionProof::is_complete),
-            Self::Terminal(session) => session
-                .continuity
-                .live_proof()
-                .is_some_and(|proof| proof.is_complete()),
+            Self::Chat(session) => session.proof.clone(),
+            Self::Terminal(session) => session.continuity.live_proof(),
         }
     }
 
@@ -1263,7 +1262,7 @@ impl Operation {
 }
 
 /// An open agent and its standing run: its unacknowledged interruption,
-/// when one blocks work and holds a slot, or its latest run.
+/// when one blocks work, or its latest run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
     pub agent: Agent,

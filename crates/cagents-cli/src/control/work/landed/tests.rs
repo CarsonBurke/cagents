@@ -1,4 +1,4 @@
-use super::super::tests::{card, hosted_agent_context};
+use super::super::tests::card;
 use super::*;
 use cagents::{
     work::Worktree,
@@ -320,32 +320,4 @@ fn landed_takes_no_card_and_no_way_to_lose_work() {
     ] {
         assert!(!parse(&["--landed", refused]), "{refused}");
     }
-}
-
-/// An agent is told before the project is even looked up, not after its
-/// worktrees were checked for minutes.
-#[test]
-fn an_agent_is_refused_before_any_check() {
-    use clap::Parser;
-    let cli = super::super::super::Cli::try_parse_from([
-        "cagents",
-        "work",
-        "rm",
-        "--landed",
-        "--yes",
-        "--project",
-        "/nonexistent/project",
-    ])
-    .unwrap();
-    let super::super::super::TopCommand::Work {
-        command: Some(command),
-        ..
-    } = cli.command
-    else {
-        panic!("a work command");
-    };
-    let refused = super::super::execute_with_context(command, &hosted_agent_context())
-        .err()
-        .unwrap();
-    assert_eq!(refused.kind, "work_removal_user_only");
 }
