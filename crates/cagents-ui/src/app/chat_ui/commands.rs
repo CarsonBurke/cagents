@@ -6469,6 +6469,7 @@ mod tests {
             target,
             Wake::Disconnected("fixture: daemon went away".into()),
         ))));
+        app.chat_loss_shows_for_test(card);
         let runtime = chat_runtime(&app, card);
         assert!(runtime.disconnected);
         assert!(runtime.commands.is_idle());
@@ -6499,6 +6500,7 @@ mod tests {
             target,
             Wake::Disconnected("fixture: daemon went away".into()),
         ))));
+        app.chat_loss_shows_for_test(card);
         assert_eq!(chat_runtime(&app, card).commands.waiting(), 0);
         assert_eq!(
             chat_runtime(&app, card).composer.text().trim_end(),
