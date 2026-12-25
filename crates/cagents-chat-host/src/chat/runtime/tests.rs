@@ -6638,7 +6638,7 @@ fn unix_websocket_rejects_oversized_frame_before_receiving_its_payload() {
         socket.get_mut().write_all(&[0x81, 127]).unwrap();
         socket
             .get_mut()
-            .write_all(&((FRAME_LIMIT + 1) as u64).to_be_bytes())
+            .write_all(&((READ_LIMIT + 1) as u64).to_be_bytes())
             .unwrap();
         // Keep the connection open: rejection cannot rely on EOF or timeout.
         released.recv_timeout(Duration::from_secs(5)).unwrap();

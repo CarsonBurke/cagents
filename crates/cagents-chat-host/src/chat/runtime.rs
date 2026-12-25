@@ -183,7 +183,13 @@ fn diagnostic_copy_item<'a>(
     child_diagnostics::marked(item).then_some(item.as_ref())
 }
 
+/// The most one frame written to a provider may hold.
 const FRAME_LIMIT: usize = 32 * 1024 * 1024;
+/// The most one frame read from a provider may hold. A page of a saved
+/// conversation is one frame with every screenshot in it, and refusing it
+/// ends the chat each time it opens. The buffer grows only as far as a frame
+/// needs and is given back after it.
+const READ_LIMIT: usize = 128 * 1024 * 1024;
 /// A settled provider has no partial frame to preserve. Keep enough space for
 /// ordinary protocol lines, but do not make every retained actor keep the
 /// largest tool result it has ever received.
@@ -1626,11 +1632,11 @@ fn reserve_frame(bytes: &mut Vec<u8>, additional: usize) -> Result<(), String> {
         .len()
         .checked_add(additional)
         .ok_or("Provider frame length overflow")?;
-    if required > FRAME_LIMIT + 1 {
-        return Err("Provider frame exceeds 32 MiB".into());
+    if required > READ_LIMIT + 1 {
+        return Err("Provider frame exceeds 128 MiB".into());
     }
     if required > bytes.capacity() {
-        let capacity = required.next_power_of_two().min(FRAME_LIMIT + 1);
+        let capacity = required.next_power_of_two().min(READ_LIMIT + 1);
         bytes
             .try_reserve_exact(capacity - bytes.len())
             .map_err(|error| error.to_string())?;
