@@ -118,18 +118,18 @@ impl Service for Told {
     }
 }
 
-struct Asked {
-    fixture: Fixture,
-    trees: Vec<Tree>,
+pub(super) struct Asked {
+    pub(super) fixture: Fixture,
+    pub(super) trees: Vec<Tree>,
 }
 
 impl Asked {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let (fixture, trees) = Fixture::new(&["0.2.20", "0.2.21", "0.2.22"]);
         Self { fixture, trees }
     }
 
-    fn install(&self) -> &Install {
+    pub(super) fn install(&self) -> &Install {
         &self.fixture.install
     }
 
@@ -138,7 +138,7 @@ impl Asked {
         self.install().update_state(&lock, change).unwrap();
     }
 
-    fn wants(&self, version: &str) {
+    pub(super) fn wants(&self, version: &str) {
         let wanted = Wanted {
             version: version.into(),
             ..Wanted::default()
@@ -148,7 +148,7 @@ impl Asked {
         });
     }
 
-    fn is_ready(&self, tree: usize) {
+    pub(super) fn is_ready(&self, tree: usize) {
         let next = Some(&self.trees[tree]);
         self.install().set_next(&self.fixture.lock(), next).unwrap();
     }
