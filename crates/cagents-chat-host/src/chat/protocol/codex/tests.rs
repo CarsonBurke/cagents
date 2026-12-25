@@ -3868,6 +3868,8 @@ pub(super) fn adapter() -> Codex {
         direct_input: true,
         courier_steer: None,
         courier_refused_turn: None,
+        interrupted_turn: None,
+        closing: false,
         cursor: None,
         history_initialized: false,
         received_live_plan: false,

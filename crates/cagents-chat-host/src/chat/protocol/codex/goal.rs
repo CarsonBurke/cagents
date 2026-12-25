@@ -573,10 +573,12 @@ impl Codex {
         if !self.unwanted_turn_runs() || self.goals.latest_turn == Began::Unknown {
             return Ok(());
         }
-        let turn = self.goals.unwanted.take();
-        if self.goals.latest_turn == Began::Itself {
-            let params = json!({"threadId":self.thread,"turnId":turn});
-            self.call(step, "turn/interrupt", params, Pending::Other)?;
+        // Closing the chat may have interrupted it already.
+        if let Some(turn) = self.goals.unwanted.take()
+            && self.goals.latest_turn == Began::Itself
+            && self.interrupted_turn.as_ref() != Some(&turn)
+        {
+            self.send_interrupt(turn, step)?;
         }
         Ok(())
     }

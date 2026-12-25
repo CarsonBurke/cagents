@@ -810,6 +810,8 @@ fn create_inner(
             direct_input: false,
             courier_steer: None,
             courier_refused_turn: None,
+            interrupted_turn: None,
+            closing: false,
             cursor: None,
             history_initialized: false,
             received_live_plan: false,
@@ -1040,6 +1042,8 @@ enum Pending {
         model: String,
         reasoning: Option<String>,
     },
+    /// The interrupt of this turn.
+    Interrupt(String),
     /// The person's steer of the turn, whose answer says whether Codex took
     /// the message.
     Steer,
@@ -1402,6 +1406,10 @@ struct Codex {
     /// again: Codex refuses a review or compaction turn for as long as it
     /// runs.
     courier_refused_turn: Option<String>,
+    /// The turn last sent a `turn/interrupt`, answered or not.
+    interrupted_turn: Option<String>,
+    /// The chat is closing, which interrupts every turn that still starts.
+    closing: bool,
     cursor: Option<String>,
     history_initialized: bool,
     received_live_plan: bool,
