@@ -1,0 +1,201 @@
+//! Deleting many worktrees on one confirmation. What keeps each of them is
+//! looked up once for all, their rows and repositories are read once, and what
+//! became of them is told once, when the last is done.
+use super::*;
+
+/// Worktrees confirmed together, until each is gone or was kept.
+#[derive(Debug, Default)]
+pub(super) struct Batch {
+    waiting: HashSet<WorktreeId>,
+    gone: usize,
+    kept: usize,
+    /// Why the first one kept was.
+    because: Option<String>,
+    /// The repositories to read again once all are done.
+    repositories: HashMap<PathBuf, ProjectId>,
+}
+
+impl Batch {
+    /// Whether what becomes of `worktree` is told with the others.
+    pub(super) fn holds(&self, worktree: Option<WorktreeId>) -> bool {
+        worktree.is_some_and(|worktree| self.waiting.contains(&worktree))
+    }
+
+    fn keep(&mut self, because: impl FnOnce() -> String) {
+        self.kept += 1;
+        self.because.get_or_insert_with(because);
+    }
+
+    fn report(&self) -> TransientNotice {
+        let count = candidates_selection_ui::worktrees;
+        let Some(because) = &self.because else {
+            return TransientNotice::success(
+                Raised::Asked,
+                format!("Deleted {}", count(self.gone)),
+            );
+        };
+        let kept = format!("Kept {}. {because}", count(self.kept));
+        TransientNotice::warning(
+            Raised::Asked,
+            if self.gone == 0 {
+                kept
+            } else {
+                format!("Deleted {}. {kept}", count(self.gone))
+            },
+        )
+    }
+}
+
+/// What can keep worktrees from being deleted, looked up once for all of them.
+pub(in crate::app) struct Survey<'a> {
+    /// The listed ones, and whether their project is on another computer.
+    listed: HashMap<WorktreeId, (&'a SidebarProject, &'a SidebarWorktree, bool)>,
+    deleting: HashSet<&'a Path>,
+    saving: Vec<&'a Path>,
+    /// Where editors hold what a deletion would drop.
+    unsaved: Vec<&'a Path>,
+}
+
+impl Cagents {
+    pub(in crate::app) fn survey_worktree_deletions(&self) -> Survey<'_> {
+        let projects = self.sidebar_model.projects.iter();
+        Survey {
+            listed: projects
+                .flat_map(|project| {
+                    let elsewhere = self.project_elsewhere(project.id);
+                    (project.worktrees.iter())
+                        .map(move |worktree| (worktree.id, (project, worktree, elsewhere)))
+                })
+                .collect(),
+            deleting: (self.project_ui.running())
+                .map(|target| target.path.as_path())
+                .collect(),
+            saving: self.saving_worktrees(),
+            unsaved: self
+                .cards
+                .values()
+                .filter_map(|runtime| match runtime {
+                    CardRuntime::Repository(runtime)
+                        if runtime.is_dirty() || runtime.blocks_navigation() =>
+                    {
+                        Some(runtime.descriptor.worktree.as_path())
+                    }
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    /// What keeps the worktree the person saw at `path` from being deleted
+    /// with others, but for what its review says.
+    pub(in crate::app) fn surveyed_blocker(
+        &self,
+        survey: &Survey<'_>,
+        worktree: WorktreeId,
+        path: &Path,
+    ) -> Option<String> {
+        if self.session.is_none() {
+            return Some("cagents can't save right now, so nothing can be deleted safely.".into());
+        }
+        let Some((project, worktree, elsewhere)) = survey.listed.get(&worktree) else {
+            return Some("The worktree is no longer open.".into());
+        };
+        if worktree.path != path {
+            return Some("The worktree changed. Try again once the project updates.".into());
+        }
+        if *elsewhere {
+            return Some("It is on another computer.".into());
+        }
+        if is_within(&survey.deleting, path) {
+            return Some("Worktree deletion is already in progress.".into());
+        }
+        listed_worktree_blocker(project, worktree, &survey.saving).or_else(|| {
+            let unsaved = |editor: &&Path| editor.starts_with(path);
+            survey
+                .unsaved
+                .iter()
+                .any(unsaved)
+                .then(|| "A file open in an editor has unsaved changes.".into())
+        })
+    }
+
+    /// Deletes worktrees the person confirmed together, telling once what
+    /// became of all of them, but for those that something keeps by now.
+    pub(in crate::app) fn delete_worktrees_together(
+        &mut self,
+        confirmed: Vec<(candidates_selection_ui::Listed, Consent)>,
+    ) -> Task<Message> {
+        let survey = self.survey_worktree_deletions();
+        let (mut going, mut kept) = (Vec::with_capacity(confirmed.len()), Vec::new());
+        for ((project, worktree, path), consent) in confirmed {
+            match self.surveyed_blocker(&survey, worktree, &path) {
+                Some(blocker) => kept.push((path, blocker)),
+                None => going.push((project, worktree, consent)),
+            }
+        }
+        let mut started = Vec::with_capacity(going.len());
+        for (project, worktree, consent) in going {
+            let Some(target) = self.project_target(project, Some(worktree)) else {
+                continue;
+            };
+            if let Some(capture) = self.register_worktree_deletion(&target, consent) {
+                self.project_ui.batch.waiting.insert(worktree);
+                (self.project_ui.batch.repositories).insert(target.repository.clone(), project);
+                started.push((target, capture));
+            }
+        }
+        for (path, blocker) in &kept {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            (self.project_ui.batch).keep(|| format!("{}: {blocker}", name.display()));
+        }
+        if started.is_empty() {
+            return self.settle_worktree_batch();
+        }
+        self.status = Some(TransientNotice::success(
+            Raised::Asked,
+            format!(
+                "Deleting {}…",
+                candidates_selection_ui::worktrees(started.len())
+            ),
+        ));
+        self.sync_worktree_operation_rows();
+        let tasks: Vec<_> = started
+            .into_iter()
+            .map(|(target, capture)| self.leave_and_delete_worktree(target, capture))
+            .collect();
+        Task::batch(tasks)
+    }
+
+    /// Counts those of a batch that are done, and once all are, says what
+    /// became of them and reads their repositories again.
+    pub(super) fn settle_worktree_batch(&mut self) -> Task<Message> {
+        let ui = &mut self.project_ui;
+        let waiting = std::mem::take(&mut ui.batch.waiting);
+        for id in waiting {
+            match ui.deletions.get(&id) {
+                None => ui.batch.gone += 1,
+                Some(Deletion {
+                    failure: Some(failure),
+                    target,
+                    ..
+                }) => (ui.batch).keep(|| format!("{}: {}", target.label, failure.reason)),
+                Some(_) => {
+                    ui.batch.waiting.insert(id);
+                }
+            }
+        }
+        if !ui.batch.waiting.is_empty() || ui.batch.gone + ui.batch.kept == 0 {
+            return Task::none();
+        }
+        let batch = std::mem::take(&mut ui.batch);
+        self.status = Some(batch.report());
+        let reads: Vec<_> = batch
+            .repositories
+            .into_iter()
+            .map(|(repository, project)| {
+                self.repository_load_task(repository, Some(project), false)
+            })
+            .collect();
+        Task::batch(reads)
+    }
+}

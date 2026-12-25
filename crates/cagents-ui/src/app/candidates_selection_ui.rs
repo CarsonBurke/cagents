@@ -24,6 +24,8 @@ pub enum Action {
     DeleteWorktrees(bool),
     /// Ask again what deleting the worktrees would lose.
     CheckAgain,
+    /// Go on without the worktrees still being checked.
+    StopChecking,
     Confirm,
     Dismiss,
 }
@@ -219,6 +221,11 @@ impl Cagents {
                 self.candidates_selection_ui.dialog = Some(Dialog::Dismissal(dialog));
                 check
             }
+            // Only a deletion of worktrees alone leaves some out.
+            Action::StopChecking => {
+                self.candidates_selection_ui.dialog = Some(Dialog::Dismissal(dialog));
+                Task::none()
+            }
             Action::CheckAgain => {
                 let focus = iced::widget::operation::focus(close_focus_id());
                 let check = self.check_dismissal(&dialog);
@@ -300,22 +307,11 @@ impl Cagents {
     /// Deletes these worktrees through the checked deletion the sidebar uses,
     /// but for those the window no longer lists as it did, and says why each
     /// of those is kept.
-    pub(super) fn delete_confirmed_worktrees(
+    fn delete_confirmed_worktrees(
         &mut self,
         targets: Vec<(Listed, worktree_deletion::Consent)>,
     ) -> (Task<Message>, Vec<String>) {
-        let paths: Vec<&Path> = targets
-            .iter()
-            .map(|((_, _, path), _)| path.as_path())
-            .collect();
-        // Deleting the worktree the window is in moves the window to its
-        // project, and the list the person was going through goes with the
-        // worktree's tabs. They didn't ask to leave, so the list comes back
-        // where the window lands.
         let before = self.active_workspace.clone();
-        let leaving = before
-            .as_deref()
-            .is_some_and(|active| paths.iter().any(|path| active.starts_with(path)));
         let mut tasks = Vec::new();
         let mut kept = Vec::new();
         for ((project, worktree, path), consent) in targets {
@@ -331,10 +327,19 @@ impl Cagents {
                 None => tasks.push(self.delete_selected_worktree(project, worktree, consent)),
             }
         }
-        if leaving && self.active_workspace != before {
-            tasks.push(self.open_candidates(None));
-        }
+        tasks.push(self.return_to_candidates(before));
         (Task::batch(tasks), kept)
+    }
+
+    /// Brings the list back where the window landed. Deleting the worktree it
+    /// was in, `before`, moves it to its project, and the list the person was
+    /// going through goes with the worktree's tabs. They didn't ask to leave.
+    pub(super) fn return_to_candidates(&mut self, before: Option<PathBuf>) -> Task<Message> {
+        if before.is_some() && self.active_workspace != before {
+            self.open_candidates(None)
+        } else {
+            Task::none()
+        }
     }
 
     pub(super) fn candidates_selection_dialog(&self) -> Option<Element<'_, Message>> {
