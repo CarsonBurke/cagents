@@ -1044,9 +1044,9 @@ impl Cagents {
                         crate::ui_controls::activity_spinner(24.0, design::accent_color),
                         design::title(labels.starting).into(),
                         design::caption(if self.waits_for_disk_space(id) {
-                            "The disk is full. This opens once there is space."
+                            format!("{} This opens once there is space.", Self::full_disk())
                         } else {
-                            "Preparing this pane…"
+                            "Preparing this pane…".to_owned()
                         })
                             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                             .into(),
