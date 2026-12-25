@@ -1646,20 +1646,30 @@ impl State {
                 // Feedback sent from a page since left and opened again is
                 // still on its way there, and a completed mutation of the
                 // candidate still shown belongs on it too.
+                let same_visit = self.page_visit() == Some(visit);
                 let same_page = self.page.as_ref().is_some_and(|page| match &action {
                     page::Action::Sent(id, _) => page.awaits(*id),
                     page::Action::Discarded(_, Ok(candidate))
                     | page::Action::ChannelReady(Ok(candidate)) => page.id() == candidate.id,
                     _ => false,
                 });
-                if same_page || self.page_visit() == Some(visit) {
-                    return self.update(Action::Page(action));
+                if same_visit || same_page {
+                    let mut effects = self.update(Action::Page(action));
+                    // Leaving the page that asked cancels auto-opening its
+                    // channel even if the same candidate was opened again.
+                    if !same_visit {
+                        effects.retain(|effect| {
+                            !matches!(effect, Effect::Page(page::Effect::OpenChannel(_)))
+                        });
+                    }
+                    return effects;
                 }
                 // The page that asked is gone. Keep the list current with any
                 // change the daemon completed, and still carry out what the
                 // person asked to happen beyond the page: deleting a
-                // dismissed candidate's worktree, opening its channel, or
-                // saying that a change failed.
+                // dismissed candidate's worktree, or saying that a change
+                // failed. Do not open a channel once the page was left, so a
+                // late reply never pulls the person from where they moved.
                 match action {
                     page::Action::Discarded(delete_worktree, Ok(candidate)) => {
                         let held = self.holds(Instant::now());
@@ -1683,16 +1693,10 @@ impl State {
                     }],
                     page::Action::ChannelReady(Ok(candidate)) => {
                         let held = self.holds(Instant::now());
-                        let channel = candidate.channel.filter(|_| self.page.is_none());
                         self.replace(*candidate);
                         self.reread(held);
                         self.list.cancel();
-                        let mut effects: Vec<Effect> = channel
-                            .map(|channel| Effect::Page(page::Effect::OpenChannel(channel)))
-                            .into_iter()
-                            .collect();
-                        effects.extend(self.read());
-                        effects
+                        self.read().into_iter().collect()
                     }
                     page::Action::ChannelReady(Err(error)) => vec![Effect::Notice {
                         text: "The channel couldn’t be opened.".to_owned(),

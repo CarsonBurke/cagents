@@ -1,3 +1,5 @@
+#[cfg(feature = "ui")]
+mod carried;
 #[cfg(any(feature = "ui", test))]
 mod chat_terminal_handoff;
 #[cfg(feature = "ui")]
@@ -44,7 +46,7 @@ use save::ChatHandoffSource;
 #[cfg(test)]
 use save::{CARD_WRITES_BUILT, save_prior_terminal_output};
 use save::{
-    PayloadIdentity, SNAPSHOT_ABSENCE_REASON, adopt_chat_identity_transaction,
+    CarriedMark, PayloadIdentity, SNAPSHOT_ABSENCE_REASON, adopt_chat_identity_transaction,
     backfill_peer_prior_terminal_output, backfill_prior_terminal_output, is_explicit_close,
     nullable_chat_content, open_chat_sessions, replace_chat_identity_transaction,
     replace_terminal_identity_transaction, save_card, save_workspace_transaction,

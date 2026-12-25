@@ -134,7 +134,7 @@ pub(in crate::host) fn serve_at(
                     },
                     session: None,
                     title: title.map(|title| title.chars().take(TITLE_CHARS).collect()),
-                    device: trust::peer_label_at(trust, peer).or_else(|| Some(peer.to_string())),
+                    device: Some(trust::computer_at(trust, peer)),
                     id: Some(id),
                 },
                 outgoing,

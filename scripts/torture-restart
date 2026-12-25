@@ -313,6 +313,33 @@ def check_fifo_sequence(session_prompt_starts, expected_tokens):
     return issues
 
 
+def find_matching_approval_request(requests, req_prefix, token):
+    """Find a pending approval/question request for `token`.
+
+    Older builds expose the provider's raw `request_id` (matching `req_prefix`);
+    newer builds (#10651) bind each pending request to an opaque holder-generated
+    ID, in which case `token` appears in the request's question/command payload.
+    """
+    for req in requests or []:
+        if not isinstance(req, dict):
+            continue
+        rid = str(req.get("id") or "")
+        if not rid:
+            continue
+        if req_prefix and rid.startswith(req_prefix):
+            return req
+    if token:
+        for req in requests or []:
+            if not isinstance(req, dict):
+                continue
+            rid = str(req.get("id") or "")
+            if not rid:
+                continue
+            if token in json.dumps(req, sort_keys=True):
+                return req
+    return None
+
+
 def is_prompt_gone_error(rc, stderr_text):
     """Verify a duplicate `cagents agent answer` fails with the expected gone-prompt error."""
     if rc != 1:
@@ -1320,6 +1347,8 @@ class TortureRun:
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "CAGENTS_DEVELOPMENT_INSTANCE": self.instance,
+            # This starts the daemon again itself after each kill.
+            "CAGENTS_DAEMON_SUPERVISOR": "off",
             "PATH": base_path,
         }
         if extra:
@@ -1831,9 +1860,8 @@ class TortureRun:
                     rc_r, req_out, _, _ = self.cli("agent", "requests", target, check=False, timeout=15.0)
                     if rc_r == 0 and req_out and req_out.get("ok"):
                         reqs = (req_out.get("data") or {}).get("requests") or []
-                        matching = [r for r in reqs if str(r.get("id") or "").startswith(req_prefix)]
-                        if matching:
-                            found_req = matching[0]
+                        found_req = find_matching_approval_request(reqs, req_prefix, tok)
+                        if found_req is not None:
                             break
                     time.sleep(0.2)
                 if found_req is not None:

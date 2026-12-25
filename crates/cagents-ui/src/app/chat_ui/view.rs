@@ -3,6 +3,7 @@ use super::make_default::DefaultFooter;
 use super::*;
 use iced_accessibility::accesskit::Live;
 
+mod composer_surface;
 mod composer_view;
 mod default_footer;
 mod find_bar;

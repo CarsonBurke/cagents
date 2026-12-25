@@ -482,6 +482,7 @@ impl Actor {
         let startup_started = Instant::now();
         let mut startup_progress = None;
         let mut flushing = false;
+        let mut flushing_acks: Vec<FlushedCommand> = Vec::new();
         let mut closing = None;
         let mut close_sent = false;
         let mut peer_closed = false;
@@ -539,7 +540,10 @@ impl Actor {
             let mut idle_close_granted = false;
             if !flushing && !close_sent && !peer_closed {
                 idle_close_granted = self.drain_commands(closing.is_some())?;
-                if let Some(super::QueuedWrite { bytes, .. }) = self.pending.pop_front() {
+                if let Some(super::QueuedWrite {
+                    bytes, on_flush, ..
+                }) = self.pending.pop_front()
+                {
                     self.queued -= bytes.len();
                     let text = String::from_utf8(bytes).map_err(|error| error.to_string())?;
                     // WouldBlock means tungstenite has accepted and buffered this
@@ -548,10 +552,13 @@ impl Actor {
                         Ok(()) => {}
                         Err(error) if would_block(&error) => {}
                         Err(error) => {
+                            drop(on_flush);
+                            self.fail_pending_acks();
                             self.read_remaining(&mut socket);
                             return Err(connection_lost(format!("Codex WebSocket write: {error}")));
                         }
                     }
+                    flushing_acks.extend(on_flush);
                     flushing = true;
                 }
             }
@@ -564,10 +571,18 @@ impl Actor {
                         } else {
                             Some(Instant::now())
                         };
+                        if !flushing_acks.is_empty() {
+                            let flushed = std::mem::take(&mut flushing_acks);
+                            self.complete_flushed(flushed);
+                        }
                     }
-                    Err(WsError::ConnectionClosed) => return self.websocket_closed(busy),
+                    Err(WsError::ConnectionClosed) => {
+                        return self.websocket_closed(busy || !flushing_acks.is_empty());
+                    }
                     Err(error) if would_block(&error) => {}
                     Err(error) => {
+                        flushing_acks.clear();
+                        self.fail_pending_acks();
                         self.read_remaining(&mut socket);
                         return Err(connection_lost(format!("Codex WebSocket flush: {error}")));
                     }
