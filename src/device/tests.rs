@@ -1532,6 +1532,8 @@ fn a_device_is_updated_together_with_this_computer_unless_it_says_otherwise() {
         {"name": "server", "host": "server.lan", "update_together": false},
         {"name": "shared", "host": "shared.lan", "device_id": id(2)},
         {"name": "shared-vpn", "host": "10.0.0.3", "device_id": id(2), "update_together": false},
+        {"name": "nas-relay", "carrier": {"kind": "relay"}, "device_id": id(3), "update_together": false},
+        {"name": "nas", "host": "nas.lan", "device_id": id(3)},
         {"name": "mac", "host": "mac.lan", "update_together": true},
         {"name": "later", "host": "-oProxyCommand=true"},
     ]);
@@ -1545,6 +1547,7 @@ fn a_device_is_updated_together_with_this_computer_unless_it_says_otherwise() {
         ("desk", true),
         ("server", false),
         ("shared", false),
+        ("nas", false),
         ("mac", true),
     ];
     assert_eq!(linked, expected);
