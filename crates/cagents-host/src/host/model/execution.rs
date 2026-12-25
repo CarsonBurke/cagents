@@ -1444,6 +1444,21 @@ impl Registry {
         Ok(changed)
     }
 
+    /// [`Self::adopt_authenticated_agent_session`] for a terminal that went on
+    /// under this daemon. A power cut that undoes it ends the terminal too, so
+    /// a start, which does this for one after another, doesn't wait for the
+    /// disk here.
+    pub(in crate::host) fn adopt_carried_terminal(
+        &mut self,
+        retained: &[HostedSession],
+        successor: crate::model::TerminalSession,
+    ) -> Result<bool, String> {
+        let successor = HostedSession::Terminal(successor);
+        self.commit_without_sync(|tx| {
+            Self::adopt_authenticated_agent_session_in(tx, retained, &successor, None)
+        })
+    }
+
     /// Adopt an authenticated retained native actor's durable agent/authority
     /// binding (and any released or replaced console) together with its
     /// `Installed` census ownership in one `BEGIN IMMEDIATE` transaction.
