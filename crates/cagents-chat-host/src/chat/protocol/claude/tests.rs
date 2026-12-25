@@ -471,7 +471,13 @@ fn referenced_image_payload_history_and_queue_keep_real_bytes_and_identity() {
         let submitted = adapter
             .send_prompt(text.clone(), vec![hinted.clone()], PromptMode::Queue)
             .unwrap();
-        let frame = &submitted.writes[0];
+        assert!(submitted.writes.is_empty());
+        let queued = adapter.held[0].input.preview.clone();
+        assert_eq!(queued.text, text);
+        assert_eq!(queued.attachments, [hinted]);
+        assert!(queued.editable);
+        let sent = adapter.send_held_now().unwrap();
+        let frame = &sent.writes[0];
         let content = frame["message"]["content"].as_array().unwrap();
         assert_eq!(content.len(), 3);
         assert_eq!(content[0], json!({"type":"text","text":text}));
@@ -487,10 +493,6 @@ fn referenced_image_payload_history_and_queue_keep_real_bytes_and_identity() {
                 .unwrap(),
             std::fs::read(&attachment.path).unwrap()
         );
-        let queued = &adapter.queued[0];
-        assert_eq!(queued.text, text);
-        assert_eq!(queued.attachments, [hinted]);
-        assert!(queued.editable);
         let mut retry = Claude {
             ready: true,
             ..Default::default()
@@ -3935,35 +3937,35 @@ fn async_delivery_reaches_provider_during_turn_and_queued_turn_has_own_lifecycle
     let queue = adapter
         .send_prompt("later task".into(), vec![], PromptMode::Queue)
         .unwrap();
-    assert_eq!(queue.writes[0]["priority"], "later");
-    let id = queue.writes[0]["uuid"].clone();
-    adapter
-        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"queued"}))
-        .unwrap();
-    assert_eq!(adapter.queued.len(), 2);
+    assert!(queue.writes.is_empty());
+    assert_eq!(adapter.queued.len(), 1);
+    assert_eq!(adapter.held.len(), 1);
     let steered = adapter
         .receive(json!({"type":"command_lifecycle","command_uuid":steer_id,"state":"started"}))
         .unwrap();
     assert!(steered.events.iter().any(|event| matches!(event, Event::Item(item) if matches!(&item.content, ItemContent::Text { text, .. } if text == "correct the approach"))));
-    assert_eq!(adapter.queued.len(), 1);
+    assert!(adapter.queued.is_empty());
+    assert_eq!(adapter.held.len(), 1);
     adapter
         .receive(json!({"type":"result","is_error":false}))
         .unwrap();
-    let started = adapter
-        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"started"}))
-        .unwrap();
+    assert!(adapter.queued_turn_pending());
+    let started = adapter.prepare_queued_turn().unwrap();
     assert!(
         started
             .events
             .iter()
             .any(|event| matches!(event, Event::TurnStarted))
     );
+    assert_eq!(started.writes[0]["priority"], "next");
     assert!(adapter.queued.is_empty());
+    assert!(adapter.held.is_empty());
     adapter
         .receive(json!({"type":"conversation_reset"}))
         .unwrap();
     assert!(adapter.submissions.is_empty());
     assert!(adapter.queued.is_empty());
+    assert!(adapter.held.is_empty());
 }
 
 #[test]
@@ -3981,11 +3983,17 @@ fn async_next_input_precedes_later_input_without_reversing_each_priority() {
         ("next two", PromptMode::Steer),
     ] {
         let submitted = adapter.send_prompt(text.into(), vec![], mode).unwrap();
-        adapter.receive(json!({"type":"command_lifecycle","command_uuid":submitted.writes[0]["uuid"],"state":"queued"})).unwrap();
+        if mode == PromptMode::Steer {
+            adapter
+                .receive(json!({"type":"command_lifecycle","command_uuid":submitted.writes[0]["uuid"],"state":"queued"}))
+                .unwrap();
+        }
     }
+    let Event::QueueChanged(listed) = adapter.queue_listing() else {
+        unreachable!("queue_listing always returns QueueChanged");
+    };
     assert_eq!(
-        adapter
-            .queued
+        listed
             .iter()
             .map(|message| message.text.as_str())
             .collect::<Vec<_>>(),
@@ -3993,8 +4001,7 @@ fn async_next_input_precedes_later_input_without_reversing_each_priority() {
     );
     // Each entry says when it is delivered, and can return to a composer.
     assert_eq!(
-        adapter
-            .queued
+        listed
             .iter()
             .map(|message| (message.delivery, message.editable))
             .collect::<Vec<_>>(),
@@ -5260,19 +5267,24 @@ fn recovery_keeps_full_acknowledged_input_and_omits_unproved_or_consumed_input()
     let next_step = format!("second {} tail", "水".repeat(7 * 1024));
     let submit = |adapter: &mut Claude, text: &str, attachments, mode| {
         let mut step = adapter.send_prompt(text.into(), attachments, mode).unwrap();
-        step.writes.remove(0)["uuid"].as_str().unwrap().to_owned()
+        if mode == PromptMode::Queue {
+            adapter.held.last().unwrap().input.preview.id.clone()
+        } else {
+            step.writes.remove(0)["uuid"].as_str().unwrap().to_owned()
+        }
     };
+    let lifecycle =
+        |id: &str, state| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    // An unadmitted wire steer alone is unproved.
+    let second = submit(&mut adapter, &next_step, Vec::new(), PromptMode::Steer);
+    assert!(adapter.recovery_queue().is_none());
+    // A locally buffered Queue message is immediately proved unconsumed.
     let first = submit(
         &mut adapter,
         &next_turn,
         vec![attachment.clone()],
         PromptMode::Queue,
     );
-    assert!(adapter.recovery_queue().is_none());
-    let second = submit(&mut adapter, &next_step, Vec::new(), PromptMode::Steer);
-    let lifecycle =
-        |id: &str, state| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
-    adapter.receive(lifecycle(&first, "queued")).unwrap();
 
     let partial = adapter.recovery_queue().unwrap();
     assert_eq!(partial.len(), 1);
@@ -5312,9 +5324,9 @@ fn recovery_keeps_full_acknowledged_input_and_omits_unproved_or_consumed_input()
 
     adapter.receive(lifecycle(&second, "started")).unwrap();
     assert_eq!(adapter.recovery_queue().unwrap()[0].id, first);
-    adapter.receive(lifecycle(&first, "cancelled")).unwrap();
-    // A delayed admission for a cancelled message does not put it back.
-    adapter.receive(lifecycle(&first, "queued")).unwrap();
+    adapter
+        .command(Command::RemoveQueued { id: first })
+        .unwrap();
     assert_eq!(adapter.recovery_queue(), Some(Vec::new()));
 }
 
@@ -5341,6 +5353,7 @@ fn queued_input_is_visible_immediately_but_enters_transcript_only_on_delivery() 
             PromptMode::Queue,
         )
         .unwrap();
+    assert!(submitted.writes.is_empty());
     assert!(
         !submitted
             .events
@@ -5356,22 +5369,13 @@ fn queued_input_is_visible_immediately_but_enters_transcript_only_on_delivery() 
                 && !messages[0].editable
                 && messages[0].attachments == [Attachment { path: attachment.clone(), reference: None }]
     )));
-    let frame = submitted.writes[0].clone();
-    let id = frame["uuid"].clone();
-    let echo = adapter.receive(frame.clone()).unwrap();
-    assert!(
-        !echo
-            .events
-            .iter()
-            .any(|event| matches!(event, Event::Item(_)))
-    );
+    assert_eq!(adapter.held.len(), 1);
     adapter
-        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"queued"}))
+        .receive(json!({"type":"result","is_error":false}))
         .unwrap();
-    assert_eq!(adapter.queued.len(), 1);
-    let started = adapter
-        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"started"}))
-        .unwrap();
+    assert!(adapter.queued_turn_pending());
+    let started = adapter.prepare_queued_turn().unwrap();
+    let frame = started.writes[0].clone();
     let items: Vec<_> = started
         .events
         .iter()
@@ -5389,9 +5393,8 @@ fn queued_input_is_visible_immediately_but_enters_transcript_only_on_delivery() 
     );
     // The chip of a document sent inline opens the file it came from.
     assert_eq!(items[1].content.attached_file(), attachment.to_str());
-    assert!(adapter.queued.is_empty());
-    // Replays upsert the same stable identities, and repeated lifecycle
-    // notifications cannot publish the deferred input a second time.
+    assert!(adapter.held.is_empty());
+    // Replays upsert the same stable identities.
     let replay = adapter.receive(frame).unwrap();
     let replay_ids: Vec<_> = replay
         .events
@@ -5404,15 +5407,6 @@ fn queued_input_is_visible_immediately_but_enters_transcript_only_on_delivery() 
     assert_eq!(
         replay_ids,
         items.iter().map(|item| item.id.clone()).collect::<Vec<_>>()
-    );
-    let repeated = adapter
-        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"started"}))
-        .unwrap();
-    assert!(
-        !repeated
-            .events
-            .iter()
-            .any(|event| matches!(event, Event::Item(_)))
     );
 }
 
@@ -5434,8 +5428,8 @@ fn queued_inputs_share_a_bounded_retained_payload_budget() {
             PromptMode::Steer
         };
         match adapter.send_prompt(text.clone(), vec![], mode) {
-            Ok(step) => {
-                first.get_or_insert_with(|| step.writes[0]["uuid"].clone());
+            Ok(_) => {
+                first.get_or_insert_with(|| adapter.held[0].input.preview.id.clone());
                 admitted += 1;
                 assert!(admitted < chat::QueuedMessage::LIMIT);
             }
@@ -5445,23 +5439,16 @@ fn queued_inputs_share_a_bounded_retained_payload_budget() {
             }
         }
     }
-    assert_eq!(adapter.queued.len(), admitted);
-    assert_eq!(adapter.submissions.len(), admitted);
-    let retained: usize = adapter
-        .submissions
-        .values()
-        .map(|submission| submission.deferred_bytes)
-        .sum();
-    assert!(retained <= MAX_PAYLOAD);
+    assert_eq!(adapter.queued.len() + adapter.held.len(), admitted);
+    assert_eq!(adapter.submissions.len() + adapter.held.len(), admitted);
+    assert!(adapter.retained_bytes() <= MAX_PAYLOAD);
     // Refusal must precede transcript/carrier mutation.
-    assert_eq!(adapter.carrier_items.len(), admitted);
+    assert_eq!(adapter.carrier_items.len(), adapter.submissions.len());
     adapter
-        .receive(
-            json!({"type":"command_lifecycle","command_uuid":first.unwrap(),"state":"cancelled"}),
-        )
+        .command(Command::RemoveQueued { id: first.unwrap() })
         .unwrap();
     assert!(adapter.send_prompt(text, vec![], PromptMode::Queue).is_ok());
-    assert_eq!(adapter.queued.len(), admitted);
+    assert_eq!(adapter.queued.len() + adapter.held.len(), admitted);
 }
 
 #[test]
@@ -5474,7 +5461,7 @@ fn cancelled_queued_input_never_enters_the_transcript() {
             ..Default::default()
         };
         let submitted = adapter
-            .send_prompt("never delivered".into(), vec![], PromptMode::Queue)
+            .send_prompt("never delivered".into(), vec![], PromptMode::Steer)
             .unwrap();
         let id = submitted.writes[0]["uuid"].clone();
         let removed = adapter
@@ -5513,7 +5500,7 @@ fn completed_queued_input_is_preserved_without_a_started_notification() {
         ..Default::default()
     };
     let submitted = adapter
-        .send_prompt("delivered".into(), vec![], PromptMode::Queue)
+        .send_prompt("delivered".into(), vec![], PromptMode::Steer)
         .unwrap();
     let id = submitted.writes[0]["uuid"].clone();
     let completed = adapter
@@ -10531,6 +10518,7 @@ fn recent_failure_retires_only_when_human_input_is_consumed() {
         let mut adapter = Claude {
             ready: true,
             async_input: true,
+            send_now_advertised: true,
             ..Default::default()
         };
         let mut state = HistoryHarness::default();
@@ -10553,20 +10541,14 @@ fn recent_failure_retires_only_when_human_input_is_consumed() {
                 .send_prompt("Next task".into(), vec![], PromptMode::Queue)
                 .unwrap();
             state.apply(submitted.events);
-            let echo = submitted.writes[0].clone();
-            let id = echo["uuid"].clone();
-            state.apply(adapter.receive(echo.clone()).unwrap().events);
-            state.apply(
-                adapter
-                    .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"queued"}))
-                    .unwrap()
-                    .events,
-            );
             assert_eq!(
                 state.subagent_activity().failed.len(),
                 1,
                 "queued input is not yet a new failure scope"
             );
+            let sent = adapter.send_held_now().unwrap();
+            let id = sent.writes[0]["uuid"].clone();
+            state.apply(sent.events);
             state.apply(
                 adapter
                     .receive(
@@ -14617,7 +14599,7 @@ fn a_follow_up_stops_the_turn_under_way_unless_the_person_queued_a_message() {
         adapter.interrupt_interactive_turn().unwrap_err(),
         crate::chat::protocol::PERSON_QUEUED
     );
-    adapter.queued.clear();
+    adapter.held.clear();
     let stop = adapter.interrupt_interactive_turn().unwrap();
     assert_eq!(stop.writes[0]["request"]["subtype"], "interrupt");
 }
@@ -20518,9 +20500,10 @@ fn idle_without_a_result_eventually_releases_the_claude_run() {
             adapter.receive(lifecycle("queued")).unwrap();
         }
         adapter.receive(lifecycle(receipt)).unwrap();
-        let queued = adapter
+        adapter
             .send_prompt("Keep me queued".into(), Vec::new(), PromptMode::Queue)
             .unwrap();
+        let queued_id = adapter.held[0].input.preview.id.clone();
         let idle = json!({"type":"system","subtype":"session_state_changed","state":"idle"});
         let mut child_idle = idle.clone();
         child_idle["parent_tool_use_id"] = json!("child");
@@ -20547,8 +20530,8 @@ fn idle_without_a_result_eventually_releases_the_claude_run() {
         assert_eq!(recovered.execution_without_usage, (!started).then_some(run));
         assert_eq!(last_status(&recovered), Some((false, "Claude is idle")));
         assert!(!adapter.submissions.contains_key(id.as_str().unwrap()));
-        assert_eq!(adapter.queued.len(), 1);
-        assert_eq!(queued.writes[0]["uuid"], adapter.queued[0].id.as_str());
+        assert_eq!(adapter.held.len(), 1);
+        assert_eq!(queued_id, adapter.held[0].input.preview.id);
 
         let mut late_stream = stream(json!({"type":"message_start","message":{"id":"late-model"}}));
         late_stream["command_uuid"] = id.clone();
@@ -20651,19 +20634,14 @@ fn a_claude_send_now_handover_waits_for_the_replacement_commands_result() {
         |id: &Value, state| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
     let first = &sent.writes[0]["uuid"];
     adapter.receive(lifecycle(first, "started")).unwrap();
-    let queued = adapter
+    adapter
         .send_prompt("Now".into(), Vec::new(), PromptMode::Queue)
         .unwrap();
-    let replacement = &queued.writes[0]["uuid"];
-    adapter.receive(lifecycle(replacement, "queued")).unwrap();
-    assert_eq!(
-        adapter
-            .command(Command::SendQueuedNow)
-            .unwrap()
-            .writes
-            .len(),
-        1
-    );
+    let asked = adapter.command(Command::SendQueuedNow).unwrap();
+    assert_eq!(asked.writes.len(), 1);
+    let replacement = &asked.writes[0]["uuid"];
+    let admitted = adapter.receive(lifecycle(replacement, "queued")).unwrap();
+    assert_eq!(admitted.writes.len(), 1);
 
     adapter
         .receive(
@@ -20994,7 +20972,7 @@ fn a_stop_beside_an_open_question_never_stops_the_next_turn() {
         }
 
         let next = adapter
-            .send_prompt("next".into(), vec![], PromptMode::Queue)
+            .send_prompt("next".into(), vec![], PromptMode::Steer)
             .unwrap();
         let started = adapter
             .receive(lifecycle(&next.writes[0]["uuid"], "started"))
@@ -23566,7 +23544,7 @@ fn a_queued_attachment_past_the_retained_room_goes_by_path() {
         .send_prompt(
             "Read it".into(),
             vec![crate::chat::Attachment::file(path.clone())],
-            PromptMode::Queue,
+            PromptMode::Steer,
         )
         .unwrap();
     let content = queued.writes[0]["message"]["content"].as_array().unwrap();
@@ -24251,22 +24229,22 @@ fn claude_places_what_it_starts_mid_turn_by_how_the_reader_sent_it() {
     feed(queued);
     feed(started);
     feed(adapter.receive(json!({"type":"assistant","uuid":"a2","message":{"content":[{"type":"text","text":"Corrected."}]}})));
-    // Taken into the same run.
-    let also = prompt(&mut adapter, "also this", PromptMode::Queue);
+    // Taken into the same run (e.g. flushed to wire by SendQueuedNow).
+    let also = adapter
+        .write_queued_to_wire("also this".into(), vec![], None)
+        .unwrap();
     let queued = adapter.receive(lifecycle(&also, "queued"));
     let started = adapter.receive(lifecycle(&also, "started"));
     feed(Ok(also));
     feed(queued);
     feed(started);
     feed(adapter.receive(json!({"type":"assistant","uuid":"a3","message":{"content":[{"type":"text","text":"Also done."}]}})));
-    // Started as a turn of its own.
+    // Started as a turn of its own via prepare_queued_turn.
     let later = prompt(&mut adapter, "later task", PromptMode::Queue);
-    let queued = adapter.receive(lifecycle(&later, "queued"));
-    let starts = lifecycle(&later, "started");
     feed(Ok(later));
-    feed(queued);
     feed(adapter.receive(json!({"type":"result","is_error":false})));
-    feed(adapter.receive(starts));
+    assert!(adapter.queued_turn_pending());
+    feed(adapter.prepare_queued_turn());
     assert_eq!(
         placed,
         [

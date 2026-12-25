@@ -6,8 +6,11 @@ use super::*;
 fn held_prompt_write(writes: &[serde_json::Value], request: u64) -> Result<usize, String> {
     writes
         .iter()
-        .position(|frame| frame["method"] == "session/prompt" && frame["id"] == request)
-        .ok_or_else(|| "Missing the write of an ACP prompt held for recovery".into())
+        .position(|frame| {
+            (frame["method"] == "session/prompt" && frame["id"] == request)
+                || frame["type"] == "user"
+        })
+        .ok_or_else(|| "Missing the write of a prompt held for recovery".into())
 }
 
 impl Actor {
@@ -469,7 +472,7 @@ impl Actor {
                 } else {
                     self.poke_scope();
                 }
-                self.provider_step(step)?;
+                self.provider_step_inner(step, false)?;
                 startup_progress = Some(Instant::now());
             }
             // Move any unread suffix once per poll. `scanned` is already
@@ -479,6 +482,12 @@ impl Actor {
             }
             if self.output.len() > READ_LIMIT {
                 return Err("Provider stdout frame exceeds 128 MiB".into());
+            }
+            if !frames_ready
+                && (stdin_closed.is_none() || self.stop.load(Ordering::Acquire))
+                && self.adapter.queued_turn_pending()
+            {
+                self.stage_queued_turn()?;
             }
             // A complete reply already in the buffer can still settle its
             // outcome, even if it takes another pass to reach it.
@@ -1876,6 +1885,9 @@ impl Actor {
                         let _ = reply.send(result.clone().map_err(Rejection::Unacknowledged));
                     }
                     result?;
+                    if self.output.is_empty() && self.adapter.queued_turn_pending() {
+                        self.stage_queued_turn()?;
+                    }
                     if started {
                         self.publish_activity();
                     }
@@ -2229,7 +2241,15 @@ impl Actor {
         self.output_read = ended && applied;
     }
 
-    pub(super) fn provider_step(&mut self, mut step: Step) -> Result<(), String> {
+    pub(super) fn provider_step(&mut self, step: Step) -> Result<(), String> {
+        self.provider_step_inner(step, true)
+    }
+
+    pub(super) fn provider_step_inner(
+        &mut self,
+        mut step: Step,
+        stage_queued: bool,
+    ) -> Result<(), String> {
         // An account report is not output of this conversation, so it does
         // not mark an offscreen pane as having something new to read.
         let observed = step.events.iter().any(|event| {
@@ -2241,6 +2261,19 @@ impl Actor {
                     | Event::SideAnswer(_)
             )
         });
+        let login_recovered = !self.stop.load(Ordering::Acquire)
+            && self.login_recovery.as_ref().is_some_and(|pending| {
+                step.events.iter().any(|event| {
+                    matches!(event, Event::LoginRecovered { failure } if failure == pending)
+                })
+            })
+            && self
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .error
+                .as_ref()
+                == self.login_recovery.as_ref();
         let identity = step.events.iter().rev().find_map(|event| match event {
             Event::Session { id, .. } => Some(Some(id.clone())),
             Event::Reset { .. } => Some(None),
@@ -2309,9 +2342,26 @@ impl Actor {
             let writes = std::mem::take(&mut step.writes);
             self.apply_step(step, identity)?;
             self.stage_writes(writes)?;
-            self.stage_queued_turn()?;
+            if stage_queued {
+                self.stage_queued_turn()?;
+            }
         } else {
             self.apply_step(step, identity)?;
+            if login_recovered
+                && !self.stop.load(Ordering::Acquire)
+                && self.login_recovery.is_none()
+                && self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .error
+                    .is_none()
+            {
+                self.adapter.login_recovered();
+                if stage_queued && self.adapter.queued_turn_pending() {
+                    self.stage_queued_turn()?;
+                }
+            }
         }
         if observed {
             self.observe_update();
@@ -2368,7 +2418,11 @@ impl Actor {
         }
         let step = self.adapter.prepare_queued_turn()?;
         self.pending_scheduled_turn = false;
-        self.project_queued_turn(step)
+        if matches!(step.held_prompt, Some(HeldPrompt::Turn(_))) {
+            self.project_queued_turn(step)
+        } else {
+            self.apply_step(step, None)
+        }
     }
 
     /// Starts a turn with messages from the ACP queue. Their transcript rows

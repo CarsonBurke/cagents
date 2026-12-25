@@ -367,7 +367,8 @@ impl Claude {
                 tracked_compaction,
                 // The reader's still, and listed again below.
                 held,
-                held_for_restart,
+                held_state,
+                next_held_turn,
                 // The person's choice for the session, which goes on.
                 bypass_awaited,
                 // Granted to the process, which goes on too.
@@ -433,6 +434,15 @@ impl Claude {
                 compacted,
                 turn_unsupported_content,
                 turn_visible_content,
+                queued_turn_reserved,
+                staged_queue,
+                turn_prompt_queued,
+                turn_is_user_prompt,
+                unanswered_sign_in_turn,
+                turn_sign_in_failed,
+                capabilities_dirty,
+                autonomous_turn,
+                turn_error_items,
             ],
         );
         self.login.forget_refusal();
@@ -493,13 +503,17 @@ impl Claude {
             .queued
             .iter()
             .all(|message| message.attachments.is_empty())
+            && self
+                .held
+                .iter()
+                .all(|held| held.input.preview.attachments.is_empty())
         {
             self.attached_files.clear();
         }
         stopped.sort_by_key(|(place, _)| *place);
         for (_, submission) in stopped {
             let hold = submission.hold.unwrap_or(Hold::ForReader);
-            self.keep_held(submission.input, submission.deferred_bytes, hold);
+            self.keep_held(submission.input, submission.deferred_bytes, hold, true);
         }
         // Nothing the courier sent is held any longer, whatever was.
         self.settle_awaiting_courier(step);
@@ -1117,7 +1131,12 @@ impl Claude {
                             .is_none_or(str::is_empty)
                         && let Some(id) = frame["uuid"].as_str()
                     {
-                        self.turn_prompt_received |= self.is_turn_prompt(Some(id));
+                        if self.is_turn_prompt(Some(id)) {
+                            self.turn_prompt_received = true;
+                            self.turn_prompt_queued = false;
+                            self.confirm_staged_prompt(id);
+                            self.autonomous_turn = false;
+                        }
                         if !self.submissions.contains_key(id) {
                             self.accept_user_prompt(id, &mut step);
                         }
@@ -1299,7 +1318,19 @@ impl Claude {
                     )));
                 }
                 self.turn_visible_content = false;
-                self.retire_turn_submission(&mut step);
+                let untagged_result = frame["command_uuid"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .is_none();
+                let turn_prompt_queued = self.turn_prompt_queued;
+                let autonomous_before_prompt = untagged_result
+                    && self.turn_prompt.is_some()
+                    && (turn_prompt_queued || (self.autonomous_turn && !self.turn_prompt_received));
+                let turn_was_user_prompt = !autonomous_before_prompt && self.turn_is_user_prompt;
+                let turn_sign_in_failed = self.turn_sign_in_failed;
+                if !autonomous_before_prompt {
+                    self.retire_turn_submission(&mut step);
+                }
                 // The turn made way for messages the person asked to send now.
                 // How it ended is that request's doing, not a failure or a
                 // stop of theirs, and the turn it made way for carries on
@@ -1336,6 +1367,7 @@ impl Claude {
                             && frame["terminal_reason"] != "completed"));
                 let result_id = frame["uuid"]
                     .as_str()
+                    .filter(|id| !id.trim().is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                 let carriers = std::mem::take(&mut self.turn_carriers);
@@ -1354,11 +1386,30 @@ impl Claude {
                     }
                 });
                 result_error = self.login.closing(result_error);
-                if self.tracked_compaction.as_ref().is_some_and(|compaction| {
-                    frame["command_uuid"]
-                        .as_str()
-                        .is_none_or(|id| id == compaction.prompt)
-                }) && let Some(compaction) = self.tracked_compaction.take()
+                let blocking_failure = result_error.as_deref().and_then(blocking_turn_failure);
+                match blocking_failure {
+                    Some(chat::failure::FailureKind::Authentication) => {
+                        self.hold_queue_for_sign_in(&mut step)?;
+                        self.unanswered_sign_in_turn |= turn_was_user_prompt;
+                    }
+                    Some(_) => {
+                        self.hold_queue_for_reader(&mut step)?;
+                    }
+                    None => {}
+                }
+                if turn_sign_in_failed
+                    && blocking_failure != Some(chat::failure::FailureKind::Authentication)
+                {
+                    self.hold_queue_for_sign_in(&mut step)?;
+                    self.unanswered_sign_in_turn |= turn_was_user_prompt;
+                }
+                if !autonomous_before_prompt
+                    && self.tracked_compaction.as_ref().is_some_and(|compaction| {
+                        frame["command_uuid"]
+                            .as_str()
+                            .is_none_or(|id| id == compaction.prompt)
+                    })
+                    && let Some(compaction) = self.tracked_compaction.take()
                 {
                     use crate::agent_execution::CompactionOutcome::{
                         Completed, Failed, Unconfirmed,
@@ -1409,7 +1460,9 @@ impl Claude {
                     } else {
                         Kind::Succeeded
                     };
-                    let execution = self.execution.take();
+                    let execution = (!autonomous_before_prompt)
+                        .then(|| self.execution.take())
+                        .flatten();
                     if let Some(run) = execution {
                         RunActivity::Settled.publish(run, &mut step.events);
                     }
@@ -1442,44 +1495,105 @@ impl Claude {
                         publish_turn_outcome(key, outcome, execution, &mut step);
                     }
                 }
-                self.advance_attention_generation();
-                self.activity.end_turn();
-                self.suggestion_turn = (can_suggest && self.pending.is_empty()).then(|| {
-                    (
-                        self.attention_generation,
-                        format!("claude:{}", self.attention_generation),
-                    )
-                });
-                // Background agents have their own status. They must not
-                // prevent new input once the main turn has ended. A message
-                // the courier steered in that the turn ended before taking
-                // starts the next: until then the conversation is not free
-                // for a run, a compaction or closing.
-                let courier_held = self.courier_held();
-                let busy = !self.pending.is_empty() || handing_over || courier_held;
-                self.awaiting_courier = courier_held && !handing_over;
-                self.ended_interrupted = stopped;
-                // A compaction is over with its turn, even one that hands
-                // over to the queued messages.
-                self.activity.set_compacting(false);
-                // The turn is over: its stop shows now, whatever the answer
-                // to the Stop says later.
-                self.show_held_stop_notice(&mut step);
-                self.status(
-                    busy,
-                    if handing_over {
-                        "Claude is starting the queued messages"
-                    } else if courier_held && self.pending.is_empty() {
-                        "Claude is starting a message from another session"
-                    } else if busy {
-                        "Claude turn ended; decisions remain"
-                    } else if stopped {
-                        chat::TURN_INTERRUPTED
-                    } else {
-                        "Claude turn complete"
-                    },
-                    &mut step,
-                );
+                let turn_error_items = std::mem::take(&mut self.turn_error_items);
+                if native_stop {
+                    for submission in self.submissions.values_mut() {
+                        if submission.hold.is_some() {
+                            submission.hold = Some(Hold::ForReader);
+                        }
+                    }
+                    if !self.held.is_empty() {
+                        self.held_state = BufferedState::ForReader;
+                    }
+                }
+                if autonomous_before_prompt {
+                    let preserved_prompt = self.turn_prompt.take();
+                    let preserved_user_prompt = self.turn_is_user_prompt;
+                    self.advance_attention_generation();
+                    self.turn_prompt = preserved_prompt;
+                    self.turn_prompt_received = turn_prompt_queued;
+                    self.turn_prompt_queued = turn_prompt_queued;
+                    self.turn_is_user_prompt = preserved_user_prompt;
+                    self.activity.end_turn();
+                    if let Some(id) = self.turn_prompt.clone() {
+                        self.start_turn(&mut step);
+                        self.turn_carriers.observe(&id);
+                        self.turn_start.submit(id);
+                    }
+                    self.queued_turn_reserved = false;
+                    self.suggestion_turn = None;
+                    self.awaiting_courier = false;
+                    self.activity.set_compacting(false);
+                    self.show_held_stop_notice(&mut step);
+                    self.status(true, WORKING, &mut step);
+                } else {
+                    self.advance_attention_generation();
+                    self.activity.end_turn();
+                    // Background agents have their own status. They must not
+                    // prevent new input once the main turn has ended. A message
+                    // the courier steered in that the turn ended before taking
+                    // starts the next: until then the conversation is not free
+                    // for a run, a compaction or closing.
+                    if blocking_failure.is_none()
+                        && !turn_sign_in_failed
+                        && !native_stop
+                        && !stopped
+                        && !made_way
+                        && turn_was_user_prompt
+                        && self.deferred_attention.is_empty()
+                    {
+                        self.unanswered_sign_in_turn = false;
+                        if self.held_state == BufferedState::ForSignIn
+                            || self
+                                .submissions
+                                .values()
+                                .any(|submission| submission.hold == Some(Hold::ForSignIn))
+                        {
+                            self.release_sign_in_held(&mut step);
+                        }
+                    }
+                    let courier_held = self.courier_held();
+                    let reserve_next = !native_stop
+                        && !handing_over
+                        && !courier_held
+                        && blocking_failure.is_none()
+                        && !turn_sign_in_failed
+                        && self.can_auto_advance_buffered();
+                    self.queued_turn_reserved = reserve_next;
+                    let busy =
+                        !self.pending.is_empty() || handing_over || courier_held || reserve_next;
+                    self.suggestion_turn = (can_suggest && !busy).then(|| {
+                        (
+                            self.attention_generation,
+                            format!("claude:{}", self.attention_generation),
+                        )
+                    });
+                    self.awaiting_courier = courier_held && !handing_over;
+                    self.ended_interrupted = stopped;
+                    // A compaction is over with its turn, even one that hands
+                    // over to the queued messages.
+                    self.activity.set_compacting(false);
+                    // The turn is over: its stop shows now, whatever the answer
+                    // to the Stop says later.
+                    self.show_held_stop_notice(&mut step);
+                    self.status(
+                        busy,
+                        if handing_over {
+                            "Claude is starting the queued messages"
+                        } else if reserve_next {
+                            "Claude is starting the next queued message"
+                        } else if courier_held && self.pending.is_empty() {
+                            "Claude is starting a message from another session"
+                        } else if busy {
+                            "Claude turn ended; decisions remain"
+                        } else if stopped {
+                            chat::TURN_INTERRUPTED
+                        } else {
+                            "Claude turn complete"
+                        },
+                        &mut step,
+                    );
+                }
                 self.end_stream("", &mut step);
                 // Result input totals span multiple API calls; they are not the
                 // context occupancy of the last individual model call.
@@ -1529,6 +1643,25 @@ impl Claude {
                 }
                 step.events.push(Event::Usage(self.usage.clone()));
                 if let Some(message) = result_error {
+                    let body = chat::failure::reported_text(&message);
+                    let body = if body.trim().is_empty() {
+                        message.as_str()
+                    } else {
+                        body
+                    };
+                    if !turn_error_items
+                        .iter()
+                        .any(|seen| seen.trim() == body.trim())
+                    {
+                        let mut item = text_item(
+                            format!("claude-result-error:{result_id}:0"),
+                            Role::System,
+                            body.to_owned(),
+                            false,
+                        );
+                        chat::failure::mark_provider_error(Provider::Claude, &mut item);
+                        step.events.push(Event::Item(item));
+                    }
                     step.events.push(Event::Error {
                         message,
                         fatal: false,
@@ -1567,6 +1700,16 @@ impl Claude {
                     if !child && self.turn_prompt.as_deref() == Some(id) {
                         if matches!(state, "queued" | "started" | "completed") {
                             self.turn_prompt_received = true;
+                            self.confirm_staged_prompt(id);
+                        }
+                        if state == "queued" {
+                            self.turn_prompt_queued = true;
+                        }
+                        if matches!(state, "started" | "completed") || dropped {
+                            self.turn_prompt_queued = false;
+                        }
+                        if matches!(state, "started" | "completed") {
+                            self.autonomous_turn = false;
                         }
                         if matches!(state, "queued" | "started") {
                             self.idle_result = None;
@@ -1595,7 +1738,9 @@ impl Claude {
                     if state == "queued" {
                         if let Some(message) = self.submissions.get_mut(id) {
                             message.admitted = true;
-                            if !message.courier && !self.queued.iter().any(|queued| queued.id == id)
+                            if !message.courier
+                                && message.deferred.is_some()
+                                && !self.queued.iter().any(|queued| queued.id == id)
                             {
                                 self.queued.push(message.input.preview.clone());
                             }
@@ -1630,6 +1775,15 @@ impl Claude {
                                 && (!self.turn_start.is_confirmed() || self.hand_over.is_some())
                             {
                                 self.turn_prompt = Some(id.into());
+                                if let Some(submission) = self.submissions.get(id) {
+                                    let text = submission
+                                        .input
+                                        .full_text
+                                        .as_deref()
+                                        .unwrap_or(&submission.input.preview.text);
+                                    self.turn_is_user_prompt =
+                                        !submission.courier && !text.trim_start().starts_with('/');
+                                }
                             }
                             if self.hand_over.take().is_some() {
                                 self.set_send_now(None, &mut step);
@@ -1656,12 +1810,23 @@ impl Claude {
                         {
                             if dropped && let Some(hold) = submission.hold {
                                 self.remember_retracted(id);
-                                self.keep_held(submission.input, submission.deferred_bytes, hold);
+                                self.keep_held(
+                                    submission.input,
+                                    submission.deferred_bytes,
+                                    hold,
+                                    true,
+                                );
                                 match hold {
-                                    Hold::ForReader => {
+                                    Hold::ForReader | Hold::ForSignIn => {
                                         step.events.push(Event::Capabilities(self.capabilities()))
                                     }
-                                    Hold::Released => self.release_held(&mut step),
+                                    Hold::Released => {
+                                        self.release_reader_held(&mut step);
+                                        if !self.activity.is_busy() && !self.turn_start.is_started()
+                                        {
+                                            self.reserve_queued_turn(&mut step);
+                                        }
+                                    }
                                     Hold::ForRestart => {}
                                 }
                             } else if matches!(state, "started" | "completed") {
@@ -1695,9 +1860,20 @@ impl Claude {
                     }
                     step.events.push(self.queue_listing());
                     self.settle_send_now(&mut step);
+                    if dropped
+                        && !self.activity.is_busy()
+                        && !self.turn_start.is_started()
+                        && !self.ended_interrupted
+                        && !self.queued_turn_reserved
+                    {
+                        self.reserve_queued_turn(&mut step);
+                    }
                 }
                 // A message's own progress says nothing of what the turn does.
-                let status = if self.activity.is_busy() {
+                let status = if self.queued_turn_reserved {
+                    self.activity
+                        .status("Claude is starting the next queued message")
+                } else if self.activity.is_busy() {
                     self.progress(WORKING)
                 } else {
                     self.activity.status("Claude turn complete")

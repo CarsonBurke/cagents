@@ -256,16 +256,20 @@ impl Claude {
         self.bypass_awaited && self.restart_holders() == 0
     }
 
-    /// Takes what waits for the turn's end out of Claude Code's queue, which
-    /// would otherwise start it in this process. What is steered into the
-    /// turn stays, and so does what follows a queue left to the reader.
+    /// Marks locally buffered `NextTurn` messages to wait for the new process,
+    /// and takes any wire-queued `PromptMode::Queue` messages out of Claude
+    /// Code's queue. What is steered into the turn stays, and so does what
+    /// follows a queue left to the reader.
     pub(super) fn queue_for_restart(&mut self, step: &mut Step) -> Result<(), String> {
         if !self.restart_takes_queue()
             || !self.activity.is_busy()
-            || !(self.held.is_empty() || self.held_for_restart)
+            || self.holds_for_reader()
             || self.send_now_may_act()
         {
             return Ok(());
+        }
+        if !self.held.is_empty() && self.held_state == BufferedState::NextTurn {
+            self.held_state = BufferedState::ForRestart;
         }
         let writes = self.take_from_queue(Hold::ForRestart, |submission| {
             submission.mode == PromptMode::Queue && submission.hold.is_none()
@@ -279,11 +283,16 @@ impl Claude {
     pub(super) fn leave_held_to_restart(&mut self, step: &mut Step) {
         let held = self.holds_for_reader();
         for submission in self.submissions.values_mut() {
-            if submission.hold.is_some() {
+            if matches!(
+                submission.hold,
+                Some(Hold::ForReader | Hold::Released | Hold::ForRestart)
+            ) {
                 submission.hold = Some(Hold::ForRestart);
             }
         }
-        self.held_for_restart = true;
+        if !self.held.is_empty() && self.held_state != BufferedState::ForSignIn {
+            self.held_state = BufferedState::ForRestart;
+        }
         self.publish_hold_change(held, step);
     }
 
@@ -327,14 +336,14 @@ impl Claude {
             )));
         }
         if self.held.is_empty()
-            || !self.held_for_restart
+            || self.held_state != BufferedState::ForRestart
             || (self.bypass_awaited && (busy || !background))
         {
             return;
         }
-        self.held_for_restart = false;
+        self.held_state = BufferedState::NextTurn;
         if busy {
-            self.release_held(step);
+            self.release_reader_held(step);
             return;
         }
         match self.send_held_now() {
@@ -343,6 +352,7 @@ impl Claude {
                 step.events.extend(sent.events);
             }
             Err(message) => {
+                self.held_state = BufferedState::ForReader;
                 self.publish_held(step);
                 step.events.push(Event::Error {
                     message,
@@ -443,6 +453,7 @@ impl Claude {
     pub(super) fn ready_to_restart(&self, now: Instant) -> bool {
         self.ready
             && !self.activity.is_busy()
+            && !self.queued_turn_reserved
             && !self.turn_start.is_started()
             && self.execution.is_none()
             && self.pending.is_empty()
@@ -633,7 +644,9 @@ impl Claude {
                 send_now_advertised,
                 // What waits goes to the new process, or for the reader.
                 held,
-                held_for_restart,
+                held_state,
+                next_held_turn,
+                unanswered_sign_in_turn,
                 bypass_refused_as_root,
                 launch_mode,
                 courier_steer,
@@ -799,6 +812,14 @@ impl Claude {
                 compacted,
                 turn_unsupported_content,
                 turn_visible_content,
+                queued_turn_reserved,
+                staged_queue,
+                turn_prompt_queued,
+                turn_is_user_prompt,
+                turn_sign_in_failed,
+                capabilities_dirty,
+                autonomous_turn,
+                turn_error_items,
             ],
         );
     }
