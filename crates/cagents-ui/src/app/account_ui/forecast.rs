@@ -962,7 +962,7 @@ mod tests {
         assert!(!lasts.warning);
         assert!(
             lasts.detail.starts_with(
-                "At ≈\u{a0}9% of the weekly allowance a day, some is left when it resets "
+                "At ≈\u{a0}9% of the weekly usage limit a day, some is left when it resets "
             ),
             "{}",
             lasts.detail

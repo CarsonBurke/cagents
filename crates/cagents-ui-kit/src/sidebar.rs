@@ -53,7 +53,7 @@ pub use attention::{
 };
 pub use digest::{
     ChangesDigest, ChatShare, NextStep, SummaryActions, changes_digest, changes_digest_for,
-    changes_summary,
+    changes_summary, conflicts_label,
 };
 
 mod attention_inputs;
@@ -2258,7 +2258,7 @@ impl SidebarWorktree {
         self.checkout_birth_time = record.created_at_unix_ms;
         if let Some(status) = status {
             let changes = inspected
-                .filter(|inspected| status.untracked_omitted && !inspected.untracked_omitted)
+                .filter(|inspected| !inspected.untracked_omitted)
                 .unwrap_or(status);
             self.apply_status_parts(status, changes);
         }

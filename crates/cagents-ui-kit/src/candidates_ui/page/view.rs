@@ -323,7 +323,13 @@ impl Page {
             (CandidateState::Promoted { pull_request }, _) => actions.push(
                 crate::ui_controls::button::primary("View pull request")
                     .icon(Icon::PullRequest.handle())
-                    .on_press_maybe(self.gated(context, Action::OpenUrl(pull_request.clone())))
+                    .on_press_maybe(self.gated(
+                        context,
+                        Action::ViewPullRequest {
+                            number: None,
+                            url: pull_request.clone(),
+                        },
+                    ))
                     .into(),
             ),
             (_, Some(pull_request)) => actions.push(
@@ -332,7 +338,13 @@ impl Page {
                     pull_request.number
                 ))
                 .icon(Icon::PullRequest.handle())
-                .on_press_maybe(self.gated(context, Action::OpenUrl(pull_request.url.clone())))
+                .on_press_maybe(self.gated(
+                    context,
+                    Action::ViewPullRequest {
+                        number: Some(pull_request.number),
+                        url: pull_request.url.clone(),
+                    },
+                ))
                 .into(),
             ),
             (CandidateState::Discarded, None) => {}
@@ -786,7 +798,13 @@ impl Page {
                     muted("Opened a pull request").into(),
                     link(
                         pull_request_label(url),
-                        self.gated(context, Action::OpenUrl(url.clone())),
+                        self.gated(
+                            context,
+                            Action::ViewPullRequest {
+                                number: None,
+                                url: url.clone(),
+                            },
+                        ),
                     ),
                 ],
             ),

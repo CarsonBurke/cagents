@@ -1131,6 +1131,63 @@ fn sidebar_worktree_preferences_round_trip_default_and_merge_per_project() {
 }
 
 #[test]
+fn worktree_branch_prefixes_round_trip_merge_and_validate() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let first = crate::model::ProjectId::new();
+    let second = crate::model::ProjectId::new();
+    let base = AppSettings::default();
+
+    let mut legacy = toml::Value::try_from(&base).unwrap();
+    legacy
+        .as_table_mut()
+        .unwrap()
+        .remove("worktree_branch_prefixes");
+    let legacy: AppSettings = legacy.try_into().unwrap();
+    assert!(legacy.worktree_branch_prefixes.is_empty());
+
+    save(&path, &base).unwrap();
+    let mut one = base.clone();
+    one.set_worktree_branch_prefix(first, "agent/");
+    save_merged(&path, &base, &one).unwrap();
+    let mut two = base.clone();
+    two.set_worktree_branch_prefix(second, "wip-");
+    save_merged(&path, &base, &two).unwrap();
+    let saved = load(&path).unwrap();
+    assert_eq!(saved.worktree_branch_prefix(first), Some("agent/"));
+    assert_eq!(saved.worktree_branch_prefix(second), Some("wip-"));
+
+    let mut cleared = saved.clone();
+    cleared.set_worktree_branch_prefix(first, "   ");
+    save_merged(&path, &saved, &cleared).unwrap();
+    let saved = load(&path).unwrap();
+    assert_eq!(saved.worktree_branch_prefix(first), None);
+    assert_eq!(saved.worktree_branch_prefix(second), Some("wip-"));
+
+    for good in ["", "   ", "agent/", "team/feat/", "wip-"] {
+        assert!(is_valid_worktree_branch_prefix(good), "{good:?}");
+        let mut settings = AppSettings::default();
+        settings.worktree_branch_prefixes.insert(first, good.into());
+        assert!(settings.validate().is_ok(), "{good:?}");
+    }
+    for bad in [
+        ".bad/",
+        "feat/.x/",
+        "a..b/",
+        "/agent/",
+        "agent//",
+        "a b/",
+        "-agent/",
+        "agent.lock/",
+    ] {
+        assert!(!is_valid_worktree_branch_prefix(bad), "{bad:?}");
+        let mut settings = AppSettings::default();
+        settings.worktree_branch_prefixes.insert(first, bad.into());
+        assert!(settings.validate().is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn absent_settings_use_defaults_without_creating_files() {
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);

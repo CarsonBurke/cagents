@@ -1702,8 +1702,16 @@ fn review_requests_refuse_inputs_the_forge_would_misread() {
     };
     refused(line_thread(0, None, None));
     refused(line_thread(12, Some(13), None));
+    refused(line_thread(12, Some(13), Some(ReviewDiffSide::Right)));
+    refused(line_thread(12, Some(0), Some(ReviewDiffSide::Left)));
     // A one-line range is legal: the selection was one line.
     assert!(line_thread(12, Some(12), None).validate().is_ok());
+    // A cross-side range can have a larger old line number than its new line.
+    assert!(
+        line_thread(10, Some(20), Some(ReviewDiffSide::Left))
+            .validate()
+            .is_ok()
+    );
     refused(line_thread(12, None, Some(ReviewDiffSide::Left)));
     refused(AddReviewThreadRequest {
         subject: ReviewThreadSubject::File,

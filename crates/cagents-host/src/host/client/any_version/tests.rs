@@ -11,7 +11,7 @@ use crate::{
     terminal::RenderStreamFixture,
     terminal_ipc::{
         ServerEnvelope, ServerMessage, TerminalDescriptor,
-        any_version::{Ask, ask_on},
+        any_version::{Ask, PREPARE, UPDATE, ask_on},
     },
 };
 
@@ -52,6 +52,7 @@ fn a_client_of_any_version_learns_who_serves_and_what_runs() {
     assert_eq!(hello.version, crate::version());
     assert_eq!(hello.protocol, PROTOCOL_VERSION);
     assert_eq!(hello.pid, std::process::id());
+    assert_eq!(hello.turn, host.turn());
     assert!(hello.serving);
     // The rest on the same connection, however many.
     let status = asked(&mut stream, &Ask::new(STATUS)).status.unwrap();
@@ -64,12 +65,11 @@ fn a_client_of_any_version_learns_who_serves_and_what_runs() {
     assert_eq!(session.kind, "terminal");
     assert_eq!(session.state, None);
     assert_eq!(session.directory.as_deref(), Some("/repo".as_ref()));
-    assert_eq!(
-        asked(&mut stream, &Ask::new("dance"))
-            .unsupported
-            .as_deref(),
-        Some("dance")
-    );
+    // A word this service doesn't answer leaves the connection open for others.
+    for word in ["dance", UPDATE, PREPARE] {
+        let answer = asked(&mut stream, &Ask::new(word));
+        assert_eq!(answer.unsupported.as_deref(), Some(word));
+    }
     drop(stream);
     service.join().unwrap();
 }
