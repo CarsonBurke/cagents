@@ -3498,7 +3498,7 @@ fn is_stale_pagination_edge_error(page: Option<view::Page>, error: &str) -> bool
     let trimmed = error.trim();
     match page {
         Some(view::Page::Newer) => trimmed == "No newer cached transcript is available",
-        Some(view::Page::Earlier) => trimmed == "No earlier transcript is available",
+        Some(view::Page::Earlier) => trimmed == chat::failure::NO_EARLIER_TRANSCRIPT,
         _ => false,
     }
 }

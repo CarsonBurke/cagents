@@ -316,6 +316,17 @@ impl RemoteActor {
             .clone()?;
         Some(newest.shown_in(&last))
     }
+    /// See [`Handle::show_end`](crate::chat::runtime::Handle::show_end).
+    pub(in crate::chat::runtime) fn show_end(&self) {
+        let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(newest) = self.final_newest() {
+            *self
+                .0
+                .final_snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(newest));
+        }
+    }
     /// Make a read-only request until it is answered or `deadline` passes.
     /// `attempt` keeps the helper's refusal, which is returned at once, apart
     /// from a failed exchange. An exchange the live helper did not finish is
@@ -365,21 +376,10 @@ impl RemoteActor {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         if let Some(last) = last {
-            if ask.chat != self.0.source.id {
-                return Ok(Err("Retained presentation names another chat".into()));
-            }
-            if let Some(loss) = &self.state().continuity_loss {
-                return Ok(Err(loss.reason.clone()));
-            }
             let snapshot = self.final_newest().unwrap_or_else(|| last.as_ref().clone());
-            return Ok(Ok((
-                Scope::Ended,
-                ServerResponse::ChatSnapshot {
-                    chat_id: ask.chat,
-                    snapshot: Some(snapshot),
-                }
-                .into(),
-            )));
+            return Ok(self
+                .final_presentation(&snapshot, ask.chat, None)
+                .map(|response| (Scope::Ended, response)));
         }
         let codec = if let Some(codec) = self.0.own_window_codec.get() {
             *codec
@@ -425,6 +425,25 @@ impl RemoteActor {
             }
         }
     }
+    /// A read of `snapshot`, which the helper left as it ended.
+    fn final_presentation(
+        &self,
+        snapshot: &Snapshot,
+        id: crate::model::TerminalId,
+        after: Option<u64>,
+    ) -> Result<PreparedResponse, String> {
+        if id != self.0.source.id {
+            return Err("Retained presentation names another chat".into());
+        }
+        if let Some(loss) = &self.state().continuity_loss {
+            return Err(loss.reason.clone());
+        }
+        Ok(ServerResponse::ChatSnapshot {
+            chat_id: id,
+            snapshot: (after != Some(snapshot.generation)).then(|| snapshot.clone()),
+        }
+        .into())
+    }
     /// One read within `deadline`. The outer error means the exchange
     /// failed; the inner one is the helper's refusal.
     fn presentation_until(
@@ -442,17 +461,7 @@ impl RemoteActor {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         if let Some(snapshot) = final_snapshot {
-            if id != self.0.source.id {
-                return Ok(Err("Retained presentation names another chat".into()));
-            }
-            if let Some(loss) = &self.state().continuity_loss {
-                return Ok(Err(loss.reason.clone()));
-            }
-            return Ok(Ok(ServerResponse::ChatSnapshot {
-                chat_id: id,
-                snapshot: (after != Some(snapshot.generation)).then(|| snapshot.as_ref().clone()),
-            }
-            .into()));
+            return Ok(self.final_presentation(&snapshot, id, after));
         }
         let binary = if let Some(binary) = self.0.binary_codec.get() {
             *binary

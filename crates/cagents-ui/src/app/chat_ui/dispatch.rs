@@ -3126,6 +3126,14 @@ impl Cagents {
                                 .saved_answers
                                 .retain(|answer| &answer.request != request || !answer.sent);
                         }
+                        if pending.page.is_some() || pending.seeks() {
+                            for refusal in [
+                                chat::failure::HISTORY_NOT_KEPT,
+                                chat::failure::HISTORY_NOT_KEPT_PAUSED,
+                            ] {
+                                runtime.withdraw_attempt(refusal);
+                            }
+                        }
                         runtime.refresh();
                         resave |= std::mem::take(&mut runtime.draft_echo_settled);
                         let snapshot = runtime.snapshot.clone();
@@ -3285,12 +3293,16 @@ impl Cagents {
                             runtime.scroll_memory.cancel_preserve(pending.id);
                         }
                         let reading = pending.page.is_some() || pending.seeks();
+                        // Whether they asked for one place, such as either
+                        // end, rather than scrolled there.
+                        let mut asked = pending.page == Some(view::Page::Latest)
+                            || runtime.scroll_memory.edge(None) == Some(scroll::Edge::Start);
                         if reading {
                             runtime.page_request = None;
                             runtime.earlier_asked = None;
                             runtime.later_asked = None;
                             runtime.sought = None;
-                            runtime.own_message_seek_failed();
+                            asked |= runtime.own_message_seek_failed();
                             // Stop the failed request's own continuation.
                             // A newer gesture still gets to choose the next window.
                             if runtime.deferred_page != Some(HistoryNavigation::Seek) {
@@ -3336,6 +3348,13 @@ impl Cagents {
                         if let Some(choice) = refused_choice {
                             let note = runtime.choice_refused(choice, &error);
                             runtime.note_attempt(note);
+                        // The chat ended without these messages, which is no
+                        // failure of it. Scrolling on over the space left for
+                        // them says nothing.
+                        } else if reading && chat::failure::history_not_kept(&error) {
+                            if asked {
+                                runtime.note_attempt(error);
+                            }
                         // A page that didn't come leaves a chat as
                         // unconnected as it was, for the reason it was.
                         } else if !(reading && runtime.disconnected) {

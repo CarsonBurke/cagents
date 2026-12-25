@@ -1492,7 +1492,17 @@ impl Connection {
                     {
                         attached.files.refused();
                     }
-                    self.outbox.error(Some(id), not_done(&error));
+                    // The window readers share has no page before it, but the
+                    // phone is shown that there are messages before its own.
+                    let withheld = error.message == chat::failure::NO_EARLIER_TRANSCRIPT
+                        && followed.snapshot.exited
+                        && followed.snapshot.has_earlier;
+                    let refusal = if withheld {
+                        earlier_withheld(&followed.snapshot)
+                    } else {
+                        not_done(&error)
+                    };
+                    self.outbox.error(Some(id), refusal);
                 }
                 _ => self.outbox.error(
                     Some(id),
@@ -1832,9 +1842,8 @@ fn fail_requests(requests: impl Iterator<Item = u64>, outbox: &Outbox, message: 
 /// Why the phone gained nothing by going back, unless it is at the start.
 /// Messages still loading by now took longer than the phone is kept waiting.
 fn nothing_earlier(window: &OwnWindow, snapshot: &chat::Snapshot) -> Option<api::Error> {
-    let resume = "Send a message to resume this chat, then load earlier messages.";
     let (code, message) = match window.earlier_messages() {
-        Some(Earlier::NeedsResume) => (api::ErrorCode::NotAllowed, resume),
+        Some(Earlier::NeedsResume) => (api::ErrorCode::NotAllowed, RESUME_FOR_EARLIER),
         Some(Earlier::Failed) => (
             api::ErrorCode::Unavailable,
             "The earlier messages couldn't be loaded. Try again.",
@@ -1844,13 +1853,8 @@ fn nothing_earlier(window: &OwnWindow, snapshot: &chat::Snapshot) -> Option<api:
             "The earlier messages are still loading. They show here if they come.",
         ),
         None if window.ended() && snapshot.has_earlier => {
-            if translate::parked(snapshot) {
-                (api::ErrorCode::NotAllowed, resume)
-            } else if snapshot.exited {
-                (
-                    api::ErrorCode::NotAllowed,
-                    "This chat ended. Its earlier messages can't be loaded here.",
-                )
+            if snapshot.exited || translate::parked(snapshot) {
+                return Some(earlier_withheld(snapshot));
             } else {
                 // It is moving to another process, such as for an update.
                 (
@@ -2124,6 +2128,19 @@ pub fn refused(error: &ProtocolError) -> api::Error {
         | ProtocolErrorCode::StoreBusy => api::ErrorCode::Unavailable,
     };
     api_error(code, &error.message)
+}
+
+const RESUME_FOR_EARLIER: &str = "Send a message to resume this chat, then load earlier messages.";
+
+/// Why the messages before those of `snapshot`, whose provider is gone, can't
+/// be loaded.
+fn earlier_withheld(snapshot: &chat::Snapshot) -> api::Error {
+    let message = if snapshot.exited && !translate::parked(snapshot) {
+        "This chat ended. Its earlier messages can't be loaded here."
+    } else {
+        RESUME_FOR_EARLIER
+    };
+    api_error(api::ErrorCode::NotAllowed, message)
 }
 
 /// How a chat command the daemon didn't carry out reads on the phone: the
