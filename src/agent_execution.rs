@@ -1082,7 +1082,8 @@ pub enum Operation {
     /// can reopen. Grants no control.
     Stopped(resume::Scope),
     /// Reopen the conversation of a session whose provider stopped, named by
-    /// session, lineage or agent ID or a prefix of one, as its pane would.
+    /// an open agent's name, or a session, lineage or agent ID or a prefix of
+    /// one, as its pane would.
     Resume(String),
     /// Compact a live conversation when it can take the command.
     Compact(String),

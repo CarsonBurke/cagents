@@ -1505,7 +1505,7 @@ fn resolve(
         return Ok(id_match);
     };
     let Some(session) = &agent.session else {
-        return Err(no_session(&agent));
+        return Err(no_session(&agent, origin));
     };
     let id = session.id();
     let lineage = registry.session_lineage(id)?.unwrap_or(Lineage(id));
@@ -1548,12 +1548,18 @@ fn named(
     Ok(named.pop())
 }
 
-/// Why nothing can reach the conversation of an agent that has none.
-fn no_session(agent: &crate::agent_execution::Agent) -> String {
+/// Why nothing can reach the conversation of an agent that has none. Only
+/// its owner may give it a task, so only `origin`'s own says how.
+fn no_session(agent: &crate::agent_execution::Agent, origin: &Origin) -> String {
     let id = agent.id;
     let name = agent.name.as_deref().unwrap_or_default();
+    let task = if &agent.origin == origin {
+        format!("Give it a task with `cagents agent send {id}`, or try")
+    } else {
+        "Try".into()
+    };
     format!(
-        "Agent {name:?} ({id}) has not started, so it has no conversation yet. Give it a task with `cagents agent send {id}`, or try again once it has started"
+        "Agent {name:?} ({id}) has not started, so it has no conversation yet. {task} again once it has started"
     )
 }
 
@@ -1566,7 +1572,7 @@ pub(super) fn agent_called(
     handle: &str,
 ) -> Result<Option<String>, String> {
     match named(registry, origin, handle)? {
-        Some(agent) if agent.session.is_none() => Err(no_session(&agent)),
+        Some(agent) if agent.session.is_none() => Err(no_session(&agent, origin)),
         agent => Ok(agent.map(|agent| agent.id.to_string())),
     }
 }
