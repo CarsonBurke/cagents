@@ -269,7 +269,7 @@ pub(super) fn discover_checkout_error(
 /// The command Git gives, quoted for a shell, to read a folder another user
 /// owns. The folder's name is that user's choice and the message repeats it, so
 /// one that could pass for a line of Git's gets no command.
-fn trusting_command<'a>(path: &Path, diagnostic: &'a str) -> Option<&'a str> {
+pub(super) fn trusting_command<'a>(path: &Path, diagnostic: &'a str) -> Option<&'a str> {
     let lines: Vec<_> = diagnostic.split('\n').collect();
     let [
         owned,

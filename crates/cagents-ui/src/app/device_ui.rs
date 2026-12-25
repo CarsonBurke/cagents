@@ -95,6 +95,77 @@ pub(super) fn device_label(name: &str) -> &str {
     }
 }
 
+/// The folder on the device that `typed` names, where `~` is the home folder
+/// there. No shell reads it, so nothing else would expand it.
+fn typed_folder(typed: &str, home: Option<&PathBuf>) -> PathBuf {
+    match (typed.strip_prefix('~'), home) {
+        (Some(""), Some(home)) => home.clone(),
+        (Some(rest), Some(home)) if rest.starts_with('/') => {
+            home.join(rest.trim_start_matches('/'))
+        }
+        _ => typed.into(),
+    }
+}
+
+/// Whether `command`, which should be Git's, does no more than trust the
+/// repository that holds `folder`. The device's answer runs folder names and
+/// what Git said together, so a name can hold text that passes for Git's.
+fn trusts_only(command: &str, folder: &str) -> bool {
+    let Some(named) = command.strip_prefix("git config --global --add safe.directory ") else {
+        return false;
+    };
+    let quoted = named
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .filter(|name| !name.contains('\''));
+    let plain = || {
+        named
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/._-+".contains(&byte))
+            .then_some(named)
+    };
+    quoted
+        .or_else(plain)
+        .is_some_and(|name| name.starts_with('/') && Path::new(folder).starts_with(name))
+}
+
+/// Why `device` couldn't list folder `path` or open it as a project, in plain
+/// words. `error` is what its background service answered, which can be an
+/// older one's, so what isn't known is shown as it came.
+fn folder_refusal(path: &Path, device: &str, error: String) -> String {
+    let shown = path.display();
+    if let Some((folder, diagnostic)) = error
+        .strip_prefix("could not discover project ")
+        .and_then(|rest| rest.split_once(": "))
+    {
+        let command = repository_load::trusting_command(Path::new(folder), diagnostic)
+            .filter(|command| trusts_only(command, folder));
+        return match command {
+            Some(command) => format!(
+                "Another user owns {shown}, so Git won't read it. If you trust it, run {command} in a terminal on {device}, then try again."
+            ),
+            None => format!(
+                "Git couldn't read the project at {shown}. Run git status there, in a terminal on {device}, to see why."
+            ),
+        };
+    }
+    // Whole messages only: the end of one can be about the connection.
+    match error.as_str() {
+        "No such file or directory (os error 2)" => format!("There is no {shown} on {device}."),
+        "Permission denied (os error 13)" => format!(
+            "Your account on {device} isn't allowed to read {shown}. Change its permissions, or choose another folder."
+        ),
+        "Not a directory (os error 20)" => format!("{shown} isn't a folder."),
+        "directory has more than 4096 entries; open a narrower path" => {
+            format!("{shown} holds too much to list. Type the path of a folder in it.")
+        }
+        _ if error.starts_with('`') && error.ends_with("` is not a directory") => {
+            format!("{shown} isn't a folder.")
+        }
+        _ => error,
+    }
+}
+
 /// The name of the device this window is on, or `None` for this computer.
 fn selected_device() -> Option<String> {
     crate::device::selected().map(|device| device.name.clone())
@@ -2683,7 +2754,7 @@ impl Cagents {
                 if !self.device_ui.can_browse() {
                     return Task::none();
                 }
-                let path = PathBuf::from(&self.device_ui.path);
+                let path = typed_folder(&self.device_ui.path, crate::device::home());
                 if let Some(read) = &mut self.device_ui.directory_read {
                     // Remember the submitted folder and leave the field editable while it waits.
                     let already_loading = matches!(&self.device_ui.pending,
@@ -2779,11 +2850,14 @@ impl Cagents {
             }),
             Action::OpenProject => Some(Operation::Discover {
                 // The chooser names the trimmed folder on its button.
-                path: if self.device_ui.choosing {
-                    self.device_ui.path.trim().into()
-                } else {
-                    self.device_ui.path.clone().into()
-                },
+                path: typed_folder(
+                    if self.device_ui.choosing {
+                        self.device_ui.path.trim()
+                    } else {
+                        &self.device_ui.path
+                    },
+                    crate::device::home(),
+                ),
             }),
             Action::Recreated { path, result } => {
                 // Its own answer, whatever the dialog has shown since.
@@ -2889,6 +2963,12 @@ impl Cagents {
                 };
                 self.device_ui.busy = false;
                 let pending = self.device_ui.pending.take();
+                let result = result.map_err(|error| match &pending {
+                    Some(Operation::List { path } | Operation::Discover { path }) => {
+                        folder_refusal(path, project_ui::device_label(), error)
+                    }
+                    _ => error,
+                });
                 let closes = self
                     .device_ui
                     .project_discovery

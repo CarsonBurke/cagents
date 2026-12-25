@@ -422,6 +422,18 @@ impl Cagents {
             ),
             open_folder(format!("Open folder on {device}…")),
         ];
+        // A terminal opens in the device's home folder, once that is known.
+        if crate::device::home().is_some() {
+            content.push(section(
+                format!("No project on {device} yet?"),
+                Some("Clone one in a terminal there, then open its folder."),
+                button::secondary("New terminal")
+                    .icon(Icon::Terminal)
+                    .id(widget::Id::new("start.new-terminal"))
+                    .on_press(Message::NewTerminal)
+                    .into(),
+            ));
+        }
         content.extend(self.conversations_section());
         content.push(section(
             format!("Agents on {device}"),

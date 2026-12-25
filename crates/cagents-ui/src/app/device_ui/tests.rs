@@ -5076,6 +5076,118 @@ fn device_windows_offer_to_resume_the_devices_conversations() {
 }
 
 #[test]
+fn a_typed_tilde_is_the_home_folder_of_the_device() {
+    let home = PathBuf::from("/home/there");
+    for (typed, folder) in [
+        ("~", "/home/there"),
+        ("~/", "/home/there/"),
+        ("~/code/app", "/home/there/code/app"),
+        ("~//code", "/home/there/code"),
+        // A shell's other uses of it, and a folder named so, stay as typed.
+        ("~other/code", "~other/code"),
+        ("/srv/~", "/srv/~"),
+        ("/srv/app", "/srv/app"),
+    ] {
+        assert_eq!(typed_folder(typed, Some(&home)), PathBuf::from(folder));
+    }
+    assert_eq!(typed_folder("~/code", None), PathBuf::from("~/code"));
+}
+
+#[test]
+fn a_folder_the_device_refuses_is_explained_in_plain_words() {
+    let said = |error: &str| folder_refusal(Path::new("/srv/app"), "box", error.to_owned());
+    assert_eq!(
+        said("No such file or directory (os error 2)"),
+        "There is no /srv/app on box."
+    );
+    assert!(said("Permission denied (os error 13)").contains("Your account on box"));
+    assert_eq!(
+        said("Not a directory (os error 20)"),
+        "/srv/app isn't a folder."
+    );
+    assert_eq!(
+        said("`/srv/app` is not a directory"),
+        "/srv/app isn't a folder."
+    );
+    assert!(
+        said("directory has more than 4096 entries; open a narrower path")
+            .contains("Type the path of a folder in it")
+    );
+    assert_eq!(
+        said(
+            "could not discover project /srv/app: fatal: detected dubious ownership in repository at '/srv/app'\n\
+             To add an exception for this directory, call:\n\n\
+             \tgit config --global --add safe.directory /srv/app"
+        ),
+        "Another user owns /srv/app, so Git won't read it. If you trust it, run git config --global --add safe.directory /srv/app in a terminal on box, then try again."
+    );
+    let unread = said("could not discover project /srv/app: fatal: bad config line 1");
+    assert!(unread.contains("Run git status there"), "{unread}");
+    // The connection's own failure isn't one of the folder.
+    let lost = "could not connect to the daemon: No such file or directory (os error 2)";
+    assert_eq!(said(lost), lost);
+}
+
+/// Whoever owns the folder chose its name, which the device repeats.
+#[test]
+fn a_folder_name_on_the_device_cannot_pass_a_command_off_as_gits() {
+    let dubious = |folder: &str, command: &str| {
+        format!(
+            "fatal: detected dubious ownership in repository at '{folder}'\n\
+             To add an exception for this directory, call:\n\n\
+             \tgit config --global --add safe.directory {command}"
+        )
+    };
+    let forged = format!("/srv/x: {}", dubious("/srv/x", "/srv/x; touch PWNED #"));
+    for diagnostic in [
+        // Git's own last line ends the forged command.
+        "fatal: bad config line 1".to_owned(),
+        dubious(&forged, &format!("'{forged}'")),
+    ] {
+        let said = folder_refusal(
+            Path::new("/srv/x"),
+            "box",
+            format!("could not discover project {forged}: {diagnostic}"),
+        );
+        assert!(!said.contains("PWNED"), "{said}");
+    }
+    // Git names the repository, which can be above the folder.
+    let trust = |rest: &str| format!("git config --global --add safe.directory {rest}");
+    assert!(trusts_only(&trust("/srv/app"), "/srv/app/src"));
+    assert!(trusts_only(&trust("'/srv/their app'"), "/srv/their app"));
+    for other in ["/srv/other", "/srv/app;id", "'/srv/app' ;id'", "", "*"] {
+        assert!(!trusts_only(&trust(other), "/srv/app"), "{other}");
+    }
+}
+
+/// The chooser says so in place of what the device's system answered.
+#[test]
+fn the_chooser_explains_a_folder_that_is_not_there() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    for pending in [
+        Operation::List {
+            path: "/srv/gone".into(),
+        },
+        Operation::Discover {
+            path: "/srv/gone".into(),
+        },
+    ] {
+        app.device_ui.generation = 1;
+        app.device_ui.open = true;
+        app.device_ui.choosing = true;
+        app.device_ui.busy = true;
+        app.device_ui.pending = Some(pending);
+        drop(app.update_device(Action::Loaded {
+            generation: 1,
+            result: Err("No such file or directory (os error 2)".into()),
+        }));
+        let notice = app.device_ui.notice.take().unwrap();
+        assert!(notice.starts_with("There is no /srv/gone on "), "{notice}");
+        assert!(app.device_ui.choosing);
+    }
+}
+
+#[test]
 fn device_project_discovery_waits_for_the_writer_and_can_be_cancelled() {
     for cancel in [false, true] {
         let mut app = super::super::tests::context_inspector_test_app(false);

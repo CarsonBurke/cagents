@@ -131,7 +131,9 @@ this opens its own simpler worktree tools instead, and says to run
 **Open project folder** (the sidebar's Projects **+** or the command palette;
 **Open folder on NAME…** in an empty window) chooses a folder on the device:
 pick it, or type its path, and choose the **Open** button, which names the
-folder. The project is published to the remote daemon and the window enters its
+folder. A path can start with `~`, the home folder on the device. For a project
+that isn't there yet, **New terminal** in the empty window opens a terminal in
+that home folder to clone it in. The project is published to the remote daemon and the window enters its
 checkout, as a local open does. In the file browser, the folder button beside
 the path does the same for the folder being browsed.
 
