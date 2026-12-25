@@ -505,7 +505,7 @@ impl EmbeddedCode {
                         Place::Markup
                     } else {
                         Place::Code {
-                            element: *element,
+                            element,
                             syntax: embedded_syntax(element, attributes),
                         }
                     };
