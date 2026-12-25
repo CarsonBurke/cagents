@@ -113,6 +113,31 @@ fn a_request_without_an_answer_may_have_been_carried_out() {
     }
 }
 
+/// A poll that gives up before the wait it is part of ends that wait early,
+/// as one that ran its whole time. A read of its own must still end.
+#[test]
+fn a_poll_for_messages_lasts_as_long_as_the_wait_it_is_part_of() {
+    use crate::agent_execution::{
+        Operation,
+        mailbox::{Inbox, Receipt},
+    };
+    let peek = Operation::PeekInbox(Inbox {
+        all: false,
+        replies_to: None,
+    });
+    assert_eq!(super::agent_client::operation_budget(&peek, true), None);
+    assert_eq!(
+        super::agent_client::operation_budget(&peek, false),
+        Some(super::AGENT_SUBMIT_TIMEOUT)
+    );
+    // The messages have arrived by then; a late receipt only repeats them.
+    let receipt = Operation::AcknowledgeInbox(Receipt { ids: Vec::new() });
+    assert_eq!(
+        super::agent_client::operation_budget(&receipt, true),
+        Some(super::AGENT_SUBMIT_TIMEOUT)
+    );
+}
+
 #[test]
 fn require_empty_is_one_guarded_request_and_never_a_list_then_force() {
     let (client_stream, mut server_stream) = UnixStream::pair().unwrap();

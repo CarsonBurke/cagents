@@ -111,31 +111,8 @@ impl ControlClient {
             ))
             .into());
         }
-        // Requests that wait on teardown or a durable commit get a longer
-        // budget than an ordinary reply; a caller's own deadline still bounds it.
-        let budget = match &operation {
-            Operation::Close(_) | Operation::CloseInterrupted { .. } => {
-                Some(CHAT_CLOSE_TIMEOUT + Duration::from_secs(35))
-            }
-            Operation::SendMessage(_)
-            | Operation::Send(_)
-            | Operation::Compact(_)
-            | Operation::CompactTracked(_)
-            | Operation::Inbox(_)
-            | Operation::PeekInbox(_)
-            | Operation::AcknowledgeInbox(_)
-            | Operation::Submit(_)
-            | Operation::Console {
-                command: crate::agent_execution::ConsoleCommand::Submit { .. },
-                ..
-            } => Some(AGENT_SUBMIT_TIMEOUT),
-            Operation::Prompt { .. }
-            | Operation::ContinueInterrupted { .. }
-            | Operation::Deliver(_)
-            | Operation::Resume(_) => Some(AGENT_RESUME_TIMEOUT),
-            _ => None,
-        }
-        .map(|budget| Instant::now() + budget);
+        let budget =
+            operation_budget(&operation, deadline.is_some()).map(|budget| Instant::now() + budget);
         let request = ClientRequest::Agent {
             authority,
             operation,
@@ -148,5 +125,36 @@ impl ControlClient {
             ServerResponse::Agent(reply) => Ok(reply),
             response => Err(unexpected_response("agent execution", &response)),
         }
+    }
+}
+
+/// How long to wait for the reply to `operation`, where that is longer than
+/// for an ordinary one, as when it waits on teardown or a durable commit. A
+/// caller's own deadline still bounds it.
+pub(super) fn operation_budget(operation: &Operation, has_deadline: bool) -> Option<Duration> {
+    match operation {
+        Operation::Close(_) | Operation::CloseInterrupted { .. } => {
+            Some(CHAT_CLOSE_TIMEOUT + Duration::from_secs(35))
+        }
+        // One poll of a wait for messages. Were it to give up before the
+        // wait's deadline, its caller would read that as the end of the wait.
+        Operation::Inbox(_) | Operation::PeekInbox(_) if has_deadline => None,
+        Operation::SendMessage(_)
+        | Operation::Send(_)
+        | Operation::Compact(_)
+        | Operation::CompactTracked(_)
+        | Operation::Inbox(_)
+        | Operation::PeekInbox(_)
+        | Operation::AcknowledgeInbox(_)
+        | Operation::Submit(_)
+        | Operation::Console {
+            command: crate::agent_execution::ConsoleCommand::Submit { .. },
+            ..
+        } => Some(AGENT_SUBMIT_TIMEOUT),
+        Operation::Prompt { .. }
+        | Operation::ContinueInterrupted { .. }
+        | Operation::Deliver(_)
+        | Operation::Resume(_) => Some(AGENT_RESUME_TIMEOUT),
+        _ => None,
     }
 }
