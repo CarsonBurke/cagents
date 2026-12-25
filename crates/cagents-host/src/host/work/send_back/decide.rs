@@ -105,13 +105,12 @@ pub(super) fn reading(pull_request: &PullRequest, objections: Option<&[Objection
         && checks
             .values()
             .all(|check| !matches!(check.work_state(), None | Some(CheckState::Pending)));
-    // By a problem's key, whether the check passed for every event it ran for.
-    // Unless it did, a failure for one would be found and gone at once.
-    let mut passed = BTreeMap::new();
+    // By a problem's key, how the check's newest run for each event fared.
+    let mut fared = BTreeMap::<String, BTreeSet<Option<CheckState>>>::new();
     for ((workflow, name, _), check) in checks {
         let problem = Problem::Check { workflow, name };
         let state = check.work_state();
-        *passed.entry(problem.key()).or_insert(true) &= state == Some(CheckState::Passed);
+        fared.entry(problem.key()).or_default().insert(state);
         // Those that wait for a person's approval, or that GitHub gave up on,
         // say nothing of the change.
         if finished
@@ -121,10 +120,18 @@ pub(super) fn reading(pull_request: &PullRequest, objections: Option<&[Objection
             reading.problems.insert(problem);
         }
     }
+    // A check that passed for one event may still fail for another. One that a
+    // workflow always skips for the other would never be gone if that counted.
     reading.gone.extend(
-        passed
+        fared
             .into_iter()
-            .filter_map(|(key, passed)| passed.then_some(key)),
+            .filter(|(_, states)| {
+                states.contains(&Some(CheckState::Passed))
+                    && states.iter().all(|state| {
+                        matches!(state, Some(CheckState::Passed | CheckState::Skipped))
+                    })
+            })
+            .map(|(key, _)| key),
     );
     reading.problems.extend(
         objections
@@ -528,6 +535,29 @@ mod tests {
         assert_eq!(runs(&[failed, again]), passing());
         assert_eq!(runs(&[failed, ("push", "SUCCESS", 2), again]), passing());
         assert_eq!(runs(&[failed, ("push", "FAILURE", 2), again]), failing());
+    }
+
+    #[test]
+    fn a_run_that_was_skipped_leaves_it_to_the_one_that_passed() {
+        for (other, read) in [
+            ("SKIPPED", passing()),
+            ("NEUTRAL", passing()),
+            // Nobody knows how it would have ended.
+            ("CANCELLED", Reading::default()),
+        ] {
+            for started in [1, 3] {
+                let other = ("pull_request", other, started);
+                assert_eq!(runs(&[other, ("push", "SUCCESS", 2)]), read, "{other:?}");
+            }
+        }
+        assert_eq!(
+            runs(&[("pull_request", "SKIPPED", 1), ("push", "FAILURE", 2)]),
+            failing()
+        );
+        // Skipped for every event, it says nothing.
+        let skipped = ("pull_request", "SKIPPED", 1);
+        assert_eq!(runs(&[skipped]), Reading::default());
+        assert_eq!(runs(&[skipped, ("push", "SKIPPED", 2)]), Reading::default());
     }
 
     #[test]
