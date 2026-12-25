@@ -131,6 +131,12 @@ however long the connection, another change or sleep held it up, and says so
 where it can. A device on an older cagents may still make the change later; the
 panel then says that it may or may not have finished.
 
+Leaving a pull request's review stops fetching its commits on the device, and
+the fetch may take four minutes, as here. It holds nothing else on the device
+up. Stopping or updating cagents there, or removing the worktree, ends it: the
+review says so, and after a stop or an update **Try again** fetches again.
+On an older cagents the fetch gets a minute and runs on when you leave.
+
 **Cancel checkout** stops checking a pull request out into a worktree that the
 device already has, as it does here. A new push to the pull request stops it
 too. The worktree and its branch are left as they were. A checkout that has

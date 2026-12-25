@@ -4,7 +4,8 @@
 //! end, whatever becomes of the window. A commit, push, pull or fetch can wait
 //! minutes for a hook or the network, so the window names each one it starts
 //! and can have the device stop it by that name, on a connection of its own.
-//! So can checking a pull request out into a worktree that exists already.
+//! So can checking a pull request out into a worktree that exists already, and
+//! fetching one for a review that is then left.
 //!
 //! The name is a random one that no reply or log repeats, so only the window
 //! that started a change can cancel it. A connection that ends cancels
@@ -20,7 +21,13 @@ pub use window::*;
 
 use crate::repository::{ExistingPrCheckoutPlan, VerifiedPrCheckout};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use uuid::Uuid;
+
+/// How long a window waits for a device to fetch a pull request for review:
+/// [`REVIEW_FETCH_LIMIT`](crate::repository::REVIEW_FETCH_LIMIT), and time for
+/// what goes before and after it.
+pub const REVIEW_FETCH_WITHIN: Duration = Duration::from_secs(270);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {

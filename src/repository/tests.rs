@@ -3285,6 +3285,54 @@ fn a_review_here_lets_its_fetch_run_longer() {
     assert_eq!(review[1], Duration::from_secs(240));
 }
 
+/// One left while another review fetches the same pull request doesn't wait
+/// for that to end. Another pull request's review doesn't wait at all, and
+/// pruning leaves the refs of the one being fetched.
+#[test]
+fn a_review_left_while_it_waits_its_turn_ends_at_once() {
+    let common_dir = "/waits-its-turn/.git";
+    let _other = PULL_REQUEST_FETCH_LOCKS.lock(&pull_request_lock(Path::new(common_dir), 7));
+    let fetch = |number| PullRequestFetch {
+        remote: "origin".into(),
+        number,
+        base_branch: ValidatedBranchName::parse("main").unwrap(),
+        base: Some(oid(1)),
+        head: oid(2),
+    };
+    let found = || success(format!("{common_dir}\n").as_bytes());
+    let cancellation = CancellationToken::new();
+
+    let service = fake_service(vec![found(), Err(unstarted_failure())]);
+    let refused = service.fetch_pull_request_range(Path::new("/repo"), &fetch(8), &cancellation);
+    assert!(refused.is_err());
+    assert_eq!(service.executor.commands.lock().unwrap().len(), 2);
+
+    let service = fake_service(vec![
+        found(),
+        success(b"refs/cagents/pull/7/head\nrefs/cagents/pull/8/head\n"),
+        success(b""),
+    ]);
+    let pruned = service.prune_pull_request_refs(Path::new("/repo"), |_| false, &cancellation);
+    assert_eq!(pruned.unwrap(), [8]);
+
+    let service = fake_service(vec![found()]);
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            service.fetch_pull_request_range(Path::new("/repo"), &fetch(7), &cancellation)
+        });
+        // It has asked Git where the repository is, and nothing after.
+        while service.executor.commands.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        cancellation.cancel();
+        assert!(matches!(
+            waiting.join().unwrap(),
+            Err(RepositoryError::Process(failure))
+                if failure.kind == ProcessFailureKind::Cancelled && !failure.started
+        ));
+    });
+}
+
 #[test]
 fn a_push_that_never_started_is_not_pushed() {
     let service = fake_service(vec![
