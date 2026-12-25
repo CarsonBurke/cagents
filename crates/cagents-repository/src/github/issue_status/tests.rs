@@ -623,3 +623,27 @@ fn a_list_that_cannot_be_asked_about_is_refused() {
         assert!(distinct(&numbers).is_err());
     }
 }
+
+#[test]
+fn non_plain_repository_components_are_rejected_before_asking_github() {
+    let shared = Shared::new("issue-status-invalid-repo");
+    for (owner, name) in [
+        ("owner", "repo?foo=bar"),
+        ("owner", "repo#frag"),
+        ("owner", "repo%2f.."),
+        ("owner", "repo name"),
+    ] {
+        let repo = GitHubRepoKey::new("github.com", None, owner, name).unwrap();
+        let read = read_with(
+            shared.root.path(),
+            shared.scope,
+            &repo,
+            &[1],
+            &CancellationToken::new(),
+            || NOW,
+            |_, _| panic!("must not query GitHub for {owner}/{name}"),
+            || Ok(()),
+        );
+        assert!(read.is_err(), "{owner}/{name}");
+    }
+}

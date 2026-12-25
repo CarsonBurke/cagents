@@ -366,7 +366,9 @@ fn read_with(
     ask: impl Fn(&[u64], Arc<File>) -> Result<Vec<Result<Answer, String>>, GitHubError>,
     same_account: impl Fn() -> Result<(), String>,
 ) -> Result<Report, String> {
-    repository.validate().map_err(|error| error.to_string())?;
+    repository
+        .validate_plain()
+        .map_err(|error| error.to_string())?;
     let numbers = distinct(numbers)?;
     pr_status::private_directory(root).map_err(|error| error.to_string())?;
     let host = repository.authority();
