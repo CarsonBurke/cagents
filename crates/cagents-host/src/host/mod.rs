@@ -39,6 +39,7 @@ mod fixture_test;
 mod lifecycle;
 mod lock;
 mod model;
+pub mod next_version;
 mod notifications;
 mod phone_access;
 mod private_store;

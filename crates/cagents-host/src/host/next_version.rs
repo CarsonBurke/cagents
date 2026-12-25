@@ -3,7 +3,7 @@
 //!
 //! Looking, fetching and trying out happen in a process of their own, which
 //! lets everything else on the computer go first and can be ended at any
-//! moment. What it achieved is on disk, see [`cagents_install`].
+//! moment. What it achieved is on disk, see [`crate::install`].
 
 use std::{
     io::{self, BufRead as _, BufReader, Read as _},
@@ -17,13 +17,15 @@ use std::{
     time::Duration,
 };
 
-use cagents_install::Install;
-use cagents_os::process::clock::{SleepWatch, since_boot};
 use cagents_stage::{Event, Feed, Looked, Schedule, Stager};
 
 use super::{
     service::{self, Next},
     wake::Wake,
+};
+use crate::{
+    install::{self, Install},
+    process::clock::{SleepWatch, since_boot},
 };
 
 /// The argument that makes `cagentsd` look once and end.
@@ -60,6 +62,12 @@ pub fn prepare(from: Option<&Path>, base_only: bool) -> ExitCode {
 
 fn prepare_from(from: Option<&Path>, base_only: bool) -> Result<Event, String> {
     let (install, running) = Install::of_running().map_err(|error| error.to_string())?;
+    // The next one has to work together with the version that is selected,
+    // and that is this one once it has proven itself.
+    if install.current().map_err(|error| error.to_string())?.name() != running.name() {
+        cagents_stage::say(&mut io::stdout(), &Event::Busy);
+        return Ok(Event::Busy);
+    }
     let source = crate::update::source()?;
     let base = match from {
         Some(folder) => {
@@ -152,7 +160,7 @@ impl Drop for Keeper {
 pub(super) fn start() -> io::Result<Option<Keeper>> {
     let program = match Install::of_running() {
         Ok((_, running)) => running.program("cagentsd"),
-        Err(cagents_install::Error::NotInstalled) => return Ok(None),
+        Err(install::Error::NotInstalled) => return Ok(None),
         Err(error) => return Err(io::Error::other(error)),
     };
     keep(program, enabled).map(Some)
