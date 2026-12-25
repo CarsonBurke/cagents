@@ -204,7 +204,7 @@ pub fn finish(path: &Path) -> io::Result<Option<PathBuf>> {
 /// Leaves everything committed to the database at `path` in its main file,
 /// which is all that is moved.
 fn fold_log(path: &Path) -> io::Result<()> {
-    let fold = || {
+    let fold = || -> rusqlite::Result<i64> {
         let db = Connection::open_with_flags(
             sqlite_path(path),
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -212,11 +212,9 @@ fn fold_log(path: &Path) -> io::Result<()> {
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         db.pragma_update(None, "synchronous", "FULL")?;
-        let busy = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-            row.get::<_, i64>(0)
-        })?;
+        let busy = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
         db.close().map_err(|(_, error)| error)?;
-        rusqlite::Result::Ok(busy)
+        Ok(busy)
     };
     let busy = fold().map_err(io::Error::other)?;
     if busy != 0 || fs::metadata(beside(path, "-wal")).is_ok_and(|log| log.len() > 0) {
