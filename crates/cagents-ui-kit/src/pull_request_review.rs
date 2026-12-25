@@ -541,11 +541,13 @@ impl Effect {
         matches!(self, Self::OpenFile { .. })
     }
 
-    /// Whether it scrolls the file on screen to a discussion.
+    /// Whether it scrolls the file on screen, to a discussion or a line.
     fn scrolls(&self) -> bool {
         matches!(
             self,
-            Self::RevealFileDiscussion | Self::RevealLineDiscussion { .. }
+            Self::RevealFileDiscussion
+                | Self::RevealLineDiscussion { .. }
+                | Self::RevealLine { .. }
         )
     }
 }
