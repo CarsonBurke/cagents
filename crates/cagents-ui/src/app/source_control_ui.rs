@@ -904,7 +904,9 @@ impl Cagents {
             self.refresh_ui.device_source_poll.finished(found);
         }
         if dirty_during_read {
-            self.refresh_ui.source_reload.owe(Instant::now(), false);
+            self.refresh_ui
+                .source_reload
+                .owe_others(Instant::now(), false);
         }
         let history = self.load_pending_history();
         ControlFlow::Continue(Task::batch([panes, amended, history]))
@@ -933,7 +935,9 @@ impl Cagents {
             Err(error) => entry.model.read_failed(error),
         }
         if dirty_during_read {
-            self.refresh_ui.source_reload.owe(Instant::now(), false);
+            self.refresh_ui
+                .source_reload
+                .owe_others(Instant::now(), false);
         }
         Task::none()
     }

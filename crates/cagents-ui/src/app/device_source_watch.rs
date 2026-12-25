@@ -200,8 +200,11 @@ impl Cagents {
             .as_ref()
             .and_then(|source| source.folder_listing())
             .is_some_and(|listing| !listing.query.is_empty());
-        if !searched || !self.inspector_sources.entries.is_empty() {
-            self.refresh_ui.source_reload.owe(Instant::now(), false);
+        let reload = &mut self.refresh_ui.source_reload;
+        if !searched {
+            reload.owe(Instant::now(), false);
+        } else if !self.inspector_sources.entries.is_empty() {
+            reload.owe_others(Instant::now(), false);
         }
     }
 }

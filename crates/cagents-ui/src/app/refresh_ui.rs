@@ -42,6 +42,9 @@ const UNTRACKED_BACKOFF_MEMORY: Duration = Duration::from_secs(30);
 #[derive(Debug, Default)]
 pub(super) struct SourceReload {
     due: Option<Instant>,
+    /// The bound worktree is owed the read, not only the other worktrees
+    /// and panes on screen.
+    bound: bool,
     /// A change since the last read began touched what the index or `HEAD`
     /// describes, not only untracked paths.
     tracked: bool,
@@ -54,10 +57,18 @@ pub(super) struct SourceReload {
 }
 
 impl SourceReload {
-    /// The watcher saw a change. The first change of a burst sets the
-    /// deadline and the rest join it, so a stream of writes still reads at
-    /// most once per [`SOURCE_RELOAD_DELAY`] plus the read itself.
+    /// The watcher saw the bound worktree change. The first change of a
+    /// burst sets the deadline and the rest join it, so a stream of writes
+    /// still reads at most once per [`SOURCE_RELOAD_DELAY`] plus the read
+    /// itself.
     pub(super) fn owe(&mut self, now: Instant, untracked_only: bool) {
+        self.owe_others(now, untracked_only);
+        self.bound = true;
+    }
+
+    /// As [`Self::owe`], for what else is on screen: the bound worktree is
+    /// not read along.
+    pub(super) fn owe_others(&mut self, now: Instant, untracked_only: bool) {
         if self
             .quiet_at
             .is_some_and(|at| now.saturating_duration_since(at) >= UNTRACKED_BACKOFF_MEMORY)
@@ -79,17 +90,23 @@ impl SourceReload {
         self.due
     }
 
+    pub(super) fn owes_bound(&self) -> bool {
+        self.bound
+    }
+
     /// Owes a read at `at` with no change seen, unless one is owed already:
     /// how a device's checkout is kept current until the device reports its
     /// changes.
     pub(super) fn poll(&mut self, at: Instant) {
         self.due.get_or_insert(at);
+        self.bound = true;
     }
 
     /// Owes a read at `at` in place of any owed sooner, so each change to a
     /// device folder's filter waits out the typing that follows it.
     pub(super) fn settle(&mut self, at: Instant) {
         self.due = Some(at);
+        self.bound = true;
     }
 
     /// Brings a previously scheduled poll forward without starting an
@@ -103,8 +120,7 @@ impl SourceReload {
     /// A read began, after every change reported so far.
     pub(super) fn read_started(&mut self) {
         self.reading_untracked = self.due.is_some() && !self.tracked;
-        self.due = None;
-        self.tracked = false;
+        self.forget();
     }
 
     /// A read finished, and `changed` says whether it found anything the
@@ -126,6 +142,7 @@ impl SourceReload {
     /// The owed read is moot: the panel is hidden or a mutation will read.
     pub(super) fn forget(&mut self) {
         self.due = None;
+        self.bound = false;
         self.tracked = false;
     }
 }
@@ -791,14 +808,14 @@ impl Cagents {
             return Task::batch([panes, secondary]);
         }
         let shown = self.source_control_on_screen();
-        // What this read was owed for may be the bound worktree's changes.
-        self.refresh_ui.source_missed |= !shown;
+        let owed = self.refresh_ui.source_reload.owes_bound();
+        self.refresh_ui.source_missed |= owed && !shown;
         let key = self
             .sidebar_model
             .source_control
             .as_ref()
             // A mutation reads the worktree again when it finishes.
-            .filter(|source| shown && !source.busy())
+            .filter(|source| owed && shown && !source.busy())
             .map(|source| source.key.clone());
         let primary = match key {
             // A background read: the rows stay as they are, without the
@@ -806,7 +823,7 @@ impl Cagents {
             // stream of agent writes would otherwise keep on.
             Some(key) => self.source_control_snapshot_task(key),
             None => {
-                self.refresh_ui.source_reload.forget();
+                self.refresh_ui.source_reload.read_started();
                 if !shown {
                     // The other worktrees' reads are all there is to catch
                     // up with what the device watches.
@@ -817,7 +834,12 @@ impl Cagents {
                 if let Some(source) = self.sidebar_model.source_control.as_mut() {
                     source.set_reloading(false);
                 }
-                Task::none()
+                // No read of it ends to owe its next poll.
+                if remote && shown {
+                    self.schedule_device_source_read()
+                } else {
+                    Task::none()
+                }
             }
         };
         Task::batch([panes, primary, secondary])
@@ -1280,9 +1302,14 @@ impl Cagents {
             })
             .map(|(&card, _)| card)
             .collect();
-        if pane || source {
-            self.refresh_ui.source_missed &= !source;
+        if source {
+            self.refresh_ui.source_missed = false;
             self.refresh_ui.source_reload.owe(Instant::now(), false);
+        }
+        if pane {
+            self.refresh_ui
+                .source_reload
+                .owe_others(Instant::now(), false);
         }
         let shown = std::mem::replace(&mut self.refresh_ui.shown_diffs, diffs);
         (self.refresh_ui.shown_diffs.iter())
@@ -1990,6 +2017,28 @@ mod tests {
                 .is_some_and(|due| due >= finished + SOURCE_RELOAD_DELAY)
         );
         assert_ne!(app.refresh_subscription().units(), 0);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        drop(app.update_refresh(Action::SourceReload(due)));
+        assert!(app.refresh_ui.source_cancel.is_some());
+        finish_read(&mut app, SourceControlRead::Unchanged { digest: None });
+
+        // Another worktree on screen is read without the panel's.
+        let other = ActiveWorktreeKey {
+            worktree_id: WorktreeId::new(),
+            canonical_path: "/repo/elsewhere".into(),
+            ..key.clone()
+        };
+        let mut model = SourceControlModel::loading(other.clone());
+        model.data_state = sidebar::SidebarDataState::Ready;
+        app.inspector_sources.store_demoted(other.clone(), model);
+        assert!(!app.inspector_sources.entries[&other].dirty);
+        app.apply_git_changes([(other.project_id, change(other.worktree_id))]);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        drop(app.update_refresh(Action::SourceReload(due)));
+        assert!(app.inspector_sources.entries[&other].cancel.is_some());
+        assert!(app.refresh_ui.source_cancel.is_none());
+        assert!(!app.refresh_ui.source_missed);
+        assert_eq!(app.refresh_ui.source_reload.due(), None);
     }
 
     #[test]

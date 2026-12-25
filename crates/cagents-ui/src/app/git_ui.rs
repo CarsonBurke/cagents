@@ -1111,13 +1111,15 @@ impl Cagents {
             {
                 self.refresh_ui
                     .source_reload
-                    .owe(Instant::now(), untracked_only);
+                    .owe_others(Instant::now(), untracked_only);
             }
             if self.mark_changed_panes(|key| {
                 key.project_id == project
                     && refresh_ui::checkout_change(&change, key.worktree_id) == Some(false)
             }) {
-                self.refresh_ui.source_reload.owe(Instant::now(), false);
+                self.refresh_ui
+                    .source_reload
+                    .owe_others(Instant::now(), false);
             }
             self.refresh_ui.git.changed(project, change);
         }
