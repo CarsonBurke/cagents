@@ -619,6 +619,11 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
             reported,
             "{device}: {value}"
         );
+        assert!(
+            output.stderr.is_empty(),
+            "{device}: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
     // The report listener may have gone away. Its address still names the
     // instance that served this terminal, but an explicit runtime wins.
@@ -1359,4 +1364,42 @@ fn no_start_daemon_start_still_requires_a_protocol_handshake() {
     let error: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(error["error"]["kind"], "connection", "{error}");
     assert!(!fixture.root.path().join("spawned").exists());
+}
+
+#[test]
+fn json_flag_after_double_dash_stays_human_and_diagnostics_accepts_local_device() {
+    if !user_fixture::enter() {
+        return;
+    }
+    let fixture = Fixture::new();
+
+    // `--json` after `--` is positional text, not a JSON output flag.
+    let mut human_usage_error = fixture.command(&["send", "--bogus-flag", "id", "--", "--json"]);
+    human_usage_error.arguments.remove(0); // Fixture defaults to --json.
+    let output = fixture.run(human_usage_error);
+    assert_eq!(output.exit_code, Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with("cagents: "), "{stderr}");
+    assert!(serde_json::from_str::<Value>(&stderr).is_err(), "{stderr}");
+
+    // `--json` before `--` still formats usage errors as JSON.
+    let output = fixture.run(fixture.command(&["send", "--bogus-flag", "id", "--", "hello"]));
+    assert_eq!(output.exit_code, Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "usage", "{error}");
+
+    // `diagnostics` accepts `--device local` and refuses remote devices.
+    let output = fixture.run(fixture.command(&["--device", "local", "diagnostics"]));
+    assert!(output.success, "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["command"], "diagnostics", "{value}");
+
+    let output = fixture.run(fixture.command(&["--device", "other", "diagnostics"]));
+    assert_eq!(output.exit_code, Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "diagnostics_local_only", "{error}");
 }
