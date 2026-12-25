@@ -194,8 +194,8 @@ impl ClaudeOrdering {
         }
         if let Some(fence) = self.fence {
             // A previous result can arrive on any poll after the census
-            // reported a start. Returning to Idle without ordered root
-            // input is still no evidence of which turn completed.
+            // reported a start. Returning to Idle without the record that
+            // began the turn is still no evidence of which turn completed.
             let exact_transcript =
                 edges.claude_transcript.is_some() && edges.claude_transcript == self.transcript;
             let ordered = if edges.claude_input {
@@ -834,6 +834,80 @@ mod tests {
             observation.attention.unwrap().key,
             "claude:legacy-human-result"
         );
+    }
+
+    #[test]
+    fn claude_terminal_announces_each_turn_it_starts_by_itself_once() {
+        use std::io::Write;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let process = process(&root, root.join("unused-census"));
+        let id = "00000000-0000-4000-8000-000000000003";
+        let path = claude_fixture_transcript(&root, id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut transcript = std::fs::File::create(path).unwrap();
+
+        let observer = Observer::new();
+        let entry = cached_account(&observer, &process, ActivityState::Idle, "Fixture");
+        let observe = |state| observe_cached_claude(&observer, &entry, &process, id, state);
+        let mut append = |frame: serde_json::Value| writeln!(transcript, "{frame}").unwrap();
+        let result = |id: &str| {
+            serde_json::json!({
+                "type": "assistant", "uuid": id, "message": {"stop_reason": "end_turn"}
+            })
+        };
+
+        assert!(observe(ActivityState::Idle).attention.is_none());
+        for (name, fields) in [
+            (
+                "wakeup",
+                serde_json::json!({
+                    "isMeta": true, "turnOrigin": "scheduled", "wakeupSource": "loop_wakeup",
+                    "timestamp": "2026-12-09T04:39:00.910Z", "sessionId": id
+                }),
+            ),
+            (
+                "background-task",
+                serde_json::json!({
+                    "turnOrigin": "task_notification", "origin": {"kind": "task-notification"}
+                }),
+            ),
+            (
+                "agent-message",
+                serde_json::json!({"isMeta": true, "origin": {"kind": "peer"}}),
+            ),
+        ] {
+            let mut start = serde_json::json!({
+                "type": "user", "uuid": name, "message": {"role": "user", "content": "Go on"}
+            });
+            start
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+
+            // The previous turn's late result stays silent.
+            append(result("late"));
+            append(start);
+            let observation = observe(ActivityState::Working);
+            assert_eq!(
+                observation.clear_attention,
+                Some(AttentionClear::TurnStarted),
+                "{name}"
+            );
+            assert!(observation.attention.is_none(), "{name}");
+
+            let finished = format!("{name}-result");
+            append(result(&finished));
+            let observation = observe(ActivityState::Idle);
+            assert_eq!(observation.clear_attention, None, "{name}");
+            assert_eq!(
+                observation.attention.map(|notice| notice.key),
+                Some(format!("claude:{finished}")),
+                "{name}"
+            );
+            assert!(observe(ActivityState::Idle).attention.is_none(), "{name}");
+        }
     }
 
     #[test]

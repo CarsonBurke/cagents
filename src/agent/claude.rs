@@ -517,27 +517,46 @@ pub fn stop_record(message: &serde_json::Value) -> bool {
 }
 
 #[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) fn root_input(value: &serde_json::Value) -> bool {
-    let origin = value.get("origin").filter(|origin| !origin.is_null());
-    if value["message"]["role"] != "user"
-        || stop_record(&value["message"])
-        || value["uuid"].as_str().is_none_or(str::is_empty)
-        || !value["parent_tool_use_id"].is_null()
-        || !value["sourceToolUseID"].is_null()
-        || value["teamName"]
-            .as_str()
-            .is_some_and(|name| !name.is_empty())
-        || origin.is_some_and(|origin| origin["kind"] != "human")
-        || [
-            "isMeta",
+/// Whether a user record is a message in the main conversation, whoever sent
+/// it, rather than a tool's, a subagent's, a replay or a summary.
+fn root_message(value: &serde_json::Value) -> bool {
+    value["message"]["role"] == "user"
+        && !stop_record(&value["message"])
+        && value["uuid"].as_str().is_some_and(|id| !id.is_empty())
+        && value["parent_tool_use_id"].is_null()
+        && value["sourceToolUseID"].is_null()
+        && value["teamName"].as_str().is_none_or(str::is_empty)
+        && ![
             "isSidechain",
-            "isSynthetic",
             "isReplay",
             "isCompactSummary",
             "isVisibleInTranscriptOnly",
         ]
         .iter()
         .any(|key| value[*key] == true)
+}
+
+#[cfg(feature = "host")]
+/// Whether a user record says it began a turn, whoever wrote it. Claude Code
+/// begins turns itself for a wakeup, a scheduled run, a background task that
+/// ended or another agent's message. The record that begins the turn names
+/// what did in `turnOrigin`, or only its sender in `origin`.
+pub(crate) fn begins_turn(value: &serde_json::Value) -> bool {
+    root_message(value)
+        && (value["turnOrigin"].is_string()
+            || matches!(
+                value["origin"]["kind"].as_str(),
+                Some("task-notification" | "peer")
+            ))
+}
+
+#[cfg(any(feature = "ui", feature = "host"))]
+pub(crate) fn root_input(value: &serde_json::Value) -> bool {
+    let origin = value.get("origin").filter(|origin| !origin.is_null());
+    if !root_message(value)
+        || value["isMeta"] == true
+        || value["isSynthetic"] == true
+        || origin.is_some_and(|origin| origin["kind"] != "human")
     {
         return false;
     }

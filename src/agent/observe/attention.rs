@@ -26,8 +26,10 @@ pub(super) struct Edges {
     pub started: bool,
     pub claude_transcript: Option<(u64, u64)>,
     pub claude_baseline: bool,
+    /// Whether this read holds a record that begins a Claude turn: what the
+    /// person sent, or what Claude Code started a turn with by itself.
     pub claude_input: bool,
-    /// Whether this read's completion follows its latest root Claude input.
+    /// Whether this read's completion follows its latest such record.
     /// The live census still decides whether a turn started.
     pub claude_ordered_notice: bool,
     pub last_scheduled_at: Option<u64>,
@@ -184,7 +186,9 @@ impl Tails {
                 if complete {
                     if !cursor.skipping {
                         match boundary(&cursor.partial, format, claude_session) {
-                            Some(Boundary::ClaudeScheduled(at)) => {
+                            Some(Boundary::ClaudeInput {
+                                scheduled_at: Some(at),
+                            }) if cursor.baseline_partial => {
                                 cursor.last_scheduled_at = Some(at);
                             }
                             _ if cursor.baseline_partial => {}
@@ -194,7 +198,9 @@ impl Tails {
                                 // not come back after the next turn cleared it.
                                 edges.notice = None;
                             }
-                            Some(Boundary::ClaudeInput) => {
+                            Some(Boundary::ClaudeInput { scheduled_at }) => {
+                                cursor.last_scheduled_at =
+                                    scheduled_at.or(cursor.last_scheduled_at);
                                 edges.claude_input = true;
                                 edges.claude_ordered_notice = false;
                             }
@@ -239,8 +245,7 @@ fn main_codex_rollout(file: &File) -> io::Result<Option<bool>> {
 
 enum Boundary {
     Started,
-    ClaudeInput,
-    ClaudeScheduled(u64),
+    ClaudeInput { scheduled_at: Option<u64> },
     Outcome(Kind, Option<String>),
 }
 
@@ -273,11 +278,10 @@ fn boundary(line: &[u8], format: Format, claude_session: Option<&str>) -> Option
             Some(Boundary::Outcome(kind, None))
         }
         Format::Claude if value["type"] == "user" => {
-            if let Some(at) = claude_session.and_then(|session| scheduled_run(&value, session)) {
-                Some(Boundary::ClaudeScheduled(at))
-            } else {
-                crate::agent::claude::root_input(&value).then_some(Boundary::ClaudeInput)
-            }
+            use crate::agent::claude::{begins_turn, root_input};
+            let scheduled_at = claude_session.and_then(|session| scheduled_run(&value, session));
+            (scheduled_at.is_some() || root_input(&value) || begins_turn(&value))
+                .then_some(Boundary::ClaudeInput { scheduled_at })
         }
         Format::Claude if value["type"] == "assistant" && value["isSidechain"] != true => {
             let kind = match value["message"]["stop_reason"].as_str()? {
@@ -395,7 +399,7 @@ mod tests {
         assert!(!resumed.claude_input);
         let update = tails.read_claude(&file, (1, 1), false, session).unwrap();
         assert!(update.is_none());
-        assert!(!update.claude_input);
+        assert!(update.claude_input);
         assert_eq!(update.last_scheduled_at, Some(1_796_791_140_910));
 
         write!(
