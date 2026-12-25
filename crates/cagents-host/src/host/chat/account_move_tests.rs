@@ -530,6 +530,7 @@ fn a_switch_out_of_time_answers_and_still_owes_the_permission_mode() {
             withdrawn: &|| false,
             chosen: false,
             keeps_settings: true,
+            carried_queue: None,
         }),
         Default::default(),
     )
@@ -649,6 +650,7 @@ fn a_switch_taken_back_before_it_starts_reserves_nothing() {
             withdrawn: &|| true,
             chosen: false,
             keeps_settings: true,
+            carried_queue: None,
         }),
         Default::default(),
     )
@@ -1302,6 +1304,7 @@ fn a_move_withdrawn_before_the_close_changes_nothing() {
             withdrawn: &|| withdrawn.get(),
             chosen: false,
             keeps_settings: true,
+            carried_queue: None,
         }),
         Default::default(),
     )

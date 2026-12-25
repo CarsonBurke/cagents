@@ -26,12 +26,14 @@ mod account_recovery;
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use account_recovery::BEFORE_RETAINED_UPGRADE_CONFIRMATION;
 use account_recovery::*;
-pub(in crate::host) use account_recovery::{
-    AutomaticSwitch, DirectResume, can_resume_parked_direct, can_resume_stopped_login,
-    may_be_named, recover_account, reopened_unnamed_login, resume_direct,
-};
 #[cfg(test)]
-pub(in crate::host) use account_recovery::{REACHED, Reached};
+pub(in crate::host) use account_recovery::{
+    AFTER_CARRIED_QUEUE_ARCHIVED, BEFORE_CARRIED_QUEUE_READ, REACHED, Reached,
+};
+pub(in crate::host) use account_recovery::{
+    AutomaticSwitch, CarriedLimitQueue, DirectResume, can_resume_parked_direct,
+    can_resume_stopped_login, may_be_named, recover_account, reopened_unnamed_login, resume_direct,
+};
 mod lost_execution;
 use lost_execution::*;
 pub(in crate::host) use lost_execution::{
@@ -1237,9 +1239,13 @@ fn changed_for_instance(
     // A phone goes on showing a conversation whose idle provider was let go,
     // which its next message resumes.
     let mobile_ended = released && !record.returning_terminal() && !handle.provider_parked();
-    let queue_ended =
-        (completed && !record.returning_terminal() && !record.handle().is_read_only_history())
-            .then(|| record.current_session());
+    let archive = host.exited_queue_archive();
+    let queue_ended = (completed
+        && !record.returning_terminal()
+        && !record.handle().is_read_only_history()
+        && !archive.returned(record.execution_instance())
+        && !archive.is_held_for_move(record.execution_instance()))
+    .then(|| record.current_session());
     if let Update::Observed { generation } = &update {
         let mut stream = record.stream();
         // This update uses each hidden subscriber's own observation epoch.
@@ -1485,15 +1491,55 @@ fn announce_exited_queues_after_attach(
             },
         });
     };
-    if check_prior
-        && let Some(execution) = host
-            .exited_queue_archive()
-            .prior_execution(requested, attached, resident)
-    {
+    let archive = host.exited_queue_archive();
+    if check_prior && let Some(execution) = archive.prior_execution(requested, attached, resident) {
         announce(execution, false);
     }
-    if announce_current {
+    if announce_current && !archive.returned(resident) && !archive.is_held_for_move(resident) {
         announce(resident, true);
+    }
+}
+
+/// Announces an archived exited-queue remainder to every live subscriber
+/// attached to `session.id`, setting `current` according to whether the
+/// stream's execution instance is `execution`.
+pub(in crate::host) fn announce_archived_queue(
+    host: &SharedHost,
+    session: &Session,
+    execution: uuid::Uuid,
+) {
+    if host.shutting_down() {
+        return;
+    }
+    let Some(stream) = host.chat_presentation().stream(session.id) else {
+        return;
+    };
+    let (source, current, subscribers) = {
+        let guard = stream.lock();
+        if guard.returning_terminal || guard.handle.is_read_only_history() {
+            return;
+        }
+        (
+            guard.current_session(),
+            guard.execution_instance == execution,
+            guard.subscribers.keys().copied().collect::<Vec<_>>(),
+        )
+    };
+    let proof = host.proof().clone();
+    let watchers = host.watchers();
+    for client in subscribers {
+        if let Some(delivery) = watchers.delivery(client) {
+            let _ = delivery.push(ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: None,
+                proof: proof.clone(),
+                message: ServerMessage::ChatQueueEnded {
+                    source: source.clone(),
+                    execution,
+                    current,
+                },
+            });
+        }
     }
 }
 

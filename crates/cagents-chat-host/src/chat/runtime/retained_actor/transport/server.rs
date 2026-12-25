@@ -426,6 +426,7 @@ impl Server {
         let stop_subagent = state.capabilities.stop_subagent;
         let interrupt_stops_background = state.capabilities.interrupt_stops_background;
         let queued_input = !state.queued_messages.is_empty();
+        let limit_held_queue = self.actor.limit_held_queue();
         let steers_courier = self.actor.courier_steerable() && self.actor.can_admit_work();
         let takes_courier_steers = self.actor.takes_courier_steers();
         let compact = state.capabilities.compact;
@@ -448,6 +449,7 @@ impl Server {
         let working = activity == ActivityState::Working;
         let ready = ready && close.ready;
         let idle = prompt_eligible && !completed && !close.closing;
+        let limit_held_queue = limit_held_queue && !completed && !close.closing;
         let steers_courier = steers_courier && !completed && !close.closing;
         let takes_courier_steers = takes_courier_steers && !completed && !close.closing;
         let owns_work = close.owns_work;
@@ -509,6 +511,7 @@ impl Server {
             provider_parked: self.actor.0.provider_parked.load(Ordering::Acquire),
             idle,
             queued_input,
+            limit_held_queue,
             steers_courier,
             takes_courier_steers,
             compact: Some(compact),
@@ -1115,6 +1118,11 @@ impl Server {
                         None,
                         None,
                     ),
+                    InputPayload::SendLimitHeldQueueNow => (
+                        super::super::super::ActorCommand::SendLimitHeldQueueNow,
+                        None,
+                        None,
+                    ),
                     InputPayload::Command {
                         run,
                         command,
@@ -1391,8 +1399,24 @@ impl Server {
                 Ok(Value::Null)
             }
             "close_if_idle" => {
-                let (generation,) = decode!((u64,));
-                value!(self.close_if_idle_for_resume(generation, IdleClose::Default)?)
+                let (generation, carry_limit_queue) =
+                    match request.args.as_array().map(Vec::as_slice) {
+                        Some([generation]) => (generation.as_u64(), false),
+                        Some([generation, Value::Object(options)]) => (
+                            generation.as_u64(),
+                            options
+                                .get("carry_limit_queue")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        ),
+                        _ => (None, false),
+                    };
+                let generation = generation.ok_or("Invalid close_if_idle arguments")?;
+                value!(self.close_if_idle_for_resume_with(
+                    generation,
+                    IdleClose::Default,
+                    carry_limit_queue,
+                )?)
             }
             "try_retire_idle_provider" => {
                 let (generation, spare, expires_at) = decode!((u64, bool, Duration));
@@ -1412,8 +1436,23 @@ impl Server {
             "close_if_idle_for_resume" | "try_close_if_idle" => {
                 // `[generation, spare]` decides what the provider leaves
                 // running, as `close` does. A daemon that sends only the
-                // generation keeps the original disposal policy.
-                let (generation, detached) = match request.args.as_array().map(Vec::as_slice) {
+                // generation keeps the original disposal policy. An optional
+                // trailing options object may carry `carry_limit_queue`.
+                let (args, carry_limit_queue) = match request.args.as_array().map(Vec::as_slice) {
+                    Some([rest @ .., Value::Object(options)])
+                        if request.method == "close_if_idle_for_resume" =>
+                    {
+                        (
+                            Some(rest),
+                            options
+                                .get("carry_limit_queue")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        )
+                    }
+                    other => (other, false),
+                };
+                let (generation, detached) = match args {
                     Some([generation]) => (generation.as_u64(), None),
                     #[cfg(target_os = "macos")]
                     Some([generation, Value::Bool(true), Value::String(scope)])
@@ -1443,7 +1482,11 @@ impl Server {
                     let mode = IdleClose::AccountSwitch(
                         detached.ok_or("Account switching requires a detached work decision")?,
                     );
-                    value!(self.close_if_idle_for_resume(generation, mode)?)
+                    value!(self.close_if_idle_for_resume_with(
+                        generation,
+                        mode,
+                        carry_limit_queue
+                    )?)
                 } else {
                     let mode = detached.map_or(IdleClose::Default, IdleClose::Capacity);
                     value!(self.try_close_if_idle(generation, mode)?)
@@ -1557,12 +1600,13 @@ impl Server {
         }
         Ok(())
     }
-    pub(super) fn close_if_idle_for_resume(
+    pub(super) fn close_if_idle_for_resume_with(
         &mut self,
         generation: u64,
         mode: IdleClose,
+        carry_limit_queue: bool,
     ) -> Result<Box<ClosePublication>, String> {
-        match self.try_close_if_idle(generation, mode)? {
+        match self.try_close_if_idle_with(generation, mode, carry_limit_queue)? {
             ConditionalClosePublication::Changed => Err(IDLE_CLOSE_CHANGED.into()),
             ConditionalClosePublication::Closed(publication) => Ok(publication),
         }
@@ -1572,6 +1616,15 @@ impl Server {
         &mut self,
         generation: u64,
         mode: IdleClose,
+    ) -> Result<ConditionalClosePublication, String> {
+        self.try_close_if_idle_with(generation, mode, false)
+    }
+
+    fn try_close_if_idle_with(
+        &mut self,
+        generation: u64,
+        mode: IdleClose,
+        carry_limit_queue: bool,
     ) -> Result<ConditionalClosePublication, String> {
         let detached = mode.detached_work();
         #[cfg(target_os = "macos")]
@@ -1587,17 +1640,22 @@ impl Server {
                 }
             }
             let closed = match mode {
-                IdleClose::Default => match self.actor.try_close_if_idle(generation)? {
-                    IdleCloseOutcome::Granted => true,
-                    IdleCloseOutcome::Changed => false,
-                    IdleCloseOutcome::Unready => return Err(IDLE_CLOSE_UNREADY.into()),
-                },
+                IdleClose::Default => {
+                    match self
+                        .actor
+                        .try_close_if_idle_with(generation, carry_limit_queue)?
+                    {
+                        IdleCloseOutcome::Granted => true,
+                        IdleCloseOutcome::Changed => false,
+                        IdleCloseOutcome::Unready => return Err(IDLE_CLOSE_UNREADY.into()),
+                    }
+                }
                 IdleClose::Capacity(detached) => {
                     self.actor.try_stop_if_idle(generation, detached)?
                 }
                 IdleClose::AccountSwitch(detached) => match self
                     .actor
-                    .try_close_if_idle_for_resume(generation, detached)?
+                    .try_close_if_idle_for_resume_with(generation, detached, carry_limit_queue)?
                 {
                     IdleCloseOutcome::Granted => true,
                     IdleCloseOutcome::Changed => false,

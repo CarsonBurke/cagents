@@ -334,6 +334,7 @@ impl LocalHandle {
         let agent_addresses = AgentAddresses::default();
         let prompt_cache = PromptCache::default();
         let compaction_pending = Arc::new(AtomicBool::new(false));
+        let limit_held_queue = Arc::new(AtomicBool::new(false));
         let courier_steering = Arc::new(CourierSteering::default());
         let compaction_receipts = Arc::new(Mutex::new(CompactionReceipts::default()));
         let preserve_native = Arc::new(AtomicBool::new(false));
@@ -380,6 +381,7 @@ impl LocalHandle {
             agent_addresses: agent_addresses.clone(),
             prompt_cache: prompt_cache.clone(),
             compaction_pending: compaction_pending.clone(),
+            limit_held_queue: limit_held_queue.clone(),
             courier_steering: courier_steering.clone(),
             courier_names: Arc::default(),
             compaction_receipts: compaction_receipts.clone(),
@@ -466,6 +468,8 @@ impl LocalHandle {
                     agent_addresses,
                     prompt_cache,
                     compaction_pending,
+                    limit_held_queue,
+                    carried_limit_queue: false,
                     courier_steering,
                     compaction_receipts,
                     tracked_compaction: None,
@@ -1154,6 +1158,10 @@ impl LocalHandle {
         self.submit_actor_command(ActorCommand::IdleCompact(request))
     }
 
+    pub(crate) fn send_limit_held_queue_now(&self) -> Result<(), Rejection> {
+        self.submit_actor_command(ActorCommand::SendLimitHeldQueueNow)
+    }
+
     pub(crate) fn compaction_outcome(
         &self,
         request: uuid::Uuid,
@@ -1427,12 +1435,22 @@ impl LocalHandle {
         generation: u64,
         mode: IdleClose,
     ) -> Result<IdleCloseOutcome, String> {
+        self.claim_idle_close_with(generation, mode, false)
+    }
+
+    pub(super) fn claim_idle_close_with(
+        &self,
+        generation: u64,
+        mode: IdleClose,
+        carry_limit_queue: bool,
+    ) -> Result<IdleCloseOutcome, String> {
         let (reply, response) = crossbeam_channel::bounded(1);
         let acknowledgement = Arc::new(Mutex::new(()));
         let deadline = Instant::now() + OWNERSHIP_ACKNOWLEDGEMENT;
         self.enqueue_ownership_request(CommandRequest::CloseIfIdle(IdleCloseRequest {
             generation,
             mode,
+            carry_limit_queue,
             reply,
             deadline,
             acknowledgement: acknowledgement.clone(),
@@ -1459,7 +1477,16 @@ impl LocalHandle {
     /// owner. Busy refusals, permission requests and uncertain acknowledgement
     /// remain errors.
     pub(crate) fn try_close_if_idle(&self, generation: u64) -> Result<IdleCloseOutcome, String> {
-        let outcome = self.claim_idle_close(generation, IdleClose::Default)?;
+        self.try_close_if_idle_with(generation, false)
+    }
+
+    pub(crate) fn try_close_if_idle_with(
+        &self,
+        generation: u64,
+        carry_limit_queue: bool,
+    ) -> Result<IdleCloseOutcome, String> {
+        let outcome =
+            self.claim_idle_close_with(generation, IdleClose::Default, carry_limit_queue)?;
         if outcome == IdleCloseOutcome::Granted {
             self.close()?;
         }
@@ -1527,7 +1554,20 @@ impl LocalHandle {
         generation: u64,
         detached: DetachedWork,
     ) -> Result<IdleCloseOutcome, String> {
-        let outcome = self.claim_idle_close(generation, IdleClose::AccountSwitch(detached))?;
+        self.try_close_if_idle_for_resume_with(generation, detached, false)
+    }
+
+    pub(crate) fn try_close_if_idle_for_resume_with(
+        &self,
+        generation: u64,
+        detached: DetachedWork,
+        carry_limit_queue: bool,
+    ) -> Result<IdleCloseOutcome, String> {
+        let outcome = self.claim_idle_close_with(
+            generation,
+            IdleClose::AccountSwitch(detached),
+            carry_limit_queue,
+        )?;
         if outcome == IdleCloseOutcome::Granted {
             self.close()?;
         }
@@ -2472,6 +2512,30 @@ impl LocalHandle {
             .clone()
     }
 
+    pub(super) fn read_carried_limit_queue(
+        &self,
+    ) -> Result<Vec<super::super::QueuedMessage>, String> {
+        let messages = self
+            .exited_recovery_queue()
+            .ok_or_else(|| "The closed provider did not preserve its held queue".to_owned())?
+            .to_vec();
+        if messages.is_empty() {
+            return Err("The closed provider preserved an empty held queue".into());
+        }
+        if !messages.iter().all(|message| message.editable) {
+            return Err("The closed provider preserved only a shortened queue preview".into());
+        }
+        Ok(messages)
+    }
+
+    pub(super) fn clear_exited_recovery_queue(&self) {
+        *self
+            .0
+            .exited_recovery_queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
     pub(super) fn stopped_mode_settled(&self) -> bool {
         // Read last, and here rather than as the actor ends: a mode can be
         // refused until the chat is started again.
@@ -2668,6 +2732,19 @@ impl LocalHandle {
     pub(crate) fn takes_courier(&self) -> bool {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         accepts_courier(&state) && self.can_admit_work()
+    }
+    /// Whether the adapter currently holds locally buffered user messages
+    /// solely because of a usage limit.
+    pub(crate) fn limit_held_queue(&self) -> bool {
+        self.0.limit_held_queue.load(Ordering::Acquire)
+    }
+    /// [`Self::takes_courier`], or the conversation is idle and ready with a
+    /// queue held solely for a usage limit so a limit move may carry it on.
+    pub(crate) fn takes_courier_for_limit_move(&self) -> bool {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        accepts_prompt(&state)
+            && self.can_admit_work()
+            && (state.queued_messages.is_empty() || self.limit_held_queue())
     }
     /// See [`Handle::courier_entry`](handle::Handle::courier_entry).
     pub(crate) fn courier_entry(&self) -> Option<CourierEntry> {

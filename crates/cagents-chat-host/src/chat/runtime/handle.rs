@@ -720,6 +720,16 @@ impl Handle {
         }
     }
 
+    /// Dispatches [`Command::SendQueuedNow`] only if the actor still holds its
+    /// queue solely for a usage limit, failing with [`Rejection::Refused`] if a
+    /// concurrent reader Stop upgraded the hold before dispatch.
+    pub fn send_limit_held_queue_now(&self) -> Result<(), Rejection> {
+        match &self.0 {
+            Owner::Local(local) => local.send_limit_held_queue_now(),
+            Owner::Remote(remote) => remote.send_limit_held_queue_now(),
+        }
+    }
+
     /// At the actor, recheck the same idle admission used for courier prompts.
     pub fn try_idle_compact(&self) -> Result<super::IdleCompaction, Rejection> {
         self.submit_idle_compact(None)
@@ -825,6 +835,22 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.try_close_if_idle_for_resume(generation, detached),
             Owner::Remote(remote) => remote.try_close_if_idle_for_resume(generation, detached),
+        }
+    }
+    /// As [`Self::try_close_if_idle_for_resume`], signaling that the caller is
+    /// taking custody of any usage-limit-held queue to carry onto a successor.
+    pub fn try_close_if_idle_for_resume_carrying_limit_queue(
+        &self,
+        generation: u64,
+        detached: crate::daemon::owned_children::DetachedWork,
+    ) -> Result<IdleCloseOutcome, String> {
+        match &self.0 {
+            Owner::Local(local) => {
+                local.try_close_if_idle_for_resume_with(generation, detached, true)
+            }
+            Owner::Remote(remote) => {
+                remote.try_close_if_idle_for_resume_carrying_limit_queue(generation, detached)
+            }
         }
     }
     pub fn check_update_readiness(&self) -> Result<UpdateReadiness, String> {
@@ -1388,6 +1414,26 @@ impl Handle {
             Owner::Remote(remote) => remote.exited_recovery_queue(),
         }
     }
+    /// Strictly reads the recovery queue observed at verified exit without
+    /// deleting or mutating any files or in-memory state.
+    pub fn read_carried_limit_queue(&self) -> Result<Vec<chat::QueuedMessage>, String> {
+        match &self.0 {
+            Owner::Local(local) => local.read_carried_limit_queue(),
+            Owner::Remote(remote) => remote.read_exited_recovery_queue_strict(),
+        }
+    }
+    /// Clears the retired actor's recovery queue copy once custody has durably
+    /// moved into `exited_queue_archive`: clears the in-memory copy for local
+    /// actors and clears `.final-queue` / receipt metadata for retained actors.
+    pub fn clear_retired_recovery_queue(&self) -> Result<(), String> {
+        match &self.0 {
+            Owner::Local(local) => {
+                local.clear_exited_recovery_queue();
+                Ok(())
+            }
+            Owner::Remote(remote) => remote.clear_retired_recovery_queue(),
+        }
+    }
     pub fn failure(&self) -> Option<String> {
         match &self.0 {
             Owner::Local(local) => local.failure(),
@@ -1564,6 +1610,26 @@ impl Handle {
             Owner::Remote(remote) => {
                 let state = remote.state();
                 state.idle && !state.queued_input
+            }
+        }
+    }
+    /// Whether the provider currently holds locally buffered user messages
+    /// solely because of a usage limit.
+    pub fn limit_held_queue(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.limit_held_queue(),
+            Owner::Remote(remote) => remote.state().limit_held_queue,
+        }
+    }
+    /// Whether an account-limit move may proceed: either [`Self::takes_courier`]
+    /// holds, or the conversation is idle and ready with a queue held solely
+    /// for a usage limit.
+    pub fn takes_courier_for_limit_move(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.takes_courier_for_limit_move(),
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                state.idle && (!state.queued_input || state.limit_held_queue)
             }
         }
     }

@@ -569,6 +569,18 @@ impl Claude {
         let message = &frame["message"];
         let id = message["id"].as_str().unwrap_or(carrier);
         if let VisibleContent::Deliveries(delivered) = content {
+            if !history && child.is_none() && fresh_live_carrier && frame["isReplay"] != true {
+                if self.queued_turn_reserved {
+                    self.start_turn(step);
+                    self.status(true, WORKING, step);
+                    self.autonomous_turn = true;
+                } else if self.async_input
+                    && self.turn_prompt.is_some()
+                    && (!self.turn_prompt_received || self.turn_prompt_queued)
+                {
+                    self.autonomous_turn = true;
+                }
+            }
             if string(&frame["origin"], "kind") == "peer"
                 && let Some(source) = queued_peer_source(frame)
             {
@@ -1511,8 +1523,15 @@ impl Claude {
             }
             if frame["error"].as_str().is_some() {
                 for event in &mut step.events[event_start..] {
-                    if let Event::Item(item) = event {
-                        chat::failure::mark_provider_error(Provider::Claude, item);
+                    if let Event::Item(item) = event
+                        && chat::failure::mark_provider_error(Provider::Claude, item)
+                        && child.is_none()
+                        && !history
+                        && self.turn_error_items.len() < 64
+                        && let Some(body) =
+                            chat::failure::provider_error_text(Provider::Claude, item)
+                    {
+                        self.turn_error_items.push(body.to_owned());
                     }
                 }
             }
@@ -1524,6 +1543,28 @@ impl Claude {
                 let message = self.login.report(error, &content_text(&message["content"]));
                 if child.is_none() {
                     self.login.said(Some(&message));
+                    if !history
+                        && frame["isReplay"] != true
+                        && let Some(kind) = blocking_turn_failure(&message)
+                    {
+                        let hold_result = match kind {
+                            chat::failure::FailureKind::Authentication => {
+                                self.turn_sign_in_failed = true;
+                                self.hold_queue_for_sign_in(step)
+                            }
+                            chat::failure::FailureKind::AccountLimit
+                            | chat::failure::FailureKind::NoAllowance => {
+                                self.hold_queue_for_usage_limit(step)
+                            }
+                            _ => self.hold_queue_for_reader(step),
+                        };
+                        if let Err(hold_error) = hold_result {
+                            tracing::warn!(
+                                error = %hold_error,
+                                "could not cancel in-flight Claude queue on blocking assistant error"
+                            );
+                        }
+                    }
                 }
                 step.events.push(Event::Error {
                     message,

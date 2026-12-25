@@ -329,6 +329,10 @@ enum ActorCommand {
         written: Option<crossbeam_channel::Sender<()>>,
     },
     IdleCompact(Option<uuid::Uuid>),
+    /// Dispatches [`Command::SendQueuedNow`] only if the adapter still holds
+    /// its queue solely for a usage limit (`limit_held_queue()`), preventing a
+    /// race against a concurrent reader Stop upgrading the hold to `ForReader`.
+    SendLimitHeldQueueNow,
     /// See [`super::protocol::Adapter::goal_stayed_behind`].
     GoalStayedBehind(String),
     CheckUpdateReadiness(crossbeam_channel::Sender<UpdateReadiness>),
@@ -409,6 +413,10 @@ enum CommandRequest {
 struct IdleCloseRequest {
     generation: u64,
     mode: IdleClose,
+    /// True only when the caller is taking custody of a usage-limit-held queue
+    /// to carry onto a successor, so the actor clears `state.queued_messages`
+    /// while leaving `exited_recovery_queue` populated for handover.
+    carry_limit_queue: bool,
     reply: crossbeam_channel::Sender<Result<IdleCloseOutcome, Rejection>>,
     deadline: Instant,
     /// Serializes the caller's timeout with publication of the decision.
@@ -586,6 +594,8 @@ const COURIER_NOT_STEERABLE: &str = "The conversation's turn no longer takes a m
 /// it noted so gave it. [`Handle::already_taken`] says what.
 pub const ALREADY_TAKEN: &str = "The conversation already has part of this input";
 const COMPACT_UNSUPPORTED: &str = "This conversation does not support compaction";
+const LIMIT_HELD_QUEUE_GONE: &str =
+    "The conversation no longer has a usage-limit-held queue to send";
 const COMPACTION_PENDING: &str = "A compaction request is still waiting for the provider";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -976,6 +986,7 @@ struct Inner {
     prompt_cache: PromptCache,
     /// Also set while a stop is unconfirmed: either way no turn may start yet.
     compaction_pending: Arc<AtomicBool>,
+    limit_held_queue: Arc<AtomicBool>,
     courier_steering: Arc<CourierSteering>,
     courier_names: Arc<Mutex<LocalNames>>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
@@ -1361,6 +1372,11 @@ struct Actor {
     agent_addresses: AgentAddresses,
     prompt_cache: PromptCache,
     compaction_pending: Arc<AtomicBool>,
+    limit_held_queue: Arc<AtomicBool>,
+    /// Set when [`IdleClose::AccountSwitch`] closes a provider whose queue was
+    /// held solely for a usage limit, so its snapshot clears `queued_messages`
+    /// while `exited_recovery_queue` hands the exact messages to the move.
+    carried_limit_queue: bool,
     courier_steering: Arc<CourierSteering>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
     tracked_compaction: Option<uuid::Uuid>,

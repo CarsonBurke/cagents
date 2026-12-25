@@ -729,7 +729,11 @@ pub(super) fn prepare_resume(
         retirement
     };
     if let Some(queue) = queue {
-        *queue = if unconfirmed
+        *queue = if host.exited_queue_archive().has_receipt_for(&ended) {
+            // The durable exited-queue archive already owns the authoritative
+            // remainder for this conversation; attaching announces it once.
+            None
+        } else if unconfirmed
             && ended
                 .proof
                 .as_ref()
@@ -972,10 +976,16 @@ pub(super) fn archive_completed_queue(
     if archive.returned(execution) {
         return Ok(());
     }
+    if archive.is_held_for_move(execution) && archive.has_execution_receipt(execution) {
+        return Ok(());
+    }
     let Some(queue) = capture_exited_queue(handle).filter(|queue| !queue.messages.is_empty())
     else {
         return Ok(());
     };
+    if archive.is_held_for_move(execution) {
+        return archive.retain_after_earlier(original.clone(), current, execution, queue);
+    }
     let bytes = queue_transfer::encode(&queue)?;
     let identity =
         chat::exited_queue_fingerprint(queue.messages.iter().map(|message| message.id.as_str()));
@@ -1040,11 +1050,16 @@ pub(super) fn commit_completed_queue(
         None
     };
     let resident = verified.filter(|(instance, handle)| {
-        !archive.returned(*instance)
-            && handle.exited_recovery_queue().is_some_and(|queue| {
-                chat::exited_queue_fingerprint(queue.iter().map(|message| message.id.as_str()))
-                    == identity
-            })
+        if archive.returned(*instance) || archive.is_held_for_move(*instance) {
+            return false;
+        }
+        if let Some(archived_identity) = archive.execution_receipt_identity(*instance) {
+            return archived_identity == identity;
+        }
+        handle.exited_recovery_queue().is_some_and(|queue| {
+            chat::exited_queue_fingerprint(queue.iter().map(|message| message.id.as_str()))
+                == identity
+        })
     });
     let execution = resident.as_ref().map(|(instance, _)| *instance);
     if let Some((instance, handle)) = resident {
@@ -1089,37 +1104,38 @@ pub(super) fn completed_queue_page(
     } else {
         None
     };
-    // History names an exact descriptor without an execution. A replacement
-    // may already own the pane ID, but the prior archived receipt still needs
-    // to be returned before that ID can archive another receipt.
-    let archived = if execution.is_none() || owner.is_none() {
-        match archive.read(source, execution)? {
-            queue_transfer::ReceiptLookup::Found(bytes) => Some(bytes),
-            queue_transfer::ReceiptLookup::MissingExecution => None,
-            queue_transfer::ReceiptLookup::MissingSource => {
-                let stopped = if execution.is_none() && owner.is_none() {
-                    crate::upgrade::floor::exited_queue(source)
-                        .map_err(retryable_unavailable)?
-                        .map(|queue| queue_transfer::encode(&queue))
-                        .transpose()?
-                } else {
-                    None
-                };
-                if stopped.is_none()
-                    && let Some(mismatch) = &mismatch
-                {
-                    return Err(mismatch.clone());
-                }
-                stopped
+    // Always consult the durable archive first: it holds any merged earlier
+    // unreturned prompts or trimmed move remainder even when `owner` is still
+    // resident in `host.chats`.
+    let archived = match archive.read(source, execution)? {
+        queue_transfer::ReceiptLookup::Found(bytes) => Some(bytes),
+        queue_transfer::ReceiptLookup::MissingExecution => None,
+        queue_transfer::ReceiptLookup::MissingSource => {
+            let stopped = if execution.is_none() && owner.is_none() {
+                crate::upgrade::floor::exited_queue(source)
+                    .map_err(retryable_unavailable)?
+                    .map(|queue| queue_transfer::encode(&queue))
+                    .transpose()?
+            } else {
+                None
+            };
+            if stopped.is_none()
+                && let Some(mismatch) = &mismatch
+            {
+                return Err(mismatch.clone());
             }
+            stopped
         }
-    } else {
-        None
     };
     let (bytes, used_resident) = if let Some(bytes) = archived {
-        (Some(bytes), None)
+        let same_execution_owner = owner
+            .as_ref()
+            .filter(|(instance, _)| execution == Some(*instance))
+            .map(|(instance, handle)| (*instance, handle));
+        (Some(bytes), same_execution_owner)
     } else if let Some((instance, handle)) = &owner
         && !archive.returned(*instance)
+        && !archive.is_held_for_move(*instance)
     {
         (
             capture_exited_queue(handle)
@@ -1138,7 +1154,7 @@ pub(super) fn completed_queue_page(
         execution,
         used_resident,
         mismatch.is_some(),
-        |instance| archive.returned(instance),
+        |instance| archive.returned(instance) || archive.is_held_for_move(instance),
     );
     if host.shutting_down() || !same_source {
         return Err(retryable_unavailable(

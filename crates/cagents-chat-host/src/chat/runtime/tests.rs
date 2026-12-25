@@ -1,6 +1,7 @@
 mod acp_queue_custody;
 mod antigravity_bypass_restart;
 mod claude_bypass_restart;
+mod claude_queue_lifecycle;
 #[cfg(target_os = "linux")]
 mod courier_receipts;
 mod login_recovery;
@@ -14918,6 +14919,7 @@ fn queue_idle_close(
         .send(CommandRequest::CloseIfIdle(IdleCloseRequest {
             generation: handle.snapshot(None).unwrap().generation,
             mode,
+            carry_limit_queue: false,
             reply,
             deadline,
             acknowledgement: Arc::new(Mutex::new(())),

@@ -8,6 +8,7 @@ fn held_prompt_write(writes: &[serde_json::Value], request: u64) -> Result<usize
         .iter()
         .position(|frame| {
             (frame["method"] == "session/prompt" && frame["id"] == request)
+                || frame["type"] == "user"
                 || (frame["type"] == "prompt"
                     && frame["id"]
                         .as_str()
@@ -494,7 +495,7 @@ impl Actor {
                 } else {
                     self.poke_scope();
                 }
-                self.provider_step(step)?;
+                self.provider_step_inner(step, false)?;
                 startup_progress = Some(Instant::now());
             }
             // Move any unread suffix once per poll. `scanned` is already
@@ -504,6 +505,12 @@ impl Actor {
             }
             if self.output.len() > READ_LIMIT {
                 return Err("Provider stdout frame exceeds 128 MiB".into());
+            }
+            if !frames_ready
+                && (stdin_closed.is_none() || self.stop.load(Ordering::Acquire))
+                && self.adapter.queued_turn_pending()
+            {
+                self.stage_queued_turn()?;
             }
             // A complete reply already in the buffer can still settle its
             // outcome, even if it takes another pass to reach it.
@@ -1246,7 +1253,9 @@ impl Actor {
                 continue;
             }
             if match &command {
-                ActorCommand::CourierPrompt { .. } => self.adapter.compaction_pending(),
+                ActorCommand::CourierPrompt { .. } | ActorCommand::SendLimitHeldQueueNow => {
+                    self.adapter.compaction_pending()
+                }
                 ActorCommand::IdleCompact(_) => {
                     self.adapter.first_model_pending()
                         || self.adapter.compaction_admission_pending()
@@ -1546,6 +1555,18 @@ impl Actor {
                         continue;
                     }
                     (None, Command::Compact)
+                }
+                ActorCommand::SendLimitHeldQueueNow => {
+                    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let accepts = accepts_prompt(&state)
+                        && !self.adapter.stop_unconfirmed()
+                        && self.adapter.limit_held_queue();
+                    drop(state);
+                    if !accepts {
+                        let _ = refuse(LIMIT_HELD_QUEUE_GONE.into());
+                        continue;
+                    }
+                    (None, Command::SendQueuedNow)
                 }
                 ActorCommand::UpdateSource(update) => {
                     let SourceUpdate {
@@ -1942,6 +1963,9 @@ impl Actor {
                         let _ = reply.send(result.clone().map_err(Rejection::Unacknowledged));
                     }
                     result?;
+                    if self.output.is_empty() && self.adapter.queued_turn_pending() {
+                        self.stage_queued_turn()?;
+                    }
                     if started {
                         self.publish_activity();
                     }
@@ -2077,6 +2101,9 @@ impl Actor {
         }
         if let Some(detached) = request.mode.detached_work() {
             self.detached_work.decide(detached);
+        }
+        if request.carry_limit_queue && self.adapter.limit_held_queue() {
+            self.carried_limit_queue = true;
         }
         if matches!(request.mode, IdleClose::AccountSwitch(_))
             && matches!(
@@ -2301,7 +2328,15 @@ impl Actor {
         self.output_read = ended && applied;
     }
 
-    pub(super) fn provider_step(&mut self, mut step: Step) -> Result<(), String> {
+    pub(super) fn provider_step(&mut self, step: Step) -> Result<(), String> {
+        self.provider_step_inner(step, true)
+    }
+
+    pub(super) fn provider_step_inner(
+        &mut self,
+        mut step: Step,
+        stage_queued: bool,
+    ) -> Result<(), String> {
         // An account report is not output of this conversation, so it does
         // not mark an offscreen pane as having something new to read.
         let observed = step.events.iter().any(|event| {
@@ -2313,6 +2348,19 @@ impl Actor {
                     | Event::SideAnswer(_)
             )
         });
+        let login_recovered = !self.stop.load(Ordering::Acquire)
+            && self.login_recovery.as_ref().is_some_and(|pending| {
+                step.events.iter().any(|event| {
+                    matches!(event, Event::LoginRecovered { failure } if failure == pending)
+                })
+            })
+            && self
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .error
+                .as_ref()
+                == self.login_recovery.as_ref();
         let identity = step.events.iter().rev().find_map(|event| match event {
             Event::Session { id, .. } => Some(Some(id.clone())),
             Event::Reset { .. } => Some(None),
@@ -2381,9 +2429,26 @@ impl Actor {
             let writes = std::mem::take(&mut step.writes);
             self.apply_step(step, identity)?;
             self.stage_writes(writes)?;
-            self.stage_queued_turn()?;
+            if stage_queued {
+                self.stage_queued_turn()?;
+            }
         } else {
             self.apply_step(step, identity)?;
+            if login_recovered
+                && !self.stop.load(Ordering::Acquire)
+                && self.login_recovery.is_none()
+                && self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .error
+                    .is_none()
+            {
+                self.adapter.login_recovered();
+                if stage_queued && self.adapter.queued_turn_pending() {
+                    self.stage_queued_turn()?;
+                }
+            }
         }
         if observed {
             self.observe_update();
@@ -2566,6 +2631,13 @@ impl Actor {
         };
         *recovery.lock().unwrap_or_else(|p| p.into_inner()) = queue;
         drop(store);
+        if self.carried_limit_queue {
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .queued_messages
+                .clear();
+        }
         if ended {
             (self.notify)(Update::QueueEnded);
         }
@@ -3510,6 +3582,16 @@ impl Actor {
                 }),
         )
         .flatten();
+        let limit_held_queue = !state.exited && self.adapter.limit_held_queue();
+        let limit_held_changed = self
+            .limit_held_queue
+            .swap(limit_held_queue, Ordering::AcqRel)
+            != limit_held_queue;
+        if limit_held_changed {
+            state.generation += 1;
+            self.dirty = true;
+            self.resident_dirty |= self.retained_observer.is_some();
+        }
         let generation = state.generation;
         let waiting_fingerprint = if activity.waits_on_user() {
             super::super::notification::waiting_fingerprint(&state.requests, |shown| {
@@ -3530,6 +3612,7 @@ impl Actor {
             && !self.stop.load(Ordering::Acquire);
         let became_available = prompt_available && !self.prompt_available;
         self.prompt_available = prompt_available;
+        let limit_move_released = limit_held_changed && limit_held_queue && prompt_available;
         // The person's queue can empty while the conversation stays idle,
         // which changes neither activity nor prompt availability.
         let courier_available = prompt_available && state.queued_messages.is_empty();
@@ -3623,7 +3706,7 @@ impl Actor {
             // retained actor, one process per Claude conversation.
             self.reclaim_idle_frame_buffer();
         }
-        if became_available || courier_released || steer_released {
+        if became_available || courier_released || steer_released || limit_move_released {
             (self.notify)(Update::PromptAvailable);
         }
         if let Some(previous) = &mut self.followed_generation

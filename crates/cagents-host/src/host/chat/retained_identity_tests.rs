@@ -165,6 +165,7 @@ fn exact_closed_claude_queue_is_readable_from_its_retirement() {
 import json, pathlib, sys, uuid
 session=next(arg.split('=',1)[1] for arg in sys.argv[1:] if arg.startswith('--session-id='))
 def send(frame): print(json.dumps(frame), flush=True)
+first_seen = False
 for line in sys.stdin:
     frame=json.loads(line)
     if frame.get('type') == 'control_request':
@@ -172,12 +173,13 @@ for line in sys.stdin:
         if frame.get('request',{}).get('subtype') == 'interrupt':
             send({'type':'result','uuid':'interrupted-turn','subtype':'success','is_error':False,'session_id':session,'terminal_reason':'aborted_streaming'})
     elif frame.get('type') == 'user':
-        if frame.get('priority') == 'later':
+        if first_seen:
             if pathlib.Path('acknowledge').exists():
                 send({'type':'command_lifecycle','command_uuid':frame['uuid'],'state':'queued','session_id':session})
                 send({'type':'assistant','uuid':str(uuid.uuid4()),'session_id':session,'message':{'id':'acknowledged','role':'assistant','content':[{'type':'text','text':'The queue was acknowledged'}]}})
             pathlib.Path('queue-received').touch()
         else:
+            first_seen = True
             send({'type':'user','uuid':frame['uuid'],'session_id':session,'message':frame['message']})
 "#,
     )
@@ -244,8 +246,10 @@ for line in sys.stdin:
             .command(prompt("first message", chat::PromptMode::Send))
             .unwrap();
         wait(|| handle.confirmed_session_id().is_some());
+        // Wire-queued steers require provider acknowledgement before recovery;
+        // locally buffered Queue prompts are always proved without a wire write.
         handle
-            .command(prompt(queued, chat::PromptMode::Queue))
+            .command(prompt(queued, chat::PromptMode::Steer))
             .unwrap();
         wait(|| received.exists());
         fs::remove_file(&received).unwrap();

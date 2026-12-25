@@ -12,6 +12,142 @@ use crate::{
 /// settings the conversation had, before its window is answered.
 const TAKES_SETTINGS: Duration = Duration::from_secs(10);
 
+/// Limit-held queued messages carried from a closed original during an
+/// automatic account switch. `exited_queue_archive` holds the single durable
+/// remainder across crashes; `preserved_earlier` keeps any earlier unreturned
+/// archived prompts ahead of the carried queue so they are never overwritten
+/// or auto-sent; `retired_source_cleared` tracks whether any retired
+/// retained-actor `.final-queue` has been cleared once custody moved onto the
+/// successor.
+pub(in crate::host) struct CarriedLimitQueue {
+    original: Session,
+    current: Session,
+    execution: uuid::Uuid,
+    handle: Handle,
+    confirmed_session: Option<String>,
+    account_scope: Option<[u8; 32]>,
+    preserved_earlier: Vec<chat::QueuedMessage>,
+    messages: Vec<chat::QueuedMessage>,
+    retired_source_cleared: bool,
+}
+
+impl std::fmt::Debug for CarriedLimitQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CarriedLimitQueue")
+            .field("original", &self.original.id)
+            .field("execution", &self.execution)
+            .field("preserved_earlier", &self.preserved_earlier.len())
+            .field("messages", &self.messages.len())
+            .field("retired_source_cleared", &self.retired_source_cleared)
+            .finish()
+    }
+}
+
+impl CarriedLimitQueue {
+    pub(in crate::host) fn take_messages(&mut self) -> Vec<chat::QueuedMessage> {
+        std::mem::take(&mut self.messages)
+    }
+
+    pub(in crate::host) fn has_preserved_earlier(&self) -> bool {
+        !self.preserved_earlier.is_empty()
+    }
+
+    fn exited_queue(&self, messages: Vec<chat::QueuedMessage>) -> chat::ExitedQueue {
+        chat::ExitedQueue {
+            messages,
+            confirmed_session: self.confirmed_session.clone(),
+            account_scope: self.account_scope,
+        }
+    }
+
+    fn combined_remainder(&self, remaining: &[chat::QueuedMessage]) -> Vec<chat::QueuedMessage> {
+        let mut combined = Vec::with_capacity(self.preserved_earlier.len() + remaining.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for message in self.preserved_earlier.iter().chain(remaining.iter()) {
+            if seen.insert(message.id.as_str()) {
+                combined.push(message.clone());
+            }
+        }
+        combined
+    }
+
+    /// Durably updates the archived remainder for this move, always keeping
+    /// any `preserved_earlier` prompts ahead of `remaining`, and clearing the
+    /// retired retained-actor `.final-queue` only after the archive update (or
+    /// clear) succeeds on disk.
+    pub(in crate::host) fn save_remainder(
+        &mut self,
+        host: &SharedHost,
+        remaining: &[chat::QueuedMessage],
+    ) -> Result<(), String> {
+        let archive = host.exited_queue_archive();
+        let combined = self.combined_remainder(remaining);
+        if combined.is_empty() {
+            archive
+                .clear_held(self.execution)
+                .map_err(|error| error.message)?;
+        } else {
+            let queue = self.exited_queue(combined);
+            archive
+                .replace_held(
+                    self.original.clone(),
+                    self.current.clone(),
+                    self.execution,
+                    &queue,
+                )
+                .map_err(|error| error.message)?;
+        }
+        if !self.retired_source_cleared {
+            self.handle.clear_retired_recovery_queue()?;
+            self.retired_source_cleared = true;
+        }
+        Ok(())
+    }
+
+    /// Best-effort archive restore when clearing the retired source fails
+    /// after the archive had already advanced.
+    pub(in crate::host) fn restore_archive_best_effort(
+        &self,
+        host: &SharedHost,
+        remaining: &[chat::QueuedMessage],
+    ) -> Result<(), String> {
+        let combined = self.combined_remainder(remaining);
+        if combined.is_empty() {
+            return Ok(());
+        }
+        let queue = self.exited_queue(combined);
+        host.exited_queue_archive()
+            .replace_held(
+                self.original.clone(),
+                self.current.clone(),
+                self.execution,
+                &queue,
+            )
+            .map_err(|error| error.message)
+    }
+
+    /// Releases whatever remainder is currently fsynced in
+    /// `exited_queue_archive` for the person to recover, clearing any
+    /// remaining retired source copy first so no duplicate survives, and
+    /// notifies any live subscribers attached to `announce_on`.
+    pub(in crate::host) fn release_for_person(mut self, host: &SharedHost, announce_on: &Session) {
+        if !self.retired_source_cleared {
+            match self.handle.clear_retired_recovery_queue() {
+                Ok(()) => self.retired_source_cleared = true,
+                Err(error) => tracing::warn!(
+                    chat = %self.original.id,
+                    execution = %self.execution,
+                    %error,
+                    "could not clear retired recovery queue copy before releasing archived remainder"
+                ),
+            }
+        }
+        host.exited_queue_archive()
+            .release_from_move(self.execution);
+        super::announce_archived_queue(host, announce_on, self.execution);
+    }
+}
+
 /// An automatic switch of an idle conversation, rather than the recovery of
 /// one whose account is gone.
 pub(in crate::host) struct AutomaticSwitch<'a, 'gate> {
@@ -31,6 +167,9 @@ pub(in crate::host) struct AutomaticSwitch<'a, 'gate> {
     /// The switch gives the conversation the settings it had, for a client
     /// that waits for the answer. Without this its caller gives them.
     pub(in crate::host) keeps_settings: bool,
+    /// When `Some`, the caller takes custody of any limit-held queue from the
+    /// closed original to submit onto the successor itself.
+    pub(in crate::host) carried_queue: Option<&'a mut Option<CarriedLimitQueue>>,
 }
 
 impl AutomaticSwitch<'_, '_> {
@@ -54,6 +193,7 @@ impl AutomaticSwitch<'_, '_> {
             withdrawn: &|| false,
             chosen: false,
             keeps_settings: true,
+            carried_queue: None,
         }
     }
 }
@@ -210,25 +350,31 @@ impl MovingChat {
         source: &Session,
         generation: u64,
         history: crate::account::handoff::Staged,
+        carry_limit_queue: bool,
     ) -> Result<(), ProtocolError> {
         // The actor checks this generation after every previously admitted
         // command. A UI snapshot alone cannot prove a timed-out turn is idle.
         let detached = crate::host::agent_execution::detached_work_on_close(host, source.id);
         #[cfg(test)]
         reached(Reached::Closing);
-        match self
-            .original
-            .handle
-            .try_close_if_idle_for_resume(generation, detached)
-            .map_err(|failure| {
-                // A turn can begin by itself after the last look, such as
-                // when a background task ends.
-                if idle_close_left_open(&failure) {
-                    retryable_unavailable(failure).not_admitted()
-                } else {
-                    unavailable(failure)
-                }
-            })? {
+        let closed = if carry_limit_queue {
+            self.original
+                .handle
+                .try_close_if_idle_for_resume_carrying_limit_queue(generation, detached)
+        } else {
+            self.original
+                .handle
+                .try_close_if_idle_for_resume(generation, detached)
+        };
+        match closed.map_err(|failure| {
+            // A turn can begin by itself after the last look, such as
+            // when a background task ends.
+            if idle_close_left_open(&failure) {
+                retryable_unavailable(failure).not_admitted()
+            } else {
+                unavailable(failure)
+            }
+        })? {
             IdleCloseOutcome::Granted => {}
             // A mode the person chose can wait long for its moment, so they
             // hear what for rather than to look again.
@@ -584,7 +730,30 @@ pub(in crate::host) fn recover_account(
         .keeps_settings
         .then(|| Carried::take(host, &source, &moving.original.handle, &replacement.launch))
         .transpose()?;
-    if let Err(failure) = moving.close(host, &source, switch.generation, history) {
+    let carry_limit_queue =
+        switch.carried_queue.is_some() && moving.original.handle.limit_held_queue();
+    if carry_limit_queue {
+        host.exited_queue_archive()
+            .hold_for_move(moving.original.instance);
+    }
+    if let Err(failure) = moving.close(host, &source, switch.generation, history, carry_limit_queue)
+    {
+        if carry_limit_queue {
+            host.exited_queue_archive()
+                .release_from_move(moving.original.instance);
+            if failure.code != ProtocolErrorCode::NotAdmitted {
+                let _ = commands::archive_completed_queue(
+                    host,
+                    &moving.original.source,
+                    source.clone(),
+                    moving.original.instance,
+                    &moving.original.handle,
+                );
+                if moving.original.handle.is_completed() {
+                    super::announce_archived_queue(host, &source, moving.original.instance);
+                }
+            }
+        }
         // After any other failure the original may have closed, and what
         // opens the conversation next owes it the mode.
         if failure.code == ProtocolErrorCode::NotAdmitted
@@ -594,10 +763,90 @@ pub(in crate::host) fn recover_account(
         }
         return Err(failure);
     }
+    let taken_queue = if carry_limit_queue {
+        #[cfg(test)]
+        before_carried_queue_read(&moving.original.handle);
+        let messages = match moving.original.handle.read_carried_limit_queue() {
+            Ok(messages) => messages,
+            Err(read_error) => {
+                host.exited_queue_archive()
+                    .release_from_move(moving.original.instance);
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::AccountSwitchSourceClosed,
+                    format!(
+                        "Could not read the held queue after closing the conversation: {read_error}. Resume on the original account."
+                    ),
+                    true,
+                ));
+            }
+        };
+        let confirmed_session = moving.original.handle.confirmed_session_id();
+        let account_scope = moving
+            .original
+            .handle
+            .launch_account_scope()
+            .ok()
+            .map(crate::account::scope::LaunchAccountScope::queue_fingerprint);
+        let queue = chat::ExitedQueue {
+            messages: messages.clone(),
+            confirmed_session: confirmed_session.clone(),
+            account_scope,
+        };
+        let preserved_earlier = match host.exited_queue_archive().retain_for_move(
+            moving.original.source.clone(),
+            source.clone(),
+            moving.original.instance,
+            queue,
+        ) {
+            Ok(preserved_earlier) => preserved_earlier,
+            Err(archive_error) => {
+                host.exited_queue_archive()
+                    .release_from_move(moving.original.instance);
+                if moving.original.handle.is_completed() {
+                    super::announce_archived_queue(host, &source, moving.original.instance);
+                }
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::AccountSwitchSourceClosed,
+                    format!(
+                        "Could not save the held queue after closing the conversation: {}. Resume on the original account.",
+                        archive_error.message
+                    ),
+                    true,
+                ));
+            }
+        };
+        // For local actors, the receipt is already fsynced in
+        // `exited_queue_archive`; clear the stale RAM copy on `original` now
+        // so later `ChatClose` or archive calls can never resurrect sent
+        // prompts or collide with `retain_beside`. For retained actors, keep
+        // `.final-queue` untouched on disk until `successor` is ready (or
+        // `release_for_person` runs).
+        let retired_source_cleared = if moving.original.handle.actor_identity().is_none() {
+            let _ = moving.original.handle.clear_retired_recovery_queue();
+            true
+        } else {
+            false
+        };
+        #[cfg(test)]
+        after_carried_queue_archived(&moving.original.handle, &source, moving.original.instance);
+        Some(CarriedLimitQueue {
+            original: moving.original.source.clone(),
+            current: source.clone(),
+            execution: moving.original.instance,
+            handle: moving.original.handle.clone(),
+            confirmed_session,
+            account_scope,
+            preserved_earlier,
+            messages,
+            retired_source_cleared,
+        })
+    } else {
+        None
+    };
     #[cfg(test)]
     reached(Reached::Closed);
     let successor = replacement.id;
-    let response = start_successor(
+    let response = match start_successor(
         host,
         client,
         &source,
@@ -605,7 +854,21 @@ pub(in crate::host) fn recover_account(
         &mut switch.shared,
         carried.as_ref(),
         execution_environment,
-    )?;
+    ) {
+        Ok(response) => response,
+        Err(failure) => {
+            if let Some(taken) = taken_queue {
+                taken.release_for_person(host, &source);
+            } else if carry_limit_queue {
+                host.exited_queue_archive()
+                    .release_from_move(moving.original.instance);
+            }
+            return Err(failure);
+        }
+    };
+    if let Some(slot) = switch.carried_queue {
+        *slot = taken_queue;
+    }
     super::super::agent_execution::continuation::switched(host, source.id, successor);
     Ok(response)
 }
@@ -1212,6 +1475,45 @@ fn reached(step: Reached) {
             hook(step);
         }
     });
+}
+
+#[cfg(test)]
+pub(in crate::host) type CarriedQueueReadHook = Box<dyn FnOnce(&Handle) + Send>;
+
+#[cfg(test)]
+pub(in crate::host) static BEFORE_CARRIED_QUEUE_READ: std::sync::Mutex<
+    Option<CarriedQueueReadHook>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn before_carried_queue_read(handle: &Handle) {
+    let hook = BEFORE_CARRIED_QUEUE_READ
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(hook) = hook {
+        hook(handle);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::host) type CarriedQueueArchivedHook =
+    Box<dyn FnOnce(&Handle, &Session, uuid::Uuid) + Send>;
+
+#[cfg(test)]
+pub(in crate::host) static AFTER_CARRIED_QUEUE_ARCHIVED: std::sync::Mutex<
+    Option<CarriedQueueArchivedHook>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn after_carried_queue_archived(handle: &Handle, source: &Session, execution: uuid::Uuid) {
+    let hook = AFTER_CARRIED_QUEUE_ARCHIVED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(hook) = hook {
+        hook(handle, source, execution);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

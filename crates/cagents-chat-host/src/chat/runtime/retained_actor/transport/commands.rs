@@ -1205,6 +1205,9 @@ impl RemoteActor {
             response, admitted,
         ))
     }
+    pub(crate) fn send_limit_held_queue_now(&self) -> Result<(), Rejection> {
+        self.try_idle_input(InputPayload::SendLimitHeldQueueNow)
+    }
     pub(crate) fn try_idle_compact(&self, request: Option<uuid::Uuid>) -> Result<(), Rejection> {
         if let Some(request) = request {
             match self.try_idle_input(InputPayload::TrackedCompact(request)) {
@@ -1619,10 +1622,31 @@ impl RemoteActor {
         generation: u64,
         detached: DetachedWork,
     ) -> Result<(), String> {
+        self.close_if_idle_for_resume_with(generation, detached, false)
+    }
+
+    fn close_if_idle_for_resume_with(
+        &self,
+        generation: u64,
+        detached: DetachedWork,
+        carry_limit_queue: bool,
+    ) -> Result<(), String> {
+        // Older helpers predate `limit_held_queue` (report false) and reject
+        // extra arguments on `close_if_idle` / `close_if_idle_for_resume`, so
+        // only attach the carry option when the helper actually reported one.
+        let carry = carry_limit_queue && self.state().limit_held_queue;
         if detached == DetachedWork::Stop {
-            return self.close_method("close_if_idle", json!([generation]), true, TIMEOUT);
+            let args = if carry {
+                json!([generation, {"carry_limit_queue": true}])
+            } else {
+                json!([generation])
+            };
+            return self.close_method("close_if_idle", args, true, TIMEOUT);
         }
-        let args = self.close_args(json!([generation, true]), false);
+        let mut args = self.close_args(json!([generation, true]), false);
+        if carry && let Value::Array(items) = &mut args {
+            items.push(json!({"carry_limit_queue": true}));
+        }
         match self.call("close_if_idle_for_resume", args) {
             // An older helper can spare work through its existing idle close.
             // It may refuse a switch while it reports live background tasks.
@@ -1645,7 +1669,24 @@ impl RemoteActor {
         generation: u64,
         detached: DetachedWork,
     ) -> Result<IdleCloseOutcome, String> {
-        match self.close_if_idle_for_resume(generation, detached) {
+        self.try_close_if_idle_for_resume_with(generation, detached, false)
+    }
+
+    pub fn try_close_if_idle_for_resume_carrying_limit_queue(
+        &self,
+        generation: u64,
+        detached: DetachedWork,
+    ) -> Result<IdleCloseOutcome, String> {
+        self.try_close_if_idle_for_resume_with(generation, detached, true)
+    }
+
+    fn try_close_if_idle_for_resume_with(
+        &self,
+        generation: u64,
+        detached: DetachedWork,
+        carry_limit_queue: bool,
+    ) -> Result<IdleCloseOutcome, String> {
+        match self.close_if_idle_for_resume_with(generation, detached, carry_limit_queue) {
             Ok(()) => Ok(IdleCloseOutcome::Granted),
             Err(error) if error == IDLE_CLOSE_CHANGED => Ok(IdleCloseOutcome::Changed),
             Err(error) if error == IDLE_CLOSE_UNREADY => Ok(IdleCloseOutcome::Unready),

@@ -174,6 +174,7 @@ enum InputPayload {
     },
     IdleCompact,
     TrackedCompact(uuid::Uuid),
+    SendLimitHeldQueueNow,
     Command {
         run: Option<crate::model::RunId>,
         command: Command,
@@ -340,6 +341,10 @@ pub struct Resident {
     /// before the courier's. A helper that predates it reports none.
     #[serde(default)]
     pub queued_input: bool,
+    /// See [`Handle::limit_held_queue`](super::super::Handle::limit_held_queue).
+    /// A helper that predates it reports false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limit_held_queue: bool,
     /// Whether the courier may steer messages into the running turn; see
     /// [`Handle::courier_entry`](super::super::Handle::courier_entry). A
     /// helper that predates it reports false, so it is never asked to.
@@ -1148,6 +1153,7 @@ impl RemoteActor {
             attention_turn: None,
             idle: true,
             queued_input: false,
+            limit_held_queue: false,
             steers_courier: false,
             takes_courier_steers: false,
             compact: Some(false),
@@ -1646,6 +1652,38 @@ impl RemoteActor {
             .flatten()
             .filter(|messages| messages.iter().all(|message| message.editable)),
         }
+    }
+
+    /// Strictly reads the retired actor's recovery queue without mutating or
+    /// deleting any files. Rejects incomplete, empty, missing, or corrupt
+    /// payloads with `Err`.
+    pub fn read_exited_recovery_queue_strict(&self) -> Result<Vec<chat::QueuedMessage>, String> {
+        if !self.state().completed {
+            return Err("The retained provider has not finished closing".into());
+        }
+        let messages = match self.call::<Option<[u8; 32]>>("exit_recovery_queue", Value::Null) {
+            Ok(Some(digest)) => {
+                final_snapshot::read_recovery_queue(&self.0.identity.record, digest)?
+            }
+            Ok(None) => return Err("The retired provider reported no recovery queue".into()),
+            Err(_) => final_snapshot::read_exited_recovery_queue_strict(
+                &self.0.identity,
+                &self.0.proof,
+                &self.0.source,
+            )?
+            .ok_or_else(|| "The retired provider published no recovery queue".to_owned())?,
+        };
+        if messages.is_empty() {
+            return Err("The retired provider published an empty recovery queue".into());
+        }
+        if !messages.iter().all(|message| message.editable) {
+            return Err("The retired provider published only a shortened queue preview".into());
+        }
+        Ok(messages)
+    }
+
+    pub fn clear_retired_recovery_queue(&self) -> Result<(), String> {
+        final_snapshot::clear_recovery_queue(&self.0.identity, &self.0.proof, &self.0.source)
     }
 
     pub fn state(&self) -> Arc<Resident> {

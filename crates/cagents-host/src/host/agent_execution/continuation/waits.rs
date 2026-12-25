@@ -732,7 +732,7 @@ impl Continuations {
             {
                 return Ok(Some(false));
             }
-            if running && !handle.takes_courier() {
+            if running && !handle.takes_courier_for_limit_move() {
                 return Ok(None);
             }
             let mut state = self.state();
