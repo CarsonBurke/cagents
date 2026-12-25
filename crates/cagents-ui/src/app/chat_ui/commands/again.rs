@@ -57,6 +57,7 @@ enum Verdict {
 }
 
 /// A command that doesn't go again.
+#[allow(clippy::large_enum_variant)] // Only a few exist at a time.
 enum LetGo {
     /// The conversation has the command of this ID, which is still in place.
     Done(u64),
@@ -460,6 +461,7 @@ impl Cagents {
                         && !(runtime.fork_requested && snapshot.forked == runtime.fork_seen) => {}
                 LetGo::Untold(command) => {
                     runtime.fork_requested = false;
+                    runtime.going_back = None;
                     runtime.note_attempt(refused::untold(&command));
                 }
             }
