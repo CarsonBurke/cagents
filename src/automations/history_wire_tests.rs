@@ -30,6 +30,8 @@ fn counted_wire_firing() -> Firing {
         account: None,
         said: None,
         stopped_by: None,
+        command: None,
+        agreed_command: None,
     }
 }
 #[test]
