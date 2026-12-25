@@ -891,7 +891,7 @@ impl ControlClient {
         let request = NamedEnvelope::new(
             self.protocol,
             request_id,
-            self.proof.clone(),
+            self.run.proof.clone(),
             capability,
             request,
         )?;

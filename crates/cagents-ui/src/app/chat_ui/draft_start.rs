@@ -3495,8 +3495,8 @@ impl Cagents {
         if forget_evicted_position && (runtime.presentation_evicted || handle.is_none()) {
             runtime.commands.forget_draft_position(dispatch.id);
         }
-        if let Some(service) = handle.as_ref().and_then(|handle| handle.proof()) {
-            runtime.commands.goes_to(dispatch.id, service);
+        if let Some(handle) = &handle {
+            runtime.commands.goes_to(dispatch.id, handle.run());
         }
         let carries_held = runtime
             .commands

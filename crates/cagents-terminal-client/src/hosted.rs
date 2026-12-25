@@ -16,7 +16,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError};
 
 use cagents::control::TAKEOVER;
-use cagents::model::{HostSessionProof, TerminalId, TerminalSession};
+use cagents::model::{DaemonTurn, HostSessionProof, TerminalId, TerminalSession};
 
 use cagents::terminal::{
     HostedTerminalStartError, KeyAction, KeyInput, MouseInput, PasteOrigin, RenderSnapshot,
@@ -31,7 +31,7 @@ use cagents::terminal::{
         SUPPRESS_GRID_REPLAY, ServerEnvelope, ServerMessage, ServerResponse, TerminalDescriptor,
         TerminalScroll, TerminalSnapshot, TerminalSpawnOptions, TerminalVisibility,
         WireTerminalSize,
-        capabilities::{Capabilities, Capability, Hello},
+        capabilities::{Capabilities, Capability, Hello, Trailer},
         named::{
             AttachCheckedTerminal, AttachCheckedTerminalReply, Frame, NamedEnvelope, Operation,
         },
@@ -294,6 +294,8 @@ struct HostedPublishedState {
     output_observation: Mutex<OutputObservation>,
     visibility: AtomicU8,
     proof: Mutex<Option<HostSessionProof>>,
+    /// The daemon's turn that `event_sequence` and `activity` were counted in.
+    turn: Mutex<Option<DaemonTurn>>,
     attachment: Mutex<AttachmentState>,
     attachment_changed: Condvar,
     /// Why the daemon turned the latest connection away, if it did and said
@@ -353,6 +355,7 @@ impl HostedPublishedState {
                 TerminalVisibility::Hidden
             })),
             proof: Mutex::new(expected_host),
+            turn: Mutex::new(None),
             attachment: Mutex::new(AttachmentState::default()),
             attachment_changed: Condvar::new(),
             refusal: Mutex::new(None),
@@ -954,6 +957,32 @@ impl HostedPublishedState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    fn turn(&self) -> Option<DaemonTurn> {
+        *self
+            .turn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Follows the daemon into the turn it answered in. A daemon that took
+    /// over the terminal counts its events and activity anew, so nothing it
+    /// says would be news against an earlier one's counts.
+    fn follow_turn(&self, turn: Option<DaemonTurn>) {
+        let mut counted_in = self
+            .turn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *counted_in == turn {
+            return;
+        }
+        *counted_in = turn;
+        self.event_sequence.store(0, Ordering::Release);
+        *self
+            .activity
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
     }
 
     fn pin_proof(&self, proof: &HostSessionProof) -> bool {
@@ -2460,13 +2489,18 @@ fn serve_connection(
     if remote.is_some() {
         offer = offer.with(Capability::DeviceIdentity);
     }
-    let mut writer = DeadlineWriter::new(&mut stream, handshake_deadline);
-    let connect_result = if offer == Capabilities::default() {
-        write_frame(&mut writer, &connect)
-    } else {
-        write_frame(&mut writer, &offer.with_device_id(connect, expected_device))
+    // Sent whatever is offered: only an answer to it names the daemon's turn.
+    let offer = Trailer {
+        capabilities: offer,
+        device_id: expected_device,
+        turn: published.turn(),
     };
-    if connect_result.is_err() {
+    if write_frame(
+        &mut DeadlineWriter::new(&mut stream, handshake_deadline),
+        &offer.with_frame(connect),
+    )
+    .is_err()
+    {
         return ConnectionEnd::Retry;
     }
 
@@ -2485,6 +2519,7 @@ fn serve_connection(
             envelope,
             capabilities,
             device_id,
+            turn,
         } = match handshake_codec.read_decoding(
             &mut DeadlineReader::new(&mut stream, handshake_deadline)
                 .with_poll_interval(HANDSHAKE_POLL_INTERVAL),
@@ -2538,6 +2573,7 @@ fn serve_connection(
                         false,
                     ))
                 } else if published.pin_proof(proof) {
+                    published.follow_turn(turn);
                     if remote.is_some() && device_id.is_some() {
                         *verified_device_identity = true;
                     }

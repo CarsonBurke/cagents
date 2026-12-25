@@ -71,7 +71,8 @@ use crate::terminal_ipc::MobileBridgeEndpoints;
 use crate::workspace_model::WorkspaceModel;
 use crate::{
     model::{
-        CardId, HostSessionProof, TerminalContinuity, TerminalExit, TerminalId, TerminalSession,
+        CardId, DaemonRun, DaemonTurn, HostSessionProof, TerminalContinuity, TerminalExit,
+        TerminalId, TerminalSession,
     },
     terminal::{RenderSnapshot, TerminalConfig, TerminalEvent, TerminalHandle, TerminalSendError},
     terminal_ipc::{
@@ -1105,6 +1106,7 @@ pub(crate) struct HostLock {
     claude_settings: Arc<super::chat::settings_watch::Watcher>,
     lifecycle: SharedLifecycle,
     device_id: SharedDeviceId,
+    turn: Option<DaemonTurn>,
 }
 
 impl HostLock {
@@ -1148,6 +1150,7 @@ impl HostLock {
         let claude_settings = Arc::clone(&state.claude_settings);
         let lifecycle = state.lifecycle.clone();
         let device_id = state.device_id.clone();
+        let turn = state.turn;
         Self {
             state: Arc::new(super::lock::HostMutex::new(state)),
             leaf_watch,
@@ -1190,6 +1193,7 @@ impl HostLock {
             claude_settings,
             lifecycle,
             device_id,
+            turn,
         }
     }
 
@@ -1266,6 +1270,17 @@ impl HostLock {
 
     pub(in crate::host) fn device_id(&self) -> Option<crate::device::DeviceId> {
         self.device_id.get()
+    }
+
+    pub(in crate::host) fn turn(&self) -> Option<DaemonTurn> {
+        self.turn
+    }
+
+    pub(in crate::host) fn run(&self) -> DaemonRun {
+        DaemonRun {
+            proof: self.proof.as_ref().clone(),
+            turn: self.turn,
+        }
     }
 
     #[cfg(test)]
@@ -1836,6 +1851,15 @@ impl SharedClientStanding {
         self.lock().peers.get(&client).and_then(|peer| peer.pid)
     }
 
+    /// The processes that are connected.
+    pub(in crate::host) fn peer_pids(&self) -> BTreeSet<u32> {
+        self.lock()
+            .peers
+            .values()
+            .filter_map(|peer| peer.pid)
+            .collect()
+    }
+
     pub(in crate::host) fn peer_process(
         &self,
         client: ClientId,
@@ -2006,6 +2030,7 @@ pub(crate) struct HostState {
     /// subscriber's queue, and cloning three `String`s per subscriber per frame
     /// made per-frame allocation scale with the number of attached views.
     proof: Arc<HostSessionProof>,
+    turn: Option<DaemonTurn>,
     pub(super) leaf_watch: Arc<super::lock::LeafWatchSet>,
     pub(super) device_id: SharedDeviceId,
     /// Where this daemon allocates each Codex conversation's own listener.
@@ -2361,7 +2386,8 @@ impl HostState {
     pub(super) fn enable_holder_recovery(&mut self) {
         self.recover_holders = true;
     }
-    pub(crate) fn new(proof: HostSessionProof) -> Self {
+    pub(crate) fn new(run: impl Into<DaemonRun>) -> Self {
+        let DaemonRun { proof, turn } = run.into();
         let leaf_watch = super::lock::LeafWatchSet::new();
         let proof = Arc::new(proof);
         let mail_posted = Arc::<super::model::MailPosted>::default();
@@ -2391,6 +2417,7 @@ impl HostState {
             worktree_removals: Default::default(),
             worktree_restores: Default::default(),
             proof,
+            turn,
             device_id: SharedDeviceId::new(Arc::clone(&leaf_watch)),
             codex_listeners: super::chat::SharedCodexListenerRoots::new(
                 super::chat::CodexListenerRoots::at(std::env::temp_dir()),
@@ -2520,6 +2547,11 @@ impl HostState {
             // The existing writer closes both stream directions when this
             // already-closed queue drains; its reader cannot hang final join.
             delivery.close_after_drain();
+            return delivery;
+        }
+        // Whoever comes too late for this daemon asks the next one.
+        if self.control_gate.is_closed() {
+            delivery.part(super::parting::last_word(self.proof()));
             return delivery;
         }
         self.clients.insert(client_id, Arc::clone(&delivery));
@@ -4757,6 +4789,14 @@ impl HostState {
             return true;
         }
         !self.startup_custody.is_empty() || self.recovery_owns_work()
+    }
+
+    /// Somebody asked for the stop that follows, so the daemon doesn't come
+    /// back by itself, whatever ends it from now on.
+    pub(crate) fn stay_away(&self) {
+        if !self.startup_blocks_shutdown() {
+            crate::daemon::supervision::SERVICE.leave();
+        }
     }
 
     pub(crate) fn request_shutdown(&mut self) {

@@ -31,6 +31,7 @@ pub use close_processes::fail_next_census_for_test;
 use close_processes::{FrozenFamily, ObservedFamily, RootIdentity, SessionStatus};
 pub use last_agent::LastAgentHint;
 use pty_reader::Reader;
+pub use pty_reader::stop_reading_output;
 use transcript::{TranscriptOptions, TranscriptWriter};
 pub use viewport::ViewportAnchor;
 use viewport::{ViewportAnchors, ViewportPosition};

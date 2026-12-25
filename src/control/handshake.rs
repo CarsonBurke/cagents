@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    model::HostSessionProof,
+    model::DaemonRun,
     terminal::ipc::{
         ClientEnvelope, ClientRequest, FrameError, MAX_FRAME_BYTES, PROTOCOL_VERSION,
         ProtocolErrorCode, ServerEnvelope, ServerMessage,
@@ -332,8 +332,7 @@ impl ControlClient {
             next_request_id: 1,
             policy,
         };
-        let (proof, capabilities, device_id) =
-            client.handshake(deadline, write_deadline, extend)?;
+        let (run, capabilities, device_id) = client.handshake(deadline, write_deadline, extend)?;
         client
             .stream
             .set_read_timeout(Some(io_timeout()))
@@ -344,7 +343,7 @@ impl ControlClient {
             .map_err(ControlError::Configure)?;
         Ok(Self {
             stream: client.stream,
-            proof,
+            run,
             device_id,
             protocol: policy.protocol(),
             capabilities,
@@ -428,14 +427,7 @@ impl HandshakeClient {
         deadline: Instant,
         write_deadline: Instant,
         extend: Option<impl FnOnce() -> Instant>,
-    ) -> Result<
-        (
-            HostSessionProof,
-            Capabilities,
-            Option<crate::device::DeviceId>,
-        ),
-        ControlError,
-    > {
+    ) -> Result<(DaemonRun, Capabilities, Option<crate::device::DeviceId>), ControlError> {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
         let protocol = self.policy.protocol();
@@ -488,6 +480,7 @@ impl HandshakeClient {
             mut envelope,
             capabilities: answer,
             device_id,
+            turn,
         }: Hello<ServerEnvelope> =
             decoding_from(protocol, || read_hello(&mut reader, MAX_FRAME_BYTES))
                 .map_err(|error| {
@@ -556,7 +549,11 @@ impl HandshakeClient {
         {
             local.record(device_id);
         }
-        Ok((proof.clone(), capabilities, device_id))
+        let run = DaemonRun {
+            proof: proof.clone(),
+            turn,
+        };
+        Ok((run, capabilities, device_id))
     }
 }
 

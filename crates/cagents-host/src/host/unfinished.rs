@@ -651,6 +651,7 @@ struct Shared {
     changed: Condvar,
     /// The writer is done with a batch.
     written: Condvar,
+    saved: Condvar,
 }
 
 #[derive(Default)]
@@ -663,6 +664,8 @@ struct Inner {
     /// wrote or failed to.
     taken: u64,
     tried: u64,
+    /// The writer is writing what it last found.
+    writing: bool,
     closed: bool,
     /// A chat last read as left unfinished has a coordinator, whose own work
     /// decides whether it shows.
@@ -765,6 +768,7 @@ impl Handle {
             }),
             changed: Condvar::new(),
             written: Condvar::new(),
+            saved: Condvar::new(),
         }));
         let writes = handle.clone();
         let thread = std::thread::Builder::new()
@@ -823,6 +827,7 @@ impl Handle {
                 };
                 inner.pending = false;
                 inner.taken += 1;
+                inner.writing = true;
                 let record = &mut inner.record;
                 let changes: Vec<_> = std::mem::take(&mut record.unwritten)
                     .into_iter()
@@ -860,8 +865,10 @@ impl Handle {
                     .latest
                     .write_again(latest.into_iter().map(|(id, _)| id));
             }
+            inner.writing = false;
             drop(inner);
             self.0.written.notify_all();
+            self.0.saved.notify_all();
             if closed {
                 return;
             }
@@ -885,6 +892,17 @@ impl Handle {
         if waited.timed_out() {
             tracing::warn!("what someone said of a chat is not on disk yet");
         }
+    }
+
+    /// Waits until every change so far was written or couldn't be, but only
+    /// until `deadline`.
+    pub(super) fn written_by(&self, deadline: std::time::Instant) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        drop(
+            self.0
+                .saved
+                .wait_timeout_while(self.lock(), left, |inner| inner.pending || inner.writing),
+        );
     }
 
     fn change<T>(&self, change: impl FnOnce(&mut Record) -> T) -> T {
