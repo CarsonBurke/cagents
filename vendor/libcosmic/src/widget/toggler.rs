@@ -360,10 +360,6 @@ impl<'a, Message> Widget<Message, crate::Theme, crate::Renderer> for Toggler<'a,
             }
             Event::Window(window::Event::Unfocused) => {
                 state.pressed = None;
-                if state.is_focused {
-                    state.unfocus();
-                    shell.request_redraw();
-                }
             }
             Event::Window(window::Event::RedrawRequested(now)) => {
                 state.anim.anim_done(self.duration);

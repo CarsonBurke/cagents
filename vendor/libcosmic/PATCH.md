@@ -36,6 +36,15 @@ The application regressions raise a tooltip and a popover from a control in an
 offset `button::custom` and check that each overlay is anchored to its control,
 with any ancestor translation applied once.
 
+# A switch keeps the keyboard while its window is away
+
+`Toggler` dropped its focus when the window lost it, which no other control
+does, so coming back left the keyboard nowhere, or wherever the application puts
+it when nothing holds it. It now forgets only a press the window took away.
+
+`settings_widgets::tests::a_switch_keeps_the_keyboard_while_the_window_is_away`
+in `crates/cagents-ui-kit` covers it.
+
 # Text input cursors stop blinking
 
 `TextInput` blinks with `iced_core::text::Blink` (see `vendor/iced-core`). Ten

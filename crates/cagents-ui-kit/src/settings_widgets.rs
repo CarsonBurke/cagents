@@ -592,6 +592,66 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_keeps_the_keyboard_while_the_window_is_away() {
+        use iced::advanced::{
+            Layout, Shell, clipboard, layout, mouse,
+            widget::{Id, Operation, Tree, operation::Focusable},
+        };
+        use iced::{Event, Rectangle, Size, keyboard, window};
+
+        struct Focus;
+        impl Operation for Focus {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+                state.focus();
+            }
+        }
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let size = Size::new(400.0, 200.0);
+        let mut setting = toggle("Show the status bar", "", false, |on| on).view("");
+        let mut tree = Tree::new(&setting);
+        let node = setting.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        let layout = Layout::new(&node);
+        setting
+            .as_widget_mut()
+            .operate(&mut tree, layout, &renderer, &mut Focus);
+        let space = keyboard::Key::Character(" ".into());
+        let mut messages = Vec::new();
+        for event in [
+            Event::Window(window::Event::Unfocused),
+            Event::Window(window::Event::Focused),
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: space.clone(),
+                modified_key: space,
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Space),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: Some(" ".into()),
+                repeat: false,
+            }),
+        ] {
+            setting.as_widget_mut().update(
+                &mut tree,
+                &event,
+                layout,
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &Rectangle::with_size(size),
+            );
+        }
+        assert_eq!(messages, [true]);
+    }
+
+    #[test]
     fn combined_editor_switches_keep_familiar_search_terms() {
         let settings = editor_options(
             false,
