@@ -920,15 +920,7 @@ impl Cagents {
             let agents = self.workspace_model.browser_agents.clone();
             self.browser_agents.labels = agents
                 .iter()
-                .map(|agent| {
-                    (
-                        agent.browser,
-                        crate::agent_execution::agent_label(
-                            &agent.name,
-                            Some(crate::model::BrowserSession::UNSITED),
-                        ),
-                    )
-                })
+                .map(|agent| (agent.browser, browser_agent_label(&agent.name)))
                 .collect();
             // A hand-over the model now shows, or can no longer show, is
             // no longer waited on.
@@ -1994,6 +1986,17 @@ impl Cagents {
         )
         .center(Length::Fill)
         .into()
+    }
+}
+
+/// The title an agent's browser pane shows: its owner's name plus `Browser`, or
+/// `"An agent · Browser"` when the owner name is blank or normalizes to nothing
+/// so it never collides with a user-opened bare `"Browser"` pane.
+fn browser_agent_label(name: &str) -> String {
+    if crate::names::normalize_card_name(name).is_some() {
+        crate::agent_execution::agent_label(name, Some(crate::model::BrowserSession::UNSITED))
+    } else {
+        format!("An agent · {}", crate::model::BrowserSession::UNSITED)
     }
 }
 
