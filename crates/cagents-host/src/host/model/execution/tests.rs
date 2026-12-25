@@ -7042,6 +7042,7 @@ fn mid_turn_provider_exit_and_note_interrupted_process_gone_free_same_boot_slots
             11,
         )
         .unwrap();
+    assert!(registry.claim_agent_dispatch(&exited, 12).unwrap());
     let exited_chat = chat_in_current();
     registry
         .bind_agent(
@@ -7050,7 +7051,6 @@ fn mid_turn_provider_exit_and_note_interrupted_process_gone_free_same_boot_slots
             HostedSession::Chat(exited_chat.clone()),
         )
         .unwrap();
-    assert!(registry.claim_agent_dispatch(&exited, 12).unwrap());
     assert_eq!(
         registry
             .record_native_agent_run_with_provider_end(
@@ -7136,11 +7136,11 @@ fn mid_turn_provider_exit_and_note_interrupted_process_gone_free_same_boot_slots
     // process exit; mismatched proofs and repeat calls are no-ops.
     request.idempotency_key = "live-interrupted".into();
     let live = registry.submit_agent(&Origin::User, &request, 20).unwrap();
+    assert!(registry.claim_agent_dispatch(&live, 21).unwrap());
     let live_chat = chat_in_current();
     registry
         .bind_agent(live.agent.id, None, HostedSession::Chat(live_chat.clone()))
         .unwrap();
-    assert!(registry.claim_agent_dispatch(&live, 21).unwrap());
     assert_eq!(
         registry
             .record_native_agent_run_with_provider_end(
