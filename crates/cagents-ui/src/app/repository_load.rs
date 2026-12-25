@@ -587,7 +587,7 @@ pub(super) fn load_repository_checkout(
     let shown = display_path(location);
     let repository = match service.discover(&directory, cancellation) {
         Ok(repository) => repository,
-        Err(error @ RepositoryError::NoWorkTree { ref git_dir }) => {
+        Err(ref error @ RepositoryError::NoWorkTree { ref git_dir }) => {
             if let Some(linked) = live_linked_worktree(git_dir, cancellation)
                 && let Ok(repository) = service.discover(&linked, cancellation)
             {
