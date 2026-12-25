@@ -691,7 +691,8 @@ impl EditorLanguageState {
 }
 
 /// What Tab does in the editors, which the shell decides for all of them,
-/// and the chord it binds to switching that, so the editor can say how.
+/// and the chords it binds to switching that and to finding text, so the
+/// editor can say how.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TabFocus<'a> {
     /// Tab and Shift+Tab move focus to the next and previous control rather
@@ -699,6 +700,10 @@ pub struct TabFocus<'a> {
     pub moves: bool,
     /// The first chord bound to [`RepositoryAction::ToggleTabFocus`], if any.
     pub toggle: Option<&'a str>,
+    /// The first chord bound to [`RepositoryAction::OpenFind`], if any.
+    pub find: Option<&'a str>,
+    /// The first chord bound to [`RepositoryAction::OpenReplace`], if any.
+    pub replace: Option<&'a str>,
 }
 
 impl TabFocus<'_> {

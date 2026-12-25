@@ -853,6 +853,7 @@ fn tab_moving_focus_leaves_tab_to_focus_traversal() {
     let tab = TabFocus {
         moves: true,
         toggle: Some("Ctrl+M"),
+        ..TabFocus::default()
     };
     let mut element = editable_document_view(card, &runtime, document, tab);
     let mut tree = Tree::new(&element);
@@ -908,8 +909,8 @@ fn file_editor_is_named_and_says_how_to_leave_it() {
     for (tab, description) in [
         (
             TabFocus {
-                moves: false,
                 toggle: Some("Ctrl+Shift+M"),
+                ..TabFocus::default()
             },
             "Tab indents. To leave the editor, press Escape, then Tab or Shift+Tab. \
              Press Ctrl+Shift+M to make Tab move focus instead.",
@@ -922,6 +923,7 @@ fn file_editor_is_named_and_says_how_to_leave_it() {
             TabFocus {
                 moves: true,
                 toggle: Some("Ctrl+Shift+M"),
+                ..TabFocus::default()
             },
             "Tab moves focus instead of indenting. Press Ctrl+Shift+M to indent with Tab again.",
         ),

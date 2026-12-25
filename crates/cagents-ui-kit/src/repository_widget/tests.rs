@@ -14443,6 +14443,75 @@ fn open_replace_shows_the_replace_row_and_focuses_what_is_next_to_type() {
     );
 }
 
+/// Ctrl+H in the text and in the Find field asks for Replace, but not over a
+/// rendered preview, whose text can't be edited, nor in an independent editor
+/// window, whose own table of shortcuts has the command.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn ctrl_h_asks_for_replace_where_the_text_can_be_edited() {
+    let press = |key: &str, modifiers| keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character(key.into()),
+        modified_key: keyboard::Key::Character(key.into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyH),
+        location: keyboard::Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    };
+    let card = CardId::new();
+    let ctrl_h = press("h", keyboard::Modifiers::CTRL);
+    assert!(matches!(
+        view::find_field_key(card, false, true, &ctrl_h),
+        Some(RepositoryAction::OpenReplace { .. })
+    ));
+    assert!(view::find_field_key(card, false, false, &ctrl_h).is_none());
+    for modifiers in [
+        keyboard::Modifiers::empty(),
+        keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+        keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT,
+    ] {
+        assert!(view::find_field_key(card, false, true, &press("h", modifiers)).is_none());
+    }
+
+    let in_text = |runtime: &RepositoryRuntime| {
+        use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
+        use cosmic::iced::{Rectangle, Size, mouse};
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut element = editor_surface(card, runtime, TabFocus::default());
+        let mut tree = Tree::new(&element);
+        let bounds = Rectangle::with_size(Size::new(600.0, 400.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut iced::advanced::widget::operation::focusable::focus::<()>(editor_focus_id(card)),
+        );
+        let mut published = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Keyboard(ctrl_h.clone()),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut published),
+            &bounds,
+        );
+        published
+            .iter()
+            .any(|action| matches!(action, RepositoryAction::OpenReplace { .. }))
+    };
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "a.rs", "fn a() {}\n");
+    assert!(in_text(&runtime));
+    runtime.set_standalone(true);
+    assert!(!in_text(&runtime));
+}
+
 fn large_unicode_replacement_fixture() -> (CardId, RepositoryRuntime, String) {
     let card = CardId::new();
     let original = "λa𝄞\r\n".repeat(10_000);
@@ -18695,8 +18764,8 @@ fn the_editor_says_how_the_keyboard_leaves_it() {
     let card = CardId::new();
     let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "a.rs", "fn a() {}\n");
     let indents = TabFocus {
-        moves: false,
         toggle: Some("Ctrl+Shift+M"),
+        ..TabFocus::default()
     };
     let moves = TabFocus {
         moves: true,
@@ -19068,13 +19137,18 @@ fn editor_context_menu_exposes_lsp_navigation_when_attached_and_tracks_right_cli
     assert_eq!(runtime.line_text(1).as_deref(), Some("fn second() {}"));
     assert_eq!(runtime.line_text(9), None);
 
-    // Without an attached LSP document, only edit/clipboard commands appear.
+    let keys = TabFocus {
+        find: Some("Ctrl+F"),
+        replace: Some("Ctrl+H"),
+        ..TabFocus::default()
+    };
+    // Without an attached LSP document, only edit/clipboard/find commands appear.
     let DocumentState::Editable(doc) = &runtime.document else {
         panic!("expected editable document");
     };
-    let without_lsp = view::editor_context_menu(card, doc, false, false, None);
-    // Toggle comment follows the 6 commands, with 2 dividers.
-    assert_eq!(without_lsp.len(), 9);
+    let without_lsp = view::editor_context_menu(card, doc, false, false, None, keys);
+    // Find, Replace and Toggle comment follow the 6 commands, with 3 dividers.
+    assert_eq!(without_lsp.len(), 12);
 
     // With an attached LSP document, Go to definition, Find references,
     // Rename symbol, Quick fix and Format file follow, targeting the recorded context-menu position.
@@ -19094,8 +19168,9 @@ fn editor_context_menu_exposes_lsp_navigation_when_attached_and_tracks_right_cli
         false,
         runtime.lsp_document().is_some(),
         runtime.language.context_menu_at,
+        keys,
     );
-    assert_eq!(with_lsp.len(), 14);
+    assert_eq!(with_lsp.len(), 17);
 
     // Any normal editor action clears the stale right-click anchor.
     drop(runtime.update(RepositoryAction::EditorAction {

@@ -1903,8 +1903,9 @@ the moment an alert is sent can lose or repeat it.
   **Enter** replaces and **Ctrl+Enter** or **Ctrl+Alt+Enter** replaces all.
   Replace all keeps your caret and view where they were and is one undo step;
   undoing it returns the caret to where it was. After you move the caret,
-  next and previous match start from it. In ceditor, **Ctrl+H** opens Find with
-  the replacement field.
+  next and previous match start from it. **Ctrl+H** in the text or in Find
+  opens Find with the replacement field, except on a Mac. The right-click menu
+  has **Find** and **Replace** too, on every system.
 
 ### Errors, completion and definitions
 

@@ -14030,6 +14030,20 @@ fn editor_find_respects_configured_f3_shortcuts() {
     }
 }
 
+/// The editor's menu names the chords in use: Find's as the reader bound it,
+/// and Ctrl+H for Replace unless they gave that to another command.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn the_editor_menu_is_given_the_find_and_replace_chords_in_use() {
+    let mut app = context_inspector_test_app(true);
+    assert_eq!(app.tab_focus().find, Some("Ctrl+F"));
+    assert_eq!(app.tab_focus().replace, Some("Ctrl+H"));
+    app.settings.keyboard_shortcuts.find_in_pane = settings::parse_chords("Alt+Shift+F");
+    app.settings.keyboard_shortcuts.command_palette = settings::parse_chords("Ctrl+H");
+    assert_eq!(app.tab_focus().find, Some("Alt+Shift+F"));
+    assert_eq!(app.tab_focus().replace, None);
+}
+
 #[test]
 fn find_navigation_retires_shown_and_pending_completion_across_caret_round_trip() {
     let executor = current_thread_runtime();

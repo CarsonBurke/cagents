@@ -260,16 +260,28 @@ impl State {
 }
 
 impl Cagents {
-    /// What Tab does in the file editors, and the chord that switches it.
+    /// What Tab does in the file editors, the chord that switches it, and
+    /// those that find and replace.
     pub(super) fn tab_focus(&self) -> repository_widget::TabFocus<'_> {
+        use workspace_widget::GlobalShortcut;
+        let shortcuts = &self.settings.keyboard_shortcuts;
+        let bound = |action| {
+            workspace_widget::shortcut_keys(action, shortcuts)
+                .first()
+                .map(String::as_str)
+        };
         repository_widget::TabFocus {
             moves: self.tab_moves_focus,
-            toggle: workspace_widget::shortcut_keys(
-                workspace_widget::GlobalShortcut::ToggleTabFocus,
-                &self.settings.keyboard_shortcuts,
-            )
-            .first()
-            .map(String::as_str),
+            toggle: bound(GlobalShortcut::ToggleTabFocus),
+            find: bound(GlobalShortcut::FindInPane),
+            // A command the reader gave this chord to takes it first.
+            replace: crate::shortcut_hints::REPLACE_IN_FILE.filter(|chord| {
+                !shortcuts
+                    .actions()
+                    .into_iter()
+                    .flatten()
+                    .any(|bound| bound.eq_ignore_ascii_case(chord))
+            }),
         }
     }
 

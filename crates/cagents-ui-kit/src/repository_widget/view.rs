@@ -130,6 +130,8 @@ enum EditorMenuCommand {
     Undo(CardId),
     Redo(CardId),
     Clipboard(CardId, ClipboardOp),
+    Find(CardId),
+    Replace(CardId),
     Definition(CardId, Option<LspPosition>),
     References(CardId, Option<LspPosition>),
     ToggleComment(CardId),
@@ -146,6 +148,8 @@ impl widget::menu::Action for EditorMenuCommand {
             Self::Undo(card) => RepositoryAction::Undo { card },
             Self::Redo(card) => RepositoryAction::Redo { card },
             Self::Clipboard(card, op) => RepositoryAction::Clipboard { card, op },
+            Self::Find(card) => RepositoryAction::OpenFind { card },
+            Self::Replace(card) => RepositoryAction::OpenReplace { card },
             Self::Definition(card, at) => RepositoryAction::Language {
                 card,
                 action: EditorLspAction::Definition(at),
@@ -175,9 +179,9 @@ fn refactor_action(card: CardId, action: RefactorAction) -> RepositoryAction {
     }
 }
 
-/// The editor's context menu: history, clipboard, and (when a language server
-/// is attached) navigation actions, each showing the chord that does the same
-/// thing.
+/// The editor's context menu: history, clipboard, find, and (when a language
+/// server is attached) navigation actions, each showing the chord that does
+/// the same thing. `keys` names the ones the shell binds.
 /// While a Reload reads the file, `reading` leaves only the commands that
 /// don't edit or query the reloaded buffer (Copy and Select all) available.
 pub(super) fn editor_context_menu(
@@ -186,16 +190,22 @@ pub(super) fn editor_context_menu(
     reading: bool,
     has_lsp: bool,
     lsp_target: Option<LspPosition>,
+    keys: TabFocus<'_>,
 ) -> Vec<widget::menu::Tree<RepositoryAction>> {
     use widget::menu::{Item, KeyBind, key_bind::Modifier};
-    let chord = |modifiers: &[Modifier], key: &str| KeyBind {
-        modifiers: modifiers.to_vec(),
-        key: iced::keyboard::Key::Character(key.into()),
+    let chord = |modifiers: &[Modifier], key: &str| {
+        Some(KeyBind {
+            modifiers: modifiers.to_vec(),
+            key: iced::keyboard::Key::Character(key.into()),
+        })
     };
-    let named = |modifiers: &[Modifier], key: iced::keyboard::key::Named| KeyBind {
-        modifiers: modifiers.to_vec(),
-        key: iced::keyboard::Key::Named(key),
+    let named = |modifiers: &[Modifier], key: iced::keyboard::key::Named| {
+        Some(KeyBind {
+            modifiers: modifiers.to_vec(),
+            key: iced::keyboard::Key::Named(key),
+        })
     };
+    let shell = |key: Option<&str>| key.and_then(crate::workspace_widget::menu_keybind);
     let ctrl = [Modifier::Ctrl];
     let mut entries = vec![
         (
@@ -233,6 +243,18 @@ pub(super) fn editor_context_menu(
             EditorMenuCommand::Clipboard(card, ClipboardOp::SelectAll),
             chord(&ctrl, "a"),
             true,
+        ),
+        (
+            "Find",
+            EditorMenuCommand::Find(card),
+            shell(keys.find),
+            !reading,
+        ),
+        (
+            "Replace",
+            EditorMenuCommand::Replace(card),
+            shell(keys.replace),
+            !reading,
         ),
     ];
     if document.indent_syntax().has_comments() {
@@ -278,11 +300,12 @@ pub(super) fn editor_context_menu(
     }
     let key_binds = entries
         .iter()
-        .map(|(_, command, chord, _)| (chord.clone(), *command))
+        .filter_map(|(_, command, chord, _)| Some((chord.clone()?, *command)))
         .collect::<HashMap<_, _>>();
-    let mut items = Vec::with_capacity(entries.len() + 2);
+    let mut items = Vec::with_capacity(entries.len() + 3);
     for (index, (label, command, _, enabled)) in entries.into_iter().enumerate() {
-        if index == 2 || index == 6 {
+        // After history, the clipboard and find.
+        if matches!(index, 2 | 6 | 8) {
             items.push(Item::Divider);
         }
         items.push(if enabled {
@@ -1186,6 +1209,7 @@ pub(super) fn find_strip<'a>(
     };
     let matched = total != 0;
     let has_editor_results = runtime.has_editor_results();
+    let replaces = binds_replace(runtime);
     let mut row: Vec<Element<'a, RepositoryAction>> = Vec::new();
     if buffer {
         row.push(
@@ -1215,36 +1239,7 @@ pub(super) fn find_strip<'a>(
             focused: false,
         })
         .width(Length::Fill),
-        move |event| {
-            let keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(key),
-                modifiers,
-                ..
-            } = event
-            else {
-                return None;
-            };
-            match key {
-                keyboard::key::Named::Escape => Some(if has_editor_results {
-                    RepositoryAction::Language {
-                        card,
-                        action: EditorLspAction::Dismiss,
-                    }
-                } else {
-                    RepositoryAction::CloseFind { card }
-                }),
-                keyboard::key::Named::Enter
-                    if !modifiers.control() && !modifiers.alt() && !modifiers.logo() =>
-                {
-                    Some(if modifiers.shift() {
-                        RepositoryAction::FindPrevious { card }
-                    } else {
-                        RepositoryAction::FindNext { card }
-                    })
-                }
-                _ => None,
-            }
-        },
+        move |event| find_field_key(card, has_editor_results, replaces, event),
     ));
     // A count is read off the cache the search filled in; an empty query has
     // not searched for anything and says nothing rather than "No results".
@@ -1406,6 +1401,68 @@ pub(super) fn find_strip<'a>(
             .width(Length::Fill)
             .into(),
     )
+}
+
+/// Whether the editor itself answers [`replace_chord`]. An independent
+/// editor window has the command in its own table of shortcuts, where the
+/// reader may have given the chord to something else.
+fn binds_replace(runtime: &RepositoryRuntime) -> bool {
+    !runtime.standalone && runtime.editable_surface_visible()
+}
+
+/// Whether a key press opens Find with its Replace row: Ctrl+H, except on
+/// macOS, where that deletes backwards and Cmd+H hides the application.
+fn replace_chord(
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+) -> bool {
+    !cfg!(target_os = "macos")
+        && modifiers == keyboard::Modifiers::CTRL
+        && crate::interaction::latin_key(key, physical_key) == Some('h')
+}
+
+/// Keys the Find field answers while it has the keyboard: Enter and
+/// Shift+Enter step through the matches, Escape closes Find, and where the
+/// field is over text that `replaces`, Ctrl+H shows the Replace row.
+pub(super) fn find_field_key(
+    card: CardId,
+    has_editor_results: bool,
+    replaces: bool,
+    event: &keyboard::Event,
+) -> Option<RepositoryAction> {
+    let keyboard::Event::KeyPressed {
+        key,
+        physical_key,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    match key {
+        _ if replaces && replace_chord(key, *physical_key, *modifiers) => {
+            Some(RepositoryAction::OpenReplace { card })
+        }
+        keyboard::Key::Named(keyboard::key::Named::Escape) => Some(if has_editor_results {
+            RepositoryAction::Language {
+                card,
+                action: EditorLspAction::Dismiss,
+            }
+        } else {
+            RepositoryAction::CloseFind { card }
+        }),
+        keyboard::Key::Named(keyboard::key::Named::Enter)
+            if !modifiers.control() && !modifiers.alt() && !modifiers.logo() =>
+        {
+            Some(if modifiers.shift() {
+                RepositoryAction::FindPrevious { card }
+            } else {
+                RepositoryAction::FindNext { card }
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Keys the Replace field answers while it has the keyboard: Enter replaces
@@ -2702,11 +2759,11 @@ pub(super) fn editable_document_view<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     document: &'a EditorDocument,
-    tab: TabFocus<'_>,
+    keys: TabFocus<'_>,
 ) -> Element<'a, RepositoryAction> {
     // Tab indents here, so a reader who arrived by Tab learns how to go on.
-    let hint = if runtime.keyboard_focus && !tab.moves && !runtime.retains_reload_buffer() {
-        tab_exit_hint(tab)
+    let hint = if runtime.keyboard_focus && !keys.moves && !runtime.retains_reload_buffer() {
+        tab_exit_hint(keys)
     } else {
         iced::widget::Space::new().into()
     };
@@ -2716,7 +2773,8 @@ pub(super) fn editable_document_view<'a>(
     let mut error_rows = vec![hint];
     error_rows.extend(disk_notice(card, runtime, document));
     error_rows.extend(refactor_notice(card, runtime));
-    let tab_moves = tab.moves;
+    let tab_moves = keys.moves;
+    let replaces = binds_replace(runtime);
     let reading = runtime.retains_reload_buffer();
     let comparison = runtime.current_disk_comparison();
     let content: Element<'a, RepositoryAction> = if let Some(comparison) = comparison {
@@ -2926,7 +2984,7 @@ pub(super) fn editable_document_view<'a>(
                     .unwrap_or(document.path.as_os_str())
                     .to_string_lossy(),
             )
-            .description(tab.description())
+            .description(keys.description())
             .on_focus(move |change| RepositoryAction::EditorFocus { card, change })
             .assumed_focus(runtime.keyboard_focus)
             .highlight_with::<crate::editor_highlight::Highlighter>(
@@ -3017,6 +3075,11 @@ pub(super) fn editable_document_view<'a>(
                         card,
                         edit,
                     }));
+                }
+                if replaces && replace_chord(&press.key, press.physical_key, press.modifiers) {
+                    return Some(text_editor::Binding::Custom(
+                        RepositoryAction::OpenReplace { card },
+                    ));
                 }
                 let action = match &press.key {
                     _ if crate::interaction::completion_chord(
@@ -3135,6 +3198,7 @@ pub(super) fn editable_document_view<'a>(
                 reading,
                 runtime.lsp_document.is_some(),
                 runtime.language.context_menu_at,
+                keys,
             ),
         )
     };
