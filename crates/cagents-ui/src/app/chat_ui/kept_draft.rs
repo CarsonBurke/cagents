@@ -1619,6 +1619,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let card = draft_chat_in(&mut app, Provider::Claude, directory.path());
         write(&mut app, card, "Draft before the switch");
+        let caption = leave_unsent(&mut app, card, 16);
         drop(app.handle_chat_ui(Action::Switch(card)));
         let target = app.chat_ui.phases[&card].target();
         drop(app.handle_chat_ui(Action::ReturnedLocally(target, Ok(()))));
@@ -1633,6 +1634,13 @@ mod tests {
             app.persistent_workspace().kept_chat_drafts[&card].text,
             "Draft before the switch"
         );
+        assert_eq!(app.chat_ui.kept_attachments[&card].caption(), caption);
+        assert!(
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message.contains("until it closes"))
+        );
+        assert_eq!(app.window_close_transient_blocker(), None);
     }
 
     #[test]
