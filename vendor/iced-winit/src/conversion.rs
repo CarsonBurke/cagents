@@ -12,7 +12,7 @@ use crate::core::mouse;
 use crate::core::theme;
 use crate::core::touch;
 use crate::core::window;
-use crate::core::{Event, Point, Size};
+use crate::core::{Event, Point, Rectangle, Size};
 use iced_futures::core::event::PlatformSpecific;
 use winit::dpi::PhysicalPosition;
 use winit::event::ButtonSource;
@@ -585,6 +585,96 @@ pub fn position(
                 None
             }
         }
+    }
+}
+
+/// A monitor's place on the desktop, in logical pixels.
+pub fn monitor_bounds(
+    monitor: &winit::monitor::MonitorHandle,
+) -> Option<Rectangle> {
+    let scale_factor = monitor.scale_factor();
+    let position = monitor.position()?.to_logical(scale_factor);
+    let size = monitor
+        .current_video_mode()?
+        .size()
+        .to_logical(scale_factor);
+
+    Some(Rectangle::new(
+        Point::new(position.x, position.y),
+        Size::new(size.width, size.height),
+    ))
+}
+
+/// `settings` for a window all of which can be reached: where and as large as
+/// asked while `monitors` show its corners, or else on the one that shows most
+/// of it, by default the first. A place from an earlier run can be on a monitor
+/// that is gone, or that has fewer pixels now.
+pub fn within(
+    monitors: &[Rectangle],
+    settings: window::Settings,
+) -> window::Settings {
+    let Some(first) = monitors.first() else {
+        return settings;
+    };
+    // Its smallest size would undo the fit where the monitor has less.
+    let fitting = |monitor: &Rectangle| {
+        let fit = |size: Size| {
+            Size::new(
+                size.width.min(monitor.width),
+                size.height.min(monitor.height),
+            )
+        };
+        (fit(settings.size), settings.min_size.map(fit))
+    };
+    let window::Position::Specific(corner) = settings.position else {
+        let (size, min_size) = fitting(first);
+        return window::Settings {
+            size,
+            min_size,
+            ..settings
+        };
+    };
+
+    let window = Rectangle::new(corner, settings.size);
+    let right = window.x + (window.width - 1.0).max(0.0);
+    let bottom = window.y + (window.height - 1.0).max(0.0);
+    let shows_all = [
+        corner,
+        Point::new(right, window.y),
+        Point::new(window.x, bottom),
+        Point::new(right, bottom),
+    ]
+    .into_iter()
+    .all(|corner| monitors.iter().any(|monitor| monitor.contains(corner)));
+    if shows_all {
+        return settings;
+    }
+
+    let shown = |monitor: &Rectangle| {
+        monitor
+            .intersection(&window)
+            .map_or(0.0, |shown| shown.area())
+    };
+    let monitor = monitors.iter().fold(first, |most, monitor| {
+        if shown(monitor) > shown(most) {
+            monitor
+        } else {
+            most
+        }
+    });
+    let (size, min_size) = fitting(monitor);
+    let along = |start: f32, length: f32, from: f32, room: f32| {
+        start.min(from + room - length).max(from)
+    };
+    let corner = Point::new(
+        along(window.x, size.width, monitor.x, monitor.width),
+        along(window.y, size.height, monitor.y, monitor.height),
+    );
+    window::Settings {
+        position: window::Position::Specific(corner),
+        size,
+        min_size,
+        ..settings
     }
 }
 

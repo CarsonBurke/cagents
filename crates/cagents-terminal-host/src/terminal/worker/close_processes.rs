@@ -22,6 +22,11 @@ use crate::{
 #[cfg(target_os = "linux")]
 use std::{io::Read, os::fd::AsRawFd, os::unix::fs::DirEntryExt};
 
+pub(super) mod freeze_journal;
+use freeze_journal::FreezeJournal;
+pub(super) use freeze_journal::FreezeScope;
+pub use freeze_journal::recover_orphaned_freezes_in_runtime;
+
 #[cfg(target_os = "linux")]
 mod tree;
 #[cfg(target_os = "linux")]
@@ -132,6 +137,8 @@ pub(super) struct RootIdentity {
     /// The holder, when the family is confined to its process tree.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     reaper: Option<FamilyReaper>,
+    /// Registry identity for close-time crash recovery journals.
+    freeze_scope: Option<FreezeScope>,
 }
 
 impl RootIdentity {
@@ -139,6 +146,7 @@ impl RootIdentity {
         pid: libc::pid_t,
         executable: Option<File>,
         reaper: Option<&FamilyReaper>,
+        freeze_scope: Option<FreezeScope>,
     ) -> io::Result<Self> {
         let process = read_process(pid)?;
         let pidfd = open_target(&process)?;
@@ -158,6 +166,7 @@ impl RootIdentity {
                     .map_err(|error| tracing::warn!(%error, "terminal holder handle unavailable"))
                     .ok()
             }),
+            freeze_scope,
         })
     }
 
@@ -182,6 +191,7 @@ impl RootIdentity {
         start: u64,
         pidfd: PinnedProcess,
         reaper: Option<&FamilyReaper>,
+        freeze_scope: Option<FreezeScope>,
     ) -> Self {
         Self {
             process: CloseProcess {
@@ -197,6 +207,7 @@ impl RootIdentity {
             executable: None,
             kill_receipt: Arc::new(Mutex::new(false)),
             reaper: reaper.and_then(|reaper| reaper.try_clone().ok()),
+            freeze_scope,
         }
     }
 
@@ -341,6 +352,9 @@ pub(super) struct FrozenFamily {
     /// daemon or hold another session, and why. It may also be this
     /// terminal's work, so a close asks first and names it after.
     suspected: Vec<(CloseProcess, &'static str)>,
+    /// Crash-only journal of targets we issued `SIGSTOP` to. Unlinked only
+    /// once all capture-owned stops have been resumed or killed.
+    journal: FreezeJournal,
 }
 
 impl FrozenFamily {
@@ -441,7 +455,7 @@ impl FrozenFamily {
                 .pidfd
                 .try_clone()
                 .map_err(|error| error.to_string())?;
-            if let Some(target) = Self::stop(current, pidfd, deadline)? {
+            if let Some(target) = Self::stop(&mut family.journal, current, pidfd, deadline)? {
                 family.targets.push(target);
             }
         }
@@ -512,7 +526,7 @@ impl FrozenFamily {
                     }
                     Err(error) => return Err(error.to_string()),
                 };
-                if let Some(target) = Self::stop(process, pidfd, deadline)? {
+                if let Some(target) = Self::stop(&mut family.journal, process, pidfd, deadline)? {
                     family.targets.push(target);
                 }
                 settled = false;
@@ -601,6 +615,7 @@ impl FrozenFamily {
             root_kill_receipt: Arc::clone(&root.kill_receipt),
             root_exited: true,
             suspected: Vec::new(),
+            journal: FreezeJournal::new(root.freeze_scope.clone()),
         })
     }
 
@@ -620,9 +635,10 @@ impl FrozenFamily {
             root_kill_receipt: Arc::clone(&root.kill_receipt),
             root_exited: false,
             suspected: Vec::new(),
+            journal: FreezeJournal::new(root.freeze_scope.clone()),
         };
         let pidfd = root.pidfd.try_clone().map_err(|error| error.to_string())?;
-        let root = Self::stop(current, pidfd, deadline)?
+        let root = Self::stop(&mut family.journal, current, pidfd, deadline)?
             .ok_or("Terminal child exited during close inspection")?;
         // Ending the root is what hangs up a member that can't be signalled.
         if root.unstoppable {
@@ -695,7 +711,7 @@ impl FrozenFamily {
                     }
                     Err(error) => return Err(error.to_string()),
                 };
-                if let Some(target) = Self::stop(process, pidfd, deadline)? {
+                if let Some(target) = Self::stop(&mut family.journal, process, pidfd, deadline)? {
                     family.targets.push(target);
                 }
                 settled = false;
@@ -787,6 +803,7 @@ impl FrozenFamily {
     /// left behind. That member has nothing left to stop, so it is no more a
     /// failure here than one gone before it could be pinned.
     fn stop(
+        journal: &mut FreezeJournal,
         process: CloseProcess,
         pidfd: PinnedProcess,
         deadline: Instant,
@@ -818,6 +835,9 @@ impl FrozenFamily {
         #[cfg(not(target_os = "linux"))]
         let already_quiescent = quiescent(target.identity.state);
         if !already_quiescent {
+            if let Ok(pid) = u32::try_from(target.identity.pid) {
+                journal.record(pid, target.identity.start);
+            }
             match signal(&target.pidfd, libc::SIGSTOP) {
                 Ok(()) => target.resume = true,
                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
@@ -929,6 +949,9 @@ impl FrozenFamily {
                 }
             }
         }
+        if self.targets.iter().all(|target| !target.resume) {
+            self.journal.unlink();
+        }
         failure.map_or(Ok(()), Err)
     }
 
@@ -1031,6 +1054,9 @@ impl FrozenFamily {
                     });
                 }
             }
+        }
+        if self.targets.iter().all(|target| !target.resume) {
+            self.journal.unlink();
         }
         failure.map_or(Ok(()), Err)
     }
@@ -1192,6 +1218,7 @@ impl Drop for FrozenFamily {
     fn drop(&mut self) {
         // Resume children before their shell. Preserve pre-existing stopped jobs.
         while self.targets.pop().is_some() {}
+        self.journal.unlink();
     }
 }
 
@@ -2756,7 +2783,7 @@ mod tests {
     #[test]
     fn frozen_family_requires_a_stable_census_even_without_new_targets() {
         let child = isolated_child("exec sleep 60");
-        let root = RootIdentity::capture(child.0.id() as libc::pid_t, None, None).unwrap();
+        let root = RootIdentity::capture(child.0.id() as libc::pid_t, None, None, None).unwrap();
         // First model a live PID hidden from procfs. Then model complete
         // stat reads followed by an unclassified PID in the directory.
         for (pids, expected_errors) in [
@@ -2822,6 +2849,7 @@ mod tests {
             root_kill_receipt: Arc::new(Mutex::new(false)),
             root_exited: false,
             suspected: Vec::new(),
+            journal: FreezeJournal::new(None),
         };
         assert!(family.only_agent_tree(11));
         family.targets.push(target(13, 10));
@@ -2870,6 +2898,7 @@ mod tests {
             root_kill_receipt: Arc::new(Mutex::new(false)),
             root_exited: false,
             suspected: Vec::new(),
+            journal: FreezeJournal::new(None),
         };
         assert!(!frozen(std::slice::from_ref(&helper)).has_jobs());
         assert!(frozen(&[helper.clone(), job.clone()]).has_jobs());
@@ -3121,7 +3150,7 @@ mod tests {
     #[test]
     fn a_root_is_exiting_from_its_exit_until_after_it_is_reaped() {
         let running = isolated_child("exec sleep 60");
-        let root = RootIdentity::capture(running.0.id() as libc::pid_t, None, None).unwrap();
+        let root = RootIdentity::capture(running.0.id() as libc::pid_t, None, None, None).unwrap();
         assert!(!root.exiting());
 
         let mut child = isolated_child("exit 0");
@@ -3132,6 +3161,7 @@ mod tests {
             executable: None,
             kill_receipt: Arc::default(),
             reaper: None,
+            freeze_scope: None,
         };
         assert!(exited.exiting());
         assert!(child.0.wait().unwrap().success());
@@ -3148,8 +3178,14 @@ mod tests {
             let (process, pin) = exited_member(&child);
             assert!(child.0.wait().unwrap().success());
             let process = CloseProcess { state, ..process };
+            let mut journal = FreezeJournal::new(None);
             assert!(matches!(
-                FrozenFamily::stop(process, pin, Instant::now() + Duration::from_secs(2)),
+                FrozenFamily::stop(
+                    &mut journal,
+                    process,
+                    pin,
+                    Instant::now() + Duration::from_secs(2)
+                ),
                 Ok(None)
             ));
         }
@@ -3159,7 +3195,7 @@ mod tests {
     #[test]
     fn a_member_that_exits_as_it_is_stopped_is_not_admitted_as_work() {
         let running = isolated_child("exec sleep 60");
-        let root = RootIdentity::capture(running.0.id() as libc::pid_t, None, None).unwrap();
+        let root = RootIdentity::capture(running.0.id() as libc::pid_t, None, None, None).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut family = FrozenFamily::freeze_root(&root, deadline).unwrap();
         let exited = isolated_child("exit 0");
@@ -3196,7 +3232,7 @@ mod tests {
     #[test]
     fn a_member_that_refuses_signals_is_work_and_does_not_hold_up_the_others() {
         let running = isolated_child("exec sleep 60");
-        let root = RootIdentity::capture(running.0.id() as libc::pid_t, None, None).unwrap();
+        let root = RootIdentity::capture(running.0.id() as libc::pid_t, None, None, None).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut family = FrozenFamily::freeze_root(&root, deadline).unwrap();
         let mut refusing = isolated_child("exec sleep 60");
@@ -3237,12 +3273,14 @@ mod tests {
     #[test]
     fn a_zombie_member_its_parent_reaps_leaves_the_stopped_family_confirmed() {
         let running = isolated_child("exec sleep 60");
-        let root = RootIdentity::capture(running.0.id() as libc::pid_t, None, None).unwrap();
+        let root = RootIdentity::capture(running.0.id() as libc::pid_t, None, None, None).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut family = FrozenFamily::freeze_root(&root, deadline).unwrap();
         let mut exited = isolated_child("exit 0");
         let (process, pin) = exited_member(&exited);
-        let zombie = FrozenFamily::stop(process, pin, deadline).unwrap().unwrap();
+        let zombie = FrozenFamily::stop(&mut family.journal, process, pin, deadline)
+            .unwrap()
+            .unwrap();
         assert_eq!(zombie.identity.state, b'Z');
         family.targets.push(zombie);
         assert!(exited.0.wait().unwrap().success());
@@ -3265,7 +3303,7 @@ mod tests {
         let child = isolated_child("kill -STOP $$; exec /bin/sleep 60");
         wait_child_state(&child, libc::WSTOPPED);
         let root =
-            RootIdentity::capture(child.0.id() as libc::pid_t, Some(expected), None).unwrap();
+            RootIdentity::capture(child.0.id() as libc::pid_t, Some(expected), None, None).unwrap();
         assert!(
             !root.original_executable(),
             "the intermediate shell is not the launch image"
@@ -3339,7 +3377,7 @@ mod tests {
     #[test]
     fn dropping_frozen_family_releases_its_stops_but_preserves_existing_stopped_jobs() {
         let running = isolated_child("exec sleep 60");
-        let root = RootIdentity::capture(running.0.id() as libc::pid_t, None, None).unwrap();
+        let root = RootIdentity::capture(running.0.id() as libc::pid_t, None, None, None).unwrap();
         let family = freeze_just_started(&root);
         assert_eq!(read_process(root.process.pid).unwrap().state, b'T');
         drop(family);
@@ -3347,7 +3385,7 @@ mod tests {
 
         let stopped = isolated_child("kill -STOP $$; exec sleep 60");
         wait_child_state(&stopped, libc::WSTOPPED);
-        let root = RootIdentity::capture(stopped.0.id() as libc::pid_t, None, None).unwrap();
+        let root = RootIdentity::capture(stopped.0.id() as libc::pid_t, None, None, None).unwrap();
         let family =
             FrozenFamily::freeze_root(&root, Instant::now() + Duration::from_secs(2)).unwrap();
         drop(family);
@@ -3357,7 +3395,7 @@ mod tests {
     #[test]
     fn expired_census_does_not_leave_its_child_stopped() {
         let child = isolated_child("exec sleep 60");
-        let root = RootIdentity::capture(child.0.id() as libc::pid_t, None, None).unwrap();
+        let root = RootIdentity::capture(child.0.id() as libc::pid_t, None, None, None).unwrap();
         assert!(FrozenFamily::capture(&root, Instant::now()).is_err());
         assert!(!quiescent(read_process(root.process.pid).unwrap().state));
     }
@@ -3366,7 +3404,7 @@ mod tests {
     fn kill_receipt_requires_a_live_root_and_a_successful_signal() {
         let child = isolated_child("kill -STOP $$; exec sleep 60");
         wait_child_state(&child, libc::WSTOPPED);
-        let root = RootIdentity::capture(child.0.id() as libc::pid_t, None, None).unwrap();
+        let root = RootIdentity::capture(child.0.id() as libc::pid_t, None, None, None).unwrap();
         let mut family =
             FrozenFamily::freeze_root(&root, Instant::now() + Duration::from_secs(2)).unwrap();
         assert!(family.kill(Instant::now()).is_err());
@@ -3378,7 +3416,7 @@ mod tests {
 
         let exited = isolated_child("kill -STOP $$; exec sleep 60");
         wait_child_state(&exited, libc::WSTOPPED);
-        let root = RootIdentity::capture(exited.0.id() as libc::pid_t, None, None).unwrap();
+        let root = RootIdentity::capture(exited.0.id() as libc::pid_t, None, None, None).unwrap();
         // An unrelated killer wins before close inspection. Leave the child
         // unreaped, so pidfd SIGKILL may succeed without causing its exit.
         signal(&root.pidfd, libc::SIGKILL).unwrap();
@@ -3423,9 +3461,15 @@ mod tests {
         let pin = open_target(&job).unwrap();
         assert!(!pin.exited().unwrap());
 
-        let stopped = FrozenFamily::stop(job.clone(), pin, Instant::now() + Duration::from_secs(5))
-            .unwrap()
-            .expect("live zombie leader must be stopped, not dropped");
+        let mut journal = FreezeJournal::new(None);
+        let stopped = FrozenFamily::stop(
+            &mut journal,
+            job.clone(),
+            pin,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap()
+        .expect("live zombie leader must be stopped, not dropped");
         assert!(
             stopped.resume,
             "running sibling thread must have received SIGSTOP"
@@ -3455,6 +3499,7 @@ mod tests {
             root_kill_receipt: Arc::new(Mutex::new(false)),
             root_exited: true,
             suspected: Vec::new(),
+            journal,
         };
         assert!(
             family.has_jobs(),
@@ -3511,7 +3556,7 @@ mod tests {
         );
         let mut root_child = isolated_child(&script);
         let root_pid = root_child.0.id() as libc::pid_t;
-        let root = RootIdentity::capture(root_pid, None, None).unwrap();
+        let root = RootIdentity::capture(root_pid, None, None, None).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let (job_pid, grand_pid, zombie_pid) = loop {
             assert!(
@@ -3634,6 +3679,7 @@ mod tests {
             executable: None,
             kill_receipt: Arc::new(Mutex::new(false)),
             reaper: None,
+            freeze_scope: None,
         };
         let mut setsid_family = FrozenFamily::capture_after_root_exit(
             &fake_root,

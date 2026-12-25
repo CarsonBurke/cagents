@@ -196,6 +196,98 @@ fn url_run_reads_current_revision_and_waits_for_exact_already_running_receipt() 
 }
 
 #[test]
+fn a_run_a_link_took_to_another_project_names_both() {
+    use cagents::workspace_model::{CheckoutFixture, fixture_git};
+    let checkout = |remotes: &[(&str, &str)]| {
+        let checkout = CheckoutFixture::new();
+        for (name, url) in remotes {
+            fixture_git(&checkout.main, &["remote", "add", name, url]);
+        }
+        checkout
+    };
+    let parent = checkout(&[("origin", "https://github.com/example/project")]);
+    let other = checkout(&[("origin", "https://github.com/example/unrelated")]);
+    // A fork that names its parent in a remote, and one only `gh` was told of.
+    let fork = checkout(&[
+        ("origin", "https://github.com/someone/project"),
+        ("upstream", "git@github.com:Example/project.git"),
+    ]);
+    let told = checkout(&[("origin", "https://github.com/someone/project")]);
+    fixture_git(
+        &told.main,
+        &["config", "remote.origin.gh-resolved", "example/project"],
+    );
+    let id = Uuid::from_u128(1);
+    let run = |project: Option<&Path>, used: &Path| {
+        let id = id.to_string();
+        let mut args = vec![
+            "run",
+            &id,
+            "--revision",
+            "4",
+            "--pr",
+            "https://github.com/example/project/pull/16",
+        ];
+        args.extend(
+            project
+                .iter()
+                .flat_map(|path| ["--project", path.to_str().unwrap()]),
+        );
+        let mut accepted = accepted(Uuid::from_u128(1), State::Accepted).summary;
+        accepted.project = used.to_path_buf();
+        execute_with(
+            arguments(&args),
+            |path| Ok(path.expect("only a named project is asked for")),
+            |request, _| {
+                let Request::Run(request) = request else {
+                    panic!("a pinned revision does not need a lookup");
+                };
+                assert_eq!(request.project.as_deref(), project);
+                Ok(Response::Run(Box::new(RunOutcome::Started(
+                    accepted.clone(),
+                ))))
+            },
+        )
+        .unwrap()
+    };
+
+    // Named by its linked worktree, a project is still called by its own path.
+    for named in [&other.main, &other.linked] {
+        let output = run(Some(named), &parent.repository);
+        let (used, meant) = (
+            format::project_location(&parent.repository),
+            format::project_location(&other.repository),
+        );
+        assert!(
+            output.human.ends_with(&format!(
+                "\nThe link belongs to {used}, not to {meant}, which --project named, so the run is in {used}."
+            )),
+            "{}",
+            output.human
+        );
+        assert_eq!(output.data["disposition"], "started");
+        assert_eq!(
+            output.data["project_from_link"],
+            json!({"named": other.repository, "used": parent.repository})
+        );
+    }
+
+    // Nothing is said of the project that was named, of a fork and its parent
+    // either way around, or when none was named.
+    for (named, used) in [
+        (Some(parent.linked.as_path()), &parent),
+        (Some(fork.main.as_path()), &parent),
+        (Some(told.main.as_path()), &parent),
+        (Some(parent.main.as_path()), &told),
+        (None, &parent),
+    ] {
+        let output = run(named, &used.repository);
+        assert!(!output.human.contains("--project"), "{}", output.human);
+        assert!(output.data.get("project_from_link").is_none());
+    }
+}
+
+#[test]
 fn numeric_run_carries_working_project_and_keeps_key_on_a_transport_failure() {
     let id = Uuid::from_u128(1);
     let args = arguments(&["run", &id.to_string(), "--issue", "8", "--revision", "4"]);
@@ -733,11 +825,11 @@ fn a_full_page_of_runs_names_the_command_for_the_next() {
     );
     let (table, _) = human.rsplit_once("\nhint: ").unwrap();
     assert_eq!(table.lines().count(), 3, "{human}");
+    let max_width = super::super::budget::line_width().max(super::super::budget::LINE_WIDTH);
     assert!(
         table
             .lines()
-            .all(|line| unicode_width::UnicodeWidthStr::width(line)
-                <= super::super::budget::LINE_WIDTH),
+            .all(|line| unicode_width::UnicodeWidthStr::width(line) <= max_width),
         "{human}"
     );
     assert!(table.contains("/nested/checkout  "), "{human}");
@@ -752,7 +844,14 @@ fn a_misspelled_definition_field_is_refused_where_it_was_written() {
     let read = |definition: &Value| {
         let file = tempfile::NamedTempFile::new().unwrap();
         serde_json::to_writer(&file, definition).unwrap();
-        definition_from(file.path(), |_| {})
+        definition_from(file.path(), |_| {}).map_err(|error| {
+            // The refusal names the file first.
+            error
+                .message
+                .strip_prefix(&format!("{}: ", file.path().display()))
+                .expect("the file's name")
+                .to_owned()
+        })
     };
     let Ok(accepted) = read(&definition) else {
         panic!("a complete definition is accepted");
@@ -765,7 +864,7 @@ fn a_misspelled_definition_field_is_refused_where_it_was_written() {
         panic!("a misspelled permission mode must not run in the default one");
     };
     assert_eq!(
-        error.message,
+        error,
         "Unknown field \"permission-mode\" in variants, entry 1. \
          It takes model, permission_mode, provider, reasoning_effort"
     );
@@ -774,11 +873,8 @@ fn a_misspelled_definition_field_is_refused_where_it_was_written() {
         panic!("an unknown field must be refused");
     };
     assert!(
-        error
-            .message
-            .starts_with("Unknown field \"promt\". It takes "),
-        "{}",
-        error.message
+        error.starts_with("Unknown field \"promt\". It takes "),
+        "{error}"
     );
 }
 
@@ -1201,7 +1297,7 @@ fn wait_for_run_surfaces_connection_loss_from_mail_poll_at_deadline() {
             assert_eq!(request, Request::ShowRun { id: run_id });
             Ok(Response::RunStatus(Box::new(running.clone())))
         },
-        mail: |limit| {
+        mail: |limit: Instant| {
             let remaining = limit.saturating_duration_since(Instant::now());
             thread::sleep(remaining + Duration::from_millis(5));
             Err(AppError::new(

@@ -6,6 +6,7 @@ use crate::workspace_model::{
 
 pub(in crate::host::model) mod bindings;
 mod compaction;
+pub(super) use compaction::names_directory;
 mod foreign_proof;
 mod resumed_pane;
 pub(super) use resumed_pane::migrate_chat_pane_successions;
@@ -653,7 +654,7 @@ fn place_agent(
          WHERE id=?1",
         params![
             agent.id.to_string(),
-            serde_json::to_string(&agent).map_err(|error| error.to_string())?
+            super::records::agent_over_stored(db, &agent)?
         ],
     )
     .map_err(|error| error.to_string())?;
@@ -1306,7 +1307,7 @@ impl Registry {
         &self,
         candidates: &std::collections::BTreeSet<crate::model::TerminalId>,
     ) -> Result<std::collections::BTreeSet<crate::model::TerminalId>, String> {
-        terminal_retention::pinned_terminals(&self.db, candidates)
+        terminal_retention::pinned_terminals(&self.db, &self.validated_schema_cookie, candidates)
     }
 
     #[cfg(test)]
@@ -1973,6 +1974,8 @@ fn record_scope_removal(
     if db.is_autocommit() {
         return Err("Scope removal requires the canonical view transaction".into());
     }
+    // Its panes go with it, so none may go unnamed.
+    store::require_readable(db, scope)?;
     let Some(before) = store::read_stored(db, scope)? else {
         return Ok(());
     };

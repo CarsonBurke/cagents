@@ -1,0 +1,27 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::CandidateItems"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::CandidateItemsReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::CandidateItems": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "request",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::CandidateItemsReply": {
+      "Newtype": "Str"
+    }
+  }
+}
