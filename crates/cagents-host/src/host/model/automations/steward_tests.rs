@@ -741,7 +741,7 @@ mod steward {
         let items = [queue.item("a")];
         let again = queue
             .registry
-            .mark_for_steward(&items, Mode::Soft, queue.now);
+            .mark_for_steward(&items, Mode::Soft, None, queue.now);
         assert!(again.is_err());
         queue.mark(&["b"], Mode::Soft);
         assert_eq!(queue.waiting(), ["b"]);
@@ -752,7 +752,7 @@ mod steward {
         let items = [queue.item("c")];
         let unknown = queue
             .registry
-            .mark_for_steward(&items, Mode::Soft, queue.now);
+            .mark_for_steward(&items, Mode::Soft, None, queue.now);
         assert!(unknown.is_err(), "it may be of that item");
     }
 
