@@ -1597,6 +1597,33 @@ fn a_changed_device_is_connected_anew_and_an_unchanged_one_is_not() {
     assert_eq!(connect().unwrap(), second);
 }
 
+/// The new connection is nobody's to use until the old one has ended.
+#[test]
+fn a_changed_device_is_closed_before_it_is_connected_anew() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let registry = DeviceRegistry::new();
+    let connect = || registry.connect_saved_from(path.clone(), "build").unwrap();
+    save_to_path(&path, profile("build", "10.0.0.4", "cagents")).unwrap();
+    let first = connect();
+    fs::write(&path, r#"{"devices":[]}"#).unwrap();
+    save_to_path(&path, profile("build", "10.0.0.9", "cagents")).unwrap();
+
+    // Closing waits for a bridge being made, as it does here.
+    let making = first.0.unwrap().bridges.lock().unwrap();
+    let second = thread::scope(|scope| {
+        let connecting = scope.spawn(connect);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(registry.remote_by_name("build"), Some(first));
+        assert!(!connecting.is_finished());
+        drop(making);
+        connecting.join().unwrap()
+    });
+    assert_ne!(second, first);
+    assert!(first.existing_socket_path().is_err());
+    assert_eq!(registry.remote_by_name("build"), Some(second));
+}
+
 /// Another computer can take over an address, and only its ID tells.
 #[test]
 fn a_device_saved_with_another_id_is_connected_anew() {

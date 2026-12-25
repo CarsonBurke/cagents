@@ -495,6 +495,17 @@ impl Store {
         self.links.iter().find(|link| link.device == device)
     }
 
+    /// The link to `device`, where a person allows sessions here to use it.
+    fn allowed(&self, device: &str) -> Result<&StoredLink, ProtocolError> {
+        let link = self
+            .link(device)
+            .ok_or_else(|| denied(crate::device_trust::unlinked(device)))?;
+        if !link.agents_allowed {
+            return Err(denied(crate::device_trust::not_allowed(device)));
+        }
+        Ok(link)
+    }
+
     fn peer(&self, peer: uuid::Uuid) -> Option<&StoredPeer> {
         self.peers.iter().find(|stored| stored.peer == peer)
     }
@@ -868,24 +879,27 @@ pub(crate) struct SignedRelay {
     pub(crate) proof: [u8; SECRET_BYTES],
 }
 
-/// The relay proof for `nonce` from `device`, while a person allows sessions
-/// here to use the device. With `expected`, only by that link.
+/// The link by which sessions here may use `device`.
+pub(crate) fn relay_link(device: &str) -> Result<LinkId, ProtocolError> {
+    let path = store_path().map_err(store_failed)?;
+    let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
+    let store = Store::load(&path).map_err(store_failed)?;
+    store.allowed(device).map(StoredLink::id)
+}
+
+/// The relay proof for `nonce` from `device` by the link `expected` alone,
+/// while a person allows sessions here to use the device.
 pub(crate) fn sign_relay(
     device: &str,
-    expected: Option<LinkId>,
+    expected: LinkId,
     nonce: &[u8; SECRET_BYTES],
 ) -> Result<SignedRelay, ProtocolError> {
     let path = store_path().map_err(store_failed)?;
     let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
     let store = Store::load(&path).map_err(store_failed)?;
-    let link = store
-        .link(device)
-        .ok_or_else(|| denied(crate::device_trust::unlinked(device)))?;
-    if !link.agents_allowed {
-        return Err(denied(crate::device_trust::not_allowed(device)));
-    }
+    let link = store.allowed(device)?;
     let id = link.id();
-    if expected.is_some_and(|expected| expected != id) {
+    if expected != id {
         return Err(denied(format!("{device} was linked again")));
     }
     Ok(SignedRelay {

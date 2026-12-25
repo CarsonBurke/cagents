@@ -412,7 +412,7 @@ fn exercise_framed_translation() {
         (
             ClientRequest::PeerAuthenticate {
                 peer,
-                claim,
+                claim: claim.clone(),
                 proof: signature,
             },
             ServerMessage::Error(ProtocolError::new(
@@ -422,9 +422,31 @@ fn exercise_framed_translation() {
             )),
         ),
     ]);
-    let error = client.authenticate(authority).unwrap_err();
+    let error = client.authenticate(authority.clone()).unwrap_err();
     assert!(
         matches!(&error, ControlError::DeviceAccess(message) if message == refusal),
+        "{error:?}"
+    );
+    drop(client);
+    served.join().unwrap();
+    signer.join().unwrap();
+
+    // Once the name is saved for another computer, what this one signs for it
+    // stays off the connection that still stands to the old one, which hears
+    // no more than its own challenge being asked for.
+    fs::write(
+        crate::device::configuration_path().unwrap(),
+        br#"{"devices":[{"name":"devx","host":"another-fixture.invalid"}]}"#,
+    )
+    .unwrap();
+    let signer = local_signer(&listener, nonce, peer, claim, signature);
+    let (mut client, served) = framed_device([(
+        ClientRequest::PeerChallenge,
+        response(ServerResponse::PeerChallenge { nonce }),
+    )]);
+    let error = client.authenticate(authority).unwrap_err();
+    assert!(
+        matches!(&error, ControlError::DeviceAccess(message) if message.contains("devx was changed")),
         "{error:?}"
     );
     drop(client);

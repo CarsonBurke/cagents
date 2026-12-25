@@ -283,7 +283,8 @@ impl RelaysState {
             return;
         }
         let watchers = &mut self.watchers;
-        // A stopped watcher ends by itself; waiting for it here could wait
+        // One by an old link ends its connection here, before any by a new
+        // one starts. Its thread ends by itself; waiting for that could wait
         // on whoever changed the link.
         watchers.retain(|device, watcher| {
             let kept = links.get(device) == Some(&watcher.link) && !watcher.thread.is_finished();
@@ -484,11 +485,13 @@ struct Proved {
 }
 
 /// A connection to `device`'s daemon, proved as this computer's relay by
-/// `deadline`, by `link` alone where that is given. `connected` gets what
-/// ends the connection from another thread, before anything is asked over it.
+/// `deadline`, by `link` alone. That is read before this is called, so one
+/// made while the connection is, which may be for another computer, signs
+/// nothing here. `connected` gets what ends the connection from another
+/// thread, before anything is asked over it.
 fn connect(
     device: &str,
-    link: Option<LinkId>,
+    link: LinkId,
     deadline: Instant,
     connected: impl FnOnce(Hangup) -> std::io::Result<()>,
 ) -> Result<(ControlClient, Proved), Failure> {
@@ -513,12 +516,12 @@ fn answered(error: ControlError) -> Failure {
 }
 
 /// `client`, a connection to `device`, proved as this computer's relay by
-/// `deadline`, by `link` alone where that is given. A link this computer no
-/// longer allows, or one the device does not know, is refused.
+/// `deadline`, by `link` alone. A link this computer no longer allows, or one
+/// the device does not know, is refused.
 fn prove(
     mut client: ControlClient,
     device: &str,
-    link: Option<LinkId>,
+    link: LinkId,
     deadline: Instant,
 ) -> Result<(ControlClient, Proved), Failure> {
     let mut proved = None;
@@ -546,7 +549,7 @@ fn watch(
     let mut failures = 0u32;
     let mut said = None::<String>;
     loop {
-        let connected = connect(device, Some(link), Instant::now() + REQUEST, |hangup| {
+        let connected = connect(device, link, Instant::now() + REQUEST, |hangup| {
             let mut state = control.state();
             if state.stopped {
                 return Err(std::io::Error::other("the relay stopped"));
@@ -867,8 +870,10 @@ pub(super) fn reply(
     body: String,
     wait_ms: Option<u64>,
 ) -> Result<RelayedDelivery, AcceptanceError> {
-    let connected =
-        |deadline| connect(device, None, deadline, |_| Ok(())).map(|(client, _)| client);
+    let connected = |deadline| {
+        let link = trust::relay_link(device).map_err(|error| answered(refusal(error)))?;
+        connect(device, link, deadline, |_| Ok(())).map(|(client, _)| client)
+    };
     reply_over(
         connected, registry, device, replier, original, body, wait_ms,
     )
@@ -1035,7 +1040,7 @@ mod tests {
         match prove(
             device_connection(host, client),
             "desktop",
-            None,
+            trust::relay_link("desktop").unwrap(),
             Instant::now() + REQUEST,
         ) {
             Ok(proved) => proved,
@@ -1282,11 +1287,12 @@ mod tests {
         );
 
         // A device that is not linked is never relayed for.
+        assert!(trust::relay_link("elsewhere").is_err());
         assert!(
             prove(
                 device_connection(&device, 63),
                 "elsewhere",
-                None,
+                proved.link,
                 Instant::now() + REQUEST
             )
             .is_err()
@@ -1417,7 +1423,7 @@ mod tests {
             link
         };
         let reach = |link| {
-            let reached = connect("desktop", Some(link), Instant::now() + REQUEST, |_| Ok(()));
+            let reached = connect("desktop", link, Instant::now() + REQUEST, |_| Ok(()));
             assert!(reached.is_err());
             std::fs::read_to_string(&sent).unwrap()
         };
@@ -1525,17 +1531,16 @@ mod tests {
         assert!(!kept(id));
         assert!(!carried(), "and none after");
         assert!(!kept(id));
+        // Nor does a connection made for the old link, and still open, get
+        // anything signed by the new one.
+        let still_open = device_connection(&device, 72);
+        let Err(refused) = prove(still_open, "desktop", proved.link, Instant::now() + REQUEST)
+        else {
+            panic!("the new link signed on the old one's connection");
+        };
         assert!(
-            matches!(
-                prove(
-                    device_connection(&device, 72),
-                    "desktop",
-                    Some(proved.link),
-                    Instant::now() + REQUEST
-                ),
-                Err(Failure::Refused(_))
-            ),
-            "the old link is not signed for either"
+            refused.to_string().contains("desktop was linked again"),
+            "{refused}"
         );
 
         save(&key, false);

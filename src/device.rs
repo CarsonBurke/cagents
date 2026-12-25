@@ -475,6 +475,34 @@ impl ConnectionContext {
         self.binding.as_ref().and_then(identity::Binding::known)
     }
 
+    /// Whether `saved` is still what this connects to, whose ID was `id`
+    /// before `saved` was read: one learned since is no change.
+    fn still_saved_as(&self, saved: &SavedDevice, id: Option<identity::KnownId>) -> bool {
+        saved.connects_with(&self.device) && id.is_none_or(|id| id.still_saved_as(saved.device_id))
+    }
+
+    /// Fails where the device's name was saved for another computer, or
+    /// taken away, since this was made, or where that can't be read.
+    fn verify_saved(&self) -> io::Result<()> {
+        let Some(binding) = &self.binding else {
+            return Ok(());
+        };
+        let id = binding.known();
+        let name = &self.device.name;
+        let saved = read_configuration(binding.configuration())?
+            .document
+            .devices;
+        if saved
+            .iter()
+            .any(|saved| saved.device.name == *name && self.still_saved_as(saved, id))
+        {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "{name} was changed among this computer's saved devices after this command connected to it. Run the command again"
+        )))
+    }
+
     fn close(&self) {
         // Serialize closure with bridge initialization. Existing consumers may
         // retain their streams, but no caller can reopen a closed context.
@@ -547,13 +575,16 @@ impl DeviceRegistry {
         DeviceEndpoint(Some(*entry))
     }
 
-    /// Puts `context` in the place of `stale`, whose profile was changed
-    /// since. Whoever still holds the old endpoint finds it closed.
+    /// Closes `stale`, whose profile was changed since, and only then puts
+    /// `context` in its place, so the two are never open at once. Whoever
+    /// still holds the old endpoint finds it closed.
     fn replace(
         &self,
         stale: &'static ConnectionContext,
         context: ConnectionContext,
     ) -> DeviceEndpoint {
+        // Closing waits for the bridge's transport, so not under the lock.
+        stale.close();
         let mut remotes = self.remotes.write().unwrap_or_else(|p| p.into_inner());
         if let Some(current) = remotes.get(&context.device.name)
             && !std::ptr::eq(*current, stale)
@@ -563,9 +594,6 @@ impl DeviceRegistry {
         }
         let context: &'static ConnectionContext = Box::leak(Box::new(context));
         remotes.insert(context.device.name.clone(), context);
-        // Closing waits for the bridge's transport.
-        drop(remotes);
-        stale.close();
         DeviceEndpoint(Some(context))
     }
 
@@ -608,8 +636,7 @@ impl DeviceRegistry {
                 .find(|saved| saved.device.name == name)
                 .ok_or_else(|| io::Error::other(format!("unknown device {name:?}")))?;
             if let Some((context, id)) = connected
-                && saved.connects_with(&context.device)
-                && id.is_none_or(|id| id.still_saved_as(saved.device_id))
+                && context.still_saved_as(&saved, id)
             {
                 return Ok(DeviceEndpoint(Some(context)));
             }
@@ -795,6 +822,12 @@ pub fn registry() -> &'static DeviceRegistry {
 
 fn primary_context() -> Option<&'static ConnectionContext> {
     registry().primary().0
+}
+/// Fails once the name of the device this process selected is saved for
+/// another computer, or is no longer saved: a link made since is not for the
+/// one this process is connected to.
+pub(crate) fn verify_selected() -> io::Result<()> {
+    primary_context().map_or(Ok(()), ConnectionContext::verify_saved)
 }
 /// Whether the primary daemon runs on another device.
 pub fn is_remote() -> bool {

@@ -4,7 +4,7 @@ use super::{Device, persist_binding, read_configuration, sync_bindings_file};
 use std::{
     fmt, io,
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -98,6 +98,10 @@ impl Binding {
 
     pub(super) fn expected(&self) -> Option<DeviceId> {
         self.id.get().copied()
+    }
+
+    pub(super) fn configuration(&self) -> &Path {
+        &self.configuration
     }
 
     pub(super) fn known(&self) -> Option<KnownId> {
