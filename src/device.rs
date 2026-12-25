@@ -35,6 +35,8 @@ pub use key::{DeviceKey, DeviceUnavailable};
 mod multiplex;
 mod network;
 pub use network::serve_network;
+#[cfg(feature = "host")]
+pub use network::{Call, Ended, Heard};
 #[cfg(test)]
 mod no_start_tests;
 pub mod placement;

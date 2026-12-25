@@ -2,34 +2,11 @@
 //! when this computer goes on by itself.
 
 use super::{Preparing, Status, is_release, later, reaches};
-use crate::{Install, Result, State, Tree, state::now};
-use serde::{Deserialize, Serialize};
+use crate::{Install, Lock, Result, State, Target, Tree, Wanted, state::now};
+use std::time::Duration;
 
-/// The version that every linked computer is to have.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Target {
-    pub version: String,
-    /// The press that asked for it. Nobody has pressed yet while the others
-    /// only get ready.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub press: Option<String>,
-}
-
-/// How far a linked computer is, as a person is told.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Computer {
-    pub name: String,
-    /// One of the words below. A reader that doesn't know it shows `says`.
-    pub state: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-    /// A sentence that a person should read, complete by itself.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub says: Option<String>,
-}
-
-impl Computer {
+/// How far a linked computer is, in the words that windows are given.
+pub mod computer {
     pub const READY: &str = "ready";
     pub const PREPARING: &str = "preparing";
     pub const UPDATED: &str = "updated";
@@ -71,14 +48,14 @@ pub fn stands(status: &Status, target: &Target) -> (Step, &'static str, Option<S
     if runs {
         // In its first minute it may still go back.
         let step = if selected { Step::Done } else { Step::Wait };
-        return (step, Computer::UPDATED, None);
+        return (step, computer::UPDATED, None);
     }
     if let Some(cant) = &status.cant {
-        return (Step::Done, Computer::CANT, Some(cant.clone()));
+        return (Step::Done, computer::CANT, Some(cant.clone()));
     }
     if status.withdrawn.iter().any(|it| it == version) {
         let says = format!("{version} was taken back");
-        return (Step::Done, Computer::CANT, Some(says));
+        return (Step::Done, computer::CANT, Some(says));
     }
     let ready = has(&status.ready);
     let failed = status.failed.iter().find(|it| it.version == version);
@@ -88,29 +65,29 @@ pub fn stands(status: &Status, target: &Target) -> (Step, &'static str, Option<S
     let stuck = preparing.is_none_or(|it| it.state == Preparing::FAILED);
     let Some(press) = &target.press else {
         return if ready || has(&status.running) {
-            (Step::Done, Computer::READY, None)
+            (Step::Done, computer::READY, None)
         } else if failed.is_some() {
             // Only somebody who wants it has it tried again.
-            (Step::Done, Computer::CANT, failed)
+            (Step::Done, computer::CANT, failed)
         } else if stuck {
             let state = if why.is_some() {
-                Computer::CANT
+                computer::CANT
             } else {
-                Computer::PREPARING
+                computer::PREPARING
             };
             (Step::Prepare, state, why)
         } else {
-            (Step::Wait, Computer::PREPARING, why)
+            (Step::Wait, computer::PREPARING, why)
         };
     };
     let told = status.presses.contains(press);
     let wants = has(&status.wanted);
     if told && !wants {
         return match failed {
-            Some(reason) => (Step::Done, Computer::WENT_BACK, Some(reason)),
+            Some(reason) => (Step::Done, computer::WENT_BACK, Some(reason)),
             // Somebody there chose otherwise.
-            None if ready => (Step::Done, Computer::READY, None),
-            None => (Step::Done, Computer::PREPARING, why),
+            None if ready => (Step::Done, computer::READY, None),
+            None => (Step::Done, computer::PREPARING, why),
         };
     }
     // It may want a later one, which it was asked for elsewhere.
@@ -120,11 +97,87 @@ pub fn stands(status: &Status, target: &Target) -> (Step, &'static str, Option<S
         Step::Go
     };
     if ready || has(&status.running) {
-        (step, Computer::UPDATING, None)
+        (step, computer::UPDATING, None)
     } else {
         // It goes on once it is ready, which may take until its disk has room.
-        (step, Computer::PREPARING, why)
+        (step, computer::PREPARING, why)
     }
+}
+
+/// What the linked computers are to do, the first first: what somebody pressed
+/// for, and then to have the version `coming` here ready as well. `proven`
+/// says that everything works in the version `running` here.
+pub fn aims(state: &State, running: &str, proven: bool, coming: Option<&str>) -> Vec<Target> {
+    let pressed = state
+        .target
+        .as_ref()
+        .filter(|it| !is_stale(it, state, running));
+    let pressed = pressed.map(|target| Target {
+        // One that doesn't work here must never reach the others.
+        press: (proven && reaches(running, &target.version))
+            .then(|| target.press.clone())
+            .flatten(),
+        ..target.clone()
+    });
+    let newest = pressed.as_ref().map_or(running, |it| it.version.as_str());
+    let coming = coming.filter(|it| is_release(it) && later(it, newest) && later(it, running));
+    let coming = coming.map(|version| Target {
+        version: version.to_owned(),
+        press: None,
+        agent: false,
+    });
+    pressed.into_iter().chain(coming).collect()
+}
+
+/// Whether nothing comes of `target` any more: it did not work here, or
+/// somebody went back.
+fn is_stale(target: &Target, state: &State, running: &str) -> bool {
+    let wanted = state.wanted.as_ref();
+    let wanted = wanted.is_some_and(|it| reaches(&it.version, &target.version));
+    !wanted && !reaches(running, &target.version)
+}
+
+/// Forgets a press for the linked computers that did not work out here, so
+/// that a later version doesn't bring it back.
+pub fn forget_stale(install: &Install, lock: &Lock, running: &Tree) -> Result<State> {
+    install.update_state(lock, |state| {
+        let stale = |it: &Target| is_stale(it, state, running.version());
+        if state.target.as_ref().is_some_and(stale) {
+            state.target = None;
+        }
+    })
+}
+
+/// Somebody pressed the button here: this computer is to go on to `version`,
+/// and the linked ones after it. `press` is a name nobody gave another one.
+pub fn press(
+    install: &Install,
+    lock: &Lock,
+    running: &Tree,
+    version: &str,
+    press: &str,
+    agent: bool,
+) -> Result<State> {
+    install.update_state(lock, |state| {
+        if !reaches(running.version(), version) {
+            state.want(Wanted {
+                version: version.to_owned(),
+                by: None,
+                press: Some(press.to_owned()),
+            });
+        }
+        // What a person wants for every computer, an agent can't narrow.
+        let person = state.target.as_ref().is_some_and(|it| {
+            !it.agent && reaches(&it.version, version) && !is_stale(it, state, running.version())
+        });
+        if !(agent && person) {
+            state.target = Some(Target {
+                version: version.to_owned(),
+                press: Some(press.to_owned()),
+                agent,
+            });
+        }
+    })
 }
 
 /// The version of a linked computer that this one goes on to without being
@@ -167,4 +220,11 @@ pub fn own(install: &Install, running: &Tree) -> Result<Own> {
     let next = next
         .filter(|next| next.name() != running.name() && reaches(next.version(), &wanted.version));
     Ok(next.map_or(Own::Prepare(wanted.version), Own::Update))
+}
+
+/// How long to leave a computer alone that didn't answer or had to be asked
+/// again, after `times` times in a row.
+pub fn pause(times: usize) -> Duration {
+    const MINUTES: [u64; 4] = [1, 2, 5, 15];
+    Duration::from_secs(60 * MINUTES.get(times.saturating_sub(1)).unwrap_or(&60))
 }

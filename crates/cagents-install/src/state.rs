@@ -30,6 +30,9 @@ pub struct State {
     pub wanted: Option<Wanted>,
     /// The presses that were counted already.
     pub presses: Vec<String>,
+    /// The version somebody pressed for on this computer, for the linked ones.
+    /// It stays, so that one which was off can still follow.
+    pub target: Option<Target>,
     /// Versions that did not work here, or that somebody went back from.
     pub failed: Vec<Failed>,
     /// Versions their publisher took back.
@@ -64,6 +67,19 @@ pub struct Wanted {
     /// several times.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub press: Option<String>,
+}
+
+/// The version that every linked computer is to have.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Target {
+    pub version: String,
+    /// The press that asked for it. Without one the others only get ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub press: Option<String>,
+    /// Whether an agent pressed, which counts only for computers that agents
+    /// here may use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +174,7 @@ impl State {
             staged: take(&mut fields, "staged"),
             wanted: take(&mut fields, "wanted"),
             presses: take(&mut fields, "presses").unwrap_or_default(),
+            target: take(&mut fields, "target"),
             failed: take_each(&mut fields, "failed"),
             withdrawn: take_each(&mut fields, "withdrawn"),
             status_number: take(&mut fields, "status_number").unwrap_or_default(),
@@ -178,6 +195,7 @@ impl State {
         put("wanted", json(&self.wanted));
         let old = self.presses.len().saturating_sub(MAX_PRESSES);
         put("presses", json(&self.presses[old..]));
+        put("target", json(&self.target));
         let old = self.failed.len().saturating_sub(MAX_FAILED);
         put("failed", json(&self.failed[old..]));
         put("withdrawn", json(&self.withdrawn));

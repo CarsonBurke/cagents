@@ -19,12 +19,18 @@
 
 mod answer;
 mod plan;
+mod talk;
 
 pub use answer::{Here, Running, Service, answer_to, serve};
-pub use plan::{Computer, Own, Step, Target, follows, own, stands};
+pub use plan::{Own, Step, aims, computer, follows, forget_stale, own, pause, press, stands};
+pub use talk::{Standing, Talk, Turn};
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Read};
+
+/// The longest line read.
+const LONGEST: u64 = 64 * 1024;
 
 pub const HELLO: &str = "hello";
 pub const STATUS: &str = "status";
@@ -96,6 +102,41 @@ impl Answer {
     /// As it goes over the connection.
     pub fn line(&self) -> String {
         line(self)
+    }
+}
+
+/// Passes on each answer in `input` until `pass` has had enough or there are
+/// no more.
+pub fn read_answers(input: impl Read, mut pass: impl FnMut(Answer) -> bool) {
+    read_lines(input, |line| {
+        line.is_some_and(|line| {
+            let answer = std::str::from_utf8(line).ok().and_then(Answer::read);
+            answer.is_none_or(&mut pass)
+        })
+    });
+}
+
+/// Passes on each line that says something, until `pass` has had enough or
+/// there are no more. The last one is none if it is too long or was cut short,
+/// as where the next one begins is then anyone's guess.
+fn read_lines(input: impl Read, mut pass: impl FnMut(Option<&[u8]>) -> bool) {
+    let mut input = BufReader::new(input);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match (&mut input).take(LONGEST).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) if !line.ends_with(b"\n") => {
+                pass(None);
+                return;
+            }
+            Ok(_) if line.trim_ascii().is_empty() => {}
+            Ok(_) => {
+                if !pass(Some(&line)) {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -250,5 +291,7 @@ fn is_release(version: &str) -> bool {
     Version::parse(version).is_ok_and(|version| version.build.is_empty())
 }
 
+#[cfg(test)]
+mod talk_tests;
 #[cfg(test)]
 mod tests;

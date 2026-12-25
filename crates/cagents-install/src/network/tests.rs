@@ -114,18 +114,18 @@ impl Service for Told {
     }
 }
 
-struct Asked {
-    fixture: Fixture,
-    trees: Vec<Tree>,
+pub(super) struct Asked {
+    pub(super) fixture: Fixture,
+    pub(super) trees: Vec<Tree>,
 }
 
 impl Asked {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let (fixture, trees) = Fixture::new(&["0.2.20", "0.2.21", "0.2.22"]);
         Self { fixture, trees }
     }
 
-    fn install(&self) -> &Install {
+    pub(super) fn install(&self) -> &Install {
         &self.fixture.install
     }
 
@@ -356,10 +356,11 @@ fn a_connection_carries_many_questions_and_tells_what_changes() {
 
 #[test]
 fn a_computer_is_told_only_what_it_doesnt_know_yet() {
-    use Computer as Is;
+    use computer as is;
     let prepare = Target {
         version: "0.2.21".into(),
         press: None,
+        agent: false,
     };
     let pressed = Target {
         press: Some("one".into()),
@@ -378,21 +379,21 @@ fn a_computer_is_told_only_what_it_doesnt_know_yet() {
     };
     assert_eq!(
         stands(&old, &prepare),
-        (Step::Prepare, Is::PREPARING, false)
+        (Step::Prepare, is::PREPARING, false)
     );
-    assert_eq!(stands(&old, &pressed), (Step::Go, Is::PREPARING, false));
+    assert_eq!(stands(&old, &pressed), (Step::Go, is::PREPARING, false));
     let ready = Status {
         ready: some("0.2.21"),
         ..old.clone()
     };
-    assert_eq!(stands(&ready, &prepare), (Step::Done, Is::READY, false));
-    assert_eq!(stands(&ready, &pressed), (Step::Go, Is::UPDATING, false));
+    assert_eq!(stands(&ready, &prepare), (Step::Done, is::READY, false));
+    assert_eq!(stands(&ready, &pressed), (Step::Go, is::UPDATING, false));
     let told = Status {
         wanted: some("0.2.21"),
         presses: vec!["one".into()],
         ..ready.clone()
     };
-    assert_eq!(stands(&told, &pressed), (Step::Wait, Is::UPDATING, false));
+    assert_eq!(stands(&told, &pressed), (Step::Wait, is::UPDATING, false));
     // Somebody pressed there as well, for the same version or a later one.
     let other = Status {
         presses: vec!["two".into()],
@@ -412,7 +413,7 @@ fn a_computer_is_told_only_what_it_doesnt_know_yet() {
     };
     assert_eq!(
         stands(&starting, &pressed),
-        (Step::Wait, Is::UPDATING, false)
+        (Step::Wait, is::UPDATING, false)
     );
     let first_minute = Status {
         serving: true,
@@ -420,18 +421,18 @@ fn a_computer_is_told_only_what_it_doesnt_know_yet() {
     };
     assert_eq!(
         stands(&first_minute, &pressed),
-        (Step::Wait, Is::UPDATED, false)
+        (Step::Wait, is::UPDATED, false)
     );
     let done = Status {
         selected: some("0.2.21"),
         ..first_minute
     };
-    assert_eq!(stands(&done, &pressed), (Step::Done, Is::UPDATED, false));
+    assert_eq!(stands(&done, &pressed), (Step::Done, is::UPDATED, false));
     let off = Status {
         selected: some("0.2.22"),
         ..Status::default()
     };
-    assert_eq!(stands(&off, &pressed), (Step::Done, Is::UPDATED, false));
+    assert_eq!(stands(&off, &pressed), (Step::Done, is::UPDATED, false));
 
     let failed = Status {
         failed: vec![Failure {
@@ -442,8 +443,8 @@ fn a_computer_is_told_only_what_it_doesnt_know_yet() {
         ready: None,
         ..told.clone()
     };
-    assert_eq!(stands(&failed, &pressed), (Step::Done, Is::WENT_BACK, true));
-    assert_eq!(stands(&failed, &prepare), (Step::Done, Is::CANT, true));
+    assert_eq!(stands(&failed, &pressed), (Step::Done, is::WENT_BACK, true));
+    assert_eq!(stands(&failed, &prepare), (Step::Done, is::CANT, true));
     let again = Target {
         press: some("two"),
         ..pressed.clone()
@@ -454,7 +455,7 @@ fn a_computer_is_told_only_what_it_doesnt_know_yet() {
         wanted: None,
         ..told
     };
-    assert_eq!(stands(&otherwise, &pressed), (Step::Done, Is::READY, false));
+    assert_eq!(stands(&otherwise, &pressed), (Step::Done, is::READY, false));
 
     let at_it = |state: &str, why: Option<&str>| Status {
         preparing: Some(Preparing {
@@ -468,17 +469,17 @@ fn a_computer_is_told_only_what_it_doesnt_know_yet() {
         let status = at_it(goes_on, None);
         assert_eq!(
             stands(&status, &prepare),
-            (Step::Wait, Is::PREPARING, false)
+            (Step::Wait, is::PREPARING, false)
         );
     }
     let offline = at_it(Preparing::OFFLINE, Some("there is no network"));
     assert_eq!(
         stands(&offline, &prepare),
-        (Step::Wait, Is::PREPARING, true)
+        (Step::Wait, is::PREPARING, true)
     );
     let full = at_it(Preparing::FAILED, Some("no space"));
-    assert_eq!(stands(&full, &prepare), (Step::Prepare, Is::CANT, true));
-    assert_eq!(stands(&full, &pressed), (Step::Go, Is::PREPARING, true));
+    assert_eq!(stands(&full, &prepare), (Step::Prepare, is::CANT, true));
+    assert_eq!(stands(&full, &pressed), (Step::Go, is::PREPARING, true));
     for never in [
         Status {
             cant: some("a system package"),
@@ -489,7 +490,7 @@ fn a_computer_is_told_only_what_it_doesnt_know_yet() {
             ..old.clone()
         },
     ] {
-        assert_eq!(stands(&never, &pressed), (Step::Done, Is::CANT, true));
+        assert_eq!(stands(&never, &pressed), (Step::Done, is::CANT, true));
     }
 }
 
