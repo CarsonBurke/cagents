@@ -616,26 +616,67 @@ impl FirstShown {
         crate::host::workspace::edit_delta(&self.work.host, Self::WINDOW, edit)
     }
 
-    /// Saves the pane as a window does that holds `session` for the agent.
+    fn scope(&self) -> crate::workspace_model::views::Scope {
+        crate::workspace_model::views::Scope::Channel(self.channel)
+    }
+
+    /// The pane of a window that holds `session` for the agent.
+    fn pane(&self, session: &chat::Session) -> crate::workspace_model::views::Pane {
+        crate::workspace_model::views::Pane {
+            id: crate::model::CardId::from_uuid(self.work.agent.as_uuid()),
+            title: "Agent".into(),
+            user_title: None,
+            agent_title: None,
+            pending_terminal_start: false,
+            width_fraction: 1.0,
+            kind: crate::model::CardKind::Chat(session.clone()),
+            scope: Some(self.work.root.join("project")),
+        }
+    }
+
+    fn seed(
+        &self,
+        panes: Vec<crate::workspace_model::views::Pane>,
+    ) -> Result<crate::workspace_model::delta::EditReceipt, crate::terminal_ipc::ProtocolError>
+    {
+        self.edit(crate::workspace_model::ModelEdit::SeedView {
+            scope: self.scope(),
+            closed: vec![],
+            panes,
+        })
+    }
+
+    /// Saves the pane of a window that holds `session` for the agent.
     fn show(
         &self,
         session: &chat::Session,
     ) -> Result<crate::workspace_model::delta::EditReceipt, crate::terminal_ipc::ProtocolError>
     {
-        self.edit(crate::workspace_model::ModelEdit::SeedView {
-            scope: crate::workspace_model::views::Scope::Channel(self.channel),
-            closed: vec![],
-            panes: vec![crate::workspace_model::views::Pane {
-                id: crate::model::CardId::from_uuid(self.work.agent.as_uuid()),
-                title: "Agent".into(),
-                user_title: None,
-                agent_title: None,
-                pending_terminal_start: false,
-                width_fraction: 1.0,
-                kind: crate::model::CardKind::Chat(session.clone()),
-                scope: Some(self.work.root.join("project")),
-            }],
-        })
+        self.seed(vec![self.pane(session)])
+    }
+
+    /// Windows that hold the channel, still empty, see `change` made to it.
+    /// They have to read what the daemon saved, as it isn't what was asked.
+    fn assert_windows_read(&self, change: crate::workspace_model::views::Change) {
+        self.seed(vec![]).unwrap();
+        let model = registry(&self.work.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .model()
+            .unwrap();
+        let mut mirror = crate::workspace_model::delta::Mirror::for_model(&model);
+        let edit = crate::workspace_model::ModelEdit::ChangeView {
+            scope: self.scope(),
+            expected_revision: mirror.revision(&self.scope()).unwrap(),
+            operation: uuid::Uuid::new_v4(),
+            change,
+        };
+        let receipt = self.edit(edit.clone()).unwrap();
+        let applied = mirror.apply(&edit, &receipt.effects);
+        assert_eq!(applied.unresolved, [self.scope()]);
+        assert!(applied.changes.views.is_empty(), "{applied:?}");
+        self.assert_followed();
     }
 
     fn go_on(&mut self) {
@@ -706,4 +747,42 @@ fn a_window_that_missed_its_agent_going_on_gets_the_conversation_as_it_is_now() 
     // Saying it again, as a reopened window does, changes nothing.
     first.show(&first.source).unwrap();
     first.assert_followed();
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn opening_an_earlier_conversation_of_an_agent_shows_every_window_the_current_one() {
+    if isolated_retained() {
+        return;
+    }
+    let mut first = FirstShown::new();
+    first.go_on();
+    first.assert_windows_read(crate::workspace_model::views::Change::Insert {
+        pane: first.pane(&first.source),
+        before: None,
+    });
+}
+
+/// It was reopened in place: only the daemon that serves it is another.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn opening_a_conversation_under_its_earlier_daemon_shows_every_window_the_current_one() {
+    if isolated_retained() {
+        return;
+    }
+    let mut first = FirstShown::new();
+    first.go_on();
+    let earlier = chat::Session {
+        proof: first.source.proof.clone(),
+        ..resume::session_of(&first.work.host, first.work.agent)
+    };
+    first.assert_windows_read(crate::workspace_model::views::Change::InsertIfEmpty {
+        pane: first.pane(&earlier),
+    });
 }
