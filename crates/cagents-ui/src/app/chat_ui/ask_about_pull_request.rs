@@ -9,7 +9,7 @@ use crate::{
     },
     pull_request_review::{Action as ReviewAction, AgentAsk, ReviewTarget, discussion_ui},
     repository_widget::AskedLines,
-    work::show::{Asked, Subject},
+    work::show::{Asked, Shown, Subject},
 };
 
 /// How long a question waits to hear whose work it is about before it goes
@@ -247,28 +247,31 @@ pub(super) fn workers_on(subject: Subject) -> impl Future<Output = Vec<TerminalI
     }
 }
 
-/// The sessions that made the changes asked about and still remember them,
-/// the one that has the work now first.
-pub(in crate::app) fn workers(context: &Context, asked: Asked) -> Result<Vec<TerminalId>, String> {
+/// What the daemon knows of the changes asked about, nothing where it
+/// predates being asked.
+pub(in crate::app) fn look_up(context: &Context, asked: Asked) -> Result<Shown, String> {
     // With no daemon running there is no agent to ask either.
     let mut client = context.connect_for(false, Purpose::Read, Activity::ViewWork)?;
     let shown = client
         .work_show(context.authority(), asked, LOOKUP)
-        .map_err(|error| error.to_string())?
-        .unwrap_or_default();
-    Ok(shown
+        .map_err(|error| error.to_string())?;
+    Ok(shown.unwrap_or_default())
+}
+
+fn workers(context: &Context, asked: Asked) -> Result<Vec<TerminalId>, String> {
+    Ok(makers(&look_up(context, asked)?).collect())
+}
+
+/// The sessions that made the changes `shown` and still remember them, the
+/// one that has the work now first.
+pub(in crate::app) fn makers(shown: &Shown) -> impl Iterator<Item = TerminalId> + '_ {
+    shown
         .holder
-        .into_iter()
+        .iter()
         // One that only reviewed or merged it knows less than its maker.
-        .chain(
-            shown
-                .others
-                .into_iter()
-                .filter(|worker| worker.relation.holds()),
-        )
+        .chain(shown.others.iter().filter(|worker| worker.relation.holds()))
         .filter(|worker| !worker.moved_on)
         .map(|worker| worker.session)
-        .collect())
 }
 
 #[cfg(test)]
