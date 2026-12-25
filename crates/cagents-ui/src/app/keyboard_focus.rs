@@ -57,9 +57,21 @@ pub(super) struct State {
     landing: Option<Landing>,
     /// How many landings there have been, which tells one from the next.
     landings: u64,
-    /// The pane in front that this window has moved away, until the strip lets
-    /// it go. What comes to the front then was asked for.
+    /// The pane in front that this window has moved away or is closing, until
+    /// the strip lets it go. What comes to the front then was asked for.
     pub(super) moved_away: Option<CardId>,
+    /// The pane in front last taken away elsewhere, if it was a terminal. Its
+    /// record can go before anything takes its place.
+    gone_terminal: Option<CardId>,
+    /// The terminal in front that takes what is typed.
+    shell: Option<CardId>,
+    /// See [`EndedShell`].
+    ended_shell: Option<EndedShell>,
+    /// See [`super::pane_follow::ReadAhead`].
+    pub(super) read_ahead: Option<super::pane_follow::ReadAhead>,
+    /// Terminals whose connection was lost for good, until each is attached
+    /// again; see [`Landing`].
+    pub(super) lost_terminals: HashSet<CardId>,
     /// Since when the strip opened here has had no pane yet. The first one to
     /// arrive was asked for with it, unless something was pressed since.
     pub(super) awaiting_pane: Option<Instant>,
@@ -80,12 +92,39 @@ pub(super) struct Unasked {
 ///
 /// After the pause the pane's own control has the keyboard, as it would have
 /// had if the pane had been asked for. Going to a pane ends the wait at once.
+///
+/// The pane that went can have been the only one in its strip. Until another
+/// comes to the front, as when the emptied channel goes too, what is typed is
+/// kept from the window, and the wait goes on over the pane that comes.
+///
+/// A terminal whose connection is lost for good is attached again in the same
+/// pane. The keyboard waits there too, for as long as that takes and until the
+/// typing pauses once it is back: the rest of a command must not run without
+/// its beginning, nor Enter alone run what arrived of it.
 struct Landing {
     id: u64,
-    card: CardId,
+    /// `None` where no pane took its place at once: whichever is in front.
+    card: Option<CardId>,
     until: Instant,
     /// Whether the person was told where their typing went.
     told: bool,
+    /// Whether the pane that went was a terminal, which keeps chords from the
+    /// window that the pane in its place leaves to it.
+    from_terminal: bool,
+    /// Whether the pane that went is this one, whose terminal is on its way
+    /// back.
+    returns: bool,
+}
+
+/// A terminal in front that stopped taking what is typed, with nobody here
+/// closing it. A chord typed for its shell isn't the window's until a moment
+/// after the end, or something is pressed: where the shell had Ctrl+W, the
+/// window closes the pane, and then the next one. Typing doesn't make the
+/// moment longer, so that pressing Ctrl+W again and again closes the pane.
+#[derive(Clone, Copy)]
+struct EndedShell {
+    card: CardId,
+    until: Instant,
 }
 
 /// What ends a [`Landing`], or keeps it waiting.
@@ -93,9 +132,14 @@ struct Landing {
 pub enum LandingEvent {
     /// A key on the tab the keyboard waits on, meant for the pane that went.
     Typed(CardId),
+    /// Such a key where no pane took that one's place at once.
+    TypedAhead,
     /// A control elsewhere has the keyboard and keeps it, so nothing typed was
     /// for the pane that went.
     HeldElsewhere(u64),
+    /// A press of the pointer's or a finger's. Whoever has it in hand has seen
+    /// what is in front.
+    Pressed,
     /// The time without typing may be over.
     Paused(u64),
 }
@@ -119,6 +163,7 @@ const fn acts_on_pane(command: workspace_widget::GlobalShortcut) -> bool {
     matches!(
         command,
         Command::RenamePane
+            | Command::CloseFocusedCard
             | Command::ChatAccount
             | Command::ChatModel
             | Command::ChatPermissions
@@ -167,8 +212,12 @@ const fn acts_on_window(command: workspace_widget::GlobalShortcut) -> bool {
     )
 }
 
-/// Asks after `wait` whether the typing has paused.
+/// Asks after `wait` whether the typing has paused. A test says so itself, with
+/// [`Cagents::pause_typing`], and can run its tasks to their end meanwhile.
 fn typing_pause(landing: u64, wait: Duration) -> Task<Message> {
+    if cfg!(test) {
+        return Task::none();
+    }
     cosmic::task::future(async move {
         tokio::time::sleep(wait).await;
         Message::Landing(LandingEvent::Paused(landing))
@@ -428,20 +477,178 @@ impl Cagents {
 
     /// Whether the keyboard waits on the tab of `card`; see [`Landing`].
     pub(super) fn landed_on(&self, card: CardId) -> bool {
+        self.typing_waits(Some(card))
+    }
+
+    /// Whether what is typed may be for a pane that has gone, with `front` in
+    /// front now; see [`Landing`].
+    pub(super) fn typing_waits(&self, front: Option<CardId>) -> bool {
+        self.input_focus.landing.as_ref().is_some_and(|landing| {
+            (landing.card.is_none() || landing.card == front)
+                && (Instant::now() < landing.until || self.returning(landing))
+        })
+    }
+
+    /// Whether the terminal that `landing` waits for isn't there yet.
+    fn returning(&self, landing: &Landing) -> bool {
+        landing.returns && landing.card.is_some_and(|card| self.awaits_terminal(card))
+    }
+
+    /// Whether the lost terminal of `card` is being attached again.
+    fn awaits_terminal(&self, card: CardId) -> bool {
+        self.input_focus.lost_terminals.contains(&card)
+            && matches!(self.cards.get(&card), Some(CardRuntime::Loading))
+    }
+
+    /// Notes that `card` lost the connection to its terminal for good, whether
+    /// or not it is attached again at once.
+    pub(super) fn note_terminal_lost(&mut self, card: CardId) {
+        self.input_focus.lost_terminals.insert(card);
+    }
+
+    /// Has what is typed in `card`, whose terminal is about to be attached
+    /// again, wait until it is and the typing pauses; see [`Landing`]. `told`
+    /// is whether the person knows that what they type isn't kept.
+    pub(super) fn wait_for_terminal(&mut self, card: CardId, told: bool) -> Task<Message> {
+        self.note_terminal_lost(card);
+        self.hold_typing_in(card, told)
+    }
+
+    /// Has the typing in `card` pause before it goes to its terminal, attached
+    /// again now, as nobody saw what they typed at until then: also where they
+    /// had it attached with the same Enter. `anew` is whether they asked for
+    /// another shell, which has nothing of it.
+    pub(super) fn terminal_returned(&mut self, card: CardId, anew: bool) -> Task<Message> {
+        if !self.input_focus.lost_terminals.remove(&card) || anew {
+            return Task::none();
+        }
+        if let Some(landing) = &mut self.input_focus.landing
+            && landing.returns
+            && landing.card == Some(card)
+        {
+            let now = Instant::now();
+            // Whoever paused as asked is told again if they type too soon.
+            landing.told &= now < landing.until;
+            // The question that is out finds the later end.
+            landing.until = now + TYPING_PAUSE;
+            return Task::none();
+        }
+        self.hold_typing_in(card, false)
+    }
+
+    fn hold_typing_in(&mut self, card: CardId, told: bool) -> Task<Message> {
+        if self.workspace.focused() != Some(card) {
+            return Task::none();
+        }
+        let paused = self.land_on(Some(card), card);
+        if let Some(landing) = &mut self.input_focus.landing {
+            landing.told |= told;
+        }
+        Task::batch([self.focus_pane_keyboard_on_activation(), paused])
+    }
+
+    /// Whether the pane that went left none in front; see [`Landing`].
+    pub(super) fn waits_for_a_pane(&self) -> bool {
         self.input_focus
             .landing
             .as_ref()
-            .is_some_and(|landing| landing.card == card && Instant::now() < landing.until)
+            .is_some_and(|landing| landing.card.is_none() && Instant::now() < landing.until)
     }
 
-    /// Has the keyboard wait on the tab of `card`; see [`Landing`].
-    fn land_on(&mut self, card: CardId) -> Task<Message> {
+    /// Whether a press would end anything that waits for the typing to pause;
+    /// see [`Landing`] and [`EndedShell`].
+    pub(super) fn has_landing(&self) -> bool {
+        self.input_focus.landing.is_some() || self.shell_just_ended()
+    }
+
+    /// Ends the wait of a [`Landing`]: something outside the window, such as a
+    /// notification, was asked to show a pane, so what is typed next is for it.
+    pub(super) fn asked_from_outside(&mut self) {
+        self.input_focus.landing = None;
+    }
+
+    /// Notes what `card`, about to be taken out of the strip by another window
+    /// or the daemon, can't be asked once it has gone.
+    pub(super) fn note_front_going(&mut self, card: CardId) {
+        if self.workspace.focused() != Some(card) {
+            return;
+        }
+        if self.closing_as_asked(card) {
+            self.input_focus.moved_away = Some(card);
+        }
+        self.input_focus.gone_terminal = self.is_terminal_card(card).then_some(card);
+    }
+
+    /// Notes whether the terminal in front has just ended; see [`EndedShell`].
+    /// Asked once each update has done everything else.
+    pub(super) fn note_shell(&mut self) {
+        let front = self.workspace.focused();
+        let shell = front.filter(|card| {
+            matches!(self.cards.get(card), Some(CardRuntime::Terminal(_)))
+                && self.terminal_takes_input(*card)
+        });
+        let before = std::mem::replace(&mut self.input_focus.shell, shell);
+        if shell.is_none()
+            && let Some(card) = before
+            && front == before
+            && !self.pane_close_owned(card)
+        {
+            self.input_focus.ended_shell = Some(EndedShell {
+                card,
+                until: Instant::now() + TYPING_PAUSE,
+            });
+        }
+    }
+
+    /// Whether the pane in front is a terminal whose shell what is typed may
+    /// still be for; see [`EndedShell`].
+    pub(super) fn shell_just_ended(&self) -> bool {
+        self.input_focus.ended_shell.is_some_and(|ended| {
+            self.workspace.focused() == Some(ended.card) && Instant::now() < ended.until
+        })
+    }
+
+    /// Has what is typed wait for a pane to take the place of `lost`, which
+    /// left none in front; see [`Landing`].
+    pub(super) fn wait_for_a_pane(&mut self, lost: CardId) -> Task<Message> {
+        let paused = self.land_on(None, lost);
+        let held = Message::Landing(LandingEvent::HeldElsewhere(self.input_focus.landings));
+        // No control has this id: it only asks whether another is in use.
+        let asked = workspace_widget::focus_if_unheld_or(widget::Id::unique(), Some(held))
+            .map(cosmic::Action::App);
+        Task::batch([asked, paused])
+    }
+
+    /// Answers the keys typed for a pane that left none in front, ahead of
+    /// every control: with the keyboard on none, Tab would lead to the first
+    /// in the window and Enter press it. See [`Landing`].
+    pub(super) fn keys_without_a_pane(&self) -> impl Fn(&keyboard::Event) -> Option<Message> + '_ {
+        let waits = self.waits_for_a_pane() && !self.panes_covered();
+        move |event| {
+            (waits && self.landing_key(event).1 == LandingKey::Typed)
+                .then_some(Message::Landing(LandingEvent::TypedAhead))
+        }
+    }
+
+    /// Whether what is open over the panes has the keys.
+    fn panes_covered(&self) -> bool {
+        self.workspace_inputs_blocked() || self.chrome_ui.workspace_preview.is_some()
+    }
+
+    /// Has the keyboard wait on the tab of `card`, which took the place of
+    /// `lost`, or on no control while none has; see [`Landing`].
+    fn land_on(&mut self, card: Option<CardId>, lost: CardId) -> Task<Message> {
+        let was_terminal =
+            self.input_focus.gone_terminal == Some(lost) || self.is_terminal_card(lost);
         let state = &mut self.input_focus;
-        // Typing that outlasts two panes is told of once.
-        let told = state
+        // Typing that outlasts two panes is for the first, and is told of once.
+        let earlier = state
             .landing
             .take()
-            .is_some_and(|landing| landing.told && Instant::now() < landing.until);
+            .filter(|landing| Instant::now() < landing.until);
+        let (told, from_terminal) = earlier.map_or((false, was_terminal), |landing| {
+            (landing.told, landing.from_terminal)
+        });
         state.landings += 1;
         let id = state.landings;
         state.landing = Some(Landing {
@@ -449,6 +656,8 @@ impl Cagents {
             card,
             until: Instant::now() + TYPING_PAUSE,
             told,
+            from_terminal,
+            returns: card == Some(lost),
         });
         typing_pause(id, TYPING_PAUSE)
     }
@@ -465,8 +674,10 @@ impl Cagents {
             && !self.landed_on(card)
     }
 
-    /// The offered shortcut `event` presses, held down or not, and what it
-    /// does while the keyboard waits on a tab.
+    /// The offered shortcut `event` presses in the pane in front, held down or
+    /// not, and what the press does while the keyboard waits on that pane's
+    /// tab. A chord that a lost terminal would have had was meant for it,
+    /// whatever it does here.
     fn landing_key(
         &self,
         event: &keyboard::Event,
@@ -484,12 +695,40 @@ impl Cagents {
         {
             return (None, LandingKey::Aside);
         }
-        let command = workspace_widget::pressed_shortcut(
-            event,
-            &self.settings.keyboard_shortcuts,
-            self.pressed_pane(event),
-        )
-        .filter(|command| !self.withheld_shortcuts().contains(*command));
+        let pressed_in = |pane| {
+            workspace_widget::pressed_shortcut(event, &self.settings.keyboard_shortcuts, pane)
+                .filter(|command| !self.withheld_shortcuts().contains(*command))
+        };
+        let taken = pressed_in(self.pressed_pane(event));
+        // A terminal can take long to come back. Once the typing has paused, a
+        // command for its pane is meant, as to close it, and so is a key that
+        // leads out of it.
+        let paused = self
+            .input_focus
+            .landing
+            .as_ref()
+            .is_some_and(|landing| landing.returns && Instant::now() >= landing.until);
+        if paused {
+            use keyboard::{Key, key::Named};
+            match key {
+                Key::Named(Named::Tab) => return (taken, LandingKey::Leaves),
+                Key::Named(Named::Escape) => return (taken, LandingKey::Aside),
+                _ if taken.is_some_and(acts_on_pane) => return (taken, LandingKey::Aside),
+                _ => {}
+            }
+        }
+        let from_terminal = self
+            .input_focus
+            .landing
+            .as_ref()
+            .is_some_and(|landing| landing.from_terminal);
+        let command = if from_terminal {
+            pressed_in(workspace_widget::FocusedPane::Terminal {
+                keeps_shell_keys: self.settings.terminal_keeps_shell_keys,
+            })
+        } else {
+            taken
+        };
         let does = match command {
             Some(command) if acts_on_pane(command) => LandingKey::Typed,
             Some(command) if acts_on_window(command) => LandingKey::Aside,
@@ -497,7 +736,7 @@ impl Cagents {
             None if crate::tab_history::is_chord(key, *modifiers) => LandingKey::Leaves,
             None => LandingKey::Typed,
         };
-        (command, does)
+        (taken, does)
     }
 
     /// Whether `event`, on the tab of `card`, was meant for the pane that went;
@@ -513,12 +752,8 @@ impl Cagents {
         event: &keyboard::Event,
         captured: bool,
     ) -> Option<(Task<Message>, Projection)> {
-        let card = self
-            .workspace
-            .focused()
-            .filter(|card| self.landed_on(*card))?;
-        // What is open over the panes has the keys.
-        if self.workspace_inputs_blocked() || self.chrome_ui.workspace_preview.is_some() {
+        let front = self.workspace.focused();
+        if !self.typing_waits(front) || self.panes_covered() {
             return None;
         }
         match self.landing_key(event) {
@@ -526,7 +761,7 @@ impl Cagents {
             // window before the tab hears of it, and is told of here.
             (None, LandingKey::Typed) if captured => Some((Task::none(), Projection::Unchanged)),
             (_, LandingKey::Typed) => {
-                self.types_past_landing(card);
+                self.types_past_landing(front);
                 Some((Task::none(), Projection::Full))
             }
             (_, LandingKey::Leaves) => {
@@ -537,20 +772,31 @@ impl Cagents {
         }
     }
 
-    /// Notes a key meant for the pane that `card` replaced. Until the typing
-    /// pauses, so is the next.
-    fn types_past_landing(&mut self, card: CardId) {
-        if !self.landed_on(card) {
+    /// Notes a key meant for the pane that `front`, if any is, replaced. Until
+    /// the typing pauses, so is the next.
+    fn types_past_landing(&mut self, front: Option<CardId>) {
+        if !self.typing_waits(front) {
             return;
         }
         let Some(landing) = &mut self.input_focus.landing else {
             return;
         };
-        landing.until = Instant::now() + TYPING_PAUSE;
+        let now = Instant::now();
+        // Typed anew after the pause that was asked for, and lost again.
+        landing.told &= now < landing.until;
+        landing.until = now + TYPING_PAUSE;
+        let returns = landing.card.filter(|_| landing.returns);
         if !std::mem::replace(&mut landing.told, true) {
+            if let Some(card) = returns {
+                let pane = self.terminal_notice_pane(card);
+                self.notices
+                    .record(super::terminal_notices::typing_lost_notice(card, &pane));
+                return;
+            }
             self.report_notice(TransientNotice::warning(
                 Raised::Asked,
-                "The pane you were typing in is gone. What you typed after that wasn't kept.",
+                "The pane you were typing in is gone. What you typed after that wasn't kept. \
+                 Pause a moment, or click, to go on.",
             ));
         }
     }
@@ -558,12 +804,20 @@ impl Cagents {
     pub(super) fn update_landing(&mut self, event: LandingEvent) -> Task<Message> {
         match event {
             LandingEvent::Typed(card) => {
-                self.types_past_landing(card);
+                self.types_past_landing(Some(card));
+                Task::none()
+            }
+            LandingEvent::TypedAhead => {
+                self.types_past_landing(self.workspace.focused());
                 Task::none()
             }
             LandingEvent::HeldElsewhere(id) => {
                 self.input_focus.landing.take_if(|landing| landing.id == id);
                 Task::none()
+            }
+            LandingEvent::Pressed => {
+                self.input_focus.ended_shell = None;
+                self.leave_landing()
             }
             LandingEvent::Paused(id) => self.typing_paused(id),
         }
@@ -572,20 +826,35 @@ impl Cagents {
     /// Hands the keyboard from the tab it waited on to the pane, unless
     /// something was typed in the meantime or the person went elsewhere.
     fn typing_paused(&mut self, id: u64) -> Task<Message> {
-        let Some((card, until)) = self
+        let Some(landing) = self
             .input_focus
             .landing
             .as_ref()
             .filter(|landing| landing.id == id)
-            .map(|landing| (landing.card, landing.until))
         else {
             return Task::none();
         };
-        let left = until.saturating_duration_since(Instant::now());
+        if self.returning(landing) {
+            return typing_pause(id, TYPING_PAUSE);
+        }
+        let left = landing.until.saturating_duration_since(Instant::now());
         if !left.is_zero() {
             return typing_pause(id, left);
         }
-        self.input_focus.landing = None;
+        self.leave_landing()
+    }
+
+    /// Ends the wait on a tab, and hands the keyboard to the pane if nothing
+    /// else has it.
+    fn leave_landing(&mut self) -> Task<Message> {
+        let Some(card) = self
+            .input_focus
+            .landing
+            .take()
+            .and_then(|landing| landing.card.or(self.workspace.focused()))
+        else {
+            return Task::none();
+        };
         // An agent's pane still to be opened is opened by what is typed now.
         if !self.card_holds_keyboard(card) || self.automation_pane_needs_open(card) {
             return Task::none();
@@ -610,13 +879,23 @@ impl Cagents {
         self.input_focus.landing.as_ref().map(|wait| wait.until)
     }
 
+    /// When a terminal that has just ended no longer keeps its shell's chords.
+    #[cfg(test)]
+    pub(super) fn ended_shell_until(&self) -> Option<Instant> {
+        self.input_focus.ended_shell.map(|ended| ended.until)
+    }
+
     /// Ends the time without typing, and answers with what the window hears
     /// then.
     #[cfg(test)]
     pub(super) fn pause_typing(&mut self) -> Message {
         let landing = self.input_focus.landing.as_mut().expect("a wait");
         landing.until = Instant::now();
-        Message::Landing(LandingEvent::Paused(landing.id))
+        let paused = Message::Landing(LandingEvent::Paused(landing.id));
+        if let Some(ended) = &mut self.input_focus.ended_shell {
+            ended.until = Instant::now();
+        }
+        paused
     }
 
     /// Gives the keyboard to the focused pane's own control: a chat's message
@@ -631,13 +910,17 @@ impl Cagents {
     /// [`Self::settle_owed_keyboard`] pays it when the input appears, unless
     /// the person chose another control in between.
     pub(super) fn focus_pane_keyboard(&mut self, card: CardId) -> Task<Message> {
-        if let Some(unasked) = self.shows_unasked() {
-            let replaces = unasked.front.is_some_and(|front| front != card);
+        // Going to a pane ends the wait for one, with the key or the press that
+        // does. Any other that comes while the typing hasn't paused, as with the
+        // channel shown in place of an emptied one, has it wait on.
+        let unasked = self.shows_unasked();
+        if unasked.is_some() || self.waits_for_a_pane() {
             // Behind a dialog too, which may be about to go with its pane.
-            let paused = if replaces && self.workspace.focused() == Some(card) {
-                self.land_on(card)
-            } else {
-                Task::none()
+            let paused = match unasked.and_then(|unasked| unasked.front) {
+                Some(lost) if lost != card && self.workspace.focused() == Some(card) => {
+                    self.land_on(Some(card), lost)
+                }
+                _ => Task::none(),
             };
             return Task::batch([self.focus_pane_keyboard_on_activation(), paused]);
         }
@@ -645,6 +928,7 @@ impl Cagents {
         let claim = self.claim_automation_pane(card);
         self.type_in_page(card);
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        self.rest_after_answer_key(card);
         let offscreen_keyboard = &mut self.shared_views.automation_interaction.offscreen_keyboard;
         let focus = if *offscreen_keyboard == Some(card) {
             *offscreen_keyboard = None;
@@ -687,6 +971,7 @@ impl Cagents {
         let claim = self.claim_automation_pane(card);
         self.type_in_page(card);
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        self.rest_after_answer_key(card);
         let placeholder = match handed_to {
             crate::workspace::FocusTarget::Card(next) => self.card_header_widget_id(next),
             crate::workspace::FocusTarget::WorkspaceToolbar
@@ -785,6 +1070,7 @@ impl Cagents {
             return Task::none();
         }
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        self.rest_after_answer_key(card);
         let focus = workspace_widget::focus_card_if_outside(
             self.card_container_id(card),
             self.card_keyboard_focus(card),
@@ -888,7 +1174,11 @@ impl Cagents {
         let fallback = match self.workspace.focused() {
             Some(card) if self.card_holds_keyboard(card) => {
                 self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
-                self.rest_composer_of(card);
+                // One that was ignored closed nothing, and tapped on and on
+                // would never count.
+                if !crate::interaction::answer_key_spent() {
+                    self.rest_pane_keys(card);
+                }
                 self.card_keyboard_focus(card)
             }
             Some(card) => self.card_header_widget_id(card),
@@ -933,11 +1223,17 @@ impl Cagents {
             // A page of controls was left at its tab, not at the first of them.
             if control != fallback || pane.is_some_and(|card| self.pane_opens_on_its_controls(card))
             {
+                if let Some(card) = pane {
+                    self.rest_pane_keys(card);
+                }
                 return workspace_widget::focus_or(control, fallback).map(cosmic::Action::App);
             }
         }
         match pane {
-            Some(card) => self.focus_pane_keyboard(card),
+            Some(card) => {
+                self.rest_pane_keys(card);
+                self.focus_pane_keyboard(card)
+            }
             None => crate::interaction::leave_keyboard_on(widget::Id::new(TOOLBAR_FOCUS_ID))
                 .map(cosmic::Action::App),
         }
@@ -959,12 +1255,26 @@ impl Cagents {
         .map(cosmic::Action::App)
     }
 
-    /// Has the message box of `card`, if it is a chat, ignore a second press of
-    /// the key that closed a menu or dialog over it: the keyboard may be there
-    /// by now, and an Enter meant for the menu must not send a draft.
-    pub(super) fn rest_composer_of(&self, card: CardId) {
-        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) {
-            runtime.rest_composer_keys();
+    /// Has pane `card` ignore a second press of the key that closed a menu or
+    /// dialog over it: the keyboard may be there by now, and an Enter meant for
+    /// the menu must not send a draft, give a permission or answer the program
+    /// in a terminal. Where it closed by itself, that goes for Enter and Escape
+    /// both. After the pointer the next key is one of its own.
+    pub(super) fn rest_pane_keys(&self, card: CardId) {
+        match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => runtime.rest_returned_keys(),
+            Some(CardRuntime::Terminal(_)) => {
+                crate::interaction::rest_answer_key(chat_ui::SECOND_PRESS);
+            }
+            _ => {}
+        }
+    }
+
+    /// [`Self::rest_pane_keys`] where the keyboard may as well have come by a
+    /// step between panes or a shortcut, whose next key is one of its own.
+    pub(super) fn rest_after_answer_key(&self, card: CardId) {
+        if crate::interaction::answer_key_pressed_last().is_some() {
+            self.rest_pane_keys(card);
         }
     }
 
@@ -985,6 +1295,7 @@ impl Cagents {
             return Task::none();
         }
         self.input_focus.keyboard_owed = None;
+        self.rest_after_answer_key(card);
         workspace_widget::focus_after_loading(
             self.card_header_widget_id(card),
             self.card_keyboard_focus(card),
@@ -1424,7 +1735,7 @@ impl Cagents {
         {
             return (
                 self.composing_card().map_or_else(Task::none, |card| {
-                    self.rest_composer_of(card);
+                    self.rest_pane_keys(card);
                     iced::widget::operation::focus(card_control_id(card, "chat-composer"))
                         .map(cosmic::Action::App)
                 }),
@@ -1463,7 +1774,14 @@ impl Cagents {
                     Projection::Full,
                 );
             }
-            if self.sidebar_state.controls_expanded() {
+            // The sidebar answers an Escape pressed in it. One pressed in a
+            // pane is the pane's, and leaves the search over there alone.
+            if self.sidebar_state.controls_expanded()
+                && !self
+                    .workspace
+                    .focused()
+                    .is_some_and(|card| self.card_holds_keyboard(card))
+            {
                 return (
                     self.dispatch(Message::Sidebar(SidebarAction::ToggleControls)),
                     Projection::Full,
@@ -1526,7 +1844,7 @@ impl Cagents {
             // messages: this changed nothing.
             return (Task::none(), Projection::Unchanged);
         }
-        if let Some(task) = self.chat_picker_key(&event) {
+        if let Some(task) = self.chat_menu_key(&event, captured) {
             return (task, Projection::Full);
         }
         // Behind every popup, question and overlay in front of the pane.

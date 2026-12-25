@@ -981,8 +981,10 @@ fn late_channel_close_success_keeps_the_delete_for_its_writable_registry() {
             proof: None,
         }),
     );
-    assert!(!app.durable.channels.iter().any(|channel| channel.id == id));
     assert!(!app.channel_ui.closing.contains_key(&id));
+    let deleted = test_server::channel_deleted(&app.workspace_model, id);
+    drop(app.apply_workspace_model_update(deleted));
+    assert!(!app.durable.channels.iter().any(|channel| channel.id == id));
     drop(app.resume_workspace_channel_writes());
     assert_eq!(
         std::iter::from_fn(|| requests.try_recv().ok())

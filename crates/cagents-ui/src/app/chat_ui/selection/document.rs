@@ -65,7 +65,7 @@ impl Drop for Catalog {
         }
     }
 }
-const PREFIX_STRIDE: usize = 4096;
+pub(super) const PREFIX_STRIDE: usize = 4096;
 
 fn prefix_fingerprint(prefix: &[u8; 32], tail: &[u8]) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
@@ -74,14 +74,14 @@ fn prefix_fingerprint(prefix: &[u8; 32], tail: &[u8]) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+/// What [`Catalog::fingerprint`] gives for `byte` of the block `text`, which
+/// is read up to there.
 pub(super) fn mounted_fingerprint(text: &str, byte: usize) -> Option<[u8; 32]> {
-    if byte >= PREFIX_STRIDE {
-        return None;
-    }
-    Some(prefix_fingerprint(
-        blake3::hash(&[]).as_bytes(),
-        text.get(..byte)?.as_bytes(),
-    ))
+    let (prefix, tail) = text
+        .get(..byte)?
+        .as_bytes()
+        .split_at(byte - byte % PREFIX_STRIDE);
+    Some(prefix_fingerprint(blake3::hash(prefix).as_bytes(), tail))
 }
 
 impl Catalog {

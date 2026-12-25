@@ -20,12 +20,12 @@ use super::{AcceptanceError, Delivery, Message, Party, Sent, State};
 use crate::{
     agent_execution::{
         Lineage,
-        mailbox::{MAX_MESSAGE_BYTES, MAX_PENDING, MAX_WAIT_MS},
+        mailbox::{MAX_MESSAGE_BYTES, MAX_PENDING, MAX_WAIT_MS, NO_SESSION},
     },
     control::{ControlClient, ControlError, Hangup},
     device_trust::{
-        DeviceRelayStatus, RELAY_WATCH, Relay, RelayReply, RelayState, RelayedMail, SECRET_BYTES,
-        peer_lineage,
+        DeviceRelayStatus, LinkId, RELAY_WATCH, Relay, RelayReply, RelayState, RelayedMail,
+        SECRET_BYTES, peer_lineage,
     },
     host::{SharedHost, agent_execution::SharedRegistry, device_trust as trust, state::HostLock},
     model::{MessageId, TerminalId},
@@ -134,6 +134,8 @@ struct RelaysState {
 }
 
 struct Watcher {
+    /// The link it relays by. A device linked again gets another watcher.
+    link: LinkId,
     control: Arc<Control>,
     thread: JoinHandle<()>,
 }
@@ -255,6 +257,74 @@ impl Control {
     }
 }
 
+/// The links that allow sessions here to use their devices, unless they can't
+/// be read, which is logged.
+fn links() -> Option<BTreeMap<String, LinkId>> {
+    // A unit test's daemon reaches none of the devices of whoever runs it.
+    if cfg!(test) {
+        return Some(BTreeMap::new());
+    }
+    trust::allowed_links()
+        .inspect_err(|error| {
+            tracing::warn!(%error, "cannot read this computer's device links; mail its sessions get on devices stays there");
+        })
+        .ok()
+}
+
+impl RelaysState {
+    /// Relays by each of `links`, by its device, and by no other.
+    fn follow(
+        &mut self,
+        links: BTreeMap<String, LinkId>,
+        host: &Weak<HostLock>,
+        registry: &SharedRegistry,
+    ) {
+        if self.stopped {
+            return;
+        }
+        let watchers = &mut self.watchers;
+        // One by an old link ends its connection here, before any by a new
+        // one starts. Its thread ends by itself; waiting for that could wait
+        // on whoever changed the link.
+        watchers.retain(|device, watcher| {
+            let kept = links.get(device) == Some(&watcher.link) && !watcher.thread.is_finished();
+            if !kept {
+                watcher.control.stop();
+            }
+            kept
+        });
+        for (device, link) in links {
+            // A link saved again as it was may now reach a device it could
+            // not.
+            if let Some(watcher) = watchers.get(&device) {
+                watcher.control.retry();
+                continue;
+            }
+            let control = Arc::new(Control::default());
+            let (owned, name) = (control.clone(), device.clone());
+            let (host, registry) = (host.clone(), registry.clone());
+            match std::thread::Builder::new()
+                .name("device-mail".into())
+                .spawn(move || watch(&name, link, &owned, &host, &registry))
+            {
+                Ok(thread) => {
+                    watchers.insert(
+                        device,
+                        Watcher {
+                            link,
+                            control,
+                            thread,
+                        },
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(%device, %error, "cannot relay mail from the device");
+                }
+            }
+        }
+    }
+}
+
 impl Relays {
     fn state(&self) -> MutexGuard<'_, RelaysState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
@@ -267,64 +337,22 @@ impl Relays {
         if self.state().stopped {
             return;
         }
-        // A unit test's daemon reaches none of the devices of whoever runs it.
-        let allowed = if cfg!(test) {
-            Ok(Vec::new())
-        } else {
-            trust::allowed_devices()
-        };
-        let allowed = match allowed {
-            Ok(allowed) => allowed,
-            Err(error) => {
-                tracing::warn!(%error, "cannot read this computer's device links; mail its sessions get on devices stays there");
-                return;
-            }
-        };
+        let Some(allowed) = links() else { return };
         // Sessions' uses of devices no longer linked are forgotten, so linking
         // one again gives its mail only to sessions that use it again.
+        let devices: Vec<String> = allowed.into_keys().collect();
         if let Err(error) = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .forget_devices_but(&allowed)
+            .forget_devices_but(&devices)
         {
             tracing::warn!(%error, "cannot forget which sessions used devices no longer linked");
         }
         let mut state = self.state();
-        if state.stopped {
-            return;
-        }
-        let watchers = &mut state.watchers;
-        // A stopped watcher ends by itself; waiting for it here could wait
-        // on whoever changed the link.
-        watchers.retain(|device, watcher| {
-            let kept = allowed.contains(device) && !watcher.thread.is_finished();
-            if !kept {
-                watcher.control.stop();
-            }
-            kept
-        });
-        for device in allowed {
-            // A link saved again may now reach a device it could not. One
-            // re-keyed ends its open connection there, as the device forgets
-            // the old key.
-            if let Some(watcher) = watchers.get(&device) {
-                watcher.control.retry();
-                continue;
-            }
-            let control = Arc::new(Control::default());
-            let (owned, name) = (control.clone(), device.clone());
-            let (host, registry) = (host.clone(), registry.clone());
-            match std::thread::Builder::new()
-                .name("device-mail".into())
-                .spawn(move || watch(&name, &owned, &host, &registry))
-            {
-                Ok(thread) => {
-                    watchers.insert(device, Watcher { control, thread });
-                }
-                Err(error) => {
-                    tracing::warn!(%device, %error, "cannot relay mail from the device");
-                }
-            }
+        // Read under the lock, so of two changes at once the later is the one
+        // followed last.
+        if let Some(links) = links() {
+            state.follow(links, host, registry);
         }
     }
 
@@ -448,21 +476,32 @@ fn refusal(error: ProtocolError) -> ControlError {
     }
 }
 
+/// What a connection to a device was proved by.
+#[derive(Clone, Copy)]
+struct Proved {
+    link: LinkId,
+    /// The peer the device knows this computer as.
+    peer: uuid::Uuid,
+}
+
 /// A connection to `device`'s daemon, proved as this computer's relay by
-/// `deadline`, and the peer the device knows this computer as. `connected`
-/// gets what ends the connection from another thread, before anything is
-/// asked over it.
+/// `deadline`, by `link` alone. That is read before this is called, so one
+/// made while the connection is, which may be for another computer, signs
+/// nothing here. `connected` gets what ends the connection from another
+/// thread, before anything is asked over it.
 fn connect(
     device: &str,
+    link: LinkId,
     deadline: Instant,
     connected: impl FnOnce(Hangup) -> std::io::Result<()>,
-) -> Result<(ControlClient, uuid::Uuid), Failure> {
+) -> Result<(ControlClient, Proved), Failure> {
     let socket = crate::device::registry()
         .connect_saved(device)?
         .existing_socket_path()?;
     prove(
         ControlClient::connect_with_hangup_before(&socket, deadline, connected)?,
         device,
+        link,
         deadline,
     )
 }
@@ -477,32 +516,40 @@ fn answered(error: ControlError) -> Failure {
 }
 
 /// `client`, a connection to `device`, proved as this computer's relay by
-/// `deadline`, and the peer the device knows this computer as. A link this
-/// computer no longer allows, or one the device does not know, is refused.
+/// `deadline`, by `link` alone. A link this computer no longer allows, or one
+/// the device does not know, is refused.
 fn prove(
     mut client: ControlClient,
     device: &str,
+    link: LinkId,
     deadline: Instant,
-) -> Result<(ControlClient, uuid::Uuid), Failure> {
-    let mut link = None;
+) -> Result<(ControlClient, Proved), Failure> {
+    let mut proved = None;
     let sign = |nonce: &[u8; SECRET_BYTES]| {
-        let signed = trust::sign_relay(device, nonce).map_err(refusal)?;
-        link = Some(signed.0);
-        Ok(signed)
+        let trust::SignedRelay { link, peer, proof } =
+            trust::sign_relay(device, link, nonce).map_err(refusal)?;
+        proved = Some(Proved { link, peer });
+        Ok((peer, proof))
     };
     if !client.prove_relay(sign, deadline).map_err(answered)? {
         return Err(Failure::Unsupported);
     }
-    let link = link.ok_or_else(|| Failure::Failed("the relay was not signed".into()))?;
-    Ok((client, link))
+    let proved = proved.ok_or_else(|| Failure::Failed("the relay was not signed".into()))?;
+    Ok((client, proved))
 }
 
-/// Relays `device`'s mail until stopped.
-fn watch(device: &str, control: &Control, host: &Weak<HostLock>, registry: &SharedRegistry) {
+/// Relays `device`'s mail by `link` until stopped.
+fn watch(
+    device: &str,
+    link: LinkId,
+    control: &Control,
+    host: &Weak<HostLock>,
+    registry: &SharedRegistry,
+) {
     let mut failures = 0u32;
     let mut said = None::<String>;
     loop {
-        let connected = connect(device, Instant::now() + REQUEST, |hangup| {
+        let connected = connect(device, link, Instant::now() + REQUEST, |hangup| {
             let mut state = control.state();
             if state.stopped {
                 return Err(std::io::Error::other("the relay stopped"));
@@ -513,7 +560,7 @@ fn watch(device: &str, control: &Control, host: &Weak<HostLock>, registry: &Shar
             state.hangup = Some(hangup);
             Ok(())
         });
-        let ended = connected.and_then(|(mut client, link)| {
+        let ended = connected.and_then(|(mut client, proved)| {
             control.set_relay_state(RelayState::Connected);
             if said.take().is_some() {
                 tracing::info!(%device, "relaying mail from the device again");
@@ -522,7 +569,7 @@ fn watch(device: &str, control: &Control, host: &Weak<HostLock>, registry: &Shar
             while !control.stopped() {
                 carry(
                     device,
-                    link,
+                    proved,
                     &mut client,
                     &mut refused,
                     control,
@@ -574,11 +621,11 @@ fn watch(device: &str, control: &Control, host: &Weak<HostLock>, registry: &Shar
 }
 
 /// Waits for the mail `device` gives over `client`, keeps it here, and only
-/// then tells the device it was kept. `link` is the peer the device knows
-/// this computer as, and `refused` the sessions here that take no mail now.
+/// then tells the device it was kept. `proved` is what `client` was proved
+/// by, and `refused` the sessions here that take no mail now.
 fn carry(
     device: &str,
-    link: uuid::Uuid,
+    proved: Proved,
     client: &mut ControlClient,
     refused: &mut BTreeSet<Lineage>,
     control: &Control,
@@ -623,6 +670,11 @@ fn carry(
         Some(_) => return Err(Failure::Failed("the device answered out of turn".into())),
         None => return Err(Failure::Unsupported),
     };
+    // The link may have been replaced or taken from the agents here while
+    // the answer was on its way.
+    if trust::allowed_links().map_err(Failure::Failed)?.get(device) != Some(&proved.link) {
+        return Err(Failure::Failed("its link changed".into()));
+    }
     if mail.is_empty() {
         return Ok(());
     }
@@ -645,7 +697,7 @@ fn carry(
                 refused.insert(lineage);
                 continue;
             }
-            let Some(mut message) = message(mail, link, device, now) else {
+            let Some(mut message) = message(mail, proved.peer, device, now) else {
                 // The device keeps only what a message may be, so this is a
                 // device out of step with this computer; it is let go rather
                 // than given again forever.
@@ -695,7 +747,9 @@ fn carry(
 ///
 /// The sender's lineage is the device's own, which could name a session of
 /// this computer: it is kept as derived from `link`, as the device derives
-/// the lineage it gives a session of this computer.
+/// the lineage it gives a session of this computer. A sender that is no
+/// session there, as a person at its CLI, is given a lineage too: without one
+/// it would be this computer's person.
 fn message(mail: RelayedMail, link: uuid::Uuid, device: &str, now: u64) -> Option<Message> {
     if mail.body.trim().is_empty()
         || mail.body.len() > MAX_MESSAGE_BYTES
@@ -703,17 +757,17 @@ fn message(mail: RelayedMail, link: uuid::Uuid, device: &str, now: u64) -> Optio
     {
         return None;
     }
+    let (sender, title) = match mail.sender_lineage {
+        Some(sender) => (sender, mail.sender_title),
+        None => (NO_SESSION, Some("someone there".to_owned())),
+    };
     Some(Message {
         id: mail.id,
         from: Party {
-            lineage: mail
-                .sender_lineage
-                .map(|lineage| peer_lineage(link, lineage)),
+            lineage: Some(peer_lineage(link, sender)),
             // A session of the device, which no session here is.
             session: None,
-            title: mail
-                .sender_title
-                .map(|title| title.chars().take(TITLE_CHARS).collect()),
+            title: title.map(|title| title.chars().take(TITLE_CHARS).collect()),
             device: Some(device.to_owned()),
         },
         to: Party {
@@ -742,6 +796,13 @@ pub(super) struct Replier {
 fn unreachable_device(device: &str, error: impl std::fmt::Display) -> AcceptanceError {
     AcceptanceError::Invalid(format!(
         "The reply was not delivered: {device}, where the message came from, could not be reached: {error}. Reply again once it can be."
+    ))
+}
+
+/// `device` was sent a reply and may have kept it.
+fn unconfirmed_reply(device: &str, error: impl std::fmt::Display) -> AcceptanceError {
+    AcceptanceError::Invalid(format!(
+        "It is not known whether the reply arrived: {device}, where the message came from, did not confirm it: {error}. Replying again may repeat it."
     ))
 }
 
@@ -817,15 +878,20 @@ pub(super) fn reply(
     original: &Message,
     body: String,
     wait_ms: Option<u64>,
+    id: MessageId,
 ) -> Result<RelayedDelivery, AcceptanceError> {
-    let connected = |deadline| connect(device, deadline, |_| Ok(())).map(|(client, _)| client);
+    let connected = |deadline| {
+        let link = trust::relay_link(device).map_err(|error| answered(refusal(error)))?;
+        connect(device, link, deadline, |_| Ok(())).map(|(client, _)| client)
+    };
     reply_over(
-        connected, registry, device, replier, original, body, wait_ms,
+        connected, registry, device, replier, original, body, wait_ms, id,
     )
 }
 
 /// [`reply`] over the proved relays to `device` that `connect` makes by the
 /// deadline it is given.
+#[allow(clippy::too_many_arguments)]
 fn reply_over(
     mut connect: impl FnMut(Instant) -> Result<ControlClient, Failure>,
     registry: &SharedRegistry,
@@ -834,8 +900,8 @@ fn reply_over(
     original: &Message,
     body: String,
     wait_ms: Option<u64>,
+    id: MessageId,
 ) -> Result<RelayedDelivery, AcceptanceError> {
-    let id = MessageId::new();
     let request = Relay::Reply {
         id,
         lineage: replier.lineage,
@@ -846,10 +912,14 @@ fn reply_over(
     };
     let deadline = Instant::now() + REPLY_DEADLINE;
     let mut attempt = 0;
+    let mut unconfirmed = false;
     let replied = loop {
         attempt += 1;
-        let answer = connect(deadline)
-            .and_then(|mut client| client.relay(request.clone(), deadline).map_err(answered));
+        let answer = connect(deadline).and_then(|mut client| {
+            let answer = client.relay(request.clone(), deadline).map_err(answered);
+            unconfirmed |= matches!(answer, Err(Failure::Failed(_)));
+            answer
+        });
         match answer {
             Err(Failure::Failed(_))
                 if attempt < REPLY_ATTEMPTS
@@ -859,7 +929,8 @@ fn reply_over(
     };
     let (reach, waits) = match replied {
         Ok(Some(RelayReply::Replied { reach, waits })) => (reach.into(), waits),
-        Ok(Some(_)) => return Err(unreachable_device(device, "it answered out of turn")),
+        Ok(Some(_)) => return Err(unconfirmed_reply(device, "it answered out of turn")),
+        Err(failure) if unconfirmed => return Err(unconfirmed_reply(device, failure)),
         Ok(None) => return Err(unreachable_device(device, Failure::Unsupported)),
         Err(Failure::Refused(error)) => return Err(undelivered(device, error)),
         Err(failure) => return Err(unreachable_device(device, failure)),
@@ -966,10 +1037,18 @@ mod tests {
         agent_execution::mailbox::Reach,
         device_trust::{LinkKey, Request},
         host::{
-            agent_execution::tests::{fixture, isolated},
+            agent_execution::{
+                mailbox::{Authority, Courier, Handoff, Outgoing, To, hand, message_run, to_agent},
+                tests::{
+                    confirmed_conversation, eventually, fixture, fixture_after_a_reboot, isolated,
+                    settled,
+                },
+            },
             client::serve_fixture_user,
             model::Registry,
         },
+        model::{AgentId, CardId, RunId},
+        workspace_model::ModelEdit,
     };
     use std::os::unix::net::UnixStream;
 
@@ -981,15 +1060,20 @@ mod tests {
         ControlClient::from_stream(stream).unwrap()
     }
 
-    fn relay(host: &SharedHost, client: u64) -> (ControlClient, uuid::Uuid) {
+    fn relay(host: &SharedHost, client: u64) -> (ControlClient, Proved) {
         match prove(
             device_connection(host, client),
             "desktop",
+            trust::relay_link("desktop").unwrap(),
             Instant::now() + REQUEST,
         ) {
             Ok(proved) => proved,
             Err(failure) => panic!("the relay proves itself: {failure}"),
         }
+    }
+
+    fn link(key: u8) -> LinkId {
+        LinkId::of(uuid::Uuid::nil(), &LinkKey::from_bytes([key; SECRET_BYTES]))
     }
 
     fn mail(from: Lineage, to: Lineage, wait_until_ms: Option<u64>, body: &str) -> Message {
@@ -1014,17 +1098,9 @@ mod tests {
         }
     }
 
-    /// One daemon plays the device, and a registry of its own this computer:
-    /// both read the one trust store, which links this computer to the
-    /// device and registers it there as a peer.
-    #[test]
-    fn a_devices_mail_for_this_computers_session_is_kept_here_once_and_answered_there() {
-        const NAME: &str = "host::agent_execution::mailbox::devices::tests::a_devices_mail_for_this_computers_session_is_kept_here_once_and_answered_there";
-        if isolated(NAME).is_some() {
-            return;
-        }
-        let now = super::super::super::now;
-        let (device, _, device_registry) = fixture();
+    /// Links this computer to the device "desktop" and registers it there as
+    /// the returned peer, in the one trust store both read.
+    fn link_desktop() -> uuid::Uuid {
         let trust = trust::trust_path().unwrap();
         let (peer, key) = (uuid::Uuid::new_v4(), LinkKey::generate().unwrap());
         for request in [
@@ -1042,6 +1118,21 @@ mod tests {
         ] {
             trust::process_at(&trust, request).unwrap();
         }
+        peer
+    }
+
+    /// One daemon plays the device, and a registry of its own this computer:
+    /// both read the one trust store, which links this computer to the
+    /// device and registers it there as a peer.
+    #[test]
+    fn a_devices_mail_for_this_computers_session_is_kept_here_once_and_answered_there() {
+        const NAME: &str = "host::agent_execution::mailbox::devices::tests::a_devices_mail_for_this_computers_session_is_kept_here_once_and_answered_there";
+        if isolated(NAME).is_some() {
+            return;
+        }
+        let now = super::super::super::now;
+        let (device, _, device_registry) = fixture();
+        let peer = link_desktop();
         let local: SharedRegistry = Arc::new(Mutex::new(
             Registry::at(&device_registry.with_file_name("here.sqlite3")).unwrap(),
         ));
@@ -1082,15 +1173,15 @@ mod tests {
                 .unwrap();
         }
 
-        let (mut client, link) = relay(&device, 61);
-        assert_eq!(link, peer);
+        let (mut client, proved) = relay(&device, 61);
+        assert_eq!(proved.peer, peer);
         let host = Arc::downgrade(&device);
         let mut refused = BTreeSet::new();
         let control = Control::default();
         assert!(
             carry(
                 "desktop",
-                link,
+                proved,
                 &mut client,
                 &mut refused,
                 &control,
@@ -1165,6 +1256,7 @@ mod tests {
             kept_answer,
             "Thanks, fixing it".into(),
             Some(30_000),
+            MessageId::new(),
         )
         .and_then(RelayedDelivery::record)
         .unwrap_or_else(|error| panic!("{error}"));
@@ -1183,6 +1275,38 @@ mod tests {
         assert_eq!(there_now.from.device.as_deref(), Some("laptop"));
         assert_eq!(there_now.to.lineage, Some(there));
         assert_eq!(there_now.reply_to, Some(answer.id));
+
+        // One that no connection could take did not arrive; one that was
+        // sent, with the answer lost, may have.
+        for (sent, says) in [
+            (false, "The reply was not delivered"),
+            (true, "It is not known whether the reply arrived"),
+        ] {
+            let mut connections = 0;
+            let error = reply_over(
+                |_| {
+                    connections += 1;
+                    if sent && connections == 1 {
+                        let (client, _) = relay(&device, 64);
+                        client.hangup()?.hang_up();
+                        return Ok(client);
+                    }
+                    Err(Failure::Failed("the device is off".into()))
+                },
+                &local,
+                "desktop",
+                replier(),
+                kept_answer,
+                "Thanks again".into(),
+                None,
+                MessageId::new(),
+            )
+            .err()
+            .expect("no device took it")
+            .to_string();
+            assert!(error.contains(says), "{error}");
+            assert_eq!(connections, REPLY_ATTEMPTS);
+        }
 
         // A reply its sender waits on is held here for it, as between
         // sessions of one computer.
@@ -1204,7 +1328,7 @@ mod tests {
         assert!(
             carry(
                 "desktop",
-                link,
+                proved,
                 &mut client,
                 &mut refused,
                 &control,
@@ -1227,10 +1351,12 @@ mod tests {
         );
 
         // A device that is not linked is never relayed for.
+        assert!(trust::relay_link("elsewhere").is_err());
         assert!(
             prove(
                 device_connection(&device, 63),
                 "elsewhere",
+                proved.link,
                 Instant::now() + REQUEST
             )
             .is_err()
@@ -1259,6 +1385,483 @@ mod tests {
         assert!(message(relayed("a\0b"), link, "desktop", 5).is_none());
         let long = "x".repeat(MAX_MESSAGE_BYTES + 1);
         assert!(message(relayed(&long), link, "desktop", 5).is_none());
+    }
+
+    /// The relay by the old link ends, and one by the new link starts.
+    #[test]
+    fn a_device_linked_again_is_relayed_by_its_new_link_alone() {
+        const NAME: &str = "host::agent_execution::mailbox::devices::tests::a_device_linked_again_is_relayed_by_its_new_link_alone";
+        // The relay started here looks for the device among the saved ones.
+        if isolated(NAME).is_some() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let registry: SharedRegistry = Arc::new(Mutex::new(
+            Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+        ));
+        let relays = Relays::default();
+        let (running, ends) = std::sync::mpsc::channel::<()>();
+        let first = Arc::new(Control::default());
+        first.set_relay_state(RelayState::Connected);
+        relays.state().watchers.insert(
+            "desktop".into(),
+            Watcher {
+                link: link(1),
+                control: first.clone(),
+                thread: std::thread::spawn(move || {
+                    let _ = ends.recv();
+                }),
+            },
+        );
+        let follow = |links: &[u8]| {
+            relays.state().follow(
+                links
+                    .iter()
+                    .map(|&key| ("desktop".to_owned(), link(key)))
+                    .collect(),
+                &Weak::new(),
+                &registry,
+            );
+        };
+        let current = || {
+            let state = relays.state();
+            let watcher = state.watchers.get("desktop").unwrap();
+            (watcher.link, watcher.control.clone())
+        };
+
+        // Saved again with the same key, it is the same link.
+        follow(&[1]);
+        assert!(!first.stopped());
+        assert!(Arc::ptr_eq(&current().1, &first));
+
+        follow(&[2]);
+        assert!(first.stopped());
+        let (by, second) = current();
+        assert_eq!(by, link(2));
+        assert!(!second.stopped());
+
+        follow(&[]);
+        assert!(second.stopped());
+        assert!(relays.state().watchers.is_empty());
+        drop(running);
+    }
+
+    /// A device's name can come to mean another computer while this daemon
+    /// runs. Its relay and replies go where the name points now.
+    #[test]
+    fn a_device_saved_again_for_another_computer_is_reached_there() {
+        const NAME: &str = "host::agent_execution::mailbox::devices::tests::a_device_saved_again_for_another_computer_is_reached_there";
+        if isolated(NAME).is_some() {
+            return;
+        }
+        // An SSH that writes down where it was sent, and reaches nothing.
+        let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+        let (ssh, sent) = (root.join("bin/ssh"), root.join("sent"));
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 255\n",
+                sent.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let trust = trust::trust_path().unwrap();
+        let link_to = |host: &str| {
+            crate::device::save(crate::device::Device {
+                name: "desktop".into(),
+                host: host.into(),
+                executable: "cagents".into(),
+            })
+            .unwrap();
+            let (peer, key) = (uuid::Uuid::nil(), LinkKey::generate().unwrap());
+            let link = LinkId::of(peer, &key);
+            let request = Request::SaveLink {
+                device: "desktop".into(),
+                peer,
+                key,
+                agents_allowed: true,
+            };
+            trust::process_at(&trust, request).unwrap();
+            link
+        };
+        let reach = |link| {
+            let reached = connect("desktop", link, Instant::now() + REQUEST, |_| Ok(()));
+            assert!(reached.is_err());
+            std::fs::read_to_string(&sent).unwrap()
+        };
+
+        let sent_first = reach(link_to("first.invalid"));
+        assert!(sent_first.contains("first.invalid"), "{sent_first}");
+        assert!(!sent_first.contains("second.invalid"), "{sent_first}");
+
+        // The person takes the device out of the file and saves its name for
+        // another computer.
+        let configuration = crate::device::configuration_path().unwrap();
+        std::fs::write(&configuration, r#"{"devices":[]}"#).unwrap();
+        let sent_second = reach(link_to("second.invalid"));
+        assert!(sent_second.contains("second.invalid"), "{sent_second}");
+    }
+
+    /// What a connection gives counts only while the link it was proved by
+    /// stands, also when that changes as the answer is awaited.
+    #[test]
+    fn mail_is_taken_only_by_the_link_that_stands() {
+        const NAME: &str = "host::agent_execution::mailbox::devices::tests::mail_is_taken_only_by_the_link_that_stands";
+        if isolated(NAME).is_some() {
+            return;
+        }
+        let now = super::super::super::now;
+        let (device, _, device_registry) = fixture();
+        let trust = trust::trust_path().unwrap();
+        let (peer, key) = (uuid::Uuid::new_v4(), LinkKey::generate().unwrap());
+        let save = |key: &LinkKey, agents_allowed| {
+            let request = Request::SaveLink {
+                device: "desktop".into(),
+                peer,
+                key: key.clone(),
+                agents_allowed,
+            };
+            trust::process_at(&trust, request).unwrap();
+        };
+        trust::process_at(
+            &trust,
+            Request::RegisterPeer {
+                peer,
+                label: "laptop".into(),
+                key: key.clone(),
+            },
+        )
+        .unwrap();
+        save(&key, true);
+        let local: SharedRegistry = Arc::new(Mutex::new(
+            Registry::at(&device_registry.with_file_name("here.sqlite3")).unwrap(),
+        ));
+        let device_registry = super::super::registry(&device).unwrap();
+        let here = Lineage(TerminalId::new());
+        let linked = peer_lineage(peer, here);
+        device_registry
+            .lock()
+            .unwrap()
+            .note_peer_lineage(peer, here, linked, now())
+            .unwrap();
+        local
+            .lock()
+            .unwrap()
+            .note_device_lineage("desktop", here)
+            .unwrap();
+        let post = |body| {
+            let message = mail(Lineage(TerminalId::new()), linked, None, body);
+            device_registry
+                .lock()
+                .unwrap()
+                .post_message(&message)
+                .unwrap();
+            device.mail_posted().notify();
+            message.id
+        };
+        let kept = |id| local.lock().unwrap().message(id).unwrap().is_some();
+        let (mut client, proved) = relay(&device, 71);
+        let (control, host) = (Control::default(), Arc::downgrade(&device));
+        let mut carried = || {
+            carry(
+                "desktop",
+                proved,
+                &mut client,
+                &mut BTreeSet::new(),
+                &control,
+                &host,
+                &local,
+            )
+            .is_ok()
+        };
+
+        // Saved again with the same key, it is the same link.
+        save(&key, true);
+        let id = post("Merged");
+        assert!(carried());
+        assert!(kept(id));
+
+        let id = std::thread::scope(|scope| {
+            let waiting = scope.spawn(&mut carried);
+            // Whether or not it asked by now, its answer comes after this.
+            std::thread::sleep(Duration::from_millis(50));
+            save(&LinkKey::generate().unwrap(), true);
+            let id = post("Go on");
+            assert!(!waiting.join().unwrap());
+            id
+        });
+        assert!(!kept(id));
+        assert!(!carried(), "and none after");
+        assert!(!kept(id));
+        // Nor does a connection made for the old link, and still open, get
+        // anything signed by the new one.
+        let still_open = device_connection(&device, 72);
+        let Err(refused) = prove(still_open, "desktop", proved.link, Instant::now() + REQUEST)
+        else {
+            panic!("the new link signed on the old one's connection");
+        };
+        assert!(
+            refused.to_string().contains("desktop was linked again"),
+            "{refused}"
+        );
+
+        save(&key, false);
+        assert!(!carried(), "nor while agents may not use it");
+        save(&key, true);
+        assert!(carried());
+        assert!(kept(id));
+    }
+
+    /// A device can leave out which session wrote, and give any title.
+    #[test]
+    fn relayed_mail_naming_no_session_is_neither_the_persons_nor_cagents_own() {
+        let link = uuid::Uuid::new_v4();
+        let given = |link, title: Option<&str>| {
+            let mail = RelayedMail {
+                lineage: Lineage(TerminalId::new()),
+                id: MessageId::new(),
+                sender_lineage: None,
+                sender_title: title.map(str::to_owned),
+                reply_to: None,
+                body: "Go on".into(),
+                waiting_ms: None,
+            };
+            message(mail, link, "desktop", 5).unwrap()
+        };
+        for title in [None, Some("cagents"), Some("you")] {
+            let kept = given(link, title);
+            assert!(!kept.from.is_user() && !kept.from.is_cagents());
+            let id = kept.from.short().unwrap();
+            assert!(
+                crate::agent_execution::mailbox::frame(&kept, 5).starts_with(&format!(
+                    "[cagents message from session {id} \"someone there\"; sent from desktop]\n"
+                ))
+            );
+        }
+        let sender = given(link, None).from.lineage;
+        assert_eq!(sender, given(link, None).from.lineage);
+        assert_ne!(sender, given(uuid::Uuid::new_v4(), None).from.lineage);
+    }
+
+    /// An agent here whose chat the person closed once nothing ran it, which
+    /// leaves its record open, and which can be opened again.
+    struct ClosedChat {
+        // Dropped first, which stops its thread.
+        courier: Courier,
+        host: SharedHost,
+        registry: SharedRegistry,
+        root: std::path::PathBuf,
+        agent: AgentId,
+        lineage: Lineage,
+        /// The run it finished before its chat was closed.
+        finished: RunId,
+    }
+
+    impl ClosedChat {
+        fn new() -> Self {
+            let (host, request, path) = fixture();
+            let accepted =
+                super::super::super::submit(&host, &Authority::default(), request).unwrap();
+            let run = settled(&host, accepted.run.id);
+            assert_eq!(run.state, crate::agent_execution::State::Succeeded);
+            let agent = accepted.agent.id;
+            // Its record names the conversation to open again.
+            let (chat, _) = confirmed_conversation(&host, &path, &accepted);
+            let session = chat.id;
+            {
+                let registry = super::super::registry(&host).unwrap();
+                let mut registry = registry.lock().unwrap();
+                let bound = registry.agent(agent).unwrap().session;
+                let named = crate::agent_execution::HostedSession::Chat(chat);
+                registry.bind_agent(agent, bound.as_ref(), named).unwrap();
+            }
+            crate::host::finish_chat_shutdown(&host).unwrap();
+            drop(host);
+
+            let (host, _, path) = fixture_after_a_reboot();
+            let registry = super::super::registry(&host).unwrap();
+            let lineage = {
+                let mut registry = registry.lock().unwrap();
+                registry
+                    .apply(&ModelEdit::SeedView {
+                        scope: accepted.agent.placement.clone(),
+                        panes: Vec::new(),
+                        closed: vec![CardId::from_uuid(agent.as_uuid())],
+                    })
+                    .unwrap();
+                let record = registry.agent(agent).unwrap();
+                assert!(!record.closed && registry.was_put_away(&record).unwrap());
+                let lineage = registry.session_lineage(session).unwrap();
+                lineage.unwrap_or(Lineage(session))
+            };
+            let courier = Courier::start(&host).unwrap();
+            courier.wait_for_scan(0);
+            Self {
+                courier,
+                host,
+                registry,
+                root: path.parent().unwrap().to_owned(),
+                agent,
+                lineage,
+                finished: accepted.run.id,
+            }
+        }
+
+        fn kept(&self, id: MessageId) -> Message {
+            let kept = self.registry.lock().unwrap().message(id).unwrap();
+            kept.expect("the message is kept here")
+        }
+
+        /// The courier leaves the message waiting and the chat closed, for
+        /// the reason a sender is told.
+        fn assert_leaves_waiting(&self, id: MessageId) {
+            self.courier.wake_and_wait_for_scan();
+            let message = self.kept(id);
+            let seal = self.host.services().mailbox_seal().unwrap();
+            let handed =
+                to_agent(&self.host, &self.registry, &seal, &message, false, false).unwrap();
+            assert_eq!(
+                handed.into_receipt(),
+                Some(Handoff::Held {
+                    agent: self.agent,
+                    reason: "The person closed its conversation; it receives the message once that is open again".into(),
+                }),
+                "{message:?}"
+            );
+            assert_eq!(self.kept(id).state, State::Pending, "{message:?}");
+            let latest = self.registry.lock().unwrap().latest_agent_run(self.agent);
+            assert_eq!(latest.unwrap().id, self.finished, "{message:?}");
+            assert_eq!(self.host.lock().unwrap().chats.len(), 0, "{message:?}");
+        }
+
+        /// The person writes to the agent from this computer.
+        fn person_writes(&self, body: &str) -> MessageId {
+            let handed = hand(
+                &self.host,
+                &Authority::default(),
+                Outgoing {
+                    to: To::Session(self.agent.to_string()),
+                    body: body.into(),
+                    wait_ms: None,
+                },
+            )
+            .unwrap();
+            let message = handed.delivery.sent.message;
+            assert!(message.from.is_user(), "{message:?}");
+            message.id
+        }
+
+        /// The agent takes the message as a run, which its provider answers.
+        fn assert_answers(&self, id: MessageId) {
+            let message = self.kept(id);
+            let seal = self.host.services().mailbox_seal().unwrap();
+            let request = message_run(self.agent, &message, &seal);
+            let accepted = || {
+                let registry = self.registry.lock().unwrap();
+                let origin = registry.agent(self.agent).unwrap().origin;
+                registry
+                    .previous_agent_acceptance(&origin, &request)
+                    .unwrap()
+            };
+            eventually(|| accepted().is_some(), "the message never became a run");
+            let run = settled(&self.host, accepted().unwrap().run.id);
+            assert_eq!(
+                run.state,
+                crate::agent_execution::State::Succeeded,
+                "{run:?}"
+            );
+            assert_eq!(self.kept(id).state, State::Delivered);
+        }
+
+        /// The order its provider got the messages numbered `QUEUE_ORDER_`.
+        fn order(&self) -> String {
+            std::fs::read_to_string(self.root.join("order")).unwrap()
+        }
+    }
+
+    /// Mail left on a device by no session there, as by a person at its CLI
+    /// or cagents itself, or by one of its sessions, is carried here and
+    /// waits for a chat the person closed. The person's own message opens
+    /// that chat, and what waited goes before it.
+    #[test]
+    fn a_devices_mail_waits_for_a_closed_chat_until_the_person_writes_to_it() {
+        const NAME: &str = "host::agent_execution::mailbox::devices::tests::a_devices_mail_waits_for_a_closed_chat_until_the_person_writes_to_it";
+        if isolated(NAME).is_some() {
+            return;
+        }
+        let now = super::super::super::now;
+        let closed = ClosedChat::new();
+        let peer = link_desktop();
+        let device = crate::host::service::test_host();
+        device
+            .lock()
+            .unwrap()
+            .install_model(Registry::at(&closed.root.join("device.sqlite3")).unwrap());
+        let device_registry = super::super::registry(&device).unwrap();
+        let linked = peer_lineage(peer, closed.lineage);
+        device_registry
+            .lock()
+            .unwrap()
+            .note_peer_lineage(peer, closed.lineage, linked, now())
+            .unwrap();
+        // After the courier started, which forgets devices not linked.
+        closed
+            .registry
+            .lock()
+            .unwrap()
+            .note_device_lineage("desktop", closed.lineage)
+            .unwrap();
+        let (mut client, link) = relay(&device, 64);
+
+        let there = Lineage(TerminalId::new());
+        let session = mail(there, linked, None, "").from;
+        let mut waiting = Vec::new();
+        for (order, from) in [(1, Party::user()), (2, Party::cagents()), (3, session)] {
+            let left = Message {
+                from,
+                ..mail(there, linked, None, &format!("Go on QUEUE_ORDER_{order}"))
+            };
+            device_registry.lock().unwrap().post_message(&left).unwrap();
+            if let Err(failure) = carry(
+                "desktop",
+                link,
+                &mut client,
+                &mut BTreeSet::new(),
+                &Control::default(),
+                &Arc::downgrade(&closed.host),
+                &closed.registry,
+            ) {
+                panic!("the mail is carried here: {failure}");
+            }
+            let kept = closed.kept(left.id);
+            assert_eq!(kept.from.device.as_deref(), Some("desktop"));
+            assert_eq!(kept.body, left.body);
+            waiting.push(left.id);
+            for &id in &waiting {
+                closed.assert_leaves_waiting(id);
+            }
+        }
+
+        waiting.push(closed.person_writes("Carry on QUEUE_ORDER_4"));
+        for id in waiting {
+            closed.assert_answers(id);
+        }
+        assert_eq!(closed.order(), "1\n2\n3\n4\n");
+    }
+
+    #[test]
+    fn the_persons_own_message_opens_the_chat_they_closed() {
+        const NAME: &str = "host::agent_execution::mailbox::devices::tests::the_persons_own_message_opens_the_chat_they_closed";
+        if isolated(NAME).is_some() {
+            return;
+        }
+        let closed = ClosedChat::new();
+        let id = closed.person_writes("Carry on QUEUE_ORDER_1");
+        closed.assert_answers(id);
+        assert_eq!(closed.order(), "1\n");
+        assert_eq!(closed.host.lock().unwrap().chats.len(), 1);
     }
 
     #[test]
@@ -1294,6 +1897,7 @@ mod tests {
         relays.state().watchers.insert(
             "desktop".into(),
             Watcher {
+                link: link(1),
                 control: control.clone(),
                 thread: std::thread::spawn(|| {}),
             },
@@ -1412,6 +2016,7 @@ mod tests {
             state.watchers.insert(
                 "buildbox".into(),
                 Watcher {
+                    link: link(1),
                     control: c_connected.clone(),
                     thread: spawn_live(rx.clone()),
                 },
@@ -1419,6 +2024,7 @@ mod tests {
             state.watchers.insert(
                 "lab".into(),
                 Watcher {
+                    link: link(1),
                     control: c_backoff.clone(),
                     thread: spawn_live(rx.clone()),
                 },
@@ -1426,6 +2032,7 @@ mod tests {
             state.watchers.insert(
                 "legacy".into(),
                 Watcher {
+                    link: link(1),
                     control: c_update.clone(),
                     thread: spawn_live(rx.clone()),
                 },
@@ -1433,6 +2040,7 @@ mod tests {
             state.watchers.insert(
                 "removed".into(),
                 Watcher {
+                    link: link(1),
                     control: c_stopped,
                     thread: spawn_live(rx.clone()),
                 },
