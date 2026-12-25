@@ -4,7 +4,7 @@
 use super::*;
 use crate::digest::sha256_hex;
 use crate::{
-    model::{HostSessionProof, TerminalContinuity, TerminalId, TerminalSession},
+    model::{HostSessionProof, TerminalContinuity, TerminalSession},
     terminal_ipc::{StartupState, TerminalDescriptor},
 };
 use source::BusyPatience;
@@ -1195,7 +1195,7 @@ pub(crate) fn verify_ready_inventory(
     terminals: &[TerminalDescriptor],
     chats: &[crate::chat::Session],
     lineage: &crate::upgrade::handoff::RecoveredChats,
-    completed: &BTreeSet<TerminalId>,
+    completed: &BTreeSet<crate::model::TerminalId>,
 ) -> Result<(), String> {
     if source == serving || source.boot_id != serving.boot_id {
         return Err(

@@ -1830,7 +1830,7 @@ fn changed_kept_conversation_requires_review(idle: bool, during_capture: bool) {
 }
 
 #[test]
-fn a_kept_terminal_that_exits_during_typed_review_requires_a_fresh_review() {
+fn a_kept_terminal_that_exits_during_typed_review_asks_for_the_stop_again() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
     let (mut source, _, _) = blocked_interrupt_fixture(false);
@@ -1842,7 +1842,7 @@ fn a_kept_terminal_that_exits_during_typed_review_requires_a_fresh_review() {
     retire.store(true, Ordering::Release);
     confirm_stop(path, &old_stop);
     let renewed = await_prompt(path, |confirmation| {
-        confirmation.stop.is_none()
+        confirmation.stop.is_some()
             && confirmation.nonce != old_stop.confirmation.as_ref().unwrap().nonce
             && confirmation
                 .preview
@@ -1860,42 +1860,43 @@ fn a_kept_terminal_that_exits_during_typed_review_requires_a_fresh_review() {
     assert_no_destructive_actions(&source);
 }
 
-#[test]
-fn a_listed_chat_exiting_between_inventory_reads_refreshes_the_stop_list() {
-    check_exiting_listed_chat(true);
-}
-
-#[test]
-fn the_only_listed_chat_exiting_goes_back_to_the_ordinary_review() {
-    check_exiting_listed_chat(false);
-}
-
-fn check_exiting_listed_chat(has_remaining: bool) {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path();
+/// A source with two chats an update would end, the stop list it asked about
+/// and one of the two, which has just closed on its own.
+fn chat_exits_during_stop_review(
+    path: &Path,
+    remaining: bool,
+) -> (
+    thread::JoinHandle<(Result<(), UpdateError>, FakeSource)>,
+    UpdateJob,
+    TerminalId,
+    Option<TerminalId>,
+) {
     let (mut source, _, removed) = blocked_interrupt_fixture(false);
-    let remaining =
-        has_remaining.then(|| add_chat(&mut source, impact::Disposition::Blocked, true));
+    let remaining = remaining.then(|| add_chat(&mut source, impact::Disposition::Blocked, true));
     let retire = Arc::new(AtomicBool::new(false));
     source.retire_listed_chat_in_inventory = Some((removed, retire.clone()));
     let worker = spawn_source(source, path, true);
     let old_stop = await_stop(path);
     retire.store(true, Ordering::Release);
     confirm_stop(path, &old_stop);
+    (worker, old_stop, removed, remaining)
+}
+
+#[test]
+fn a_listed_chat_exiting_between_inventory_reads_refreshes_the_stop_list() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (worker, old_stop, removed, remaining) = chat_exits_during_stop_review(path, true);
     let renewed = await_status(path, |job, confirmation| {
-        // Returning to the ordinary review first publishes a waiting
-        // status for the old scope before observing which chats remain.
         job.phase == UpdatePhase::AwaitingConfirmation
             && confirmation.nonce != old_stop.confirmation.as_ref().unwrap().nonce
-            && match (remaining, &confirmation.stop) {
-                (Some(remaining), Some(list)) => {
-                    list.items.len() == 1 && list.items[0].id == remaining
-                }
-                (None, None) => true,
-                _ => panic!("review did not reflect the remaining scope"),
-            }
     });
     let confirmation = renewed.confirmation.unwrap();
+    let listed = confirmation.stop.unwrap().items;
+    assert_eq!(
+        listed.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [remaining.unwrap()]
+    );
     assert!(
         confirmation
             .preview
@@ -1907,14 +1908,32 @@ fn check_exiting_listed_chat(has_remaining: bool) {
     );
     confirmation::decide_at(path, &renewed.id, &confirmation.nonce, UpdateChoice::Cancel).unwrap();
     let (result, source) = finish(worker);
-    match remaining {
-        Some(_) => assert!(
-            matches!(&result, Err(UpdateError::Refused(refusal)) if !refusal.expired),
-            "{result:?}"
-        ),
-        None => assert!(matches!(result, Err(UpdateError::Cancelled)), "{result:?}"),
-    }
+    assert!(
+        matches!(&result, Err(UpdateError::Refused(refusal)) if !refusal.expired),
+        "{result:?}"
+    );
     assert!(!interrupted_anything(&source.events));
+    assert_no_destructive_actions(&source);
+}
+
+/// The person confirmed the update and then the end of that one chat. Once it
+/// has closed by itself the update has less to do, and nothing new to ask.
+#[test]
+fn the_only_listed_chat_exiting_lets_the_confirmed_update_go_on() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (worker, _, _, _) = chat_exits_during_stop_review(path, false);
+    let (result, source) = finish(worker);
+    result.unwrap();
+    assert!(interrupted_anything(&source.events));
+    assert!(
+        source
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event == "PrepareConfirmedUpgrade accepted")
+    );
     assert_no_destructive_actions(&source);
 }
 
