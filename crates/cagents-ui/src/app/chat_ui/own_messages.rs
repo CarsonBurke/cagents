@@ -775,6 +775,28 @@ mod tests {
         assert_eq!(runtime.deferred_page, Some(HistoryNavigation::Seek));
     }
 
+    /// A reader who goes up from the live end has the window held with them,
+    /// by one of its own items. That brings no other window to wait for.
+    #[test]
+    fn holding_the_window_they_read_brings_no_other() {
+        let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+        publish(&mut app, target, &handle, |snapshot| {
+            live_window(snapshot);
+            snapshot.items[60] = own("asked");
+        });
+        laid_out(&app, card, &["step-120"]);
+        drop(app.seek_history(target, 327, None));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.repeats(&Command::Seek { index: 327 }));
+        assert!(!runtime.window_on_its_way());
+        drop(app.go_to_own_message(target, Side::Earlier));
+        assert_eq!(bound_for(&app, card).as_deref(), Some("asked"));
+        assert_eq!(chat_runtime(&app, card).deferred_page, None);
+
+        app.chat_runtime_mut(target).unwrap().sought = Some(100);
+        assert!(chat_runtime(&app, card).window_on_its_way());
+    }
+
     #[test]
     fn a_press_on_the_way_to_the_start_goes_on_from_there() {
         let (mut app, card, target, handle) = history_app_for(Provider::Codex);

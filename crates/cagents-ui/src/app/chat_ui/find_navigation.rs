@@ -2028,11 +2028,14 @@ impl Runtime {
         }
         Some(place)
     }
-    /// Whether the window is to move, or may be moving, somewhere.
+    /// Whether the window is to move, or may be moving, somewhere. One that
+    /// reaches the conversation's end stays as it is for an item it holds.
     pub(super) fn window_on_its_way(&self) -> bool {
-        self.sought.is_some()
+        let moves = |index: u64| self.snapshot.has_later || index < self.snapshot.history.before;
+        self.sought.is_some_and(moves)
             || self.deferred_page == Some(HistoryNavigation::Seek)
-            || (self.commands.iter()).any(|pending| pending.page.is_some() || pending.seeks())
+            || (self.commands.iter())
+                .any(|pending| pending.page.is_some() || pending.sought().is_some_and(moves))
     }
     /// The place a reader who closed Find is on the way back to, with what
     /// has arrived before it since, and how far below the top it was.
