@@ -5,14 +5,19 @@
 //! waits for a touch, an agent can ask before it signs or unlocks a key, and a
 //! jump host's or proxy's program starts without `BatchMode`. So only what is
 //! known to ask nothing counts, and any doubt leaves the login to a press.
+//!
+//! Nor is one tried again that can only be refused again, since a device may
+//! shut out a computer that keeps failing: see [`LoginMeans`].
 
 use super::saved;
 use super::shared_ssh::{self, Multiplexing};
+use super::ssh_diagnostics::refused_host_key;
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::hash::{DefaultHasher, Hash, Hasher as _};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// How long OpenSSH's agent has to list its keys, which it does at once.
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -22,29 +27,59 @@ const PUBLIC_KEY_LIMIT: u64 = 64 * 1024;
 /// The most files of `~/.ssh` looked at for the keys an agent holds.
 const MOST_FILES: usize = 1024;
 
-/// Whether signing in to saved device `name` now asks the person for nothing.
-/// It connects to nothing, and reads no private key. Call it off the UI thread.
-pub fn login_asks_nothing(name: &str) -> bool {
-    let Ok(Some(device)) = saved(name) else {
-        return false;
-    };
-    let Some(configuration) = shared_ssh::configuration_of(&device.host) else {
-        return false;
-    };
-    // The person's own open connection carries it, without a login.
-    if Multiplexing::of(Some(&configuration)).carries() {
-        return true;
+/// What a login on a device would be made with now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Login {
+    /// Whether it asks the person for nothing.
+    pub asks_nothing: bool,
+    pub means: LoginMeans,
+}
+
+/// The keys, settings and accepted host keys of a login, told apart from
+/// others but not kept: a login refused with the same ones is refused again,
+/// unless something changed on the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoginMeans {
+    login: u64,
+    host_keys: u64,
+}
+
+impl LoginMeans {
+    pub fn of(login: &impl Hash, host_keys: &impl Hash) -> Self {
+        Self {
+            login: digest(login),
+            host_keys: digest(host_keys),
+        }
     }
+
+    /// Whether these may get further than `refused` did, which ended with
+    /// `reason`. Accepting a host key helps only where that was refused.
+    pub fn differ_from(self, refused: Self, reason: &str) -> bool {
+        self.login != refused.login
+            || self.host_keys != refused.host_keys && refused_host_key(reason)
+    }
+}
+
+fn digest(of: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    of.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What signing in to saved device `name` takes now, or `None` where that
+/// can't be told. It connects to nothing, and reads no private key. Call it
+/// off the UI thread.
+pub fn login_now(name: &str) -> Option<Login> {
+    let device = saved(name).ok()??;
+    let configuration = shared_ssh::configuration_of(&device.host)?;
     let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
-    let Some(home) = set("HOME").map(PathBuf::from) else {
-        return false;
-    };
-    Here {
-        home,
+    let here = Here {
+        home: set("HOME")?.into(),
         agent: set("SSH_AUTH_SOCK").map(PathBuf::from),
         within_ssh: set("SSH_CONNECTION").is_some(),
-    }
-    .asks_nothing(&configuration, agents_keys)
+    };
+    let carried = Multiplexing::of(Some(&configuration)).carries();
+    Some(here.login(&configuration, carried, agents_keys))
 }
 
 /// What SSH started here finds, besides its configuration.
@@ -57,49 +92,102 @@ struct Here {
     within_ssh: bool,
 }
 
+/// What a device's configuration has SSH sign in with.
+struct Settings {
+    agent: Option<PathBuf>,
+    identities: Vec<PathBuf>,
+    certificates: Vec<PathBuf>,
+    /// Where host keys that were accepted are.
+    host_keys: Vec<PathBuf>,
+    /// One of them can ask for something, or only SSH can tell.
+    may_ask: bool,
+}
+
+/// What an agent holds.
+#[derive(Hash)]
+enum Held {
+    /// No agent is there to ask.
+    Nobody,
+    /// It isn't known to ask nothing, so it is left alone, or it didn't say.
+    Unlisted,
+    /// Its public keys, a line each.
+    Keys(String),
+}
+
 impl Here {
     /// By what `ssh -G` printed for the device, with `list` as
-    /// [`agents_keys`].
-    fn asks_nothing(
+    /// [`agents_keys`]. An open connection of the person's own that `carried`
+    /// it would make it no login at all.
+    fn login(
         &self,
         configuration: &str,
+        carried: bool,
         list: impl FnOnce(&Path) -> Option<String>,
-    ) -> bool {
-        let mut agent = self.agent.clone();
-        let mut identities = Vec::new();
+    ) -> Login {
+        let settings = self.settings(configuration);
+        let held = self.held(settings.agent.as_deref(), list);
+        let identities = &settings.identities;
+        // A key kept in a file has no question of its own: SSH passes over one
+        // that needs a passphrase.
+        let asks_nothing = carried
+            || !settings.may_ask
+                && identities.iter().all(|identity| in_software(identity))
+                && self.signs_unasked(&held, identities);
+        let files: Vec<_> = identities
+            .iter()
+            .flat_map(|identity| [stamp(identity), stamp(&beside(identity, "-cert.pub"))])
+            .chain(settings.certificates.iter().map(|path| stamp(path)))
+            .collect();
+        let host_keys: Vec<_> = settings.host_keys.iter().map(|path| stamp(path)).collect();
+        Login {
+            asks_nothing,
+            means: LoginMeans::of(&(configuration, carried, held, files), &host_keys),
+        }
+    }
+
+    fn settings(&self, configuration: &str) -> Settings {
+        let mut settings = Settings {
+            agent: self.agent.clone(),
+            identities: Vec::new(),
+            certificates: Vec::new(),
+            host_keys: Vec::new(),
+            may_ask: false,
+        };
         for line in configuration.lines() {
             let Some((option, value)) = line.split_once(' ') else {
                 continue;
             };
             match option {
                 "proxycommand" | "proxyjump" | "pkcs11provider" if value != "none" => {
-                    return false;
+                    settings.may_ask = true;
                 }
                 // The others ask before a key is added, or used from then on.
                 "addkeystoagent" if !matches!(value, "false" | "no" | "true" | "yes") => {
-                    return false;
+                    settings.may_ask = true;
                 }
                 "identityagent" => match value {
                     "SSH_AUTH_SOCK" => {}
-                    "none" => agent = None,
-                    path => match self.path(path) {
-                        Some(path) => agent = Some(path),
-                        None => return false,
-                    },
+                    "none" => settings.agent = None,
+                    path => {
+                        settings.agent = self.path(path);
+                        settings.may_ask |= settings.agent.is_none();
+                    }
                 },
                 "identityfile" if value != "none" => match self.path(value) {
-                    Some(path) => identities.push(path),
-                    None => return false,
+                    Some(path) => settings.identities.push(path),
+                    None => settings.may_ask = true,
                 },
+                "certificatefile" => settings.certificates.extend(self.path(value)),
+                "userknownhostsfile" | "globalknownhostsfile" => {
+                    let paths = value.split_whitespace();
+                    settings
+                        .host_keys
+                        .extend(paths.filter_map(|path| self.path(path)));
+                }
                 _ => {}
             }
         }
-        // A key kept in a file has no question of its own: SSH passes over one
-        // that needs a passphrase.
-        if !identities.iter().all(|identity| in_software(identity)) {
-            return false;
-        }
-        agent.is_none_or(|agent| self.signs_unasked(&agent, &identities, list))
+        settings
     }
 
     /// `value` as a path, or `None` for one only SSH can complete.
@@ -113,36 +201,37 @@ impl Here {
         }
     }
 
-    /// Whether the agent at `socket` signs with whatever it holds and asks
-    /// nothing. OpenSSH's does, for keys that were added from files here:
-    /// others can stand for a card, or for a security key. One added with
-    /// `ssh-add -c` asks to be allowed, and nothing tells that beforehand.
-    fn signs_unasked(
-        &self,
-        socket: &Path,
-        identities: &[PathBuf],
-        list: impl FnOnce(&Path) -> Option<String>,
-    ) -> bool {
-        let socket = match socket.canonicalize() {
-            Ok(socket) => socket,
-            // No agent is there to ask.
-            Err(error) => return error.kind() == io::ErrorKind::NotFound,
-        };
-        if !self.is_openssh_agent(&socket) {
-            return false;
+    /// What the agent at `socket` holds. Only OpenSSH's is asked, by `list`.
+    fn held(&self, socket: Option<&Path>, list: impl FnOnce(&Path) -> Option<String>) -> Held {
+        match socket.map(Path::canonicalize) {
+            None => Held::Nobody,
+            Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => Held::Nobody,
+            Some(Ok(socket)) if self.is_openssh_agent(&socket) => {
+                list(&socket).map_or(Held::Unlisted, Held::Keys)
+            }
+            Some(_) => Held::Unlisted,
         }
-        let Some(listed) = list(&socket) else {
-            return false;
+    }
+
+    /// Whether an agent signs with whatever it `held` and asks nothing.
+    /// OpenSSH's does, for keys that were added from files here: others can
+    /// stand for a card, or for a security key. One added with `ssh-add -c`
+    /// asks to be allowed, and nothing tells that beforehand.
+    fn signs_unasked(&self, held: &Held, identities: &[PathBuf]) -> bool {
+        let keys = match held {
+            Held::Nobody => return true,
+            Held::Unlisted => return false,
+            Held::Keys(keys) => keys,
         };
-        let mut held = listed
+        let mut keys = keys
             .lines()
             .filter(|line| !line.trim().is_empty())
             .peekable();
-        if held.peek().is_none() {
+        if keys.peek().is_none() {
             return true;
         }
         let from_files = self.keys_in_files(identities);
-        held.all(|line| {
+        keys.all(|line| {
             key_of(line)
                 .is_some_and(|(kind, key)| !on_security_key(kind) && from_files.contains(key))
         })
@@ -214,6 +303,12 @@ fn in_software(path: &Path) -> bool {
     };
     read_public(&public)
         .is_ok_and(|text| key_of(&text).is_some_and(|(kind, _)| !on_security_key(kind)))
+}
+
+/// When the file at `path` was last written, and its size, if there is one.
+fn stamp(path: &Path) -> Option<(Option<SystemTime>, u64)> {
+    let file = path.metadata().ok()?;
+    Some((file.modified().ok(), file.len()))
 }
 
 /// `path` with `end` after its whole name.
@@ -304,13 +399,17 @@ mod tests {
         }
 
         fn asks_nothing(&self, configuration: &str) -> bool {
+            self.login(configuration).asks_nothing
+        }
+
+        fn login(&self, configuration: &str) -> Login {
             let home = self.home.path().to_owned();
             Here {
                 agent: Some(home.join(self.agent)),
                 home,
                 within_ssh: self.within_ssh,
             }
-            .asks_nothing(configuration, |_| self.held.map(str::to_owned))
+            .login(configuration, false, |_| self.held.map(str::to_owned))
         }
     }
 
@@ -339,6 +438,46 @@ mod tests {
         assert!(keyring.asks_nothing(&format!("{PLAIN}identityagent none\n")));
         std::fs::remove_file(keyring.home.path().join("keyring/ssh")).unwrap();
         assert!(keyring.asks_nothing(PLAIN));
+    }
+
+    const REFUSED: &str = "me@studio: Permission denied (publickey)";
+
+    /// What a person changes here to be let in, and nothing else, has the
+    /// login tried again.
+    #[test]
+    fn a_login_differs_by_its_keys_and_settings() {
+        let mut fixture = Fixture::new(AGENT, "");
+        let refused = fixture.login(PLAIN).means;
+        let differs = |fixture: &Fixture, configuration: &str| {
+            fixture
+                .login(configuration)
+                .means
+                .differ_from(refused, REFUSED)
+        };
+        fixture.file(".ssh/known", "studio");
+        assert!(!differs(&fixture, PLAIN), "a file no setting names");
+        assert!(differs(&fixture, &PLAIN.replace("user me", "user you")));
+        fixture.held = Some(SOFTWARE);
+        assert!(differs(&fixture, PLAIN), "a key was unlocked");
+        fixture.held = Some("");
+        assert!(!differs(&fixture, PLAIN));
+        fixture.file(".ssh/id_ed25519-cert.pub", "a new certificate");
+        assert!(differs(&fixture, PLAIN));
+        std::fs::remove_file(fixture.home.path().join(".ssh/id_ed25519-cert.pub")).unwrap();
+        fixture.file(".ssh/id_ed25519", "another private key");
+        assert!(differs(&fixture, PLAIN));
+    }
+
+    #[test]
+    fn an_accepted_host_key_helps_only_where_one_was_refused() {
+        let fixture = Fixture::new(AGENT, SOFTWARE);
+        let known = format!("{PLAIN}userknownhostsfile ~/.ssh/known_hosts ~/.ssh/known_hosts2\n");
+        let refused = fixture.login(&known).means;
+        fixture.file(".ssh/known_hosts", "studio ssh-ed25519 AAAAhost");
+        let accepted = fixture.login(&known).means;
+        assert!(accepted.differ_from(refused, "Host key verification failed"));
+        assert!(!accepted.differ_from(refused, REFUSED));
+        assert!(!accepted.differ_from(accepted, "Host key verification failed"));
     }
 
     #[test]

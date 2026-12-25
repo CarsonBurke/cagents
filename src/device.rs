@@ -59,7 +59,7 @@ pub mod test_support;
 #[cfg(feature = "ui")]
 mod unasked_login;
 #[cfg(feature = "ui")]
-pub use unasked_login::login_asks_nothing;
+pub use unasked_login::{LoginMeans, login_now};
 pub mod window_retirement;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

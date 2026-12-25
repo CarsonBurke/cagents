@@ -610,16 +610,20 @@ reopen after a cagents update bring it back connected to that device, until you
 switch it back to **This computer**. This computer records which device each of
 its windows shows in `window-devices.json` in its data directory. When the
 device takes more than two seconds to answer, a notice says cagents is
-connecting to it. When the window cannot reconnect, a screen says why, and
-opens the window by itself once a device that was asleep or off the network can
-be reached. After a refused login or host key, it tries once by itself when you
-come back to it, as after unlocking the key in a terminal, but no sooner than
-ten seconds after the last try. It leaves that to **Try again** wherever signing
-in could ask you for something: with a security key or a card, a jump host or a
-proxy, or an agent other than OpenSSH's own, such as a desktop keyring or a
-password manager. A key added with `ssh-add -c` asks you to allow it then too.
-The screen also offers the device's update or install when versions differ, and
-**Open on this computer**, which opens the window here and forgets the device.
+connecting to it. When the window cannot reconnect, a screen says why, and opens
+the window by itself once a device that was asleep or off the network can be
+reached. After a refused login or host key, it tries once by itself when you
+come back to it and what this computer signs in with has changed since, as after
+unlocking the key in a terminal, adding one or correcting your SSH
+configuration, but no sooner than ten seconds after the last try. With nothing
+changed here it makes no connection, since a device may shut out a computer that
+keeps failing to sign in; after a repair on the device itself, press **Try
+again**. It also leaves that to you wherever signing in could ask you for
+something: with a security key or a card, a jump host or a proxy, or an agent
+other than OpenSSH's own, such as a desktop keyring or a password manager. A key
+added with `ssh-add -c` can ask you to allow it at such a try. The screen also
+offers the device's update or install when versions differ, and **Open on this
+computer**, which opens the window here and forgets the device.
 `cagents --device local ui` opens this computer's window without changing the
 record.
 

@@ -161,6 +161,14 @@ const HOST_KEY_REFUSED: &str = "Host key verification failed";
 const HOST_KEY_CHANGED: &str = "its host key is not the one this computer knows";
 const HOP_KEY_CHANGED: &str = "a host key is not the one this computer knows";
 
+/// Whether `message` says a host key wasn't accepted, before any login.
+#[cfg(feature = "ui")]
+pub(super) fn refused_host_key(message: &str) -> bool {
+    [HOST_KEY_REFUSED, HOST_KEY_CHANGED, HOP_KEY_CHANGED]
+        .iter()
+        .any(|sign| message.contains(sign))
+}
+
 /// The login SSH's `reason` says was refused, such as `me@studio`. A computer
 /// on the way can print a line that reads the same, so it is never made part
 /// of a command.
