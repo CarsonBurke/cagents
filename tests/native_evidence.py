@@ -5262,6 +5262,9 @@ class RemoteEvidence(unittest.TestCase):
         refused = self.run_tool(*arguments, check=False)
         self.assertIn("another pair is running", refused.stderr)
         source.write_text("old\n")
+        # And the same pair compiled otherwise.
+        refused = self.run_tool(*arguments, check=False, extra={"RUSTFLAGS": "-C force-frame-pointers=yes"})
+        self.assertIn("another pair is running", refused.stderr)
         again = subprocess.Popen(
             [str(SCRIPT), "--remote", "buildhost", "--task", str(self.task), *arguments],
             env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

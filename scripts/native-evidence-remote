@@ -1279,7 +1279,8 @@ cmd_pair_job() {
     mkdir -p -- "$job"
     exec {launch}>>"$job/.launch.lock"
     flock "$launch"
-    # What the pair is: its arguments, the sources' contents and its steps.
+    # What the pair is: its arguments, the caller's settings, the sources'
+    # contents and its steps.
     # Asked again for the same while it runs, this follows it rather than
     # refusing.
     local key steps='' argument previous='' identity=()
@@ -1290,7 +1291,7 @@ cmd_pair_job() {
         esac
         previous=$argument
     done
-    key=$({ printf '%s\0' "$PWD" "$(app_settings)" "$@" "${identity[@]}"; [ ! -f "$steps" ] || cat -- "$steps"; } |
+    key=$({ printf '%s\0' "$PWD" "$(app_settings)" "$(compiler_settings)" "$@" "${identity[@]}"; [ ! -f "$steps" ] || cat -- "$steps"; } |
         sha256sum | cut -d' ' -f1)
     if job_process >/dev/null; then
         [ "$(cat -- "$job/key" 2>/dev/null)" = "$key" ] ||
