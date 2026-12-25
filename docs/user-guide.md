@@ -169,7 +169,8 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   Rows show matching pull requests and their CI status. See
   [which agents are working or waiting](#see-which-agents-are-working-or-waiting)
   for how a row says what its agents are doing.
-- Right-click project or worktree rows for their actions.
+- Right-click a project or worktree row for its actions, or press the **Menu**
+  key or **Shift+F10** on it.
 - Deleting a worktree first shows what it holds. Uncommitted changes, and commits
   on no branch, are saved in a snapshot. **Restore** in the notice afterwards
   brings them back, as does
@@ -325,7 +326,11 @@ determine which models and permissions are available.
   commands, `@` for panes, or `#` for channels and worktrees. With a file open, `:42`
   or `:42:7` goes to that line and column of it, and so does its path with them, as
   a compiler prints it. **Up** and **Down**, or
-  **Tab** and **Shift+Tab**, move the highlight while you keep typing;
+  **Tab** and **Shift+Tab**, move the highlight while you keep typing, and
+  **Page Up** and **Page Down** move it by a page. **Home** and **End** go to
+  the first and last result while the search is empty; with text in it they move
+  the cursor, and `Ctrl+Home` and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS)
+  reach those results.
   **Enter** runs the highlighted result, and **Shift+Enter** edits a
   highlighted saved command.
   Keyboard settings let you record a chord, remove it, or reset a command;
@@ -370,9 +375,9 @@ determine which models and permissions are available.
 
 - Hold **Alt+Tab** to switch channel or worktree. Recently used ones come
   first, then the rest in sidebar order; a quick tap goes back to the
-  previous one. **Tab**, **Shift+Tab**, the arrow keys, **Home** and **End**
-  move the selection, and so does pointing at a row. Release **Alt**, press
-  **Enter** or click to open the highlighted one; **Escape** cancels.
+  previous one. **Tab**, **Shift+Tab**, the arrow keys, **Page Up**,
+  **Page Down**, **Home** and **End** move the selection, and so does pointing
+  at a row. Release **Alt**, press **Enter** or click to open the highlighted one; **Escape** cancels.
   If your desktop takes **Alt+Tab** itself, use **Ctrl+Alt+PageDown** / **Ctrl+Alt+PageUp**, or
   bind another chord in **Settings → Keyboard**.
 - Each worktree keeps its scroll position, focused pane and open files while you
@@ -1095,9 +1100,9 @@ marked **Current**. A row shows
 the branch or pull request, uncommitted changes and conflicts, commits ahead of
 and behind its upstream, the pull request's state, checks and review, and the
 chats and terminals working in it; pressing one of those goes to it. Clicking a
-row opens the checkout. Its menu, also on right-click, starts a chat or
-terminal there, copies the branch or path, creates a worktree from the branch,
-opens or creates its pull request, opens the folder or an editor, and deletes the
+row opens the checkout. Its menu, also on right-click, the **Menu** key or
+**Shift+F10**, starts a chat or terminal there, copies the branch or path,
+creates a worktree from the branch, opens or creates its pull request, opens the folder or an editor, and deletes the
 worktree after the usual checks. A GitHub project's heading has a pull request
 button that lists its open pull requests, including those with no worktree,
 to review or check out. The project's own menu opens its folder,
@@ -2012,8 +2017,8 @@ which provider CLIs the daemon finds; see
 Choose **New tab → Resume chat**, **Resume chat** in an empty
 channel, or the command of the same name in the command palette. Search by
 title, words from your prompts or the agent's replies, branch, agent, project
-path, or account. Use the arrow keys and
-Enter, or click a chat to open it.
+path, or account. Use the arrow keys, **Page Up** and
+**Page Down**, and Enter, or click a chat to open it.
 
 The list has the chats you closed and those your Claude, Codex, OMP, Antigravity
 and Muse accounts have on this computer, also from outside cagents. A chat goes on
