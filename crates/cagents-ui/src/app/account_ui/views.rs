@@ -13,7 +13,7 @@ impl Cagents {
         let spacing = space::S;
         let mut rows: Vec<Element<'a, Message>> = vec![self.account_header(account, placement)];
         // Pressed while its terminal is open, a sign-in leads there.
-        let sign_in_open = self.sign_in_card(&account.id).is_some();
+        let sign_in_open = self.running_sign_in_card(&account.id).is_some();
         let sign_in_pressed = (sign_in_open || !self.account_sign_in_running(&account.account))
             .then(|| Message::AccountUi(Action::SignIn(account.id.clone())));
         if let Some(conflict) = self.account_ui.login_conflict(account) {

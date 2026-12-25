@@ -556,11 +556,23 @@ fn an_open_sign_in_is_shown_rather_than_started_again() {
 
     // The Accounts page asks for a sign-in the same way whatever is open.
     let cards = app.durable.cards.len();
-    let task = app.update_account_ui(account_ui::Action::SignIn(id));
+    let task = app.update_account_ui(account_ui::Action::SignIn(id.clone()));
     assert!(matches!(
         messages(task).as_slice(),
         [Message::Sidebar(SidebarAction::OpenCard { card })] if *card == sign_in
     ));
+    assert_eq!(app.durable.cards.len(), cards);
+
+    // Hidden while the daemon closes it, it can't be shown, and no other
+    // starts until it is gone.
+    app.terminal_close_state.hidden.insert(sign_in);
+    assert!(app.signing_in(&id));
+    assert_eq!(app.running_sign_in_card(&id), None);
+    assert_eq!(button(&app), (Some("Sign in to Claude Code".into()), true));
+    app.status = None;
+    assert!(messages(app.update_account_ui(account_ui::Action::SignIn(id))).is_empty());
+    let notice = app.status.as_ref().expect("why nothing happens");
+    assert!(notice.message.contains("still closing"));
     assert_eq!(app.durable.cards.len(), cards);
 }
 

@@ -2955,12 +2955,16 @@ impl Cagents {
     fn show_running_sign_in(&mut self, id: &AccountId) -> Task<Message> {
         self.close_account_popover();
         self.account_ui.table.close_popups();
-        if let Some(card) = self.sign_in_card(id) {
+        if let Some(card) = self.running_sign_in_card(id) {
             return cosmic::task::message(Message::Sidebar(SidebarAction::OpenCard { card }));
         }
         self.status = Some(TransientNotice::warning(
             Raised::Asked,
-            "This account's sign-in is already starting.",
+            if self.sign_in_closing(id) {
+                "This account's last sign-in is still closing. Try again in a moment."
+            } else {
+                "This account's sign-in is already starting."
+            },
         ));
         Task::none()
     }
@@ -3208,26 +3212,45 @@ impl Cagents {
             .is_some_and(|state| self.account_sign_in_running(&state.account))
     }
 
-    /// The open terminal `id` is signing in from. A sign-in still being
-    /// prepared has none yet.
-    pub(in crate::app) fn sign_in_card(&self, id: &AccountId) -> Option<CardId> {
-        self.account_sign_in_card(&self.account_ui.account(id)?.account)
+    /// The terminal `id` is signing in from, while it can be shown. A sign-in
+    /// still being prepared has none yet, and one being closed is hidden.
+    pub(in crate::app) fn running_sign_in_card(&self, id: &AccountId) -> Option<CardId> {
+        self.account_sign_in_card(&self.account_ui.account(id)?.account, |card| {
+            !self.closes_out_of_sight(card)
+        })
+    }
+
+    /// Whether the only terminal `id` is signing in from is hidden until the
+    /// daemon has closed it.
+    pub(in crate::app) fn sign_in_closing(&self, id: &AccountId) -> bool {
+        self.running_sign_in_card(id).is_none()
+            && self.account_ui.account(id).is_some_and(|state| {
+                self.account_sign_in_card(&state.account, |_| true)
+                    .is_some()
+            })
     }
 
     pub(in crate::app) fn account_sign_in_running(&self, account: &Account) -> bool {
         self.account_ui.account(&account.id()).is_some_and(|state| {
             state.account == *account && self.account_ui.preparing_logins.contains(&state.owner)
-        }) || self.account_sign_in_card(account).is_some()
+        }) || self.account_sign_in_card(account, |_| true).is_some()
     }
 
-    fn account_sign_in_card(&self, account: &Account) -> Option<CardId> {
-        let failed = |card: CardId| matches!(self.cards.get(&card), Some(CardRuntime::Failed(_)));
+    /// The first terminal signing in to `account` that `wanted` takes.
+    fn account_sign_in_card(
+        &self,
+        account: &Account,
+        wanted: impl Fn(CardId) -> bool,
+    ) -> Option<CardId> {
+        let wanted = |card: CardId| {
+            !matches!(self.cards.get(&card), Some(CardRuntime::Failed(_))) && wanted(card)
+        };
         // Within an update the workspace or the accounts may have moved on
         // from the index, which the update's end brings up to date.
         if !self.sign_ins_current() {
             return self
                 .running_sign_ins()
-                .find(|(card, launch)| !failed(*card) && signs_in(account, launch))
+                .find(|(card, launch)| wanted(*card) && signs_in(account, launch))
                 .map(|(card, _)| card);
         }
         let listed = self
@@ -3238,7 +3261,7 @@ impl Cagents {
             .running
             .iter()
             .find(|sign_in| {
-                !failed(sign_in.card)
+                wanted(sign_in.card)
                     && if listed {
                         sign_in.accounts.contains(account)
                     } else {

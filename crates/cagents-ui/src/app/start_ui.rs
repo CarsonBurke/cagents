@@ -712,12 +712,13 @@ impl Cagents {
         };
         let sign_in = || -> Option<Element<'_, Message>> {
             let account = account()?;
-            let open = self.sign_in_card(&account);
-            let starting = open.is_none() && self.signing_in(&account);
+            let open = self.running_sign_in_card(&account);
+            let closing = self.sign_in_closing(&account);
+            let starting = open.is_none() && !closing && self.signing_in(&account);
             let press = match open {
                 // It may be in another project, or in none.
                 Some(card) => Some(Message::Sidebar(SidebarAction::OpenCard { card })),
-                None => (!starting).then(|| Message::Start(Action::SignIn(account))),
+                None => (!starting && !closing).then(|| Message::Start(Action::SignIn(account))),
             };
             Some(
                 button("Sign in")
@@ -728,7 +729,11 @@ impl Cagents {
                     } else {
                         format!("Sign in to {name}")
                     })
-                    .disabled_reason("The sign-in is starting")
+                    .disabled_reason(if closing {
+                        "The last sign-in is still closing"
+                    } else {
+                        "The sign-in is starting"
+                    })
                     .on_press_maybe(press)
                     .into(),
             )
