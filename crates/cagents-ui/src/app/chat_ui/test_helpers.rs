@@ -164,11 +164,18 @@ pub(in crate::app) fn refused_switch_message(
     card: CardId,
     message: &str,
 ) -> Message {
+    failed_chat_start_message(app, card, chat::StartFailure::retry(message))
+}
+
+#[cfg(test)]
+pub(in crate::app) fn failed_chat_start_message(
+    app: &Cagents,
+    card: CardId,
+    failure: chat::StartFailure,
+) -> Message {
     Message::ChatUi(Action::Ready(
         pending_switch_target(app, card),
-        Ready(Arc::new(Mutex::new(Some(Err(chat::StartFailure::retry(
-            message,
-        )))))),
+        Ready(Arc::new(Mutex::new(Some(Err(failure))))),
     ))
 }
 

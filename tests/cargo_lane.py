@@ -77,6 +77,21 @@ class Classification(unittest.TestCase):
         self.assertEqual(self.warnings.rendered(),
                          "warning: unused import: `Lane`\nwarning: function `probe` is never used\n")
 
+    def test_a_warning_inside_a_library_macro_is_placed_at_its_call(self):
+        def span(file_name, line, expansion=None):
+            return {"file_name": file_name, "line_start": line, "is_primary": True,
+                    "expansion": expansion and {"span": expansion, "macro_decl_name": "assert_eq!"}}
+        library = "/rustc/254b/library/core/src/macros/mod.rs"
+        call = span("src/lib.rs", 12)
+        for spans, place in (
+                ([span(library, 44, call)], "src/lib.rs:12"),
+                ([span(library, 44, span(library, 90, call))], "src/lib.rs:12"),
+                # The workspace's own macro is where the warning can be repaired.
+                ([span("src/macros.rs", 7, call)], "src/macros.rs:7"),
+                ([span(library, 44)], f"{library}:44")):
+            with self.subTest(place=place):
+                self.assertEqual(cargo_warnings.location({"spans": spans}), place)
+
     def test_errors_and_notes_from_every_crate_are_diagnostics(self):
         for package_id in (OWN_LIB, VENDORED):
             for level in ("error", "error: internal compiler error", "note", "failure-note"):

@@ -285,6 +285,7 @@ impl Cagents {
             self.device_github.projects.remove(&project_id);
             return Task::none();
         };
+        let mut remotes = None;
         let availability = match result {
             // Asked before its repository went, and Git may have found the one
             // around the folder.
@@ -295,6 +296,7 @@ impl Cagents {
             Ok(read) => {
                 state.transport_lost = false;
                 state.heads = read.head_repositories.into_iter().collect();
+                remotes = read.remotes;
                 read.availability
             }
             Err(error) if cagents_source_control::predates_request(&error) => {
@@ -378,6 +380,11 @@ impl Cagents {
         {
             row.github_ready = availability.repository_key().is_some();
             row.github_refusal = availability.refusal();
+            if let Some(remotes) = remotes {
+                row.default_remote =
+                    crate::repository::preferred_remote_name(remotes.iter().map(String::as_str))
+                        .map(str::to_owned);
+            }
             if let GitHubAvailability::Ready {
                 pull_requests,
                 read,

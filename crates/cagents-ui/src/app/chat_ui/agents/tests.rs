@@ -1217,7 +1217,7 @@ fn a_closed_agents_row_reopens_the_chat_this_window_closed() {
 }
 
 /// Pressing an open agent's row goes to its pane, and says so when this
-/// device does not have it open.
+/// computer does not have it open.
 #[test]
 fn opening_a_started_agent_goes_to_its_pane() {
     let (mut app, target, _handle) = mounted_chat(&[]);
@@ -1227,7 +1227,7 @@ fn opening_a_started_agent_goes_to_its_pane() {
     )));
     let notice = app.status.take().expect("a notice");
     assert!(
-        format!("{notice:?}").contains("not open on this device"),
+        format!("{notice:?}").contains("not open on this computer"),
         "{notice:?}"
     );
 

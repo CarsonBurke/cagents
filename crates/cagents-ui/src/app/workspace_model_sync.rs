@@ -968,11 +968,8 @@ fn daemon_connection_ended(error: &ControlError) -> bool {
     use std::io::ErrorKind;
 
     match error {
-        ControlError::ConnectionClosed
-        | ControlError::UnexpectedMessage {
-            expected: "a correlated response",
-            actual: "host_shutting_down",
-        } => true,
+        ControlError::NotSent(error) => daemon_connection_ended(error),
+        ControlError::ConnectionClosed => true,
         ControlError::Frame(FrameError::Io(error)) => matches!(
             error.kind(),
             ErrorKind::BrokenPipe

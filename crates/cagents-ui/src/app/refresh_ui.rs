@@ -682,6 +682,30 @@ impl Cagents {
         Subscription::batch([source, watched, probe, lapse, refresh])
     }
 
+    /// Whether any mounted repository pane currently shows a diff for `worktree`.
+    pub(super) fn worktree_has_mounted_diff(&self, worktree: &Path) -> bool {
+        self.workspace.mounted_visibility().any(|(card, _)| {
+            matches!(
+                self.cards.get(&card),
+                Some(CardRuntime::Repository(runtime)) if runtime.shows_diff()
+            ) && self.inspected_directory(card) == Some(worktree)
+        })
+    }
+
+    /// Worktree paths currently shown by a mounted diff pane.
+    fn mounted_diff_worktrees(&self) -> HashSet<PathBuf> {
+        self.workspace
+            .mounted_visibility()
+            .filter(|(card, _)| {
+                matches!(
+                    self.cards.get(card),
+                    Some(CardRuntime::Repository(runtime)) if runtime.shows_diff()
+                )
+            })
+            .filter_map(|(card, _)| self.inspected_directory(card).map(Path::to_path_buf))
+            .collect()
+    }
+
     /// What a watched change in `project` owes the Changes panel: `None`
     /// when nothing it shows can have moved, otherwise whether only
     /// untracked paths did. Its own checkout's files, index and `HEAD`, and
@@ -691,12 +715,16 @@ impl Cagents {
         project: ProjectId,
         change: &crate::git_watch::Change,
     ) -> Option<bool> {
-        self.workspace_view_shown()?;
         let source = self
             .sidebar_model
             .source_control
             .as_ref()
             .filter(|source| source.key.project_id == project)?;
+        if self.workspace_view_shown().is_none()
+            && !self.worktree_has_mounted_diff(&source.key.canonical_path)
+        {
+            return None;
+        }
         let worktree = source.key.worktree_id;
         if change.worktrees.contains(&worktree)
             || change.references
@@ -709,17 +737,27 @@ impl Cagents {
         }
     }
 
-    /// Marks any open secondary inspector's worktree in `project` whose
-    /// watched state changed so the next reload tick refreshes it once.
+    /// Marks any open secondary inspector's or mounted diff pane's worktree in
+    /// `project` whose watched state changed so the next reload tick refreshes
+    /// it once.
     pub(super) fn mark_secondary_inspector_watch_changes(
         &mut self,
         project: ProjectId,
         change: &crate::git_watch::Change,
     ) -> Option<bool> {
-        self.workspace_view_shown()?;
+        let shown = self.workspace_view_shown().is_some();
+        let diff_worktrees = (!shown).then(|| self.mounted_diff_worktrees());
+        if !shown && diff_worktrees.as_ref().is_none_or(HashSet::is_empty) {
+            return None;
+        }
         let mut untracked_only: Option<bool> = None;
         for (key, entry) in &mut self.inspector_sources.entries {
-            if key.project_id != project {
+            if key.project_id != project
+                || (!shown
+                    && !diff_worktrees
+                        .as_ref()
+                        .is_some_and(|paths| paths.contains(&key.canonical_path)))
+            {
                 continue;
             }
             let worktree = key.worktree_id;
@@ -755,8 +793,14 @@ impl Cagents {
             return Task::none();
         }
         let remote = crate::device::is_remote();
-        let shown = self.workspace_view_shown();
-        let secondary = if shown.is_some() {
+        let shown = self.workspace_view_shown().is_some();
+        let secondary = if shown
+            || self
+                .inspector_sources
+                .entries
+                .keys()
+                .any(|key| self.worktree_has_mounted_diff(&key.canonical_path))
+        {
             self.reload_dirty_secondary_sources()
         } else {
             Task::none()
@@ -769,9 +813,11 @@ impl Cagents {
             .source_control
             .as_ref()
             // A mutation reads the worktree again when it finishes.
-            .filter(|source| !source.busy())
-            .map(|source| source.key.clone())
-            .filter(|_| shown.is_some());
+            .filter(|source| {
+                !source.busy()
+                    && (shown || self.worktree_has_mounted_diff(&source.key.canonical_path))
+            })
+            .map(|source| source.key.clone());
         let primary = match key {
             // A background read: the rows stay as they are, without the
             // "Refreshing…" state or its stand-down of row actions, which a
@@ -2747,6 +2793,7 @@ mod tests {
                 github: availability(),
                 review_binding: None,
                 head_repositories: HashMap::new(),
+                default_remote: None,
             })),
         }));
         assert_eq!(app.refresh_ui.schedule.failures.get(&project), Some(&2));

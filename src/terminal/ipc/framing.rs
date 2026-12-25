@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use serde::{Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
-use super::MAX_FRAME_BYTES;
+use super::{MAX_FRAME_BYTES, PROTOCOL_VERSION, decoding_from, encoding_for};
 #[cfg(feature = "host")]
 use crate::model::HostSessionProof;
 
@@ -38,6 +38,7 @@ pub struct FrameCodec {
     payload_length: Option<usize>,
     payload_read: usize,
     maximum: usize,
+    protocol: u16,
     memory_id: u64,
     small_reads: u8,
     small_writes: u8,
@@ -84,10 +85,22 @@ impl FrameCodec {
             payload_length: None,
             payload_read: 0,
             maximum,
+            protocol: PROTOCOL_VERSION,
             memory_id: next_memory_codec_id(),
             small_reads: 0,
             small_writes: 0,
         }
+    }
+
+    /// The protocol this connection speaks, for the envelopes written to it.
+    pub fn protocol(&self) -> u16 {
+        self.protocol
+    }
+
+    /// From here on reads and writes frames as a peer of `protocol` does. A new
+    /// codec speaks this build's own.
+    pub fn speak(&mut self, protocol: u16) {
+        self.protocol = protocol;
     }
 
     #[cfg(all(test, any(feature = "host", feature = "ui")))]
@@ -167,7 +180,14 @@ impl FrameCodec {
         let started =
             tracing::enabled!(target: "cagents::terminal_pipeline", tracing::Level::TRACE)
                 .then(std::time::Instant::now);
-        let value = decode(&self.read_buffer[..length]);
+        let payload = &self.read_buffer[..length];
+        // One that speaks this build's own leaves a protocol that its caller
+        // set for this read.
+        let value = if self.protocol == PROTOCOL_VERSION {
+            decode(payload)
+        } else {
+            decoding_from(self.protocol, || decode(payload))
+        };
         self.prefix_read = 0;
         self.payload_length = None;
         self.payload_read = 0;
@@ -224,7 +244,12 @@ impl FrameCodec {
         let started =
             tracing::enabled!(target: "cagents::terminal_pipeline", tracing::Level::TRACE)
                 .then(std::time::Instant::now);
-        let payload_length = encode_frame(&mut self.write_buffer, self.maximum, value)?;
+        let mut encode = || encode_frame(&mut self.write_buffer, self.maximum, value);
+        let payload_length = if self.protocol == PROTOCOL_VERSION {
+            encode()
+        } else {
+            encoding_for(self.protocol, encode)
+        }?;
         self.write_buffer[..LENGTH_PREFIX_BYTES]
             .copy_from_slice(&(payload_length as u32).to_be_bytes());
         if let Some(started) = started {
@@ -437,6 +462,17 @@ pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> Result<(
     let payload_length = encode_frame(&mut buffer, MAX_FRAME_BYTES, value)?;
     buffer[..LENGTH_PREFIX_BYTES].copy_from_slice(&(payload_length as u32).to_be_bytes());
     writer.write_all(&buffer)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Writes a payload that is already encoded.
+pub(super) fn write_payload(writer: &mut impl Write, payload: &[u8]) -> Result<(), FrameError> {
+    validate_frame_length(payload.len(), MAX_FRAME_BYTES)?;
+    let mut frame = Vec::with_capacity(LENGTH_PREFIX_BYTES + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(payload);
+    writer.write_all(&frame)?;
     writer.flush()?;
     Ok(())
 }

@@ -20,6 +20,7 @@ pub(super) struct EditorProjectionInputs {
     card: Option<CardState>,
     selected_path: Option<PathBuf>,
     worktree: PathBuf,
+    shows_diff: bool,
     blocks_navigation: bool,
     navigation: Option<(PathBuf, bool)>,
     focused: Option<CardId>,
@@ -53,6 +54,7 @@ impl EditorProjectionInputs {
             card: app.card_state(card).cloned(),
             selected_path: runtime.selected_path().map(Path::to_path_buf),
             worktree: runtime.descriptor.worktree.clone(),
+            shows_diff: runtime.shows_diff(),
             blocks_navigation: runtime.blocks_navigation(),
             navigation: app
                 .durable
@@ -89,7 +91,39 @@ impl Cagents {
             .collect()
     }
 
+    /// Writes `card`'s current editor place to
+    /// [`WorkspaceState::repository_navigation`] when it moved, and schedules
+    /// a snapshot save so the next [`Self::carry_changes`] carries it at once.
+    pub(super) fn note_editor_place(&mut self, card: CardId) -> Task<Message> {
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return Task::none();
+        };
+        let navigation = runtime.navigation();
+        if self.durable.repository_navigation.get(&card) == navigation.as_ref() {
+            return Task::none();
+        }
+        let saved = &mut Arc::make_mut(&mut self.durable).repository_navigation;
+        if let Some(navigation) = navigation {
+            saved.insert(card, navigation);
+        } else {
+            saved.remove(&card);
+        }
+        // No view reads where an editor is.
+        self.save_snapshot_soon()
+    }
+
     pub(super) fn update_repository(&mut self, action: RepositoryAction) -> Handled {
+        // An update takes the window with its unsaved text kept, and would
+        // have to wait for a save. This one is due again after it, if the
+        // window is still there.
+        if self.window_exit.update_prepared
+            && matches!(action, RepositoryAction::AutoSaveDue { .. })
+        {
+            return ControlFlow::Break(cosmic::task::future(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Message::Repository(action)
+            }));
+        }
         self.retain_repository_operation(&action);
         if matches!(
             &action,
@@ -331,23 +365,12 @@ impl Cagents {
             // the previous file back.
             self.persist();
         }
-        if let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) {
-            let settled = !runtime.blocks_navigation();
-            let navigation = runtime.navigation();
-            let stored = self.durable.repository_navigation.get(&card);
-            if stored != navigation.as_ref() {
-                let saved = &mut Arc::make_mut(&mut self.durable).repository_navigation;
-                if let Some(navigation) = navigation {
-                    saved.insert(card, navigation);
-                } else {
-                    saved.remove(&card);
-                }
-                // No view reads where an editor is.
-                tasks.push(self.save_snapshot_soon());
-            }
-            if settled {
-                tasks.push(self.reconcile_released_editor_placement(card));
-            }
+        tasks.push(self.note_editor_place(card));
+        if matches!(
+            self.cards.get(&card),
+            Some(CardRuntime::Repository(runtime)) if !runtime.blocks_navigation()
+        ) {
+            tasks.push(self.reconcile_released_editor_placement(card));
         }
         self.refresh_retained_editor_change(card);
         // A queued refresh discards this result and advances the list

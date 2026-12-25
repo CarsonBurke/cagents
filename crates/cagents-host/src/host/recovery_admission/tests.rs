@@ -1013,6 +1013,133 @@ fn a_single_held_terminal_refuses_only_what_reaches_it() {
     }
 }
 
+fn spawn_shell(root: &Path, id: TerminalId) -> ClientRequest {
+    let recipe = LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: vec!["-c".into(), "exec sleep 1000".into()],
+        working_directory: root.join("project"),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    ClientRequest::Spawn {
+        session: TerminalSession {
+            id,
+            launch: recipe.clone(),
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe,
+                last_exit: None,
+            },
+            resume_hint: None,
+            transcript_path: None,
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+        },
+        options: TerminalSpawnOptions::default(),
+    }
+}
+
+/// Clients are answered while a start still takes sessions up, so what is back
+/// must not be refused because of what isn't yet: that refusal is for good.
+#[test]
+fn a_terminal_that_is_back_takes_input_while_another_is_adopted() {
+    if isolated(
+        "host::recovery_admission::tests::a_terminal_that_is_back_takes_input_while_another_is_adopted",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, registry) = fixture();
+    let root = registry.parent().unwrap().to_owned();
+    host.lock().unwrap().register_client(1);
+    let (back, adopted) = (TerminalId::new(), TerminalId::new());
+    for id in [back, adopted] {
+        process_request(&host, 1, spawn_shell(&root, id)).unwrap();
+    }
+    host.lock().unwrap().await_startup_for_test(adopted);
+    assert_eq!(
+        host.startup_state(),
+        crate::terminal_ipc::StartupState::Restoring { awaiting: 1 }
+    );
+    let input = |terminal_id| ClientRequest::Input {
+        terminal_id,
+        bytes: b"typed".to_vec(),
+    };
+    admit(&host, &input(back)).unwrap();
+    // The rest can ask again, since that ends by itself: what is for the one
+    // that isn't back, and what concerns more than one.
+    for request in [
+        input(adopted),
+        input(TerminalId::new()),
+        ClientRequest::ChatCapacitySet { limit: 4 },
+    ] {
+        let refusal = admit(&host, &request).expect_err(&format!("admitted {request:?}"));
+        assert_eq!(refusal, ask_again(), "{request:?}");
+    }
+
+    // A recovery that failed as a whole holds that one too.
+    host.lock().unwrap().retain_startup_recovery(DETAIL.into());
+    refused_by_hold(&host, 1, input(back));
+}
+
+/// The chat is stopped before its terminal starts, so refusing the terminal
+/// because of another session would leave the conversation in neither.
+#[test]
+fn a_chat_that_is_back_becomes_a_terminal_while_another_is_adopted() {
+    if isolated(
+        "host::recovery_admission::tests::a_chat_that_is_back_becomes_a_terminal_while_another_is_adopted",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, registry) = fixture();
+    let root = registry.parent().unwrap().to_owned();
+    host.lock().unwrap().register_client(1);
+    let chat = claude(&root, None);
+    process_request(
+        &host,
+        1,
+        ClientRequest::ChatStart {
+            session: chat.clone(),
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    )
+    .unwrap();
+    send(&host, 1, chat.id, "first");
+    let handle = host.lock().unwrap().chats[&chat.id].handle();
+    wait_for("the conversation never confirmed its identity", || {
+        handle.confirmed_session_id().is_some()
+    });
+    host.lock()
+        .unwrap()
+        .await_startup_for_test(TerminalId::new());
+    let returned = process_request(
+        &host,
+        1,
+        ClientRequest::ChatReturnTerminal { chat_id: chat.id },
+    )
+    .unwrap()
+    .0;
+    let ServerResponse::ChatTerminal {
+        session: terminal, ..
+    } = returned
+    else {
+        panic!("the chat did not return to a terminal: {returned:?}");
+    };
+    let terminal = host.lock().unwrap().terminals[&terminal.id].handle.clone();
+    assert_eq!(
+        terminal.close_checked(true),
+        crate::terminal_ipc::TerminalCloseResult::Closed
+    );
+    wait_for("Close did not end the returned terminal", || {
+        terminal.is_completed()
+    });
+}
+
 fn held_agent(
     source: Session,
     title: Option<&str>,
@@ -1076,31 +1203,7 @@ fn an_incomplete_update_neither_records_nor_pauses_a_held_agents_console() {
     let (host, _, registry) = fixture();
     let root = registry.parent().unwrap().to_owned();
     host.lock().unwrap().register_client(1);
-    let spawn = |id| {
-        let recipe = LaunchRecipe {
-            program: "/bin/sh".into(),
-            arguments: vec!["-c".into(), "exec sleep 1000".into()],
-            working_directory: root.join("project"),
-            environment: Default::default(),
-            unset_environment: Default::default(),
-        };
-        ClientRequest::Spawn {
-            session: TerminalSession {
-                id,
-                launch: recipe.clone(),
-                continuity: TerminalContinuity::RelaunchAvailable {
-                    recipe,
-                    last_exit: None,
-                },
-                resume_hint: None,
-                transcript_path: None,
-                owned_codex_listener: None,
-                recovery_origin: None,
-                predecessor: None,
-            },
-            options: TerminalSpawnOptions::default(),
-        }
-    };
+    let spawn = |id| spawn_shell(&root, id);
     let (shell, console, unstarted, lost) = (
         TerminalId::new(),
         TerminalId::new(),

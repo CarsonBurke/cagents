@@ -570,6 +570,14 @@ impl Cagents {
                 chrome_ui::notice_show_window_id(entry.id),
                 Message::Device(device_ui::Action::ShowWindow(slot.clone())),
             )],
+            Some(NoticeKey::Updated(version)) => vec![NoticeAction::new(
+                "What's new",
+                format!("Open the release notes of cagents {version}"),
+                chrome_ui::notice_release_notes_id(entry.id),
+                Message::UpdateUi(update_ui::Action::OpenReleaseNotes(
+                    crate::update::release_notes(version),
+                )),
+            )],
             Some(NoticeKey::UpdateVerification(_)) => {
                 self.update_way_on(entry).into_iter().collect()
             }

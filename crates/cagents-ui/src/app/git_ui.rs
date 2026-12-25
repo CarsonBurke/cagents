@@ -69,6 +69,8 @@ pub struct Snapshot {
     repository: RepositoryInfo,
     /// As [`SidebarProject::primary`].
     primary: Option<PathBuf>,
+    /// As [`SidebarProject::default_remote`].
+    default_remote: Option<String>,
     worktrees: Vec<(WorktreeRecord, Option<StatusSnapshot>)>,
     unavailable_checkouts: BTreeSet<PathBuf>,
     status_reads: HashMap<WorktreeId, git_watch::StatusRead>,
@@ -148,7 +150,9 @@ fn retain_archived_pr(
     }
     // A recent listing can update this PR even when the branch lookup
     // could not prove which PR belongs to the checkout.
-    let (pull_request, read) = latest.unwrap_or((pr, old.read));
+    let (latest, read) = latest.unwrap_or((pr, old.read));
+    let mut pull_request = latest.clone();
+    pull_request.keep_listed_checks(pr, old.read.map(|read| read.at_unix_ms));
     if pull_request.head_ref_oid != pr.head_ref_oid
         || pull_request.head_ref_name != lookup.branch
         || !pull_request.belongs_to_head(&lookup.source)
@@ -156,7 +160,7 @@ fn retain_archived_pr(
         return None;
     }
     Some(ArchivedWorktreePr {
-        pull_request: pull_request.clone(),
+        pull_request,
         worktree: old.worktree,
         validated_head: old.validated_head.clone(),
         read,
@@ -248,6 +252,8 @@ impl Entry {
                 }),
         );
         associations.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        // What they say outlasts the listing, which a failed refresh revokes.
+        show_as_listed(&mut associations, recent.iter().map(|(pr, _)| pr), read);
         self.replace_archived(associations);
     }
 
@@ -655,6 +661,14 @@ impl State {
         }
     }
 
+    /// Records the latest preferred configured remote read by Source Control
+    /// so a subsequent local Git pass cannot overwrite it with an older value.
+    pub(super) fn note_default_remote(&mut self, project: ProjectId, remote: Option<String>) {
+        if let Some(entry) = self.entries.get_mut(&project) {
+            entry.snapshot.default_remote = remote;
+        }
+    }
+
     fn configure(&self) {
         if let Some(watch) = &self.watch {
             watch.monitor.configure(
@@ -811,6 +825,7 @@ impl State {
         }
         if change.worktrees.is_empty()
             && !change.references
+            && !change.configuration
             && !change.topology
             && !change.membership
         {
@@ -873,6 +888,8 @@ pub struct LocalRead {
     plan_retry: Option<BTreeSet<WorktreeId>>,
     error: Option<String>,
     failed_worktrees: BTreeSet<WorktreeId>,
+    /// Whether this read refreshed `snapshot.default_remote` from Git config.
+    remotes_read: bool,
 }
 
 impl Cagents {
@@ -916,6 +933,7 @@ impl Cagents {
             Snapshot {
                 repository: repository.clone(),
                 primary: loaded.primary.clone(),
+                default_remote: loaded.default_remote.clone(),
                 worktrees: loaded.worktrees.clone(),
                 unavailable_checkouts: BTreeSet::new(),
                 status_reads: HashMap::new(),
@@ -1320,6 +1338,15 @@ impl Cagents {
                 };
                 row.github_ready = availability.repository_key().is_some();
                 row.github_refusal = availability.refusal();
+                if let Some(binding) = binding.as_deref() {
+                    row.default_remote.clone_from(&binding.default_remote);
+                    if let Some(entry) = self.refresh_ui.git.entries.get_mut(&project) {
+                        entry
+                            .snapshot
+                            .default_remote
+                            .clone_from(&binding.default_remote);
+                    }
+                }
                 if let GitHubAvailability::Ready {
                     pull_requests,
                     read,
@@ -1394,10 +1421,8 @@ impl Cagents {
                 generation,
                 result,
             } => {
-                let panel = self.sidebar_model.source_control.as_ref().filter(|_| {
-                    self.workspace_shown()
-                        && self.sidebar_state.section_expanded(PanelSection::Untracked)
-                });
+                let preserve_untracked = self.workspace_shown()
+                    && self.sidebar_state.section_expanded(PanelSection::Untracked);
                 let Some(entry) = self
                     .refresh_ui
                     .git
@@ -1422,6 +1447,7 @@ impl Cagents {
                         plan_retry,
                         error,
                         failed_worktrees,
+                        remotes_read,
                     }) => {
                         let mut snapshot = *snapshot;
                         if !entry.failed_worktrees.is_empty() {
@@ -1471,6 +1497,11 @@ impl Cagents {
                                 }
                             }
                         }
+                        if !remotes_read {
+                            snapshot
+                                .default_remote
+                                .clone_from(&entry.snapshot.default_remote);
+                        }
                         let previous = std::mem::replace(&mut entry.snapshot, snapshot.clone());
                         let removed =
                             records_removed_outside(project, &previous, &snapshot.worktrees);
@@ -1496,7 +1527,21 @@ impl Cagents {
                             self.refresh_ui.git.forget(project);
                             return Task::none();
                         };
-                        apply_local(row, &snapshot, panel);
+                        let panels: Vec<&SourceControlModel> = if preserve_untracked {
+                            self.sidebar_model
+                                .source_control
+                                .iter()
+                                .chain(
+                                    self.inspector_sources
+                                        .entries
+                                        .values()
+                                        .map(|entry| &entry.model),
+                                )
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        apply_local_with_panels(row, &snapshot, &panels);
                         apply_attached_worktree_prs(
                             row,
                             &snapshot.worktrees,
@@ -1573,17 +1618,31 @@ impl Cagents {
         self.resolve_notice(NoticeKey::GitStatus(project));
         finish_repository_load_failure(&mut self.sidebar_model, project, reason);
         self.refresh_ui.gone.insert(project, false);
-        // The Changes panel reads the folder once more, to say so itself
+        // The Changes panels read the folder once more, to say so themselves
         // rather than keep showing what was there.
-        let shown = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| {
-                self.workspace_shown() && source.key.project_id == project && !source.busy()
-            })
-            .map(|source| source.key.clone());
-        shown.map_or_else(Task::none, |key| self.reload_source_control(&key))
+        let workspace_shown = self.workspace_shown();
+        let mut shown = Vec::new();
+        if let Some(source) = self.sidebar_model.source_control.as_ref()
+            && (workspace_shown || self.worktree_has_mounted_diff(&source.key.canonical_path))
+            && source.key.project_id == project
+            && !source.busy()
+        {
+            shown.push(source.key.clone());
+        }
+        for entry in self.inspector_sources.entries.values() {
+            if (workspace_shown || self.worktree_has_mounted_diff(&entry.model.key.canonical_path))
+                && entry.model.key.project_id == project
+                && !entry.model.busy()
+                && !shown.contains(&entry.model.key)
+            {
+                shown.push(entry.model.key.clone());
+            }
+        }
+        Task::batch(
+            shown
+                .into_iter()
+                .map(|key| self.reload_source_control(&key)),
+        )
     }
 
     pub(super) fn start_git_reads(&mut self) -> Task<Message> {
@@ -1770,6 +1829,21 @@ fn read_local_snapshot(
             })
             .collect();
         snapshot.unavailable_checkouts = unavailable_checkouts;
+    }
+    let mut remotes_read = false;
+    if change.configuration || change.topology {
+        let remote_root = snapshot
+            .worktrees
+            .iter()
+            .find(|(record, _)| !record.bare)
+            .map_or(snapshot.repository.common_dir.as_path(), |(record, _)| {
+                record.path.as_path()
+            });
+        if let Ok(remotes) = git.remotes(remote_root, &cancellation) {
+            snapshot.default_remote =
+                crate::repository::preferred_remote(&remotes).map(str::to_owned);
+            remotes_read = true;
+        }
     }
     // A shared-ref change can only move a worktree's head or its upstream
     // comparison. One ref read for the whole repository says which, so below
@@ -1996,6 +2070,7 @@ fn read_local_snapshot(
         plan_retry,
         error,
         failed_worktrees,
+        remotes_read,
     })
 }
 
@@ -2225,17 +2300,30 @@ fn catalog_changes(
     removed
 }
 
+#[cfg(test)]
 fn apply_local(
     project: &mut SidebarProject,
     snapshot: &Snapshot,
     panel: Option<&SourceControlModel>,
 ) {
-    // The shown panel owns its checkout's count once it has read untracked
+    match panel {
+        Some(panel) => apply_local_with_panels(project, snapshot, &[panel]),
+        None => apply_local_with_panels(project, snapshot, &[]),
+    }
+}
+
+fn apply_local_with_panels(
+    project: &mut SidebarProject,
+    snapshot: &Snapshot,
+    panels: &[&SourceControlModel],
+) {
+    // Each shown panel owns its checkout's count once it has read untracked
     // files. A summary or partial sidebar read cannot replace that
     // measurement, or combine newer tracked counts with files that may since
     // have been staged.
-    let panel = panel.filter(|source| source.key.project_id == project.id);
+    let project_id = project.id;
     project.primary.clone_from(&snapshot.primary);
+    project.default_remote.clone_from(&snapshot.default_remote);
     let mut previous = std::mem::take(&mut project.worktrees)
         .into_iter()
         .map(|row| (row.id, row))
@@ -2244,9 +2332,13 @@ fn apply_local(
         .worktrees
         .iter()
         .map(|(record, status)| {
-            let inspected = panel
-                .filter(|source| {
-                    record.id == source.key.worktree_id && record.path == source.key.canonical_path
+            let inspected = panels
+                .iter()
+                .copied()
+                .find(|source| {
+                    source.key.project_id == project_id
+                        && record.id == source.key.worktree_id
+                        && record.path == source.key.canonical_path
                 })
                 .and_then(SourceControlModel::source_snapshot)
                 .map(|snapshot| &snapshot.status);

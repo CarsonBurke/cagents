@@ -105,10 +105,13 @@ pub(super) fn answer(
                 .start(*request, consent, issue)
                 .map(Reply::Progress)
         }
-        Request::Follow { operation, seen } => abandonment::while_connected(stream, |cancel| {
-            creations.follow(operation, seen, Instant::now() + FOLLOW, cancel)
-        })
-        .map(Reply::Progress),
+        Request::Follow { operation, seen } => {
+            parting::owes_nothing();
+            abandonment::while_connected(stream, |cancel| {
+                creations.follow(operation, seen, Instant::now() + FOLLOW, cancel)
+            })
+            .map(Reply::Progress)
+        }
         Request::Cancel { operation } => creations.cancel(operation).map(Reply::Progress),
         Request::Operations { settled } => creations.operations(settled).map(Reply::Operations),
         Request::PrepareSetup { operation, .. } => {

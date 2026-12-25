@@ -332,7 +332,8 @@ pub struct FileOpen {
     /// The line to show, counted from 1.
     pub line: Option<u32>,
     /// The channel to open it in; `None` is the one showing the caller's
-    /// own pane.
+    /// own pane, or, for an agent without one there, the one its lineage last
+    /// belonged to or the directory it was started in belongs to.
     pub channel: Option<ChannelId>,
 }
 

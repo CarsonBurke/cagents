@@ -432,23 +432,49 @@ fn codex_server_fixture(mode: &str) {
             || handle.worker_stopped(),
             "the chat did not notice that its server ended",
         );
-        wait_until(
-            || {
-                let review = update_review(&host, chat_id);
-                assert_eq!(review, unsettled);
-                // A chat that lost its connection has completed before.
-                handle.is_completed() && !handle.native_exit_pending()
-            },
-            "the chat was not settled",
-        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let review = update_review(&host, chat_id);
+            assert_eq!(review, unsettled);
+            // A chat that lost its connection has completed before.
+            if handle.is_completed() && !handle.native_exit_pending() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the chat was not settled: mode={mode}, review={review:?}, \
+                 native_exit_pending={}, is_completed={}, may_begin_when_reopened={}, \
+                 native_continuity={:?}, failure={:?}",
+                handle.native_exit_pending(),
+                handle.is_completed(),
+                handle.may_begin_when_reopened(),
+                handle.native_continuity(),
+                handle.failure(),
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     } else {
-        wait_until(
-            || {
-                update_review(&host, chat_id) == (Disposition::Resumes, SessionCause::ProviderEnded)
-                    && !handle.native_exit_pending()
-            },
-            "the update still counts on a server that ended",
-        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let review = update_review(&host, chat_id);
+            if review == (Disposition::Resumes, SessionCause::ProviderEnded)
+                && !handle.native_exit_pending()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the update still counts on a server that ended: mode={mode}, \
+                 review={review:?}, native_exit_pending={}, is_completed={}, \
+                 may_begin_when_reopened={}, native_continuity={:?}, failure={:?}",
+                handle.native_exit_pending(),
+                handle.is_completed(),
+                handle.may_begin_when_reopened(),
+                handle.native_continuity(),
+                handle.failure(),
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
     wait_until(
         || holder.exited().unwrap(),
@@ -563,7 +589,7 @@ fn lost_codex_holder_fixture(provider_alive: bool, durable: bool, observer: Lost
             .launch
             .recipe
             .environment
-            .insert("CAGENTS_UPGRADE_CODEX_VERSION".into(), "0.169.0".into());
+            .insert("CAGENTS_UPGRADE_CODEX_VERSION".into(), "unnamed".into());
     }
     if provider_alive {
         source
@@ -716,10 +742,26 @@ fn lost_codex_holder_fixture(provider_alive: bool, durable: bool, observer: Lost
         } else {
             (Disposition::Resumes, SessionCause::ProviderEnded)
         };
-        wait_until(
-            || review() == settled && !handle.native_exit_pending(),
-            "update impact never settled the exact exited provider",
-        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let current = review();
+            if current == settled && !handle.native_exit_pending() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "update impact never settled the exact exited provider: \
+                 provider_alive={provider_alive}, durable={durable}, review={current:?}, \
+                 native_exit_pending={}, is_completed={}, may_begin_when_reopened={}, \
+                 native_continuity={:?}, failure={:?}",
+                handle.native_exit_pending(),
+                handle.is_completed(),
+                handle.may_begin_when_reopened(),
+                handle.native_continuity(),
+                handle.failure(),
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
     assert!(handle.is_completed());
     assert_eq!(handle.native_continuity(), NativeContinuity::ReconnectOnly);
@@ -1035,7 +1077,7 @@ fi";
         .launch
         .recipe
         .environment
-        .insert("CAGENTS_UPGRADE_CODEX_VERSION".into(), "0.169.0".into());
+        .insert("CAGENTS_UPGRADE_CODEX_VERSION".into(), "unnamed".into());
     source
         .launch
         .recipe
@@ -2600,7 +2642,7 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
         let environment = &mut source.launch.recipe.environment;
         environment.insert("CAGENTS_UPGRADE_THREAD".into(), thread.into());
         if thread != retained {
-            environment.insert("CAGENTS_UPGRADE_CODEX_VERSION".into(), "0.169.0".into());
+            environment.insert("CAGENTS_UPGRADE_CODEX_VERSION".into(), "unnamed".into());
         }
         let id = source.id;
         super::super::chat::start_execution(
@@ -3647,8 +3689,8 @@ fn provider() {
         eprintln!("app-server control socket is already in use");
         std::process::exit(1);
     }
-    // A newer Codex than cagents has verified keeps its conversation only
-    // while the daemon stays connected.
+    // A Codex that doesn't name its version keeps its conversation only while
+    // the daemon stays connected.
     let version =
         std::env::var("CAGENTS_UPGRADE_CODEX_VERSION").unwrap_or_else(|_| "0.157.1".into());
     let socket = std::env::var_os("CAGENTS_UPGRADE_SOCKET").unwrap();

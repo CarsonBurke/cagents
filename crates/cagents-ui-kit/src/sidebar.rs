@@ -264,7 +264,9 @@ impl SidebarMode {
 /// Coarse filters which can be combined with the free-text query. A view
 /// saved by a build that had a pull request filter restores as `All`; its
 /// list now lives in the Worktrees pane (see `known_or_default`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum SidebarFilter {
     #[default]
     All,
@@ -548,6 +550,7 @@ impl SidebarModel {
             primary: false,
             known_pull_request: false,
             unborn: false,
+            default_remote: None,
             steward: self.steward_queue,
         }
     }
@@ -882,6 +885,10 @@ pub struct SidebarProject {
     /// Why new pull requests can't be opened, where the project is on GitHub
     /// and the person can fix it or wait it out.
     pub github_refusal: Option<&'static str>,
+    /// The repository's preferred configured remote (`origin` if configured,
+    /// otherwise the first remote), used when suggesting a fetch on an unborn
+    /// branch.
+    pub default_remote: Option<String>,
     pub cached_display: Option<CachedDisplay>,
     pub operations: Vec<WorktreeOperationRow>,
     pub avatar: Option<cosmic::iced::advanced::image::Handle>,
@@ -929,6 +936,7 @@ impl SidebarProject {
             panes,
             github_ready,
             github_refusal,
+            default_remote,
             operations,
             avatar,
             unreachable,
@@ -951,6 +959,7 @@ impl SidebarProject {
             && *primary == other.primary
             && *github_ready == other.github_ready
             && *github_refusal == other.github_refusal
+            && *default_remote == other.default_remote
             && *reloading == other.reloading
             && *unreachable == other.unreachable
             && *awaiting == other.awaiting
@@ -964,6 +973,16 @@ impl SidebarProject {
                 .iter()
                 .zip(&other.worktrees)
                 .all(|(one, other)| one.draws_as(other, checkout_status))
+    }
+}
+
+/// Why "New worktree from this branch…" cannot start from an unborn branch.
+/// Matches the repository service's empty-repository errors: suggest fetching
+/// when a remote is configured, otherwise making an initial commit.
+pub(crate) fn unborn_worktree_reason(remote: Option<&str>) -> String {
+    match remote {
+        Some(remote) => format!("Fetch from {remote} or commit something first"),
+        None => "Commit something first".to_owned(),
     }
 }
 
@@ -1525,6 +1544,7 @@ impl SidebarProject {
             github_status: "GitHub has not been refreshed.".into(),
             github_ready: false,
             github_refusal: None,
+            default_remote: None,
             cached_display: None,
             operations: Vec::new(),
             avatar: None,
@@ -1633,15 +1653,24 @@ impl SidebarProject {
         })
     }
 
-    /// Whether an open pull request merges into `branch`, going by the last
-    /// list read while GitHub gives no newer one.
-    pub fn pull_requests_target(&self, branch: &str) -> bool {
-        self.display_pull_requests().iter().any(|pull_request| {
-            pull_request.base_ref == branch
-                && matches!(
-                    pull_request.state,
-                    Some(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
-                )
+    /// Whether pull requests merge into `branch`: one is open or draft, or
+    /// one merged lately, as with a branch that releases are gathered on. It
+    /// goes by the last list read while GitHub gives no newer one, and nothing
+    /// is known until a list names some pull request.
+    pub fn pull_requests_target(&self, branch: &str) -> Option<bool> {
+        let listed = self.display_pull_requests();
+        (!listed.is_empty()).then(|| {
+            listed.iter().any(|pull_request| {
+                pull_request.base_ref == branch
+                    && matches!(
+                        pull_request.state,
+                        Some(
+                            WorktreePullRequestState::Open
+                                | WorktreePullRequestState::Draft
+                                | WorktreePullRequestState::Merged
+                        )
+                    )
+            })
         })
     }
 
@@ -2587,7 +2616,8 @@ pub struct SidebarPullRequest {
     /// Whose credentials read it, when known.
     pub reader: Option<u64>,
     /// When this row's own GitHub read occurred (Unix ms), which vouches for
-    /// the checks and review details this row carries.
+    /// the checks and review details this row carries. Its checks can come
+    /// from an earlier read than the rest, which this is then.
     pub read_at: Option<u64>,
     /// When any credential-scoped read last confirmed this pull request's
     /// lifecycle state (Unix ms), which may be newer than `read_at`.
@@ -2669,11 +2699,11 @@ impl SidebarPullRequest {
 impl SidebarPullRequest {
     /// Read with the credentials and timestamp of `read`.
     pub fn read_by(self, read: Option<crate::work::Read>) -> Self {
-        let read_at = read.map(|read| read.at_unix_ms);
+        let confirmed_at = read.map(|read| read.at_unix_ms);
         Self {
             reader: read.map(|read| read.reader),
-            read_at,
-            confirmed_at: read_at,
+            read_at: confirmed_at.map(|at| self.read_at.map_or(at, |checks| checks.min(at))),
+            confirmed_at,
             ..self
         }
     }
@@ -2740,6 +2770,7 @@ impl SidebarPullRequest {
             .parse::<jiff::Timestamp>()
             .ok()
             .and_then(|at| u64::try_from(at.as_millisecond()).ok());
+        row.read_at = pull_request.checks_read_at;
         row.review = pull_request.work_review();
         row.merges_cleanly = pull_request.merges_cleanly();
         row.size = pull_request.work_diff().map(|diff| PullRequestSize {
@@ -3404,7 +3435,7 @@ pub use source_control_model::{
     ReviewPosition, ReviewScope, SourceControlModel, TreeGitStatus,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum SidebarSelection {
     Project(ProjectId),
     Worktree {
@@ -3424,7 +3455,9 @@ struct PanelSelection {
     basis: Option<DiffBasis>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum FileListMode {
     #[default]
     Tree,
@@ -3432,7 +3465,7 @@ pub enum FileListMode {
 }
 
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub enum ChangeTreeScope {
     Branch,
@@ -4278,6 +4311,8 @@ pub struct SidebarState {
     failures: BTreeMap<CardId, Failure>,
     /// Cards whose agent asked for scheduled work the user has not decided.
     approval_requests: BTreeSet<CardId>,
+    /// Browser panes out of view whose page waits for an answer.
+    page_dialogs: BTreeSet<CardId>,
     /// Cards whose agent goes on by itself once its account has usage again.
     /// The background service keeps the wait, so it outlasts the process that
     /// met the limit.
