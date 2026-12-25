@@ -811,18 +811,22 @@ pub(super) fn run_waits_for_slot(db: &Connection, run: RunId) -> Result<bool, St
 /// The refusal of a submission by `origin` that would exceed `slots`, naming
 /// the caller's own runs among those that hold them and counting the rest:
 /// another caller's agents are not this caller's to wait on or close. A run
-/// holds one while it is its agent's head and unfinished, or while its
-/// interruption is unacknowledged, its agent is open, and its process may
-/// still run. Runs queued behind a head wait for it and hold nothing. Neither does a head that waits for a
-/// slot, nor an automation's run that waits for its account, which may take
-/// days.
+/// holds one while it is its agent's head and either starting or running, or
+/// while its interruption is unacknowledged, its agent is open, and its
+/// process may still run. A run whose provider waits for an answer to a
+/// question or a permission prompt holds none: whoever has to answer may need
+/// a slot to be reached, and with every slot held by such runs nobody could.
+/// Once answered it goes on at once, even past the limit.
+/// Runs queued behind a head wait for it and hold nothing. Neither does a
+/// head that waits for a slot, nor an automation's run that waits for its
+/// account, which may take days.
 fn concurrency_refusal(
     db: &Connection,
     origin: &Origin,
     slots: usize,
 ) -> Result<Option<LimitReached>, String> {
-    // The runs that hold every slot may themselves wait on the prompts such
-    // an automation answers, and would then keep it waiting for good.
+    // Other agents' work waits for the answers of such an automation, so it
+    // doesn't wait for unrelated runs to finish.
     if let Origin::Automation { id } = origin
         && super::super::automation_prompts::answers_prompts(db, *id)?
     {
@@ -832,7 +836,7 @@ fn concurrency_refusal(
         .prepare_cached(&format!(
             "SELECT r.agent, r.id, r.state, r.origin = ?1
              FROM agent_runs r JOIN agents a ON a.id = r.agent
-             WHERE (r.state IN ('accepted', 'running', 'waiting')
+             WHERE (r.state IN ('accepted', 'running')
                     AND NOT EXISTS(SELECT 1 FROM agent_runs e WHERE e.agent = r.agent
                         AND e.rowid < r.rowid AND e.state IN ('accepted', 'running', 'waiting'))
                     AND NOT ({awaits_slot})

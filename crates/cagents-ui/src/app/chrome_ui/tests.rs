@@ -3543,6 +3543,8 @@ fn window_controls_divider_mounts_and_accounts_width_only_when_window_controls_s
         !container_bounds(&mut empty_end, 1_200.0).contains_key("chrome.window-controls-divider"),
         "header with no end controls must not mount a trailing divider"
     );
+    // They borrow the app, whose controls change next.
+    drop((undecorated, empty_end));
 
     // 3. All `show_*` flags off (e.g., macOS traffic lights): no divider and
     //    exact width delta accounting.
