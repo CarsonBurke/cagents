@@ -18,9 +18,10 @@ the next generation (see docs/releasing.md#trust-generations).
         check its schema and every listed file's size and digest, then print
         the metadata's SHA-256. The Actions inventories require all Linux
         assets, including AppImages, and for desktop also all Apple Silicon assets
-  assemble --linux LINUX --macos MACOS --output DIR --version V --source-commit SHA
-        verify and combine the unsigned Linux bundle and macOS assets in a
-        new directory, then write metadata for the complete inventory
+  assemble --linux LINUX --macos MACOS [--files FILES] --output DIR --version V --source-commit SHA
+        verify and combine the unsigned Linux bundle, the macOS assets and, from
+        0.2.20, both platforms' file lists and pieces (scripts/release-files) in
+        a new directory, then write metadata for the complete inventory
   notes --repository PATH --to REF [--from REF | --version V [--tags-from-stdin]]
         print the notes an installed cagents shows before it updates to REF:
         the changes a person could notice, from commit subjects, within the
@@ -75,6 +76,9 @@ PUBLISHED_METADATA = re.compile(r"^release-metadata(-[1-9][0-9]*)?\.json(\.sig)?
 def metadata_name(generation: int) -> str:
     """The published metadata name of a trust generation."""
     return METADATA if generation == 1 else f"release-metadata-{generation}.json"
+# From this version on, a release carries each platform's file list and pieces
+# (scripts/release-files), from which installed builds update.
+FILE_LISTS_SINCE = (0, 2, 20)
 VERSION = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
 NAME = re.compile(r"^[-A-Za-z0-9_.]+$")
@@ -181,6 +185,14 @@ def file_list_names(version: str, target: str) -> tuple[str, str]:
     return f"cagents-{version}-{target}.files.json", f"cagents-{version}-{target}.pieces"
 
 
+def desktop_file_lists(version: str) -> set[str]:
+    """The file lists and pieces a complete release of VERSION carries."""
+    key = version_key(version)
+    if key is None or key < FILE_LISTS_SINCE:
+        return set()
+    return {*file_list_names(version, TARGET), *file_list_names(version, DARWIN_TARGET)}
+
+
 def macos_checksum_members(version: str) -> set[str]:
     return {f"cagents-{version}-{DARWIN_TARGET}.tar.gz", DARWIN_INSTALLER, *dmg_names(version)}
 
@@ -217,7 +229,7 @@ def check_actions_assets(directory: Path, metadata: dict, profile: str) -> None:
     expected = linux | {"SHA256SUMS"}
     if profile == "desktop":
         macos = macos_checksum_members(version)
-        expected |= macos | {DARWIN_CHECKSUMS}
+        expected |= macos | {DARWIN_CHECKSUMS} | desktop_file_lists(version)
         manifests[DARWIN_CHECKSUMS] = macos
     require_inventory(set(assets), expected, f"the Actions {profile} bundle")
     if profile == "desktop":
@@ -356,7 +368,8 @@ def check(directory: Path, version: str | None, source_commit: str | None,
     return metadata["version"], metadata_hash
 
 
-def assemble(linux: Path, macos: Path, output: Path, version: str, source_commit: str) -> str:
+def assemble(linux: Path, macos: Path, file_lists: Path | None, output: Path, version: str,
+             source_commit: str) -> str:
     if output.exists() or output.is_symlink():
         raise Refused(f"{output} already exists")
     linux_files = payloads(linux)
@@ -364,7 +377,9 @@ def assemble(linux: Path, macos: Path, output: Path, version: str, source_commit
                       "the unsigned Linux input")
     require_inventory({path.name for path in macos.iterdir()}, macos_checksum_members(version) | {DARWIN_CHECKSUMS},
                       "the macOS input")
-    macos_files = payloads(macos)
+    list_files = [] if file_lists is None else payloads(file_lists)
+    require_inventory({path.name for path in list_files}, desktop_file_lists(version), "the file list input")
+    desktop_files = payloads(macos) + list_files
     linux_metadata = linux / METADATA
     if linux_metadata.is_symlink() or not linux_metadata.is_file():
         raise Refused(f"{linux} has no regular {METADATA}")
@@ -374,11 +389,11 @@ def assemble(linux: Path, macos: Path, output: Path, version: str, source_commit
         for path in [*linux_files, linux_metadata]:
             shutil.copy2(path, staged / path.name)
         metadata, _ = verified_bundle(staged, version, source_commit, "linux")
-        for path in macos_files:
+        for path in desktop_files:
             shutil.copy2(path, staged / path.name)
-        macos_assets = describe_files([staged / path.name for path in macos_files])
-        metadata["assets"].update(macos_assets)
-        metadata["targets"].append(darwin_target(version, set(macos_assets)))
+        desktop_assets = describe_files([staged / path.name for path in desktop_files])
+        metadata["assets"].update(desktop_assets)
+        metadata["targets"].append(darwin_target(version, set(desktop_assets)))
         check_actions_assets(staged, metadata, "desktop")
         raw = encode(metadata)
         require_metadata_size(raw, staged / METADATA)
@@ -770,6 +785,7 @@ def main() -> int:
     assemble_parser = commands.add_parser("assemble")
     assemble_parser.add_argument("--linux", type=Path, required=True)
     assemble_parser.add_argument("--macos", type=Path, required=True)
+    assemble_parser.add_argument("--files", type=Path)
     assemble_parser.add_argument("--output", type=Path, required=True)
     assemble_parser.add_argument("--version", required=True)
     assemble_parser.add_argument("--source-commit", required=True)
@@ -808,7 +824,7 @@ def main() -> int:
                                      arguments.require_assets)
             print(metadata_hash)
         elif arguments.command == "assemble":
-            print(assemble(arguments.linux, arguments.macos, arguments.output,
+            print(assemble(arguments.linux, arguments.macos, arguments.files, arguments.output,
                            arguments.version, arguments.source_commit))
         elif arguments.command == "notes":
             if arguments.tags_from_stdin and arguments.version is None:

@@ -237,7 +237,8 @@ class PublisherSignatures(unittest.TestCase):
         scripts = self.checkout / "scripts"
         scripts.mkdir(parents=True)
         for name in ("publish-release", "release-github-tags.sh", "release-signatures.sh", "release-metadata",
-                     "package-android", "check-update-sources", "protocol_contract_source.py"):
+                     "release-files", "script_loader.py", "package-android", "check-update-sources",
+                     "protocol_contract_source.py"):
             shutil.copy2(ROOT / "scripts" / name, scripts / name)
         # Artifact smoke has its own suite; here it only must be reached.
         self.smoke_calls = self.directory / "smoke-calls"
@@ -334,14 +335,25 @@ class PublisherSignatures(unittest.TestCase):
             for name in apk_names:
                 (dist / name).write_bytes(b"fixture APK")
             sums("SHA256SUMS-android", apk_names)
+        if tuple(map(int, version.split("."))) >= (0, 2, 20):
+            commit, protocol = self.source(version)
+            subprocess.run([sys.executable, "-I", str(self.checkout / "scripts/release-files"), "make",
+                            "--source-commit", commit, "--protocol", protocol, "--output", str(dist),
+                            *map(str, dist.glob("cagents-*.tar.gz"))],
+                           check=True, capture_output=True, env=self.environment, timeout=HANG_GUARD)
         self.write_metadata(dist, version)
         self.sign(dist, signers)
         return dist
 
+    def source(self, version: str) -> tuple[str, str]:
+        """The commit of VERSION's tag and its daemon protocol."""
+        commit = self.git("rev-parse", f"v{version}^{{commit}}").strip()
+        ipc = self.git("show", f"{commit}:src/terminal/ipc.rs")
+        return commit, ipc.rsplit(" ", 1)[1].strip().removesuffix(";")
+
     def write_metadata(self, dist: Path, version: str):
         """Writes DIST's metadata, with release notes as the release workflow makes them."""
-        commit = self.git("rev-parse", f"v{version}^{{commit}}").strip()
-        protocol = self.git("show", f"{commit}:src/terminal/ipc.rs").rsplit(" ", 1)[1].strip().removesuffix(";")
+        commit, protocol = self.source(version)
         notes = dist.parent / f"{dist.name}-notes.md"
         notes.write_text(self.notes)
         subprocess.run([sys.executable, "-I", str(self.checkout / "scripts/release-metadata"), "write",
@@ -1026,6 +1038,41 @@ class PublisherSignatures(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         for name in (image, alias, "SHA256SUMS-macos", "cagents-android.apk", "cagents-x86_64.AppImage"):
             self.assertEqual((draft / "assets" / name).read_bytes(), (release / name).read_bytes())
+
+    def test_a_release_carries_file_lists_and_pieces_from_0_2_20_on(self):
+        self.publish_draft_predecessors()
+        self.release("0.2.20", ["old", "new"])
+        release = self.leave_draft("0.2.20", self.desktop_bundle("0.2.20"))
+        names = [f"cagents-0.2.20-{target}.{kind}" for target in (TARGET, "aarch64-apple-darwin")
+                 for kind in ("files.json", "pieces")]
+        digest = hashlib.sha256((release / "release-metadata.json").read_bytes()).hexdigest()
+        result = self.promote("0.2.20", digest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in names:
+            self.assertEqual((self.directory / "github/releases/v0.2.20/assets" / name).read_bytes(),
+                             (release / name).read_bytes())
+
+        bridge = str(self.bridges(release_metadata=self.bundle("0.2.4", ["old"])))
+        for name in names:
+            incomplete = self.desktop_bundle("0.2.20")
+            (incomplete / name).unlink()
+            self.assertRefused(self.verify("0.2.20", incomplete, "--bridge", bridge), "expected assets")
+        earlier = self.desktop_bundle()
+        shutil.copyfile(release / names[0], earlier / f"cagents-0.2.5-{TARGET}.files.json")
+        self.restamp(earlier, ["new"], images=("Cagents-0.2.5-arm64.dmg", "Cagents-arm64.dmg"))
+        self.assertRefused(self.verify("0.2.5", earlier, "--bridge", bridge), "expected assets")
+
+    def test_pieces_that_do_not_give_the_archives_files_are_not_uploaded(self):
+        self.publish_draft_predecessors()
+        self.release("0.2.20", ["old", "new"])
+        release = self.desktop_bundle("0.2.20")
+        # The metadata is signed for them all the same.
+        listed = release / "cagents-0.2.20-aarch64-apple-darwin.files.json"
+        listed.write_text(listed.read_text().replace('"mode":493', '"mode":420', 1))
+        self.restamp(release, ["new"], images=("Cagents-0.2.20-arm64.dmg", "Cagents-arm64.dmg"))
+        self.assertRefused(self.publish("0.2.20", release, "--draft"),
+                           "the file lists and pieces do not match the archives")
+        self.assertFalse((self.directory / "github/releases/v0.2.20").exists())
 
     def test_macos_terminal_notes_stop_when_the_download_directory_exists(self):
         self.drafted()
