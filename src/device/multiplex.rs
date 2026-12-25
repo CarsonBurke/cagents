@@ -338,6 +338,8 @@ struct Relay {
     /// The other side ended: the socket's write side closes once `inbound`
     /// is written.
     peer_done: bool,
+    /// Nothing more is written to the socket: the other side ended, or the
+    /// socket's own end was closed.
     write_done: bool,
 }
 
@@ -430,6 +432,11 @@ impl Relay {
                     self.credit -= count;
                     outbound.push(Kind::Data, stream, &buffer[..count]);
                 }
+                // Closed with something unread. What it wrote came first.
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                    self.read_done = true;
+                    outbound.push(Kind::Eof, stream, &[]);
+                }
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -445,7 +452,17 @@ impl Relay {
             outbound.push(Kind::Close, stream, &[0]);
             return Ok(true);
         }
-        Ok(self.read_done && self.write_done)
+        Ok(self.over(stream, outbound))
+    }
+
+    /// Whether the stream is over. The other side hears of it if it could
+    /// still take it for open.
+    fn over(&self, stream: u32, outbound: &mut Outbound) -> bool {
+        let over = self.read_done && self.write_done;
+        if over && !self.peer_done {
+            outbound.push(Kind::Close, stream, &[0]);
+        }
+        over
     }
 
     fn write_ready(&mut self, stream: u32, outbound: &mut Outbound) -> io::Result<()> {
@@ -459,6 +476,21 @@ impl Relay {
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                // Its end was closed, so nobody takes this any more. What was
+                // written there before is still read, and only then is the
+                // stream over: a service that is replaced says so last. What
+                // is dropped counts as taken, or the other side could wait
+                // for room before it takes the rest.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    self.consumed += self.inbound.len();
+                    self.inbound.clear();
+                    self.write_done = true;
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -518,7 +550,7 @@ impl Relay {
             }
             _ => return Err(protocol("an unexpected stream frame")),
         }
-        Ok(self.read_done && self.write_done)
+        Ok(self.over(stream, outbound))
     }
 }
 
