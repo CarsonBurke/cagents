@@ -757,6 +757,10 @@ impl<Message> RetainRowFocus<'_, Message> {
         };
         self.walk(tree, layout, renderer, Some(target));
         let state = tree.state.downcast_mut::<State>();
+        // Returned to the control it was on, it is where the reader left it.
+        if row.is_none() || state.held.map(|held| held.at) != row {
+            super::KEYBOARD_HANDED_ON.set(row.is_some());
+        }
         state.rows = rows;
         state.held = row.map(|at| Held {
             at,
@@ -764,7 +768,6 @@ impl<Message> RetainRowFocus<'_, Message> {
             shown: true,
         });
         state.reveal |= row.is_some();
-        super::KEYBOARD_HANDED_ON.set(row.is_some());
         true
     }
 
