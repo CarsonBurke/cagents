@@ -1801,6 +1801,16 @@ fn dispatch_accepted_with_options(
         .claim_agent_dispatch(&accepted, now());
     if !claimed.inspect_err(|_| account_selection::release_run(host, accepted.run.id, false))? {
         account_selection::release_run(host, accepted.run.id, false);
+        let ended = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_run(accepted.run.id)?
+            .state
+            .is_terminal();
+        if ended {
+            // Its scheduler has yet to let go of its agent.
+            announce(host, &registry);
+        }
         return Ok(());
     }
     if matches!(accepted.agent.origin, Origin::Automation { .. }) {

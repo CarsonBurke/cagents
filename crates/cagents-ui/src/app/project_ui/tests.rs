@@ -1794,11 +1794,15 @@ fn a_pane_out_of_view_takes_only_a_keyboard_that_is_free() {
         let (mut app, _root, target) = removal_lsp_app();
         let directories: [&Path; 8] = [&target.repository; 8];
         let (channel, _) = channel_of_chats(&mut app, target.project, &directories);
-        let far = app.workspace.order().last().unwrap();
+        let far = app.workspace.order().next().unwrap();
+        let last = app.workspace.order().last().unwrap();
+        drop(app.focus_workspace_card(last));
+        let scrolled = app.workspace.camera().target();
+        assert!(scrolled > 0.0);
         let durable = Arc::make_mut(&mut app.durable);
         durable.active_channel = None;
         durable.channels[0].focused = Some(far);
-        app.channel_offsets.insert(channel, 0.0);
+        app.channel_offsets.insert(channel, scrolled);
         let shown = app.unasked(|app| app.select_channel(channel));
         assert_eq!(app.workspace.focused(), Some(far));
         let in_view = |app: &Cagents| {

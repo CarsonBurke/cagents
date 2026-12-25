@@ -65,7 +65,8 @@ pub use inspect::OpenFile;
 /// # Errors
 ///
 /// Returns the underlying error when either cannot be read, `NotFound` when
-/// the process has gone.
+/// the process has gone, and on Darwin `InvalidData` when it wrote over its
+/// arguments, so that they no longer say how it was started.
 #[cfg(feature = "host")]
 pub fn program_of(pid: u32) -> io::Result<(PathBuf, Vec<u8>)> {
     #[cfg(target_os = "linux")]
@@ -78,7 +79,14 @@ pub fn program_of(pid: u32) -> io::Result<(PathBuf, Vec<u8>)> {
     #[cfg(target_os = "macos")]
     {
         let process = crate::pinned_process::PinnedProcess::open(pid)?;
-        Ok((process.executable()?, process.command_line()?))
+        let read = process.arguments()?;
+        if read.rewritten {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the process wrote over its arguments",
+            ));
+        }
+        Ok((process.executable()?, read.command_line()))
     }
 }
 
@@ -90,6 +98,9 @@ pub struct AccountProgram {
     pub start: u64,
     pub executable: io::Result<PathBuf>,
     pub arguments: Vec<u8>,
+    /// Whether the process wrote over its arguments, so that `arguments` can
+    /// exclude nothing.
+    pub rewritten: bool,
 }
 
 /// Observe a census candidate, reading arguments if the executable could
@@ -130,15 +141,17 @@ pub fn inspect_account_program(
     {
         return Ok(None);
     }
-    let arguments = pinned.command_line();
+    let arguments = pinned.arguments();
     if pinned.exited()? {
         return Ok(None);
     }
+    let arguments = arguments?;
     Ok(Some(AccountProgram {
         pid: number,
         start: pinned.started_ticks(),
         executable,
-        arguments: arguments?,
+        arguments: arguments.command_line(),
+        rewritten: arguments.rewritten,
     }))
 }
 
@@ -343,6 +356,7 @@ pub struct CommandSpec {
     pub removed_environment: Vec<OsString>,
     pub stdin: Option<Vec<u8>>,
     pub timeout: Option<Duration>,
+    termination_grace: Duration,
     pub stdout_limit: usize,
     pub stderr_limit: usize,
     keeps_output_ends: bool,
@@ -364,6 +378,7 @@ impl CommandSpec {
             removed_environment: Vec::new(),
             stdin: None,
             timeout: Some(DEFAULT_COMMAND_TIMEOUT),
+            termination_grace: TERMINATION_GRACE,
             stdout_limit: DEFAULT_STDOUT_LIMIT,
             stderr_limit: DEFAULT_STDERR_LIMIT,
             keeps_output_ends: false,
@@ -430,6 +445,14 @@ impl CommandSpec {
     /// cancel, such as a commit whose hooks run a test suite.
     pub fn without_timeout(mut self) -> Self {
         self.timeout = None;
+        self
+    }
+
+    /// How long the command may take to clean up once it is told to stop,
+    /// before it is killed. For one that takes back what it made, such as a
+    /// checkout.
+    pub fn termination_grace(mut self, grace: Duration) -> Self {
+        self.termination_grace = grace;
         self
     }
 
@@ -2064,6 +2087,40 @@ sys.exit(7)
             elapsed < Duration::from_secs(2),
             "cancellation took {elapsed:?}; the wait did not wake on it"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_given_the_time_cleans_up_before_it_is_killed() {
+        let directory = tempfile::tempdir().unwrap();
+        let ready = directory.path().join("started");
+        let cleaned = directory.path().join("cleaned");
+        let command = CommandSpec::new("/bin/sh")
+            .args([
+                OsString::from("-c"),
+                OsString::from(
+                    "trap 'sleep 0.5; printf done > \"$CLEANED\"; exit 1' TERM; \
+                     printf ready > \"$READY\"; while :; do sleep 1; done",
+                ),
+            ])
+            .env("READY", ready.as_os_str())
+            .env("CLEANED", cleaned.as_os_str())
+            .without_timeout()
+            .termination_grace(Duration::from_secs(30));
+
+        let cancellation = CancellationToken::new();
+        let canceller = cancellation.clone();
+        let waiter = thread::spawn(move || {
+            crate::test_timing::eventually("the fixture starting", || ready.exists());
+            canceller.cancel();
+        });
+        let failure = SystemProcessExecutor
+            .execute(&command, &cancellation)
+            .unwrap_err();
+        waiter.join().unwrap();
+
+        assert_eq!(failure.kind, ProcessFailureKind::Cancelled);
+        assert!(cleaned.exists(), "it was killed while it cleaned up");
     }
 
     #[test]

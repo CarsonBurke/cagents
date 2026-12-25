@@ -238,7 +238,7 @@ impl GitFileLock {
         name.push(".lock");
         let (file, temporary) =
             fs_safety::create_temporary_in(&parent, 0o600).map_err(|error| error.to_string())?;
-        if let Err(error) = fs_safety::rename_new_within(&parent, &temporary, &name) {
+        if let Err(error) = fs_safety::publish_new_between(&parent, &temporary, &parent, &name) {
             let mut reason = format!(
                 "cannot acquire {}: {error}",
                 parent.path().join(&name).display()

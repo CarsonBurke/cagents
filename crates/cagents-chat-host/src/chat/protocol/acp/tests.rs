@@ -905,7 +905,9 @@ fn an_agent_with_only_the_older_states_is_driven_by_their_own_methods() {
         .unwrap();
     let request = only_write(&step).clone();
     assert_eq!(request["method"], "session/set_mode");
+    assert!(acp.mode_pending());
     let step = acp.receive(reply(&request, Value::Null)).unwrap();
+    assert!(!acp.mode_pending());
     assert!(step.events.iter().any(|event| matches!(event,
         Event::PermissionMode(Some(mode)) if mode == "auto")));
     assert!(
