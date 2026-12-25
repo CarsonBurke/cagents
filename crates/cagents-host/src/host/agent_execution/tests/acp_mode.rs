@@ -1085,9 +1085,10 @@ fn a_crashed_acp_chat_resumes_in_place_without_repeating_its_message() {
         .err()
         .unwrap();
         assert_eq!(
-            refused.message,
-            crate::chat::failure::delivery::DETACHED_REQUEST
+            refused.code,
+            crate::terminal_ipc::ProtocolErrorCode::PermissionDenied
         );
+        assert_eq!(refused.message, "Client is not attached to this chat");
         assert_eq!(prompts_with(&state, "held in the other window"), 0);
         // A second window, or a reply that got lost, joins the same provider.
         resume().unwrap();
