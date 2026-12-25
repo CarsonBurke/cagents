@@ -3218,6 +3218,27 @@ fn a_tabs_description_repeats_nothing_its_name_says() {
     assert_eq!(description, "");
 }
 
+/// An `alert` while the page loads leaves it loading until it is answered.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shrunk_tab_marks_what_a_loading_page_asks_rather_than_its_loading() {
+    let (mut app, card) = super::super::tests::app_showing_a_page();
+    let Some(CardRuntime::Browser(browser)) = app.cards.get_mut(&card) else {
+        panic!("the pane has a browser");
+    };
+    browser.load_state = Some("interactive".into());
+    let mark = |app: &Cagents, compact| {
+        let status = app.tab_status(card, "Starting");
+        super::status_mark(status.as_ref(), app.tab_attention(card), compact)
+    };
+    assert_eq!(mark(&app, true), Some(super::TabMark::Spinner));
+    app.sidebar_state
+        .set_page_dialogs(std::collections::BTreeSet::from([card]));
+    assert_eq!(mark(&app, true), None);
+    // A wider one shows both.
+    assert_eq!(mark(&app, false), Some(super::TabMark::Spinner));
+}
+
 /// A chat's tab says that it is out of usage only where neither its
 /// channel's row in the sidebar nor the line above its composer does.
 #[test]
