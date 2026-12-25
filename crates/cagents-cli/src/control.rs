@@ -97,8 +97,8 @@ const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long `cagents ui` waits for a window that has closed, and so refuses
 /// activations, to finish exiting and release its lease. An exiting UI waits
 /// for its language servers (bounded at 5s) and its window's removal (2s),
-/// then flushes its session.
-const UI_PREDECESSOR_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// then flushes its session, which it tries for 15s when the disk is full.
+const UI_PREDECESSOR_EXIT_TIMEOUT: Duration = Duration::from_secs(25);
 const UI_PREDECESSOR_EXIT_POLL: Duration = Duration::from_millis(200);
 /// A project name or path for the daemon. Only a local daemon shares this
 /// shell's current directory and can use it to resolve an argument.

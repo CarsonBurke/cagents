@@ -809,6 +809,7 @@ impl Cagents {
 
     pub(super) fn request_window_close(&mut self, window: window::Id) -> Task<Message> {
         let _ = crate::operation_recovery::note_close_blocked_shared(&self.operation_recovery);
+        self.dialogs.close_save_error = None;
         if self.window_close_transient_blocker().is_some()
             || self.unsent_changes_at_close().is_some()
         {
@@ -836,6 +837,7 @@ impl Cagents {
         self.dialogs.automation_close_generation =
             self.dialogs.automation_close_generation.wrapping_add(1);
         self.dialogs.transient_work_close = Some(self.core.main_window_id()?);
+        self.dialogs.close_save_error = None;
         self.dialogs.update_losing_changes = Some(update);
         Some(dialog_ui::Question::CloseWithUnsavedWork.focus(
             widget::Id::new(TRANSIENT_CLOSE_CANCEL),
@@ -879,19 +881,22 @@ impl Cagents {
             if *workspace == empty {
                 return self.close_application(None);
             }
-            self.report_window_close_save_error("cagents can't reach its saved data.".into());
-            return Task::none();
+            return self.report_window_close_save_error(
+                window,
+                "cagents can't reach its saved data.".into(),
+            );
         }
         let snapshot = self.persist_workspace();
         let (Some(snapshot), Some(writer)) = (snapshot, self.session.as_ref()) else {
-            self.report_window_close_save_error("cagents can't reach its saved data.".into());
-            return Task::none();
+            return self.report_window_close_save_error(
+                window,
+                "cagents can't reach its saved data.".into(),
+            );
         };
         let flush = match writer.request_flush() {
             Ok(flush) => flush,
             Err(error) => {
-                self.report_window_close_save_error(error);
-                return Task::none();
+                return self.report_window_close_save_error(window, error);
             }
         };
         let attempt = self.window_exit.next_window_close_attempt();
@@ -906,7 +911,14 @@ impl Cagents {
             let result = tokio::task::spawn_blocking(move || {
                 flush
                     .recv_timeout(Duration::from_secs(20))
-                    .map_err(|error| format!("Saving didn't finish: {error}"))?
+                    .map_err(|error| match error {
+                        std::sync::mpsc::RecvTimeoutError::Timeout => {
+                            "The disk didn't answer in time.".to_owned()
+                        }
+                        std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                            "Saving stopped before it finished.".to_owned()
+                        }
+                    })?
             })
             .await
             .unwrap_or_else(|error| Err(format!("Saving didn't finish: {error}")));
@@ -914,7 +926,12 @@ impl Cagents {
         })
     }
 
-    pub(super) fn report_window_close_save_error(&mut self, error: String) {
+    /// Asks whether to close `window`, which couldn't be saved, all the same.
+    fn report_window_close_save_error(
+        &mut self,
+        window: window::Id,
+        error: String,
+    ) -> Task<Message> {
         let next = if self.session.is_some() {
             "Your work is still open. Close the window again to retry."
         } else {
@@ -928,15 +945,25 @@ impl Cagents {
             .with_details(format!("{error} {next}"))
             .with_key(NoticeKey::WindowCloseSave),
         );
-        self.open_chrome_popup_by_itself(chrome_ui::Popup::Notices);
+        self.dialogs.transient_work_close = Some(window);
+        self.dialogs.update_losing_changes = None;
+        self.dialogs.close_save_error = Some(error);
+        dialog_ui::Question::CloseWithUnsavedWork.focus(
+            widget::Id::new(TRANSIENT_CLOSE_CANCEL),
+            widget::Id::new(TRANSIENT_CLOSE_DISCARD),
+        )
     }
 
-    pub(super) fn window_close_saved(&mut self, attempt: u64, result: Result<(), String>) {
+    pub(super) fn window_close_saved(
+        &mut self,
+        attempt: u64,
+        result: Result<(), String>,
+    ) -> Task<Message> {
         let Some(save) = self.window_exit.window_close_save.as_mut() else {
-            return;
+            return Task::none();
         };
         if self.window_exit.window_close_attempt != attempt {
-            return;
+            return Task::none();
         }
         if self.core.main_window_id() != Some(save.window)
             || !self
@@ -946,13 +973,17 @@ impl Cagents {
             || self.durable.id != save.snapshot.id
         {
             self.window_exit.window_close_save = None;
-            return;
+            return Task::none();
         }
         match result {
-            Ok(()) => save.ready = true,
+            Ok(()) => {
+                save.ready = true;
+                Task::none()
+            }
             Err(error) => {
+                let window = save.window;
                 self.window_exit.window_close_save = None;
-                self.report_window_close_save_error(error);
+                self.report_window_close_save_error(window, error)
             }
         }
     }
