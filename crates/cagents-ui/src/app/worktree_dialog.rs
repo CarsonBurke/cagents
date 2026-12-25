@@ -544,6 +544,17 @@ impl WorktreeDialog {
         })
     }
 
+    /// [`Self::outcome`] as the form says it: not beside an error about the
+    /// branch, which says why nothing is created for it. Another name clears
+    /// that error.
+    fn shown_outcome(&self) -> Option<WorktreeOutcome> {
+        let refused = self
+            .error
+            .as_ref()
+            .is_some_and(|error| error.field == Some(WorktreeField::Branch));
+        if refused { None } else { self.outcome() }
+    }
+
     /// Says that `branch`, which was to be checked out, isn't there, so that
     /// no other commit is taken for it unasked. The branches are read again,
     /// and the next request makes a new one from the base in the form.
@@ -1430,7 +1441,7 @@ impl Cagents {
                 )),
             ));
         }
-        if let Some(outcome) = dialog.outcome() {
+        if let Some(outcome) = dialog.shown_outcome() {
             rows.push(outcome_row(
                 &outcome,
                 &dialog.compared,
@@ -3041,6 +3052,14 @@ mod tests {
             result: Err(refusal),
         });
         assert!(dialog(&app).error.is_some());
+        // The error says that the branch isn't checked out here, so no line
+        // says that it will be.
+        let mut form = dialog(&app).clone();
+        form.existing = Some("topic".into());
+        assert!(form.outcome().is_some());
+        assert_eq!(form.shown_outcome(), None);
+        form.error = Some(WorktreeInputError::at(WorktreeField::Base, "Not a base."));
+        assert_eq!(form.shown_outcome(), form.outcome());
         // It is about the branch, so another name takes the offer away.
         let mut renamed = dialog(&app).clone();
         renamed.edit(WorktreeField::Branch, "topic-2".into());
