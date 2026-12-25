@@ -15018,6 +15018,18 @@ fn a_pending_message_behind_an_update_stopped_turn_arrives_once_from_the_next_se
     assert!(steered(root).is_empty());
     assert_eq!(prompts(root), 1);
 
+    // Local-transport Claude fixtures run without the retained actor broker
+    // that saves the provider's confirmed conversation ID in production; save
+    // it on the agent and write Claude's history file before shutdown, as
+    // `resume::run_and_stop` does.
+    let (named, _) = confirmed_conversation(&host, &path, &first);
+    let saved = HostedSession::Chat(resume::session_of(&host, agent));
+    store
+        .lock()
+        .unwrap()
+        .bind_agent(agent, Some(&saved), HostedSession::Chat(named))
+        .unwrap();
+
     super::super::finish_chat_shutdown(&host).unwrap();
     drop(store);
     drop(host);
