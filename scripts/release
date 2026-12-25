@@ -182,6 +182,7 @@ done
 if [[ $COMMAND == cut && $ACTIONS == false ]] || [[ $COMMAND == build || $COMMAND == prepare-macos ]]; then
     # ssh hands the host's login shell the command line, which may not be POSIX.
     [[ -z $MACOS_HOST || $MACOS_HOST =~ ^[A-Za-z0-9][-A-Za-z0-9_.@]*$ ]] || fail "unsafe --macos-host: $MACOS_HOST"
+    [[ $COMMAND == prepare-macos ]] || command -v zstd >/dev/null 2>&1 || fail 'required command not found: zstd'
 else
     if [[ -n $MACOS_HOST && $COMMAND == cut ]]; then
         printf 'release: GitHub Actions builds macOS on its runner (CAGENTS_RELEASE_MACOS_HOST is not used).\n' >&2
@@ -254,8 +255,23 @@ add_android() {
         --version "$VERSION" --source-commit "$2"
 }
 
+# Add to DIRECTORY, which holds every other asset, what installed builds
+# update from: the list of each archive's files and their compressed pieces,
+# which every release has from 0.2.20 on.
+add_file_lists() {
+    local directory=$1 archive
+    local -a archives=() source=(--source-commit "$2" --protocol "$3")
+    [[ $(printf '%s\n%s\n' "$VERSION" 0.2.20 | sort -V | head -n1) == 0.2.20 ]] || return 0
+    for archive in "$directory/cagents-$VERSION-"{x86_64-unknown-linux-gnu,aarch64-apple-darwin}.tar.gz; do
+        [[ ! -f $archive ]] || archives+=("$archive")
+    done
+    printf 'Compressing the files of %s for updates, which takes minutes.\n' "$VERSION"
+    "$ROOT_DIR/scripts/release-files" make "${source[@]}" --output "$directory" "${archives[@]}"
+    "$ROOT_DIR/scripts/release-files" check "${source[@]}" --files "$directory" "${archives[@]}"
+}
+
 build() {
-    local commit relative remote_output bundle
+    local commit relative remote_output bundle protocol
     commit=$(repository_git rev-parse --verify "refs/tags/$TAG^{commit}") \
         || fail "tag $TAG does not exist here; create it on the merged version bump first"
     lock_release_bundle
@@ -340,15 +356,13 @@ EOF
     scp -q -r -- "$BUILD_HOST:$remote_output" "$bundle.partial"
     "$ROOT_DIR/scripts/release-metadata" check --dir "$bundle.partial" --version "$VERSION" \
         --source-commit "$commit" >/dev/null || fail 'the copied bundle does not match its metadata'
-    if [[ -n $MACOS_HOST || -n $ANDROID_ASSETS ]]; then
-        local protocol
-        protocol=$(jq -r .protocol "$bundle.partial/release-metadata.json")
-        if [[ -n $MACOS_HOST ]]; then add_macos "$bundle.partial" "$commit"; fi
-        add_android "$bundle.partial" "$commit"
-        rm -- "$bundle.partial/release-metadata.json"
-        "$ROOT_DIR/scripts/release-metadata" write --dir "$bundle.partial" --version "$VERSION" \
-            --source-commit "$commit" --protocol "$protocol" --notes "$NOTES" >/dev/null
-    fi
+    protocol=$(jq -r .protocol "$bundle.partial/release-metadata.json")
+    add_macos "$bundle.partial" "$commit"
+    add_android "$bundle.partial" "$commit"
+    add_file_lists "$bundle.partial" "$commit" "$protocol"
+    rm -- "$bundle.partial/release-metadata.json"
+    "$ROOT_DIR/scripts/release-metadata" write --dir "$bundle.partial" --version "$VERSION" \
+        --source-commit "$commit" --protocol "$protocol" --notes "$NOTES" >/dev/null
     mv -- "$bundle.partial" "$bundle"
     # shellcheck disable=SC2029
     ssh "$BUILD_HOST" rm -rf -- "$remote_output" "/var/tmp/cagents-release/$VERSION-notes.md"
@@ -1001,6 +1015,7 @@ cut_release() {
     [[ $(wc -c < "$NOTES") -le 65536 ]] || fail 'release notes exceed 64 KiB; pass a shorter --notes FILE'
     add_macos "$bundle.partial" "$sha"
     add_android "$bundle.partial" "$sha"
+    add_file_lists "$bundle.partial" "$sha" "$protocol"
     rm -- "$bundle.partial/release-metadata.json"
     "$ROOT_DIR/scripts/release-metadata" write --dir "$bundle.partial" --version "$VERSION" \
         --source-commit "$sha" --protocol "$protocol" --notes "$NOTES" >/dev/null
@@ -1266,9 +1281,11 @@ fi
 report=$root/report.txt
 if [[ $source == draft ]]; then
     # What the updater fetches of the draft, as GitHub serves it: the
-    # archive, its installer and checksums, and every generation's metadata.
+    # archive, its installer and checksums, the file list and pieces, and
+    # every generation's metadata.
     gh release download "v$version" -R "$github" -D "$cache/$9" --clobber \
         -p "cagents-$version-x86_64-unknown-linux-gnu.tar.gz" -p SHA256SUMS -p install.sh \
+        -p "cagents-$version-x86_64-unknown-linux-gnu.files.json" -p "cagents-$version-x86_64-unknown-linux-gnu.pieces" \
         -p 'release-metadata*.json' -p 'release-metadata*.json.sig'
 fi
 exec 9>>"$cache/lock"
