@@ -11831,6 +11831,52 @@ fn a_mode_narrowed_outside_cagents_while_a_chat_waits_counts_when_it_goes_on() {
     );
 }
 
+/// An update notes until when the service knew the mode of each chat. One whose
+/// process had ended before can have gone on elsewhere in a narrower one since.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mode_narrowed_outside_cagents_before_an_update_counts_after_it() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_narrowed_outside_cagents_before_an_update_counts_after_it").is_some() {
+        return;
+    }
+    let (mut chat, session, _) = Limited::kept_in_workspace_write(CODEX_FULL_ACCESS_CONFIG);
+    let conversation = session.launch.session_id.clone().unwrap();
+    let home = chat.accounts.default.resolved_home().unwrap();
+    record_read_only(&home, &conversation, "2021-01-01T00:00:00.000Z");
+    let narrowed = 1_609_459_200_000;
+    for (boot, known_until, mode) in [
+        ("narrowed-since", Some(narrowed - 1), "readOnly"),
+        ("narrowed-before", Some(narrowed), "workspaceWrite"),
+        ("nobody-knows", None, "readOnly"),
+    ] {
+        chat.reboot_into(boot);
+        let modes = chat.host.services().owed_modes();
+        with_registry(&chat.host, |registry| {
+            registry.save_owed_modes(&Default::default())?;
+            modes.start_again(registry);
+            Ok(())
+        })
+        .unwrap();
+        let had = crate::update::EndedMode {
+            chat: session.id,
+            provider: Provider::Codex,
+            conversation: Some(conversation.clone()),
+            mode: "workspaceWrite".into(),
+            as_launched: false,
+            known_until,
+        };
+        owe_modes_had(&chat.host, &[had]).unwrap();
+        assert_eq!(modes.kept(&conversation).as_deref(), Some("workspaceWrite"));
+        let kept = Kept {
+            permission_mode: Some("workspaceWrite".into()),
+            ..Kept::default()
+        };
+        let narrower = narrowed_meanwhile(&chat.host, &session, &kept);
+        assert_eq!(narrower, mode == "readOnly", "{boot}");
+        assert_eq!(modes.kept(&conversation).as_deref(), Some(mode), "{boot}");
+    }
+}
+
 /// The record names a narrower mode dated later, which shows whether it was
 /// read.
 #[cfg(target_os = "linux")]
