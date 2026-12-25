@@ -14595,9 +14595,30 @@ fn window_close_protects_attachments_and_request_answers() {
                 .attachments
                 .push(malformed_image("/workspace/draft.png")),
             _ => {
+                Arc::make_mut(&mut runtime.snapshot).requests = vec![chat::Request {
+                    kind: chat::RequestKind::Question,
+                    id: "request".into(),
+                    title: "Questions".into(),
+                    description: String::new(),
+                    fields: vec![chat::Field {
+                        id: "question".into(),
+                        label: "Question".into(),
+                        description: String::new(),
+                        choices: Vec::new(),
+                        multiple: false,
+                        secret: false,
+                        initial: String::new(),
+                        choices_only: false,
+                    }],
+                    actions: Vec::new(),
+                    subject: None,
+                }];
                 runtime.answers.insert(
                     ("request".into(), "question".into()),
-                    vec!["partial answer".into()],
+                    FieldValue {
+                        chosen: Vec::new(),
+                        typed: "partial answer".into(),
+                    },
                 );
             }
         }
@@ -42413,7 +42434,7 @@ fn a_choices_only_answer_is_taken_back_by_choosing_it_again_and_never_preset_to_
         chat_runtime(app, card)
             .answers
             .get(&("deploy".to_owned(), field.to_owned()))
-            .cloned()
+            .map(|value| value.saved().0)
             .unwrap_or_default()
     };
     assert_eq!(answer(&app, "target"), ["staging"]);
@@ -42448,6 +42469,62 @@ fn a_choices_only_answer_is_taken_back_by_choosing_it_again_and_never_preset_to_
         ["staging"],
         "a field with a box to empty keeps its one choice"
     );
+}
+
+/// A form an agent filled in beforehand is nobody's work until it is changed:
+/// left as it came, it holds up neither the terminal nor an update.
+#[test]
+fn only_an_answer_the_person_gave_holds_up_leaving_a_chat() {
+    let (mut app, card, target) = live_app(Some("preset-form"));
+    let field = |id: &str, choices: &[&str], secret: bool, initial: &str| chat::Field {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+        choices: choices
+            .iter()
+            .map(|id| chat::Choice {
+                id: (*id).into(),
+                label: (*id).into(),
+                description: String::new(),
+            })
+            .collect(),
+        multiple: false,
+        secret,
+        initial: initial.into(),
+        choices_only: false,
+    };
+    let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+    snapshot.generation += 1;
+    snapshot.requests = vec![chat::Request {
+        kind: chat::RequestKind::Question,
+        id: "form".into(),
+        title: "Deploy".into(),
+        description: String::new(),
+        fields: vec![
+            field("target", &["staging", "production"], false, "staging"),
+            field("branch", &[], false, "main"),
+            field("token", &[], true, "preset"),
+        ],
+        actions: Vec::new(),
+        subject: None,
+    }];
+    show_chat_snapshot_for_test(&mut app, card, snapshot);
+    assert_eq!(chat_runtime(&app, card).transition_blocker(), None);
+    assert!(!app.shared_chat_has_local_work(card));
+
+    let blocked = |app: &mut Cagents, action: Action| {
+        drop(app.update(Message::ChatUi(action)));
+        chat_runtime(app, card).transition_blocker().is_some()
+    };
+    let choose =
+        |choice: &str| Action::Choice(target, "form".into(), "target".into(), choice.into());
+    let write =
+        |field: &str, text: &str| Action::Field(target, "form".into(), field.into(), text.into());
+    assert!(blocked(&mut app, choose("production")));
+    assert!(!blocked(&mut app, choose("staging")), "as it came");
+    assert!(blocked(&mut app, write("branch", "release")));
+    assert!(!blocked(&mut app, write("branch", "")), "cleared");
+    assert!(blocked(&mut app, write("token", "hunter2")));
 }
 
 /// A note for a refusal is written in a box opened for it and goes only with

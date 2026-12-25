@@ -4577,17 +4577,11 @@ impl Cagents {
                                 .find(|candidate| candidate.id == field)
                         })
                 {
-                    let values = runtime.answers.entry((request, field)).or_default();
-                    if schema.multiple {
-                        values.retain(|selected| {
-                            schema.choices.iter().any(|choice| &choice.id == selected)
-                        });
-                    } else {
-                        values.clear();
-                    }
-                    if !value.is_empty() {
-                        values.push(value);
-                    }
+                    runtime
+                        .answers
+                        .entry((request, field))
+                        .or_default()
+                        .write(schema, value);
                 }
             }
             Action::RequestRead(target, serial, drawn, theme) => {
@@ -4680,22 +4674,13 @@ impl Cagents {
                                 .iter()
                                 .find(|candidate| candidate.id == field)
                         })
-                    && schema.choices.iter().any(|choice| choice.id == value)
+                    && field_value::offers(schema, &value)
                 {
-                    let values = runtime.answers.entry((request, field)).or_default();
-                    if schema.multiple {
-                        if let Some(index) = values.iter().position(|selected| selected == &value) {
-                            values.remove(index);
-                        } else {
-                            values.push(value);
-                        }
-                    } else if schema.choices_only && values.as_slice() == [value.as_str()] {
-                        // With no box to empty, choosing the answer again is
-                        // how the reader takes it back.
-                        values.clear();
-                    } else {
-                        *values = vec![value];
-                    }
+                    runtime
+                        .answers
+                        .entry((request, field))
+                        .or_default()
+                        .choose(schema, value);
                 }
             }
             Action::Answer(submission) => {

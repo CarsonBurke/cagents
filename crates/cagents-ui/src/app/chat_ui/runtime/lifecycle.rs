@@ -755,11 +755,7 @@ impl Runtime {
             })
         {
             Some("Send or remove the attached images first.")
-        } else if self
-            .answers
-            .values()
-            .any(|answers| answers.iter().any(|answer| !answer.is_empty()))
-        {
+        } else if self.begun().any(|(.., value)| !value.is_empty()) {
             Some("Submit or clear the answer you started first.")
         } else {
             None

@@ -585,7 +585,7 @@ impl Runtime {
             for field in &request.fields {
                 self.answers
                     .entry((request.id.clone(), field.id.clone()))
-                    .or_insert_with(|| unsent_answers::initial(field));
+                    .or_insert_with(|| FieldValue::initial(field));
             }
         }
         self.request_cards
