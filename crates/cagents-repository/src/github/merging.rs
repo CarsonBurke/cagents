@@ -4,8 +4,9 @@
 //!
 //! What stands against it, such as a review that asks for changes, is for the
 //! person to weigh: they may merge anyway. What holds it back can't be passed
-//! over here. Only the daemon can merge, and only for the person, so the part
-//! that does is not in any other program.
+//! over here. Only the daemon can merge, for the person or for an agent with
+//! Full approvals by the same rules, so the part that does is not in any other
+//! program.
 
 use super::*;
 use crate::work::{CheckState, Read};

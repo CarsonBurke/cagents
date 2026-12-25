@@ -1283,7 +1283,7 @@ impl Handle {
     }
 
     /// Asks GitHub about merging a pull request, or merges it. Only a request
-    /// admitted as the person's reaches this.
+    /// of the person, or of an agent with Full approvals, reaches this.
     pub(super) fn merging(
         &self,
         request: crate::github::merging::Request,
@@ -1305,8 +1305,8 @@ impl Handle {
         reply
     }
 
-    /// The person merged `key` here, so what shows it says so without waiting
-    /// for its next turn to be asked about.
+    /// `key` was merged here, so what shows it says so without waiting for its
+    /// next turn to be asked about.
     fn pull_request_merged(
         &self,
         key: &crate::github::PullRequestKey,

@@ -240,7 +240,17 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
             },
         },
     };
-    for request in [&retitle, &rename, &resize, &close, &interrupt] {
+    // It removes a worktree, by the plan the person would confirm.
+    let remove = ClientRequest::Work(crate::work::Request::Remove(Box::new(
+        crate::work::Removal {
+            scope: crate::work::Scope::All,
+            item: "fix/login".into(),
+            token: "token".into(),
+            keep: crate::work::Keep::Snapshot,
+            delete_branch: false,
+        },
+    )));
+    for request in [&retitle, &rename, &resize, &close, &interrupt, &remove] {
         admit(FULL, request).unwrap();
         admit(USER, request).unwrap();
         let message = refusal(admit(LIMITED, request));
@@ -344,8 +354,6 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
     for guardrail in [
         super::terminals::Guardrail::Permissions,
         super::terminals::Guardrail::Attention,
-        super::terminals::Guardrail::Merging,
-        super::terminals::Guardrail::WorktreeSetup,
     ] {
         for client in [FULL, LIMITED] {
             consent(refusal(super::terminals::admit_person_only(
@@ -353,6 +361,52 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
             )));
         }
         super::terminals::admit_person_only(&host, USER, guardrail).unwrap();
+    }
+    // It may merge a pull request, ask about that, bring a removed worktree
+    // back and approve a project's setup commands, as the person may.
+    for client in [FULL, USER] {
+        super::terminals::admit_person_or_full(&host, client).unwrap();
+    }
+    let message = refusal(super::terminals::admit_person_or_full(&host, LIMITED));
+    assert!(
+        message.contains("because its approvals are limited"),
+        "{message}"
+    );
+    // It says what the person can do about it.
+    assert!(
+        message.contains("ask the person to do this, or to give this agent Full approvals"),
+        "{message}"
+    );
+    // The log names each such act once, when it is over, with what came of it:
+    // not the check before it, nor what the person does.
+    let log = root.join("acts.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Arc::new(std::fs::File::create(&log).unwrap()))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        use super::terminals::{Act, Outcome};
+        admit(FULL, &ClientRequest::ChatCapacityInspect).unwrap();
+        admit(FULL, &remove).unwrap();
+        super::terminals::admit_person_or_full(&host, FULL).unwrap();
+        for outcome in [Outcome::Done, Outcome::Refused, Outcome::Unknown] {
+            for client in [FULL, USER] {
+                Act::begin(&host, client, "merge_pull_request", "o/r#7".into()).end(outcome);
+            }
+        }
+    });
+    let log = std::fs::read_to_string(log).unwrap();
+    let lines = log.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 3, "{log}");
+    for (line, outcome) in lines.iter().zip(["done", "refused", "unknown"]) {
+        for part in [
+            "agent_lineage=",
+            "request=\"merge_pull_request\"",
+            "subject=\"o/r#7\"",
+            &format!("outcome=\"{outcome}\""),
+        ] {
+            assert!(line.contains(part), "{line}");
+        }
     }
     // Reading the person's notifications is open to it; acknowledging one,
     // which hides it from them, is not.

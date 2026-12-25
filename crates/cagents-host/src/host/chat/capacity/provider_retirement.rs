@@ -1650,7 +1650,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             let key = uuid::Uuid::new_v4();
             let message = MessageId::from_uuid(key);
             assert_eq!(
-                agent_execution::candidates::deliver_author(&host, &author, key, text.into())
+                agent_execution::candidates::deliver_author(&host, &author, None, key, text.into())
                     .unwrap(),
                 FeedbackDelivery::Sent { message },
             );

@@ -452,6 +452,7 @@ mod tests {
             mode: Mode::Soft,
             state: At::Queued,
             queued_at_unix_ms: 1,
+            queued_by: None,
             finished_at_unix_ms: None,
             automation: None,
             firing: None,
