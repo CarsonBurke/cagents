@@ -19,7 +19,10 @@ LABEL=dev.cagents.Cagents.Daemon
 MARKER_TEXT='cagents install root'
 PROGRAMS='cagents cagentsd cagents-ui cagents-dictate'
 APP_LAUNCHER=Contents/MacOS/Cagents
-LOGIN_COMMAND='CDPATH= cd -P "$1/current/bin" && exec "$PWD/cagents" daemon start'
+EARLIER_LOGIN_COMMAND='CDPATH= cd -P "$1/current/bin" && exec "$PWD/cagents" daemon start'
+# `start` falls back to the version before one that cannot run here. The
+# background service writes it, so a new installation has none yet.
+LOGIN_COMMAND='[ -x "$1/start" ] && exec "$1/start" cagents daemon start; '$EARLIER_LOGIN_COMMAND
 LOGIN_NAME=cagents-login
 
 usage() {
@@ -262,8 +265,11 @@ owned_agent() {
     case $program in
         "$PREFIX/versions/"*) return 0 ;;
         /bin/sh)
+            case $("$PLIST_BUDDY" -c 'Print :ProgramArguments:2' "$AGENT_PLIST") in
+                "$LOGIN_COMMAND"|"$EARLIER_LOGIN_COMMAND") ;;
+                *) return 1 ;;
+            esac
             [ "$("$PLIST_BUDDY" -c 'Print :ProgramArguments:1' "$AGENT_PLIST")" = -c ] \
-                && [ "$("$PLIST_BUDDY" -c 'Print :ProgramArguments:2' "$AGENT_PLIST")" = "$LOGIN_COMMAND" ] \
                 && [ "$("$PLIST_BUDDY" -c 'Print :ProgramArguments:3' "$AGENT_PLIST")" = "$LOGIN_NAME" ] \
                 && [ "$("$PLIST_BUDDY" -c 'Print :ProgramArguments:4' "$AGENT_PLIST")" = "$PREFIX" ]
             ;;
