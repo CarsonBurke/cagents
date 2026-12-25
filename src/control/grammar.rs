@@ -1811,7 +1811,6 @@ mod tests {
             } if description.description.as_deref() == Some("- item")
         ));
     }
-
     #[test]
     fn agent_spawn_help_describes_directory_and_channel_defaults() {
         let error = Cli::parse_arguments(["cagents", "agent", "spawn", "--help"]).unwrap_err();
@@ -1827,6 +1826,51 @@ mod tests {
             "Without --directory, a channel bound to a worktree starts there unless --project names another project; without --project either, an unbound channel starts in its project's main checkout from outside any open project",
         ] {
             assert!(help.contains(expected), "missing {expected:?} in: {help}");
+        }
+    }
+
+    #[test]
+    fn work_rm_landed_accepts_fetch_and_still_rejects_single_item_flags() {
+        let parse = |arguments: &[&str]| {
+            Cli::parse_arguments(std::iter::once("cagents").chain(arguments.iter().copied()))
+        };
+        let parsed = parse(&["work", "rm", "--landed", "--fetch", "--dry-run"])
+            .expect("--landed --fetch --dry-run parses");
+        assert!(matches!(
+            parsed.command,
+            TopCommand::Work {
+                command: Some(WorkCommand::Rm(work::RemoveArgs {
+                    item: None,
+                    landed: true,
+                    fetch: true,
+                    dry_run: true,
+                    yes: false,
+                    ..
+                })),
+                ..
+            }
+        ));
+        let confirmed = parse(&["work", "rm", "--landed", "--fetch", "--yes"])
+            .expect("--landed --fetch --yes parses");
+        assert!(matches!(
+            confirmed.command,
+            TopCommand::Work {
+                command: Some(WorkCommand::Rm(work::RemoveArgs {
+                    item: None,
+                    landed: true,
+                    fetch: true,
+                    dry_run: false,
+                    yes: true,
+                    ..
+                })),
+                ..
+            }
+        ));
+        for refused in ["fix/login", "--snapshot", "--discard", "--token=abc"] {
+            assert!(
+                parse(&["work", "rm", "--landed", refused]).is_err(),
+                "--landed must still conflict with {refused}"
+            );
         }
     }
 }

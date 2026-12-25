@@ -18,6 +18,8 @@
 //!   doesn't.
 //! - A new kind of key comes with facets of its own too, by which an older
 //!   version tells that it doesn't know the value.
+//! - What is too large for a value is a [file](super::CarriedFiles) that the
+//!   value names.
 //! - A value that says `"unsent": true` holds something a person typed and
 //!   hasn't sent, and a closed window that has one is not cleaned up. One that
 //!   says `"draft": true` is kept as long as the draft of a closed chat is.
@@ -188,13 +190,7 @@ impl CarriedState {
         if !path.try_exists()? {
             return Ok(Self::default());
         }
-        let connection = Connection::open_with_flags(
-            crate::secure_file::sqlite_path(&path),
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        connection.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
+        let connection = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let mut state = Self::default();
         state.load(&connection, &[], None)?;
         Ok(state)
@@ -687,7 +683,7 @@ fn end((lock, changed): &(Mutex<Waiting>, Condvar)) {
     changed.notify_all();
 }
 
-fn check_schema(connection: &Connection) -> Result<u32> {
+pub(super) fn check_schema(connection: &Connection) -> Result<u32> {
     let found: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if found > SCHEMA {
         return Err(StoreError::UnsupportedSchema {
@@ -723,12 +719,10 @@ fn replace(path: &Path) -> Result<Connection> {
     open(path)
 }
 
-fn connect(path: &Path) -> Result<Connection> {
+pub(super) fn connect(path: &Path, access: OpenFlags) -> Result<Connection> {
     let connection = Connection::open_with_flags(
         crate::secure_file::sqlite_path(path),
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     connection.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
     Ok(connection)
@@ -739,7 +733,7 @@ fn connect(path: &Path) -> Result<Connection> {
 /// [`sync_changes`] does all that on a thread of its own.
 fn open(path: &Path) -> Result<Connection> {
     prepare_private_database(path)?;
-    let connection = connect(path)?;
+    let connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let found = check_schema(&connection)?;
     connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     connection.execute_batch(
@@ -915,6 +909,7 @@ fn write_changes(
             }
             // The new file has none of what was written before.
             Err(_) if emptied => {
+                waiting.written = 0;
                 waiting.all_again();
                 waiting.since = Some(now);
                 waiting.flushing = true;
@@ -994,7 +989,11 @@ fn sync(path: &Path) -> Result<()> {
     if log.metadata()?.len() > FOLD_LOG_AT {
         // Keeps nobody from writing meanwhile. The writer starts the log over
         // once all of it is in the database.
-        connect(path)?.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+        connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?.query_row(
+            "PRAGMA wal_checkpoint(PASSIVE)",
+            [],
+            |_| Ok(()),
+        )?;
     }
     Ok(())
 }
