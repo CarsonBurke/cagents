@@ -2568,11 +2568,40 @@ fn explicitly_opening_a_reused_automation_chat_detaches_it() {
     }
 }
 
+/// Saves the read-only attachment a window opened under a later daemon, while
+/// the agent still names the process that ran.
+fn save_reader(registry: &mut Registry, card: crate::model::CardId) {
+    use crate::{
+        model::{CardKind, HostSessionProof},
+        workspace_model::views::Change,
+    };
+    let view = registry.pane_view(card).unwrap().unwrap();
+    let before = view.panes.into_iter().find(|pane| pane.id == card).unwrap();
+    let mut pane = before.clone();
+    let CardKind::Chat(reader) = &mut pane.kind else {
+        unreachable!("the run pane holds a chat");
+    };
+    reader.proof = Some(HostSessionProof {
+        host_session_id: "restarted-daemon".into(),
+        boot_id: "new-boot".into(),
+        host_incarnation: "new-incarnation".into(),
+    });
+    reader.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
+    registry
+        .apply(&ModelEdit::ChangeView {
+            scope: view.scope,
+            expected_revision: view.revision,
+            operation: Uuid::new_v4(),
+            change: Change::Update { before, pane },
+        })
+        .unwrap();
+}
+
 #[test]
 fn reordering_takes_over_only_the_explicitly_opened_run_pane() {
     use crate::{
         agent_execution::HostedSession,
-        model::{CardId, CardKind, HostSessionProof, TerminalId},
+        model::{CardId, CardKind, TerminalId},
         workspace_model::views::{self, Change, Pane},
     };
 
@@ -2620,32 +2649,7 @@ fn reordering_takes_over_only_the_explicitly_opened_run_pane() {
             .unwrap();
 
         if saved_reader {
-            // An earlier window may have saved its read-only attachment
-            // under a new daemon proof while the agent still names the writer.
-            let view = registry.pane_view(run_pane).unwrap().unwrap();
-            let before = view
-                .panes
-                .into_iter()
-                .find(|pane| pane.id == run_pane)
-                .unwrap();
-            let mut pane = before.clone();
-            let CardKind::Chat(reader) = &mut pane.kind else {
-                unreachable!("the run pane holds a chat");
-            };
-            reader.proof = Some(HostSessionProof {
-                host_session_id: "restarted-daemon".into(),
-                boot_id: "new-boot".into(),
-                host_incarnation: "new-incarnation".into(),
-            });
-            reader.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
-            registry
-                .apply(&ModelEdit::ChangeView {
-                    scope: scope.clone(),
-                    expected_revision: view.revision,
-                    operation: Uuid::new_v4(),
-                    change: Change::Update { before, pane },
-                })
-                .unwrap();
+            save_reader(&mut registry, run_pane);
         }
 
         // The UI claims the actual dragged run before sending its layout.
@@ -2822,6 +2826,12 @@ fn taking_control_before_a_fresh_run_finishes_preserves_the_next_deadline() {
 
 #[test]
 fn moving_a_fresh_automation_chat_keeps_it_in_its_destination_across_firings() {
+    for saved_reader in [false, true] {
+        moves_across_firings(saved_reader);
+    }
+}
+
+fn moves_across_firings(saved_reader: bool) {
     use crate::{
         agent_execution::Origin,
         model::{CardId, ChannelId},
@@ -2851,6 +2861,9 @@ fn moving_a_fresh_automation_chat_keeps_it_in_its_destination_across_firings() {
             checkout: None,
         })
         .unwrap();
+    if saved_reader {
+        save_reader(&mut registry, card);
+    }
     let source = registry.pane_view(card).unwrap().unwrap();
     let applied = registry
         .apply(&ModelEdit::ChangeView {
