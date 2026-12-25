@@ -14,10 +14,6 @@ use std::{
     fs, io,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
     time::Duration,
 };
 
@@ -362,7 +358,25 @@ pub(crate) struct Applied {
 #[derive(Debug)]
 pub(crate) struct DeltaApplied {
     pub(crate) changed: bool,
+    pub(crate) channel_created: bool,
     pub(crate) receipt: crate::workspace_model::delta::EditReceipt,
+}
+
+/// Channel metadata inserted atomically inside a view-change transaction.
+#[derive(Debug, Clone)]
+pub(in crate::host) struct CreateChannelSpec {
+    pub(in crate::host) id: ChannelId,
+    pub(in crate::host) repository: PathBuf,
+    pub(in crate::host) title: String,
+    pub(in crate::host) title_source: ChannelTitleSource,
+    pub(in crate::host) checkout: Option<PathBuf>,
+}
+
+enum ChannelInsert {
+    Created,
+    AlreadyExists,
+    Deleted,
+    ProjectClosed,
 }
 
 /// A source change already admitted by the host. A client view edit alone
@@ -381,7 +395,6 @@ pub(crate) struct Registry {
     path: PathBuf,
     validated_schema_cookie: schema::CookieCache,
     reserved_terminal_ids: std::collections::VecDeque<crate::model::TerminalId>,
-    provisional_channels: HashMap<ChannelId, Weak<AtomicBool>>,
     /// The agent concurrency limit, shared by every connection opened from
     /// this one.
     concurrency: std::sync::Arc<crate::agent_execution::concurrency::Setting>,
@@ -666,7 +679,6 @@ impl Registry {
             reserved_terminal_ids: Default::default(),
             stopping: false,
             ended_providers: Default::default(),
-            provisional_channels: Default::default(),
             concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
                 crate::agent_execution::concurrency::DEFAULT_TOTAL,
             )),
@@ -796,8 +808,8 @@ impl Registry {
     /// This database's write turn, for a test that writes the host's own
     /// registry while holding the host or watches the turn.
     #[cfg(test)]
-    pub(in crate::host) fn write_turn(&self) -> Arc<super::lock::WriteTurn> {
-        Arc::clone(&self.write_turn)
+    pub(in crate::host) fn write_turn(&self) -> std::sync::Arc<super::lock::WriteTurn> {
+        std::sync::Arc::clone(&self.write_turn)
     }
 
     /// Takes this database's turn to write while holding the host mutex, or
@@ -1027,35 +1039,6 @@ impl Registry {
             .iter()
             .map(|id| parse_channel_id(id))
             .collect()
-    }
-
-    /// Called by the workspace writer immediately after it creates a move's
-    /// provisional channel. The move owns the watch until it returns.
-    pub(super) fn watch_provisional_channel(&mut self, id: ChannelId) -> Arc<AtomicBool> {
-        self.provisional_channels
-            .retain(|_, watch| watch.strong_count() > 0);
-        let edited = Arc::new(AtomicBool::new(false));
-        self.provisional_channels
-            .insert(id, Arc::downgrade(&edited));
-        edited
-    }
-
-    /// A provisional channel cannot be rolled back after a committed edit,
-    /// even if another edit restores the original row. Check under the same
-    /// workspace writer and SQL writer admission as retirement.
-    pub(super) fn guard_unchanged_channel(
-        db: &Connection,
-        expected: &ModelChannel,
-        edited: &AtomicBool,
-    ) -> Result<(), EditError> {
-        if edited.load(Ordering::Relaxed)
-            || channel_row(db, expected.id)?.as_ref() != Some(expected)
-        {
-            return Err(EditError::ChangeRefused(
-                "The channel metadata changed before retirement".into(),
-            ));
-        }
-        Ok(())
     }
 
     fn pane_view_in_snapshot(
@@ -1301,11 +1284,34 @@ impl Registry {
             &rusqlite::Connection,
         ) -> Result<(G, Option<ChatSourceEdit<'edit>>), EditError>,
     ) -> Result<DeltaApplied, EditError> {
+        self.apply_chat_source_delta_with_channel(
+            edit,
+            serving,
+            creator,
+            None,
+            fire_before_commit,
+            guard,
+        )
+    }
+
+    pub(super) fn apply_chat_source_delta_with_channel<'edit, G>(
+        &mut self,
+        edit: &ModelEdit,
+        serving: Option<&crate::model::HostSessionProof>,
+        creator: Option<crate::agent_execution::Lineage>,
+        create_channel: Option<&CreateChannelSpec>,
+        fire_before_commit: bool,
+        guard: impl FnOnce(
+            bool,
+            &rusqlite::Connection,
+        ) -> Result<(G, Option<ChatSourceEdit<'edit>>), EditError>,
+    ) -> Result<DeltaApplied, EditError> {
         self.commit_delta(
             edit,
             serving,
             None,
             creator,
+            create_channel,
             |seen, sql| guard(seen, sql).map(|(guard, source)| (guard, false, source)),
             true,
             fire_before_commit,
@@ -1327,6 +1333,7 @@ impl Registry {
             None,
             Some(observed),
             None,
+            None,
             |_, _| unless_withdrawn(withdrawn),
             true,
             fire_before_commit,
@@ -1347,6 +1354,7 @@ impl Registry {
     {
         self.commit_delta(
             edit,
+            None,
             None,
             None,
             None,
@@ -1374,6 +1382,7 @@ impl Registry {
         serving: Option<&crate::model::HostSessionProof>,
         observed_close: Option<crate::workspace_model::ProjectCloseObservation>,
         creator: Option<crate::agent_execution::Lineage>,
+        create_channel: Option<&CreateChannelSpec>,
         guard: impl FnOnce(
             bool,
             &rusqlite::Connection,
@@ -1384,6 +1393,18 @@ impl Registry {
     where
         E: From<String> + From<EditError>,
     {
+        debug_assert!(
+            create_channel.is_none()
+                || matches!(
+                    edit,
+                    ModelEdit::ChangeView {
+                        change: crate::workspace_model::views::Change::Transfer { .. }
+                            | crate::workspace_model::views::Change::Insert { .. },
+                        ..
+                    }
+                ),
+            "atomic channel creation only pairs with a pane transfer or insert"
+        );
         // The guard may lock the host inside the transaction.
         let _turn = self.take_write_turn();
         let transaction = self
@@ -1400,6 +1421,30 @@ impl Registry {
             _ => false,
         };
         let (resident_guard, provider_title_cleared, chat_source) = guard(seen, &transaction)?;
+        let mut created_channel = None;
+        if !seen && let Some(spec) = create_channel {
+            match insert_channel_row(&transaction, spec, creator)? {
+                ChannelInsert::Created => {
+                    // Do not seed an empty view here: let `views::apply_with_chat_source`
+                    // create the destination scope in this same transaction so
+                    // `effects.views` carries one clean `before: None, after: Some(rev)`.
+                    created_channel = Some(spec.id);
+                }
+                ChannelInsert::AlreadyExists => {}
+                ChannelInsert::Deleted => {
+                    return Err(EditError::ChangeRefused(
+                        "That channel was closed; run the move again".into(),
+                    )
+                    .into());
+                }
+                ChannelInsert::ProjectClosed => {
+                    return Err(EditError::ChangeRefused(
+                        "The destination project is no longer open".into(),
+                    )
+                    .into());
+                }
+            }
+        }
         let mut recorder = views::Recorder::default();
         let mut removed_channels = Vec::new();
         let changed = match edit {
@@ -1521,82 +1566,39 @@ impl Registry {
                 title_source,
                 checkout,
             } => {
-                let key = repository_key(repository)?;
-                let exists: bool = transaction
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM channels WHERE id = ?1 \
-                         UNION ALL SELECT 1 FROM deleted_channels WHERE id = ?1)",
-                        params![id.to_string()],
-                        |row| row.get(0),
-                    )
-                    .map_err(|error| error.to_string())?;
-                if exists {
-                    false
-                } else {
-                    let owned: bool = transaction
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM projects WHERE repository = ?1)",
-                            params![key],
-                            |row| row.get(0),
-                        )
-                        .map_err(|error| error.to_string())?;
-                    if !owned {
+                let spec = CreateChannelSpec {
+                    id: *id,
+                    repository: repository.clone(),
+                    title: title.clone(),
+                    title_source: *title_source,
+                    checkout: checkout.clone(),
+                };
+                match insert_channel_row(&transaction, &spec, creator)? {
+                    ChannelInsert::Created => {
+                        // A named channel survives an unattended empty view. Seed
+                        // it here so opening its first pane needs one fewer write.
+                        if title_source.is_given() && !title.is_empty() {
+                            views::apply_recorded(
+                                &transaction,
+                                &ModelEdit::SeedView {
+                                    scope: crate::workspace_model::views::Scope::Channel(*id),
+                                    panes: Vec::new(),
+                                    closed: Vec::new(),
+                                },
+                                &mut recorder,
+                                serving,
+                            )?;
+                        }
+                        true
+                    }
+                    ChannelInsert::AlreadyExists | ChannelInsert::Deleted => false,
+                    ChannelInsert::ProjectClosed => {
+                        let key = repository_key(repository)?;
                         return Err(format!(
-                            "no project owns `{key}`; open the project before creating a channel \
-                             in it"
-                        ).into());
-                    }
-                    let ordinal = take_ordinal(&transaction, "next_channel_ordinal")?;
-                    // An agent's name is kept apart, over a channel that
-                    // still awaits its conversation's name. `ModelChannel::created`
-                    // mirrors `agent_title` into `created.title` for display, so
-                    // keep SQLite's person/conversation `title` column empty when
-                    // the channel was created with an agent title; otherwise the
-                    // stored row looks manually named by the person and shadows
-                    // later agent renames.
-                    let created = ModelChannel::created(
-                        *id,
-                        repository.clone(),
-                        title.clone(),
-                        *title_source,
-                        None,
-                    );
-                    let stored_title = if created.title_source == ChannelTitleSource::Agent {
-                        ""
-                    } else {
-                        created.title.as_str()
-                    };
-                    transaction
-                        .execute(
-                            "INSERT INTO channels(id, repository, title, ordinal, title_source, checkout, agent_title, creator_lineage) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                            params![
-                                id.to_string(),
-                                key,
-                                stored_title,
-                                ordinal,
-                                stored_title_source(created.title_source),
-                                checkout.as_deref().map(checkout_key).transpose()?,
-                                created.agent_title,
-                                creator.map(|lineage| lineage.to_string()),
-                            ],
+                            "no project owns `{key}`; open the project before creating a channel in it"
                         )
-                        .map_err(|error| error.to_string())?;
-                    // A named channel survives an unattended empty view. Seed
-                    // it here so opening its first pane needs one fewer write.
-                    if title_source.is_given() && !title.is_empty() {
-                        views::apply_recorded(
-                            &transaction,
-                            &ModelEdit::SeedView {
-                                scope: crate::workspace_model::views::Scope::Channel(*id),
-                                panes: Vec::new(),
-                                closed: Vec::new(),
-                            },
-                            &mut recorder,
-                            serving,
-                        )?;
+                        .into());
                     }
-                    true
                 }
             }
             // An unknown id is a no-op rather than an error: a retitle that
@@ -1689,6 +1691,34 @@ impl Registry {
                     > 0
             }
         };
+        if let Some(channel_id) = created_channel {
+            let destination = crate::workspace_model::views::Scope::Channel(channel_id);
+            let landed = match edit {
+                ModelEdit::ChangeView {
+                    change: crate::workspace_model::views::Change::Transfer { id, .. },
+                    ..
+                } => views::owner(&transaction, *id)? == Some(destination),
+                ModelEdit::ChangeView {
+                    change: crate::workspace_model::views::Change::Insert { pane, .. },
+                    ..
+                } => views::owner(&transaction, pane.id)? == Some(destination),
+                _ => false,
+            };
+            if !landed {
+                let message = match edit {
+                    ModelEdit::ChangeView {
+                        change: crate::workspace_model::views::Change::Insert { .. },
+                        ..
+                    } => {
+                        "A window showed this session in a pane meanwhile; run the move again to move that pane"
+                    }
+                    _ => "The pane changed while it moved; run the move again",
+                };
+                return Err(EditError::ChangeRefused(message.into()).into());
+            }
+        }
+        let channel_created = created_channel.is_some()
+            || (changed && matches!(edit, ModelEdit::CreateChannel { .. }));
         if changed {
             transaction
                 .execute(
@@ -1704,6 +1734,9 @@ impl Registry {
             .map_err(|error| error.to_string())? as u64;
         let mut effects = recorder.finish(&transaction)?;
         public_effects(&transaction, edit, &mut effects)?;
+        if let Some(channel_id) = created_channel {
+            record_channel(&transaction, channel_id, &mut effects)?;
+        }
         effects.removed_channels.extend(removed_channels);
         // Opening a pane records its owner; closing one, or its channel or
         // project, forgets it through the foreign key.
@@ -1729,26 +1762,11 @@ impl Registry {
         );
         transaction.commit().map_err(|error| error.to_string())?;
         drop(resident_guard);
-        if changed && !self.provisional_channels.is_empty() {
-            for channel in effects
-                .channels
-                .iter()
-                .map(|channel| channel.id)
-                .chain(effects.removed_channels.iter().copied())
-            {
-                if let Some(edited) = self
-                    .provisional_channels
-                    .remove(&channel)
-                    .and_then(|watch| watch.upgrade())
-                {
-                    edited.store(true, Ordering::Relaxed);
-                }
-            }
-        }
         #[cfg(test)]
         pause(Pause::AfterCommit);
         Ok(DeltaApplied {
             changed,
+            channel_created,
             receipt: crate::workspace_model::delta::EditReceipt {
                 identity,
                 sequence,
@@ -1756,6 +1774,81 @@ impl Registry {
             },
         })
     }
+}
+
+fn insert_channel_row(
+    transaction: &rusqlite::Transaction<'_>,
+    spec: &CreateChannelSpec,
+    creator: Option<crate::agent_execution::Lineage>,
+) -> Result<ChannelInsert, EditError> {
+    let key = repository_key(&spec.repository)?;
+    let id = spec.id.to_string();
+    let live: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE id = ?1)",
+            [id.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if live {
+        return Ok(ChannelInsert::AlreadyExists);
+    }
+    let deleted: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM deleted_channels WHERE id = ?1)",
+            [id.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if deleted {
+        return Ok(ChannelInsert::Deleted);
+    }
+    let owned: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE repository = ?1)",
+            params![key],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !owned {
+        return Ok(ChannelInsert::ProjectClosed);
+    }
+    let ordinal = take_ordinal(transaction, "next_channel_ordinal")?;
+    // An agent's name is kept apart, over a channel that still awaits its
+    // conversation's name. `ModelChannel::created` mirrors `agent_title` into
+    // `created.title` for display, so keep SQLite's person/conversation
+    // `title` column empty when the channel was created with an agent title;
+    // otherwise the stored row looks manually named by the person and shadows
+    // later agent renames.
+    let created = ModelChannel::created(
+        spec.id,
+        spec.repository.clone(),
+        spec.title.clone(),
+        spec.title_source,
+        None,
+    );
+    let stored_title = if created.title_source == ChannelTitleSource::Agent {
+        ""
+    } else {
+        created.title.as_str()
+    };
+    transaction
+        .execute(
+            "INSERT INTO channels(id, repository, title, ordinal, title_source, checkout, agent_title, creator_lineage) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id.as_str(),
+                key,
+                stored_title,
+                ordinal,
+                stored_title_source(created.title_source),
+                spec.checkout.as_deref().map(checkout_key).transpose()?,
+                created.agent_title,
+                creator.map(|lineage| lineage.to_string()),
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(ChannelInsert::Created)
 }
 
 /// Removes a project, and every channel inside it through the foreign key's

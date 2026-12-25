@@ -163,8 +163,8 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::PeerAuthenticate { .. }
         | R::SignDeviceChallenge { .. } => Access::Open,
         R::ApplyWorkspaceEdit { edit } | R::EditWorkspaceModel { edit } => model_access(edit),
-        // A channel creation and a view change, both open as edits; when the
-        // move fails it retires its own channel as `RetireEmptyChannel` does.
+        // A view change (creating its destination channel atomically in the
+        // same transaction when `--new` is requested), both open as edits.
         // A rename is a view change or a channel's name, and opening a file
         // a view change.
         R::MovePane { .. } | R::Rename { .. } | R::OpenFile(_) => Access::Open,
