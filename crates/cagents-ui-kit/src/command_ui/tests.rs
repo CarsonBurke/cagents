@@ -605,6 +605,11 @@ fn a_past_run_says_what_it_ran_on_and_opens_its_agent() {
         runs.iter().map(run_label).collect::<Vec<_>>(),
         ["Issue #12", "Only the tests", "app"]
     );
+    // The page isn't read again as a run goes on, so it can't say "Queued".
+    assert_eq!(
+        run_state(crate::agent_execution::State::Accepted),
+        "Launch accepted"
+    );
     let agent = runs[0].agent;
     let mut state = State::default();
     let effect = state.update(Action::Select(Uuid::from_u128(7)));
