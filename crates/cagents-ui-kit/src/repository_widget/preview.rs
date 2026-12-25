@@ -298,6 +298,7 @@ pub fn diagram_view<'a, Message: Clone + 'static>(
             })
             .into(),
             widget::selectable_text(source)
+                .focus_stop(true)
                 .font(iced::Font::MONOSPACE)
                 .size(source_size)
                 .into(),
