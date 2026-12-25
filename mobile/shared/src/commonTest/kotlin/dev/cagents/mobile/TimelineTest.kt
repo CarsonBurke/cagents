@@ -1,5 +1,6 @@
 package dev.cagents.mobile
 
+import dev.cagents.mobile.client.FollowedEnd
 import dev.cagents.mobile.client.StepGlyph
 import dev.cagents.mobile.client.TimelineMemo
 import dev.cagents.mobile.client.TimelineRow
@@ -29,6 +30,7 @@ import dev.cagents.mobile.protocol.TurnEnd
 import dev.cagents.mobile.protocol.TurnOutcome
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotSame
 import kotlin.test.assertSame
@@ -283,6 +285,21 @@ class TimelineTest {
         assertEquals(listOf("Prompt", "Prose", "Newer", "Working"), shown.map { it::class.simpleName })
         val newest = conversationTimeline(rows(user("Go"), said("So")), ConversationState(busy = true))
         assertTrue(newest.none { it is TimelineRow.Newer })
+    }
+
+    @Test
+    fun onlySomeoneAtTheEndIsTakenOnToTheNewestMessages() {
+        val whole = ConversationState()
+        val full = ConversationState(hasLater = true)
+        val end = FollowedEnd(leftOut = false)
+        assertFalse(end.lost(whole, following = true))
+        assertTrue(end.lost(full, following = true))
+        assertFalse(end.lost(full, following = true), "asked for once")
+        assertFalse(end.lost(whole, following = false))
+        assertFalse(end.lost(full, following = false), "reading further up")
+        assertFalse(end.lost(full, following = true), "back at the end of a place that moved back")
+        assertFalse(FollowedEnd(leftOut = true).lost(full, following = true))
+        assertFalse(FollowedEnd(leftOut = false).lost(full.copy(exited = true), following = true))
     }
 
     @Test

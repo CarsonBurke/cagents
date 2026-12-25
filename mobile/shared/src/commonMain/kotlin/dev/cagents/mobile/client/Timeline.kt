@@ -130,6 +130,20 @@ fun conversationTimeline(rows: List<TranscriptRow>, state: ConversationState): L
     return out
 }
 
+/**
+ * Tells when a conversation followed at its end stops reaching the newest
+ * messages, because what was loaded leaves no room for them; [leftOut] says
+ * whether it did already. Someone reading further up keeps their place.
+ */
+class FollowedEnd(private var leftOut: Boolean) {
+    /** Whether [state] is the first to leave them out for someone [following] the end, to be asked for again. */
+    fun lost(state: ConversationState, following: Boolean): Boolean {
+        val lost = state.hasLater && !leftOut && following && !state.exited
+        leftOut = state.hasLater
+        return lost
+    }
+}
+
 /** How the computer marks where a turn stopped: the notices `is_stopped_notice` in src/chat.rs knows. */
 private val STOP_NOTICES = setOf("You stopped this turn", "cagents stopped this turn to update", "This turn was cut off")
 
