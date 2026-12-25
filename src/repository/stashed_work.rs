@@ -6,9 +6,10 @@ use super::*;
 
 impl<E: ProcessExecutor> RepositoryService<E> {
     /// Whether a stash was made on `branch`, by the name Git gave it. One that
-    /// names no branch there is, such as an autostash, one made on a detached
-    /// HEAD or one from before a rename, counts if it was made at one of the
-    /// commits in `been_at`, those the worktree was at.
+    /// names a branch checked out in another worktree is that one's. Any other
+    /// counts if it was made at one of the commits in `been_at`, those the
+    /// worktree was at: an autostash, one made on a detached HEAD, on a branch
+    /// since renamed, or on one that the worktree has left.
     pub fn has_stashed_work(
         &self,
         worktree: &Path,
@@ -40,10 +41,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
         let command = self.git_read(
             worktree,
-            ["for-each-ref", "--format=%(refname)", "refs/heads"],
+            [
+                "for-each-ref",
+                "--format=%(if)%(worktreepath)%(then)%(refname)%(end)",
+                "refs/heads",
+            ],
         );
         let refs = self.run_checked(&command, cancellation)?.stdout;
-        let branches: HashSet<&[u8]> = refs
+        let checked_out: HashSet<&[u8]> = refs
             .split(|byte| *byte == b'\n')
             .filter_map(|name| name.strip_prefix(b"refs/heads/"))
             .collect();
@@ -53,7 +58,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             };
             match on {
                 Some(on) if branch.is_some_and(|branch| branch.as_bytes() == on) => true,
-                Some(on) if branches.contains(on) => false,
+                Some(on) if checked_out.contains(on) => false,
                 _ => been_at.contains(base),
             }
         }))
@@ -130,9 +135,16 @@ mod tests {
         assert!(stashed(root, Some("fix/notes"), &[]));
         assert!(!stashed(root, Some("notes"), &[]));
         assert!(!stashed(root, None, &[]));
-        // Others at the same commit have nothing to do with it.
+        // Other worktrees that were at the same commit have nothing to do
+        // with it while one has its branch.
         assert!(!stashed(root, Some("main"), &[&commit]));
         assert!(!stashed(root, None, &[&commit]));
+        // It may be this worktree that left the branch.
+        git(root, &["switch", "-q", "main"]);
+        assert!(stashed(root, Some("main"), &[&commit]));
+        assert!(!stashed(root, Some("main"), &[]));
+        assert!(stashed(root, Some("fix/notes"), &[]));
+        git(root, &["switch", "-q", "fix/notes"]);
 
         git(root, &["stash", "drop", "-q"]);
         assert!(!stashed(root, Some("fix/notes"), &[&commit]));
