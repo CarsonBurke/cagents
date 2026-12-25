@@ -414,6 +414,12 @@ impl ReadonlySnapshot<'_> {
     pub(in crate::host) fn names_directory(&self, directories: &[&Path]) -> Result<bool, String> {
         views::names_directory(self.db, directories)
     }
+
+    pub(in crate::host) fn claimed_transcript_names(
+        &self,
+    ) -> Result<(std::collections::HashSet<String>, bool), String> {
+        floor::claimed_transcript_names_from_db(self.db)
+    }
 }
 
 /// A read-only handle to the workspace registry that validates the current

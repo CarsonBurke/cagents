@@ -17,8 +17,8 @@ use crate::{
     },
     persistence::{
         PriorTerminalTranscript, RestoreWarning, SnapshotBase, StateStore, StoreError,
-        StoredGenerations, TranscriptListing, TranscriptOwners, TranscriptPruneReport,
-        TranscriptRetention,
+        StoredGenerations, TRANSCRIPT_PRUNE_GRACE, TranscriptListing, TranscriptPruneReport,
+        TranscriptRetention, collect_window_transcript_owners,
     },
 };
 
@@ -786,10 +786,6 @@ pub struct SessionRuntime {
     operation_store: Arc<StateStore>,
 }
 
-/// Recently modified transcripts are left alone by production pruning as
-/// defense-in-depth alongside the before-and-after daemon census.
-const TRANSCRIPT_PRUNE_GRACE: Duration = Duration::from_secs(10);
-
 /// Reclaims terminal transcript files nothing owns any more.
 ///
 /// Session lifecycle owns this because only the session databases know which
@@ -864,42 +860,8 @@ impl TranscriptPruner {
         // during the scan is still accounted for, while still letting peer
         // compatibility backfill finish if the daemon cannot answer.
         let resident_before = resident().map_err(SessionError::ResidentTerminalsUnknown);
-        let mut owners = TranscriptOwners {
-            every_window_read: true,
-            ..TranscriptOwners::default()
-        };
-        match window_databases() {
-            Ok(paths) => {
-                for path in paths {
-                    // Its damaged copy can name terminals nothing else does.
-                    if crate::damaged_database::is_kept(&path) {
-                        owners.every_window_read = false;
-                    }
-                    if path == self.database_path {
-                        continue;
-                    }
-                    match crate::persistence::read_claimed_transcript_names_for_pruning(&path) {
-                        Ok(claims) => owners.add_window(claims),
-                        Err(error) => {
-                            tracing::warn!(
-                                database = %path.display(),
-                                %error,
-                                "could not read another window's terminals; \
-                                 keeping every unclaimed transcript"
-                            );
-                            owners.every_window_read = false;
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    "could not enumerate window databases; keeping every unclaimed transcript"
-                );
-                owners.every_window_read = false;
-            }
-        }
+        let mut owners =
+            collect_window_transcript_owners(window_databases, Some(&self.database_path));
         let mut resident_names = resident_before?;
         owners.add_window(self.store.claimed_transcript_names()?);
         // Ask again after every window store has been read so a live terminal
