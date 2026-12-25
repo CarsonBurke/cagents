@@ -718,6 +718,9 @@ pub struct Step {
     /// A provider reply for one exact interactive submission, separate from
     /// the output and lifecycle of whichever turn is currently running.
     pub prompt_acknowledgement: Option<PromptAcknowledgement>,
+    /// The prompt only went to the provider's queue, so no turn begins until
+    /// the provider says one did.
+    pub prompt_queued: bool,
     /// The reader's messages in these events that the reader queued for
     /// after the turn under way, by item ID, where the provider takes them
     /// into the same run. Each begins an exchange of its own rather than
@@ -764,6 +767,16 @@ impl Step {
             })
             && text
     }
+
+    /// Adds the answer to one submission to those the step already gives.
+    pub(in crate::chat) fn settle_prompt(&mut self, request: String, result: Result<(), String>) {
+        let mut settled = self
+            .prompt_acknowledgement
+            .take()
+            .map_or_else(Vec::new, PromptAcknowledgement::settled);
+        settled.push((request, result));
+        self.prompt_acknowledgement = Some(PromptAcknowledgement::SettledTogether(settled));
+    }
 }
 
 #[derive(Debug)]
@@ -773,6 +786,19 @@ pub enum PromptAcknowledgement {
         request: String,
         result: Result<(), String>,
     },
+    /// Several submissions that one frame answers for.
+    SettledTogether(Vec<(String, Result<(), String>)>),
+}
+
+impl PromptAcknowledgement {
+    /// Each submission this answers, with its result.
+    pub(in crate::chat) fn settled(self) -> Vec<(String, Result<(), String>)> {
+        match self {
+            Self::Pending(_) => Vec::new(),
+            Self::Settled { request, result } => vec![(request, result)],
+            Self::SettledTogether(settled) => settled,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -988,6 +1014,12 @@ pub trait Adapter: Send {
     fn held_stop(&self) -> HeldStop {
         HeldStop::None
     }
+    /// Whether a turn is under way that no interrupt was sent for. A provider
+    /// that starts turns by itself can start one as the turn that closing
+    /// interrupted ends, and closing then interrupts that one too.
+    fn unstopped_turn_runs(&self) -> bool {
+        false
+    }
     /// Whether a settled turn's outcome still waits on a provider reply, such
     /// as the acknowledgement of an interrupt sent before its result arrived.
     /// Closing keeps reading while the outcome is pending.
@@ -1041,8 +1073,12 @@ pub trait Adapter: Send {
         self.command(Command::Interrupt)
     }
 
-    /// The daemon's own interrupt, for an update. Closing a chat sends
-    /// [`Command::Interrupt`] itself.
+    /// The interrupt that closing the chat sends.
+    fn interrupt_for_close(&mut self) -> Result<Step, String> {
+        self.command(Command::Interrupt)
+    }
+
+    /// The daemon's own interrupt, for an update.
     fn interrupt_for_daemon(&mut self) -> Result<Step, String> {
         self.command(Command::Interrupt)
     }
