@@ -1027,6 +1027,44 @@ fn fenced_managed_chat_keeps_its_text_and_closes_without_stopping_a_session() {
         daemon.requests().is_empty(),
         "a fenced pane must not reconnect or close its stale session"
     );
+
+    // Its agent runs on without a pane, so resuming its conversation goes to
+    // it, with what the closed pane had not sent.
+    let CardKind::Chat(source) = &pane.kind else {
+        unreachable!()
+    };
+    let entry = crate::persistence::SavedConversation {
+        card: pane.id,
+        title: pane.title.clone(),
+        session: source.clone(),
+        open: false,
+        updated_at_unix_ms: 1,
+    };
+    let Some(crate::agent_execution::HostedSession::Chat(running)) =
+        model.agents[0].session.clone()
+    else {
+        unreachable!()
+    };
+    for view in &mut model.views {
+        if view.panes.iter().any(|held| held.id == pane.id) {
+            view.panes.clear();
+            view.retired.push(pane.id);
+            view.revision += 1;
+        }
+    }
+    model.sequence += 1;
+    let read = app
+        .apply_workspace_model_update(crate::app::workspace_model_sync::ModelUpdate::Read(model));
+    settle(&mut app, read);
+    drop(app.resume_saved_conversation(entry));
+    let resumed = app.workspace.focused().unwrap();
+    assert_ne!(resumed, pane.id);
+    let CardKind::Chat(session) = &app.card_state(resumed).unwrap().kind else {
+        panic!("the conversation opens in a chat pane");
+    };
+    assert_ne!(session.proof, source.proof);
+    assert_eq!(session, &running);
+    assert_eq!(app.draft_to_keep(resumed, None).text, text);
 }
 
 /// The occurrence recorded on #1922: after an unclean restart one managed
