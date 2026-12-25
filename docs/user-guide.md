@@ -1345,7 +1345,8 @@ Write what should change and press `Enter`: it goes to the agent that made the
 pull request, whose chat is reopened if it had stopped, and the next one opens.
 `Enter` in an empty box only goes on, and `↓` and `↑` there open the next and
 the previous one. `Page Down` and `Page Up` scroll the description, `Alt+S`
-marks the pull request for stewarding, and `Escape` goes back to the list.
+marks the pull request for stewarding, and `Escape` goes back to the list, or
+from a file's diff to the description.
 **Comment on GitHub** posts what you wrote there instead. Where Enter starts a
 new line in chats, it does here once something is written, and `Ctrl+Enter`
 sends.
