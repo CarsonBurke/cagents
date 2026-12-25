@@ -13,7 +13,9 @@ use crate::terminal_ipc::{
     write_frame,
 };
 
-use super::{ControlClient, ControlError, Signer, message_name, reply_error, sign_here};
+use super::{
+    ControlClient, ControlError, IO_TIMEOUT, Signer, message_name, reply_error, sign_here,
+};
 
 /// Longer than the daemon spends asking the accounts' CLIs, so its answer
 /// about the ones that did list their models arrives.
@@ -686,6 +688,18 @@ impl ControlClient {
             StartUpdate(StartUpdateRequest { version }),
             Instant::now() + crate::update::direct::START_DEADLINE,
         )?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
+    /// Where updates stand, once that isn't what `question` already knows; see
+    /// [`crate::update::face`]. `Ok(None)` from a daemon that predates it.
+    pub fn update_status(
+        &mut self,
+        question: crate::update::face::Question,
+    ) -> Result<Option<crate::update::face::Status>, ControlError> {
+        let deadline = Instant::now() + question.hold() + IO_TIMEOUT;
+        let reply =
+            self.request_named_until(crate::terminal_ipc::named::UpdateStatus(question), deadline)?;
         Ok(reply.map(|reply| reply.0))
     }
 

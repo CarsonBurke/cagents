@@ -21,9 +21,9 @@ use crate::terminal_ipc::named::{
     RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
     ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
     StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
-    UpdateInterruptionImpact, UsageReport, UsageReportReply, WatchFiles, WorkHolders,
-    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
-    WorkspaceSequenceReply, WorktreeCreation,
+    UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport, UsageReportReply,
+    WatchFiles, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow,
+    WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -260,6 +260,7 @@ fn dispatch(
         Some(WorkSentBack::CAPABILITY) => work::sent_back(host, client_id, frame, proof),
         Some(MergePullRequest::CAPABILITY) => work::merge(host, client_id, frame, proof),
         Some(StartUpdate::CAPABILITY) => update::start(host, client_id, frame, proof),
+        Some(UpdateStatus::CAPABILITY) => update::status(host, client_id, stream, frame, proof),
         Some(WorkShow::CAPABILITY) => work::show(host, client_id, frame, proof),
         Some(TerminalHookActivity::CAPABILITY) => {
             agents::hook_activity(host, client_id, frame, proof)

@@ -1,4 +1,4 @@
-//! Starting an update for a chat or terminal.
+//! Starting an update for a chat or terminal, and telling where updates stand.
 
 use super::*;
 use crate::{
@@ -31,4 +31,23 @@ pub(super) fn start(
         Answer::Failed(_) => Outcome::Refused,
     });
     reply::<StartUpdate>(frame, proof, StartUpdateReply(answer), Vec::new())
+}
+
+/// Answers once there is something the asker doesn't know yet.
+pub(super) fn status(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    ensure_open(host, None)?;
+    let UpdateStatus(question) = payload::<UpdateStatus>(frame)?;
+    admit_person_or_full(host, client_id)?;
+    let board = host.services().update_board();
+    let until = Instant::now() + question.hold();
+    let status = abandonment::while_connected(stream, |cancel| {
+        board.wait(question.known.as_ref(), cancel, until)
+    });
+    reply::<UpdateStatus>(frame, proof, UpdateStatusReply(status), Vec::new())
 }

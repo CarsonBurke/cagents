@@ -22,6 +22,7 @@ pub(crate) use cutover::{Original as ReadyCutoverOriginal, record as record_read
 #[cfg(target_os = "macos")]
 pub(crate) use cutover::{selected_listener_startup, selected_startup_allowance};
 pub mod direct;
+pub mod face;
 mod feed;
 mod floor;
 mod floor_display;

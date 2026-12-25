@@ -61,6 +61,7 @@ mod service;
 mod shutdown_tests;
 mod state;
 mod unfinished;
+mod update_board;
 mod update_recovery;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../../../tests/support/user_fixture.rs"]

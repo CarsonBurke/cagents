@@ -1036,6 +1036,22 @@ impl Operation for StartUpdate {
     type Reply = StartUpdateReply;
 }
 
+/// Asks where updates stand, for the person or an agent with Full approvals,
+/// and waits for news; see [`crate::update::face`]. JSON, so either side can
+/// gain fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatus(#[serde(with = "automation_reply_json")] pub crate::update::face::Question);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatusReply(
+    #[serde(with = "automation_reply_json")] pub crate::update::face::Status,
+);
+
+impl Operation for UpdateStatus {
+    const CAPABILITY: Capability = Capability::UpdateStatus;
+    type Reply = UpdateStatusReply;
+}
+
 /// One pull request or card, and who worked on it; see
 /// [`crate::work::show`]. JSON-encoded as [`WorkHolders`] is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3433,6 +3449,37 @@ mod tests {
                 version: Some("0.2.21".into()),
             }),
             &StartUpdateReply(Answer::Newest),
+        );
+    }
+
+    #[test]
+    fn update_status_frames_match_the_recording() {
+        use crate::update::face::{Computer, Here, Offer, Question, Status};
+        let known = Status {
+            here: Here {
+                running: "0.2.20".into(),
+                ..Here::default()
+            },
+            ..Status::default()
+        };
+        exchange_matches_its_recording(
+            331,
+            &UpdateStatus(Question {
+                known: Some(known.clone()),
+                hold_seconds: 120,
+            }),
+            &UpdateStatusReply(Status {
+                offer: Some(Offer {
+                    version: "0.2.21".into(),
+                    notes: None,
+                }),
+                computers: vec![Computer {
+                    name: "laptop".into(),
+                    state: Computer::ASLEEP.into(),
+                    says: None,
+                }],
+                ..known
+            }),
         );
     }
 

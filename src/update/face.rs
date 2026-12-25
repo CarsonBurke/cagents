@@ -8,6 +8,8 @@
 //! Every field is optional and unknown ones are ignored, since a window of one
 //! version reads what the service of another says.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +22,27 @@ pub struct Status {
     /// The linked computers, without this one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub computers: Vec<Computer>,
+}
+
+/// Asks for [`Status`], as each window does for as long as it is open.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Question {
+    /// What the asker already shows. The answer waits until there is
+    /// something else to say, so that nobody has to ask over and over.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known: Option<Status>,
+    /// How long it may wait, at most [`Question::HOLD`].
+    pub hold_seconds: u64,
+}
+
+impl Question {
+    /// Asking again after this also finds out that the service is gone.
+    pub const HOLD: Duration = Duration::from_secs(120);
+
+    pub fn hold(&self) -> Duration {
+        Duration::from_secs(self.hold_seconds).min(Self::HOLD)
+    }
 }
 
 /// This computer.
