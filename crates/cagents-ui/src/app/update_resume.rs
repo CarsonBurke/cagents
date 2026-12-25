@@ -27,20 +27,35 @@ pub(super) struct State {
     /// databases because one conversation can show in several windows.
     /// Without it the offer is made in this window alone.
     store: Option<Arc<UpdateResumeStore>>,
-    /// The terminal update job the offer is for.
-    job: Option<UpdateJob>,
-    /// The conversations no window offers any more for `job`, once read.
-    handled: Option<Vec<TerminalId>>,
+    /// What each update stopped, the latest first. An earlier update's stays
+    /// on offer when a later one comes to nothing or stops other
+    /// conversations; no conversation is in two of them.
+    stopped: Vec<Stopped>,
     /// Those asked to resume here, until the shared record says this window
     /// took them first.
     taking: Vec<TerminalId>,
-    /// Saved history checks for this job: false until the read returns.
+    /// Saved history checks for `stopped`: false until the read returns.
     history_checks: HashMap<TerminalId, bool>,
-    /// What is still on offer, in the update's order.
+    /// What is still on offer, in each update's order.
     offers: Vec<Outcome>,
     /// The conversations out of usage that wait for the person, which no
     /// update has to do with.
     waits: out_of_usage::Waits,
+}
+
+/// The conversations one update stopped at work, and the shared record of
+/// them, which goes by that update's job.
+struct Stopped {
+    job: String,
+    chats: Vec<Outcome>,
+    /// The ones no window offers any more, once read.
+    handled: Option<Vec<TerminalId>>,
+}
+
+impl Stopped {
+    fn has(&self, id: TerminalId) -> bool {
+        self.chats.iter().any(|outcome| outcome.work.id == id)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -120,14 +135,15 @@ impl State {
     }
 
     fn rebuild(&mut self) {
-        let (Some(job), Some(handled)) = (&self.job, &self.handled) else {
-            self.offers.clear();
-            return;
-        };
-        self.offers = job
-            .in_flight
+        self.offers = self
+            .stopped
             .iter()
-            .filter(|outcome| outcome.resumable() && !handled.contains(&outcome.work.id))
+            .filter_map(|stopped| Some((&stopped.chats, stopped.handled.as_ref()?)))
+            .flat_map(|(chats, handled)| {
+                chats
+                    .iter()
+                    .filter(move |outcome| !handled.contains(&outcome.work.id))
+            })
             .cloned()
             .collect();
     }
@@ -135,11 +151,27 @@ impl State {
     /// Takes `id` off the offer here; the shared record is told apart.
     fn handle(&mut self, id: TerminalId) {
         self.offers.retain(|offered| offered.work.id != id);
-        if let Some(handled) = &mut self.handled
+        if let Some(handled) = self
+            .stopped
+            .iter_mut()
+            .find(|stopped| stopped.has(id))
+            .and_then(|stopped| stopped.handled.as_mut())
             && !handled.contains(&id)
         {
             handled.push(id);
         }
+    }
+
+    /// `ids` by the job of the update that stopped them, which the shared
+    /// record goes by.
+    fn by_job(&self, ids: &[TerminalId]) -> Vec<(String, Vec<TerminalId>)> {
+        self.stopped
+            .iter()
+            .filter_map(|stopped| {
+                let ids: Vec<_> = ids.iter().copied().filter(|id| stopped.has(*id)).collect();
+                (!ids.is_empty()).then(|| (stopped.job.clone(), ids))
+            })
+            .collect()
     }
 }
 
@@ -284,29 +316,46 @@ fn refused_notice(labels: &[String]) -> String {
 }
 
 impl Cagents {
-    /// Takes the latest update job into the offer once it has ended.
+    /// Takes the latest update job into the offer once it has ended. What
+    /// earlier updates stopped stays on offer, but for the conversations this
+    /// one found at work again.
     pub(super) fn offer_update_resume(&mut self, job: &UpdateJob) -> Task<Message> {
-        let state = &mut self.update_resume;
-        if !job.phase.is_terminal() || !job.in_flight.iter().any(Outcome::resumable) {
-            *state = State {
-                store: state.store.take(),
-                waits: std::mem::take(&mut state.waits),
-                ..State::default()
-            };
+        if !job.phase.is_terminal() {
             return Task::none();
         }
-        if state.job.as_ref().is_some_and(|known| known.id == job.id) {
+        let state = &mut self.update_resume;
+        if state.stopped.iter().any(|stopped| stopped.job == job.id) {
             return self.check_update_resume_history();
         }
-        *state = State {
-            store: state.store.take(),
-            waits: std::mem::take(&mut state.waits),
-            job: Some(job.clone()),
-            ..State::default()
-        };
-        let Some(store) = state.store.clone() else {
-            state.handled = Some(Vec::new());
+        for id in job.in_flight.iter().map(|outcome| outcome.work.id) {
+            if let Some(earlier) = state.stopped.iter_mut().find(|stopped| stopped.has(id)) {
+                earlier.chats.retain(|outcome| outcome.work.id != id);
+                state.taking.retain(|taking| *taking != id);
+                state.history_checks.remove(&id);
+            }
+        }
+        state.stopped.retain(|stopped| !stopped.chats.is_empty());
+        let chats: Vec<_> = job
+            .in_flight
+            .iter()
+            .filter(|outcome| outcome.resumable())
+            .cloned()
+            .collect();
+        if chats.is_empty() {
             state.rebuild();
+            return Task::none();
+        }
+        let store = state.store.clone();
+        state.stopped.insert(
+            0,
+            Stopped {
+                job: job.id.clone(),
+                chats,
+                handled: store.is_none().then(Vec::new),
+            },
+        );
+        state.rebuild();
+        let Some(store) = store else {
             return self.check_update_resume_history();
         };
         let id = job.id.clone();
@@ -327,27 +376,32 @@ impl Cagents {
             Action::Loaded(job, result) => {
                 let state = &mut self.update_resume;
                 // An answer for an update since replaced is for nothing shown.
-                if state.job.as_ref().is_none_or(|known| known.id != job) {
+                let Some(stopped) = state.stopped.iter_mut().find(|known| known.job == job) else {
                     return Task::none();
-                }
+                };
                 let handled = result.unwrap_or_else(|error| {
                     tracing::warn!(%error, "could not read the update resume record");
                     Vec::new()
                 });
                 // What this window took off while it read stays off.
-                let mut merged = state.handled.take().unwrap_or_default();
+                let mut merged = stopped.handled.take().unwrap_or_default();
                 merged.retain(|id| !handled.contains(id));
-                state.handled = Some(handled.into_iter().chain(merged).collect());
+                stopped.handled = Some(handled.into_iter().chain(merged).collect());
                 state.rebuild();
                 self.check_update_resume_history()
             }
             Action::HistoryChecked(job, checked) => {
                 let state = &mut self.update_resume;
-                if state.job.as_ref().is_none_or(|known| known.id != job) {
-                    return Task::none();
-                }
                 let mut continued = Vec::new();
                 for (id, advanced) in checked {
+                    // Not one a later update has stopped since.
+                    if !state
+                        .stopped
+                        .iter()
+                        .any(|stopped| stopped.job == job && stopped.has(id))
+                    {
+                        continue;
+                    }
                     state.history_checks.insert(id, true);
                     if advanced {
                         state.handle(id);
@@ -413,9 +467,6 @@ impl Cagents {
     /// appear after the job, so its first attachment also asks for this read.
     pub(super) fn check_update_resume_history(&mut self) -> Task<Message> {
         let state = &self.update_resume;
-        let Some(job) = state.job.as_ref().map(|job| job.id.clone()) else {
-            return Task::none();
-        };
         let checks: Vec<_> = state
             .offers
             .iter()
@@ -437,6 +488,26 @@ impl Cagents {
             .history_checks
             .extend(checks.iter().map(|(id, _, _)| (*id, false)));
         let ids = checks.iter().map(|(id, _, _)| *id).collect::<Vec<_>>();
+        let reads = self
+            .update_resume
+            .by_job(&ids)
+            .into_iter()
+            .map(|(job, ids)| {
+                let checks = checks
+                    .iter()
+                    .filter(|(id, _, _)| ids.contains(id))
+                    .cloned()
+                    .collect();
+                Self::read_update_resume_history(job, ids, checks)
+            });
+        Task::batch(reads)
+    }
+
+    fn read_update_resume_history(
+        job: String,
+        ids: Vec<TerminalId>,
+        checks: Vec<(TerminalId, ResumePoint, crate::chat::Launch)>,
+    ) -> Task<Message> {
         cosmic::task::future(async move {
             let checked = tokio::task::spawn_blocking(move || {
                 let (ids, checks): (Vec<_>, Vec<_>) = checks
@@ -500,36 +571,58 @@ impl Cagents {
         if resumes.is_empty() {
             return Task::none();
         }
-        let Some(job) = self.update_resume.job.as_ref().map(|job| job.id.clone()) else {
-            return Task::none();
-        };
         let ids = resumes.iter().map(|resume| resume.id).collect::<Vec<_>>();
         // Off the offer at once; sent once the shared record answers, unless
         // the reader writes to the conversation first.
         self.update_resume.taking.extend(ids.iter().copied());
         if self.update_resume.store.is_none() && resumes.iter().all(|resume| resume.point.is_none())
         {
-            let first = ids;
-            return self.update_resume_taken(
-                job,
-                resumes,
-                Ok(Taken {
+            let mut tasks = Vec::new();
+            for (job, first) in self.update_resume.by_job(&ids) {
+                let resumes = resumes
+                    .iter()
+                    .filter(|resume| first.contains(&resume.id))
+                    .cloned()
+                    .collect();
+                let taken = Taken {
                     first,
                     handled: Vec::new(),
-                }),
-            );
+                };
+                tasks.push(self.update_resume_taken(job, resumes, Ok(taken)));
+            }
+            return Task::batch(tasks);
         }
         self.take_update_offer(ids, resumes)
     }
 
-    /// Takes `ids` off the update's offer in every window, then resumes
-    /// those of `resumes` this window took first.
+    /// Takes `ids` off the offer in every window, then resumes those of
+    /// `resumes` this window took first.
     fn take_update_offer(&self, ids: Vec<TerminalId>, resumes: Vec<Resume>) -> Task<Message> {
-        let Some(job) = self.update_resume.job.as_ref().map(|job| job.id.clone()) else {
-            return Task::none();
-        };
+        Task::batch(
+            self.update_resume
+                .by_job(&ids)
+                .into_iter()
+                .map(|(job, ids)| {
+                    let resumes = resumes
+                        .iter()
+                        .filter(|resume| ids.contains(&resume.id))
+                        .cloned()
+                        .collect();
+                    self.take_offer_of(job, ids, resumes)
+                }),
+        )
+    }
+
+    /// [`Self::take_update_offer`] for the conversations the update `job`
+    /// stopped.
+    fn take_offer_of(
+        &self,
+        job: String,
+        ids: Vec<TerminalId>,
+        resumes: Vec<Resume>,
+    ) -> Task<Message> {
         let store = self.update_resume.store.clone();
-        if ids.is_empty() || (store.is_none() && resumes.is_empty()) {
+        if store.is_none() && resumes.is_empty() {
             return Task::none();
         }
         let checks: Vec<_> = resumes
@@ -571,22 +664,25 @@ impl Cagents {
         resumes: Vec<Resume>,
         result: Result<Taken, String>,
     ) -> Task<Message> {
+        // An update that began while the record was asked would stop them again.
+        let updating = self.update_ui.updating();
         let state = &mut self.update_resume;
-        if state.job.as_ref().is_none_or(|known| known.id != job) {
+        let Some(stopped) = state.stopped.iter_mut().find(|known| known.job == job) else {
             return Task::none();
-        }
+        };
         // One the reader wrote to while the record was asked is under way
-        // again, and no longer being taken.
+        // again, and no longer being taken. One a later update stopped is
+        // that update's to offer.
         let resumes: Vec<_> = resumes
             .into_iter()
-            .filter(|resume| state.taking.contains(&resume.id))
+            .filter(|resume| state.taking.contains(&resume.id) && stopped.has(resume.id))
             .collect();
         state
             .taking
             .retain(|id| !resumes.iter().any(|resume| resume.id == *id));
         let first = match result {
             Ok(taken) => {
-                if let Some(handled) = &mut state.handled {
+                if let Some(handled) = &mut stopped.handled {
                     for id in taken.handled {
                         if !handled.contains(&id) {
                             handled.push(id);
@@ -633,7 +729,7 @@ impl Cagents {
                 elsewhere.push(resume.label);
                 continue;
             }
-            let sent = card.and_then(|card| {
+            let sent = card.filter(|_| !updating).and_then(|card| {
                 self.resume_lost_work(card, resume.prompt.clone(), resume.point.clone())
             });
             match sent {
@@ -649,9 +745,15 @@ impl Cagents {
             // Changed while the record was asked: back on offer, here and in
             // the other windows.
             let ids: Vec<_> = refused.iter().map(|resume| resume.id).collect();
-            if let Some(handled) = &mut self.update_resume.handled {
+            let state = &mut self.update_resume;
+            if let Some(handled) = state
+                .stopped
+                .iter_mut()
+                .find(|known| known.job == job)
+                .and_then(|known| known.handled.as_mut())
+            {
                 handled.retain(|id| !ids.contains(id));
-                self.update_resume.rebuild();
+                state.rebuild();
             }
             let labels: Vec<_> = refused.into_iter().map(|resume| resume.label).collect();
             self.status = Some(TransientNotice::warning(
@@ -728,7 +830,8 @@ impl Cagents {
     }
 
     /// The offered conversations this window holds a tab for. Another
-    /// window's are offered there.
+    /// window's are offered there. None while an update runs, which would
+    /// stop them again; they are offered once it has ended.
     fn offered_here(&self) -> impl Iterator<Item = &Outcome> {
         self.update_resume
             .offers
@@ -738,7 +841,8 @@ impl Cagents {
 
     fn update_resume_eligible(&self, outcome: &Outcome) -> bool {
         let id = outcome.work.id;
-        !self.update_resume.taking.contains(&id)
+        !self.update_ui.updating()
+            && !self.update_resume.taking.contains(&id)
             && !self.update_resume.waits.unsure(id)
             && self.update_resume.history_checks.get(&id) != Some(&false)
             && self.session_card(id).is_some_and(|(card, _)| {

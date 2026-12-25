@@ -49,7 +49,11 @@ pub(super) fn offer(app: &mut Cagents, job: &UpdateJob, handled: &[TerminalId]) 
 }
 
 fn handled(app: &Cagents) -> Vec<TerminalId> {
-    app.update_resume.handled.clone().unwrap()
+    app.update_resume
+        .stopped
+        .iter()
+        .flat_map(|stopped| stopped.handled.clone().unwrap())
+        .collect()
 }
 
 /// A window that records the offer with the others.
@@ -744,6 +748,110 @@ fn saved_provider_history_is_checked_before_showing_claiming_and_sending() {
         assert_eq!(held(&app, card), None);
         assert_eq!(handled(&app), vec![id]);
     }
+}
+
+/// Takes `job` in through the window's own poll of the update's status, which
+/// follows the one it `knew`.
+fn poll(app: &mut Cagents, knew: Option<&str>, job: UpdateJob) {
+    drop(
+        app.update(Message::UpdateUi(crate::app::update_ui::Action::Polled(
+            knew.map(str::to_owned),
+            Ok(Some(Box::new(job))),
+        ))),
+    );
+}
+
+#[test]
+fn an_offer_outlasts_a_later_update_that_comes_to_nothing() {
+    for (phase, continues) in [
+        (UpdatePhase::Cancelled, false),
+        (UpdatePhase::Failed, false),
+        (UpdatePhase::Complete, false),
+        // The later update found the first of them at work again, and kept it.
+        (UpdatePhase::Complete, true),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let cards = ["one", "two", "three"]
+            .map(|name| live_chat_for_provider(&mut app, Provider::Claude, Some(name)));
+        let ids = cards.map(|card| session_id(&app, card));
+        let stopped = ids
+            .iter()
+            .map(|id| outcome(*id, Fate::Interrupted, |work| work.turn = true))
+            .collect();
+        poll(&mut app, None, job(UpdatePhase::Complete, stopped));
+        assert_eq!(offered(&app), ids);
+
+        let mut later = job(UpdatePhase::Starting, Vec::new());
+        later.id = "update-2".into();
+        poll(&mut app, Some("update-1"), later.clone());
+        // Resuming would only have the update stop them again.
+        drop(app.update(Message::UpdateResume(Action::Resume(ids[0]))));
+        drop(app.update(Message::UpdateResume(Action::ResumeAll)));
+        assert!(cards.iter().all(|card| sent(&app, *card).is_none()));
+        assert!(cards.iter().all(|card| held(&app, *card).is_none()));
+
+        later.phase = phase;
+        if continues {
+            later
+                .in_flight
+                .push(outcome(ids[0], Fate::Continued, |work| work.turn = true));
+        }
+        poll(&mut app, Some("update-2"), later);
+        assert_eq!(offered(&app), ids[usize::from(continues)..]);
+        drop(app.update(Message::UpdateResume(Action::Resume(ids[2]))));
+        assert!(sent(&app, cards[2]).is_some_and(|message| message.contains("carry on")));
+    }
+}
+
+#[test]
+fn a_later_updates_offer_adds_to_the_earlier_one_which_keeps_its_own_record() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let _record = shared(&mut app);
+    let cards = ["one", "two", "three"]
+        .map(|name| live_chat_for_provider(&mut app, Provider::Claude, Some(name)));
+    let [first, both, second] = cards.map(|card| session_id(&app, card));
+    let stopped = |ids: [TerminalId; 2]| {
+        ids.map(|id| outcome(id, Fate::Interrupted, |work| work.turn = true))
+            .to_vec()
+    };
+    let earlier = job(UpdatePhase::Complete, stopped([first, both]));
+    let mut later = job(UpdatePhase::Complete, stopped([both, second]));
+    later.id = "update-2".into();
+    offer(&mut app, &earlier, &[]);
+    offer(&mut app, &later, &[]);
+    assert_eq!(offered(&app), vec![both, second, first]);
+
+    let take = app.update_update_resume(Action::Resume(first));
+    drop(app.update_update_resume(reply(take)));
+    assert!(sent(&app, cards[0]).is_some_and(|message| message.contains("carry on")));
+    assert_eq!(offered(&app), vec![both, second]);
+    let store = app.update_resume.store.clone().unwrap();
+    assert_eq!(store.handled(&earlier.id).unwrap(), vec![first]);
+    assert!(store.handled(&later.id).unwrap().is_empty());
+}
+
+/// Resume was pressed just before another update began.
+#[test]
+fn a_resume_the_record_answers_during_an_update_goes_back_on_offer() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let _record = shared(&mut app);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, Some("late"));
+    let id = session_id(&app, card);
+    let update = job(
+        UpdatePhase::Complete,
+        vec![outcome(id, Fate::Interrupted, |work| work.turn = true)],
+    );
+    offer(&mut app, &update, &[]);
+    let take = app.update_update_resume(Action::Resume(id));
+    let mut later = job(UpdatePhase::Starting, Vec::new());
+    later.id = "update-2".into();
+    poll(&mut app, None, later.clone());
+    drop(app.update_update_resume(reply(take)));
+    assert_eq!(sent(&app, card), None);
+    assert_eq!(held(&app, card), None);
+    later.phase = UpdatePhase::Cancelled;
+    poll(&mut app, Some("update-2"), later);
+    assert_eq!(offered(&app), vec![id]);
 }
 
 #[test]

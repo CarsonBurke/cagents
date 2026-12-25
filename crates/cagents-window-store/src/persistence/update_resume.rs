@@ -72,8 +72,8 @@ impl UpdateResumeStore {
                     first.push(*id);
                 }
             }
-            // Only the latest update is offered; a few before it are kept for
-            // a window that has yet to read the newer one.
+            // A few updates before the latest are kept: a window open since
+            // still offers what they stopped.
             transaction.execute(
                 "DELETE FROM handled WHERE job NOT IN (
                     SELECT job FROM handled GROUP BY job
