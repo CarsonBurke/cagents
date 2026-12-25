@@ -606,6 +606,13 @@ fn start_publishing_inner(
         } else {
             None
         };
+    // What a window may still ask for it by. After a restart of the computer,
+    // chats come back as that finds them.
+    let held_since_boot = held_from_lost_daemon.as_ref().filter(|held| {
+        held.proof
+            .as_ref()
+            .is_some_and(|proof| proof.boot_id == allocator.boot_id)
+    });
     let owned = source.is_none() && listeners.claim(&mut session, &allocator);
     let owned_socket = owned.then(|| {
         session
@@ -1301,6 +1308,8 @@ fn start_publishing_inner(
         (source_handle, replacing)
     };
     let mut managed_startup = None;
+    let mut remote_startup = None;
+    let mut closed_remote_before_install = false;
     let result = (|| {
         if let Some((original, _, _)) = direct_resume {
             original.require_current(host)?;
@@ -1604,12 +1613,13 @@ fn start_publishing_inner(
                 retained_actor::Startup {
                     source: startup_source.clone(),
                     requested: requested_source.clone(),
-                    context,
+                    context: context.clone(),
                     local: false,
                     owned_codex: None,
                     failed_close: None,
                 },
             );
+            remote_startup = Some((startup_source.clone(), context));
         } else if let Some(context) = execution
             .as_ref()
             .filter(|_| agent_directory.is_some() || replacing_failed.is_some())
@@ -1648,6 +1658,7 @@ fn start_publishing_inner(
                 .map_err(retryable_unavailable)?;
             if marked == super::super::model::ClaimCas::Superseded {
                 managed_startup = None;
+                remote_startup = None;
                 if remote && let Some(context) = execution.as_ref() {
                     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
                     if state
@@ -1754,7 +1765,22 @@ fn start_publishing_inner(
             )
         {
             let _ = handle.close();
+            closed_remote_before_install = true;
             return Err(retryable_unavailable(failure));
+        }
+        // The agent and its pane keep what they held from the lost daemon until
+        // the conversation is open in its helper. If it can't be opened, they
+        // still show a chat that can be reopened, and its helper ends: it would
+        // pass for the conversation's owner, and keep the next start out.
+        if remote
+            && held_since_boot.is_some()
+            && let Err(failure) = confirm_reopened_conversation(host, &handle, &session)
+        {
+            let _ = handle.close();
+            if let Some(context) = &execution {
+                retained_actor::end_uninstalled_startup(host, &startup_source, context);
+            }
+            return Err(failure);
         }
         if let Some((source, mut frozen)) = pending_fresh {
             let committed = confirm_fresh_session(
@@ -1783,6 +1809,7 @@ fn start_publishing_inner(
             });
             if let Err(failure) = committed {
                 let _ = handle.close();
+                closed_remote_before_install = true;
                 // The still-uncommitted pidfd guard resumes the source on drop.
                 return Err(failure);
             }
@@ -1886,12 +1913,11 @@ fn start_publishing_inner(
                     .unwrap_or_else(|p| p.into_inner())
                     .stop_agent_process(&ended, super::super::agent_execution::now())
                     .map_err(retryable_unavailable)?;
-                aliases.push(ended);
-                // As its pane saved it, with the conversation's name.
-                aliases.push(crate::agent_execution::HostedSession::Chat(Session {
-                    proof: held.proof.clone(),
-                    ..requested_source.clone()
-                }));
+                aliases.extend(
+                    native_recovery::lost_daemon_sources(held, &requested_source)
+                        .into_iter()
+                        .map(crate::agent_execution::HostedSession::Chat),
+                );
             }
             session = retained_actor::publish_authenticated_source_for_start(
                 host,
@@ -1921,7 +1947,17 @@ fn start_publishing_inner(
         if state.shutting_down() || require_unreserved_terminals(&state, &session).is_err() {
             let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
             drop(state);
-            if !retain {
+            if remote {
+                if !retain && let Some(context) = execution.as_ref() {
+                    retained_actor::retire_refused_installed_start(
+                        host,
+                        &handle,
+                        &startup_source,
+                        &session,
+                        context,
+                    );
+                }
+            } else {
                 let _ = handle.close();
             }
             return Err(retryable_unavailable(
@@ -1953,11 +1989,24 @@ fn start_publishing_inner(
         };
         record.set_mode_known(true);
         record.set_starts_unnoted(begins_codex_thread);
-        let reservation = state
-            .chat_spawning
-            .get(&reservation_id)
-            .cloned()
-            .ok_or_else(|| unavailable("Native startup lost its exact reservation"))?;
+        let Some(reservation) = state.chat_spawning.get(&reservation_id).cloned() else {
+            let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
+            drop(state);
+            if remote {
+                if !retain && let Some(context) = execution.as_ref() {
+                    retained_actor::retire_refused_installed_start(
+                        host,
+                        &handle,
+                        &startup_source,
+                        &session,
+                        context,
+                    );
+                }
+            } else {
+                let _ = handle.close();
+            }
+            return Err(unavailable("Native startup lost its exact reservation"));
+        };
         let proof = state.proof().clone();
         drop(state);
         let expected_saved = if remote
@@ -2024,7 +2073,17 @@ fn start_publishing_inner(
             let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
             drop(state);
             drop(publication_store);
-            if !retain {
+            if remote {
+                if !retain && let Some(context) = execution.as_ref() {
+                    retained_actor::retire_refused_installed_start(
+                        host,
+                        &record.handle(),
+                        &startup_source,
+                        &record.session(),
+                        context,
+                    );
+                }
+            } else {
                 let _ = record.handle().close();
             }
             return Err(refusal);
@@ -2032,9 +2091,20 @@ fn start_publishing_inner(
         let response = match response {
             Ok(response) => response,
             Err(error) => {
+                let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
                 drop(state);
                 drop(publication_store);
-                if !remote {
+                if remote {
+                    if !retain && let Some(context) = execution.as_ref() {
+                        retained_actor::retire_refused_installed_start(
+                            host,
+                            &record.handle(),
+                            &startup_source,
+                            &record.session(),
+                            context,
+                        );
+                    }
+                } else {
                     let _ = record.handle().close();
                 }
                 return Err(error);
@@ -2046,9 +2116,22 @@ fn start_publishing_inner(
                 .get(&id)
                 .is_none_or(|record| !previous.matches(record))
         {
+            let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
             drop(state);
             drop(publication_store);
-            let _ = record.handle().close();
+            if remote {
+                if !retain && let Some(context) = execution.as_ref() {
+                    retained_actor::retire_refused_installed_start(
+                        host,
+                        &record.handle(),
+                        &startup_source,
+                        &record.session(),
+                        context,
+                    );
+                }
+            } else {
+                let _ = record.handle().close();
+            }
             return Err(retryable_unavailable(
                 "The completed chat changed before its exact replacement was installed",
             ));
@@ -2192,9 +2275,22 @@ fn start_publishing_inner(
             && let Err(failure) =
                 store.handoff_agent_session(terminal, &HostedSession::Chat(record.session()))
         {
+            let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
             drop(state);
             drop(publication_store);
-            let _ = record.handle().close();
+            if remote {
+                if !retain && let Some(context) = execution.as_ref() {
+                    retained_actor::retire_refused_installed_start(
+                        host,
+                        &record.handle(),
+                        &startup_source,
+                        &record.session(),
+                        context,
+                    );
+                }
+            } else {
+                let _ = record.handle().close();
+            }
             return Err(retryable_unavailable(failure));
         }
         // A window that showed a crashed chat connects to it again when its
@@ -2206,11 +2302,18 @@ fn start_publishing_inner(
             record.carry_subscribers(previous, installed_handle.observe_next_update());
         }
         let retired = state.chats.insert(id, record);
-        // The agent holds it already, before the provider has opened the
-        // conversation. If that fails, the agent stays, to be resumed.
+        // The agent holds it already. If the start still fails, the agent stays,
+        // to be resumed.
         if remote && held_from_lost_daemon.is_some() {
             let work = state.chat_work(id, execution_instance);
             state.idle_adoptions.insert(id, work);
+        }
+        if remote && let Some(held) = held_since_boot {
+            let sources = native_recovery::retained_upgrade_sources(
+                native_recovery::lost_daemon_sources(held, &requested_source),
+                &session,
+            );
+            state.upgrade_chats.insert(id, sources);
         }
         if let Some(previous) = &retired {
             host.exited_queue_archive()
@@ -2330,6 +2433,13 @@ fn start_publishing_inner(
             })
     })();
     let result = result.map_err(|mut failure| {
+        if let Some((source, context)) = remote_startup
+            && (!failure.retryable
+                || closed_remote_before_install
+                || context.startup_census_source().is_some())
+        {
+            retained_actor::cleanup_refused_start(host, &source, &context);
+        }
         if let Some(pending) = managed_startup {
             let cleanup = pending.context.reconcile_cleanup();
             if !matches!(

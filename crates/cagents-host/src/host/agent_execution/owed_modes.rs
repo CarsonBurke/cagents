@@ -276,10 +276,11 @@ impl Process {
     }
 
     /// Whether it can still report `mode`, which an earlier choice asked for.
-    /// Once it `had` the last one, only for a moment: from then on what it
-    /// changes to is new.
+    /// Once it `had` the last one, only for a moment, or while a later choice is
+    /// on its way: from then on what it changes to is new.
     fn reports_late(&self, mode: &str, same: &dyn Fn(&str, &str) -> bool) -> bool {
-        (!self.had || self.told.is_some_and(|told| told.elapsed() < TOLD_LATELY))
+        let lately = |at: Option<Instant>, time: Duration| at.is_some_and(|at| at.elapsed() < time);
+        (!self.had || lately(self.told, TOLD_LATELY) || lately(self.wider_since, WIDER_ARRIVES))
             && self.earlier.iter().any(|earlier| same(earlier, mode))
     }
 
@@ -2532,5 +2533,35 @@ mod tests {
         assert_eq!(modes.kept(CHAT).as_deref(), Some("manual"));
         assert_eq!(begins(&modes, process, "manual"), None);
         assert_eq!(modes.kept(CHAT).as_deref(), Some("manual"));
+    }
+
+    /// However long the process has had the mode that is kept, it can take up
+    /// one choice after the other. What it shows once the last one had its time
+    /// is new.
+    #[test]
+    fn a_wider_choice_does_not_count_while_a_later_one_is_on_its_way() {
+        let modes = Arc::new(OwedModes::default());
+        let choose_both = || {
+            let process = Uuid::new_v4();
+            modes.note(CHAT, Some("plan"));
+            assert_eq!(begins(&modes, process, "plan"), None);
+            hold(&modes).choose_wider("acceptEdits", process);
+            hold(&modes).choose_wider("manual", process);
+            process
+        };
+        let process = choose_both();
+        assert!(begins(&modes, process, "acceptEdits").is_some());
+        assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"));
+        assert_eq!(begins(&modes, process, "manual"), None);
+        assert_eq!(modes.kept(CHAT).as_deref(), Some("manual"));
+
+        let process = choose_both();
+        {
+            let mut state = modes.state();
+            let chosen = state.owed.get_mut(CHAT).unwrap().process.as_mut().unwrap();
+            chosen.wider_since = Instant::now().checked_sub(WIDER_ARRIVES);
+        }
+        assert_eq!(begins(&modes, process, "acceptEdits"), None);
+        assert_eq!(modes.kept(CHAT), None, "it is launched in that");
     }
 }

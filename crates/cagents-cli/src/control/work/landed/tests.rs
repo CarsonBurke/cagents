@@ -44,7 +44,6 @@ fn plan(path: &str) -> RemovalPlan {
             token: Some(format!("token of {branch}")),
         },
         merged_pull_request: Some(7),
-        blocker: None,
     }
 }
 

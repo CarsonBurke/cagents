@@ -1008,28 +1008,14 @@ impl Page {
         context: Context<'a>,
     ) -> Element<'a, Action> {
         let sending = self.sending.is_some();
+        let selected = self.composer.selection_span().selection.is_some();
         let mut editor = crate::ui_controls::field::TextEditor::new("Feedback", &self.composer)
             .id(widget::Id::new(COMPOSER_ID))
             .placeholder("Tell the agent what to change, or ask it something (c)")
             .padding(space::S)
             .height(Length::Fixed(COMPOSER_HEIGHT))
-            .key_binding(|press| {
-                if matches!(
-                    press.key,
-                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
-                ) && press.modifiers.command()
-                    && !press.modifiers.shift()
-                    && !press.modifiers.alt()
-                {
-                    return Some(text_editor::Binding::Custom(Action::Send));
-                }
-                if matches!(
-                    press.key,
-                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
-                ) {
-                    return Some(text_editor::Binding::Unfocus);
-                }
-                text_editor::Binding::from_key_press(press)
+            .key_binding(move |press| {
+                composer_key_binding_for(press, selected, cfg!(target_os = "macos"))
             });
         if !sending && !context.modal_open {
             editor = editor.on_action(Action::Compose);
@@ -1605,6 +1591,7 @@ impl Page {
                 let Some(editing) = &self.editing else {
                     return skipped();
                 };
+                let selected = editing.content.selection_span().selection.is_some();
                 let editor = crate::ui_controls::field::TextEditor::new(
                     format!("Comment on line {}", editing.line),
                     &editing.content,
@@ -1613,21 +1600,8 @@ impl Page {
                 .placeholder("Comment on this line")
                 .padding(space::S)
                 .height(Length::Fixed(72.0))
-                .key_binding(|press| {
-                    if matches!(
-                        press.key,
-                        iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
-                    ) && press.modifiers.command()
-                    {
-                        return Some(text_editor::Binding::Custom(Action::SaveDraft));
-                    }
-                    if matches!(
-                        press.key,
-                        iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
-                    ) {
-                        return Some(text_editor::Binding::Custom(Action::CloseDraft));
-                    }
-                    text_editor::Binding::from_key_press(press)
+                .key_binding(move |press| {
+                    draft_key_binding_for(press, selected, cfg!(target_os = "macos"))
                 })
                 .on_action(Action::Draft);
                 widget::container(
@@ -1790,4 +1764,161 @@ fn pull_request_label(url: &str) -> String {
         .and_then(|(_, number)| number.split(['/', '#', '?']).next())
         .filter(|number| number.chars().all(|ch| ch.is_ascii_digit()) && !number.is_empty())
         .map_or_else(|| url.to_owned(), |number| format!("#{number}"))
+}
+
+fn composer_key_binding_for(
+    press: text_editor::KeyPress,
+    selected: bool,
+    macos: bool,
+) -> Option<text_editor::Binding<Action>> {
+    if matches!(
+        press.key,
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
+    ) && press.modifiers.command()
+        && !press.modifiers.shift()
+        && !press.modifiers.alt()
+    {
+        return Some(text_editor::Binding::Custom(Action::Send));
+    }
+    if matches!(
+        press.key,
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
+    ) {
+        return Some(text_editor::Binding::Unfocus);
+    }
+    crate::repository_widget::text_editor::deletion_for(&press, selected, macos)
+        .or_else(|| text_editor::Binding::from_key_press(press))
+}
+
+fn draft_key_binding_for(
+    press: text_editor::KeyPress,
+    selected: bool,
+    macos: bool,
+) -> Option<text_editor::Binding<Action>> {
+    if matches!(
+        press.key,
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
+    ) && press.modifiers.command()
+    {
+        return Some(text_editor::Binding::Custom(Action::SaveDraft));
+    }
+    if matches!(
+        press.key,
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
+    ) {
+        return Some(text_editor::Binding::Custom(Action::CloseDraft));
+    }
+    crate::repository_widget::text_editor::deletion_for(&press, selected, macos)
+        .or_else(|| text_editor::Binding::from_key_press(press))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::keyboard::{Key, Modifiers, key::Named};
+
+    fn focused(named: Named, modifiers: Modifiers) -> text_editor::KeyPress {
+        text_editor::KeyPress {
+            key: Key::Named(named),
+            modified_key: Key::Named(named),
+            physical_key: iced::keyboard::key::Physical::Unidentified(
+                iced::keyboard::key::NativeCode::Unidentified,
+            ),
+            modifiers,
+            text: None,
+            status: text_editor::Status::Focused { is_hovered: false },
+            repeat: false,
+            composing: false,
+        }
+    }
+
+    #[test]
+    fn candidates_feedback_and_draft_editors_wire_platform_deletions() {
+        for binding in [
+            composer_key_binding_for(focused(Named::Backspace, Modifiers::ALT), false, true),
+            draft_key_binding_for(focused(Named::Backspace, Modifiers::ALT), false, true),
+        ] {
+            assert!(matches!(
+                binding,
+                Some(text_editor::Binding::Sequence(steps))
+                    if matches!(
+                        steps.as_slice(),
+                        [
+                            text_editor::Binding::Select(text_editor::Motion::WordLeft),
+                            text_editor::Binding::Backspace
+                        ]
+                    )
+            ));
+        }
+
+        for binding in [
+            composer_key_binding_for(focused(Named::Backspace, Modifiers::LOGO), false, true),
+            draft_key_binding_for(focused(Named::Backspace, Modifiers::LOGO), false, true),
+        ] {
+            assert!(matches!(
+                binding,
+                Some(text_editor::Binding::Sequence(steps))
+                    if matches!(
+                        steps.as_slice(),
+                        [
+                            text_editor::Binding::Select(text_editor::Motion::Home),
+                            text_editor::Binding::Backspace
+                        ]
+                    )
+            ));
+        }
+
+        for binding in [
+            composer_key_binding_for(focused(Named::Delete, Modifiers::LOGO), false, true),
+            draft_key_binding_for(focused(Named::Delete, Modifiers::LOGO), false, true),
+        ] {
+            assert!(matches!(
+                binding,
+                Some(text_editor::Binding::Sequence(steps))
+                    if matches!(
+                        steps.as_slice(),
+                        [
+                            text_editor::Binding::Select(text_editor::Motion::End),
+                            text_editor::Binding::Delete
+                        ]
+                    )
+            ));
+        }
+
+        assert!(matches!(
+            composer_key_binding_for(focused(Named::Backspace, Modifiers::ALT), true, true),
+            Some(text_editor::Binding::Backspace)
+        ));
+        assert!(matches!(
+            draft_key_binding_for(focused(Named::Backspace, Modifiers::CTRL), false, false),
+            Some(text_editor::Binding::Sequence(steps))
+                if matches!(
+                    steps.as_slice(),
+                    [
+                        text_editor::Binding::Select(text_editor::Motion::WordLeft),
+                        text_editor::Binding::Backspace
+                    ]
+                )
+        ));
+        assert!(matches!(
+            composer_key_binding_for(
+                focused(Named::Enter, Modifiers::COMMAND),
+                false,
+                cfg!(target_os = "macos")
+            ),
+            Some(text_editor::Binding::Custom(Action::Send))
+        ));
+        assert!(matches!(
+            draft_key_binding_for(
+                focused(Named::Enter, Modifiers::COMMAND),
+                false,
+                cfg!(target_os = "macos")
+            ),
+            Some(text_editor::Binding::Custom(Action::SaveDraft))
+        ));
+        assert!(matches!(
+            draft_key_binding_for(focused(Named::Escape, Modifiers::empty()), false, true),
+            Some(text_editor::Binding::Custom(Action::CloseDraft))
+        ));
+    }
 }

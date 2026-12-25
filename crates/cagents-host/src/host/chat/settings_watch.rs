@@ -524,6 +524,15 @@ mod tests {
         );
         watcher.register(chat_id, None, &project, &env, &BTreeSet::new());
 
+        // FSEvents on macOS can deliver directory creation events from the
+        // fixture setup above after the stream starts; drain them before
+        // checking unrelated file writes.
+        #[cfg(target_os = "macos")]
+        {
+            std::thread::sleep(Duration::from_millis(300));
+            drain(&rx);
+        }
+
         // Unrelated file in project root must not trigger a refresh.
         std::fs::write(project.join("README.md"), "hello").unwrap();
         assert!(

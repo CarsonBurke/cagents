@@ -1471,7 +1471,6 @@ fn a_removal_plan_names_the_open_candidates_of_its_worktree() {
             token: Some("token".into()),
         },
         merged_pull_request: None,
-        blocker: None,
     };
     let candidate = |title: &str, worktree: &str| Candidate {
         id: CandidateId::new_v4(),
@@ -2091,7 +2090,7 @@ fn work_setup_init_grammar_and_end_to_end_dry_run_write_and_force() {
 
 #[test]
 fn work_rm_preview_and_dry_run_report_host_plan_blocker() {
-    let make_plan = |blocker: Option<String>| RemovalPlan {
+    let plan = RemovalPlan {
         project: "/repo/.git".into(),
         project_name: "repo".into(),
         item: "feat/metrics-export".into(),
@@ -2112,7 +2111,6 @@ fn work_rm_preview_and_dry_run_report_host_plan_blocker() {
             token: Some("tok-1".into()),
         },
         merged_pull_request: None,
-        blocker,
     };
     let base_args = |dry_run: bool, yes: bool| RemoveArgs {
         item: Some("feat/metrics-export".into()),
@@ -2129,11 +2127,10 @@ fn work_rm_preview_and_dry_run_report_host_plan_blocker() {
 
     let host_blocker = "A chat is running in this worktree (7584e428, metrics). \
         Close it with `cagents agent close 99998888`, then try again.";
-    let blocked_plan = make_plan(Some(host_blocker.into()));
 
     // Without --yes: refuses with the daemon's exact blocker message instead of
     // prompting the user to pass --yes.
-    let preview = match decide_removal(&blocked_plan, &base_args(false, false), None) {
+    let preview = match decide_removal(&plan, Some(host_blocker), &base_args(false, false), None) {
         Err(error) => error,
         Ok(_) => panic!("blocked preview must be refused"),
     };
@@ -2152,7 +2149,7 @@ fn work_rm_preview_and_dry_run_report_host_plan_blocker() {
     // With --dry-run: succeeds and includes the daemon's blocker in both human
     // output and `plan.blocker` JSON.
     let PlanDecision::DryRun(dry_run) =
-        decide_removal(&blocked_plan, &base_args(true, false), None).unwrap()
+        decide_removal(&plan, Some(host_blocker), &base_args(true, false), None).unwrap()
     else {
         panic!("expected DryRun outcome");
     };
@@ -2165,12 +2162,13 @@ fn work_rm_preview_and_dry_run_report_host_plan_blocker() {
 
     // With --dry-run from inside the worktree when the daemon only saw this
     // CLI process itself: warns about the shell without duplicating our own PID.
-    let self_pid_plan = make_plan(Some(format!(
+    let self_pid_blocker = format!(
         "cagents (process {}) is using this worktree; close it and retry",
         std::process::id()
-    )));
+    );
     let PlanDecision::DryRun(inside) = decide_removal(
-        &self_pid_plan,
+        &plan,
+        Some(&self_pid_blocker),
         &base_args(true, false),
         Some(Path::new("/repo/.worktrees/feat-metrics-export/src")),
     )
@@ -2185,12 +2183,43 @@ fn work_rm_preview_and_dry_run_report_host_plan_blocker() {
         inside.human
     );
     assert!(!inside.human.contains("Blocked:"), "{}", inside.human);
+    assert!(
+        inside.data["plan"].get("blocker").is_none(),
+        "{}",
+        inside.data
+    );
+
+    // With --dry-run from inside the worktree when another blocker is present:
+    // keeps both the blocker and the shell warning.
+    let PlanDecision::DryRun(inside_blocked) = decide_removal(
+        &plan,
+        Some(host_blocker),
+        &base_args(true, false),
+        Some(Path::new("/repo/.worktrees/feat-metrics-export/src")),
+    )
+    .unwrap() else {
+        panic!("expected DryRun outcome");
+    };
+    assert!(
+        inside_blocked
+            .human
+            .contains(&format!("Blocked: {host_blocker}")),
+        "{}",
+        inside_blocked.human
+    );
+    assert!(
+        inside_blocked
+            .human
+            .contains("This shell is inside the worktree; leave it before removing."),
+        "{}",
+        inside_blocked.human
+    );
+    assert_eq!(inside_blocked.data["plan"]["blocker"], host_blocker);
 
     // Unblocked plan omits `blocker` in JSON, prompts for --yes on preview,
     // and proceeds when confirmed with --yes.
-    let clean_plan = make_plan(None);
     let PlanDecision::DryRun(clean_dry_run) =
-        decide_removal(&clean_plan, &base_args(true, false), None).unwrap()
+        decide_removal(&plan, None, &base_args(true, false), None).unwrap()
     else {
         panic!("expected DryRun outcome");
     };
@@ -2205,7 +2234,7 @@ fn work_rm_preview_and_dry_run_report_host_plan_blocker() {
         clean_dry_run.human
     );
 
-    let unconfirmed = match decide_removal(&clean_plan, &base_args(false, false), None) {
+    let unconfirmed = match decide_removal(&plan, None, &base_args(false, false), None) {
         Err(error) => error,
         Ok(_) => panic!("unconfirmed removal must require --yes"),
     };
@@ -2218,11 +2247,186 @@ fn work_rm_preview_and_dry_run_report_host_plan_blocker() {
         unconfirmed.message
     );
     let PlanDecision::Proceed { keep, token } =
-        decide_removal(&clean_plan, &base_args(false, true), None).unwrap()
+        decide_removal(&plan, None, &base_args(false, true), None).unwrap()
     else {
         panic!("confirmed removal must proceed");
     };
     assert_eq!((keep, token), (Keep::Nothing, "tok-1".to_owned()));
+}
+
+#[test]
+fn work_rm_blocker_request_falls_back_cleanly_on_older_daemon() {
+    use cagents::{
+        model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
+        terminal_ipc::{
+            ClientEnvelope, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION, ServerEnvelope,
+            ServerMessage, ServerResponse,
+            capabilities::{Capabilities, Capability},
+            named::{Frame, NamedEnvelope, Operation},
+            read_frame, write_frame,
+        },
+    };
+    use std::{io::Read, os::unix::net::UnixStream, thread};
+
+    let plan = RemovalPlan {
+        project: "/repo/.git".into(),
+        project_name: "repo".into(),
+        item: "feat/metrics-export".into(),
+        inspection: cagents::worktree_content::Inspection {
+            path: "/repo/.worktrees/feat-metrics-export".into(),
+            branch: Some("feat/metrics-export".into()),
+            head: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            verdict: Verdict::CommitsKept,
+            landed_in: None,
+            staged: 0,
+            modified: 0,
+            untracked: 0,
+            untracked_bytes: 0,
+            filtered: Vec::new(),
+            nested: Vec::new(),
+            ignored: Vec::new(),
+            ignored_total: 0,
+            token: Some("tok-1".into()),
+        },
+        merged_pull_request: None,
+    };
+    let dry_run_args = RemoveArgs {
+        item: Some("feat/metrics-export".into()),
+        landed: false,
+        project: None,
+        snapshot: false,
+        discard: false,
+        delete_branch: false,
+        dry_run: true,
+        fetch: false,
+        token: None,
+        yes: false,
+    };
+    let request = RemovalBlocker {
+        scope: Scope::Project("/repo/.git".into()),
+        item: "feat/metrics-export".into(),
+    };
+
+    // 1. An older daemon that does not advertise `worktree.removal_blocker.v1`
+    // never receives the named frame; the client returns `Ok(None)` and
+    // `work rm --dry-run` renders the plan without a blocker.
+    let (stream, mut daemon) = UnixStream::pair().unwrap();
+    daemon
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let older_peer = thread::spawn(move || {
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("session"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new("incarnation"),
+        };
+        let connect: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+        let welcome = ServerEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: Some(connect.request_id),
+            proof: proof.clone(),
+            message: ServerMessage::Response {
+                response: ServerResponse::Connected {
+                    proof,
+                    resumed: Vec::new(),
+                },
+            },
+        };
+        let without = Capabilities::supported().without(Capability::WorktreeRemovalBlocker);
+        write_frame(&mut daemon, &without.with_frame(welcome)).unwrap();
+        assert_eq!(daemon.read_to_end(&mut Vec::new()).unwrap(), 0);
+    });
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let older_reply = client
+        .removal_blocker(request.clone(), Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(older_reply, None);
+    drop(client);
+    older_peer.join().unwrap();
+
+    let PlanDecision::DryRun(older_dry_run) =
+        decide_removal(&plan, older_reply.flatten().as_deref(), &dry_run_args, None).unwrap()
+    else {
+        panic!("expected DryRun outcome");
+    };
+    assert!(!older_dry_run.human.contains("Blocked:"));
+    assert!(older_dry_run.data["plan"].get("blocker").is_none());
+
+    // 2. A daemon that advertises `worktree.removal_blocker.v1` receives the
+    // request and returns `Ok(Some(Some(blocker)))`.
+    let (stream, mut daemon) = UnixStream::pair().unwrap();
+    daemon
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let expected_request = request.clone();
+    let host_blocker = "A chat is running in this worktree (7584e428, metrics). \
+        Close it with `cagents agent close 99998888`, then try again.";
+    let current_peer = thread::spawn(move || {
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("session"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new("incarnation"),
+        };
+        let connect: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+        let welcome = ServerEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: Some(connect.request_id),
+            proof: proof.clone(),
+            message: ServerMessage::Response {
+                response: ServerResponse::Connected {
+                    proof: proof.clone(),
+                    resumed: Vec::new(),
+                },
+            },
+        };
+        let with = Capabilities::only(Capability::WorktreeRemovalBlocker);
+        write_frame(&mut daemon, &with.with_frame(welcome)).unwrap();
+        let Some(Frame::Named(named)) = FrameCodec::new(MAX_FRAME_BYTES)
+            .read_decoding(&mut daemon, Frame::<ClientEnvelope>::decode)
+            .unwrap()
+        else {
+            panic!("expected worktree.removal_blocker.v1 named request");
+        };
+        assert_eq!(named.capability(), Some(RemovalBlocker::CAPABILITY));
+        assert_eq!(
+            named.decode_payload::<RemovalBlocker>().unwrap(),
+            expected_request
+        );
+        let reply = NamedEnvelope::new(
+            PROTOCOL_VERSION,
+            named.request_id,
+            proof,
+            RemovalBlocker::CAPABILITY,
+            Some(host_blocker.to_owned()),
+        )
+        .unwrap();
+        write_frame(&mut daemon, &reply.wire()).unwrap();
+    });
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let current_reply = client
+        .removal_blocker(request, Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(current_reply, Some(Some(host_blocker.to_owned())));
+    drop(client);
+    current_peer.join().unwrap();
+
+    let PlanDecision::DryRun(current_dry_run) = decide_removal(
+        &plan,
+        current_reply.flatten().as_deref(),
+        &dry_run_args,
+        None,
+    )
+    .unwrap() else {
+        panic!("expected DryRun outcome");
+    };
+    assert!(
+        current_dry_run
+            .human
+            .contains(&format!("Blocked: {host_blocker}")),
+        "{}",
+        current_dry_run.human
+    );
+    assert_eq!(current_dry_run.data["plan"]["blocker"], host_blocker);
 }
 
 #[test]

@@ -565,7 +565,7 @@ impl Record {
         let _ = unlink_entry(directory, &ledger);
     }
 
-    fn supported_version(&self) -> bool {
+    pub fn supported_version(&self) -> bool {
         match self.kind {
             Kind::Terminal => matches!(self.version, 3..=5),
             Kind::Native => matches!(self.version, 2..=4),

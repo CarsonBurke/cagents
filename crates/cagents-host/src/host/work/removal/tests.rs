@@ -139,29 +139,41 @@ impl Fixture {
     }
 
     fn plan(&self, item: &str) -> RemovalPlan {
-        self.plan_for(
+        match self.process(Request::RemovalPlan {
+            scope: Scope::All,
+            item: item.into(),
+            fetch: false,
+        }) {
+            Ok(Response::RemovalPlan(plan)) => *plan,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn blocker(&self, item: &str) -> Option<String> {
+        self.blocker_for(
             item,
             super::super::super::worktree_removal::RemovalCaller::Unknown,
         )
     }
 
-    fn plan_for(
+    #[cfg(target_os = "linux")]
+    fn blocker_for(
         &self,
         item: &str,
         caller: super::super::super::worktree_removal::RemovalCaller,
-    ) -> RemovalPlan {
-        match self.service.handle().process_for(
-            &self.host,
-            caller,
-            Request::RemovalPlan {
-                scope: Scope::All,
-                item: item.into(),
-                fetch: false,
-            },
-        ) {
-            Ok(Response::RemovalPlan(plan)) => *plan,
-            other => panic!("unexpected {other:?}"),
-        }
+    ) -> Option<String> {
+        self.service
+            .handle()
+            .removal_blocker_for(
+                &self.host,
+                &crate::work::RemovalBlocker {
+                    scope: Scope::All,
+                    item: item.into(),
+                },
+                caller,
+            )
+            .unwrap()
     }
 
     fn remove(
@@ -1431,12 +1443,13 @@ fn unverified_removal_preserves_the_checkout_and_draft_without_creating_a_snapsh
 }
 
 /// An external shell or editor with its working directory inside the worktree
-/// must block both the removal plan and the confirmed removal with the same
-/// refusal, so the plan never reports clean when `--yes` would refuse.
+/// must block both `worktree.removal_blocker.v1` and confirmed removal with the
+/// same refusal, so the plan never reports clean when `--yes` would refuse.
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
 #[test]
-fn removal_plan_and_removal_agree_on_external_process_blockers() {
-    let Some(root) = isolated("removal_plan_and_removal_agree_on_external_process_blockers") else {
+fn removal_blocker_and_removal_agree_on_external_process_blockers() {
+    let Some(root) = isolated("removal_blocker_and_removal_agree_on_external_process_blockers")
+    else {
         return;
     };
     let fixture = Fixture::new(&root);
@@ -1453,7 +1466,10 @@ fn removal_plan_and_removal_agree_on_external_process_blockers() {
         "sleep (process {}) is using this worktree; close it and retry",
         resident.id()
     );
-    assert_eq!(plan.blocker.as_deref(), Some(expected.as_str()));
+    assert_eq!(
+        fixture.blocker("landed").as_deref(),
+        Some(expected.as_str())
+    );
     let token = plan.inspection.token.clone().unwrap();
     let refusal = fixture
         .remove("landed", &token, Keep::Nothing, false)
@@ -1464,8 +1480,8 @@ fn removal_plan_and_removal_agree_on_external_process_blockers() {
     resident.kill().unwrap();
     resident.wait().unwrap();
 
+    assert_eq!(fixture.blocker("landed"), None);
     let clean_plan = fixture.plan("landed");
-    assert_eq!(clean_plan.blocker, None);
     let removed = fixture
         .remove(
             "landed",
@@ -1480,10 +1496,11 @@ fn removal_plan_and_removal_agree_on_external_process_blockers() {
 
 /// Host-only occupancy transitions (starting chats, chat-to-terminal handoffs,
 /// execution startups, and pending/unbound agents) and caller-attributed close
-/// commands must produce the exact same blocker on `RemovalPlan` as `--yes`.
+/// commands must produce the exact same blocker via `removal_blocker_for` as
+/// `--yes`.
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
 #[test]
-fn removal_plan_and_removal_agree_on_host_only_transitions_and_caller_ownership() {
+fn removal_blocker_and_removal_agree_on_host_only_transitions_and_caller_ownership() {
     use crate::{
         agent::Provider,
         agent_execution::{
@@ -1499,7 +1516,7 @@ fn removal_plan_and_removal_agree_on_host_only_transitions_and_caller_ownership(
     use std::time::{Duration, Instant};
 
     let Some(root) =
-        isolated("removal_plan_and_removal_agree_on_host_only_transitions_and_caller_ownership")
+        isolated("removal_blocker_and_removal_agree_on_host_only_transitions_and_caller_ownership")
     else {
         return;
     };
@@ -1508,17 +1525,18 @@ fn removal_plan_and_removal_agree_on_host_only_transitions_and_caller_ownership(
     let clean_token = fixture.plan("landed").inspection.token.unwrap();
 
     let assert_matches = |caller: RemovalCaller, needle: &str| -> String {
-        let plan = fixture.plan_for("landed", caller);
-        let plan_blocker = plan.blocker.clone().expect("plan must report host blocker");
-        assert!(plan_blocker.contains(needle), "{plan_blocker}");
+        let blocker = fixture
+            .blocker_for("landed", caller)
+            .expect("blocker must report host occupancy");
+        assert!(blocker.contains(needle), "{blocker}");
         let removal_err = fixture
             .remove_for("landed", &clean_token, Keep::Nothing, false, caller)
             .unwrap_err();
         assert_eq!(
-            plan_blocker, removal_err,
-            "plan blocker and --yes refusal must match for {caller:?}"
+            blocker, removal_err,
+            "removal blocker and --yes refusal must match for {caller:?}"
         );
-        plan_blocker
+        blocker
     };
 
     // 1. Starting chat (`chat_spawning`), visible only to the host.
@@ -1625,4 +1643,197 @@ fn removal_plan_and_removal_agree_on_host_only_transitions_and_caller_ownership(
         "Ask the person before removing this worktree",
     );
     assert!(!unknown_msg.contains("agent close"), "{unknown_msg}");
+}
+
+/// The `worktree.removal_blocker.v1` named capability answers over the wire
+/// with the exact same caller-attributed message as `--yes` for the person, for
+/// another agent, and for the caller's own chat, and returns `InvalidRequest`
+/// for a missing card.
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
+fn worktree_removal_blocker_named_handler_matches_removal_across_callers() {
+    use crate::{
+        agent::Provider,
+        agent_execution::{
+            Destination, HostedSession, Lineage, Origin, Spec, Submit, Surface, Target,
+        },
+        control::{ControlClient, ControlError},
+        host::worktree_removal::{RemovalCaller, Reservation},
+        model::TerminalId,
+        terminal_ipc::ProtocolErrorCode,
+        work::RemovalBlocker,
+    };
+    use std::{os::unix::net::UnixStream, thread, time::Duration};
+
+    let Some(root) =
+        isolated("worktree_removal_blocker_named_handler_matches_removal_across_callers")
+    else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    fixture
+        .host
+        .services()
+        .set_work(Some(fixture.service.handle()));
+    let landed = fixture.repository.join(".worktrees/landed");
+    let clean_token = fixture.plan("landed").inspection.token.unwrap();
+
+    let ask_over_wire = |client_id: u64,
+                         lineage: Option<Lineage>,
+                         item: &str|
+     -> Result<Option<Option<String>>, ControlError> {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let host = Arc::clone(&fixture.host);
+        let server = thread::spawn(move || {
+            crate::host::client::serve_fixture_user(peer, client_id, host);
+        });
+        let mut client = ControlClient::from_stream(stream).unwrap();
+        if let Some(lineage) = lineage {
+            fixture
+                .host
+                .client_standing()
+                .lock()
+                .agent_clients
+                .insert(client_id, lineage);
+        }
+        let reply = client.removal_blocker(
+            RemovalBlocker {
+                scope: Scope::All,
+                item: item.into(),
+            },
+            Duration::from_secs(5),
+        );
+        drop(client);
+        server.join().unwrap();
+        reply
+    };
+
+    // Unblocked worktree answers `Ok(Some(None))`.
+    assert_eq!(ask_over_wire(10, None, "landed").unwrap(), Some(None));
+
+    // Missing card returns the same `InvalidRequest` error as `RemovalPlan`.
+    let missing = ask_over_wire(11, None, "no-such-card").unwrap_err();
+    assert!(
+        matches!(
+            missing,
+            ControlError::Remote {
+                code: ProtocolErrorCode::InvalidRequest,
+                ..
+            }
+        ),
+        "{missing:?}"
+    );
+
+    // Overlapping removal reservation blocks with the same refusal as `--yes`.
+    {
+        let _reservation = Reservation::install(&fixture.host, &landed).unwrap();
+        let reserved = ask_over_wire(12, None, "landed")
+            .unwrap()
+            .unwrap()
+            .expect("overlapping reservation must block");
+        assert!(reserved.contains("already being removed"), "{reserved}");
+    }
+
+    // Live chat bound to a user-owned agent: person, another agent, and the
+    // chat itself all get the exact same message as confirmed removal (`--yes`).
+    let registry = agent_execution::registry(&fixture.host).unwrap();
+    let accepted = registry
+        .lock()
+        .unwrap()
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                name: Some("metrics".into()),
+                destination: Destination::New(Spec {
+                    provider: Provider::Claude,
+                    account: None,
+                    target: Target {
+                        repository: fixture.repository.clone(),
+                        directory: landed.clone(),
+                        placement: None,
+                    },
+                    surface: Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                }),
+                prompt: "Export metrics".into(),
+                idempotency_key: "metrics-wire-test".into(),
+            },
+            1,
+        )
+        .unwrap();
+    let chat_id = TerminalId::new();
+    let session = crate::chat::fresh_session(
+        Provider::Claude,
+        chat_id,
+        landed.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    registry
+        .lock()
+        .unwrap()
+        .bind_agent(
+            accepted.agent.id,
+            None,
+            HostedSession::Chat(session.clone()),
+        )
+        .unwrap();
+    let handle = crate::chat::runtime::Handle::fixture_waiting_remote();
+    let stream = crate::host::chat::presentation::ChatStream::shared(
+        handle,
+        uuid::Uuid::new_v4(),
+        &session,
+        Default::default(),
+        Default::default(),
+    );
+    fixture.host.lock().unwrap().chats.insert(
+        chat_id,
+        crate::host::chat::Record {
+            console_recipe: None,
+            paired_terminal: None,
+            source_process: None,
+            completion_observed: false,
+            stream,
+        },
+    );
+
+    let agent_prefix: String = accepted.agent.id.to_string().chars().take(8).collect();
+    let other_lineage = Lineage(TerminalId::new());
+    let own_lineage = Lineage(chat_id);
+
+    for (client_id, lineage, caller, needle) in [
+        (
+            20,
+            None,
+            RemovalCaller::User,
+            format!("Close it with `cagents agent close {agent_prefix}`"),
+        ),
+        (
+            21,
+            Some(other_lineage),
+            RemovalCaller::Session(other_lineage),
+            "Ask the person before removing this worktree".into(),
+        ),
+        (
+            22,
+            Some(own_lineage),
+            RemovalCaller::Session(own_lineage),
+            "Your own session is running in this worktree".into(),
+        ),
+    ] {
+        let via_wire = ask_over_wire(client_id, lineage, "landed")
+            .unwrap()
+            .expect("host must support worktree.removal_blocker.v1")
+            .expect("occupied worktree must return a blocker");
+        assert!(via_wire.contains(&needle), "{via_wire}");
+        let via_remove = fixture
+            .remove_for("landed", &clean_token, Keep::Nothing, false, caller)
+            .unwrap_err();
+        assert_eq!(
+            via_wire, via_remove,
+            "worktree.removal_blocker.v1 and --yes must match for {caller:?}"
+        );
+    }
 }

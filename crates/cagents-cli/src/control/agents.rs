@@ -655,6 +655,22 @@ impl WaitTarget {
     }
 }
 
+/// Whether `status`, the latest sample of `target`, ends its wait. Codex working
+/// on a goal is idle for a moment between two turns, so a Codex agent whose run
+/// succeeded has to be idle in two samples in a row. `idle` says whether the
+/// sample before was.
+fn wait_settled(target: WaitTarget, status: &ObservedStatus, idle: &mut bool) -> bool {
+    if !status.state.wait_ready() {
+        *idle = false;
+        return false;
+    }
+    let may_go_on = matches!(target, WaitTarget::Agent { .. })
+        && status.agent.spec.provider == cagents::agent::Provider::Codex
+        && !status.agent.closed
+        && status.state == State::Succeeded;
+    std::mem::replace(idle, true) || !may_go_on
+}
+
 /// The caller's agents a wait on all of them is for: those working, queued or
 /// asking for input.
 fn unfinished(summaries: &[Summary]) -> Vec<WaitTarget> {
@@ -667,7 +683,6 @@ fn unfinished(summaries: &[Summary]) -> Vec<WaitTarget> {
         })
         .collect()
 }
-
 /// Reuse one owned-agent listing for all live observations in a wait pass.
 /// The run record is read separately and can stay cached once it finishes.
 fn observe_wait_turn(
@@ -815,8 +830,10 @@ impl WaitAgents for ControlClient {
                 messages,
             })
         };
+        let mut idle = vec![false; targets.len()];
+        let mut settled = vec![false; targets.len()];
         let mut initial_summaries = None;
-        for &target in targets {
+        for (index, &target) in targets.iter().enumerate() {
             let mut status = match read_wait_run(self, &authority, target, deadline) {
                 Ok(reply) => status_reply(reply)?,
                 Err(error) if is_timeout_error(&error) => {
@@ -839,24 +856,31 @@ impl WaitAgents for ControlClient {
                 }
                 Err(error) => return Err(wait_error(error, &statuses)),
             }
-            let done = any && status.state.wait_ready();
+            settled[index] = wait_settled(target, &status, &mut idle[index]);
             statuses.push(status);
-            if done {
+            if any && settled[index] {
                 return waited(statuses, false, Vec::new());
             }
         }
         loop {
-            let ready = |status: &ObservedStatus| status.state.wait_ready();
             let done = if any {
-                statuses.iter().any(ready)
+                settled.contains(&true)
             } else {
-                statuses.iter().all(ready)
+                !settled.contains(&false)
             };
             if done {
                 return waited(statuses, false, Vec::new());
             }
+            // At the deadline one idle sample has to do.
+            let timed_out = |idle: &[bool]| {
+                if any {
+                    !idle.contains(&true)
+                } else {
+                    idle.contains(&false)
+                }
+            };
             if Instant::now() >= deadline {
-                return waited(statuses, true, Vec::new());
+                return waited(statuses, timed_out(&idle), Vec::new());
             }
             if messages {
                 match read_wait_mail(self, &authority, deadline) {
@@ -879,7 +903,7 @@ impl WaitAgents for ControlClient {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return waited(statuses, true, Vec::new());
+                return waited(statuses, timed_out(&idle), Vec::new());
             }
             // A settled run needs only an activity sample, which comes from
             // a listing of all of this caller's agents.
@@ -891,12 +915,12 @@ impl WaitAgents for ControlClient {
                 };
             thread::sleep(interval.min(remaining));
             if Instant::now() >= deadline {
-                return waited(statuses, true, Vec::new());
+                return waited(statuses, timed_out(&idle), Vec::new());
             }
             let mut summaries = None;
-            for (&target, status) in targets.iter().zip(statuses.iter_mut()) {
+            for (index, (&target, status)) in targets.iter().zip(statuses.iter_mut()).enumerate() {
                 if Instant::now() >= deadline {
-                    return waited(statuses, true, Vec::new());
+                    return waited(statuses, timed_out(&idle), Vec::new());
                 }
                 let mut next = None;
                 if !status.run.state.is_terminal() {
@@ -922,7 +946,8 @@ impl WaitAgents for ControlClient {
                 if let Some(next) = next {
                     *status = next;
                 }
-                if any && ready(status) {
+                settled[index] = wait_settled(target, status, &mut idle[index]);
+                if any && settled[index] {
                     break;
                 }
             }
@@ -1728,7 +1753,49 @@ impl Session {
                 self.connection = None;
             }
         }
+        if super::sessions::has_pending_requests(listing.caller.as_ref(), &listing.sessions) {
+            let times = self.request_times();
+            super::sessions::tell_request_times(&mut listing.caller, &mut listing.sessions, &times);
+        }
         Ok(listing.caller.into_iter().chain(listing.sessions).collect())
+    }
+
+    /// Unix milliseconds when each currently pending request was first
+    /// observed; empty if the daemon predates it or the read fails.
+    fn request_times(&mut self) -> BTreeMap<(TerminalId, String), u64> {
+        let authority = self.context.authority.clone();
+        match self
+            .client()
+            .and_then(|client| client.chat_request_times(authority).map_err(protocol_error))
+        {
+            Ok(times) => times,
+            Err(error) => {
+                tracing::debug!(
+                    error = error.message,
+                    "cannot read when pending requests were asked"
+                );
+                // Its reply may still come, and is no answer to what is asked next.
+                self.connection = None;
+                BTreeMap::new()
+            }
+        }
+    }
+
+    /// The hosted chat ID of `named`, when already known without another
+    /// daemon call.
+    fn chat_id_of(&self, named: &Named) -> Option<TerminalId> {
+        match named {
+            Named::Chat(member) => Some(member.session.id),
+            Named::Agent(agent) => self.summaries.as_deref().and_then(|summaries| {
+                summaries
+                    .iter()
+                    .find(|summary| summary.agent.id == *agent)
+                    .and_then(|summary| match summary.agent.session.as_ref() {
+                        Some(HostedSession::Chat(chat)) => Some(chat.id),
+                        _ => None,
+                    })
+            }),
+        }
     }
 
     /// The daemon's Accounts, which says what new agents start with there.
@@ -2531,12 +2598,27 @@ fn wait_command(
 }
 
 fn requests_command(session: &mut Session, agent: &str) -> Result<CommandOutput, AppError> {
-    let agent = session.any_agent(agent)?.id();
+    let named = session.any_agent(agent)?;
+    let chat_id = session.chat_id_of(&named);
+    let agent = named.id();
     let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
+    let asked_at = if requests.is_empty() {
+        BTreeMap::new()
+    } else {
+        let times = session.request_times();
+        request_asked_at_for(&requests, &times, chat_id)
+    };
+    let now = super::sessions::now_ms();
     Ok(CommandOutput {
         command: "agent.requests",
-        human: requests_lines(agent, &requests, session.handles_about(agent, None)),
-        data: json!({"agent": agent, "requests": requests}),
+        human: requests_lines_at(
+            agent,
+            &requests,
+            session.handles_about(agent, None),
+            &asked_at,
+            now,
+        ),
+        data: json!({"agent": agent, "requests": requests_json(&requests, &asked_at)}),
     })
 }
 
@@ -2547,7 +2629,9 @@ fn answer_command(
     action: String,
     fields: &[String],
 ) -> Result<CommandOutput, AppError> {
-    let agent = session.any_agent(agent)?.id();
+    let named = session.any_agent(agent)?;
+    let chat_id = session.chat_id_of(&named);
+    let agent = named.id();
     if let Some(field) = fields.iter().find(|field| !field.contains('=')) {
         return Err(AppError::new(
             "agent.answer",
@@ -2587,18 +2671,27 @@ fn answer_command(
             return Err(unanswered(error, &handles.name(agent)));
         }
     };
+    let asked_at = if requests.is_empty() {
+        BTreeMap::new()
+    } else {
+        let times = session.request_times();
+        request_asked_at_for(&requests, &times, chat_id)
+    };
+    let now = super::sessions::now_ms();
     let mut human = answered_line(title.as_deref(), &request, &action);
     if !requests.is_empty() {
         human.push_str("\n\n");
-        human.push_str(&requests_lines(
+        human.push_str(&requests_lines_at(
             agent,
             &requests,
             session.handles_about(agent, None),
+            &asked_at,
+            now,
         ));
     }
     Ok(CommandOutput {
         command: "agent.answer",
-        data: json!({"agent": agent, "requests": requests}),
+        data: json!({"agent": agent, "requests": requests_json(&requests, &asked_at)}),
         human,
     })
 }
@@ -2702,13 +2795,35 @@ fn chat_status(session: &mut Session, member: &Member) -> Result<CommandOutput, 
     let chat = member.session.id;
     let agent = AgentId::from_uuid(chat.as_uuid());
     let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
-    let mut human = super::sessions::format_member_line(member);
+    let mut member = member.clone();
+    let needs_times = !requests.is_empty()
+        || member
+            .request
+            .as_ref()
+            .is_some_and(|request| request.asked_at_ms.is_none());
+    let times = if needs_times {
+        session.request_times()
+    } else {
+        BTreeMap::new()
+    };
+    if member
+        .request
+        .as_ref()
+        .is_some_and(|request| request.asked_at_ms.is_none())
+    {
+        super::sessions::tell_request_times(&mut None, std::slice::from_mut(&mut member), &times);
+    }
+    let asked_at = request_asked_at_for(&requests, &times, Some(chat));
+    let now = super::sessions::now_ms();
+    let mut human = super::sessions::format_member_line_at(&member, now);
     if !requests.is_empty() {
         human.push_str("\n\n");
-        human.push_str(&requests_lines(
+        human.push_str(&requests_lines_at(
             agent,
             &requests,
             session.handles(&[chat.to_string()]),
+            &asked_at,
+            now,
         ));
     }
     human.push_str(&format!(
@@ -2718,8 +2833,8 @@ fn chat_status(session: &mut Session, member: &Member) -> Result<CommandOutput, 
     Ok(CommandOutput {
         command: "agent.status",
         data: json!({
-            "session": super::sessions::session_json(member, super::sessions::now_ms()),
-            "requests": requests,
+            "session": super::sessions::session_json(&member, now),
+            "requests": requests_json(&requests, &asked_at),
         }),
         human,
     })
@@ -2799,7 +2914,8 @@ fn settings_line(name: &str, applied: &cagents::agent_execution::AppliedSettings
 /// every session's agent and chat. One whose requests can't be read here,
 /// such as a terminal's, says why and hides none of the others.
 fn all_requests(session: &mut Session, all: bool) -> Result<CommandOutput, AppError> {
-    let waiting: Vec<(AgentId, String)> = if all {
+    let now = super::sessions::now_ms();
+    let waiting: Vec<(AgentId, Option<TerminalId>, String)> = if all {
         session
             .listing()?
             .iter()
@@ -2810,7 +2926,11 @@ fn all_requests(session: &mut Session, all: bool) -> Result<CommandOutput, AppEr
                     || AgentId::from_uuid(member.session.id.as_uuid()),
                     |delegation| delegation.agent,
                 );
-                (agent, super::sessions::format_member_line(member))
+                (
+                    agent,
+                    Some(member.session.id),
+                    super::sessions::format_member_line_at(member, now),
+                )
             })
             .collect()
     } else {
@@ -2818,20 +2938,31 @@ fn all_requests(session: &mut Session, all: bool) -> Result<CommandOutput, AppEr
             .summaries()?
             .iter()
             .filter(|summary| summary.state == State::Waiting)
-            .map(|summary| (summary.agent.id, summary.agent.name.clone()))
+            .map(|summary| {
+                let chat = match summary.agent.session.as_ref() {
+                    Some(HostedSession::Chat(chat)) => Some(chat.id),
+                    _ => None,
+                };
+                (summary.agent.id, chat, summary.agent.name.clone())
+            })
             .collect();
         let handles = session.handles(&[]);
         waiting
             .into_iter()
-            .map(|(agent, name)| {
+            .map(|(agent, chat, name)| {
                 let name = name.map(|name| format!(" {name}")).unwrap_or_default();
-                (agent, format!("agent {}{name}", handles.name(agent)))
+                (agent, chat, format!("agent {}{name}", handles.name(agent)))
             })
             .collect()
     };
+    let times = if waiting.is_empty() {
+        BTreeMap::new()
+    } else {
+        session.request_times()
+    };
     let mut asked = Vec::with_capacity(waiting.len());
     let mut blocks = Vec::with_capacity(waiting.len());
-    for (agent, line) in waiting {
+    for (agent, chat_id, line) in waiting {
         let read = session
             .call(Operation::Requests(agent))
             .and_then(requests_reply);
@@ -2840,11 +2971,15 @@ fn all_requests(session: &mut Session, all: bool) -> Result<CommandOutput, AppEr
             Ok(requests) if requests.is_empty() => {}
             Ok(requests) => {
                 let handles = session.handles_about(agent, None);
+                let asked_at = request_asked_at_for(&requests, &times, chat_id);
                 blocks.push(format!(
                     "{line}\n{}",
-                    requests_lines(agent, &requests, handles)
+                    requests_lines_at(agent, &requests, handles, &asked_at, now)
                 ));
-                asked.push(json!({"agent": agent, "requests": requests}));
+                asked.push(json!({
+                    "agent": agent,
+                    "requests": requests_json(&requests, &asked_at),
+                }));
             }
             Err(error) => {
                 blocks.push(format!("{line}\nCan't be answered here: {}", error.message));
@@ -3905,13 +4040,79 @@ fn runs_steps(
         .collect()
 }
 
+/// Matches `requests` against daemon-reported request observation times,
+/// preferring an exact `(chat_id, request.id)` lookup when `chat_id` is known
+/// and falling back to a unique `request.id` match otherwise.
+fn request_asked_at_for(
+    requests: &[cagents::chat::Request],
+    times: &BTreeMap<(TerminalId, String), u64>,
+    chat_id: Option<TerminalId>,
+) -> BTreeMap<String, u64> {
+    let mut matched = BTreeMap::new();
+    for request in requests {
+        let found = chat_id
+            .and_then(|chat_id| times.get(&(chat_id, request.id.clone())).copied())
+            .or_else(|| {
+                let mut matches = times
+                    .iter()
+                    .filter(|((_, id), _)| id.as_str() == request.id.as_str())
+                    .map(|(_, &at)| at);
+                let first = matches.next()?;
+                matches.next().is_none().then_some(first)
+            });
+        if let Some(at) = found {
+            matched.insert(request.id.clone(), at);
+        }
+    }
+    matched
+}
+
+/// Serializes `requests` as JSON, adding `"asked_at_ms"` to each object only
+/// when its first-observed timestamp is known.
+fn requests_json(
+    requests: &[cagents::chat::Request],
+    asked_at: &BTreeMap<String, u64>,
+) -> Vec<Value> {
+    requests
+        .iter()
+        .map(|request| {
+            let mut value = json!(request);
+            if let Some(&ms) = asked_at.get(&request.id)
+                && let Some(object) = value.as_object_mut()
+            {
+                object.insert("asked_at_ms".into(), json!(ms));
+            }
+            value
+        })
+        .collect()
+}
+
+#[cfg(test)]
 fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: Handles) -> String {
+    requests_lines_at(agent, requests, handles, &BTreeMap::new(), 0)
+}
+
+fn requests_lines_at(
+    agent: AgentId,
+    requests: &[cagents::chat::Request],
+    handles: Handles,
+    asked_at: &BTreeMap<String, u64>,
+    now_ms: u64,
+) -> String {
     if requests.is_empty() {
         return format!("Agent {} is not waiting on anything", handles.name(agent));
     }
     let mut lines = Vec::new();
     for request in requests {
-        lines.push(format!("request {}: {}", request.id, request.title));
+        match asked_at.get(&request.id).copied() {
+            Some(since_ms) => lines.push(format!(
+                "request {}: {} (waiting {})",
+                request.id,
+                request.title,
+                super::format::elapsed(since_ms, now_ms),
+            )),
+            None => lines.push(format!("request {}: {}", request.id, request.title)),
+        }
         // A description, such as a plan, may run to many lines.
         lines.extend(
             request
