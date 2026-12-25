@@ -3,7 +3,6 @@ package dev.cagents.mobile.android.ui
 import android.content.Context
 import android.net.Uri
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -66,12 +65,16 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     /** What the message box has opened, while it is open. */
     var sheet by mutableStateOf<ChatSheet?>(null)
 
-    /** Asks the composer's field for focus, as choosing "Commands" does; counts requests. */
-    var focusRequests by mutableIntStateOf(0)
+    /** Whether the composer's field is to take focus, as after choosing "Commands" or a photo, until it has. */
+    var wantsFocus by mutableStateOf(false)
         private set
 
     fun focusField() {
-        focusRequests++
+        wantsFocus = true
+    }
+
+    fun focused() {
+        wantsFocus = false
     }
 
     /** Whether the draft is to show although a decision waits, since something was just added to it. */

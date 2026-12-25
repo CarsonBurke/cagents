@@ -56,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -825,8 +826,10 @@ internal fun NewWorkSheet(
     }
     val startsWithFiles = !remote.lacks(Feature.StartAttachments)
     // They live with the sheet rather than its list, so their answer outlasts it.
-    val photos = rememberPhotoSources(attached, MAX_UPLOAD_IMAGES, attached::say)
-    val chooseFiles = rememberFilePicker(attached, MAX_UPLOAD_IMAGES, attached::say)
+    // The words that go with it are written next.
+    var added by remember { mutableStateOf(false) }
+    val photos = rememberPhotoSources(attached, MAX_UPLOAD_IMAGES, attached::say) { added = true }
+    val chooseFiles = rememberFilePicker(attached, MAX_UPLOAD_IMAGES, attached::say) { added = true }
     // Ended mid-start before the message could be kept, a retry needs it again.
     val lacksPrompt = run.restored && progress.memory.lacksPrompt(prompt, attached.images, attached.outgoing)
     // The message is fixed only once the agent may have been asked for with it.
@@ -945,6 +948,13 @@ internal fun NewWorkSheet(
             if (!opened && run.restored && project != null) {
                 opened = true
                 runCatching { field.requestFocus() }
+            }
+        }
+        val window = LocalWindowInfo.current
+        LaunchedEffect(added) {
+            if (added) {
+                field.focusIn(window)
+                added = false
             }
         }
         val starting = busy || started != null

@@ -239,8 +239,8 @@ internal fun ComposerSheets(vm: MainViewModel, session: String, view: Conversati
     val changeable = conversation?.loaded == true && conversation.ended == null && conversation.state.run { !exited && readOnly == null }
     LaunchedEffect(changeable) { if (!changeable) watch.sheet = null }
     val photoLimit = photoLimit(view.capabilities)
-    val photos = rememberPhotoSources(watch.attached, photoLimit, vm::tell)
-    val chooseFiles = rememberFilePicker(watch.attached, photoLimit, vm::tell)
+    val photos = rememberPhotoSources(watch.attached, photoLimit, vm::tell, onAdded = watch::focusField)
+    val chooseFiles = rememberFilePicker(watch.attached, photoLimit, vm::tell, onAdded = watch::focusField)
     if (conversation == null || !changeable) return
     when (watch.sheet) {
         ChatSheet.Add -> ComposerSheet(vm, session, conversation, view.capabilities, live, watch, photos, photoLimit, chooseFiles)
