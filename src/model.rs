@@ -478,7 +478,8 @@ pub struct StoppingChat {
     #[serde(default)]
     pub title: String,
     /// Receipt to read when the daemon accepted or may have accepted the stop.
-    /// Legacy saves have no receipt and submit the outstanding close once.
+    /// Without one the stop was never sent; a later window offers it again
+    /// rather than send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_receipt: Option<uuid::Uuid>,
     /// Why the daemon refused to stop it. `None` while its answer is still

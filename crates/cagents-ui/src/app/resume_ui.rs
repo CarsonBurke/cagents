@@ -2952,6 +2952,12 @@ impl Cagents {
         if let Some(task) = self.defer_retiring_conversation(&entry, read_history) {
             return task;
         }
+        // One whose stop couldn't be sent yet keeps running instead, and
+        // reopens as that.
+        if !read_history && let Some(kept) = self.keep_running_to_reopen(&entry.session) {
+            let reopened = self.resume_saved_conversation_checked(entry, read_history);
+            return Task::batch([kept, reopened]);
+        }
         // A conversation still stopping after its pane closed reopens on a
         // pane put in place now, which attaches once it has stopped rather
         // than beside the provider being ended.
