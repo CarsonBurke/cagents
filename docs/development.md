@@ -3771,6 +3771,11 @@ harness, it provides:
   steps script run under `set -e`; that happens only where shots were edited,
   never on the host. `raw/` holds the unedited originals, so never publish
   from it.
+- **Earlier shots are named.** A `--remote` task keeps its shots from one
+  `pair` to the next, so several steps files can fill one comparison. `pair`
+  ends by naming the pictures it took and those from before it, which may show
+  a revision that has changed since. `pair --together` first moves the earlier
+  ones to the task's `earlier/`, except those you edited.
 - **Identities at shot time.** The native app replaces deliverable account
   addresses with aliases in evidence sessions. The same task uses the same
   aliases across launches and sides that support redaction. Fixture addresses

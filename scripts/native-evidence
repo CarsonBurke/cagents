@@ -2635,6 +2635,8 @@ print(width)
             "$(cat "$state/width")" "$(magick identify -format '%wx%h' "$task/raw/$side-$name.webp")"
     } >"$manifest.new"
     mv -- "$manifest.new" "$manifest"
+    # What `--remote pair`, which empties this first, says it took.
+    printf '%s\n' "$side-$name.webp" >>"$state/taken"
     # Early word of an identity in the capture, from this host's OCR; the
     # check that refuses it is the one before publishing.
     /usr/bin/python3 -I "$tool_root/scripts/pr-screenshots" scan --warn "$task/raw/$side-$name.webp" >&2 || true
