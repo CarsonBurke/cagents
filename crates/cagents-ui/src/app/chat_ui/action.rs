@@ -554,7 +554,10 @@ pub enum Action {
     ComposerActions(Target, bool),
     /// What the reader has typed into the `+` menu's search.
     ComposerActionsQuery(Target, String),
-    /// Enter in the `+` menu's search: its first row that can be pressed.
+    /// Down or, when true, Up in the `+` menu's search: marks another row for
+    /// Enter to take.
+    ComposerActionsStep(Target, bool),
+    /// Enter in the `+` menu's search: the row it marks.
     ComposerActionsSubmit(Target),
     /// The `+` menu's search took the keyboard or lost it.
     ComposerSearchFocus(Target, bool),
@@ -1204,6 +1207,7 @@ impl Action {
             Self::MoveDraftOffMissingProvider(..) => "MoveDraftOffMissingProvider",
             Self::ComposerActions(..) => "ComposerActions",
             Self::ComposerActionsQuery(..) => "ComposerActionsQuery",
+            Self::ComposerActionsStep(..) => "ComposerActionsStep",
             Self::ComposerActionsSubmit(..) => "ComposerActionsSubmit",
             Self::ComposerSearchFocus(..) => "ComposerSearchFocus",
             Self::ComposerName(..) => "ComposerName",
