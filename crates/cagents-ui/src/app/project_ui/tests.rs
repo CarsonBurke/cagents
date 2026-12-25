@@ -2144,6 +2144,252 @@ fn a_new_pane_requires_confirmation_even_if_a_held_deletion_was_also_blocked() {
     assert!(!app.project_ui.is_deleting(linked.id));
 }
 
+/// What the repository pane `card` shows.
+fn repository_view(app: &mut Cagents, card: CardId) -> &mut RepositoryView {
+    let CardKind::Repository(view) = &mut app.card_state_mut(card).unwrap().kind else {
+        panic!("a repository pane")
+    };
+    view
+}
+
+/// A repository pane filed under `target`'s worktree with no file chosen.
+fn removal_file_list(app: &mut Cagents, target: &Target) -> CardId {
+    let card = removal_pane(app, target, false, "list.rs");
+    let view = repository_view(app, card);
+    view.selected_file = None;
+    let view = view.clone();
+    app.cards.insert(
+        card,
+        CardRuntime::Repository(Box::new(
+            repository_widget::RepositoryRuntime::file_list_fixture(view, &[]),
+        )),
+    );
+    card
+}
+
+/// A held deletion asks again about work nobody confirmed, not about a pane
+/// that only went on with its own.
+#[test]
+fn a_held_deletion_asks_about_other_work_in_a_pane_but_not_the_same_going_on() {
+    type Pane = fn(&mut Cagents, &Target) -> CardId;
+    type Change = fn(&mut Cagents, &Target, CardId);
+    let editor: Pane = |app, target| removal_pane(app, target, false, "main.rs");
+    // Filed under the worktree while it shows the main checkout.
+    let editor_elsewhere: Pane = |app, target| {
+        let card = removal_pane(app, target, false, "main.rs");
+        repository_view(app, card).worktree = target.repository.clone();
+        card
+    };
+    let terminal: Pane = |app, target| {
+        let mut state = super::super::tests::terminal_card_state();
+        let card = state.id;
+        let CardKind::Terminal(session) = &mut state.kind else {
+            panic!("a terminal")
+        };
+        session.launch.working_directory = target.path.clone();
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(state);
+        durable.card_scopes.insert(card, target.path.clone());
+        app.cards.insert(card, CardRuntime::Loading);
+        card
+    };
+    let chat: Pane = |app, target| {
+        drop(app.new_native_chat(crate::agent::Provider::Claude, Some(target.path.clone())));
+        app.workspace.focused().unwrap()
+    };
+    let cases: [(&str, Pane, Change, bool); 9] = [
+        ("an editor left alone", editor, |_, _, _| {}, false),
+        (
+            "another file in the editor",
+            editor,
+            |app, _, card| repository_view(app, card).selected_file = Some("other.rs".into()),
+            false,
+        ),
+        (
+            "the editor moved to another channel",
+            editor,
+            |app, _, card| {
+                let [from, to] = &mut Arc::make_mut(&mut app.durable).channels[..] else {
+                    panic!("two channels")
+                };
+                from.cards.clear();
+                to.cards.push(card);
+            },
+            false,
+        ),
+        (
+            "the editor went to another worktree",
+            editor,
+            |app, target, card| {
+                repository_view(app, card).worktree = target.repository.clone();
+            },
+            true,
+        ),
+        (
+            "an editor came from another worktree",
+            editor_elsewhere,
+            |app, target, card| repository_view(app, card).worktree = target.path.clone(),
+            true,
+        ),
+        (
+            "the terminal was attached to its session",
+            terminal,
+            |app, _, card| {
+                let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind
+                else {
+                    panic!("a terminal")
+                };
+                session.continuity = TerminalContinuity::Live {
+                    host_session_id: "removal-fixture".into(),
+                    boot_id: "removal-boot".into(),
+                    host_incarnation: "removal-host".into(),
+                };
+            },
+            false,
+        ),
+        (
+            "another terminal in its place",
+            terminal,
+            |app, _, card| {
+                let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind
+                else {
+                    panic!("a terminal")
+                };
+                session.id = TerminalId::new();
+            },
+            true,
+        ),
+        ("a chat left alone", chat, |_, _, _| {}, false),
+        (
+            "another chat in its place",
+            chat,
+            |app, _, card| {
+                let CardKind::Chat(session) = &mut app.card_state_mut(card).unwrap().kind else {
+                    panic!("a chat")
+                };
+                session.id = TerminalId::new();
+            },
+            true,
+        ),
+    ];
+    removal_callback_test(move || {
+        for (case, pane, change, asks) in cases {
+            let (mut app, _root, target) = removal_lsp_app();
+            let id = target.worktree.unwrap();
+            let card = pane(&mut app, &target);
+            let channel = |cards| crate::model::ProjectChannel {
+                title_source: Default::default(),
+                id: ChannelId::new(),
+                project_id: target.project,
+                title: "Channel".into(),
+                ordinal: 0,
+                shared: false,
+                cards,
+                focused: None,
+                checkout: None,
+            };
+            Arc::make_mut(&mut app.durable).channels = vec![channel(vec![card]), channel(vec![])];
+            begin_removal(&mut app, &target);
+            let capture = app.capture_worktree_removal(&target);
+            assert_eq!(capture.cards.len(), 1, "{case}");
+            app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+            assert_eq!(
+                app.run_worktree_deletion(target.clone(), capture).units(),
+                0
+            );
+
+            change(&mut app, &target, card);
+            app.set_workspace_reopening(None);
+            drop(app.resume_workspace_worktree_deletions());
+            assert_eq!(
+                app.project_ui.deletions[&id]
+                    .failure
+                    .as_ref()
+                    .is_some_and(|failure| failure.reconfirm),
+                asks,
+                "{case}"
+            );
+        }
+    });
+}
+
+/// The project is often read again while Git deletes the worktree. Its panes
+/// are still the same: an empty one closes, and one that holds something moves
+/// to the main checkout rather than stay under a worktree that is gone.
+#[test]
+fn a_deletion_settles_its_panes_after_the_project_was_read_again() {
+    removal_callback_test(|| {
+        let (mut app, _root, target) = removal_lsp_app();
+        let empty = removal_file_list(&mut app, &target);
+        let clean = removal_pane(&mut app, &target, false, "main.rs");
+        let dirty = removal_pane(&mut app, &target, true, "");
+        // Not loaded, so only its saved state says what it shows.
+        let parked = removal_pane(&mut app, &target, false, "parked.rs");
+        app.cards.insert(parked, CardRuntime::Loading);
+        let chosen_since = removal_file_list(&mut app, &target);
+        let went_elsewhere = removal_file_list(&mut app, &target);
+        let capture = app.capture_worktree_removal(&target);
+
+        app.repository_load.next_generation(target.project);
+        repository_view(&mut app, chosen_since).selected_file = Some("lib.rs".into());
+        repository_view(&mut app, went_elsewhere).worktree = target.repository.clone();
+        let repository = target.repository.clone();
+        drop(app.update(Message::ProjectUi(Action::Deleted {
+            target,
+            capture: Box::new(capture),
+            result: Ok(Box::default()),
+        })));
+
+        assert!(!app.card_state(empty).unwrap().existence.is_open());
+        assert_eq!(app.durable.card_scopes.get(&empty), None);
+        for (pane, card) in [
+            ("clean", clean),
+            ("dirty", dirty),
+            ("parked", parked),
+            ("chosen since", chosen_since),
+            ("went elsewhere", went_elsewhere),
+        ] {
+            assert!(app.card_state(card).unwrap().existence.is_open(), "{pane}");
+            assert_eq!(
+                app.durable.card_scopes.get(&card),
+                Some(&repository),
+                "{pane}"
+            );
+        }
+        let runtime = crate::app::tests::repository_runtime(&app, dirty);
+        assert_eq!(runtime.editor_text().as_deref(), Some("unsaved\n"));
+    });
+}
+
+/// By the time the answer comes, someone may have created another worktree at
+/// the same path. A pane there shows that one.
+#[test]
+fn a_deletion_leaves_panes_to_a_worktree_created_again_at_its_path() {
+    removal_callback_test(|| {
+        let (mut app, _root, target) = removal_lsp_app();
+        let empty = removal_file_list(&mut app, &target);
+        let capture = app.capture_worktree_removal(&target);
+        let worktree = app.sidebar_model.projects[0]
+            .worktrees
+            .iter_mut()
+            .find(|worktree| Some(worktree.id) == target.worktree)
+            .unwrap();
+        *worktree = SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            target.path.clone(),
+            Some("feature".into()),
+        );
+        let path = target.path.clone();
+        drop(app.update(Message::ProjectUi(Action::Deleted {
+            target,
+            capture: Box::new(capture),
+            result: Ok(Box::default()),
+        })));
+        assert!(app.card_state(empty).unwrap().existence.is_open());
+        assert_eq!(app.durable.card_scopes.get(&empty), Some(&path));
+    });
+}
+
 fn row(app: &Cagents, id: WorktreeId) -> Option<&SidebarWorktree> {
     app.sidebar_model
         .projects
