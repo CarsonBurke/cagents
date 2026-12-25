@@ -214,6 +214,8 @@ impl SidebarProjectsProps {
             editors: &self.external_editors,
             device: self.device.as_deref(),
             primary: false,
+            unreadable: false,
+            selected_undeletable: 0,
             known_pull_request: false,
             unborn: false,
             steward: self.steward_queue,
@@ -1858,7 +1860,7 @@ pub(super) fn folded_contents(channels: usize, others: usize, noun: &str) -> Str
 #[derive(Default)]
 pub(super) struct ProjectIdentityDetails<'a> {
     contents: Option<&'a str>,
-    /// What the list draws under this row besides the project's channels.
+    /// What the list draws under this row.
     listed: navigation::Listed,
     scheduled: Option<&'a str>,
     /// What the header's trailing indicator shows, which its name says in
@@ -3228,6 +3230,8 @@ pub(super) fn compact_project_identity(
     let chip = rail::project_chip(project.avatar.as_ref(), initials, color, false);
     let news = Unfinished::news(unfinished, nav.project_attention(project.id));
     let mut description = project.name.clone();
+    let failure = project.read_failure().map(unreadable_caption);
+    let unreadable = failure.is_some();
     for worktree in &project.worktrees {
         use std::fmt::Write as _;
         let selected = nav.selection
@@ -3237,18 +3241,25 @@ pub(super) fn compact_project_identity(
             });
         let _ = write!(
             description,
-            "\n{}{}: {}",
+            "\n{}{}",
             if selected { "Selected " } else { "" },
             worktree.label(),
-            status_summary(
-                worktree.detached,
-                worktree.locked,
-                worktree.dirty.as_ref(),
-                worktree.untracked_omitted,
-                worktree.ahead,
-                worktree.behind
-            )
         );
+        // What the last read found is out of date once a read fails.
+        if !unreadable {
+            let _ = write!(
+                description,
+                ": {}",
+                status_summary(
+                    worktree.detached,
+                    worktree.locked,
+                    worktree.dirty.as_ref(),
+                    worktree.untracked_omitted,
+                    worktree.ahead,
+                    worktree.behind
+                )
+            );
+        }
         let worktree_news = nav
             .worktree_attention(project.id, worktree.id)
             .description();
@@ -3269,8 +3280,6 @@ pub(super) fn compact_project_identity(
         tip.push('\n');
         tip.push_str(&news);
     }
-    let failure = project.read_failure().map(unreadable_caption);
-    let unreadable = failure.is_some();
     for line in failure
         .into_iter()
         .chain(unfinished.map(|left| left.described.to_string()))
@@ -5107,6 +5116,7 @@ impl widget::menu::Action for ChannelContextCommand {
 
 pub(super) fn worktree_accessible_name(
     worktree: &SidebarWorktree,
+    unreadable: bool,
     WorktreeRowState {
         attention,
         has_panes,
@@ -5116,7 +5126,9 @@ pub(super) fn worktree_accessible_name(
         ..
     }: &WorktreeRowState,
 ) -> Cow<'static, str> {
-    let mut name = if *has_panes {
+    let mut name = if unreadable {
+        worktree.unavailable_name(*has_panes)
+    } else if *has_panes {
         worktree.chrome.accessible_name.to_string()
     } else {
         worktree.chrome.paneless_accessible_name.to_string()
@@ -5203,9 +5215,14 @@ pub(super) fn worktree_view(
     } = row_state;
     let scheduled = row_state.scheduled.as_deref();
     let chrome = &worktree.chrome;
+    // Whether the checkout is still there is not known, so its row recedes
+    // and keeps only what leads to the panes in it.
+    let failure = project.read_failure();
+    let unreadable = failure.is_some();
     // A merged pull request's worktree has served its purpose, so hovering
     // it offers to delete it.
     let quick_delete = !primary
+        && !unreadable
         && worktree
             .pull_request()
             .is_some_and(|pr| pr.state == Some(WorktreePullRequestState::Merged));
@@ -5214,7 +5231,11 @@ pub(super) fn worktree_view(
     let grid = RowGrid::child(compact);
     let deletion = worktree.deletion.as_ref();
     let deleting = deletion == Some(&RowDeletion::Deleting);
-    let ink = row_state.ink();
+    let ink = if unreadable {
+        RowInk::Muted
+    } else {
+        row_state.ink()
+    };
     // How much of the row's end its status takes, with what follows it.
     let mut status_width = 0.0_f32;
     let mut content = if compact {
@@ -5224,7 +5245,7 @@ pub(super) fn worktree_view(
         // look like it wanted attention.
         let mut attention = attention;
         attention.union(AttentionSummary::card(activity, agent_update, None));
-        let glyph = if deleting {
+        let glyph = if deleting || unreadable {
             worktree_glyph_muted(rail::CHILD_GLYPH)
         } else {
             row_glyph(WorkspaceGlyph::Worktree(worktree), ink, rail::CHILD_GLYPH)
@@ -5249,7 +5270,7 @@ pub(super) fn worktree_view(
             _ => RowStatus::split(worktree_status(&row_state)),
         };
         status_width = width;
-        let glyph = if deleting {
+        let glyph = if deleting || unreadable {
             worktree_glyph_muted(CHILD_ROW_ICON_SIZE).into()
         } else {
             worktree_status_icon(worktree, false, ink)
@@ -5279,7 +5300,13 @@ pub(super) fn worktree_view(
     };
     let icon = f32::from(ROW_ICON_SIZE);
     if !compact && !deleting {
-        let indicators = worktree_indicators(worktree);
+        // Changes, reviews and checks are what the last read found, and
+        // nothing brings them up to date.
+        let indicators = if unreadable {
+            WorktreeIndicators::default()
+        } else {
+            worktree_indicators(worktree)
+        };
         if show_changes_icons && let Some(label) = indicators.dirty {
             content = content.push(status_icon(
                 Icon::Changes,
@@ -5340,11 +5367,12 @@ pub(super) fn worktree_view(
     // A worktree on its way out is not somewhere to go: opening it would start
     // sessions in a directory Git is about to remove.
     let inert = modal_open || deleting;
+    let name = worktree_accessible_name(worktree, unreadable, &row_state);
     let action = grid
         .control(content, selected)
         .id(worktree_row_id("worktree.open", project_id, worktree.id))
         .name(with_deletion_name(
-            worktree_accessible_name(worktree, &row_state),
+            name,
             "worktree",
             &chrome.label,
             deletion,
@@ -5354,13 +5382,21 @@ pub(super) fn worktree_view(
             inert,
         ));
     let action: Element<'static, SidebarAction> = action.into();
-    let mut tooltip = Cow::Borrowed(chrome.tooltip.as_ref());
+    let mut tooltip = if unreadable {
+        Cow::Owned(worktree.unavailable_tooltip())
+    } else {
+        Cow::Borrowed(chrome.tooltip.as_ref())
+    };
     if !deleting {
-        for line in row_state
-            .unfinished
-            .as_ref()
-            .map(|left| left.described.to_string())
+        for line in failure
+            .map(unreadable_caption)
             .into_iter()
+            .chain(
+                row_state
+                    .unfinished
+                    .as_ref()
+                    .map(|left| left.described.to_string()),
+            )
             .chain(row_state.background.as_deref().map(str::to_owned))
             .chain(scheduled.map(scheduled_line))
         {
@@ -5369,10 +5405,22 @@ pub(super) fn worktree_view(
             tooltip.push_str(&line);
         }
     }
+    let description = if unreadable {
+        let mut lines = Vec::new();
+        if worktree.branch.is_some() {
+            lines.push(worktree.path.display().to_string());
+        }
+        if !deleting && let Some(failure) = failure {
+            lines.push(unreadable_caption(failure));
+        }
+        lines.join("\n")
+    } else {
+        chrome.description.to_string()
+    };
     let action = crate::interaction::tooltip_described(
         action,
         rail_tooltip(&tooltip, deletion, compact),
-        chrome.description.to_string(),
+        description,
     );
     let action = if quick_delete {
         row_quick_delete(
@@ -5405,6 +5453,7 @@ pub(super) fn worktree_view(
             github,
             ProjectMenus {
                 primary,
+                unreadable,
                 known_pull_request: worktree.pull_request().is_some(),
                 unborn: worktree.unborn,
                 ..menus
@@ -5427,7 +5476,7 @@ pub(super) fn worktree_view(
                     project_id,
                     worktree_id: worktree.id,
                 },
-                modal_open,
+                modal_open || unreadable,
             ),
             retry_id: worktree_row_id("worktree.retry-delete", project_id, worktree.id),
             dismiss: gated(
@@ -5442,7 +5491,8 @@ pub(super) fn worktree_view(
     ))
 }
 
-/// The plain worktree glyph, muted: a worktree being created or deleted.
+/// The plain worktree glyph, muted: a worktree being created or deleted, or
+/// one of a project that could not be read.
 fn worktree_glyph_muted(size: u16) -> widget::Container<'static, SidebarAction, cosmic::Theme> {
     widget::container(widget::icon(worktree_icon()).size(size)).class(theme::Container::custom(
         |theme| cosmic::iced::widget::container::Style {
