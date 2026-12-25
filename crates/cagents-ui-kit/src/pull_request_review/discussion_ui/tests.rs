@@ -665,11 +665,11 @@ fn cursor_and_selection_in_a_draft_do_not_dirty_the_review_cache() {
         text_editor::Action::Click(cosmic::iced::Point::ORIGIN),
     ] {
         drop(state.update_discussion(Action::Composer(action.clone())));
-        assert!(!state.cache_dirty);
+        assert!(!state.cache_dirty && !state.drafts_dirty);
         assert!(state.discussion.drafts_saved);
 
         drop(state.update_discussion(Action::Summary(action)));
-        assert!(!state.cache_dirty);
+        assert!(!state.cache_dirty && !state.drafts_dirty);
         assert!(state.discussion.drafts_saved);
     }
 }
@@ -682,9 +682,11 @@ fn an_edit_in_a_draft_dirties_the_review_cache() {
 
     for action in [Action::Composer(typed.clone()), Action::Summary(typed)] {
         state.cache_dirty = false;
+        state.drafts_dirty = false;
         state.discussion.drafts_saved = true;
         drop(state.update_discussion(action));
-        assert!(state.cache_dirty);
+        assert!(state.drafts_dirty);
+        assert!(!state.cache_dirty, "the review is as it was");
         assert!(!state.discussion.drafts_saved);
     }
 
@@ -2003,6 +2005,80 @@ fn a_quoted_comment_is_cut_to_its_first_line() {
     assert_eq!(first_line(&long[2..]), Some("é".repeat(80)));
 }
 
+/// Another window can't have taken a comment from a save that was replaced
+/// before it was written, but can have from an earlier one of the same text.
+#[test]
+fn a_cancelled_comment_forgets_the_save_that_never_was() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut state = ready();
+    state.cache = Some(Arc::new(cache::JsonStore::new(
+        directory.path().join("cache"),
+    )));
+    let versions = |state: &State| -> Vec<String> {
+        (state.discussion.saving.iter())
+            .map(|save| save.version.clone())
+            .collect()
+    };
+    let basis = |state: &State| state.discussion.cancelled.last().unwrap().basis.clone();
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Why twice?");
+    // Begun as far as is known here, as its answer never comes.
+    drop(state.persist_cache());
+    let begun = versions(&state)[0].clone();
+
+    state.drafts_dirty = true;
+    let waits = state.persist_cache();
+    let waiting = versions(&state)[1].clone();
+    drop(state.update_discussion(Action::Cancel));
+    assert_eq!(basis(&state), Some(waiting.clone()));
+    drop(state.persist_cache());
+    assert!(!versions(&state).contains(&waiting));
+    assert_eq!(basis(&state), Some(begun.clone()));
+
+    drop(state.update_discussion(Action::Undo));
+    write_draft(&mut state, " Once will do.");
+    drop(state.persist_cache());
+    drop(state.update_discussion(Action::Cancel));
+    assert!(basis(&state).is_some_and(|basis| basis != begun));
+    drop(state.persist_cache());
+    assert_eq!(basis(&state), None);
+    assert_eq!(versions(&state).len(), 2);
+    drop(waits);
+}
+
+/// What is written while a comment is on its way is saved after GitHub's
+/// answer, as saving it before would lose that the comment was sent.
+#[tokio::test]
+async fn what_is_written_during_a_send_is_saved_after_it() {
+    use reanchor_receipt_tests::outputs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cache::Store> =
+        Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+    let (mut state, _) = commented("Reads well.");
+    state.git = Arc::new(RemoteOnly);
+    state.cache = Some(store.clone());
+    let key = state.snapshot().unwrap().key;
+    let posts = state.update_discussion(Action::PostComment);
+    assert!(state.discussion.has_receipt());
+    write_summary(&mut state, "Needs work");
+    assert!(outputs(state.persist_cache()).await.is_empty());
+
+    let Some(super::super::Action::Discussion(posted)) = outputs(posts).await.pop() else {
+        panic!("an answer");
+    };
+    drop(state.update_discussion(posted));
+    let task = state.persist_cache();
+    for saved in outputs(task).await {
+        drop(state.update_inner(saved));
+    }
+    assert!(!state.drafts_need_save());
+    let saved = store.load(&key).unwrap().unwrap().drafts.unwrap();
+    assert_eq!(saved.summary.trim_end(), "Needs work");
+    assert_eq!(saved.comment, "");
+    assert_eq!(saved.unknown, None);
+}
+
 /// What another window saved over may have been sent from there.
 #[tokio::test]
 async fn a_cancelled_copy_of_another_windows_draft_is_not_offered_back() {
@@ -2131,9 +2207,9 @@ async fn a_comment_that_was_never_saved_outlives_its_cancelling() {
     state.cache = Some(store);
     drop(state.update_discussion(Action::Undo));
     let undone = state.persist_cache();
+    let undone = reanchor_receipt_tests::outputs(undone).await;
     drop(state.update_discussion(Action::Cancel));
     let cleared = state.persist_cache();
-    let undone = reanchor_receipt_tests::outputs(undone).await;
     let cleared = reanchor_receipt_tests::outputs(cleared).await;
     assert!(matches!(
         (undone.as_slice(), cleared.as_slice()),
@@ -2964,12 +3040,26 @@ async fn an_older_draft_belongs_to_the_account_it_was_saved_with() {
 
     // The other account is the first to read the pull request.
     let mut second = restart();
+    let mut beside = restart();
     sign_in(&mut second, "another");
     drop(second.update_discussion(Action::ToggleReview));
     assert_eq!(can_send(&second), [false; 2]);
     save(&mut second).await;
     assert_eq!(written_as(), [Some(wrote.clone()), Some(wrote.clone())]);
     assert_eq!(store.load(&key).unwrap().unwrap().viewer, "another");
+
+    // Another window that had opened it can't add that any more, which holds
+    // up nothing until something is written there.
+    sign_in(&mut beside, "another");
+    save(&mut beside).await;
+    assert!(beside.cache_save_error.is_some());
+    assert_eq!(beside.restart_blocker(), None);
+    assert_eq!(beside.unsaved_draft_reason(), None);
+    write_comment(&mut beside, " And more.");
+    for saved in outputs(beside.persist_cache()).await {
+        drop(beside.update_inner(saved));
+    }
+    assert!(beside.unsaved_draft_reason().is_some());
 
     let mut third = restart();
     assert!(!third.discussion.drafts_claimed, "it is known by now");
