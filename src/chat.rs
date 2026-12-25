@@ -598,7 +598,6 @@ impl From<crate::device::DeviceUnavailable> for StartFailure {
 /// A cagents-owned immutable image identity. The UUID receipt is authority;
 /// the device-wide number is only its stable, human-readable label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ImageReference {
     pub id: uuid::Uuid,
     pub number: u64,
@@ -802,6 +801,10 @@ pub enum NativeContinuity {
 
 impl NativeContinuity {
     /// Current retained-actor helper protocol version.
+    ///
+    /// Stays as it is: a helper runs on across updates and the way back, and
+    /// every version takes only a helper with its own number. What a later
+    /// helper can do besides is a method that an earlier one doesn't know.
     pub const RETAINED_ACTOR_PROTOCOL: u32 = 2;
 
     /// Returns the retained-actor protocol version if this continuity is
@@ -817,6 +820,17 @@ impl NativeContinuity {
     /// helper (regardless of protocol version).
     pub fn is_retained_actor(&self) -> bool {
         self.retained_actor_protocol().is_some()
+    }
+
+    /// Whether `version` can be that of a provider in a chat that is
+    /// [`Self::Durable`]: a release's digits and dots. Every version of
+    /// cagents takes a saved chat with any other for damaged.
+    pub fn names_a_release(version: &str) -> bool {
+        !version.is_empty()
+            && version.len() <= 64
+            && version
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
     }
 
     /// Whether this continuity uses the currently supported retained-actor
@@ -1030,11 +1044,7 @@ impl Session {
                         .session_id
                         .as_ref()
                         .is_some_and(|id| !id.is_empty() && id.len() <= 1024)
-                    && !provider_version.is_empty()
-                    && provider_version.len() <= 64
-                    && provider_version
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+                    && NativeContinuity::names_a_release(provider_version)
             }
         }
     }
@@ -3902,6 +3912,13 @@ pub struct Item {
 }
 
 impl Item {
+    /// Whether this stands for a message that this version can't read, which
+    /// may be anyone's; see [`subject::UNREAD_ITEM`].
+    pub fn is_unread(&self) -> bool {
+        self.role == Role::System
+            && matches!(&self.content, ItemContent::Text { text, .. } if text == subject::UNREAD_ITEM)
+    }
+
     /// Whether this is a reader's message that reached work the reader had
     /// begun ([`Phase::Steer`]), rather than one that began an exchange.
     /// Unknown for a message from a daemon before protocol
@@ -4230,6 +4247,10 @@ impl Request {
     }
 }
 
+/// What waits for a person's answer. A version that doesn't know a field a
+/// later one adds, here or in any part of it, takes the request for one it
+/// can't read whole, unless the field is empty, `false` or zero: let that mean
+/// the same as leaving the field out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct Request {

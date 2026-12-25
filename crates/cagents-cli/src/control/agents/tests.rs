@@ -1250,6 +1250,29 @@ fn bounded_wait_returns_last_known_run_without_polling_after_deadline() {
 }
 
 #[test]
+fn wait_error_names_last_known_state_on_connection_loss() {
+    let (_, expected) = running();
+    let status = status_reply(expected).unwrap();
+    let lost = wait_error(ControlError::ConnectionClosed, &[status]);
+    assert_eq!(lost.kind, "connection");
+    assert_eq!(error_exit_code(&lost), ExitCode::FAILURE);
+    assert!(
+        lost.message.contains("last known state: Running"),
+        "{}",
+        lost.message
+    );
+
+    let without_status = wait_error(ControlError::ConnectionClosed, &[]);
+    assert_eq!(without_status.kind, "connection");
+    assert_eq!(error_exit_code(&without_status), ExitCode::FAILURE);
+    assert!(
+        !without_status.message.contains("last known"),
+        "{}",
+        without_status.message
+    );
+}
+
+#[test]
 fn a_message_for_a_waiting_agent_ends_its_wait() {
     use cagents::agent_execution::mailbox::{Inbox, Message, Party, State};
     let (client_stream, mut server_stream) = UnixStream::pair().unwrap();

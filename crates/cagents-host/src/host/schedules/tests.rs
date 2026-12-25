@@ -2495,8 +2495,10 @@ mod service {
         // If the user stops the one-shot job while it is being handed over and
         // the provider then refuses it, it stays stopped and is not restored.
         fixture.service.work().run_refused.clear();
-        let mut schedule = Schedule::default();
-        schedule.jobs = vec![once.clone()];
+        let schedule = Schedule {
+            jobs: vec![once.clone()],
+            ..Schedule::default()
+        };
         fixture.service.work().save(lineage, schedule);
         let host = fixture.host.clone();
         let id = chat.id;
