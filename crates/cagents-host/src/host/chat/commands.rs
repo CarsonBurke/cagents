@@ -3,7 +3,7 @@
 use super::*;
 use crate::host::{
     automations::prompts::{Sending, TakingBack},
-    unfinished,
+    torture_fault, unfinished,
 };
 
 mod attachment;
@@ -66,6 +66,7 @@ pub(in crate::host) fn find(
 pub(in crate::host) struct Unanswered {
     answer: chat::runtime::Unanswered,
     sending: Option<Sending>,
+    tried: bool,
 }
 
 impl Unanswered {
@@ -75,7 +76,13 @@ impl Unanswered {
         // refused, or is that sending, so its refusal is of them all.
         self.answer
             .settle()
-            .map(|()| ServerResponse::Accepted)
+            .map(|()| {
+                torture_fault::hit_if(
+                    self.tried,
+                    torture_fault::CHAT_DELIVER_AFTER_SETTLE_BEFORE_REPLY,
+                );
+                ServerResponse::Accepted
+            })
             .map_err(|rejection| {
                 if let (chat::runtime::Rejection::Refused(_), Some(sending)) =
                     (&rejection, self.sending)
@@ -303,7 +310,10 @@ pub(super) fn begin_chat_command(
         let aside = awaits_prompt_receipt;
         sending = Sending::note(host, client, chat_id, &command);
         match handle.deliver(&deliveries, lineage, command, key, aside, || {
-            begin().map(|work| move |accepted| work.finish(accepted))
+            begin().map(|work| {
+                torture_fault::hit(torture_fault::CHAT_DELIVER_AFTER_RESERVE_BEFORE_ENQUEUE);
+                move |accepted| work.finish(accepted)
+            })
         }) {
             chat::runtime::Delivery::Unanswered(unanswered) if aside => {
                 unfinished::wrote(host, chat_id, unfinished::Who::Person, stops);
@@ -314,6 +324,7 @@ pub(super) fn begin_chat_command(
                 return Ok(Begun::Unanswered(Unanswered {
                     answer: unanswered,
                     sending,
+                    tried: tried.get(),
                 }));
             }
             delivery => delivery.settle(),
@@ -365,6 +376,10 @@ pub(super) fn begin_chat_command(
             host, chat_id, model, reasoning,
         );
     }
+    torture_fault::hit_if(
+        delivery.is_some() && tried.get(),
+        torture_fault::CHAT_DELIVER_AFTER_SETTLE_BEFORE_REPLY,
+    );
     Ok(Begun::Done(ServerResponse::Accepted))
 }
 

@@ -60,6 +60,9 @@ mod service;
 #[cfg(all(test, target_os = "linux"))]
 mod shutdown_tests;
 mod state;
+pub(crate) mod torture_fault;
+#[doc(hidden)]
+pub use torture_fault::init_from_env as init_torture_fault_from_env;
 mod unfinished;
 mod update_recovery;
 #[cfg(all(test, target_os = "linux"))]
@@ -921,6 +924,7 @@ fn listener_before_restore(
         Some(listener) => listener,
         None => reserve_serving_listener(paths)?,
     };
+    torture_fault::hit(torture_fault::STARTUP_AFTER_BIND_BEFORE_RESTORE);
     restore()?;
     Ok(listener)
 }
