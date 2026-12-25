@@ -1204,23 +1204,30 @@ fn an_installation_starts_its_selected_version_whichever_one_asks() {
     assert_eq!(startable_daemons(&window).unwrap(), [daemon("0.2.20")]);
 
     symlink("versions/0.2.22", root.join("current")).unwrap();
-    assert_eq!(startable_daemons(&window).unwrap(), [daemon("0.2.22")]);
+    assert_eq!(
+        startable_daemons(&window).unwrap(),
+        [daemon("0.2.22"), daemon("0.2.20")]
+    );
     symlink("versions/0.2.21", root.join("previous")).unwrap();
     assert_eq!(
         startable_daemons(&window).unwrap(),
-        [daemon("0.2.22"), daemon("0.2.21")]
+        [daemon("0.2.22"), daemon("0.2.21"), daemon("0.2.20")]
     );
     // A power cut left the selected one's file empty.
     fs::write(daemon("0.2.22"), "").unwrap();
-    assert_eq!(startable_daemons(&window).unwrap(), [daemon("0.2.21")]);
+    let without_it = [daemon("0.2.21"), daemon("0.2.20")];
+    assert_eq!(startable_daemons(&window).unwrap(), without_it);
     // A selected version that has gone leaves the one before it.
     fs::remove_dir_all(root.join("versions/0.2.22")).unwrap();
-    assert_eq!(startable_daemons(&window).unwrap(), [daemon("0.2.21")]);
+    assert_eq!(startable_daemons(&window).unwrap(), without_it);
 }
 
 #[test]
-fn a_window_does_not_start_a_version_it_cannot_talk_to() {
-    use std::{fs, os::unix::fs::symlink};
+fn a_window_does_not_start_a_version_it_cannot_share_a_daemon_with() {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
 
     let ours = crate::terminal_ipc::PROTOCOL_VERSION;
     let (_folder, root) = installation(&[
@@ -1251,10 +1258,25 @@ fn a_window_does_not_start_a_version_it_cannot_talk_to() {
     // Nor does it fall back on one.
     select("current", "0.2.22");
     select("previous", "0.2.21");
+    let selected_first = [program("0.2.22", "cagentsd"), program("0.2.20", "cagentsd")];
+    assert_eq!(startable_daemons(&window).unwrap(), selected_first);
+    // A version that waits for the older windows to close is not theirs yet,
+    // although it speaks as they do.
+    let marker = root.join("versions/0.2.22/.deferred-owner.json");
+    let staged = |shares: bool| {
+        let said = serde_json::json!({"version": 1, "owner_version": "0.2.20",
+            "daemon_compatible": shares, "candidate_protocol": ours});
+        fs::write(&marker, serde_json::to_vec(&said).unwrap()).unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    staged(false);
     assert_eq!(
         startable_daemons(&window).unwrap(),
-        [program("0.2.22", "cagentsd")]
+        [program("0.2.20", "cagentsd")]
     );
+    staged(true);
+    assert_eq!(startable_daemons(&window).unwrap(), selected_first);
+    fs::remove_file(&marker).unwrap();
     // A version always understands itself, even one that doesn't say.
     select("current", "0.2.19");
     select("previous", "0.2.22");

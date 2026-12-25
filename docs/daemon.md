@@ -339,9 +339,10 @@ daemon; it never restarts automatically. Confirmation stops only the pinned
 daemon and starts the selected version, or this window's own when the selected
 one speaks another protocol. Active hosted work can stop, as the confirmation
 explains. Connection loss does not erase the mismatch; a compatible reply clears
-it. An undecodable frame does not establish a protocol version. Public staged-install routing remains the preferred recovery
-path; direct daemon startup admission across surviving versions remains tracked
-in [#956](https://github.com/CarsonBurke/cagents/issues/956).
+it. An undecodable frame does not establish a protocol version. Public
+staged-install routing remains the preferred recovery path; direct daemon startup
+admission across surviving versions remains tracked in
+[#956](https://github.com/CarsonBurke/cagents/issues/956).
 
 The application shows available updates above the workspace. Dismissing the
 notice moves it into the notices popover; it remains available there. Release

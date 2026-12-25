@@ -443,9 +443,9 @@ fn start_is_ordered() -> Result<bool, HostedTerminalStartError> {
 }
 
 /// The daemons that may start here, best first: the installation's selected
-/// version, and the one before it. The program that asks can be older than
-/// both, such as a window from before an update. Outside an installation it is
-/// the daemon beside the program.
+/// version, the one before it, and the one beside the program that asks, which
+/// can be older than both, such as a window from before an update. Outside an
+/// installation there is only the last.
 fn startable_daemons(current_exe: &Path) -> Result<Vec<PathBuf>, HostedTerminalStartError> {
     let mut daemons = installed_daemons(current_exe).unwrap_or_else(|error| {
         if !matches!(error, crate::install::Error::NotInstalled) {
@@ -454,8 +454,10 @@ fn startable_daemons(current_exe: &Path) -> Result<Vec<PathBuf>, HostedTerminalS
         Vec::new()
     });
     daemons.retain(|daemon| has_content(daemon));
-    if daemons.is_empty() {
-        daemons.push(daemon_beside(current_exe)?);
+    match daemon_beside(current_exe) {
+        Ok(own) if !daemons.contains(&own) => daemons.push(own),
+        Err(error) if daemons.is_empty() => return Err(error),
+        _ => {}
     }
     Ok(daemons)
 }
@@ -464,16 +466,18 @@ fn installed_daemons(current_exe: &Path) -> crate::install::Result<Vec<PathBuf>>
     let (installation, asking) = crate::install::Install::of(current_exe)?;
     // The program that asks goes on to talk to the daemon it starts, so a
     // version that speaks another protocol is no use to it. An old window that
-    // is still open after such an update keeps to its own version. One from
-    // before versions said what they speak counts as another.
-    let speaks_ours = |version: &crate::install::Tree| {
+    // is still open after such an update keeps to its own version, as it does
+    // while the selected one waits for it to close. A version from before they
+    // said what they speak counts as one that speaks another.
+    let shares_a_daemon = |version: &crate::install::Tree| {
         version.name() == asking.name()
             || version.protocol() == Some(u32::from(crate::terminal_ipc::PROTOCOL_VERSION))
+                && !crate::install_guard::waits_for_older_windows(version.root())
     };
     let selected = installation.current();
     if selected
         .as_ref()
-        .is_ok_and(|selected| !speaks_ours(selected))
+        .is_ok_and(|selected| !shares_a_daemon(selected))
     {
         return Ok(Vec::new());
     }
@@ -483,7 +487,7 @@ fn installed_daemons(current_exe: &Path) -> crate::install::Result<Vec<PathBuf>>
             tracing::warn!(target: "cagents::terminal::hosted",%error, "could not read which version was here before");
             None
         })
-        .filter(speaks_ours);
+        .filter(shares_a_daemon);
     let daemon = |version: crate::install::Tree| version.program("cagentsd");
     match (selected, before) {
         (Ok(selected), before) => Ok(std::iter::once(selected)

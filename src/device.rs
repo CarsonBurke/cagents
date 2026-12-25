@@ -3174,8 +3174,8 @@ pub fn serve_multiplexed(carried: Option<std::os::fd::RawFd>) -> io::Result<()> 
 ///
 /// Whoever listens is the daemon, of whatever version, and what it can do for
 /// the computer at the other end is between those two. Only where nobody does
-/// is one started, by the version this bridge belongs to; so not by one that
-/// was `replaced`, which would bring back the version before an update.
+/// is one started, and not by a bridge that was `replaced`: where the selected
+/// version can't be used by it, it would bring back the one before an update.
 fn connect_bridged_daemon(replaced: impl Fn() -> bool) -> io::Result<UnixStream> {
     let connect =
         |path: &Path| crate::control::connect_control_socket(path, Duration::from_secs(5));
