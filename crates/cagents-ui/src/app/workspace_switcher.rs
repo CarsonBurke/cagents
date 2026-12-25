@@ -962,7 +962,7 @@ impl Cagents {
             crate::ui_trace::latency_to_next_frame("workspace switcher preview", since);
         }
         self.chrome_ui.workspace_switcher_preview = wanted;
-        self.start_shown_chats();
+        self.advance_start_line();
         self.trim_warm_chats();
         self.lifecycle_sweep()
     }

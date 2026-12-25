@@ -3999,7 +3999,7 @@ impl Cagents {
         let initially_visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible);
         self.chat_ui.deferred_pane_resumes.remove(&card);
         self.chat_ui.completed_queues.remove(&card);
-        let (behind, turn) = self.line_up_chat(card, intent).unzip();
+        let (behind, turn) = self.line_up_chat(card, &session, intent).unzip();
         let target = self.chat_ui.next_target(card);
         self.chat_ui.phases.insert(
             card,
@@ -4022,13 +4022,21 @@ impl Cagents {
         cosmic::task::future(async move {
             let retired = Arc::new(Mutex::new(None));
             let collected = Arc::clone(&retired);
-            let waited = turn.is_some();
-            let slot = match turn {
-                Some(turn) => turn.come().await,
-                None => None,
+            let (slot, shown) = match turn {
+                None => (None, false),
+                Some(turn) => match turn.come().await {
+                    start_line::Come::Slot(slot) => (Some(slot), false),
+                    start_line::Come::LetThrough(because) => {
+                        (None, because == start_line::Because::Shown)
+                    }
+                    start_line::Come::GivenUp => {
+                        let failure = chat::StartFailure::retry(start_line::GIVEN_UP);
+                        let ready = Ready(Arc::new(Mutex::new(Some(Err(failure)))));
+                        return Message::ChatUi(Action::Ready(target, ready));
+                    }
+                },
             };
-            // Let through without a slot, it is most likely on screen by now.
-            let initially_visible = initially_visible || (waited && slot.is_none());
+            let initially_visible = initially_visible || shown;
             let start = tokio::task::spawn_blocking(move || {
                 // A panic in the provider handshake has to come back as a
                 // failed start. Unwinding here fails the blocking task; the
