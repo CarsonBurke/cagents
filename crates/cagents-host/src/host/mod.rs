@@ -726,6 +726,12 @@ struct DeferredMaintenance {
     wake: Arc<wake::Wake>,
 }
 
+impl DeferredMaintenance {
+    fn wake(&self) -> Arc<wake::Wake> {
+        Arc::clone(&self.wake)
+    }
+}
+
 impl Drop for DeferredMaintenance {
     fn drop(&mut self) {
         self.wake.stop();
@@ -739,6 +745,9 @@ fn wait_for_deferred_maintenance(wake: &wake::Wake, delay: Duration) -> bool {
     let Some(generation) = wake.generation() else {
         return false;
     };
+    if delay.is_zero() {
+        return true;
+    }
     wake.wait(generation, Some(delay)) && !daemon::termination_requested()
 }
 
@@ -772,14 +781,22 @@ fn start_deferred_maintenance() -> DeferredMaintenance {
     DeferredMaintenance { wake }
 }
 
-fn start_transcript_collection(host: std::sync::Weak<state::HostLock>) -> io::Result<()> {
+fn start_transcript_collection(
+    host: std::sync::Weak<state::HostLock>,
+    wake: Arc<wake::Wake>,
+    initial_delay: Duration,
+) -> io::Result<()> {
     use crate::chat::protocol::{TranscriptPrune, prune_saved_transcripts};
 
+    let mut next_wait = initial_delay;
     let mut failures = service::Backoff::new(TRANSCRIPT_COLLECTION_RETRY);
     service::spawn(
         "cagents-transcript-collect",
         TRANSCRIPT_COLLECTION_RETRY,
         move || {
+            if !wait_for_deferred_maintenance(&wake, next_wait) {
+                return service::Next::Stop;
+            }
             let Some(host) = host.upgrade() else {
                 return service::Next::Stop;
             };
@@ -788,7 +805,7 @@ fn start_transcript_collection(host: std::sync::Weak<state::HostLock>) -> io::Re
                     .map_err(|error| error.to_string())
             });
             drop(host);
-            let wait = match result {
+            next_wait = match result {
                 Ok(status) => {
                     failures.succeed();
                     match status {
@@ -801,7 +818,6 @@ fn start_transcript_collection(host: std::sync::Weak<state::HostLock>) -> io::Re
                     failures.fail()
                 }
             };
-            std::thread::sleep(wait);
             service::Next::Continue
         },
     )
@@ -857,13 +873,19 @@ fn start_runtime_collection(
     host: std::sync::Weak<state::HostLock>,
     root: std::path::PathBuf,
     recovered_archives: Option<Arc<Mutex<bool>>>,
+    wake: Arc<wake::Wake>,
 ) -> io::Result<()> {
     let mut next_daily_collection = std::time::Instant::now();
     let mut next_run_expiry = next_daily_collection;
     let mut closed_session_attention = notifications::orphaned::Scan::default();
     let mut ended_actors = chat::retained_actor::EndedActorCollection::default();
     let mut model = None;
-    runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, _| {
+    runtime_collector(
+        host,
+        wake,
+        DEFERRED_MAINTENANCE_DELAY,
+        RUNTIME_COLLECT_INTERVAL,
+        move |host, _| {
         if model.is_none() {
             let writer = host.services().workspace_registry();
             if let Some(writer) = writer {
@@ -935,19 +957,30 @@ fn start_runtime_collection(
     .map(drop)
 }
 
-/// Runs `pass` with the host every `interval` until the host is gone. Only the
-/// first pass is told it is first. A panicking pass is retried.
+/// Runs `pass` with the host after `initial_delay` and then every `interval`
+/// until `wake` stops or the host is gone. Only the first pass is told it is
+/// first. A panicking pass is retried.
 fn runtime_collector(
     host: std::sync::Weak<state::HostLock>,
+    wake: Arc<wake::Wake>,
+    initial_delay: Duration,
     interval: std::time::Duration,
     mut pass: impl FnMut(SharedHost, bool) + Send + 'static,
 ) -> io::Result<JoinHandle<()>> {
     let mut first = true;
-    service::periodic("cagents-runtime-collect", interval, move || {
+    let mut next_wait = initial_delay;
+    service::spawn("cagents-runtime-collect", interval, move || {
+        if !wait_for_deferred_maintenance(&wake, next_wait) {
+            return service::Next::Stop;
+        }
         let Some(host) = host.upgrade() else {
             return service::Next::Stop;
         };
+        // If `pass` panics, `service::spawn` already waits out its backoff
+        // before calling this step again.
+        next_wait = Duration::ZERO;
         pass(host, std::mem::replace(&mut first, false));
+        next_wait = interval;
         service::Next::Continue
     })
 }
@@ -1969,13 +2002,6 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         tracing::warn!(%error, "could not recover orphaned terminal freezes");
     }
     let host: SharedHost = Arc::new(crate::host::state::HostLock::new(state));
-    // Only the daemon that holds the saved state knows what the person allowed.
-    if saved_state_claim.is_some() {
-        host.phone_access().open(
-            receipt_root.join(phone_access::FILE),
-            crate::mobile::pairing::AuthorizedKeys::of_user(),
-        );
-    }
     #[cfg(target_os = "macos")]
     let mut local_publication = standby
         .as_mut()
@@ -2160,6 +2186,16 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         } else {
             reserved_listener
         };
+    // Only the daemon that holds the saved state knows what the person allowed.
+    // Opened after Reception so the first answer doesn't wait on it, and before
+    // any request needing Everything or parked-terminal activation can run.
+    if saved_state_claim.is_some() {
+        host.phone_access().open(
+            receipt_root.join(phone_access::FILE),
+            crate::mobile::pairing::AuthorizedKeys::of_user(),
+        );
+    }
+    steps::done("phone access");
     let initialized = initialize_serving_host(
         &host,
         &paths,
@@ -2441,7 +2477,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let _tray = crate::tray::start(tally_updates, move || {
         Some(agent_execution::tally(&tally_host.upgrade()?))
     });
-    let mut deferred_maintenance = Some(start_deferred_maintenance());
+    let deferred_maintenance = start_deferred_maintenance();
+    let maintenance_wake = deferred_maintenance.wake();
+    let mut deferred_maintenance = Some(deferred_maintenance);
 
     let recovery_only = recovered_prepared
         || interrupted
@@ -2458,7 +2496,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         );
     }
     if !recovery_only
-        && let Err(error) = account_lifecycle::repair_released_home_markers(Arc::downgrade(&host))
+        && let Err(error) = account_lifecycle::repair_released_home_markers(
+            Arc::downgrade(&host),
+            Arc::clone(&maintenance_wake),
+            DEFERRED_MAINTENANCE_DELAY,
+        )
     {
         tracing::warn!(%error, "released account markers will not be repaired automatically");
     }
@@ -2471,7 +2513,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         if let Err(error) = crate::chat::runtime::start_final_snapshot_storage(&receipt_proof) {
             tracing::warn!(%error, "could not enable disk storage for final retained snapshots");
         }
-        if let Err(error) = start_transcript_collection(Arc::downgrade(&host)) {
+        if let Err(error) = start_transcript_collection(
+            Arc::downgrade(&host),
+            Arc::clone(&maintenance_wake),
+            DEFERRED_MAINTENANCE_DELAY,
+        ) {
             tracing::warn!(%error, "saved transcript cleanup service could not start");
         }
         let collect_host = Arc::downgrade(&host);
@@ -2480,6 +2526,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             collect_host,
             runtime_root,
             recovered_archives.as_ref().map(|scope| scope.0.clone()),
+            maintenance_wake,
         ) {
             tracing::warn!(%error, "runtime directory caches will not be reclaimed automatically");
         }
@@ -3549,6 +3596,8 @@ mod tests {
         let (passes, passed) = std::sync::mpsc::channel();
         let collector = runtime_collector(
             Arc::downgrade(&host),
+            Arc::new(wake::Wake::default()),
+            Duration::ZERO,
             std::time::Duration::from_millis(1),
             move |_host, first| {
                 passes.send(first).unwrap();
@@ -3566,6 +3615,90 @@ mod tests {
         collector
             .join()
             .expect("the collector stops once the host is gone");
+    }
+
+    #[test]
+    fn runtime_collector_defers_initial_delay_and_cancels_without_pinning_host() {
+        // Cancelling before the initial delay skips the first pass and never
+        // upgrades Weak<HostLock>.
+        let host = service::test_host();
+        let wake = Arc::new(wake::Wake::default());
+        let maintenance = DeferredMaintenance {
+            wake: Arc::clone(&wake),
+        };
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_in_worker = Arc::clone(&ran);
+        let collector = runtime_collector(
+            Arc::downgrade(&host),
+            wake,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            move |_host, _| {
+                ran_in_worker.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+        assert_eq!(Arc::strong_count(&host), 1);
+        let stopping = Instant::now();
+        drop(maintenance);
+        collector.join().unwrap();
+        assert!(
+            stopping.elapsed() < Duration::from_secs(5),
+            "runtime collector did not cancel promptly before initial delay"
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+
+        // Once the initial delay elapses, the pass runs, drops its HostLock
+        // reference before parking in the periodic interval, and cancels
+        // promptly on stop.
+        let wake = Arc::new(wake::Wake::default());
+        let maintenance = DeferredMaintenance {
+            wake: Arc::clone(&wake),
+        };
+        let (passes, passed) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        let collector = runtime_collector(
+            Arc::downgrade(&host),
+            wake,
+            Duration::from_millis(150),
+            Duration::from_secs(60),
+            move |_host, first| {
+                passes.send((first, Instant::now())).unwrap();
+            },
+        )
+        .unwrap();
+        let (first, ran_at) = passed
+            .recv_timeout(Duration::from_secs(5))
+            .expect("runtime collector should run after initial delay");
+        assert!(first);
+        assert!(
+            ran_at.saturating_duration_since(started) >= Duration::from_millis(100),
+            "runtime collector ran before initial delay elapsed: {:?}",
+            ran_at.saturating_duration_since(started)
+        );
+        // Wait briefly for the worker to return from `pass` and drop its clone
+        // of `SharedHost` before asserting the strong count is back to 1.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&host) != 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            Arc::strong_count(&host),
+            1,
+            "runtime collector must not hold HostLock across periodic waits"
+        );
+        let stopping = Instant::now();
+        drop(maintenance);
+        collector.join().unwrap();
+        assert!(
+            stopping.elapsed() < Duration::from_secs(5),
+            "runtime collector did not cancel promptly during interval"
+        );
+        assert_eq!(
+            passed.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected),
+            "runtime collector ran an extra pass during cancellation"
+        );
     }
 
     #[test]

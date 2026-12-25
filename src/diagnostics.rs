@@ -667,6 +667,10 @@ struct Recorder {
     run: Uuid,
     limit: u64,
     version: &'static str,
+    #[cfg(test)]
+    data_syncs: usize,
+    #[cfg(test)]
+    dir_syncs: usize,
 }
 impl Recorder {
     #[cfg(test)]
@@ -688,6 +692,10 @@ impl Recorder {
             run: Uuid::new_v4(),
             limit: FILE_BYTES,
             version,
+            #[cfg(test)]
+            data_syncs: 0,
+            #[cfg(test)]
+            dir_syncs: 0,
         })
     }
     #[cfg(test)]
@@ -702,21 +710,38 @@ impl Recorder {
         if directory.uid() != unsafe { libc::geteuid() } || directory.mode() & 0o777 != 0o700 {
             return Err(unsafe_path());
         }
-        let _lock = Lock::acquire(
-            private_file(
-                &self.dir,
-                &format!("{}.lock", self.product.name()),
-                libc::O_RDWR | libc::O_CREAT,
-            )?,
-            true,
-        )?;
-        if *skipped != 0 {
-            self.append_locked(Event::EventsSkipped { count: *skipped })?;
+        let lock_name = format!("{}.lock", self.product.name());
+        let (lock_file, lock_created) = match private_file(&self.dir, &lock_name, libc::O_RDWR) {
+            Ok(file) => (file, false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (
+                private_file(&self.dir, &lock_name, libc::O_RDWR | libc::O_CREAT)?,
+                true,
+            ),
+            Err(error) => return Err(error),
+        };
+        let _lock = Lock::acquire(lock_file, true)?;
+        let had_gap = *skipped != 0;
+        let mut dir_changed = lock_created;
+        if had_gap {
+            self.append_locked(Event::EventsSkipped { count: *skipped }, dir_changed, true)?;
+            dir_changed = false;
             *skipped = 0;
         }
-        self.append_locked(event)
+        self.append_locked(event, dir_changed, had_gap)
     }
-    fn append_locked(&mut self, event: Event) -> io::Result<()> {
+    /// Whether `event` must call `sync_data` on a steady-state append where no
+    /// directory entry changed and no gap record was prepended. Only routine
+    /// startup lifecycle markers omit it; failure, panic, persistence, flush,
+    /// gap and exit records always sync data before returning.
+    fn sync_on_steady_append(event: &Event) -> bool {
+        !matches!(event, Event::Startup | Event::Ready)
+    }
+    fn append_locked(
+        &mut self,
+        event: Event,
+        mut dir_changed: bool,
+        must_sync_data: bool,
+    ) -> io::Result<()> {
         let record = Record {
             schema_version: SCHEMA_VERSION,
             product: self.product,
@@ -750,7 +775,9 @@ impl Recorder {
                 Err(error) => return Err(error),
             }
         }
-        if lengths[0] + bytes.len() as u64 > self.limit {
+        let rotated = lengths[0] + bytes.len() as u64 > self.limit;
+        if rotated {
+            dir_changed = true;
             for i in (0..GENERATIONS).rev() {
                 if lengths[i] == 0 {
                     continue;
@@ -778,15 +805,32 @@ impl Recorder {
             }
         }
         // Never retain an append descriptor across lock acquisition/rotation.
-        let mut file = private_file(
-            &self.dir,
-            &self.product.filename(0),
-            libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT,
-        )?;
+        let gen0 = self.product.filename(0);
+        let mut file = if rotated {
+            private_file(
+                &self.dir,
+                &gen0,
+                libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT,
+            )?
+        } else {
+            match private_file(&self.dir, &gen0, libc::O_WRONLY | libc::O_APPEND) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    dir_changed = true;
+                    private_file(
+                        &self.dir,
+                        &gen0,
+                        libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT,
+                    )?
+                }
+                Err(error) => return Err(error),
+            }
+        };
         let length = file.metadata()?.len();
         if length + bytes.len() as u64 > self.limit {
             return Err(unsafe_path());
         }
+        dir_changed |= length == 0;
         if let Err(error) = file.write_all(&bytes) {
             // A torn line makes every later read refuse the file, so a
             // failure counts as transient only once the line is taken back.
@@ -796,8 +840,25 @@ impl Recorder {
                 Err(_) => unsafe_path(),
             });
         }
-        file.sync_data()?;
-        self.dir.sync_all()
+        if dir_changed {
+            file.sync_data()?;
+            #[cfg(test)]
+            {
+                self.data_syncs += 1;
+            }
+            self.dir.sync_all()?;
+            #[cfg(test)]
+            {
+                self.dir_syncs += 1;
+            }
+        } else if must_sync_data || Self::sync_on_steady_append(&record.event) {
+            file.sync_data()?;
+            #[cfg(test)]
+            {
+                self.data_syncs += 1;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2356,6 +2417,106 @@ mod tests {
         line = line.replace(check.as_str(), &"x".repeat(CHECK_BYTES + 1));
         std::fs::write(&file, line).unwrap();
         assert!(!inspect_at(path).unwrap().products[0].readable);
+    }
+
+    #[test]
+    fn steady_state_startup_and_ready_skip_fsyncs_while_dir_mutations_and_durable_events_sync() {
+        let (_root, path) = fixture();
+        let mut recorder = Recorder::open(&path, Product::Daemon).unwrap();
+
+        // First append creates both the lock and generation 0, so even Startup
+        // syncs both file data and the directory.
+        recorder.append(Event::Startup).unwrap();
+        assert_eq!((recorder.data_syncs, recorder.dir_syncs), (1, 1));
+
+        // Steady-state Startup/Ready skip both fsyncs, yet are written
+        // synchronously and parse cleanly in read_product.
+        recorder.append(Event::Ready).unwrap();
+        assert_eq!((recorder.data_syncs, recorder.dir_syncs), (1, 1));
+        recorder.append(Event::Startup).unwrap();
+        assert_eq!((recorder.data_syncs, recorder.dir_syncs), (1, 1));
+        let records = read_product(&recorder.dir, Product::Daemon).unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].event, Event::Startup);
+        assert_eq!(records[1].event, Event::Ready);
+        assert_eq!(records[2].event, Event::Startup);
+
+        // Durable lifecycle/failure events always sync data, without dir sync.
+        let mut expected_data = 1;
+        for event in [
+            Event::PersistenceStarted,
+            Event::PersistenceFailed {
+                category: Failure::Io,
+                exhausted: false,
+            },
+            Event::WriterUnavailable,
+            Event::FinalFlush {
+                complete: true,
+                unsaved: 0,
+                refused: 0,
+                category: None,
+            },
+            Event::StartupFailed,
+            Event::Panic {
+                recovered: false,
+                at: None,
+                message: None,
+            },
+            Event::Exit { success: true },
+        ] {
+            recorder.append(event).unwrap();
+            expected_data += 1;
+            assert_eq!(
+                (recorder.data_syncs, recorder.dir_syncs),
+                (expected_data, 1)
+            );
+        }
+
+        // A prepended gap syncs data even when followed by Ready.
+        let mut skipped = 2;
+        recorder
+            .append_with_gap(Event::Ready, &mut skipped)
+            .unwrap();
+        assert_eq!(skipped, 0);
+        expected_data += 2;
+        assert_eq!(
+            (recorder.data_syncs, recorder.dir_syncs),
+            (expected_data, 1)
+        );
+
+        // Rotation mutates directory entries and creates generation 0, so even
+        // Startup syncs both file data and the directory.
+        let gen0 = path.join(Product::Daemon.filename(0));
+        let current_len = std::fs::metadata(&gen0).unwrap().len();
+        recorder.limit = current_len + 1;
+        recorder.append(Event::Startup).unwrap();
+        expected_data += 1;
+        assert_eq!(
+            (recorder.data_syncs, recorder.dir_syncs),
+            (expected_data, 2)
+        );
+        assert!(path.join(Product::Daemon.filename(1)).is_file());
+        assert!(read_product(&recorder.dir, Product::Daemon).is_ok());
+
+        // Recreating a missing lock file syncs both file data and directory.
+        recorder.limit = FILE_BYTES;
+        std::fs::remove_file(path.join(format!("{}.lock", Product::Daemon.name()))).unwrap();
+        recorder.append(Event::Ready).unwrap();
+        expected_data += 1;
+        assert_eq!(
+            (recorder.data_syncs, recorder.dir_syncs),
+            (expected_data, 3)
+        );
+
+        // Recreating a missing generation 0 file syncs both data and directory.
+        std::fs::remove_file(&gen0).unwrap();
+        recorder.append(Event::Startup).unwrap();
+        expected_data += 1;
+        assert_eq!(
+            (recorder.data_syncs, recorder.dir_syncs),
+            (expected_data, 4)
+        );
+        assert!(inspect_at(path).unwrap().products[1].readable);
     }
 }
 

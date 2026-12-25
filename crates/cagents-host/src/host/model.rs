@@ -12,7 +12,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     fs, io,
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Weak,
@@ -375,6 +375,7 @@ pub(crate) struct Registry {
     db: Connection,
     path: PathBuf,
     validated_schema_cookie: schema::CookieCache,
+    validated_file_id: Option<(u64, u64)>,
     reserved_terminal_ids: std::collections::VecDeque<crate::model::TerminalId>,
     provisional_channels: HashMap<ChannelId, Weak<AtomicBool>>,
     /// The agent concurrency limit, shared by every connection opened from
@@ -519,6 +520,13 @@ impl From<EditError> for String {
     }
 }
 
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    metadata
+        .is_file()
+        .then_some((metadata.dev(), metadata.ino()))
+}
+
 /// Checked inside the write transaction, so a withdrawal it sees leaves no
 /// trace, and one after it finds the project already applied.
 fn unless_withdrawn(
@@ -638,20 +646,32 @@ impl Registry {
     /// Opens or creates the registry at `path`.
     pub(crate) fn at(path: &Path) -> Result<Self, String> {
         let (db, cookie) = schema::open(path)?;
+        let validated_file_id = file_id(path);
         execution_deltas::install(&db)?;
         automation_changes::watch(&db, AutomationsChanged::for_database(path))?;
         // Opening admits the schema in a write transaction. The daemon opens
         // its connections before it locks the host; watch what follows.
         #[cfg(debug_assertions)]
         crate::host::lock::write_order::watch(&db);
-        Ok(Self::with_connection(path, db, Some(cookie)))
+        Ok(Self::with_connection(
+            path,
+            db,
+            Some(cookie),
+            validated_file_id,
+        ))
     }
 
-    fn with_connection(path: &Path, db: Connection, validated_schema_cookie: Option<i64>) -> Self {
+    fn with_connection(
+        path: &Path,
+        db: Connection,
+        validated_schema_cookie: Option<i64>,
+        validated_file_id: Option<(u64, u64)>,
+    ) -> Self {
         Self {
             db,
             path: path.to_owned(),
             validated_schema_cookie: schema::CookieCache::new(validated_schema_cookie),
+            validated_file_id,
             reserved_terminal_ids: Default::default(),
             stopping: false,
             ended_providers: Default::default(),
@@ -683,7 +703,7 @@ impl Registry {
         path: &Path,
         read: impl FnOnce(&Self) -> Result<T, String>,
     ) -> Result<T, String> {
-        let registry = Self::with_connection(path, schema::open_readonly(path)?, None);
+        let registry = Self::with_connection(path, schema::open_readonly(path)?, None, None);
         registry
             .db
             .busy_timeout(Duration::from_millis(250))
@@ -757,10 +777,78 @@ impl Registry {
     /// caller can hold its own mutex without stalling terminal delivery behind
     /// the global host lock while SQLite commits or waits for another writer.
     pub(crate) fn execution_connection(&self) -> Result<Self, String> {
-        let mut connection = Self::at(&self.path)?;
+        let mut connection = match self.fast_execution_connection() {
+            Some(connection) => connection,
+            None => Self::at(&self.path)?,
+        };
         connection.concurrency = self.concurrency.clone();
         connection.mail_posted = self.mail_posted.clone();
         Ok(connection)
+    }
+
+    /// Opens a sibling connection against the already-admitted WAL file
+    /// without re-scanning `sqlite_schema` or taking `BEGIN IMMEDIATE`. Any
+    /// file, permission, journal-mode or schema-cookie drift falls back to
+    /// [`Self::at`].
+    fn fast_execution_connection(&self) -> Option<Self> {
+        let expected_cookie = self.validated_schema_cookie.get()?;
+        let expected_file = self.validated_file_id?;
+        if file_id(&self.path) != Some(expected_file) {
+            return None;
+        }
+        let db = schema::connect(&self.path, false).ok()?;
+        if db.is_readonly(rusqlite::MAIN_DB).ok()? {
+            return None;
+        }
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
+            .ok()?;
+        if db
+            .pragma_query_value(None, "foreign_keys", |r| r.get::<_, i64>(0))
+            .ok()?
+            != 1
+        {
+            return None;
+        }
+        if db
+            .pragma_query_value(None, "synchronous", |r| r.get::<_, i64>(0))
+            .ok()?
+            != 2
+        {
+            return None;
+        }
+        let tx = db.unchecked_transaction().ok()?;
+        let version: u32 = tx
+            .pragma_query_value(Some("main"), "user_version", |r| r.get(0))
+            .ok()?;
+        if version != SCHEMA_VERSION {
+            return None;
+        }
+        let cookie: i64 = tx
+            .pragma_query_value(Some("main"), "schema_version", |r| r.get(0))
+            .ok()?;
+        if cookie != expected_cookie {
+            return None;
+        }
+        let journal: String = tx
+            .pragma_query_value(Some("main"), "journal_mode", |r| r.get(0))
+            .ok()?;
+        if !journal.eq_ignore_ascii_case("wal") {
+            return None;
+        }
+        tx.commit().ok()?;
+        if file_id(&self.path) != Some(expected_file) {
+            return None;
+        }
+        execution_deltas::install(&db).ok()?;
+        automation_changes::watch(&db, AutomationsChanged::for_database(&self.path)).ok()?;
+        #[cfg(debug_assertions)]
+        crate::host::lock::write_order::watch(&db);
+        Some(Self::with_connection(
+            &self.path,
+            db,
+            Some(expected_cookie),
+            Some(expected_file),
+        ))
     }
 
     /// Locks `registry` to write it while holding the host mutex, which the
