@@ -164,6 +164,9 @@ impl Cagents {
             && runtime.selected_subagent.is_none()
             && runtime.snapshot.history.earlier() > 0
         {
+            // Asked for once more, the start is sought once more, whatever
+            // became of the last time.
+            runtime.sought = None;
             let start = runtime.history_start();
             return Task::batch([snap, self.follow_into_history(target, start)]);
         }
