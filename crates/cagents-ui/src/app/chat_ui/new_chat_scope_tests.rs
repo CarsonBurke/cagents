@@ -490,6 +490,69 @@ fn a_folder_opened_for_a_new_chat_takes_it_along() {
     assert!(app.chat_ui.awaiting_folder.is_none());
 }
 
+/// Leaves the draft in `card` an image and a file its device didn't receive.
+fn leave_unsent(app: &mut Cagents, card: CardId) {
+    let image =
+        clipboard_image::Image::try_from((b"image".to_vec(), "image/png".to_owned())).unwrap();
+    chat_runtime_mut(app, card)
+        .attachment_inserts
+        .leave_unsent_for_test(image, PathBuf::from("/fixture/notes.txt"));
+}
+
+/// Attachments a device never received exist only in this window, so a chat
+/// holding them doesn't leave it, whenever it got them.
+#[test]
+fn a_chat_with_attachments_not_received_stays_on_this_device() {
+    let Fixture {
+        mut app,
+        card,
+        target,
+        ..
+    } = new_chat();
+    write(&mut app, card, "Look at these");
+    let sent = offer(&mut app, target);
+    leave_unsent(&mut app, card);
+    drop(app.handle_chat_ui(Action::ChatHandedOver(
+        target,
+        "build".into(),
+        sent,
+        Ok(Answer::Taken),
+    )));
+    assert!(note(&app, card).contains("stayed here"));
+    assert!(app.workspace.pending_close().is_none());
+
+    chat_runtime_mut(&mut app, card).drop_attempt_note();
+    drop(app.place_new_chat_on_device(target, "build".into()));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.placing.is_none());
+    assert!(runtime.attachment_inserts.unsent.is_some());
+    assert!(note(&app, card).contains(FILES_STAY_HERE));
+}
+
+/// Another project is on the same device, so they go along.
+#[test]
+fn attachments_not_received_go_with_a_chat_to_another_project() {
+    let Fixture {
+        mut app,
+        shop,
+        card,
+        target,
+        ..
+    } = new_chat();
+    leave_unsent(&mut app, card);
+    drop(app.handle_chat_ui(Action::ChooseProject(target, shop)));
+    let drafts = drafts(&app);
+    assert_eq!(drafts.len(), 1);
+    assert_ne!(drafts[0].target.card, card);
+    assert!(drafts[0].attachment_inserts.unsent.is_some());
+    assert!(app.durable.kept_chat_drafts.is_empty(), "only in one place");
+    assert!(
+        !app.notices
+            .recent()
+            .any(|entry| entry.notice.message.contains("Unsent chat work kept"))
+    );
+}
+
 #[test]
 fn a_chat_going_to_another_device_closes_here_only_once_it_is_open_there() {
     let Fixture {

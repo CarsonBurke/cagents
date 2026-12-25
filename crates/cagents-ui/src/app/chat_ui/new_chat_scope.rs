@@ -40,6 +40,8 @@ const PROJECTS_WAIT: Duration = Duration::from_secs(15);
 /// How long a window has to save a chat it was handed, within the time its
 /// source waits for one that is claimed.
 const SAVE_WAIT: Duration = Duration::from_secs(8);
+/// Why a chat with attachments can't go to another device.
+pub(super) const FILES_STAY_HERE: &str = "Attached files stay on this device. Remove them, then choose the device again; your message is kept.";
 
 /// Leaves `to`, which replaces the draft `from` in the same folder, waiting
 /// for a project if `from` does.
@@ -67,6 +69,17 @@ impl Placing {
         self.offered
             .as_ref()
             .is_some_and(|cancelled| cancelled.load(Ordering::Relaxed))
+    }
+}
+
+impl Runtime {
+    /// Whether its draft has attachments that another device's window can't
+    /// be given: attached, still loading, or not received by this window's
+    /// device.
+    fn holds_files_here(&self) -> bool {
+        !self.attachments.is_empty()
+            || self.attachment_inserts.count() != 0
+            || self.attachment_inserts.owes_device()
     }
 }
 
@@ -693,11 +706,9 @@ impl Cagents {
         if let Some(note) = self.scope_change_refusal(target, ScopeKind::Device) {
             return Some(note);
         }
-        // An attached file is on this window's device.
-        (!self.chat_runtime(target)?.attachments.is_empty()).then(|| {
-            "Attached files stay on this device. Remove them, then choose the device again; your message is kept."
-                .into()
-        })
+        self.chat_runtime(target)?
+            .holds_files_here()
+            .then(|| FILES_STAY_HERE.into())
     }
 
     /// Puts the new chat in `target` on `device`: in that device's window,
@@ -809,17 +820,12 @@ impl Cagents {
         else {
             return Task::none();
         };
-        if let Some(note) = self
-            .chat_runtime(target)
-            .filter(|runtime| {
-                !runtime.attachments.is_empty() || runtime.attachment_inserts.count() != 0
-            })
-            .map(|_| "Attached files stay on this device. Remove them, then choose the device again; your message is kept.")
+        if let Some(runtime) = self
+            .chat_runtime_mut(target)
+            .filter(|runtime| runtime.holds_files_here())
         {
-            if let Some(runtime) = self.chat_runtime_mut(target) {
-                runtime.placing = None;
-            }
-            self.say_in_chat(target.card, note);
+            runtime.placing = None;
+            self.say_in_chat(target.card, FILES_STAY_HERE);
             return Task::none();
         }
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -887,9 +893,7 @@ impl Cagents {
         // its text or a file still loading, and the other window has only what
         // it was sent.
         let unchanged = self.chat_runtime(target).is_some_and(|runtime| {
-            runtime.attachments.is_empty()
-                && runtime.attachment_inserts.count() == 0
-                && self.portable_chat(runtime) == *sent
+            !runtime.holds_files_here() && self.portable_chat(runtime) == *sent
         });
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
