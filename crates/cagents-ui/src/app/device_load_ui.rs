@@ -1019,11 +1019,13 @@ where
                     // restart or update doesn't blank the bar. Once daemon
                     // health is already unavailable (where retries back off for
                     // 30s), report unavailable immediately instead of holding
-                    // stale figures; a failure already shown isn't sent again,
-                    // which would redraw the window for nothing.
+                    // stale figures, unless one daemon is replacing another; a
+                    // failure already shown isn't sent again, which would
+                    // redraw the window for nothing.
                     if watched.is_err() && !unavailable {
                         let health = daemon_health();
-                        if sent != Sent::Reading || health.unavailable() {
+                        let returning = matches!(health, crate::daemon_health::State::Away { .. });
+                        if sent != Sent::Reading || health.unavailable() && !returning {
                             unavailable = true;
                             if sender
                                 .send_blocking(DeviceLoad::Unavailable(unavailable_reason(

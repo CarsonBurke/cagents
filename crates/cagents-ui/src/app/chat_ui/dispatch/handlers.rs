@@ -585,6 +585,14 @@ impl Cagents {
         if let Some(runtime) = self.chat_runtime(target) {
             runtime.find_navigation.reader_moved();
         }
+        // It is on its way already and goes once the chat is back.
+        if self.waits_for_chat_return(target.card)
+            && self
+                .chat_runtime(target)
+                .is_some_and(Runtime::send_under_way)
+        {
+            return Task::none();
+        }
         // Sending while dictating waits for the last words.
         if let Some(task) = self.dictation_send(target, mode) {
             return task;
