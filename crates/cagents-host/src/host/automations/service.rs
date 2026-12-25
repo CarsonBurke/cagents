@@ -365,7 +365,7 @@ fn process_hosted(
                 &definition.agent.target.repository, Some(&model),
             )?.key;
             require_scope(&project)?;
-            let (definition, identity) = prepare(host, definition)?;
+            let (definition, identity) = prepare(host, definition, None)?;
             require_scope(&definition.agent.target.repository)?;
             let channel_title = definition.agent.target.channel().map(|channel| {
                 let channel = model.channel(channel).ok_or("The selected channel is unavailable")?;
@@ -418,7 +418,7 @@ pub(in crate::host) fn create(
     host: &SharedHost,
     definition: Definition,
 ) -> Result<Automation, String> {
-    let (definition, identity) = prepare(host, definition)?;
+    let (definition, identity) = prepare(host, definition, None)?;
     agent_execution::registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -431,12 +431,13 @@ pub(super) fn edit(
     revision: u64,
     definition: Definition,
 ) -> Result<Automation, String> {
-    let (mut definition, identity) = prepare(host, definition)?;
     let registry = agent_execution::registry(host)?;
     let (previous, previous_target) = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .automation_for_start(id)?;
+    let (mut definition, identity) =
+        prepare(host, definition, Some(&previous.definition.agent.target))?;
     let target_changed = !previous_target.matches(&identity);
     definition.visibility = definition.visibility.or(previous.definition.visibility);
     definition.settle_account(Some(&previous.definition));
@@ -625,6 +626,7 @@ pub(super) fn enabled(
         }
         automation.definition.startable()?;
         validate_target(host, &automation.definition, &identity)?;
+        refuse_without_checkout(host, &automation.definition.agent.target)?;
         // Resolving an explicit saved account fails if that account was removed;
         // enabling never silently substitutes a project's new default account.
         agent_execution::selected_account(&automation.definition.agent)?;
@@ -638,6 +640,21 @@ pub(super) fn enabled(
     } else {
         registry.set_automation_enabled(id, revision, next, confirmed, now)
     }
+}
+
+/// Refuses to turn on work in a Git directory whose checkout can't be found,
+/// where a built-in is still added, off.
+fn refuse_without_checkout(
+    host: &SharedHost,
+    target: &crate::agent_execution::Target,
+) -> Result<(), String> {
+    let model = agent_execution::registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .model()?;
+    let project = crate::project_location::resolve(&target.repository, Some(&model))?;
+    crate::project_location::start_directory(target.directory.clone(), &project, &project.key)
+        .map(drop)
 }
 
 /// Where an automation added to, or moved to, the open project at
@@ -704,7 +721,7 @@ pub(super) fn move_stranded(host: &SharedHost) -> Result<Moves, String> {
             retire_reuse_under_control(host, &automation, automation.revision).and_then(|()| {
                 let mut definition = automation.definition.clone();
                 definition.agent.target = project_target(project.repository.clone());
-                let (definition, identity) = prepare_builtin(host, definition)?;
+                let (definition, identity) = prepare_builtin(host, definition, None)?;
                 registry
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -747,8 +764,9 @@ const ANSWERING_IS_PERSONS: &str = "Only you can set up an automation that answe
 fn prepare(
     host: &SharedHost,
     definition: Definition,
+    saved: Option<&crate::agent_execution::Target>,
 ) -> Result<(Definition, target::Identity), String> {
-    let prepared = prepare_builtin(host, definition)?;
+    let prepared = prepare_builtin(host, definition, saved)?;
     // Names none where each of its runs is to be routed as it starts.
     agent_execution::selected_account(&prepared.0.agent)?;
     Ok(prepared)
@@ -756,9 +774,14 @@ fn prepare(
 
 /// As [`prepare`], for a built-in added off or moved: one whose account was
 /// removed is refused only once it is to start.
+///
+/// One that keeps its `saved` target stays where it is, even at a Git
+/// directory whose checkout is known by now: moving it would pause it over an
+/// edit of something else.
 pub(super) fn prepare_builtin(
     host: &SharedHost,
     mut definition: Definition,
+    saved: Option<&crate::agent_execution::Target>,
 ) -> Result<(Definition, target::Identity), String> {
     definition.validate()?;
     next_after(&definition.when, now()?)?;
@@ -766,11 +789,22 @@ pub(super) fn prepare_builtin(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .model()?;
-    definition.agent.target.repository =
-        crate::project_location::resolve(&definition.agent.target.repository, Some(&model))?.key;
-    definition.agent.target.directory =
-        std::fs::canonicalize(&definition.agent.target.directory)
-            .map_err(|error| format!("Cannot open the automation directory: {error}"))?;
+    let unmoved = saved == Some(&definition.agent.target);
+    let project =
+        crate::project_location::resolve(&definition.agent.target.repository, Some(&model))?;
+    let directory = std::fs::canonicalize(&definition.agent.target.directory)
+        .map_err(|error| format!("Cannot open the automation directory: {error}"))?;
+    definition.agent.target.directory = if unmoved {
+        directory
+    } else {
+        match crate::project_location::start_directory(directory.clone(), &project, &project.key) {
+            Ok(directory) => directory,
+            // The project still gets its built-ins.
+            Err(_) if definition.builtin.is_some() => directory,
+            Err(error) => return Err(error),
+        }
+    };
+    definition.agent.target.repository = project.key;
     let directory = target::open(&definition.agent.target.directory).map_err(|e| e.to_string())?;
     let identity = target::Identity::capture(&directory).map_err(|e| e.to_string())?;
     validate_open_target(host, &definition, &directory, &identity).map_err(|(why, _)| why)?;

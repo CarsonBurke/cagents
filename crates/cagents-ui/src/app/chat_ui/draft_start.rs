@@ -2625,6 +2625,12 @@ impl Cagents {
         {
             return Task::none();
         }
+        if runtime.goes_to_own_message() {
+            return self.go_on_to_own_message(target);
+        }
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
         let scroll = runtime.settled_history_scroll();
         let edge = runtime.scroll_memory.edge(None);
         // A hidden pane with follow-ups still receives updates. Otherwise
@@ -2670,7 +2676,11 @@ impl Cagents {
         {
             return Task::none();
         }
-        let page = match runtime.deferred_page.take() {
+        // One who has gone elsewhere reads on there, beside what is loaded.
+        let deferred = runtime.deferred_page.take().filter(|page| {
+            *page != HistoryNavigation::CatchUp || runtime.scroll_memory.catching_up()
+        });
+        let page = match deferred {
             Some(page) => page,
             // A reader held at the start while its history is fetched is
             // what asks for the next page. A refresh, a reconnect or a
@@ -2705,13 +2715,18 @@ impl Cagents {
                 self.handle_chat_action(Action::Latest(target))
             }
             // The fetch survives Home, Find, or a wheel; its original snap does not.
-            HistoryNavigation::Latest if runtime.needs_latest_history() => self.chat_send_step(
-                target,
-                Command::Refresh,
-                Carrying::Nothing,
-                None,
-                LatestReader::Preserve,
-            ),
+            HistoryNavigation::Latest | HistoryNavigation::CatchUp
+                if runtime.needs_latest_history() =>
+            {
+                self.chat_send_step(
+                    target,
+                    Command::Refresh,
+                    Carrying::Nothing,
+                    None,
+                    LatestReader::Preserve,
+                )
+            }
+            HistoryNavigation::CatchUp => Task::none(),
             // Home since: the reader waits at the start instead.
             HistoryNavigation::Latest if edge != Some(scroll::Edge::Start) => Task::none(),
             HistoryNavigation::NewerEdge

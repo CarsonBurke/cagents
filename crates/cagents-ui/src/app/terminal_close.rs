@@ -1556,13 +1556,21 @@ impl Cagents {
         }
         let reservation = match self.workspace.pending_close() {
             Some(handoff) if handoff.unmounting == card => Ok(handoff),
-            // An application page such as Settings is a visit: closing it
-            // takes the user back to the pane they came to it from. A window
-            // a page opened gives way to that page.
+            // An application page such as Settings is a visit, and so is a
+            // file, a comparison or a pull request: closing it takes the user
+            // back to the pane they came to it from, not on to a chat they
+            // haven't asked for. A window a page opened gives way to that
+            // page.
             _ => {
                 let back = self
                     .card_state(card)
-                    .is_some_and(|state| state.kind.is_utility())
+                    .is_some_and(|state| {
+                        state.kind.is_utility()
+                            || matches!(
+                                state.kind,
+                                CardKind::Repository(_) | CardKind::PullRequests(_)
+                            )
+                    })
                     .then(|| self.workspace.arrived_from(card))
                     .flatten()
                     .or_else(|| self.page_opener(card));

@@ -219,6 +219,17 @@ impl Cagents {
             .set_archived_accounts(self.automation_archived_account_choices());
         self.automation_ui
             .set_turned_off(self.account_ui.turned_off().collect());
+        let main_checkouts = self
+            .automation_projects()
+            .filter(|project| project.is_relocated())
+            .map(|project| {
+                (
+                    project.repository.clone(),
+                    project.primary_worktree().to_path_buf(),
+                )
+            })
+            .collect();
+        self.automation_ui.set_main_checkouts(main_checkouts);
         self.automation_ui
             .set_syntax_theme(self.settings.syntax_theme());
     }
@@ -250,7 +261,7 @@ impl Cagents {
                 })
                 .collect();
             let may_leave = self.automation_accounts_left(&project.repository);
-            let main = crate::workspace_model::primary_checkout(&project.repository);
+            let main = project.primary_worktree();
             let mut directories: Vec<_> = automation_directories(project).collect();
             // An automation usually runs in the project itself.
             directories.sort_by_key(|(directory, _)| *directory != main);

@@ -175,7 +175,7 @@ fn elapsed_stream(_: &u8) -> Pin<Box<dyn cosmic::iced::futures::Stream<Item = ()
 fn stage_label(stage: WorktreeProgressStage) -> &'static str {
     match stage {
         WorktreeProgressStage::Validating => "Checking the name",
-        WorktreeProgressStage::ResolvingBase => "Finding where to start",
+        WorktreeProgressStage::ResolvingBase => "Getting the latest commit",
         WorktreeProgressStage::RunningGit => "Making the copy",
         WorktreeProgressStage::Reconciling => "Checking the result",
         WorktreeProgressStage::Finished => "Recording the outcome",
@@ -279,6 +279,8 @@ impl Cagents {
         };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
+                // The checkout may run a hook or a filter such as Git LFS.
+                crate::account::probe::ask_shell();
                 let mut report = pull_request_review::checkout::create_with_progress(
                     store.as_ref(),
                     &request,
@@ -680,11 +682,16 @@ fn unowned_operation_notice(report: &WorktreeOperationReport) -> String {
     let subject = report.request.as_ref().map_or_else(
         || "A worktree for a project no longer in the sidebar".to_owned(),
         |request| {
-            format!(
-                "Worktree {} in {}",
-                request.branch.as_str(),
-                crate::workspace_model::primary_checkout(&request.repository).display()
-            )
+            let repository = request.repository.as_path();
+            let checkout = crate::workspace_model::primary_checkout(repository);
+            // A Git directory kept apart from its checkout, as a submodule's
+            // is, is no folder the person knows, so only its name is said.
+            let place = if checkout == repository {
+                crate::workspace_model::repository_display_name(repository, None)
+            } else {
+                checkout.display().to_string()
+            };
+            format!("Worktree {} in {place}", request.branch.as_str())
         },
     );
     let what = match report.state {
@@ -875,17 +882,16 @@ mod tests {
             signal: None,
             stdout: Vec::new(),
             stderr: b"fatal: unable to access 'https://git.example.invalid/app.git/'\n".to_vec(),
-            message:
-                "Could not refresh refs/remotes/origin/topic; created from its last fetched commit"
-                    .into(),
+            message: "Couldn't fetch origin/topic, so this starts from the copy fetched earlier"
+                .into(),
             started: true,
         };
         let cached = created_worktree_notice(path, std::slice::from_ref(&warning));
         assert_eq!(cached.severity, NoticeSeverity::Warning);
         assert_eq!(
             cached.message,
-            "Created worktree /repo/.worktrees/topic. Could not refresh refs/remotes/origin/topic; \
-             created from its last fetched commit: fatal: unable to access \
+            "Created worktree /repo/.worktrees/topic. Couldn't fetch origin/topic, so this \
+             starts from the copy fetched earlier: fatal: unable to access \
              'https://git.example.invalid/app.git/'"
         );
         assert_eq!(cached.details, None);
