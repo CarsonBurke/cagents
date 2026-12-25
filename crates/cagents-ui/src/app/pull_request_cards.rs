@@ -1287,7 +1287,7 @@ mod tests {
     /// file, and holding the key stops at the file's end.
     #[test]
     fn a_step_past_a_files_changes_goes_to_the_next_file_under_review() {
-        use super::super::tests::KeyPress;
+        use super::super::tests::{KeyPress, pane_command_modifiers};
 
         let (mut app, _) = pull_request_test_app(&[7]);
         let card = open_review(&mut app);
@@ -1300,7 +1300,7 @@ mod tests {
         };
         let press = |character: &str, repeat: bool| {
             KeyPress::character(character)
-                .modifiers(keyboard::Modifiers::ALT)
+                .modifiers(pane_command_modifiers())
                 .repeat(repeat)
                 .message(false)
         };
