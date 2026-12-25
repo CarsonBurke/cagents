@@ -421,6 +421,20 @@ impl<'a, Message: 'a + Clone> Widget<Message, crate::Theme, crate::Renderer>
             viewport,
         );
         if shell.is_event_captured() {
+            // A press that another widget took has moved the keyboard on. One
+            // on a control inside the button leaves it where it is.
+            if matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                    | Event::Touch(touch::Event::FingerPressed { .. })
+            ) && !cursor.is_over(layout.bounds())
+            {
+                let state = tree.state.downcast_mut::<State>();
+                if state.is_focused {
+                    state.unfocus();
+                    shell.request_redraw();
+                }
+            }
             return;
         }
 

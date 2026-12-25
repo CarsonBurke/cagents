@@ -63,6 +63,11 @@ impl<E: ProcessExecutor> GitQuery<'_, E> {
         self
     }
 
+    pub fn stdin(mut self, input: impl Into<Vec<u8>>) -> Self {
+        self.command = self.command.stdin(input);
+        self
+    }
+
     /// Gives up on the command after this long rather than the usual time.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.command = self.command.timeout(timeout);
@@ -514,10 +519,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 
     /// Refuses removing `worktree` while its detached HEAD holds commits that
-    /// no branch, remote-tracking branch or tag contains. Removing the
-    /// worktree drops its HEAD, the one thing that points at them, so they
-    /// would be lost without a word. A worktree on a branch keeps its commits
-    /// on that branch and is never refused.
+    /// none of [`Self::keeping_revisions`] contains. Removing the worktree
+    /// drops its HEAD, the one thing sure to point at them, so they could be
+    /// lost without a word. A worktree on a branch keeps its commits on that
+    /// branch and is never refused.
     ///
     /// The count runs from `repository` against the commit Git listed, so it
     /// works for a worktree whose directory is already gone. A count that
@@ -531,17 +536,17 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         match self.unkept_commits(repository, worktree, cancellation)? {
             None => Ok(()),
             Some((short, count)) => Err(format!(
-                "Detached HEAD {short} has {count} commit{} on no branch, tag or remote, \
-                 which deleting the worktree would lose. Keep {} on a branch first, \
-                 for example with `git branch NAME {short}`.",
+                "Detached HEAD {short} has {count} commit{} on no branch or tag here, which \
+                 deleting the worktree could lose, pushed or not. Keep {} on a branch \
+                 first, for example with `git branch NAME {short}`.",
                 if count == 1 { "" } else { "s" },
                 if count == 1 { "it" } else { "them" },
             )),
         }
     }
 
-    /// The detached HEAD of `worktree`, shortened, and how many commits only
-    /// it holds, when there are any.
+    /// The detached HEAD of `worktree`, shortened, and how many commits of its
+    /// none of [`Self::keeping_revisions`] contains, when there are any.
     pub(super) fn unkept_commits(
         &self,
         repository: &Path,
@@ -559,27 +564,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             );
         };
         let short = head.get(..12).unwrap_or(head);
-        let command = self
-            .git_read(
-                repository,
-                [
-                    "rev-list",
-                    "--count",
-                    head,
-                    "--not",
-                    "--branches",
-                    "--remotes",
-                    "--tags",
-                ],
-            )
-            .timeout(Duration::from_secs(30))
-            .output_limits(64, 64 * 1024);
         let count = self
-            .run_checked(&command, cancellation)
-            .map_err(RepositoryError::from)
-            .and_then(|output| {
-                let parsed = parse_utf8_line(&output.stdout, "rev-list count")?;
-                parsed
+            .keeping_revisions(repository, cancellation)
+            .and_then(|keeping| {
+                let command = self
+                    .git_read(repository, ["rev-list", "--count", head, "--not"])
+                    .args(keeping)
+                    .timeout(Duration::from_secs(30))
+                    .output_limits(64, 64 * 1024);
+                let output = self.run_checked(&command, cancellation)?;
+                parse_utf8_line(&output.stdout, "rev-list count")?
                     .parse::<u64>()
                     .map_err(|_| RepositoryError::InvalidOutput {
                         field: "rev-list count",
@@ -588,8 +582,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             })
             .map_err(|error| {
                 format!(
-                    "Could not check whether detached HEAD {short} has commits on no branch, \
-                     tag or remote, so the worktree was kept: {error}"
+                    "Could not check whether detached HEAD {short} has commits on no branch \
+                     or tag, so the worktree was kept: {error}"
                 )
             })?;
         Ok((count > 0).then(|| (short.to_owned(), count)))
@@ -1166,27 +1160,30 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             status.tracking,
             TrackingState::Compared { ahead, behind, .. } if ahead > 0 && behind > 0
         );
+        // The refs are read after the status, and a checkout between the two
+        // leaves them on different branches, with different upstreams.
+        let same_branch = refs
+            .local
+            .iter()
+            .find(|local| local.head)
+            .and_then(|local| local.name.as_str().strip_prefix("refs/heads/"))
+            == status.branch();
         let branch = status
             .branch()
-            .filter(|_| diverged)
+            .filter(|_| diverged && same_branch)
             .and_then(|name| ValidatedBranchName::parse(name).ok());
-        let upstream_replaced = match branch {
-            Some(branch) => match self
-                .upstream_replaced(worktree, &branch, cancellation)
-                .and_then(|replaced| {
-                    if replaced > 0 {
-                        self.recount_tracking(worktree, &mut status, &refs, cancellation)?;
+        let (upstream_replaced, upstream_others) = match branch {
+            Some(branch) => {
+                match self.compare_replaced(worktree, &branch, &mut status, &refs, cancellation) {
+                    Ok(compared) => compared,
+                    Err(error) if cancellation.is_cancelled() => return Err(error),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not tell whether the branch replaced its upstream");
+                        (0, None)
                     }
-                    Ok(replaced)
-                }) {
-                Ok(replaced) => replaced,
-                Err(error) if cancellation.is_cancelled() => return Err(error),
-                Err(error) => {
-                    tracing::warn!(%error, "could not tell whether the branch replaced its upstream");
-                    0
                 }
-            },
-            None => 0,
+            }
+            None => (0, None),
         };
 
         let mut snapshot = RepositorySnapshot {
@@ -1198,6 +1195,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             remote_heads: refs.remote_heads,
             operation,
             upstream_replaced,
+            upstream_others,
             created_base: None,
         };
         if let Some(recorded) = recorded_base {
@@ -1218,16 +1216,25 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         Ok(snapshot)
     }
 
-    /// Counts what `status` says of the upstream again, from the commit `refs`
-    /// has for it. A fetch between the two reads leaves the older count beside
-    /// the newer commit, which a person may be told to replace.
-    fn recount_tracking(
+    /// [`RepositorySnapshot::upstream_replaced`] and
+    /// [`RepositorySnapshot::upstream_others`] of `branch`.
+    ///
+    /// Where it replaced any, what `status` says of the upstream is counted
+    /// again from the commit `refs` has for it. A fetch between the two reads
+    /// leaves the older count beside the newer commit, which a person may be
+    /// told to replace.
+    fn compare_replaced(
         &self,
         worktree: &Path,
+        branch: &ValidatedBranchName,
         status: &mut StatusSnapshot,
         refs: &RefListing,
         cancellation: &CancellationToken,
-    ) -> Result<(), RepositoryError> {
+    ) -> Result<(u64, Option<UpstreamOthers>), RepositoryError> {
+        let (replaced, had) = self.replaced_upstream(worktree, branch, cancellation)?;
+        if replaced == 0 {
+            return Ok((0, None));
+        }
         let upstream = refs
             .local
             .iter()
@@ -1240,7 +1247,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             TrackingState::Compared { ahead, behind, .. },
         ) = (upstream, &status.head, &mut status.tracking)
         else {
-            return Ok(());
+            return Ok((replaced, None));
         };
         let head =
             Oid::parse_object(oid.clone()).map_err(|error| RepositoryError::InvalidOutput {
@@ -1248,7 +1255,209 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 reason: error.to_string(),
             })?;
         (*ahead, *behind) = self.ahead_behind(worktree, &head, &upstream.oid, cancellation)?;
-        Ok(())
+        /// Telling copies reads what every commit on either side changed.
+        const MOST: u64 = 500;
+        if *behind <= replaced || *ahead + *behind > MOST {
+            return Ok((replaced, None));
+        }
+        let others = match self.upstream_others(worktree, &head, &upstream.oid, &had, cancellation)
+        {
+            Ok(others) => others,
+            Err(error) if cancellation.is_cancelled() => return Err(error),
+            Err(error) => {
+                tracing::warn!(%error, "could not tell which commits only the upstream has");
+                None
+            }
+        };
+        Ok((replaced, others))
+    }
+
+    /// See [`RepositorySnapshot::upstream_others`]; `had` are commits of
+    /// `upstream` that the branch replaced.
+    fn upstream_others(
+        &self,
+        worktree: &Path,
+        head: &Oid,
+        upstream: &Oid,
+        had: &[String],
+        cancellation: &CancellationToken,
+    ) -> Result<Option<UpstreamOthers>, RepositoryError> {
+        /// More than this is another line of work, to look through first.
+        const FEW: usize = 20;
+        let between = format!("{head}...{upstream}");
+        let had = had.iter().map(|oid| format!("^{oid}")).collect::<Vec<_>>();
+        let read = |options: &[&str], range: &str, had: &[String]| {
+            let arguments = options
+                .iter()
+                .copied()
+                .chain([range])
+                .chain(had.iter().map(String::as_str));
+            self.run_checked(
+                &here_and_brief(self.git_read(worktree, arguments)),
+                cancellation,
+            )
+        };
+        let theirs = read(
+            &[
+                "log",
+                "--no-show-signature",
+                "--right-only",
+                "--topo-order",
+                "--reverse",
+                "--no-renames",
+                "--name-only",
+                "--format=%x00%H %P",
+            ],
+            &between,
+            &had,
+        )?;
+        let theirs = String::from_utf8_lossy(&theirs.stdout);
+        // Each with the files it changed.
+        let mut others = Vec::new();
+        for record in theirs.split('\0').skip(1) {
+            let mut lines = record.lines();
+            let mut commits = lines.next().unwrap_or_default().split_whitespace();
+            let Some(commit) = commits.next() else {
+                continue;
+            };
+            // Git can't pick a merge without being told which side of it.
+            if commits.count() > 1 {
+                return Ok(None);
+            }
+            let files = lines.filter(|line| !line.is_empty());
+            others.push((commit, files.collect::<HashSet<_>>()));
+        }
+        // Git's own comparison ignores white space, so what it finds is
+        // compared again, exactly.
+        let marked = read(
+            &["rev-list", "--cherry-mark", "--left-right", "--no-merges"],
+            &between,
+            &had,
+        )?;
+        let marked = String::from_utf8_lossy(&marked.stdout);
+        let alike = marked
+            .lines()
+            .filter_map(|line| line.strip_prefix('='))
+            .collect::<Vec<_>>();
+        if !alike.is_empty() {
+            let changes = self.exact_changes(worktree, &alike, cancellation)?;
+            let right = others
+                .iter()
+                .map(|(commit, _)| *commit)
+                .collect::<HashSet<_>>();
+            let ours = alike
+                .iter()
+                .filter(|commit| !right.contains(*commit))
+                .filter_map(|commit| changes.get(*commit))
+                .collect::<HashSet<_>>();
+            others.retain(|(commit, _)| {
+                changes
+                    .get(*commit)
+                    .is_none_or(|change| !ours.contains(change))
+            });
+        }
+        let unverified = others.len();
+        if unverified > 0 {
+            // `git cherry-pick -x` says of which commit one is a copy, whatever
+            // a conflict made of it.
+            let notes = read(
+                &[
+                    "log",
+                    "--no-show-signature",
+                    "--no-renames",
+                    "--name-only",
+                    "--format=%x00%B%x00",
+                    "--fixed-strings",
+                    "--grep=(cherry picked from commit ",
+                ],
+                &format!("{upstream}..{head}"),
+                &[],
+            )?;
+            let notes = String::from_utf8_lossy(&notes.stdout);
+            let mut copied = HashMap::<&str, HashSet<&str>>::new();
+            let mut fields = notes.split('\0').skip(1);
+            while let (Some(message), Some(files)) = (fields.next(), fields.next()) {
+                let files = files.lines().filter(|line| !line.is_empty());
+                for line in message.lines() {
+                    if let Some(commit) = line
+                        .trim()
+                        .strip_prefix("(cherry picked from commit ")
+                        .and_then(|rest| rest.strip_suffix(')'))
+                    {
+                        copied.entry(commit).or_default().extend(files.clone());
+                    }
+                }
+            }
+            // A copy that touches none of the files kept nothing of them.
+            others.retain(|(commit, files)| {
+                copied
+                    .get(commit)
+                    .is_none_or(|kept| !files.is_empty() && files.is_disjoint(kept))
+            });
+        }
+        let noted = others.len() < unverified;
+        if others.len() > FEW {
+            return Ok(None);
+        }
+        let missing = others
+            .into_iter()
+            .map(|(commit, _)| {
+                Oid::parse_object(commit).map_err(|error| RepositoryError::InvalidOutput {
+                    field: "log",
+                    reason: error.to_string(),
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Some(UpstreamOthers { missing, noted }))
+    }
+
+    /// What each of `commits` changed, to the byte, but not at which line.
+    /// One that changed nothing is left out.
+    fn exact_changes(
+        &self,
+        worktree: &Path,
+        commits: &[&str],
+        cancellation: &CancellationToken,
+    ) -> Result<HashMap<String, Vec<u8>>, RepositoryError> {
+        let command = here_and_brief(self.git_read(
+            worktree,
+            [
+                "diff-tree",
+                "--stdin",
+                "--root",
+                "-p",
+                "--binary",
+                "--full-index",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+            ],
+        ))
+        .output_limits(8 * 1024 * 1024, DEFAULT_STDERR_LIMIT)
+        .stdin(format!("{}\n", commits.join("\n")).into_bytes());
+        let output = self.run_checked(&command, cancellation)?;
+        let mut changes = HashMap::<String, Vec<u8>>::new();
+        let mut current = None;
+        // A line of a file starts with a space, a sign or a backslash, so none
+        // is taken for one of Git's own.
+        for line in output.stdout.split_inclusive(|byte| *byte == b'\n') {
+            if let Some(commit) = std::str::from_utf8(line.trim_ascii_end())
+                .ok()
+                .filter(|line| matches!(line.len(), 40 | 64) && commits.contains(line))
+            {
+                current = Some(changes.entry(commit.to_owned()).or_default());
+            } else if let Some(change) = &mut current
+                && !line.starts_with(b"index ")
+            {
+                let line: &[u8] = if line.starts_with(b"@@ ") {
+                    b"@@\n"
+                } else {
+                    line
+                };
+                change.extend_from_slice(line);
+            }
+        }
+        Ok(changes)
     }
 
     /// How many commits `branch`'s upstream has that `branch`, the one checked
@@ -1260,6 +1469,18 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         branch: &ValidatedBranchName,
         cancellation: &CancellationToken,
     ) -> Result<u64, RepositoryError> {
+        self.replaced_upstream(worktree, branch, cancellation)
+            .map(|(replaced, _)| replaced)
+    }
+
+    /// [`Self::upstream_replaced`], with the commits among them that `branch`
+    /// was at. The rest are beneath those.
+    fn replaced_upstream(
+        &self,
+        worktree: &Path,
+        branch: &ValidatedBranchName,
+        cancellation: &CancellationToken,
+    ) -> Result<(u64, Vec<String>), RepositoryError> {
         /// How far back in the reflog to look.
         const MOVES: &str = "--max-count=1000";
         let lines = |arguments: &[&str]| {
@@ -1277,17 +1498,18 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             .filter_map(|oid| std::str::from_utf8(oid).ok())
             .collect::<HashSet<_>>();
         if replaced.is_empty() {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
         // The branch was only ever at the last of the commits a pull or a
         // rebase brought, so those beneath it count too.
         let mut arguments = vec!["rev-list", "--count", "^HEAD"];
-        arguments.extend(replaced);
+        arguments.extend(&replaced);
         let count = lines(&arguments)?.stdout;
-        Ok(std::str::from_utf8(&count)
+        let count = std::str::from_utf8(&count)
             .ok()
             .and_then(|count| count.trim().parse().ok())
-            .unwrap_or(1))
+            .unwrap_or(1);
+        Ok((count, replaced.into_iter().map(str::to_owned).collect()))
     }
 
     /// The remotes configured for one worktree.
@@ -1797,6 +2019,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     "--no-tags",
                     "--no-recurse-submodules",
                     "--no-write-fetch-head",
+                    // It could remove the unfinished record of a worktree that
+                    // is made meanwhile.
+                    "--no-auto-maintenance",
                     "--refmap=",
                     "--end-of-options",
                     remote,
@@ -3414,7 +3639,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         cancellation: &CancellationToken,
     ) -> Result<CreateWorktreeRequest, RepositoryError> {
         let discovered = self.discover(&input.repository, cancellation)?;
-        let repository = discovered.worktree_root.unwrap_or(discovered.common_dir);
+        let common_dir = discovered.common_dir;
+        let repository = discovered
+            .worktree_root
+            .unwrap_or_else(|| common_dir.clone());
         let output = self.run_checked(&self.refs_command(&repository), cancellation)?;
         let refs = parse_refs(&output.stdout)?;
         let remotes = self.remotes(&repository, cancellation)?;
@@ -3569,16 +3797,29 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             worktree.branch.as_deref() == Some(branch.full_ref().as_str())
                 && !missing_registration(worktree, &destination)
         }) {
-            return Err(ValidationError::BranchCheckedOut {
-                branch: branch.as_str().to_owned(),
-                path: worktree.path.clone(),
-                missing: !worktree.path.exists(),
-            }
-            .into());
+            return Err(self.branch_in_use(
+                &repository,
+                &common_dir,
+                &destination,
+                &branch,
+                worktree,
+                cancellation,
+            ));
         }
         // Said after it, as the folder in the way is often that worktree's.
         if inspect_destination(&destination) != DestinationResidualState::Absent {
             return Err(ValidationError::DestinationOccupied.into());
+        }
+        if replaces_missing {
+            // Asked again right before Git runs; the form can say it now.
+            self.replaceable_worktree(
+                &repository,
+                &common_dir,
+                &destination,
+                &branch,
+                &listed,
+                cancellation,
+            )?;
         }
         Ok(CreateWorktreeRequest {
             replaces_missing,
@@ -3786,6 +4027,105 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 )
                 .env("GIT_NO_LAZY_FETCH", "1"),
         })
+    }
+
+    /// The missing worktree whose record the creation of `journal` replaces, if
+    /// Git still lists it, once nothing in it would be lost.
+    pub(super) fn replaced_worktree(
+        &self,
+        journal: &WorktreeJournal,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<MissingWorktree>, RepositoryError> {
+        let request = &journal.request;
+        self.replaceable_worktree(
+            &request.repository,
+            &journal.common_dir,
+            &request.destination,
+            &request.branch,
+            &self.list_worktrees(&request.repository, cancellation)?,
+            cancellation,
+        )
+    }
+
+    /// The missing worktree whose record a new one on `branch` at
+    /// `destination` replaces, if it is `listed`. Refuses while that record
+    /// holds what no snapshot keeps: `git worktree add --force` drops it
+    /// without a look.
+    fn replaceable_worktree(
+        &self,
+        repository: &Path,
+        common_dir: &Path,
+        destination: &Path,
+        branch: &ValidatedBranchName,
+        listed: &[WorktreeRecord],
+        cancellation: &CancellationToken,
+    ) -> Result<Option<MissingWorktree>, RepositoryError> {
+        let Some(record) = listed.iter().find(|record| record.path == destination) else {
+            return Ok(None);
+        };
+        MissingWorktree::check(
+            self,
+            repository,
+            common_dir,
+            record,
+            &MissingWorktree::elsewhere(record, destination, branch),
+            cancellation,
+        )
+        .map(Some)
+        .map_err(|refusal| self.missing_refusal(refusal, cancellation))
+    }
+
+    /// Why `branch`, which `worktree` has checked out, can't be at
+    /// `destination` too. A `worktree` whose folder is gone lets go of it only
+    /// with Git's record, so the command for that is given once nothing would
+    /// go along.
+    pub(super) fn branch_in_use(
+        &self,
+        repository: &Path,
+        common_dir: &Path,
+        destination: &Path,
+        branch: &ValidatedBranchName,
+        worktree: &WorktreeRecord,
+        cancellation: &CancellationToken,
+    ) -> RepositoryError {
+        let missing = !worktree.path.exists();
+        if missing
+            && let Err(refusal) = MissingWorktree::check_unsaved(
+                self,
+                repository,
+                common_dir,
+                worktree,
+                &MissingWorktree::elsewhere(worktree, destination, branch),
+                cancellation,
+            )
+        {
+            return self.missing_refusal(refusal, cancellation);
+        }
+        ValidationError::BranchCheckedOut {
+            branch: branch.as_str().to_owned(),
+            path: worktree.path.clone(),
+            missing,
+        }
+        .into()
+    }
+
+    /// A `refusal` of [`MissingWorktree`], which a cancelled check gives too.
+    fn missing_refusal(
+        &self,
+        refusal: String,
+        cancellation: &CancellationToken,
+    ) -> RepositoryError {
+        if cancellation.is_cancelled() {
+            process_failure(
+                &CommandSpec::new(&self.git),
+                ProcessFailureKind::Cancelled,
+                "termination requested before Git",
+                false,
+            )
+            .into()
+        } else {
+            RepositoryError::ReplacesWork(refusal)
+        }
     }
 
     pub fn create_worktree_command(
@@ -4042,4 +4382,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
         command
     }
+}
+
+/// `command` for a detail a snapshot can do without: it waits for neither a
+/// slow comparison nor, in a partial clone, for the network.
+fn here_and_brief(command: CommandSpec) -> CommandSpec {
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .timeout(Duration::from_secs(2))
 }

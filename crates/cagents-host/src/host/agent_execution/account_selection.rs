@@ -10,7 +10,7 @@ use crate::{
         cache::{Cache, RoutingEntry},
         capacity, forecasts,
         home::Homes,
-        observations::CatalogObservation,
+        observations::{CatalogObservation, passed_over},
         probe,
         registry::{Registry, Store, released_sign_in},
         reported_limits::ReportedLimits,
@@ -1040,8 +1040,60 @@ impl AccountSelection {
         )
     }
 
+    /// Which of the accounts `among`, chosen for this work, it goes on. Leave
+    /// out those known to refuse it; `None` only without any.
+    pub(in crate::host) fn decide_among(
+        &self,
+        among: &[Account],
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Option<routing::Selected> {
+        routing::select_among(
+            among,
+            self.readings(),
+            &|account| self.load.sessions(account),
+            &|account| self.expected_subagents(account),
+            &|key| self.evidence(key),
+            self.proposal,
+            self.now,
+            model,
+            reasoning_effort,
+        )
+    }
+
+    /// Which of `among` are known not to offer `model` where another is known
+    /// to.
+    pub(in crate::host) fn lacking(&self, among: &[Account], model: Option<&str>) -> Vec<bool> {
+        let offers: Vec<_> = among
+            .iter()
+            .map(|account| self.reading(account)?.offers(model?, self.now))
+            .collect();
+        passed_over(&offers)
+    }
+
+    /// The model `account` runs work in `directory` on that names none, where
+    /// its settings or its own list say. Antigravity's quota goes by the model
+    /// a run names, so its default isn't told.
+    pub(in crate::host) fn default_model(
+        &self,
+        account: &Account,
+        directory: &std::path::Path,
+    ) -> Option<String> {
+        let provider = account.provider;
+        if provider == Provider::Antigravity {
+            return None;
+        }
+        let mut recipe = crate::new_agents::policy_recipe(provider, directory);
+        account.bind_home(&mut recipe).ok()?;
+        chat::draft_model::configured(&recipe, provider).or_else(|| {
+            self.reading(account)?
+                .default_model(self.now)
+                .map(str::to_owned)
+        })
+    }
+
     /// `provider`'s accounts, as the reader has them.
-    fn of(&self, provider: Provider) -> impl Iterator<Item = Account> {
+    pub(in crate::host) fn of(&self, provider: Provider) -> impl Iterator<Item = Account> {
         self.registry
             .accounts(self.homes.as_ref())
             .into_iter()
@@ -1052,14 +1104,32 @@ impl AccountSelection {
         self.of(provider).find(|account| account.id() == *id)
     }
 
+    /// The account `id` of a conversation that is on it. It goes on there also
+    /// once the reader has archived that account, which takes no other work.
+    pub(in crate::host) fn own(&self, provider: Provider, id: &AccountId) -> Option<Account> {
+        self.with_archived(provider)
+            .find(|account| account.id() == *id)
+    }
+
     /// The account whose home `launch` opens its provider in, also while no
-    /// process runs it.
+    /// process runs it, and also an archived one.
     pub(in crate::host) fn bound(&self, launch: &crate::chat::Launch) -> Option<Account> {
         let recipe = &launch.recipe;
-        self.of(launch.provider).find(|account| {
+        self.with_archived(launch.provider).find(|account| {
             let mut bound = recipe.clone();
             account.bind_home(&mut bound).is_ok() && bound == *recipe
         })
+    }
+
+    /// `provider`'s accounts, those the reader archived last: one of them can
+    /// have the home of a listed one.
+    fn with_archived(&self, provider: Provider) -> impl Iterator<Item = Account> {
+        self.of(provider).chain(
+            self.registry
+                .all_accounts(self.homes.as_ref())
+                .into_iter()
+                .filter(move |account| account.provider == provider),
+        )
     }
 
     /// The name the reader gave the account `id`, if any.
@@ -1103,26 +1173,17 @@ impl AccountSelection {
         reasoning_effort: Option<&str>,
     ) -> Option<u64> {
         let reading = self.reading(account)?;
-        routing::refusal_ends(account, reading, self.now, model, reasoning_effort).or_else(|| {
-            self.refused(account, model, reasoning_effort)
-                .then(|| routing::back_at(reading.snapshot(), reading.snapshot().observed_at))
-                .flatten()
-        })
+        routing::refusal_ends(account, reading, self.now, model, reasoning_effort)
     }
 
-    /// Provider reads that could show `account` itself to have room again.
+    /// Provider reads that could show `account` itself, also an archived one,
+    /// to have room again.
     pub(in crate::host) fn prepare_refresh_of(
         &self,
         host: &SharedHost,
         account: &Account,
     ) -> Option<RoutingRefresh> {
-        let own = account.cache_key();
-        let others = self
-            .of(account.provider)
-            .filter_map(|account| account.cache_key())
-            .filter(|key| Some(key) != own.as_ref())
-            .collect();
-        self.refresh_of(host, account.provider, others)
+        self.refresh_of(host, BTreeSet::new(), [account.clone()])
     }
 
     /// Every account but `account`, for a choice only that one may win.
@@ -1191,6 +1252,28 @@ impl AccountSelection {
         }
         self.refuses(account, model, reasoning_effort)
             .then_some(Cause::Usage)
+    }
+
+    /// Whether `account` has used up its plan, so that work there would be paid
+    /// for on top of it.
+    pub(in crate::host) fn past_its_plan(&self, account: &Account) -> bool {
+        self.reading(account)
+            .is_some_and(|reading| routing::past_its_plan(account, reading.snapshot(), self.now))
+    }
+
+    /// Whether `account` is no longer the login it was added as: its home has
+    /// another one now or, for Codex, an API key, where each use is billed.
+    pub(in crate::host) fn replaced(&self, account: &Account) -> bool {
+        account
+            .registry_key()
+            .and_then(|key| self.registry.find(key))
+            .zip(self.reading(account).and_then(RoutingEntry::identity))
+            .is_some_and(|(registered, identity)| {
+                registered.conflicts_with(identity)
+                    || account.provider == Provider::Codex
+                        && registered.email.is_some()
+                        && identity.email.is_none()
+            })
     }
 
     /// Whether `account` was read since `since`, in Unix milliseconds, and
@@ -1270,7 +1353,8 @@ impl AccountSelection {
             let read = snapshot.observed_at;
             !routing::fresh(snapshot, self.now)
                 && routing::refuses(account, reading, read, model, reasoning_effort)
-                && routing::back_at(snapshot, read).is_none_or(|back| back > self.now)
+                && routing::refusal_ends(account, reading, read, model, reasoning_effort)
+                    .is_none_or(|back| back > self.now)
         })
     }
 
@@ -1365,7 +1449,11 @@ impl AccountSelection {
         let known = selected
             .cache_key()
             .filter(|key| refuses && !self.known().reported.contains(key));
-        self.refresh_of(host, selected.provider, known.into_iter().collect())
+        self.refresh_of(
+            host,
+            known.into_iter().collect(),
+            self.of(selected.provider),
+        )
     }
 
     /// Reads of the accounts unattended work could go to but for an old
@@ -1395,17 +1483,47 @@ impl AccountSelection {
             })
             .filter_map(|account| account.cache_key())
             .collect();
-        self.refresh_of(host, provider, known)
+        self.refresh_of(host, known, self.of(provider))
     }
 
-    /// Provider reads that could show an account outside `left` to have room
+    /// Provider reads that could change which of `among`, all of one provider,
+    /// work goes on. Where it `starts` on one of them by what is known, only
+    /// those of the others that take the work but for an old reading.
+    pub(in crate::host) fn prepare_refresh_among(
+        &self,
+        host: &SharedHost,
+        among: &[Account],
+        starts: bool,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Option<RoutingRefresh> {
+        if starts && among.len() < 2 {
+            return None;
+        }
+        let read = |account: &Account| {
+            !starts
+                || self
+                    .reading(account)
+                    .is_some_and(|reading| !routing::fresh(reading.snapshot(), self.now))
+                    && !self.refused(account, model, reasoning_effort)
+        };
+        let provider = among.first()?.provider;
+        let known = self
+            .of(provider)
+            .filter(|account| !among.contains(account) || !read(account))
+            .filter_map(|account| account.cache_key())
+            .collect();
+        self.refresh_of(host, known, self.of(provider))
+    }
+
+    /// Provider reads that could show an account outside `apart` to have room
     /// for a conversation that can't go on where it is. Where they were read
     /// at `since`, only of those with a reset after it.
     pub(in crate::host) fn prepare_refresh_elsewhere(
         &self,
         host: &SharedHost,
         provider: Provider,
-        left: &BTreeSet<AccountId>,
+        apart: &BTreeSet<AccountId>,
         since: Option<u64>,
     ) -> Option<RoutingRefresh> {
         let reset = |account: &Account| {
@@ -1424,31 +1542,28 @@ impl AccountSelection {
             .registry
             .accounts(self.homes.as_ref())
             .into_iter()
-            .filter(|account| left.contains(&account.id()) || !reset(account))
+            .filter(|account| apart.contains(&account.id()) || !reset(account))
             .filter_map(|account| account.cache_key())
             .collect();
-        self.refresh_of(host, provider, known)
+        self.refresh_of(host, known, self.of(provider))
     }
 
-    /// Reads of `provider`'s accounts whose usage isn't freshly known, but
-    /// for the homes `known`.
+    /// Reads of `accounts` whose usage isn't freshly known, but for the homes
+    /// `known`.
     fn refresh_of(
         &self,
         host: &SharedHost,
-        provider: Provider,
         known: BTreeSet<String>,
+        accounts: impl IntoIterator<Item = Account>,
     ) -> Option<RoutingRefresh> {
         let cache = self.cache.as_ref()?;
         let mut homes = known;
-        let candidates: Vec<_> = self
-            .registry
-            .accounts(self.homes.as_ref())
+        let candidates: Vec<_> = accounts
             .into_iter()
             .filter(|account| {
-                account.provider == provider
-                    && account
-                        .cache_key()
-                        .is_some_and(|key| !self.freshly_read(&key) && homes.insert(key))
+                account
+                    .cache_key()
+                    .is_some_and(|key| !self.freshly_read(&key) && homes.insert(key))
                     && super::super::account_lifecycle::ensure_paths(host, account.resolved_home())
                         .is_ok()
             })
@@ -1555,7 +1670,7 @@ impl RoutingRefresh {
                 let mut running = tokio::task::JoinSet::new();
                 if let Some(account) = login {
                     let cache = Some(cache.clone());
-                    running.spawn(probe::run_with_standard_deadline(account, cache));
+                    running.spawn(probe::run_with_standard_deadline(account, cache, true));
                 }
                 loop {
                     for account in remaining.by_ref().take(3 - running.len()) {
@@ -1817,6 +1932,36 @@ pub(in crate::host) mod tests {
         );
         assert_eq!(reads(Some(accounts.now - 2 * hour)), other);
         assert_eq!(reads(Some(accounts.now - hour / 2)), None);
+    }
+
+    /// A conversation stays on the account it has once the reader archives
+    /// that, so only it can say when there is room again. No other work asks.
+    #[test]
+    fn an_archived_account_is_read_for_the_conversation_on_it() {
+        if isolated("an_archived_account_is_read_for_the_conversation_on_it").is_none() {
+            return;
+        }
+        let (host, _, _) = fixture();
+        let accounts = Accounts::new();
+        accounts.edit(|registry| {
+            let key = accounts.default.registry_key().unwrap();
+            assert!(registry.archive_duplicate(key, &accounts.other));
+        });
+        let selection = AccountSelection::installation().unwrap();
+        let archived = accounts.default.id();
+        let own = selection.own(Accounts::PROVIDER, &archived).unwrap();
+        let reads = |refresh: Option<RoutingRefresh>| {
+            let candidates = refresh.map(|refresh| refresh.candidates);
+            let ids: Vec<_> = candidates.iter().flatten().map(Account::id).collect();
+            ids
+        };
+        assert_eq!(
+            reads(selection.prepare_refresh_of(&host, &own)),
+            vec![archived.clone()]
+        );
+        let elsewhere =
+            selection.prepare_refresh_elsewhere(&host, Accounts::PROVIDER, &BTreeSet::new(), None);
+        assert!(!reads(elsewhere).contains(&archived));
     }
 
     /// An automation held for its ChatGPT login doesn't go on by itself on an
@@ -2121,6 +2266,28 @@ pub(in crate::host) mod tests {
         accounts.reported(default, UsageStatus::Limited, 1.0, 0.0, stale);
         accounts.keep(other, UsageStatus::Ok, 0.0);
         assert_eq!(read_first(), Some(BTreeSet::from([default.id(), system])));
+    }
+
+    /// A model's own allowance keeps work off an account until it resets, as
+    /// the account's does, and other models' work not at all.
+    #[test]
+    fn a_model_used_up_at_an_old_reading_counts_until_its_own_reset() {
+        if isolated("a_model_used_up_at_an_old_reading_counts_until_its_own_reset").is_none() {
+            return;
+        }
+        let accounts = Accounts::new();
+        let default = &accounts.default;
+        let refused = |hours: u64, model: &str| {
+            let read = accounts.now - hours * 3_600_000;
+            accounts.reported(default, UsageStatus::Ok, 0.1, 1.0, read);
+            let selection = AccountSelection::installation().unwrap();
+            selection.refused(default, Some(model), None)
+        };
+        let spark = "gpt-5.3-codex-spark";
+        // Its allowance is back a day after each reading.
+        assert!(!refused(25, spark), "back an hour ago");
+        assert!(refused(9, spark), "not back yet");
+        assert!(!refused(8, "gpt-5.5"));
     }
 
     /// With no default, an agent starts only once an old reading was taken

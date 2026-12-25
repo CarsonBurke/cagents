@@ -39,15 +39,7 @@ impl Cagents {
         } else if let Some(recreate_reader) = attach_history_resume {
             history_resume::attach(endpoint, session, recreate_reader, wake)
         } else {
-            ClientHandle::connect(
-                endpoint,
-                session,
-                intent,
-                source,
-                terminate_source,
-                None,
-                wake,
-            )
+            ClientHandle::connect(endpoint, session, intent, source, terminate_source, wake)
         }
     }
 
@@ -746,6 +738,81 @@ impl Cagents {
                 clear_draft_permission_override(recipe, provider);
                 verify_local = Some((shown, requested, account));
             }
+        } else if automatic_account
+            && runtime.chosen_permission_mode().is_none()
+            && match provider {
+                Provider::Claude => {
+                    backend.is_some()
+                        && matches!(
+                            recipe_permission_mode(recipe, provider),
+                            PermissionPreview::ReadConfig
+                        )
+                }
+                Provider::Codex => {
+                    crate::chat::compose::names_skill(
+                        &runtime.composer.text(),
+                        &runtime.snapshot.skills,
+                    ) || backend.is_some()
+                        && runtime.draft_permission.pending.is_some()
+                        && matches!(
+                            recipe_permission_mode(recipe, provider),
+                            PermissionPreview::ReadConfig
+                        )
+                }
+                _ => false,
+            }
+        {
+            // The other account can have a different default, so the mode it
+            // starts with is checked against this one's, which isn't known.
+            // Codex may have none to say; only a draft that names a skill
+            // is kept for that.
+            let pending = runtime.draft_permission.pending.is_some();
+            let (reason, note) = match (backend.is_some(), pending) {
+                (true, true) => (
+                    SendRefusal::DevicePermissionUnconfirmed,
+                    "Checking permission settings on the device. Your message is still in the composer.",
+                ),
+                (true, false) => (
+                    SendRefusal::DevicePermissionUnconfirmed,
+                    "The device couldn't confirm this draft's permissions. Choose a mode before switching accounts.",
+                ),
+                (false, true) => (
+                    SendRefusal::PermissionModeChanged,
+                    "Checking permission settings before switching accounts. Your message wasn’t sent.",
+                ),
+                (false, false) => (
+                    SendRefusal::PermissionModeChanged,
+                    "Couldn't confirm this draft's permissions. Choose a mode before switching accounts.",
+                ),
+            };
+            let check = self.read_draft_permission(target, true);
+            let kept = self.decline_send(target, reason, note);
+            return Task::batch([check, kept]);
+        } else if automatic_account
+            && matches!(provider, Provider::Claude | Provider::Codex)
+            && matches!(
+                recipe_permission_mode(recipe, provider),
+                PermissionPreview::ReadConfig
+            )
+            && self.draft_can_stay(target)
+            && let Some(shown) = runtime.chosen_permission_mode().map(str::to_owned)
+        {
+            if runtime.draft_permission.checking_start.is_some() {
+                return Task::none();
+            }
+            // Checked before the start, not after: a draft the other account
+            // can't keep as it is can still start on its own. A mode drafts
+            // don't offer can't be asked of the other account at all.
+            if !draft_permission_modes(provider).contains(&shown) {
+                return self.start_chat_draft_with(target, None, backend, id);
+            }
+            clear_draft_permission_override(recipe, provider);
+            if backend.is_some() {
+                expected_permission = Some(shown.clone());
+                verify_route = account.map(|account| (shown, account));
+            } else {
+                verify_local = Some((Some(shown.clone()), shown, account));
+            }
         } else if backend.is_none()
             && automatic_account
             && provider == Provider::Claude
@@ -828,7 +895,8 @@ impl Cagents {
             );
         }
         let text = runtime.composer.text();
-        let skills = Self::draft_start_skills(runtime, automatic_account, backend.is_some());
+        // A draft that goes to another account names the same skills there.
+        let skills = &runtime.snapshot.skills;
         let resolved_text =
             completion::invocations(completion::from_leading_skill(&text, skills), skills)
                 .into_owned();
@@ -1006,23 +1074,25 @@ impl Cagents {
         }
         // A fresher reading on another account cannot replace the one whose
         // permission mode was checked. Only this candidate must remain valid.
-        let can_route = self
-            .automatic_device_draft_source(target, PromptMode::Send)
-            .is_some_and(|(source, runtime)| source.id() != account.id() && runtime.is_draft())
-            && self.routing_account_available(&account);
-        if !can_route {
+        if !self.can_start_routed_draft_on(target, &account) {
             return self.decline_send(target, SendRefusal::AccountUnavailable, "The available account changed during the device's permission check. Send again to retry.");
         }
+        let provider = checkpoint.candidate.launch.provider;
         let resolution = match resolution {
             Ok(resolution) => resolution,
             Err(error) => {
                 tracing::warn!(%error, "could not check the Device account's draft permissions");
+                if self.draft_can_stay(target) {
+                    return self.start_routed_draft(target, None, checkpoint.candidate.id);
+                }
                 return self.decline_send(target, SendRefusal::DevicePermissionUnconfirmed, "The device couldn't check the available account's permissions. Your message wasn't sent.");
             }
         };
-        let provider = checkpoint.candidate.launch.provider;
         let effective = resolution.mode.as_deref();
         if !draft_permission_preserves_authority(provider, Some(&shown), effective) {
+            if self.draft_can_stay(target) {
+                return self.start_routed_draft(target, None, checkpoint.candidate.id);
+            }
             return self.decline_send(target, SendRefusal::PermissionModeChanged, "The available account couldn't keep this draft's permissions. Your message wasn't sent.");
         }
         if let Some(mode) = effective
@@ -1123,6 +1193,9 @@ impl Cagents {
         let effective = resolution.mode.as_deref();
         if let Some(shown_mode) = shown.as_deref() {
             if !draft_permission_preserves_authority(provider, Some(shown_mode), effective) {
+                if account.is_some() && self.draft_can_stay(target) {
+                    return self.start_routed_draft(target, None, checkpoint.candidate.id);
+                }
                 let note = if account.is_some() {
                     "The available account couldn't keep this draft's permissions. Your message wasn’t sent."
                 } else {
@@ -1195,7 +1268,7 @@ impl Cagents {
                     .unwrap_or_else(|| (SendRefusal::Starting, STARTING_REFUSAL.into())),
             );
         }
-        if self.modal_is_open() {
+        if self.modal_holds_sends() {
             return Some((SendRefusal::DialogOpen, DIALOG_OPEN_REFUSAL.into()));
         }
         self.workspace_holds_chat_start(target.card)
@@ -1444,27 +1517,6 @@ impl Cagents {
             })
     }
 
-    pub(super) fn draft_start_skills(
-        runtime: &Runtime,
-        switching_account: bool,
-        on_device: bool,
-    ) -> &[chat::Skill] {
-        if switching_account
-            && !(on_device
-                && runtime
-                    .session
-                    .launch
-                    .recipe
-                    .environment
-                    .contains_key(REMEMBERED_DRAFT_PERMISSION))
-        {
-            // The local draft's skills were read from the previous account.
-            &[]
-        } else {
-            &runtime.snapshot.skills
-        }
-    }
-
     pub(super) fn draft_start_message_matches(&self, pending: &DraftStartCheckpoint) -> bool {
         let target = pending.target;
         self.cards.get(&target.card).is_some_and(|card| match card {
@@ -1473,11 +1525,7 @@ impl Cagents {
                     && runtime.choosing()
                     && runtime.session == pending.source =>
             {
-                let skills = Self::draft_start_skills(
-                    runtime,
-                    pending.automatic_account,
-                    pending.backend.is_some(),
-                );
+                let skills = &runtime.snapshot.skills;
                 let resolved = completion::invocations(
                     completion::from_leading_skill(&runtime.composer.text(), skills),
                     skills,
@@ -1555,7 +1603,7 @@ impl Cagents {
         }
         if self.shared_views.reopening.is_some()
             || !message_matches
-            || self.modal_is_open()
+            || self.modal_holds_sends()
             || (pending.automatic_account && self.window_exit.update_prepared)
         {
             self.release_draft_start_capture(target.card);
@@ -1626,8 +1674,7 @@ impl Cagents {
         runtime.replace_edited_draft(text_editor::Content::new());
         runtime.error = None;
         runtime.view_refused = None;
-        runtime.model_picker = None;
-        runtime.close_account_picker();
+        runtime.close_start_pickers();
         runtime.set_session(pending.candidate.clone());
         // The checkpoint saves the candidate here. Only the host's reservation
         // publishes it to the shared pane, together with its draft lineage.
@@ -2086,7 +2133,7 @@ impl Cagents {
             return self.chat_send_step(
                 target,
                 command,
-                Carrying::Followups(ids, message),
+                Carrying::Followups(ids, Box::new(message)),
                 None,
                 LatestReader::Follow,
             );
@@ -2303,8 +2350,7 @@ impl Cagents {
             }
             (QueuedStep::Prompt, Ok(())) => Some(None),
             (QueuedStep::Prompt, Err(error))
-                if provider == Provider::Omp
-                    && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>
+                if provider == Provider::Omp && chat::failure::omp_prompt_returned(&error) =>
             {
                 let queued = runtime.queued.take().expect("first prompt still pending");
                 runtime.restore_refused_omp_prompt(queued.prompt, pending.prompt_source.take());
@@ -2931,8 +2977,9 @@ impl Cagents {
     ) -> Task<Message> {
         // A draft says itself why it wasn't sent, and a first message's step
         // is not the person's press.
-        let pressed =
-            (step.is_none() && matches!(carrying, Carrying::Nothing)).then(|| command.clone());
+        let pressed = (step.is_none()
+            && matches!(carrying, Carrying::Nothing | Carrying::Again(_)))
+        .then(|| command.clone());
         let sent = self.enqueue_chat_command(target, command, carrying, step, latest_reader);
         if sent.is_none()
             && let Some(command) = pressed
@@ -2990,6 +3037,7 @@ impl Cagents {
             let attempted = attempt.target;
             if let Some(runtime) = self.chat_runtime_mut(target) {
                 runtime.idle_resume = Some((attempted, pending));
+                let _ = runtime.present();
             }
         } else {
             self.say_wake_refused(target, &pending);
@@ -3015,10 +3063,13 @@ impl Cagents {
                     // box, or it was edited: what it holds now is not what
                     // was sent.
                     None => {
-                        if let Some(runtime) = self.chat_runtime_mut(target)
-                            && runtime.composer_has_draft()
+                        if self
+                            .chat_runtime(target)
+                            .is_some_and(Runtime::composer_has_draft)
                         {
-                            runtime.note_attempt(
+                            return self.decline_send(
+                                target,
+                                SendRefusal::StaleComposer,
                                 "This chat is back, but the message box changed meanwhile. Check it, then send.",
                             );
                         }
@@ -3261,9 +3312,12 @@ impl Cagents {
         }
         match carrying {
             Carrying::Nothing => {}
-            Carrying::Followups(ids, message) => pending.carry_followups(ids, message),
-            Carrying::Again(outgoing) => {
-                pending.outgoing = Some(outgoing);
+            Carrying::Followups(ids, message) => pending.carry_followups(ids, *message),
+            Carrying::Again(key) => {
+                pending.outgoing = runtime
+                    .commands
+                    .take_unconfirmed(key)
+                    .map(|(outgoing, _)| outgoing);
                 runtime.prepare_local_prompt();
             }
             Carrying::Draft => {
@@ -3606,7 +3660,7 @@ impl Cagents {
             let Some(key) = receipt.key else {
                 continue;
             };
-            let ids = receipt
+            let ids: Vec<_> = receipt
                 .messages
                 .iter()
                 .map(|message| message.id.clone())
@@ -3635,7 +3689,11 @@ impl Cagents {
             self.restore_saved_exit_queue(card, source, &messages, delivery);
         }
         if complete_current {
-            self.chat_ui.waiting.remove(&card);
+            self.chat_ui.settle_waiting(card, |id| {
+                releases
+                    .iter()
+                    .any(|(_, _, ids)| ids.iter().any(|named| named == id))
+            });
         }
         self.persist();
         Task::batch(releases.into_iter().map(|(source, key, ids)| {
@@ -3713,7 +3771,8 @@ impl Cagents {
             self.restore_saved_exit_queue(card, source, messages, delivery);
         }
         if complete || returned {
-            self.chat_ui.waiting.remove(&card);
+            self.chat_ui
+                .settle_waiting(card, |id| messages.iter().any(|message| message.id == id));
         }
         if !returned && let Some(key) = key {
             self.checkpoint_returned_chat_queue(card, key, card);
