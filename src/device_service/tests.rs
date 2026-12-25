@@ -511,6 +511,10 @@ fn appended_image_wire_variants_preserve_existing_tags_and_fit_frame_budget() {
     assert_eq!(postcard::from_bytes::<Reply>(&encoded).unwrap(), reply);
 }
 
+fn in_a_minute() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(60)
+}
+
 fn git_output(root: &std::path::Path, arguments: &[&str]) -> Vec<u8> {
     let output = std::process::Command::new("git")
         .current_dir(root)
@@ -1707,7 +1711,7 @@ fn a_removal_refuses_edits_git_was_told_to_ignore() {
         assert_eq!(git_output(&checkout, &["status", "--porcelain"]), b"");
         let error = PreparedWorktreeRemoval::prepare(root.clone(), "feature")
             .unwrap()
-            .ensure_removable()
+            .ensure_removable(in_a_minute())
             .unwrap_err();
         assert!(error.starts_with(file), "{error}");
         std::fs::write(checkout.join(file), "committed\n").unwrap();
@@ -1771,7 +1775,7 @@ fn a_device_removal_saves_commits_the_worktree_moved_away_from() {
     let log = root.join(".git/worktrees/feature/logs/HEAD");
     let whole = std::fs::read(&log).unwrap();
     std::fs::write(&log, "damaged\n").unwrap();
-    let error = removal().ensure_removable().unwrap_err();
+    let error = removal().ensure_removable(in_a_minute()).unwrap_err();
     assert!(error.contains("can't be kept"), "{error}");
     std::fs::write(&log, whole).unwrap();
 
@@ -2076,11 +2080,18 @@ fn a_device_removal_refuses_what_it_cannot_delete_or_would_lose() {
     let target = checkout.join("target");
     fs::create_dir(&target).unwrap();
     fs::set_permissions(&target, Permissions::from_mode(0o000)).unwrap();
+    let removal = PreparedWorktreeRemoval::prepare(root.to_owned(), "feature").unwrap();
+    // Before any session closes, and once more when the removal begins.
+    let early = removal.ensure_removable(in_a_minute());
     let refused = remove(&|| {});
     assert!(checkout.is_dir());
     fs::set_permissions(&target, Permissions::from_mode(0o700)).unwrap();
     let error = refused.unwrap_err();
     assert!(error.contains("target can't be read"), "{error}");
+    assert_eq!(early.unwrap_err(), error);
+    removal.ensure_removable(in_a_minute()).unwrap();
+    let error = removal.ensure_removable(Instant::now()).unwrap_err();
+    assert_eq!(error, REMOVAL_TOO_LATE);
 
     let head = String::from_utf8(git_output(root, &["rev-parse", "HEAD"])).unwrap();
     let gitlink = format!("160000,{},vendored", head.trim());
@@ -2194,7 +2205,7 @@ fn device_removal_preserves_an_ignored_nested_worktree() {
     let nested = ".worktrees/parent/.worktrees/nested";
     git_output(root, &["worktree", "add", "-b", "parent", parent]);
     let removal = PreparedWorktreeRemoval::prepare(root.to_owned(), "parent").unwrap();
-    removal.ensure_removable().unwrap();
+    removal.ensure_removable(in_a_minute()).unwrap();
 
     let draft = root.join(nested).join("draft.txt");
     let failure = removal
@@ -2325,9 +2336,12 @@ fn device_worktree_removal_refuses_a_missing_or_swapped_checkout_as_changed() {
     let original = std::fs::read(&gitfile).unwrap();
     std::fs::write(&gitfile, "invalid gitfile").unwrap();
     assert_eq!(refusal(), WORKTREE_CHANGED, "invalid gitfile");
-    assert_eq!(removal.ensure_removable().unwrap_err(), WORKTREE_CHANGED);
+    assert_eq!(
+        removal.ensure_removable(in_a_minute()).unwrap_err(),
+        WORKTREE_CHANGED
+    );
     std::fs::write(&gitfile, original).unwrap();
-    removal.ensure_removable().unwrap();
+    removal.ensure_removable(in_a_minute()).unwrap();
 }
 
 /// Preflight returns the exact checkout and Git registration identity. Any
@@ -2484,7 +2498,10 @@ fn bound_device_worktree_removal_refuses_changed_checkout_or_registration_after_
         prepared.ensure_directories_current().unwrap_err(),
         WORKTREE_CHANGED
     );
-    assert_eq!(prepared.ensure_removable().unwrap_err(), WORKTREE_CHANGED);
+    assert_eq!(
+        prepared.ensure_removable(in_a_minute()).unwrap_err(),
+        WORKTREE_CHANGED
+    );
 
     // 7. Missing/prunable checkout still gives the specific Git refusal on
     // preflight rather than a generic OS error, whereas a plain directory
@@ -2708,7 +2725,7 @@ fn final_device_worktree_removal_fences_detached_head() {
             // Only its log may know some commits, and nothing here reads it.
             let removal = PreparedWorktreeRemoval::prepare(root.into(), "feature").unwrap();
             for error in [
-                removal.ensure_removable().unwrap_err(),
+                removal.ensure_removable(in_a_minute()).unwrap_err(),
                 removal
                     .remove(Instant::now() + Duration::from_secs(60), || Ok(()))
                     .unwrap_err(),

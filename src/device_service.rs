@@ -1755,6 +1755,9 @@ fn prepare_managed_directory(
 }
 
 #[cfg(feature = "host")]
+const REMOVAL_TOO_LATE: &str = "The worktree removal took too long to start. Retry to remove it.";
+
+#[cfg(feature = "host")]
 const DEVICE_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long a checkout told to stop may take to remove the folder it began,
@@ -1999,13 +2002,24 @@ impl PreparedWorktreeRemoval {
     }
 
     /// Check the content after the daemon reserves the checkout and before
-    /// it closes any sessions.
-    pub fn ensure_removable(&self) -> Result<(), String> {
-        let lock = worktrees_lock(&self.root);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        let result = check_removable_worktree(&self.root, self.checkout.path());
-        self.ensure_current()?;
-        result.map(|_| ())
+    /// it closes any sessions. `deadline` is that of the removal.
+    pub fn ensure_removable(&self, deadline: std::time::Instant) -> Result<(), String> {
+        let path = self.checkout.path();
+        {
+            let lock = worktrees_lock(&self.root);
+            let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let result = check_removable_worktree(&self.root, path);
+            self.ensure_current()?;
+            result?;
+        }
+        // The removal reads all of it once more, so a folder that takes more
+        // than half of the time is refused while its sessions still run.
+        let started = std::time::Instant::now();
+        let budget = deadline
+            .saturating_duration_since(started)
+            .saturating_sub(DEVICE_GIT_TIMEOUT)
+            / 2;
+        ensure_deletable(path, || started.elapsed() < budget)
     }
 
     /// Cheap identity check before acting on a captured session.
@@ -2089,7 +2103,6 @@ impl PreparedWorktreeRemoval {
         }
         let (mut head, removable) = prepared?;
         let time_left = || deadline.saturating_duration_since(std::time::Instant::now());
-        let too_late = "The worktree removal took too long to start. Retry to remove it.";
         self.ensure_current()?;
         head.check()?;
         if removable.record.detached
@@ -2097,7 +2110,7 @@ impl PreparedWorktreeRemoval {
         {
             let budget = time_left().saturating_sub(DEVICE_GIT_TIMEOUT);
             if budget.is_zero() {
-                return Err(too_late.into());
+                return Err(REMOVAL_TOO_LATE.into());
             }
             service.preserve_detached_removal_head(
                 &self.root,
@@ -2123,12 +2136,13 @@ impl PreparedWorktreeRemoval {
             crate::repository::refuse_nested_worktrees(path, &records)?;
             // Its files go after this has answered, so what can't be deleted
             // is said now. Nothing that ran in there writes any more.
-            crate::worktree_cleanup::survey(path)?;
+            let in_time = || time_left() >= DEVICE_GIT_TIMEOUT;
+            ensure_deletable(path, in_time)?;
             // Recheck after reading Git's registrations, which can still point
             // to the same admin dir after a checkout swap.
             self.ensure_directories_current()?;
-            if time_left() < DEVICE_GIT_TIMEOUT {
-                return Err(too_late.into());
+            if !in_time() {
+                return Err(REMOVAL_TOO_LATE.into());
             }
             crate::worktree_cleanup::remove_clean_checkout(
                 service,
@@ -2144,6 +2158,20 @@ impl PreparedWorktreeRemoval {
         head.retired_with_directory();
         Ok(Reply::Text(kept.after_removal(path).unwrap_or_default()))
     }
+}
+
+/// Refuses the worktree at `path` if not all of its files could be deleted, or
+/// if that can't be told while there is still time.
+#[cfg(feature = "host")]
+fn ensure_deletable(path: &std::path::Path, in_time: impl Fn() -> bool) -> Result<(), String> {
+    crate::worktree_cleanup::survey_while(path, std::time::SystemTime::now(), || {
+        if in_time() {
+            Ok(())
+        } else {
+            Err(REMOVAL_TOO_LATE.into())
+        }
+    })
+    .map(drop)
 }
 
 #[cfg(feature = "host")]

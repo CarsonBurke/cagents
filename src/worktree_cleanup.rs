@@ -11,7 +11,8 @@ pub use crate::worktree_protection::fixture_protection;
 pub use crate::worktree_protection::protect_root_operation;
 #[cfg(feature = "host")]
 pub use aside::{
-    Hold, Progress, Survey, make_whole, recover, recover_now, survey, survey_unless, underway,
+    Hold, Progress, Survey, make_whole, recover, recover_now, survey, survey_unless, survey_while,
+    underway,
 };
 #[cfg(any(feature = "host", feature = "ui", not(test)))]
 pub(crate) use cagents_repository::worktree_cleanup::protect_operation;

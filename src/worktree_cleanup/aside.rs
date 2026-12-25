@@ -933,6 +933,25 @@ pub fn survey_unless(
     now: SystemTime,
     cancellation: &CancellationToken,
 ) -> Result<Survey, String> {
+    survey_while(path, now, || {
+        if cancellation.is_cancelled() {
+            return Err("Reading the worktree was stopped. Nothing was deleted.".into());
+        }
+        Ok(())
+    })
+}
+
+/// [`survey_unless`], given up with the error that `may_go_on` returns. It is
+/// asked before each folder and each entry.
+///
+/// # Errors
+///
+/// As [`survey`], and what `may_go_on` returned.
+pub fn survey_while(
+    path: &Path,
+    now: SystemTime,
+    may_go_on: impl Fn() -> Result<(), String>,
+) -> Result<Survey, String> {
     let unreadable = |path: &Path, error: io::Error| {
         format!(
             "{} can't be read: {error}. Nothing was deleted.",
@@ -960,15 +979,22 @@ pub fn survey_unless(
     let mut sum = 0u128;
     let mut directories = vec![(path.to_owned(), root.ino(), root.uid())];
     while let Some((directory, inode, owner)) = directories.pop() {
-        if cancellation.is_cancelled() {
-            return Err("Reading the worktree was stopped. Nothing was deleted.".into());
-        }
+        may_go_on()?;
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            // What is deleted meanwhile is in nobody's way.
+            Err(error) if is_absent(&error) && directory != path => continue,
+            Err(error) => return Err(unreadable(&directory, error)),
+        };
         let mut empty = true;
-        for entry in fs::read_dir(&directory).map_err(|error| unreadable(&directory, error))? {
+        for entry in entries {
+            may_go_on()?;
             let entry = entry.map_err(|error| unreadable(&directory, error))?;
-            let metadata = entry
-                .metadata()
-                .map_err(|error| unreadable(&entry.path(), error))?;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if is_absent(&error) => continue,
+                Err(error) => return Err(unreadable(&entry.path(), error)),
+            };
             empty = false;
             if metadata.is_dir() {
                 if metadata.dev() != root.dev() {
