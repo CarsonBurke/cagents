@@ -1251,7 +1251,9 @@ impl Codex {
             || self.pending.values().any(|pending| {
                 matches!(
                     pending,
-                    Pending::QueueStart | Pending::QueueDelete(_) | Pending::GoalStop { .. }
+                    Pending::QueueStart
+                        | Pending::QueueDelete(_)
+                        | Pending::GoalStop { until: Some(_), .. }
                 )
             })
         {

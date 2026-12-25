@@ -226,7 +226,15 @@ impl Adapter for Codex {
     fn stop_unconfirmed(&self) -> bool {
         self.pending
             .values()
-            .any(|pending| matches!(pending, Pending::GoalStop { .. }))
+            .any(|pending| matches!(pending, Pending::GoalStop { until: Some(_), .. }))
+    }
+
+    fn outcome_deadline(&self) -> Option<std::time::Instant> {
+        self.goal_stop_deadline()
+    }
+
+    fn expire_outcome(&mut self, now: std::time::Instant) -> Option<Step> {
+        self.give_up_goal_stop(now)
     }
 
     fn compacting(&self) -> bool {

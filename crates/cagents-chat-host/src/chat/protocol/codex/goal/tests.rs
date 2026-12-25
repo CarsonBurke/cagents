@@ -621,6 +621,28 @@ fn a_stop_reaches_the_turn_a_goal_had_just_begun() {
     assert_eq!(answered.writes[0]["params"]["turnId"], "two");
 }
 
+/// What is sent waits for that turn anyway, and Codex may be busy ending it.
+#[test]
+fn a_stop_is_not_given_up_while_its_own_turn_runs() {
+    let mut codex = adapter();
+    codex.receive(updated("Fix the build", "active")).unwrap();
+    codex
+        .receive(turn("turn/started", "one", "inProgress"))
+        .unwrap();
+    codex.interrupt_by_reader().unwrap();
+    assert_eq!(codex.outcome_deadline(), None);
+    codex
+        .receive(turn("turn/completed", "one", "interrupted"))
+        .unwrap();
+    let deadline = codex.outcome_deadline().unwrap();
+    let given_up = codex.expire_outcome(deadline).unwrap();
+    assert!(given_up.writes.is_empty());
+    // The goal may still go on, so another stop asks again.
+    let again = codex.interrupt_by_reader().unwrap();
+    assert_eq!(methods(&again), ["thread/goal/set"]);
+    assert!(codex.outcome_deadline().is_some());
+}
+
 /// The stop names its turn once, whichever way it does.
 #[test]
 fn a_stop_held_for_its_turn_interrupts_it_once() {

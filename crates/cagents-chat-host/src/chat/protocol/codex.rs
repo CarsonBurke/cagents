@@ -992,6 +992,9 @@ enum Pending {
         turn: Option<String>,
         /// The interrupt waits for a `turn/start` to name its turn.
         held: bool,
+        /// When it stops holding anything up. `None` once it has: the entry
+        /// stays for an answer that comes after all.
+        until: Option<std::time::Instant>,
     },
     Attach {
         /// A verified connection may set or clear the name before resume answers.

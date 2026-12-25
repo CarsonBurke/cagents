@@ -3213,6 +3213,52 @@ fn a_message_after_a_goal_stop_goes_when_the_turn_ended_first() {
     queue_start_taken(&mut adapter, &[&since]);
 }
 
+/// The stop is given up, or nothing could be sent again. Its answer can still
+/// come, once the message's own turn runs.
+#[test]
+fn a_message_goes_though_codex_never_answers_the_goal_stop_before_it() {
+    for goes_on in [false, true] {
+        let (mut adapter, stop, since) = message_right_after_a_goal_stop(PromptMode::Queue);
+        if goes_on {
+            queue_turn(&mut adapter, "second", "inProgress");
+        }
+        let deadline = adapter.outcome_deadline().unwrap();
+        let early = deadline - std::time::Duration::from_millis(1);
+        assert!(adapter.expire_outcome(early).is_none());
+        let given_up = adapter.expire_outcome(deadline).unwrap();
+        assert!(given_up.events.iter().any(|event| matches!(
+            event,
+            Event::Error { message, fatal: false }
+                if message.contains("hasn't confirmed that the goal is paused")
+        )));
+        let interrupted: Vec<_> = given_up
+            .writes
+            .iter()
+            .filter(|write| write["method"] == "turn/interrupt")
+            .map(|write| &write["params"]["turnId"])
+            .collect();
+        if goes_on {
+            assert_eq!(interrupted, ["second"]);
+            queue_turn(&mut adapter, "second", "interrupted");
+        } else {
+            assert!(interrupted.is_empty());
+        }
+        assert_eq!(adapter.outcome_deadline(), None);
+        let started = queue_started(&mut adapter, &[&since]);
+        assert_eq!(started.as_deref(), Some("since"), "goes on: {goes_on}");
+        queue_start_taken(&mut adapter, &[&since]);
+        queue_turn(&mut adapter, "mine", "inProgress");
+        let late = adapter
+            .receive(
+                json!({"id":stop,"result":{"goal":{"threadId":"thread-exact",
+                "objective":"Fix the build","status":"paused","tokenBudget":null,
+                "tokensUsed":15,"timeUsedSeconds":0,"createdAt":1,"updatedAt":2}}}),
+            )
+            .unwrap();
+        assert!(late.writes.is_empty(), "the message's turn goes on");
+    }
+}
+
 /// Neither can wait in the queue, so they are refused before anything is sent.
 #[test]
 fn what_starts_a_turn_is_refused_until_codex_answers_a_goal_stop() {

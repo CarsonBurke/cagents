@@ -6,6 +6,9 @@ use super::*;
 const COMMAND: &str = "goal";
 /// Codex refuses a longer objective.
 const MAX_OBJECTIVE: usize = 4_000;
+/// How long a stop's pause may go unanswered. Codex takes milliseconds.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const STOP_UNANSWERED: &str = "Codex hasn't confirmed that the goal is paused, so it may start working again. Press Stop again if it does.";
 const NO_GOAL: &str = "No goal is set. Send /goal followed by what to finish.";
 
 pub(super) fn listed() -> chat::SlashCommand {
@@ -432,6 +435,7 @@ impl Codex {
             Pending::GoalStop {
                 turn,
                 held: self.held_stop == HeldStop::Waiting,
+                until: Some(std::time::Instant::now() + STOP_WAIT),
             },
         );
         match paused {
@@ -469,6 +473,63 @@ impl Codex {
             Some(error) if has_no_goal(error) => {}
             Some(error) => step.events.push(not_paused(reason(error))),
         }
+        self.goal_stop_settled(interrupted, step);
+        Ok(())
+    }
+
+    /// When the first stop still without an answer is given up. One whose own
+    /// turn runs isn't: what is sent waits for that turn anyway.
+    pub(super) fn goal_stop_deadline(&self) -> Option<std::time::Instant> {
+        self.pending
+            .values()
+            .filter_map(|pending| match pending {
+                Pending::GoalStop { turn, until, .. }
+                    if turn.is_none() || turn.as_deref() != self.turn() =>
+                {
+                    *until
+                }
+                _ => None,
+            })
+            .min()
+    }
+
+    /// Gives up a stop whose pause Codex left unanswered, or nothing could be
+    /// sent again.
+    pub(super) fn give_up_goal_stop(&mut self, now: std::time::Instant) -> Option<Step> {
+        let due = self.goal_stop_deadline().filter(|until| *until <= now)?;
+        let (interrupted, held) = self
+            .pending
+            .values_mut()
+            .find_map(|pending| match pending {
+                Pending::GoalStop { turn, held, until } if *until == Some(due) => {
+                    *until = None;
+                    Some((turn.clone(), *held))
+                }
+                _ => None,
+            })?;
+        let mut step = Step::default();
+        // A later stop still waits for its own answer.
+        if self.stop_unconfirmed() {
+            return Some(step);
+        }
+        // Nothing of the reader's could start since, so this is the goal's.
+        if !held && let Some(turn) = self.turn().map(str::to_owned) {
+            let params = json!({"threadId":self.thread,"turnId":turn});
+            if let Err(error) = self.call(&mut step, "turn/interrupt", params, Pending::Other) {
+                tracing::debug!(%error, "Could not interrupt the goal's next turn");
+            }
+        }
+        step.events.push(Event::Error {
+            message: STOP_UNANSWERED.into(),
+            fatal: false,
+        });
+        self.goal_stop_settled(interrupted.as_deref(), &mut step);
+        Some(step)
+    }
+
+    /// Lets what was queued since a stop go, now that nothing it could still
+    /// end is awaited.
+    fn goal_stop_settled(&mut self, interrupted: Option<&str>, step: &mut Step) {
         if !self.activity.is_busy() {
             self.read_stopped_queue(step);
             if interrupted.is_some()
@@ -480,7 +541,6 @@ impl Codex {
                 self.stopped = None;
             }
         }
-        Ok(())
     }
 }
 

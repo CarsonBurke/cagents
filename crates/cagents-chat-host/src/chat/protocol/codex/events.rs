@@ -125,8 +125,12 @@ impl Codex {
                     self.goal_answered(request, &frame, &mut step)?;
                     return Ok(step);
                 }
-                Pending::GoalStop { turn, held } => {
-                    self.goal_stop_answered(turn.as_deref(), held, &frame, &mut step)?;
+                Pending::GoalStop { turn, held, until } => {
+                    // Once given up, the turn that runs can be the reader's,
+                    // and they were told that the goal may go on.
+                    if until.is_some() {
+                        self.goal_stop_answered(turn.as_deref(), held, &frame, &mut step)?;
+                    }
                     return Ok(step);
                 }
                 pending => pending,
