@@ -1290,6 +1290,66 @@ fn recreating_a_missing_worktree_saves_commits_it_moved_away_from() {
     git_output(root, &["cat-file", "-e", &left]);
 }
 
+/// Recreating retires Git's record of the missing worktree, which is all that
+/// has what was staged there.
+#[test]
+fn recreating_a_missing_worktree_keeps_its_staged_changes() {
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::recreating_a_missing_worktree_keeps_its_staged_changes"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = &directory.path().canonicalize().unwrap();
+    let (checkout, _) = worktree_that_left_a_commit(root);
+    std::fs::write(checkout.join("new.txt"), "only staged\n").unwrap();
+    git_output(&checkout, &["add", "new.txt"]);
+    std::fs::remove_dir_all(&checkout).unwrap();
+    let run = |operation| {
+        execute(Operation::Git {
+            root: root.clone(),
+            operation,
+        })
+    };
+    let recreate = || {
+        run(GitOperation::RecreateWorktree {
+            repository: root.join(".git"),
+            path: checkout.clone(),
+            branch: Some("feature".into()),
+        })
+    };
+    let error = recreate().unwrap_err();
+    assert!(error.contains("still keeps staged changes"), "{error}");
+    assert!(error.contains("a folder with another name"), "{error}");
+    let kept = || {
+        git_output(
+            root,
+            &["--git-dir=.git/worktrees/feature", "show", ":new.txt"],
+        )
+    };
+    assert_eq!(kept(), b"only staged\n");
+    assert_eq!(
+        git_output(root, &["for-each-ref", "refs/cagents/snapshots/"]),
+        b""
+    );
+
+    // Which the window's dialog makes next, on a new branch.
+    let created = run(GitOperation::CreateWorktreeFromBranch {
+        repository: root.join(".git"),
+        name: "feature-2".into(),
+        branch: "feature-2".into(),
+        base: "feature".into(),
+    });
+    let path = root.join(".worktrees/feature-2");
+    assert_eq!(created, Ok(Reply::WorktreeCreated { path }));
+    assert_eq!(kept(), b"only staged\n");
+
+    git_output(root, &["worktree", "remove", ".worktrees/feature"]);
+    let path = checkout.clone();
+    assert_eq!(recreate(), Ok(Reply::WorktreeCreated { path }));
+}
+
 #[test]
 fn final_device_worktree_removal_preserves_a_new_untracked_file() {
     use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};

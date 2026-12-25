@@ -1,7 +1,10 @@
 //! Filesystem and Git operations executed by the selected daemon, rather than
 //! interpreting a remote path on the computer displaying the window.
 #[cfg(feature = "host")]
-use crate::{worktree_cleanup::WORKTREE_CHANGED, worktree_snapshot};
+use crate::{
+    worktree_cleanup::WORKTREE_CHANGED,
+    worktree_snapshot::{self, KeptCommits, MissingWorktree},
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -1284,7 +1287,7 @@ fn recreate_worktree_command(
     // such as another worktree rebasing it. Without --force, Git keeps a
     // folder that has appeared there since.
     if replaces_missing {
-        let kept = keep_missing_commits(service, &root, repository, path)?;
+        let kept = keep_missing(service, &root, repository, path)?;
         let mut remove = command.clone().args(["worktree", "remove", "--"]).arg(path);
         remove.stdout_limit = MAX_TEXT_BYTES as usize;
         let output = SystemProcessExecutor
@@ -1294,7 +1297,7 @@ fn recreate_worktree_command(
             let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
             return Err(kept.after_failure(error));
         }
-        kept.log(path);
+        kept.after_removal(path);
     }
     Ok(command
         .args(["worktree", "add", "--"])
@@ -1302,74 +1305,10 @@ fn recreate_worktree_command(
         .arg(branch))
 }
 
-/// A snapshot of the commits that only a worktree's own log still reaches,
-/// taken before the worktree goes, if there are any.
-#[cfg(feature = "host")]
-struct KeptCommits {
-    repository: PathBuf,
-    /// The worktree's Git directory, which holds that log.
-    admin: PathBuf,
-    snapshot: Option<crate::worktree_content::Snapshot>,
-}
-
-#[cfg(feature = "host")]
-impl KeptCommits {
-    fn save(
-        repository: &std::path::Path,
-        admin: &std::path::Path,
-        worktree: &crate::repository::WorktreeRecord,
-        abandoned: &[String],
-    ) -> Result<Self, String> {
-        let snapshot = worktree_snapshot::save_abandoned(
-            repository,
-            worktree,
-            abandoned,
-            &crate::process::CancellationToken::new(),
-        )
-        .map_err(|error| {
-            format!("Commits the worktree moved away from couldn't be saved first: {error}")
-        })?;
-        Ok(Self {
-            repository: repository.to_owned(),
-            admin: admin.to_owned(),
-            snapshot,
-        })
-    }
-
-    /// What to say when the worktree stayed because of `error`. Its log then
-    /// still keeps the commits, and the snapshot goes. One that has to stay is
-    /// named.
-    fn after_failure(&self, error: String) -> String {
-        let Some(snapshot) = &self.snapshot else {
-            return error;
-        };
-        let cancellation = crate::process::CancellationToken::new();
-        if worktree_snapshot::forget(&self.repository, &self.admin, snapshot, &cancellation) {
-            return error;
-        }
-        // Windows tell this refusal by its exact text.
-        if error == WORKTREE_CHANGED {
-            tracing::warn!(snapshot = %snapshot.refname, "kept the snapshot of a worktree that was not removed");
-            return error;
-        }
-        format!(
-            "{}. Commits it had moved away from are also saved in {}",
-            error.trim_end_matches('.'),
-            snapshot.refname
-        )
-    }
-
-    fn log(&self, path: &std::path::Path) {
-        if let Some(snapshot) = &self.snapshot {
-            tracing::info!(path = %path.display(), snapshot = %snapshot.refname, "saved the commits a removed worktree had moved away from");
-        }
-    }
-}
-
 /// Saves the commits that go with the record of the missing worktree at
-/// `path`, or refuses.
+/// `path`, or refuses while it holds what can't be saved.
 #[cfg(feature = "host")]
-fn keep_missing_commits(
+fn keep_missing(
     service: &crate::repository::RepositoryService,
     root: &std::path::Path,
     common: &std::path::Path,
@@ -1383,13 +1322,15 @@ fn keep_missing_commits(
         .iter()
         .find(|record| record.path == path)
         .ok_or("Git no longer records a worktree there. Try again.")?;
-    service.refuse_losing_detached_commits(root, record, &cancellation)?;
-    let admin = crate::workspace_model::registered_linked_worktree(common, path)
-        .ok_or("Git's record of the missing worktree could not be read, so it was kept.")?;
-    // Its branch stays, and is what gets checked out again.
-    let abandoned =
-        worktree_snapshot::abandoned(root, common, &admin, true, &cancellation).map_err(unkept)?;
-    KeptCommits::save(root, &admin, record, &abandoned)
+    MissingWorktree::check(
+        service,
+        root,
+        common,
+        record,
+        "To leave it as it is, make the new worktree in a folder with another name.",
+        &cancellation,
+    )?
+    .save()
 }
 
 /// Why a worktree stays whose abandoned commits can't be kept, and the way out.
@@ -1870,12 +1811,8 @@ impl PreparedWorktreeRemoval {
         })()
         .map_err(|error| kept.after_failure(error))?;
         head.retired_with_directory();
-        kept.log(path);
-        if let Some(snapshot) = kept.snapshot {
-            return Ok(Reply::Text(format!(
-                "Commits the worktree had moved away from are saved in {}",
-                snapshot.refname
-            )));
+        if let Some(saved) = kept.after_removal(path) {
+            return Ok(Reply::Text(saved));
         }
         String::from_utf8(output.stdout)
             .map(Reply::Text)

@@ -7,7 +7,7 @@ use crate::{
         CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
     },
     repository::{KEEPING_REFS, git_read},
-    worktree_content::{Blocker, IgnoredEntry, Inspection, Operation, Request, Snapshot, Verdict},
+    worktree_content::{Blocker, IgnoredEntry, Inspection, Request, Snapshot, Verdict},
     worktree_snapshot::{self, Contents, IDENTITY},
 };
 use sha2::{Digest, Sha256};
@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime};
 #[cfg(test)]
 mod tests;
 
-pub(super) use crate::worktree_snapshot::{ContentError, abandoned, forget};
+pub(super) use crate::worktree_snapshot::{ContentError, abandoned, forget, record_loss};
 
 /// `merge-tree --merge-base` and `check-attr --source` arrived in 2.40.
 /// Before it no merge proves that content landed, so only ancestry, a clean
@@ -43,15 +43,6 @@ const LISTED: usize = 100;
 const SCRATCH_PREFIX: &str = "cagents-content-";
 /// A crashed inspection's scratch directory is removed by a later one.
 const SCRATCH_RETENTION: Duration = Duration::from_secs(60 * 60);
-const OPERATIONS: [(&str, Operation); 7] = [
-    ("MERGE_HEAD", Operation::Merge),
-    ("rebase-merge", Operation::Rebase),
-    ("rebase-apply", Operation::Rebase),
-    ("CHERRY_PICK_HEAD", Operation::CherryPick),
-    ("REVERT_HEAD", Operation::Revert),
-    ("BISECT_LOG", Operation::Bisect),
-    ("sequencer", Operation::Sequencer),
-];
 
 /// Judges what removing the worktree at `request.path` would lose. Writes no
 /// object, ref or index of the repository. A clean filter such as Git LFS
@@ -194,13 +185,7 @@ impl Git<'_> {
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
     {
-        let command = self.command(arguments);
-        let output = self.output(&command)?;
-        match output.exit_code {
-            Some(0) => Ok(Some(output.stdout)),
-            Some(1) => Ok(None),
-            _ => self.checked(&command).map(Some),
-        }
+        worktree_snapshot::answer(&self.command(arguments), self.cancellation)
     }
 
     fn tree_of(&self, commit: &str) -> Result<String, ContentError> {
@@ -998,98 +983,6 @@ pub(super) fn token(parts: &[&[u8]]) -> String {
     hex(&hasher.finalize())
 }
 
-/// What retiring the record of a worktree whose folder is gone would lose:
-/// Git keeps a worktree's index, unfinished operation, private refs and
-/// submodule repositories in `admin`, not in the folder.
-pub(super) fn record_loss(
-    admin: &Path,
-    cancellation: &CancellationToken,
-) -> Result<Option<String>, ContentError> {
-    for (name, operation) in OPERATIONS {
-        if admin.join(name).symlink_metadata().is_ok() {
-            return Ok(Some(format!("an unfinished {operation}")));
-        }
-    }
-    let git = Git {
-        worktree: admin,
-        index: None,
-        quarantine: None,
-        cancellation,
-    };
-    let mut directory = OsString::from("--git-dir=");
-    directory.push(admin);
-    // As for a worktree that is still there, whose inspection blocks it.
-    if git
-        .answer([
-            directory.as_os_str(),
-            OsStr::new("config"),
-            OsStr::new("--get"),
-            OsStr::new("extensions.refStorage"),
-        ])?
-        .is_some_and(|storage| storage.as_slice() != b"files\n")
-    {
-        return Ok(Some("reflogs that cagents can't read".into()));
-    }
-    let own_ref = git.read([
-        directory.as_os_str(),
-        OsStr::new("for-each-ref"),
-        OsStr::new("--count=1"),
-        OsStr::new("--format=%(refname)"),
-        OsStr::new("refs/worktree/"),
-        OsStr::new("refs/bisect/"),
-        OsStr::new("refs/rewritten/"),
-    ])?;
-    if !own_ref.is_empty() {
-        return Ok(Some(format!("the ref {}", oid(own_ref))));
-    }
-    match std::fs::read_dir(admin.join("modules")) {
-        Ok(mut modules) => {
-            if modules.next().is_some() {
-                return Ok(Some("the repositories of its submodules".into()));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    // `git worktree add --no-checkout` leaves no index, so nothing staged.
-    let index = admin.join("index").try_exists()?;
-    let has_commit = git
-        .answer([
-            directory.as_os_str(),
-            OsStr::new("rev-parse"),
-            OsStr::new("--verify"),
-            OsStr::new("--quiet"),
-            OsStr::new("HEAD"),
-        ])?
-        .is_some();
-    // Without a commit to compare with, everything in the index is staged.
-    if index && !has_commit {
-        let staged = git.read([
-            directory.as_os_str(),
-            OsStr::new("ls-files"),
-            OsStr::new("--cached"),
-        ])?;
-        return Ok((!staged.is_empty()).then(|| "staged changes".into()));
-    }
-    let [no_ext_diff, no_textconv] = git_read::PLAIN_DIFF;
-    if index
-        && git
-            .answer([
-                directory.as_os_str(),
-                OsStr::new("diff-index"),
-                OsStr::new(no_ext_diff),
-                OsStr::new(no_textconv),
-                OsStr::new("--cached"),
-                OsStr::new("--quiet"),
-                OsStr::new("HEAD"),
-            ])?
-            .is_none()
-    {
-        return Ok(Some("staged changes".into()));
-    }
-    Ok(None)
-}
-
 fn analyze(
     request: &Request,
     objects: Objects,
@@ -1184,10 +1077,8 @@ fn analyze_with(
     else {
         return Ok(blocked(path, Blocker::UnbornHead));
     };
-    for (name, operation) in OPERATIONS {
-        if admin.join(name).symlink_metadata().is_ok() {
-            return Ok(blocked(path, Blocker::Operation(operation)));
-        }
+    if let Some(operation) = worktree_snapshot::unfinished_operation(&admin) {
+        return Ok(blocked(path, Blocker::Operation(operation)));
     }
     // Per-worktree refs live in the admin directory removal deletes.
     let own_ref = plain.read([

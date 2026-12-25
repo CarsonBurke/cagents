@@ -768,7 +768,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
         emit(WorktreeProgressStage::ResolvingBase);
         let mut journal_write_failed = false;
-        let mut remote_refresh_warning = None;
+        let mut warned = None;
+        let mut replaced = None;
         let attempt = (|| -> Result<(), RepositoryError> {
             if cancellation.is_cancelled() {
                 return Err(process_failure(
@@ -844,7 +845,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     &base,
                     cancellation,
                 )? {
-                    remote_refresh_warning = Some(format!(
+                    warned = Some(format!(
                         "Remote refresh failed; using cached {reference}: {}",
                         failure.reported_detail()
                     ));
@@ -1012,7 +1013,34 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             };
             command.inherited_lease = Some(inherited_worktree_lease(&lease)?);
             emit(WorktreeProgressStage::RunningGit);
+            if journal.request.replaces_missing {
+                // Work may have come into the record since the request was
+                // resolved, and `--force` drops whatever is there now.
+                replaced = self
+                    .replaced_worktree(
+                        &journal.request.repository,
+                        &journal.common_dir,
+                        &journal.request.destination,
+                        &journal.request.branch,
+                        &self.list_worktrees(&journal.request.repository, cancellation)?,
+                        cancellation,
+                    )?
+                    .map(|missing| missing.save().map_err(RepositoryError::ReplacesWork))
+                    .transpose()?;
+            }
             self.run_checked(&command, cancellation)?;
+            if let Some(saved) = replaced
+                .as_ref()
+                .and_then(|kept| kept.after_removal(&journal.request.destination))
+            {
+                journal.warnings.push(process_failure(
+                    &command,
+                    ProcessFailureKind::Io,
+                    &saved,
+                    true,
+                ));
+                warned.get_or_insert(saved);
+            }
             if journal
                 .existing_branch_oid
                 .as_ref()
@@ -1069,11 +1097,23 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             Ok(())
         })();
         journal.detail = match attempt {
-            Ok(()) => remote_refresh_warning
-                .unwrap_or_else(|| "Git exited; reconciling durable outcome".into()),
+            Ok(()) => warned.unwrap_or_else(|| "Git exited; reconciling durable outcome".into()),
             Err(error) => {
-                let detail = error.to_string();
-                journal.warnings.push(repository_warning(&self.git, error));
+                let reason = error.to_string();
+                let detail = replaced
+                    .as_ref()
+                    .map_or_else(|| reason.clone(), |kept| kept.after_failure(reason.clone()));
+                journal.warnings.push(if detail == reason {
+                    repository_warning(&self.git, error)
+                } else {
+                    // It also names a snapshot that stays.
+                    process_failure(
+                        &CommandSpec::new(&self.git),
+                        ProcessFailureKind::Io,
+                        &detail,
+                        true,
+                    )
+                });
                 detail
             }
         };
@@ -1324,7 +1364,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 .flatten()
                 .is_some_and(|current| current.as_str() == before)
             }))
-            && residual.registered_worktree.is_none()
+            // Git locks the one it makes from the start, so an unlocked record
+            // is still the missing worktree's own.
+            && residual.registered_worktree.as_ref().is_none_or(|worktree| {
+                journal.request.replaces_missing
+                    && missing_registration(worktree, &journal.request.destination)
+            })
             && residual.destination == DestinationResidualState::Absent
         {
             journal.state = WorktreeOperationState::NotCreated;

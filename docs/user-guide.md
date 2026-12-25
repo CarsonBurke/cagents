@@ -182,7 +182,7 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   are lost, and so is what a snapshot can't hold, such as an ignored `.env` or a
   nested repository; the dialog names the first few and counts the rest. A linked
   device with an older cagents takes no snapshot, and keeps a worktree that has
-  uncommitted changes. The branch stays unless
+  uncommitted changes or a checked-out commit on no branch. The branch stays unless
   **Delete the branch … too** is ticked. Deleting one worktree offers that when
   the branch's work is also somewhere else, and ticks it when its pull request
   has merged. The primary worktree cannot be deleted, nor one locked with
@@ -757,6 +757,12 @@ Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choo
 Its uncommitted changes are saved first, and you can
 [restore them](#restore-what-a-removal-kept).
 [Removing a worktree](#removing-a-worktree) covers doing it from a terminal.
+
+A new worktree can take the place of one whose folder is gone. Commits that only
+the old one still knew are saved in a snapshot first. If Git still keeps changes
+you staged there, an unfinished merge or rebase, or a checked-out commit on no
+branch, nothing is made: give the new worktree another name, or run
+`git worktree repair` in the old folder if you only moved it.
 
 ### Names and locations for new worktrees
 

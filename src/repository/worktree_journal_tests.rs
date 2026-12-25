@@ -441,6 +441,171 @@ fn a_worktree_deleted_without_git_can_be_created_again_where_it_was() {
     assert!(destination.join("tracked.txt").is_file());
 }
 
+/// A worktree on a new branch foo whose folder is gone after `work` ran in
+/// it, by its path and its administrative directory.
+fn missing_worktree(
+    fixture: &mut Fixture,
+    work: impl FnOnce(&Fixture, &str),
+) -> (PathBuf, PathBuf) {
+    fixture.resolve(fixture.input("foo"));
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    let destination = fixture.request.destination.clone();
+    work(fixture, destination.to_str().unwrap());
+    let admin = fixture.removal(&destination).admin_dir;
+    fs::remove_dir_all(&destination).unwrap();
+    (destination, admin)
+}
+
+/// What a creation of `branch` at `destination` is asked with.
+fn input_at(fixture: &Fixture, branch: &str, destination: &Path) -> WorktreeInput {
+    WorktreeInput {
+        destination: destination.display().to_string(),
+        ..fixture.input(branch)
+    }
+}
+
+/// Git drops a missing worktree's record for a new worktree at its path
+/// without a look at what is staged there.
+#[test]
+fn a_creation_replaces_no_missing_worktree_with_staged_changes() {
+    let mut fixture = Fixture::new();
+    let (destination, admin) = missing_worktree(&mut fixture, |fixture, worktree| {
+        fs::write(Path::new(worktree).join("new.txt"), "only staged\n").unwrap();
+        fixture.git(&["-C", worktree, "add", "new.txt"]);
+    });
+    let refusal = |fixture: &Fixture, branch: &str| {
+        fixture
+            .service
+            .resolve_worktree_request(
+                &input_at(fixture, branch, &destination),
+                &CancellationToken::new(),
+            )
+            .unwrap_err()
+            .to_string()
+    };
+    let own = refusal(&fixture, "foo");
+    assert!(own.contains("still keeps staged changes"), "{own}");
+    assert!(
+        own.contains("another branch name and another destination"),
+        "{own}"
+    );
+    let other = refusal(&fixture, "bar");
+    assert!(other.contains("choose another destination"), "{other}");
+
+    // Which works, and leaves the record alone.
+    fixture.resolve(fixture.input("bar"));
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    let git_dir = format!("--git-dir={}", admin.display());
+    assert_eq!(
+        fixture.git(&[git_dir.as_str(), "show", ":new.txt"]),
+        "only staged"
+    );
+
+    // So does what the refusal says about discarding them.
+    fixture.git(&["worktree", "remove", destination.to_str().unwrap()]);
+    fixture.resolve(input_at(&fixture, "foo", &destination));
+    assert!(!fixture.request.replaces_missing);
+}
+
+/// The record is looked at again right before Git drops it, by a retry too,
+/// and a refusal leaves the creation free to be asked for again.
+#[test]
+fn work_that_came_into_a_missing_worktrees_record_since_stops_its_replacement() {
+    let mut fixture = Fixture::new();
+    let (destination, admin) = missing_worktree(&mut fixture, |_, _| {});
+    fixture.resolve(input_at(&fixture, "foo", &destination));
+    assert!(fixture.request.replaces_missing);
+    let git_dir = format!("--git-dir={}", admin.display());
+    fixture.git(&[git_dir.as_str(), "read-tree", "--empty"]);
+    for _ in 0..2 {
+        let report = fixture.run(&CancellationToken::new());
+        assert_eq!(
+            report.state,
+            WorktreeOperationState::NotCreated,
+            "{report:?}"
+        );
+        assert!(report.detail.contains("staged changes"), "{report:?}");
+        assert!(admin.join("index").exists() && !destination.exists());
+        fixture.request.operation_id = OperationId::new();
+    }
+
+    fixture.git(&[git_dir.as_str(), "read-tree", "HEAD"]);
+    fs::write(admin.join("MERGE_HEAD"), "").unwrap();
+    let report = fixture.run(&CancellationToken::new());
+    assert!(report.detail.contains("an unfinished"), "{report:?}");
+    fs::remove_file(admin.join("MERGE_HEAD")).unwrap();
+
+    fixture.request.operation_id = OperationId::new();
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+}
+
+#[test]
+fn replacing_a_missing_worktree_saves_commits_it_moved_away_from() {
+    let mut fixture = Fixture::new();
+    let mut left = String::new();
+    let (destination, admin) = missing_worktree(&mut fixture, |fixture, worktree| {
+        fixture.git(&["-C", worktree, "checkout", "--detach"]);
+        fixture.git(&["-C", worktree, "commit", "--allow-empty", "-m", "left"]);
+        left = fixture.git(&["-C", worktree, "rev-parse", "HEAD"]);
+        fixture.git(&["-C", worktree, "checkout", "foo"]);
+    });
+    let log = admin.join("logs/HEAD");
+    let whole = fs::read(&log).unwrap();
+    fs::write(&log, "damaged\n").unwrap();
+    let error = fixture
+        .service
+        .resolve_worktree_request(
+            &input_at(&fixture, "foo", &destination),
+            &CancellationToken::new(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("can't be kept"), "{error}");
+    fs::write(&log, whole).unwrap();
+
+    fixture.resolve(input_at(&fixture, "foo", &destination));
+    let snapshots = [
+        "for-each-ref",
+        "--format=%(refname)",
+        "refs/cagents/snapshots/",
+    ];
+    assert_eq!(fixture.git(&snapshots), "", "resolving changes nothing");
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    let snapshot = fixture.git(&snapshots);
+    assert_eq!(
+        fixture.git(&["rev-parse", &format!("{snapshot}^2^2")]),
+        left
+    );
+    assert!(
+        matches!(&report.outcome, Some(WorktreeCreationOutcome::Created { warnings, .. })
+            if warnings.iter().any(|warning| warning.message.ends_with(&snapshot))),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn a_creation_replaces_no_missing_worktree_whose_commits_are_on_no_branch() {
+    let mut fixture = Fixture::new();
+    let (destination, admin) = missing_worktree(&mut fixture, |fixture, worktree| {
+        fixture.git(&["-C", worktree, "checkout", "--detach"]);
+        fixture.git(&["-C", worktree, "commit", "--allow-empty", "-m", "only here"]);
+    });
+    let error = fixture
+        .service
+        .resolve_worktree_request(
+            &input_at(&fixture, "foo", &destination),
+            &CancellationToken::new(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("1 commit on no branch or tag"), "{error}");
+    assert!(error.contains("choose another destination"), "{error}");
+    assert!(admin.exists());
+}
+
 #[test]
 fn a_rejected_worktree_recreation_preserves_the_original_journal() {
     let mut fixture = Fixture::new();

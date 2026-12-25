@@ -1,4 +1,5 @@
 use super::*;
+use crate::worktree_snapshot::MissingWorktree;
 
 /// How long a cancelled push may ask its remotes what they hold.
 const CANCELLED_PUSH_CHECK: Duration = Duration::from_secs(3);
@@ -3337,7 +3338,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         cancellation: &CancellationToken,
     ) -> Result<CreateWorktreeRequest, RepositoryError> {
         let discovered = self.discover(&input.repository, cancellation)?;
-        let repository = discovered.worktree_root.unwrap_or(discovered.common_dir);
+        let common_dir = discovered.common_dir;
+        let repository = discovered
+            .worktree_root
+            .unwrap_or_else(|| common_dir.clone());
         let output = self.run_checked(&self.refs_command(&repository), cancellation)?;
         let refs = parse_refs(&output.stdout)?;
         let remotes = self.remotes(&repository, cancellation)?;
@@ -3502,6 +3506,17 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         // Said after it, as the folder in the way is often that worktree's.
         if inspect_destination(&destination) != DestinationResidualState::Absent {
             return Err(ValidationError::DestinationOccupied.into());
+        }
+        if replaces_missing {
+            // Asked again right before Git runs; the form can say it now.
+            self.replaced_worktree(
+                &repository,
+                &common_dir,
+                &destination,
+                &branch,
+                &listed,
+                cancellation,
+            )?;
         }
         Ok(CreateWorktreeRequest {
             replaces_missing,
@@ -3708,6 +3723,52 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     ],
                 )
                 .env("GIT_NO_LAZY_FETCH", "1"),
+        })
+    }
+
+    /// The missing worktree whose record a new one on `branch` at
+    /// `destination` replaces, if Git still lists it. Refuses while that
+    /// record holds what no snapshot keeps: `git worktree add --force` drops
+    /// it without a look.
+    pub(super) fn replaced_worktree(
+        &self,
+        repository: &Path,
+        common_dir: &Path,
+        destination: &Path,
+        branch: &ValidatedBranchName,
+        listed: &[WorktreeRecord],
+        cancellation: &CancellationToken,
+    ) -> Result<Option<MissingWorktree>, RepositoryError> {
+        let Some(record) = listed.iter().find(|record| record.path == destination) else {
+            return Ok(None);
+        };
+        // Git keeps a branch to the worktree that has it.
+        let elsewhere = if record.branch.as_deref() == Some(branch.full_ref().as_str()) {
+            "To leave it as it is, choose another branch name and another destination."
+        } else {
+            "To leave it as it is, choose another destination."
+        };
+        MissingWorktree::check(
+            self,
+            repository,
+            common_dir,
+            record,
+            elsewhere,
+            cancellation,
+        )
+        .map(Some)
+        .map_err(|refusal| {
+            if cancellation.is_cancelled() {
+                process_failure(
+                    &CommandSpec::new(&self.git),
+                    ProcessFailureKind::Cancelled,
+                    "termination requested before Git",
+                    false,
+                )
+                .into()
+            } else {
+                RepositoryError::ReplacesWork(refusal)
+            }
         })
     }
 

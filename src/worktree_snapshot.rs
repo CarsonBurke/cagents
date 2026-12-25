@@ -6,6 +6,7 @@ use crate::{
         ProcessFailureKind, ProcessOutput, SystemProcessExecutor,
     },
     repository::{MAX_FILE_INVENTORY_OUTPUT_BYTES, WorktreeRecord, git_read},
+    worktree_cleanup::WORKTREE_CHANGED,
     worktree_content::{Blocker, SNAPSHOT_REFS, Snapshot},
 };
 use std::{
@@ -14,8 +15,10 @@ use std::{
 };
 
 mod abandoned;
+mod record;
 
 pub use abandoned::{abandoned, forget};
+pub use record::{MissingWorktree, record_loss, unfinished_operation};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ContentError {
@@ -124,7 +127,22 @@ fn succeeded(
     command: &CommandSpec,
     cancellation: &CancellationToken,
 ) -> Result<ProcessOutput, ContentError> {
+    accepted(SystemProcessExecutor.execute(command, cancellation)?)
+}
+
+/// The answer of a `command` that says no with exit status 1.
+pub fn answer(
+    command: &CommandSpec,
+    cancellation: &CancellationToken,
+) -> Result<Option<Vec<u8>>, ContentError> {
     let output = SystemProcessExecutor.execute(command, cancellation)?;
+    if output.exit_code == Some(1) {
+        return Ok(None);
+    }
+    accepted(output).map(|output| Some(output.stdout))
+}
+
+fn accepted(output: ProcessOutput) -> Result<ProcessOutput, ContentError> {
     if output.success {
         return Ok(output);
     }
@@ -244,4 +262,71 @@ pub fn save_abandoned(
         abandoned,
     };
     contents.store(cancellation).map(Some)
+}
+
+/// A snapshot of the commits that only a worktree's own log still reaches,
+/// taken before the worktree goes, if there are any.
+#[derive(Debug)]
+pub struct KeptCommits {
+    repository: PathBuf,
+    /// The worktree's Git directory, which holds that log.
+    admin: PathBuf,
+    snapshot: Option<Snapshot>,
+}
+
+impl KeptCommits {
+    pub fn save(
+        repository: &Path,
+        admin: &Path,
+        worktree: &WorktreeRecord,
+        abandoned: &[String],
+    ) -> Result<Self, String> {
+        let snapshot = save_abandoned(repository, worktree, abandoned, &CancellationToken::new())
+            .map_err(|error| {
+            format!("Commits the worktree moved away from couldn't be saved first: {error}")
+        })?;
+        Ok(Self {
+            repository: repository.to_owned(),
+            admin: admin.to_owned(),
+            snapshot,
+        })
+    }
+
+    /// What to say when the worktree stayed because of `error`. Its log then
+    /// still keeps the commits, and the snapshot goes. One that has to stay is
+    /// named.
+    pub fn after_failure(&self, error: String) -> String {
+        let Some(snapshot) = &self.snapshot else {
+            return error;
+        };
+        if forget(
+            &self.repository,
+            &self.admin,
+            snapshot,
+            &CancellationToken::new(),
+        ) {
+            return error;
+        }
+        // Windows tell this refusal by its exact text.
+        if error == WORKTREE_CHANGED {
+            tracing::warn!(snapshot = %snapshot.refname, "kept the snapshot of a worktree that was not removed");
+            return error;
+        }
+        format!(
+            "{}. Commits it had moved away from are also saved in {}",
+            error.trim_end_matches('.'),
+            snapshot.refname
+        )
+    }
+
+    /// What to say once the worktree at `path` has gone, if anything was
+    /// saved.
+    pub fn after_removal(&self, path: &Path) -> Option<String> {
+        let snapshot = self.snapshot.as_ref()?;
+        tracing::info!(path = %path.display(), snapshot = %snapshot.refname, "saved the commits a removed worktree had moved away from");
+        Some(format!(
+            "Commits the worktree had moved away from are saved in {}",
+            snapshot.refname
+        ))
+    }
 }
