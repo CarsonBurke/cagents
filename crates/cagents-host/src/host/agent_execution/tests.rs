@@ -6584,7 +6584,10 @@ fn the_person_answers_what_an_automations_run_asks() {
         .unwrap();
     assert_eq!(ended.id, firing);
     assert_eq!(ended.state, crate::automations::FiringState::Cancelled);
-    assert!(ended.release_pending, "the scheduler lets go of its agent next");
+    assert!(
+        ended.release_pending,
+        "the scheduler lets go of its agent next"
+    );
     assert!(matches!(
         registry.agent(accepted.agent.id).unwrap().origin,
         Origin::Automation { .. }
