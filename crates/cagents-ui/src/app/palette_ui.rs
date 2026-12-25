@@ -7,6 +7,7 @@ use sidebar::{
 use workspace_widget::GlobalShortcut as Command;
 
 pub(super) mod command_run;
+mod kept;
 mod ranking;
 mod row;
 
@@ -22,6 +23,10 @@ pub(super) struct State {
     pressed_key_filter: Option<keyboard::Event>,
     query: Option<String>,
     selected: Option<EntryIdentity>,
+    /// The result that was highlighted in the window's last process, by its
+    /// [`kept::name`], until it is listed again. Nothing is highlighted
+    /// meanwhile, for Enter to run something else.
+    returning: Option<String>,
     move_pane: Option<CardId>,
     /// The move picker for `move_pane` offers only other projects'
     /// channels than the one the pane is shown in. Set whenever `move_pane`
@@ -83,6 +88,7 @@ impl State {
     /// Opens the palette's field on `query`, as a new page.
     fn open_page(&mut self, query: String) {
         self.refusal = None;
+        self.returning = None;
         self.query = Some(query);
         self.results.reset();
         self.pages = self.pages.wrapping_add(1);
@@ -1793,7 +1799,7 @@ impl Cagents {
 
     /// Moves the selection by `step`, an arrow wrapping around, and scrolls
     /// it into view.
-    fn step_palette_selection(&mut self, step: ListStep) -> Task<Message> {
+    pub(super) fn step_palette_selection(&mut self, step: ListStep) -> Task<Message> {
         let Some(next) = ROWS.step(
             step,
             self.selected_palette_index(),
@@ -1808,6 +1814,7 @@ impl Cagents {
             .results()
             .nth(next)
             .and_then(|entry| entry.identity.clone());
+        self.palette.returning = None;
         self.palette.selected = selected;
         self.reveal_palette_selection()
     }
@@ -1880,6 +1887,7 @@ impl Cagents {
     }
 
     fn capture_first_palette_entry(&mut self) {
+        self.palette.returning = None;
         let first = self
             .palette
             .results()
@@ -1922,6 +1930,7 @@ impl Cagents {
             .collect();
         self.follow_selected_workspace();
         self.filter_palette();
+        self.highlight_returning_entry();
     }
 
     /// Keeps the highlight on its workspace when a repository read has since
@@ -1953,7 +1962,8 @@ impl Cagents {
         if matches!(
             self.palette.selected,
             None | Some(EntryIdentity::LoadCommandsAgain)
-        ) && self.selected_palette_index().is_none()
+        ) && !self.awaits_returning_entry()
+            && self.selected_palette_index().is_none()
             && !self.palette.matches.is_empty()
         {
             self.capture_first_palette_entry();
