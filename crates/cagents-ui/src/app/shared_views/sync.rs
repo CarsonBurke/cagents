@@ -3228,22 +3228,30 @@ impl Cagents {
         }
         let mut phase = WorkspaceProjectionTiming::new(matches!(projection, ViewProjection::All));
         let LocalViews {
-            scopes,
+            mut scopes,
             cards,
             mut panes,
             mut settled,
         } = projected;
+        // A channel being deleted publishes nothing. It and its baseline may
+        // still hold a pane someone has since moved out of it, so it is no
+        // end of a transfer either.
+        let deleting = |scope: &Scope| {
+            matches!(scope, Scope::Channel(id)
+                if self.channel_ui.was_deleted(*id) || self.channel_ui.is_deleting(*id))
+        };
+        let unsettled = panes.len();
+        scopes.retain(|scope| !deleting(scope));
+        panes.retain(|scope, _| !deleting(scope));
+        settled.retain(|scope| !deleting(scope));
+        let withheld = panes.len() != unsettled;
         // Ownership is global even when only one destination is published: a
-        // transfer's source can be outside the projected scopes. A channel
-        // being deleted publishes nothing, and its baseline may still list a
-        // pane someone has since moved out of it.
+        // transfer's source can be outside the projected scopes.
         let previous_owners = self
             .shared_views
             .baseline
             .iter()
-            .filter(
-                |(scope, _)| !matches!(scope, Scope::Channel(id) if self.channel_ui.is_deleting(*id)),
-            )
+            .filter(|(scope, _)| !deleting(scope))
             .flat_map(|(scope, panes)| panes.iter().map(|pane| (pane.id, scope.clone())))
             .collect::<HashMap<_, _>>();
         // A settled scope's panes are its baseline. It publishes nothing
@@ -3285,6 +3293,7 @@ impl Cagents {
         phase.mark("publish_owners");
         if matches!(projection, ViewProjection::All)
             && panes.is_empty()
+            && !withheld
             && self.publication_has_no_outstanding_default_or_close()
         {
             return true;
@@ -3406,10 +3415,6 @@ impl Cagents {
         for scope in scopes {
             if self.shared_views.blocked.contains(&scope)
                 || self.shared_views.seed_failures.contains_key(&scope)
-            {
-                continue;
-            }
-            if matches!(&scope, Scope::Channel(id) if self.channel_ui.was_deleted(*id) || self.channel_ui.is_deleting(*id))
             {
                 continue;
             }

@@ -3497,15 +3497,18 @@ impl Cagents {
 
     /// The accepted deletions with nothing more to wait for: the window has
     /// observed everything through the deletion, or has left the registry
-    /// that made it.
+    /// that made it and can ask the one it is in, should that list the channel.
     pub(super) fn settled_channel_deletions(&self) -> Vec<ChannelId> {
         self.channel_ui
             .deleting
             .iter()
-            .filter(|(_, deletion)| {
+            .filter(|(id, deletion)| {
                 deletion.accepted.is_some_and(|(registry, sequence)| {
-                    registry != self.workspace_model.identity
-                        || self.browser_agents.knows_through(sequence)
+                    if registry == self.workspace_model.identity {
+                        self.browser_agents.knows_through(sequence)
+                    } else {
+                        !self.workspace_write_held() || self.workspace_model.channel(**id).is_none()
+                    }
                 })
             })
             .map(|(id, _)| *id)

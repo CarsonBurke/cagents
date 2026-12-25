@@ -1297,8 +1297,12 @@ fn a_deletion_answered_ahead_of_a_move_keeps_the_moved_pane() {
         assert!(holds(&app, destination, moved.id));
         assert!(!app.channel_ui.deleted_cards.contains(&moved.id));
         assert!(!is_open(&app, stays.id));
+        // The channel the window went to may have opened a pane of its own.
         let published = std::iter::from_fn(|| rx.try_recv().ok())
-            .filter(|edit| matches!(edit, ModelEdit::ChangeView { .. }))
+            .filter(|edit| {
+                matches!(edit, ModelEdit::ChangeView { change, .. }
+                    if change.pane_id() == moved.id)
+            })
             .collect::<Vec<_>>();
         assert_eq!(published, [], "in a run: {run}");
     }
@@ -1306,10 +1310,11 @@ fn a_deletion_answered_ahead_of_a_move_keeps_the_moved_pane() {
 
 /// The registry that deleted the channel is replaced before the window
 /// handles its receipt, the only answer it will get. The deletion is done,
-/// unless the new registry lists the channel, which is then asked as well.
+/// unless the new registry lists the channel, which is then asked as well,
+/// once it takes changes.
 #[test]
 fn a_deletion_a_replaced_registry_answered_is_settled() {
-    for listed in [false, true] {
+    for (listed, held) in [(false, false), (true, false), (true, true)] {
         let (mut app, source, _, [first, second]) = two_panes(0);
         let (tx, rx) = test_model_channel();
         app.workspace_model_tx = tx;
@@ -1332,8 +1337,18 @@ fn a_deletion_a_replaced_registry_answered_is_settled() {
         deliver(&mut app, vec![test_server::connected(replacement)], false);
         assert!(app.channel_ui.is_deleting(source), "listed: {listed}");
         assert_eq!(asked(), 0);
+        if held {
+            drop(observe_reopening(&mut app));
+        }
 
         deliver(&mut app, vec![answer], false);
+        if held {
+            assert!(app.channel_ui.is_deleting(source));
+            assert!(is_open(&app, first.id) && is_open(&app, second.id));
+            assert_eq!(asked(), 0, "a registry still starting takes no changes");
+            let ready = test_server::connected(app.workspace_model.clone());
+            deliver(&mut app, vec![ready], false);
+        }
         if listed {
             assert!(app.channel_ui.is_deleting(source));
             assert!(is_open(&app, first.id) && is_open(&app, second.id));
