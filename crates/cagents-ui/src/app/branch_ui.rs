@@ -709,15 +709,49 @@ impl Cagents {
                 .zip(opener)
                 .map(|(card, opener)| keyboard_focus::Reviewed {
                     card,
-                    path: path.clone(),
+                    paths: vec![path.clone()],
                     opener,
+                    edit: None,
                 });
     }
 
+    /// Notes that `edit`, a card in the transcript of `chat`, has just opened
+    /// its comparison, now in the focused pane. The pointer opens it for
+    /// someone reading the transcript too, so that leaves a place to go back
+    /// to as well.
+    pub(super) fn note_edit_opener(&mut self, chat: CardId, edit: chat_ui::OpenedEdit) {
+        let Some(card) = self.workspace.focused() else {
+            return;
+        };
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return;
+        };
+        let Some(path) = runtime
+            .opened_from
+            .as_ref()
+            .filter(|from| from.chat == chat)
+            .and_then(|from| RepoPath::parse(&from.file).ok())
+        else {
+            return;
+        };
+        self.input_focus.reviewed = Some(keyboard_focus::Reviewed {
+            card,
+            paths: vec![path.clone()],
+            opener: chat,
+            edit: Some(keyboard_focus::ReviewedEdit {
+                path,
+                opened: edit,
+                places: None,
+            }),
+        });
+    }
+
     /// The pane whose panel the comparison `card` shows was opened from with
-    /// the keyboard. A file opened there since, or the same one to edit, was
-    /// not, so Escape in it stays there; so does Escape in a file whose
-    /// change has gone, which the pane shows to edit.
+    /// the keyboard, or the chat it was opened from by an edit card. That goes
+    /// for every comparison stepped to from it, also once its reader goes back
+    /// through them. A file opened there since, or the same one to edit, was
+    /// not, so Escape in it stays there; so does Escape in a file whose change
+    /// has gone, which the pane shows to edit.
     pub(super) fn review_opener(&self, card: CardId) -> Option<CardId> {
         let reviewed = self
             .input_focus
@@ -727,8 +761,88 @@ impl Cagents {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return None;
         };
-        (runtime.shows_diff() && runtime.selected_path() == Some(reviewed.path.as_path()))
+        let shown = runtime.selected_path()?;
+        (runtime.shows_diff() && reviewed.paths.iter().any(|path| path.as_path() == shown))
             .then_some(reviewed.opener)
+    }
+
+    /// The chat with the edit card that the comparison `card` shows was opened
+    /// from, or stepped to from, while it shows the transcript with that edit.
+    fn edit_opener(&self, card: CardId) -> Option<CardId> {
+        self.edit_opener_if(card, chat_ui::Runtime::shows_transcript_of)
+    }
+
+    /// The chat that closing the comparison `card` brings back to the edit
+    /// card it was opened from. Nobody asks for the edit by closing, so a
+    /// reader who has carried on in the chat since stays where they are;
+    /// Escape and Back do ask for it.
+    pub(super) fn edit_to_close_to(&self, card: CardId) -> Option<CardId> {
+        self.edit_opener_if(card, chat_ui::Runtime::is_still_at)
+    }
+
+    fn edit_opener_if(
+        &self,
+        card: CardId,
+        holds: fn(&chat_ui::Runtime, &chat_ui::OpenedEdit) -> bool,
+    ) -> Option<CardId> {
+        let chat = self.review_opener(card)?;
+        let edit = self.input_focus.reviewed.as_ref()?.edit.as_ref()?;
+        matches!(self.cards.get(&chat), Some(CardRuntime::Chat(runtime))
+            if holds(runtime, &edit.opened))
+        .then_some(chat)
+    }
+
+    /// Whether `card` shows the very comparison an edit card opened, which
+    /// leaves the chat as the place before it. One stepped to since has that
+    /// comparison before it, and so has the same file where its reader came to
+    /// it again from another.
+    pub(super) fn is_back_to_edit_card(&self, card: CardId) -> bool {
+        self.edit_opener(card).is_some()
+            && matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
+            if (self.input_focus.reviewed.as_ref())
+                .and_then(|reviewed| reviewed.edit.as_ref())
+                .is_some_and(|edit| {
+                    runtime.selected_path() == Some(edit.path.as_path())
+                        && edit.places.is_none_or(|places| runtime.places_behind() <= places)
+                }))
+    }
+
+    /// Goes back to the edit card the focused comparison was opened from, and
+    /// to where its chat was being read. The comparison stays open.
+    pub(super) fn return_to_edit_card(&mut self) -> Option<Task<Message>> {
+        let card = self.workspace.focused()?;
+        let chat = self.edit_opener(card)?;
+        if self.pane_content_inputs_blocked(card) {
+            return None;
+        }
+        let update = self.workspace.focus(chat).ok()?;
+        // The card takes the keyboard rather than the message box. A chat yet
+        // to be mounted has no card to take it, so the strip's request stays.
+        if self
+            .workspace
+            .visibility(chat)
+            .is_some_and(VisibilityClass::is_mounted)
+        {
+            self.workspace.discard_widget_focus_request(chat);
+        }
+        let viewport = self.apply_viewport(update, true, DurableChange::None);
+        // Where the card is no longer drawn the message box keeps the keyboard,
+        // and a second Escape must not stop the agent.
+        self.rest_after_answer_key(chat);
+        let pane =
+            iced::widget::operation::focus(self.card_keyboard_focus(chat)).map(cosmic::Action::App);
+        let edit = self.show_opened_edit(chat);
+        Some(Task::batch([viewport, pane.chain(edit)]))
+    }
+
+    /// Brings the reader of `chat`, which has the keyboard, back to the edit
+    /// card they opened the comparison noted last from.
+    pub(super) fn show_opened_edit(&mut self, chat: CardId) -> Task<Message> {
+        self.input_focus
+            .reviewed
+            .take()
+            .and_then(|reviewed| reviewed.edit)
+            .map_or_else(Task::none, |edit| self.return_to_edit(chat, edit.opened))
     }
 
     /// Moves the keyboard on once the diff's text that had it has left the
@@ -758,7 +872,7 @@ impl Cagents {
                     .map(cosmic::Action::App)
             }
             // The person may have chosen a control while Git was answering.
-            Some(DiffKeyboard::Finished) if self.review_opener(card).is_some() => {
+            Some(DiffKeyboard::Finished) if self.row_opener(card).is_some() => {
                 workspace_widget::offer_focus(
                     [text.clone(), text],
                     self.card_keyboard_focus(card),
@@ -793,14 +907,26 @@ impl Cagents {
         })
     }
 
-    /// Gives the keyboard back to the row the focused comparison was opened
-    /// from: the row of the file it shows now, which stepping through the
-    /// list may have changed, under **Staged** once it compares what was
-    /// staged. Until the pane has read that a file left its list, the row
-    /// that took its place there. `None` where there is no such row.
+    /// The pane whose list the comparison `card` shows was opened from. Not a
+    /// chat with an edit card, which its reader goes back to only by asking.
+    pub(super) fn row_opener(&self, card: CardId) -> Option<CardId> {
+        self.review_opener(card).filter(|_| {
+            (self.input_focus.reviewed.as_ref()).is_some_and(|reviewed| reviewed.edit.is_none())
+        })
+    }
+
+    /// Gives the keyboard back to what the focused comparison was opened from:
+    /// an edit card in a chat, or the row of the file it shows now, which
+    /// stepping through the list may have changed, under **Staged** once it
+    /// compares what was staged. Until the pane has read that a file left its
+    /// list, the row that took its place there. `None` where there is no such
+    /// row, or the chat shows another transcript than the one with the edit.
     pub(super) fn return_to_review_row(&mut self) -> Option<Task<Message>> {
         let card = self.workspace.focused()?;
-        let opener = self.review_opener(card)?;
+        if self.edit_opener(card).is_some() {
+            return self.return_to_edit_card();
+        }
+        let opener = self.row_opener(card)?;
         // The list may have stepped aside for the comparison; see
         // `reveal_repository_pane`. One the person closed stays closed.
         let aside =
@@ -1027,11 +1153,27 @@ impl Cagents {
             self.input_focus
                 .reviewed
                 .as_ref()
-                .filter(|reviewed| reviewed.card == card && reviewed.path == path)
+                .filter(|reviewed| reviewed.card == card && reviewed.paths.last() == Some(&path))
                 .map(|reviewed| reviewed.opener)
         });
+        let steps_from_edit = self.is_back_to_edit_card(card);
+        let mut before = self.input_focus.reviewed.take();
+        if steps_from_edit
+            && let Some(edit) = before.as_mut().and_then(|before| before.edit.as_mut())
+            && let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card)
+        {
+            edit.places = Some(runtime.places_behind());
+        }
         let opened = self.open_review_file(key, scope, file, card);
         self.set_review_opener(opener, &path);
+        if let Some(reviewed) = &mut self.input_focus.reviewed
+            && let Some(mut before) = before
+        {
+            before.paths.retain(|earlier| *earlier != path);
+            before.paths.push(path);
+            reviewed.paths = before.paths;
+            reviewed.edit = before.edit;
+        }
         opened
     }
 
