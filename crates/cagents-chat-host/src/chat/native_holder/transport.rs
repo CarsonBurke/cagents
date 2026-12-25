@@ -353,13 +353,20 @@ impl Holder {
         stops
     }
 
-    /// Whether the server that confirmed this conversation is known here. Its
-    /// launcher stands in for one that isn't, and can end while it runs on.
-    pub(in crate::chat) fn knows_server(&self) -> bool {
-        self.durable && self.identity.server_process.is_some()
+    /// Whether the server that confirmed this conversation is proved to have
+    /// ended, so that nothing is left to hold. One that can't be inspected may
+    /// run on, and so may one whose launcher is all that is known here.
+    pub(in crate::chat) fn server_ended(&self) -> bool {
+        self.durable
+            && self.identity.server_process.as_ref().is_some_and(|server| {
+                super::super::runtime::wait_for_exact_exit(server, SERVER_EXIT_GRACE)
+                    .unwrap_or(false)
+            })
     }
 
-    /// How this holder's server ended, or `None` while it runs on.
+    /// How this holder's server ended, or `None` while it runs on. This is
+    /// only for what is said: it takes one that can't be inspected for ended,
+    /// which [`Self::server_ended`] doesn't.
     pub(in crate::chat) fn provider_exit(&self) -> Option<super::ProviderExit> {
         let server = self
             .identity

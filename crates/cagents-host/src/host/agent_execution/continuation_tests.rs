@@ -5380,3 +5380,21 @@ fn a_move_that_fails_says_that_the_agent_is_the_persons_now() {
     agent.chat.assert_refused(other, TAKEN_OVER);
     assert!(agent.registry(|registry| registry.agent_is_interactive(agent.agent).unwrap()));
 }
+
+/// A choice the provider never answered counts unless it allows more.
+#[test]
+fn a_chat_whose_provider_ended_goes_on_in_the_narrower_of_shown_and_chosen() {
+    let keeps = |shown: Option<&str>, chosen: Option<&str>| {
+        mode_to_keep(
+            Provider::Codex,
+            shown.map(str::to_owned),
+            chosen.map(str::to_owned),
+        )
+    };
+    let (narrow, wide) = (Some("readOnly"), Some("yolo"));
+    assert_eq!(keeps(wide, None).as_deref(), wide);
+    assert_eq!(keeps(wide, narrow).as_deref(), narrow);
+    assert_eq!(keeps(narrow, wide).as_deref(), narrow);
+    assert_eq!(keeps(None, narrow), None);
+    assert_eq!(keeps(Some("unheard/of"), narrow), None);
+}

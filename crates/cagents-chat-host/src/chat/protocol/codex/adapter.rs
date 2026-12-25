@@ -30,6 +30,37 @@ impl Adapter for Codex {
         )
     }
 
+    fn unanswered_permission_mode(&self) -> Option<String> {
+        let asked = self
+            .pending
+            .iter()
+            .filter_map(|(id, pending)| match pending {
+                Pending::PermissionMode { mode } => Some((id, mode)),
+                _ => None,
+            })
+            // The IDs count up.
+            .max_by_key(|(id, _)| (id.len(), *id))
+            .map(|(_, mode)| mode);
+        asked
+            .or(self.mode_unreported.as_ref().map(|(mode, _)| mode))
+            .filter(|mode| self.permission_mode.as_ref() != Some(*mode))
+            .cloned()
+    }
+
+    fn may_begin_by_itself(&self) -> bool {
+        let queue_unsettled = self.pending.values().any(|pending| {
+            matches!(
+                pending,
+                Pending::QueueAdd
+                    | Pending::QueueStart
+                    | Pending::QueueDelete(_)
+                    | Pending::QueueList
+            )
+        });
+        !self.goals.at_rest()
+            || self.queue_available && (queue_unsettled || self.queue_stale || !self.queue_empty)
+    }
+
     fn can_reopen_after_idle_retirement(&self) -> bool {
         self.idle_retirement.goal_finished
             && !self.idle_retirement.changed_settings

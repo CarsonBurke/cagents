@@ -849,6 +849,7 @@ fn create_inner(
             queue_available: true,
             queue_delete_unsupported: false,
             queue_stale: false,
+            queue_empty: false,
             queue_listing: Vec::new(),
             queue_cursors: std::collections::BTreeSet::new(),
             skills_stale: false,
@@ -1449,6 +1450,8 @@ struct Codex {
     /// The app-server has a queue but no way to take a message out of it.
     queue_delete_unsupported: bool,
     queue_stale: bool,
+    /// Whether the queue was last listed to its end and held nothing.
+    queue_empty: bool,
     queue_listing: Vec<chat::QueuedMessage>,
     queue_cursors: std::collections::BTreeSet<String>,
     /// Whether the catalog was invalidated again while a request for it was

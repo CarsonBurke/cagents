@@ -4,10 +4,7 @@ use crate::{daemon::holder_registry::Process, pinned_process::PinnedProcess};
 use std::io;
 
 pub(super) enum Observation {
-    Running {
-        #[cfg(target_os = "linux")]
-        pin: PinnedProcess,
-    },
+    Running { pin: PinnedProcess },
     Exited(ExecutionExit),
 }
 
@@ -244,17 +241,15 @@ pub(super) fn observe(expected: &Process) -> Result<Observation, String> {
     }
     match pin.exited() {
         Ok(true) => Ok(Observation::Exited(ExecutionExit { _pidfd: Some(pin) })),
-        Ok(false) => Ok(Observation::Running {
-            #[cfg(target_os = "linux")]
-            pin,
-        }),
+        Ok(false) => Ok(Observation::Running { pin }),
         Err(error) => Err(format!(
             "Cannot observe exact retained helper exit: {error}"
         )),
     }
 }
 
-#[cfg(target_os = "linux")]
+/// Whether `expected` is proved to have ended within `timeout`. A process that
+/// can't be inspected is an error, never one that ended.
 pub(in crate::chat) fn wait_for_exact_exit(
     expected: &Process,
     timeout: std::time::Duration,

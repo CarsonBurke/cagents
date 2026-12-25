@@ -43,6 +43,7 @@ use crate::{
     agent::Provider,
     agent_execution::{
         Authority, HostedSession, Lineage, State as RunState, Update, directory::UsageLimit,
+        permission::allows_no_more,
     },
     chat::{self, Command, runtime},
     host::{
@@ -3461,8 +3462,26 @@ pub(super) fn owe_chosen_mode(
     owed_modes::owe(host, &conversation, Some(&mode))
 }
 
+/// The permission mode a conversation goes on in after its provider ended, of
+/// the one it last had `shown` and one `chosen` since that it never answered.
+/// The choice counts where it allows no more; a wider one was to count only
+/// once it was shown. None where the two can't be compared.
+fn mode_to_keep(
+    provider: Provider,
+    shown: Option<String>,
+    chosen: Option<String>,
+) -> Option<String> {
+    let Some(chosen) = chosen else { return shown };
+    let shown = shown?;
+    if allows_no_more(provider, &shown, &chosen) {
+        Some(chosen)
+    } else {
+        allows_no_more(provider, &chosen, &shown).then_some(shown)
+    }
+}
+
 /// Owes each Codex conversation whose server ended by itself the permission
-/// mode it last had. The next daemon opens it again without naming one.
+/// mode [it goes on in](mode_to_keep). The next daemon opens it again without naming one.
 pub(in crate::host) fn owe_ended_modes(
     host: &SharedHost,
     chats: &[(chat::Session, runtime::Handle, uuid::Uuid)],
@@ -3472,14 +3491,16 @@ pub(in crate::host) fn owe_ended_modes(
     for (session, handle, _) in chats {
         if session.launch.provider != crate::agent::Provider::Codex
             || !session.owns_codex_listener()
-            || !handle.is_completed()
-            || handle.provider_parked()
-            || handle.failure().is_none()
+            || !handle.ended_by_itself()
         {
             continue;
         }
         if let Some(conversation) = handle.confirmed_session_id()
-            && let Some(mode) = handle.permission_mode()
+            && let Some(mode) = mode_to_keep(
+                session.launch.provider,
+                handle.permission_mode(),
+                handle.unanswered_permission_mode(),
+            )
             // One it is still owed came first, and it never had that.
             && modes.get(&conversation).is_none()
         {
