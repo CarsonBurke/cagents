@@ -261,7 +261,9 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(files(), saved)
             scenario.request({"id": 3, "method": "turn/start",
                               "params": {"threadId": scenario.thread}}, directory)
-            self.assertTrue(set(files().values()).isdisjoint(saved.values()))
+            # Each file against its own number: one that was freed is used again.
+            now = files()
+            self.assertEqual([name for name in saved if now[name] == saved[name]], [])
 
     def test_retained_playback_finishes_when_the_original_connection_is_lost(self):
         with tempfile.TemporaryDirectory() as directory:
