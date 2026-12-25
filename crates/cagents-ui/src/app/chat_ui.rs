@@ -147,7 +147,7 @@ use draft_images::TrayPlace;
 mod ask_about_lines;
 mod ask_about_pull_request;
 mod asked_steps;
-mod attachment_inserts;
+pub(in crate::app) mod attachment_inserts;
 mod auth_recovery;
 mod background_close;
 pub(in crate::app) use background_close::shares_conversation;
@@ -224,6 +224,7 @@ mod own_messages;
 pub(in crate::app) use own_messages::own_message_key;
 use own_messages::own_message_modifiers;
 mod page_previews;
+pub(in crate::app) mod pasted_picture;
 mod pending_admission;
 #[cfg(test)]
 pub(in crate::app) use pending_admission::RETAINED_COPY_TITLE;
@@ -1242,8 +1243,8 @@ pub(super) struct State {
     drafts: HashMap<CardId, String>,
     draft_attachments: HashMap<CardId, Vec<Attachment>>,
     /// Attachments a device didn't receive, of cards whose chat runtime has
-    /// been dropped, until the next one opens. They last as long as the
-    /// window: what they were made from is on this computer.
+    /// been dropped, until the next one opens. What they were made from is on
+    /// this computer, so only this window can still send them.
     unsent_attachments: HashMap<CardId, attachment_inserts::Unsent>,
     /// Those of closed chats, for as long as `kept_chat_drafts` keeps a draft
     /// under the same card that says so.
@@ -5103,7 +5104,7 @@ const FORK_BACK_CONTROL: &str = "chat-fork-back";
 /// The permission mode in which a provider plans before it changes anything.
 pub(super) const PLAN_MODE: &str = chat::permission_mode::PLAN;
 /// Closing the window, or installing an update, would lose what a chat's
-/// device never received, which nothing saves.
+/// device never received, where nothing carries it to the next process.
 const UNSENT_ATTACHMENT_BLOCKER: &str =
     "An attachment hasn't reached its chat's device. Retry or discard it in that chat first.";
 /// The same of a chat without a connection, whose pane offers neither.

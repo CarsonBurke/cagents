@@ -94,6 +94,7 @@ impl State {
             .chain(self.unconfirmed.keys())
             .chain(self.waiting.keys())
             .chain(self.restored_queues.keys())
+            .chain(self.unsent_attachments.keys())
             .copied()
     }
 
@@ -115,6 +116,7 @@ impl State {
             .map(|queue| (queue.messages.len(), queue.returning.len(), queue.stopped))
             .hash(mark);
         self.restored_queues.contains_key(&card).hash(mark);
+        self.unsent_attachments.contains_key(&card).hash(mark);
     }
 
     /// Has the chat that opens in `card` with `draft` put its caret back where
@@ -241,6 +243,14 @@ impl Cagents {
             .chain(shown)
     }
 
+    /// Whether `card` has something that its chat's device hasn't received.
+    pub(in crate::app) fn pane_owes_device(&self, card: CardId) -> bool {
+        self.chat_ui.unsent_attachments.contains_key(&card)
+            || self
+                .chats_of(card)
+                .any(|runtime| runtime.attachment_inserts.owes_device())
+    }
+
     /// Every pane with a chat open or parked, or with something held for the
     /// one that opens there, and a number that moves whenever the pane closes
     /// or what [`Self::unsent_in_pane`] or [`Self::caret_in_pane`] says of it
@@ -361,6 +371,7 @@ impl Runtime {
         composer.line_count().hash(mark);
         self.unsent_attachments().len().hash(mark);
         self.attachment_inserts.has_jobs().hash(mark);
+        self.attachment_inserts.owes_device().hash(mark);
         self.history.is_browsing().hash(mark);
         let prompt = |prompt: &cagents_ui_composer::history::Prompt| {
             (prompt.text.len(), prompt.attachments.len())

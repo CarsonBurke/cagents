@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 const THREAD: &str = "68f91b66-a707-41cc-8a69-d55bc9fc1d2e";
 
 /// The files of a window, and the process that saves it.
-struct Window {
+pub(in crate::app::carried_state) struct Window {
     id: WorkspaceId,
     store: StateStore,
     generation: u64,
@@ -26,7 +26,7 @@ struct Window {
 }
 
 impl Window {
-    fn new() -> Self {
+    pub(in crate::app::carried_state) fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         Self {
             id: WorkspaceState::default().id,
@@ -43,7 +43,7 @@ impl Window {
     }
 
     /// Opens the window as its next process does.
-    fn open(&self) -> Cagents {
+    pub(in crate::app::carried_state) fn open(&self) -> Cagents {
         let mut app = context_inspector_test_app(false);
         let mut workspace = (self.store.load_workspace(self.id, None).unwrap())
             .unwrap_or_else(|| WorkspaceState::clone(&app.durable));
@@ -57,16 +57,24 @@ impl Window {
         app.workspace = Cagents::rebuild_workspace(&workspace);
         app.durable = Arc::new(workspace);
         app.restore_carets();
+        app.restore_owed_to_devices();
         drop(app.initialize_runtimes());
         app.carry_changes();
         app
     }
 
     /// The window as `app` leaves it if it is killed now. `app` goes on.
-    fn killed(&self, app: &mut Cagents) -> Self {
+    pub(in crate::app::carried_state) fn killed(&self, app: &mut Cagents) -> Self {
         app.carry_changes();
         assert!(app.carried.flush());
         let directory = tempfile::tempdir().unwrap();
+        for name in self.pictures() {
+            let copy = directory.path().join("carried");
+            std::fs::create_dir_all(&copy).unwrap();
+            let picture = self.directory.path().join("carried").join(&name);
+            // One that nothing names can go at any time.
+            let _ = std::fs::copy(picture, copy.join(name));
+        }
         for file in std::fs::read_dir(self.directory.path()).unwrap() {
             let file = file.unwrap();
             // SQLite makes the shared memory of a log again.
@@ -85,7 +93,7 @@ impl Window {
         }
     }
 
-    fn save(&mut self, app: &mut Cagents) {
+    pub(in crate::app::carried_state) fn save(&mut self, app: &mut Cagents) {
         let snapshot = app.persistent_workspace();
         self.write(&snapshot);
     }
@@ -103,7 +111,7 @@ impl Window {
 
     /// A version without the carried file has the window, and leaves `text` in
     /// the composer of `card`.
-    fn older(&mut self, card: CardId, text: &str) {
+    pub(in crate::app::carried_state) fn older(&mut self, card: CardId, text: &str) {
         let mut workspace = self.store.load_workspace(self.id, None).unwrap().unwrap();
         workspace.active_worktree = Some(format!("/{}", CardId::new()).into());
         if text.is_empty() {
@@ -112,6 +120,22 @@ impl Window {
             workspace.chat_drafts.insert(card, text.into());
         }
         self.write(&workspace);
+    }
+
+    /// The files beside its store that hold pictures.
+    pub(in crate::app::carried_state) fn pictures(&self) -> Vec<std::ffi::OsString> {
+        let files = std::fs::read_dir(self.directory.path().join("carried"));
+        (files.into_iter().flatten())
+            .map(|file| file.unwrap().file_name())
+            .collect()
+    }
+
+    /// The cards that `facet` is carried for.
+    pub(in crate::app::carried_state) fn carried_cards(&self, facet: &'static str) -> Vec<CardId> {
+        let database = self.directory.path().join("sessions.sqlite3");
+        let mut cards = CarriedState::read(&database).unwrap().cards(facet);
+        cards.sort_unstable();
+        cards
     }
 
     /// What gave way in `card`.
@@ -136,7 +160,7 @@ fn composed(app: &mut Cagents, card: CardId, action: text_editor::Action) {
     drop(app.update(Message::ChatUi(chat_ui::Action::Composer(target, action))));
 }
 
-fn open_panes(app: &Cagents) -> Vec<CardId> {
+pub(in crate::app::carried_state) fn open_panes(app: &Cagents) -> Vec<CardId> {
     (app.durable.cards.iter())
         .filter(|card| card.existence.is_open())
         .map(|card| card.id)
@@ -379,16 +403,10 @@ fn what_a_chat_held_that_became_a_terminal_can_be_found() {
     }
 }
 
-/// The service can list a chat under another pane than the one this window
-/// opened for it. What the window's own held goes there, where no chat has
-/// opened yet.
-#[test]
-fn what_goes_to_the_pane_that_takes_the_place_of_another_is_in_one_place() {
-    let mut window = Window::new();
-    let mut app = window.open();
-    let from = draft_chat(&mut app);
-    write(&mut app, from, "written");
-    window.save(&mut app);
+/// The service can list a chat under another pane than `from`, which this
+/// window opened for it. What that held goes to the pane returned, where no
+/// chat has opened yet.
+pub(in crate::app::carried_state) fn replaced(app: &mut Cagents, from: CardId) -> CardId {
     let mut listed = app.card_state(from).unwrap().clone();
     listed.id = CardId::new();
     let to = listed.id;
@@ -396,6 +414,17 @@ fn what_goes_to_the_pane_that_takes_the_place_of_another_is_in_one_place() {
     app.move_unsent_chat(from, to);
     app.cards.remove(&from);
     app.card_state_mut(from).unwrap().existence = project_ui::removed_existence("replaced");
+    to
+}
+
+#[test]
+fn what_goes_to_the_pane_that_takes_the_place_of_another_is_in_one_place() {
+    let mut window = Window::new();
+    let mut app = window.open();
+    let from = draft_chat(&mut app);
+    write(&mut app, from, "written");
+    window.save(&mut app);
+    let to = replaced(&mut app, from);
     for saved in [false, true] {
         if saved {
             window.save(&mut app);

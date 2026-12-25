@@ -164,7 +164,7 @@ struct Composer {
     attachments: Vec<crate::chat::Attachment>,
 }
 
-fn readable<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+pub(super) fn readable<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
@@ -516,6 +516,7 @@ impl State {
                 }
             }
         }
+        self.put_back_attachments(workspace, unrestored);
         // The window's store may still have the terminal that a chat replaced,
         // in which nothing would be unsent.
         workspace.settle_unsent(
@@ -756,6 +757,7 @@ impl Cagents {
             pane.stored = None;
         }
         self.carry_kept();
+        self.carry_attachments();
         store.release();
     }
 
@@ -769,23 +771,27 @@ impl Cagents {
         } else {
             self.caret_in_pane(card, &unsent.text)
         };
-        let nothing = *unsent == UnsentInPane::default();
+        let key = CarriedKey::Card(card);
+        let stored = chats.stored.contains(&card);
+        // What its device hasn't received needs the pane too, and is carried
+        // for itself.
+        let nothing =
+            *unsent == UnsentInPane::default() && (stored || !self.pane_owes_device(card));
         let known = match chats.panes.get(&card) {
             Some(pane) => {
                 !pane.closed && pane.unsent.as_ref() == Some(unsent) && pane.caret == caret
             }
-            None => nothing,
+            None if nothing => return,
+            None => false,
         };
-        if known {
-            return;
-        }
-        let key = CarriedKey::Card(card);
-        let stored = chats.stored.contains(&card);
         if nothing && !stored && self.chat_is_unused_default(card) {
             // A channel starts with such a pane anyway.
             store.forget(key, DRAFT);
             store.forget(key, PANE);
             self.carried.chats.panes.remove(&card);
+            return;
+        }
+        if known {
             return;
         }
         let saved = (chats.panes.get(&card))
@@ -907,4 +913,4 @@ impl Cagents {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -9,12 +9,12 @@
 //! The window keeps this with its workspace, so it survives a restart, for
 //! every closed chat, for as long as [`KeptChatDraft::RETENTION_MS`]. Only
 //! what the reader confirmed a close discards is not kept. Attachments its
-//! device never received are kept too, but only as long as the window: see
-//! [`State::kept_attachments`].
+//! device never received are kept too, in [`State::kept_attachments`], and
+//! only as long as this window's files last.
 use super::*;
 use crate::model::{ConfirmedQueueSource, KeptChatDraft, SentAfter, UnconfirmedMessage};
 
-/// The most memory the images closed chats' devices never received take. The
+/// The most room the images closed chats' devices never received take. The
 /// oldest give way, and the chat closed last always keeps its own.
 const KEPT_ATTACHMENT_BYTES: usize = if cfg!(test) { 1 << 20 } else { 256 << 20 };
 
@@ -33,7 +33,8 @@ pub(in crate::app) enum KeptWork {
     Nothing,
     /// All of it is saved with the window.
     Saved,
-    /// Some of it is attachments a device never received, which nothing saves.
+    /// Some of it is attachments a device never received. This window has them
+    /// again after an update or a crash, and nothing else does.
     UntilWindowCloses,
 }
 
