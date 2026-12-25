@@ -419,9 +419,9 @@ fn a_folder_that_cannot_go_back_is_said_to_be_safe() {
         let error = fixture.restore(&snapshot).unwrap_err();
         assert!(error.contains(said), "{error}");
         let back = format!(
-            "`mv -- '{}' '{}'`",
-            aside.display(),
-            fixture.worktree.display()
+            "`mv -- {} {}`",
+            crate::process::shell_quote(aside.to_str().unwrap()),
+            crate::process::shell_quote(fixture.worktree.to_str().unwrap())
         );
         assert!(error.contains(&back), "{error}");
         assert!(error.contains("worktree unlock"), "{error}");
