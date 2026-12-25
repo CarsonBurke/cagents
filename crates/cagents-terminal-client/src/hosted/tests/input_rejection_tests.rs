@@ -935,6 +935,37 @@ fn typing_for_a_terminal_the_daemon_no_longer_has_is_told_as_lost() {
     );
 }
 
+/// The next daemon hasn't got the terminal. The window recovers the pane by
+/// itself when it hears that the connection failed, and not when a view did.
+#[test]
+fn a_terminal_the_next_daemon_does_not_have_is_a_lost_connection() {
+    let mut mock = MockHost::begin(false);
+    mock.attach();
+    mock.worker(uuid::Uuid::new_v4());
+    mock.leave();
+    mock.succeed();
+    mock.handle.input(b"make deploy\n".to_vec()).unwrap();
+    mock.resume();
+    mock.refuse(
+        Some(mock.attachment),
+        ProtocolErrorCode::TerminalNotFound,
+        false,
+    );
+    assert!(matches!(
+        mock.handle.events().recv_timeout(Duration::from_secs(2)),
+        Ok(TerminalEvent::Error {
+            operation: "connect to cagents daemon",
+            ..
+        })
+    ));
+    assert!(mock.handle.take_typing_lost());
+    assert!(
+        read_frame::<ClientEnvelope>(&mut mock.stream)
+            .unwrap()
+            .is_none()
+    );
+}
+
 /// Nothing was under way when the connection dropped, so what was typed
 /// meanwhile is whole.
 #[test]

@@ -1044,7 +1044,10 @@ impl HostedPublishedState {
         }
         if let Some(earlier) = counted_in.as_ref()
             && earlier.proof != run.proof
-            && (earlier.turn.is_none() || run.turn.is_none() || earlier.turn == run.turn)
+            && !matches!(
+                (earlier.turn, run.turn),
+                (Some(earlier), Some(turn)) if turn > earlier
+            )
         {
             return false;
         }
@@ -1062,6 +1065,10 @@ impl HostedPublishedState {
             .activity
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
+        // It numbers pictures on from the last one acknowledged to it, and an
+        // unseen view may have acknowledged none of those it has.
+        self.acknowledged_generation
+            .fetch_max(self.generation.load(Ordering::Acquire), Ordering::AcqRel);
         true
     }
 }
@@ -4004,6 +4011,13 @@ fn serve_connection(
                     // it shows and nobody hears of this.
                     published.refused(&error.message);
                     return ConnectionEnd::Retry;
+                }
+                if matches!(request, Some(PendingRequest::Attach))
+                    && published.worker_unsaid.load(Ordering::Acquire)
+                {
+                    // Another daemon answers, and it hasn't got the terminal:
+                    // the one this view was with is gone, and not just a view.
+                    return reject_handshake(events, published, stop, error);
                 }
                 let mut attachment_failed = false;
                 let operation = match request {

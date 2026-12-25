@@ -141,6 +141,7 @@ fn a_terminal_is_followed_to_the_daemon_that_took_it_over() {
     };
     let state = known(&run("daemon", 1));
     state.event_sequence.store(9, Ordering::Release);
+    state.generation.store(12, Ordering::Release);
     // One that ended before it attached the terminal isn't the one it is with.
     assert!(state.follow(&run("ended early", 2)));
     assert_eq!(state.proof(), Some(proof("daemon")));
@@ -148,13 +149,19 @@ fn a_terminal_is_followed_to_the_daemon_that_took_it_over() {
     assert_eq!(state.event_sequence.load(Ordering::Acquire), 0);
     state.confirm_attachment(&proof("next"));
     assert_eq!(state.proof(), Some(proof("next")));
+    // The next daemon's pictures count on from the last this view has.
+    assert_eq!(state.acknowledged_generation.load(Ordering::Acquire), 12);
+    // A daemon can also keep the proof of the one it takes over from.
+    state.event_sequence.store(9, Ordering::Release);
+    assert!(state.follow(&run("next", 4)));
+    assert_eq!(state.event_sequence.load(Ordering::Acquire), 0);
 
     let unnamed = DaemonRun::from(proof("next"));
-    let mut rebooted = run("next", 2);
+    let mut rebooted = run("next", 3);
     rebooted.proof.boot_id = cagents::model::BootId::new("another boot");
     // Its first run could take a position in the other's events for its own.
-    for other in [run("next", 1), unnamed, rebooted] {
-        assert!(!known(&run("daemon", 1)).follow(&other), "{other:?}");
+    for other in [run("next", 1), run("next", 2), unnamed, rebooted] {
+        assert!(!known(&run("daemon", 2)).follow(&other), "{other:?}");
     }
 }
 
