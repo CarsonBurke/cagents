@@ -112,16 +112,18 @@ fn a_chat_whose_turn_was_completed_after_all_was_not_cut_off() {
     let mut chat = Daemon::new();
     chat.works();
     let mut chat = chat.restarts(&[]);
-    assert!(chat.0.completed(chat.1.id));
+    // It was opened again before that was found, in another session.
+    assert!(!chat.0.completed(&session(Some("another conversation"))));
+    assert!(chat.0.completed(&session(Some("conversation"))));
     assert_eq!(chat.shown(), None);
-    assert!(!chat.0.completed(chat.1.id));
+    assert!(!chat.0.completed(&chat.1));
 
     chat.works();
     chat.runs(&["Run the suite"]);
     let mut chat = chat.restarts(&[]);
     let lost = chat.shown();
     assert!(lost.is_some());
-    assert!(!chat.0.completed(chat.1.id));
+    assert!(!chat.0.completed(&chat.1));
     assert_eq!(chat.shown(), lost);
 }
 

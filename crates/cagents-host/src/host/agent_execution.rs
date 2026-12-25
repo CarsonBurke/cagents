@@ -2708,7 +2708,7 @@ fn settle_cut_turn(
     let settled = (|| {
         let uncounted = locked().uncounted_cut_turn(run)?;
         let Some(key) = uncounted else {
-            return Ok(false);
+            return Ok(None);
         };
         // An agent's record keeps the descriptor it launched, which may not
         // name the conversation; the pane that shows it does.
@@ -2722,25 +2722,26 @@ fn settle_cut_turn(
             .unwrap_or(chat);
         // Read outside the registry: a long conversation takes a while.
         let Some(saved) = transcript::turn(host, chat, &key)? else {
-            return Ok(false);
+            return Ok(None);
         };
         if saved.answered && turn != CutTurn::Stopped {
-            return locked().finish_cut_turn(run, &key, saved.did, now());
+            let ended = locked().finish_cut_turn(run, &key, saved.did, now())?;
+            return Ok(ended.then(|| chat.clone()));
         }
         if turn != CutTurn::MayGoOn {
             locked().count_cut_turn(run, &key, saved.did)?;
         }
-        Ok::<_, String>(false)
+        Ok::<_, String>(None)
     })();
     match settled {
         Ok(ended) => {
-            if ended {
+            if let Some(chat) = &ended {
                 if let Some(unfinished) = host.services().unfinished() {
-                    unfinished.completed(host, chat.id);
+                    unfinished.completed(host, chat);
                 }
                 announce(host, registry);
             }
-            ended
+            ended.is_some()
         }
         Err(error) => {
             tracing::warn!(%run, %error, "cannot read what a run did before it was cut off");
