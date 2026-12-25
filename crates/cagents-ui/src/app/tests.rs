@@ -2125,7 +2125,6 @@ impl KeyPress {
     pub(in crate::app) fn typing_event(self) -> keyboard::Event {
         let typed = match &self.modified_key {
             keyboard::Key::Character(character) => Some(character.clone()),
-            keyboard::Key::Named(keyboard::key::Named::Space) => Some(" ".into()),
             _ => None,
         };
         let mut event = self.event();
