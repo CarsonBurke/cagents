@@ -15927,6 +15927,8 @@ fn a_provider_draft_is_offered_unless_it_was_put_in_the_composer() {
             .iter()
             .any(|text| text == "Append provider's suggested draft")
     };
+    // Only a chat on show takes a suggestion up by itself.
+    chat_runtime_mut(&mut app, card).set_visible(true).unwrap();
     let suggest = |app: &mut Cagents, text: &str| {
         let runtime = app.chat_runtime_mut(target).unwrap();
         let mut snapshot = (*runtime.snapshot).clone();
