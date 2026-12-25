@@ -832,9 +832,9 @@ impl EditorDocument {
         &mut self,
         recovered: crate::editor::unsaved::Recovered,
     ) -> Vec<Option<LspTextEdit>> {
-        // Copies once kept the mark as text.
-        let text = self.as_edited(&recovered.text).to_owned();
-        let edits = self.carry_text_made_from(&text, recovered.base, true);
+        // The mark is the file's, which may have lost or gained it since.
+        let text = crate::editor::without_byte_order_mark(&recovered.text);
+        let edits = self.carry_text_made_from(text, recovered.base, true);
         self.unsaved_copy = crate::editor::unsaved::UnsavedCopy::recovered(recovered);
         self.settle_unsaved_copy();
         if self.dirty {

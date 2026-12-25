@@ -118,6 +118,7 @@ impl RepositoryRuntime {
             .keep(
                 &self.descriptor.worktree.join(&document.source),
                 document.edited_version(),
+                document.mark,
                 document.revision,
                 || document.content.text_snapshot(),
             )
