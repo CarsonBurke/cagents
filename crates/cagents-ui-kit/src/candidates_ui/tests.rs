@@ -2078,6 +2078,72 @@ fn feedback_nobody_heard_the_end_of_is_settled_by_the_timeline() {
     assert!(back.unsent_feedback().is_empty());
 }
 
+/// The answer to feedback can be lost though it arrived. The timeline says so
+/// before or after, and then nothing offers to send it again.
+#[test]
+fn feedback_that_arrived_is_not_offered_again_when_its_answer_is_lost() {
+    use crate::{
+        agent_execution::mailbox,
+        model::{AgentId, MessageId},
+    };
+    let message = MessageId::from_uuid(uuid::Uuid::from_u128(5));
+    let posted = |state| FeedbackDelivery::AuthorMailbox { message, state };
+    let agent = AgentId::new();
+    let started = FeedbackDelivery::Started {
+        agent,
+        session: None,
+    };
+    let unstarted = FeedbackDelivery::FailedToStart {
+        agent,
+        reason: "no agent".into(),
+    };
+    for (delivery, arrived) in [
+        (FeedbackDelivery::Sent { message }, true),
+        (started, true),
+        (posted(Some(mailbox::State::Pending)), true),
+        (posted(None), false),
+        (FeedbackDelivery::Pending, false),
+        (FeedbackDelivery::Failed("stopped".into()), false),
+        (unstarted, false),
+    ] {
+        for read_first in [true, false] {
+            let mut state = page_on(candidate(1, "First", 100), Vec::new());
+            write(&mut state, "Split this function");
+            let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
+            let mut event = receipt(&outgoing).event;
+            if let EventKind::Feedback { delivery: now, .. } = &mut event.kind {
+                *now = delivery.clone();
+            }
+            let read = Action::Page(page::Action::EarlierRead(Ok(TimelinePage {
+                events: vec![event],
+                earlier: None,
+                through_ms: None,
+            })));
+            let lost = Action::Page(page::Action::Sent(
+                outgoing.id,
+                Err("the connection was lost".into()),
+            ));
+            let answers = if read_first {
+                [read, lost]
+            } else {
+                [lost, read]
+            };
+            for answer in answers {
+                state.update(answer);
+            }
+            assert_eq!(
+                state.unsent_feedback().is_empty(),
+                arrived,
+                "{delivery:?}, read first: {read_first}"
+            );
+            assert_eq!(
+                state.page().unwrap().composer_text().trim(),
+                if arrived { "" } else { "Split this function" }
+            );
+        }
+    }
+}
+
 /// A failed send whose words were then cleared leaves nothing unsent once it
 /// is dismissed; words still there stay.
 #[test]

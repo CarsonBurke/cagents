@@ -200,6 +200,22 @@ fn sent_as(draft: &Draft, comment: &InlineComment) -> bool {
         && draft.text == comment.text
 }
 
+/// Whether the timeline says that feedback arrived, so that it needn't be sent
+/// again. Feedback still being delivered hasn't, unless nobody heard its end:
+/// then the daemon has it, and says itself what becomes of it.
+fn has_arrived(delivery: &FeedbackDelivery, unheard: bool) -> bool {
+    match delivery {
+        FeedbackDelivery::Sent { .. }
+        | FeedbackDelivery::Started { .. }
+        | FeedbackDelivery::AuthorMailbox { state: Some(_), .. } => true,
+        FeedbackDelivery::Pending => unheard,
+        // The author's mailbox no longer has a message without a state.
+        FeedbackDelivery::Failed(_)
+        | FeedbackDelivery::FailedToStart { .. }
+        | FeedbackDelivery::AuthorMailbox { state: None, .. } => false,
+    }
+}
+
 /// Feedback on its way, kept whole so a retry is the same request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outgoing {
@@ -1087,6 +1103,9 @@ impl Page {
                     }
                     Err(error) => {
                         self.failed = Some((outgoing, error));
+                        // The page may have read its delivery while the
+                        // answer was still to come.
+                        self.settle_arrived();
                         Vec::new()
                     }
                 }
@@ -1464,7 +1483,7 @@ impl Page {
             }
             self.events.insert(event.sequence, event);
         }
-        self.settle_unheard();
+        self.settle_arrived();
         match (&self.candidate, oids.is_empty()) {
             (Some(candidate), false) => vec![Effect::Describe {
                 project: candidate.project.clone(),
@@ -1661,14 +1680,17 @@ impl Page {
         }
     }
 
-    /// Settles feedback nobody heard the end of before the window went, once
-    /// the timeline shows that it arrived.
-    fn settle_unheard(&mut self) {
+    /// Settles feedback that failed here once the timeline shows that it
+    /// arrived: only its answer was lost, and sent again to someone else, or
+    /// in other words, it would arrive twice.
+    fn settle_arrived(&mut self) {
+        let events = &self.events;
         let arrived = self.failed.take_if(|(outgoing, error)| {
-            error.as_str() == UNHEARD
-                && self.events.values().any(
-                    |event| matches!(&event.kind, EventKind::Feedback { id, .. } if *id == outgoing.id),
-                )
+            let unheard = error.as_str() == UNHEARD;
+            events.values().any(|event| {
+                matches!(&event.kind, EventKind::Feedback { id, delivery, .. }
+                    if *id == outgoing.id && has_arrived(delivery, unheard))
+            })
         });
         if let Some((outgoing, _)) = arrived {
             self.clear_sent(&outgoing.feedback);
