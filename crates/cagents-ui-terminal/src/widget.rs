@@ -4487,10 +4487,8 @@ fn release_modifiers(
     option_types: bool,
 ) -> KeyModifiers {
     let modifiers = map_iced_modifiers(modifiers);
-    let types = matches!(
-        modified_key,
-        keyboard::Key::Character(_) | keyboard::Key::Named(keyboard::key::Named::Space)
-    );
+    // Space is a character to iced, too.
+    let types = matches!(modified_key, keyboard::Key::Character(_));
     if option_types && types {
         without_option(modifiers)
     } else {
