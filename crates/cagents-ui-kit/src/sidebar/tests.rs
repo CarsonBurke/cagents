@@ -7003,8 +7003,18 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     let (pulls, names) = shows(refused(clean("main", 1), true));
     assert_eq!(pulls, 0);
     assert!(names.contains("would bring them back"), "{names}");
-    assert!(names.contains("--force-if-includes"), "{names}");
-    assert!(names.contains("deletes 1 commit there too"), "{names}");
+    assert!(
+        names.contains(
+            "“git push --force-with-lease --force-if-includes origin main:main” deletes 1 commit there too"
+        ),
+        "{names}"
+    );
+    // The name is another's to choose, and the command is pasted.
+    let (_, names) = shows(refused(clean("a;id", 1), true));
+    assert!(
+        names.contains("“git push --force-with-lease=main:aaaaaaaaaaaa origin 'a;id:main'”"),
+        "{names}"
+    );
     // Without an upstream there is nothing to pull from, only words.
     let mut unpublished = clean("main", 0);
     unpublished.upstream = None;
@@ -7023,7 +7033,10 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     assert_eq!(pulls, 0);
     assert!(names.contains("1 commit from elsewhere"), "{names}");
     assert!(names.contains("cherry-pick it onto main"), "{names}");
-    assert!(!names.contains("--force-if-includes"), "{names}");
+    assert!(
+        names.contains("then run “git push --force-with-lease origin main:main”."),
+        "{names}"
+    );
     // Read again, the offer stays with the refusal, and only on its branch.
     let reread = |branch: &str| {
         let mut next = clean(branch, 0);

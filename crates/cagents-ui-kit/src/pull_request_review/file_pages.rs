@@ -498,7 +498,7 @@ mod tests {
         let (mut state, _) = state();
         drop(state.update(Action::Open(target(1))));
         let name = |i: usize| format!("src/file-{i:04}.rs");
-        let path = |i: usize| RepoPath::parse(&name(i)).unwrap();
+        let path = |i: usize| RepoPath::parse(name(i)).unwrap();
         let mut snapshot = loaded(
             (0..103)
                 .map(|i| entry(&name(i), ChangeKind::Modified))

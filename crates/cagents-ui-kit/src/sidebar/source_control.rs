@@ -125,6 +125,7 @@ impl SourceControlModel {
             head_oid: None,
             unborn: false,
             upstream: None,
+            upstream_oid: None,
             up_to_date: false,
             tracking: TrackingState::NoUpstream,
             remotes: Vec::new(),
@@ -242,6 +243,7 @@ impl SourceControlModel {
             head_oid,
             unborn,
             upstream: upstream_push_target(snapshot),
+            upstream_oid: upstream_oid(snapshot),
             up_to_date: matches!(
                 snapshot.status.tracking,
                 TrackingState::Compared { ahead: 0, .. }
