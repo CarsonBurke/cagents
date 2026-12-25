@@ -1274,6 +1274,11 @@ impl Workspace {
         bands.visible.contains(index) && !bands.arriving.contains(index)
     }
 
+    /// Whether a card is on screen, or about to be, and not only passed.
+    pub fn stays_visible(&self, id: CardId) -> bool {
+        self.visibility(id) == Some(VisibilityClass::Visible) && !self.is_passing(id)
+    }
+
     /// Only cards in the visible/overscan band, without scanning the strip.
     pub fn mounted_visibility(&self) -> impl Iterator<Item = (CardId, VisibilityClass)> + '_ {
         self.visibility.iter().map(|(&id, &class)| (id, class))
