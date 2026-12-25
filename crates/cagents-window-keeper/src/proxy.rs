@@ -13,7 +13,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    io,
+    io::{self, Write},
     os::{
         fd::{OwnedFd, RawFd},
         unix::net::UnixStream,
@@ -38,6 +38,10 @@ const NEWEST_COMPOSITOR: u32 = 6;
 pub(crate) const PACE: Duration = Duration::from_millis(16);
 /// Beyond this much unread by one side, the other isn't listened to.
 const FULL: usize = 16 << 20;
+/// How much of what a program says is heard before everybody else has their turn.
+const AT_ONCE: usize = 4096;
+/// A hidden program that has said more than this about its window does something wrong.
+const MOST_WAITING: usize = 1 << 18;
 
 /// An object at the compositor.
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +63,8 @@ pub(crate) struct Down {
     /// None: only the program knows of it so far.
     pub up: Option<u32>,
     dead: bool,
+    /// Bound from the registry: what is asked of it doesn't depend on what was asked before.
+    global: bool,
 }
 
 /// The window, whoever draws it now. Numbers are the compositor's.
@@ -80,7 +86,8 @@ pub(crate) struct Window {
     decoration: Option<u32>,
     /// The outputs it's on, by their global's name.
     outputs: BTreeSet<u32>,
-    buffer: Option<u32>,
+    /// The picture it shows, with its age: the number may be another object's by now.
+    buffer: Option<(u32, u64)>,
 }
 
 impl Window {
@@ -112,7 +119,9 @@ struct Sketch {
     xdg: u32,
     top: u32,
     configured: bool,
+    /// The configure its last picture answers, and the one its next one will.
     acknowledged: Option<u32>,
+    acknowledging: Option<u32>,
 }
 
 type Point = [u32; 3];
@@ -123,13 +132,15 @@ struct Held {
     born: u64,
     /// It's no window: it may exist at the compositor.
     settled: bool,
-    attached: Option<u32>,
-    buffer: u32,
-    points: [Option<Point>; 2],
-    committed: [Option<Point>; 2],
     commits: u32,
-    asked: Vec<u32>,
+    /// The newest picture, and the callbacks for it.
+    buffer: u32,
+    committed: [Option<Point>; 2],
     waiting: Vec<u32>,
+    /// What was said for the next one.
+    attached: Option<u32>,
+    points: [Option<Point>; 2],
+    asked: Vec<u32>,
 }
 
 pub(crate) struct Client {
@@ -140,21 +151,17 @@ pub(crate) struct Client {
     spare: Vec<u32>,
     fresh: u32,
     hidden: bool,
+    /// It says when it closes its window. If it only takes it away, it's falling apart.
+    says_when: bool,
     window: Option<Sketch>,
     queue: Vec<Message>,
+    /// What `queue` speaks of.
+    referenced: Referenced,
     held: HashMap<u32, Held>,
     /// Its surfaces by the xdg surface, sync surface, scale and decoration made for them.
     surfaces: HashMap<u32, u32>,
     timelines: HashMap<u32, OwnedFd>,
     keymaps: HashMap<u32, u64>,
-}
-
-/// How a window changed hands.
-#[derive(Clone, Copy, Debug)]
-pub struct Shown {
-    pub took: Duration,
-    /// Whether it's still the window that was there before.
-    pub same: bool,
 }
 
 pub struct Proxy {
@@ -184,6 +191,8 @@ pub struct Proxy {
     pings: HashMap<u32, u32>,
     holding: bool,
     kept: Vec<Message>,
+    /// Not everything that was said has been heard.
+    more: bool,
     start: Instant,
     paced: Instant,
 }
@@ -222,6 +231,7 @@ impl Proxy {
             pings: HashMap::new(),
             holding: false,
             kept: Vec::new(),
+            more: false,
             start: Instant::now(),
             paced: Instant::now(),
         };
@@ -239,6 +249,7 @@ impl Proxy {
             version: 1,
             up: Some(DISPLAY),
             dead: false,
+            global: true,
         };
         let hidden = self.owner.is_some() || self.window.is_some();
         self.clients.insert(
@@ -250,8 +261,10 @@ impl Proxy {
                 spare: Vec::new(),
                 fresh: FIRST_SERVER_ID,
                 hidden,
+                says_when: false,
                 window: None,
                 queue: Vec::new(),
+                referenced: Referenced::default(),
                 held: HashMap::new(),
                 surfaces: HashMap::new(),
                 timelines: HashMap::new(),
@@ -282,6 +295,43 @@ impl Proxy {
             .and_then(|window| client.held.get(&window.surface))
             .filter(|held| held.buffer != 0)
             .map_or(0, |held| held.commits)
+    }
+
+    /// A program says that it will say when it closes its window, or that it does so now.
+    /// Until then the window stays, whatever becomes of the program.
+    pub fn says_when(&mut self, id: u32, closing: bool) {
+        let Some(client) = self.clients.get_mut(&id) else {
+            return;
+        };
+        client.says_when = !closing;
+        if closing && self.owner == Some(id) {
+            self.drop_orphan();
+        }
+    }
+
+    /// The owner, if it has taken its window away without a word and is still there.
+    pub fn falls_apart(&self) -> Option<u32> {
+        let top = self.window.as_ref()?.top;
+        let orphan = self.ups.get(&top).is_some_and(|up| up.to.is_none());
+        self.owner.filter(|_| orphan)
+    }
+
+    /// The window the owner has taken away without a word goes after all.
+    fn drop_orphan(&mut self) {
+        let Some(window) = &self.window else { return };
+        if self
+            .ups
+            .get(&window.top)
+            .is_some_and(|top| top.to.is_some())
+        {
+            return;
+        }
+        let its = [window.surface, window.xdg, window.top];
+        let its = |up: &u32| its.contains(up) || self.about.get(up) == Some(&window.top);
+        let (go, stay) = std::mem::take(&mut self.left).into_iter().partition(its);
+        self.left = stay;
+        self.window = None;
+        self.tear_down(go);
     }
 
     /// From now on keys, presses and the like wait for the next owner.
@@ -327,6 +377,11 @@ impl Proxy {
             .is_some_and(|client| client.socket.backlog() > FULL)
     }
 
+    /// Whether there is more to hear that nothing announces any more.
+    pub fn has_more(&self) -> bool {
+        self.more
+    }
+
     /// Whether a hidden program waits to be asked for its next picture.
     pub fn paces(&self) -> bool {
         self.clients
@@ -351,6 +406,7 @@ impl Proxy {
             }
         }
         let mut gone = Vec::new();
+        self.more = false;
         for id in self.clients.keys().copied().collect::<Vec<_>>() {
             if let Err(error) = self.hear(id) {
                 log(format_args!("program {id}: {error}"));
@@ -382,7 +438,14 @@ impl Proxy {
     }
 
     fn hear(&mut self, id: u32) -> io::Result<()> {
-        while self.up.backlog() <= FULL {
+        for heard in 0.. {
+            if self.up.backlog() > FULL {
+                break;
+            }
+            if heard == AT_ONCE {
+                self.more = true;
+                break;
+            }
             let Some(client) = self.clients.get_mut(&id) else {
                 return Ok(());
             };
@@ -494,6 +557,7 @@ impl Proxy {
             return Ok(());
         };
         client.know(object, face, version);
+        client.objects.get_mut(&object).expect("just made").global = true;
         // The window is made from these two, and a later program may know a newer version.
         let asked = match face {
             I::WlCompositor | I::XdgWmBase => newest,
@@ -641,16 +705,25 @@ impl Proxy {
         let up = self.up_of(id, object);
         let words = message.words.clone();
         let word = |at: usize| words.get(at).copied().unwrap_or_default();
+        if self.keeps_window_from(id, face, up, message.opcode) {
+            let up = up.expect("it's of the window");
+            self.ups.get_mut(&up).expect("it stands").to = None;
+            self.left.push(up);
+            let client = self.clients.get_mut(&id).expect("it spoke");
+            client.end_object(object);
+            return Ok(());
+        }
         match (face, message.opcode) {
             (I::WlSurface, rq::wl_surface::attach) => {
                 let version = self.clients[&id].objects[&object].version;
-                if version < 5 && (word(1), word(2)) != (0, 0) {
+                let newer = up.is_some_and(|up| self.ups[&up].version >= 5);
+                if version < 5 && newer && (word(1), word(2)) != (0, 0) {
                     // The surface is newer than the program thinks and wants this said apart.
                     message.words[1..].fill(0);
                     let offset = Message::new(object, rq::wl_surface::offset);
                     self.pass(id, offset.word(word(1)).word(word(2)))?;
                 }
-                let buffer = self.up_of(id, word(0));
+                let buffer = self.up_of(id, word(0)).map(|up| (up, self.ups[&up].born));
                 if let Some(window) = self.window.as_mut().filter(|w| Some(w.surface) == up) {
                     window.buffer = buffer;
                 }
@@ -665,6 +738,8 @@ impl Proxy {
                     window.pending.drain(..=at);
                 }
             }
+            // It has thought better of it: a new window instead of the one it took away.
+            (I::XdgSurface, rq::xdg_surface::get_toplevel) => self.drop_orphan(),
             (I::XdgToplevel, rq::xdg_toplevel::destroy)
                 if self.window.as_ref().is_some_and(|w| Some(w.top) == up) =>
             {
@@ -713,6 +788,18 @@ impl Proxy {
         Ok(())
     }
 
+    /// Whether a program is about to take the window away without having said that it closes
+    /// it, as one does that falls apart. The next one gets it then.
+    fn keeps_window_from(&self, id: u32, face: I, up: Option<u32>, opcode: u16) -> bool {
+        let (Some(up), Some(window)) = (up, &self.window) else {
+            return false;
+        };
+        self.clients[&id].says_when
+            && face.describe().requests[usize::from(opcode)].ends
+            && ([window.surface, window.xdg, window.top].contains(&up)
+                || face == I::ZxdgToplevelDecorationV1 && self.about.get(&up) == Some(&window.top))
+    }
+
     // ---- from a hidden program ----
 
     fn hide(&mut self, id: u32, message: Message) -> io::Result<()> {
@@ -744,10 +831,14 @@ impl Proxy {
                 return Ok(());
             }
             (I::WlSurface, rq::wl_surface::commit) => return self.hidden_commit(id, message),
+            (I::WlSurface, rq::wl_surface::destroy)
+            | (I::XdgSurface, rq::xdg_surface::destroy)
+            | (I::XdgToplevel, rq::xdg_toplevel::destroy)
+                if window.is_some_and(|w| [w.surface, w.xdg, w.top].contains(&object)) =>
+            {
+                return Err(invalid("it took its window back"));
+            }
             (I::WlSurface, rq::wl_surface::destroy) => {
-                if window.is_some_and(|window| window.surface == object) {
-                    return Err(invalid("it took its window back"));
-                }
                 client.held.remove(&object);
             }
             (
@@ -807,6 +898,7 @@ impl Proxy {
                         top: word(0),
                         configured: false,
                         acknowledged: None,
+                        acknowledging: None,
                     });
                 }
             }
@@ -828,7 +920,7 @@ impl Proxy {
             (I::XdgSurface, rq::xdg_surface::ack_configure)
                 if window.is_some_and(|window| window.xdg == object) =>
             {
-                client.window.as_mut().expect("just seen").acknowledged = Some(word(0));
+                client.window.as_mut().expect("just seen").acknowledging = Some(word(0));
                 return Ok(());
             }
             (
@@ -886,7 +978,7 @@ impl Proxy {
             }
             _ => {}
         }
-        if self.waits(id, &message, &self.referenced(id))? {
+        if self.waits(id, &message, &self.clients[&id].referenced)? {
             self.defer(id, message)
         } else {
             self.speak(id, message)
@@ -900,15 +992,10 @@ impl Proxy {
             Some(held) if !held.settled => held.settled = true,
             _ => return Ok(()),
         }
-        let mut referenced = Referenced::default();
+        client.referenced = Referenced::default();
         for message in std::mem::take(&mut client.queue) {
-            if self.waits(id, &message, &referenced)? {
-                referenced.add(&self.clients[&id], &message);
-                self.clients
-                    .get_mut(&id)
-                    .expect("it spoke")
-                    .queue
-                    .push(message);
+            if self.waits(id, &message, &self.clients[&id].referenced)? {
+                self.clients.get_mut(&id).expect("it spoke").keep(message);
             } else {
                 self.speak(id, message)?;
             }
@@ -916,19 +1003,10 @@ impl Proxy {
         Ok(())
     }
 
-    fn referenced(&self, id: u32) -> Referenced {
-        let client = &self.clients[&id];
-        let mut referenced = Referenced::default();
-        for message in &client.queue {
-            referenced.add(client, message);
-        }
-        referenced
-    }
-
     /// Whether a hidden program's request has to wait until it has the window.
     fn waits(&self, id: u32, message: &Message, earlier: &Referenced) -> io::Result<bool> {
         let client = &self.clients[&id];
-        let face = client.objects[&message.object].face;
+        let Down { face, global, .. } = client.objects[&message.object];
         let shape = &face.describe().requests[usize::from(message.opcode)];
         let places = message
             .places(shape)
@@ -944,7 +1022,7 @@ impl Proxy {
             _ => {
                 self.up_of(id, message.object).is_none()
                     || earlier.arguments.contains(&message.object)
-                    || shape.ends && earlier.targets.contains(&message.object)
+                    || (shape.ends || !global) && earlier.targets.contains(&message.object)
                     || places.iter().any(|&(arg, at)| {
                         matches!(arg, Arg::Object(_))
                             && message.words[at] != 0
@@ -966,13 +1044,19 @@ impl Proxy {
                 client.know(message.words[at], face, down.version);
             }
         }
-        client.queue.push(message);
+        if client.queue.len() == MOST_WAITING {
+            return Err(invalid("it never stops talking about its window"));
+        }
+        client.keep(message);
         Ok(())
     }
 
     fn hidden_commit(&mut self, id: u32, message: Message) -> io::Result<()> {
         let object = message.object;
         let client = self.clients.get_mut(&id).expect("it spoke");
+        if let Some(window) = client.window.as_mut().filter(|w| w.surface == object) {
+            window.acknowledged = window.acknowledging.take().or(window.acknowledged);
+        }
         let held = client.held.entry(object).or_default();
         held.commits += 1;
         let asked = std::mem::take(&mut held.asked);
@@ -1045,6 +1129,8 @@ impl Proxy {
         say.push(Message::new(sketch.xdg, ev::xdg_surface::configure).word(serial));
         if first {
             self.tell_outputs(id, None);
+            // Its object may be older than the window.
+            self.tell_hidden_scale();
         }
         for message in say {
             self.say(id, message);
@@ -1124,77 +1210,72 @@ impl Proxy {
 
     // ---- the window changes hands ----
 
-    /// Gives the window to a hidden program. What it has drawn last is what's seen next.
-    pub fn show(&mut self, id: u32) -> io::Result<Shown> {
+    /// Gives the window to a hidden program. What it has drawn last is what's seen next. An
+    /// error means that nothing here can be relied on any more.
+    pub fn show(&mut self, id: u32) -> io::Result<Duration> {
         let begun = Instant::now();
+        let client = self.clients.get_mut(&id);
+        let Some(sketch) = client.and_then(|client| client.window.take()) else {
+            return Err(invalid("a program without a window can't have this one"));
+        };
         if let Some(owner) = self.owner {
             self.leave(owner);
         }
+        let Some(window) = &mut self.window else {
+            return Err(invalid("there is no window to hand on"));
+        };
         self.owner = Some(id);
-        let client = self
-            .clients
-            .get_mut(&id)
-            .ok_or_else(|| invalid("nobody to show"))?;
+        let client = self.clients.get_mut(&id).expect("it has a window");
         client.hidden = false;
-        let sketch = client.window.take();
+        client.referenced = Referenced::default();
         let queue = std::mem::take(&mut client.queue);
         let mut held: Vec<(u32, Held)> = client.held.drain().collect();
         client.surfaces.clear();
         client.timelines.clear();
 
         // First everything the last owner had goes, except what is taken over.
-        let same = sketch.is_some() && self.window.is_some();
-        let mut stay = HashSet::new();
-        let mut before = None;
-        if let Some(window) = &mut self.window
-            && same
-        {
-            before = window.buffer.take();
-            stay.extend([window.surface, window.xdg, window.top, window.base]);
-            stay.extend(before);
-            // A window with a picture can't get a decoration, only keep its own.
-            let decorations = self.about.iter().filter(|(_, of)| **of == window.top);
-            stay.extend(decorations.map(|(up, _)| *up));
-        }
-        let left = std::mem::take(&mut self.left);
-        for up in &left {
+        let mut stay = HashSet::from([window.surface, window.xdg, window.top, window.base]);
+        let is = |(up, born): &(u32, u64)| self.ups.get(up).is_some_and(|up| up.born == *born);
+        let before = window.buffer.take().filter(is).map(|(up, _)| up);
+        stay.extend(before);
+        // A window with a picture can't get a decoration, only keep its own.
+        let decorations = self.about.iter().filter(|(_, of)| **of == window.top);
+        stay.extend(decorations.map(|(up, _)| *up));
+        for up in &self.left {
             let selected = self.devices.get(up).and_then(|device| device.selection);
             if self.devices.contains_key(up) || self.sources.serves(*up) {
                 stay.insert(*up);
             }
             stay.extend(selected);
         }
+        let plain = [
+            Message::new(window.surface, rq::wl_surface::set_opaque_region).word(0),
+            Message::new(window.surface, rq::wl_surface::set_input_region).word(0),
+            Message::new(window.surface, rq::wl_surface::set_buffer_transform).word(0),
+            Message::new(window.surface, rq::wl_surface::set_buffer_scale).word(1),
+            Message::new(window.top, rq::xdg_toplevel::set_max_size).words(&[0, 0]),
+            Message::new(window.top, rq::xdg_toplevel::set_min_size).words(&[0, 0]),
+        ];
+        let mut pending = window.pending.iter();
+        let known = pending.position(|serial| Some(*serial) == sketch.acknowledged);
+        let acknowledge = known
+            .and_then(|at| window.pending.drain(..=at).next_back())
+            .map(|serial| Message::new(window.xdg, rq::xdg_surface::ack_configure).word(serial));
+        let left = std::mem::take(&mut self.left);
         let (stay, go): (Vec<u32>, Vec<u32>) = left.into_iter().partition(|up| stay.contains(up));
-        if !same {
-            self.window = None;
-        }
-        self.tear_down(go);
         self.left = stay;
-
-        if let Some(window) = self.window.as_mut() {
-            let plain = [
-                Message::new(window.surface, rq::wl_surface::set_opaque_region).word(0),
-                Message::new(window.surface, rq::wl_surface::set_input_region).word(0),
-                Message::new(window.surface, rq::wl_surface::set_buffer_transform).word(0),
-                Message::new(window.surface, rq::wl_surface::set_buffer_scale).word(1),
-                Message::new(window.top, rq::xdg_toplevel::set_max_size).words(&[0, 0]),
-                Message::new(window.top, rq::xdg_toplevel::set_min_size).words(&[0, 0]),
-            ];
-            plain.into_iter().for_each(|message| self.up.send(message));
-            let known = sketch.and_then(|sketch| sketch.acknowledged);
-            if let Some(at) = window.pending.iter().position(|s| Some(*s) == known) {
-                let serial = window.pending.drain(..=at).next_back().expect("found it");
-                self.up
-                    .send(Message::new(window.xdg, rq::xdg_surface::ack_configure).word(serial));
-            }
+        self.tear_down(go);
+        for message in plain.into_iter().chain(acknowledge) {
+            self.up.send(message);
         }
 
         // Then the new one's requests, in their order.
         let mut taken = Vec::new();
         for message in queue {
             match self.take_over(id, &message, sketch) {
-                Some(up) => taken.push((up, message.words[0])),
-                None => self.speak(id, message)?,
+                Taken::Over(up) => taken.push((up, message.words[0])),
+                Taken::ForNothing => {}
+                Taken::No => self.speak(id, message)?,
             }
         }
         for (up, object) in taken {
@@ -1205,14 +1286,24 @@ impl Proxy {
             self.introduce(up, known)?;
         }
         let mut rest = std::mem::take(&mut self.left);
-        rest.retain(|up| Some(*up) != before && !self.stays(*up));
+        rest.retain(|up| {
+            // What another program has copied is the new one's to paste since it was told.
+            let free = self.ups.get(up).is_some_and(|object| object.to.is_none());
+            free && Some(*up) != before && !self.stays(*up)
+        });
         self.tear_down(rest);
 
         // Then its pictures; the window's last, which shows them all at once.
-        let is_window = |surface: u32| sketch.is_some_and(|sketch| sketch.surface == surface);
-        held.sort_by_key(|(surface, held)| (is_window(*surface), std::cmp::Reverse(held.born)));
+        held.sort_by_key(|(surface, held)| {
+            let last = *surface == sketch.surface;
+            (last, std::cmp::Reverse(held.born))
+        });
         for (surface, held) in held {
             self.draw(id, surface, held)?;
+        }
+        if let Some(serial) = sketch.acknowledging {
+            let acknowledge = Message::new(sketch.xdg, rq::xdg_surface::ack_configure);
+            self.speak(id, acknowledge.word(serial))?;
         }
         if self.stands() {
             self.tear_down(before.into_iter().collect());
@@ -1220,10 +1311,7 @@ impl Proxy {
             self.left.extend(before);
         }
         self.let_through()?;
-        Ok(Shown {
-            took: begun.elapsed(),
-            same,
-        })
+        Ok(begun.elapsed())
     }
 
     /// What outlives an owner without being anybody's: the base the window came from and a
@@ -1233,44 +1321,56 @@ impl Proxy {
     }
 
     /// Makes the object a request of the new owner creates stand for what is already there.
-    fn take_over(&mut self, id: u32, message: &Message, sketch: Option<Sketch>) -> Option<u32> {
-        let down = self.clients.get(&id)?.objects[&message.object];
-        let new = message.words.first().copied()?;
-        let second = message.words.get(1).copied().unwrap_or_default();
-        let window = self.window.as_ref().zip(sketch);
+    fn take_over(&mut self, id: u32, message: &Message, sketch: Sketch) -> Taken {
+        let down = self.clients[&id].objects[&message.object];
+        let word = |at: usize| message.words.get(at).copied().unwrap_or_default();
+        let (new, second) = (word(0), word(1));
+        let Some(window) = &self.window else {
+            return Taken::No;
+        };
         let up = if let Some((face, seat)) =
             made_device(down.face, message.opcode, message.object, second)
         {
-            let name = self.seat_name(id, seat)?;
+            let name = self.seat_name(id, seat);
             let left = self.left.iter().copied().filter(|up| {
                 let object = &self.ups[up];
                 object.face == face
                     && object.version == down.version
-                    && self.devices.get(up).is_some_and(|d| d.seat == name)
+                    && self.devices.get(up).is_some_and(|d| Some(d.seat) == name)
             });
-            left.min_by_key(|up| self.ups[up].born)?
+            left.min_by_key(|up| self.ups[up].born)
         } else {
-            let (window, sketch) = window?;
             match (down.face, message.opcode) {
                 (I::WlCompositor, rq::wl_compositor::create_surface) if new == sketch.surface => {
-                    window.surface
+                    Some(window.surface)
                 }
-                (I::XdgWmBase, rq::xdg_wm_base::get_xdg_surface) if new == sketch.xdg => window.xdg,
-                (I::XdgSurface, rq::xdg_surface::get_toplevel) if new == sketch.top => window.top,
+                (I::XdgWmBase, rq::xdg_wm_base::get_xdg_surface) if new == sketch.xdg => {
+                    Some(window.xdg)
+                }
+                (I::XdgSurface, rq::xdg_surface::get_toplevel) if new == sketch.top => {
+                    Some(window.top)
+                }
                 (
                     I::ZxdgDecorationManagerV1,
                     rq::zxdg_decoration_manager_v1::get_toplevel_decoration,
-                ) if second == sketch.top => self
-                    .left
-                    .iter()
-                    .copied()
-                    .find(|up| self.about.get(up) == Some(&window.top))?,
-                _ => return None,
+                ) if second == sketch.top => {
+                    let mut left = self.left.iter().copied();
+                    let its = left.find(|up| self.about.get(up) == Some(&window.top));
+                    if its.is_none() {
+                        // The one before had none, and it's too late to ask for one.
+                        return Taken::ForNothing;
+                    }
+                    its
+                }
+                _ => None,
             }
+        };
+        let Some(up) = up else {
+            return Taken::No;
         };
         self.link(id, new, up);
         self.renew(up);
-        Some(up)
+        Taken::Over(up)
     }
 
     fn link(&mut self, id: u32, object: u32, up: u32) {
@@ -1283,41 +1383,51 @@ impl Proxy {
     /// Shows the newest picture of a surface that was hidden.
     fn draw(&mut self, id: u32, surface: u32, held: Held) -> io::Result<()> {
         let empty = held.buffer == 0;
-        let callbacks = [held.waiting, held.asked].concat();
-        if empty && callbacks.is_empty() && (held.settled || held.commits == 0) {
-            return Ok(());
+        if !empty || !held.waiting.is_empty() || !held.settled && held.commits > 0 {
+            let buffer = (!empty).then_some(held.buffer);
+            self.draw_with(id, surface, held.committed, buffer, held.waiting)?;
+            self.speak(id, Message::new(surface, rq::wl_surface::commit))?;
         }
-        if !empty {
-            if let [Some(acquire), Some(release)] = held.committed
-                && let Some(sync) = self.sync_surface(id, surface)
-            {
-                let set = [
-                    (
-                        rq::wp_linux_drm_syncobj_surface_v1::set_acquire_point,
-                        acquire,
-                    ),
-                    (
-                        rq::wp_linux_drm_syncobj_surface_v1::set_release_point,
-                        release,
-                    ),
-                ];
-                for (request, point) in set {
+        // The rest of the next one is still to come.
+        self.draw_with(id, surface, held.points, held.attached, held.asked)
+    }
+
+    fn draw_with(
+        &mut self,
+        id: u32,
+        surface: u32,
+        points: [Option<Point>; 2],
+        buffer: Option<u32>,
+        callbacks: Vec<u32>,
+    ) -> io::Result<()> {
+        if let Some(sync) = self.sync_surface(id, surface) {
+            let set = [
+                rq::wp_linux_drm_syncobj_surface_v1::set_acquire_point,
+                rq::wp_linux_drm_syncobj_surface_v1::set_release_point,
+            ];
+            for (request, point) in set.into_iter().zip(points) {
+                if let Some(point) = point {
                     self.speak(id, Message::new(sync, request).words(&point))?;
                 }
             }
-            let all = i32::MAX as u32;
+        }
+        if let Some(buffer) = buffer {
             let attach = Message::new(surface, rq::wl_surface::attach);
-            self.speak(id, attach.words(&[held.buffer, 0, 0]))?;
-            let damage = Message::new(surface, rq::wl_surface::damage_buffer);
-            self.speak(id, damage.words(&[0, 0, all, all]))?;
+            self.speak(id, attach.words(&[buffer, 0, 0]))?;
+            let up = self.up_of(id, surface).and_then(|up| self.ups.get(&up));
+            let damage = if up.is_some_and(|up| up.version >= 4) {
+                rq::wl_surface::damage_buffer
+            } else {
+                rq::wl_surface::damage
+            };
+            let all = i32::MAX as u32;
+            self.speak(id, Message::new(surface, damage).words(&[0, 0, all, all]))?;
         }
         for callback in callbacks {
-            self.speak(
-                id,
-                Message::new(surface, rq::wl_surface::frame).word(callback),
-            )?;
+            let frame = Message::new(surface, rq::wl_surface::frame);
+            self.speak(id, frame.word(callback))?;
         }
-        self.speak(id, Message::new(surface, rq::wl_surface::commit))
+        Ok(())
     }
 
     fn sync_surface(&self, id: u32, surface: u32) -> Option<u32> {
@@ -1438,7 +1548,12 @@ impl Proxy {
             _ if (self.holding || self.owner.is_none() && self.window.is_some())
                 && self.is_input(&up, &message) =>
             {
-                if self.owner.is_some() || up.face != I::WlPointer {
+                // Where the pointer went after what is kept of it matters too.
+                let kept = |message: &Message| {
+                    let face = self.ups.get(&message.object).map(|up| up.face);
+                    face == Some(I::WlPointer)
+                };
+                if self.owner.is_some() || up.face != I::WlPointer || self.kept.iter().any(kept) {
                     self.kept.push(message);
                 } else {
                     // Without a program behind the window a press can only be a mistake.
@@ -1460,7 +1575,7 @@ impl Proxy {
             | I::WlDataOffer
             | I::ZwpPrimarySelectionDeviceV1
             | I::ZwpPrimarySelectionOfferV1 => true,
-            I::XdgToplevel => message.opcode == ev::xdg_toplevel::close && self.holding,
+            I::XdgToplevel => message.opcode == ev::xdg_toplevel::close,
             _ => false,
         }
     }
@@ -1698,7 +1813,14 @@ impl Client {
             version,
             up: None,
             dead: false,
+            global: false,
         });
+    }
+
+    /// Something said about the window waits until the program has it.
+    fn keep(&mut self, message: Message) {
+        self.referenced.add(&self.objects, &message);
+        self.queue.push(message);
     }
 
     /// An object only the program knows of has said its last.
@@ -1740,6 +1862,14 @@ impl Client {
     }
 }
 
+/// What became of a new owner's request for something that may be there already.
+enum Taken {
+    Over(u32),
+    /// The program goes without.
+    ForNothing,
+    No,
+}
+
 /// Objects that requests still waiting speak of.
 #[derive(Default)]
 struct Referenced {
@@ -1748,9 +1878,9 @@ struct Referenced {
 }
 
 impl Referenced {
-    fn add(&mut self, client: &Client, message: &Message) {
+    fn add(&mut self, objects: &HashMap<u32, Down>, message: &Message) {
         self.targets.insert(message.object);
-        let face = client.objects[&message.object].face;
+        let face = objects[&message.object].face;
         let shape = &face.describe().requests[usize::from(message.opcode)];
         for (arg, at) in message.places(shape).unwrap_or_default() {
             if matches!(arg, Arg::Object(_)) {
@@ -1774,5 +1904,6 @@ fn global(registry: u32, name: u32, face: I, version: u32) -> Message {
 }
 
 pub(crate) fn log(what: std::fmt::Arguments<'_>) {
-    eprintln!("cagents window keeper: {what}");
+    // Whoever read this may be gone, which is no reason to lose the window.
+    let _ = writeln!(io::stderr(), "cagents window keeper: {what}");
 }

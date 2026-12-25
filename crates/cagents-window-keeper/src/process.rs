@@ -157,6 +157,9 @@ pub(crate) struct Signals(OwnedFd);
 
 impl Signals {
     pub fn new() -> io::Result<Self> {
+        // Where the end of a child is ignored, which a program inherits, nobody learns of it.
+        // SAFETY: no handler, only what happens anyway.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
         hear_signals(true)?;
         let set = ending_signals();
         // SAFETY: makes a new descriptor nobody else has.

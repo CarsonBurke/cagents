@@ -110,6 +110,11 @@ impl Device {
                 self.pressed.clear();
                 return self.focus.take().is_some();
             }
+            // It was over a popup of the last owner, and is nowhere until it enters again.
+            (
+                I::WlPointer,
+                ev::wl_pointer::motion | ev::wl_pointer::warp | ev::wl_pointer::button,
+            ) if self.focus.is_none() => return false,
             (I::WlPointer, ev::wl_pointer::motion) => {
                 if let Some(focus) = &mut self.focus {
                     focus.at = [word(1), word(2)];

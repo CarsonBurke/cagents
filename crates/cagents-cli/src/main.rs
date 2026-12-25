@@ -40,9 +40,14 @@ fn main() -> std::process::ExitCode {
 /// outlives it. Where that can't be, the program goes on by itself.
 #[cfg(target_os = "linux")]
 fn keep_window() -> std::process::ExitCode {
+    // Nobody may be there to read it, and the window opens all the same.
+    let say = |what: std::fmt::Arguments<'_>| {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{what}");
+    };
     let mut arguments = std::env::args_os().skip(2);
     let Some(program) = arguments.next() else {
-        eprintln!("keep-window is for cagents-ui to use");
+        say(format_args!("keep-window is for cagents-ui to use"));
         return std::process::ExitCode::from(2);
     };
     let arguments: Vec<_> = arguments.collect();
@@ -51,9 +56,9 @@ fn keep_window() -> std::process::ExitCode {
     match unsafe { cagents_window_keeper::run(program.clone(), arguments.clone(), once) } {
         Ok(status) => std::process::ExitCode::from(status as u8),
         Err(error) => {
-            eprintln!("cagents window keeper: {error}");
+            say(format_args!("cagents window keeper: {error}"));
             let error = cagents_window_keeper::step_aside(program, arguments);
-            eprintln!("cagents window keeper: {error}");
+            say(format_args!("cagents window keeper: {error}"));
             std::process::ExitCode::FAILURE
         }
     }

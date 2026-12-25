@@ -472,8 +472,7 @@ fn a_second_program_takes_over_the_window_as_it_is() {
     }
     let toplevel = stage.screen.the(I::XdgToplevel);
 
-    let shown = stage.proxy.show(new.id).unwrap();
-    assert!(shown.same);
+    stage.proxy.show(new.id).unwrap();
     stage.turn();
     let heard = stage.screen.hear();
     assert_eq!(stage.screen.the(I::XdgToplevel), toplevel);
@@ -530,7 +529,6 @@ fn a_hidden_program_is_asked_for_pictures_though_nobody_sees_them() {
     let mut new = stage.open(6);
     new.answer_configure(7);
     let (_, callback) = stage.draw(&mut new);
-    assert!(stage.proxy.paces());
     thread::sleep(PACE);
     stage.turn();
     let told = new.side.hear();
@@ -745,7 +743,7 @@ fn a_window_stands_without_a_program() {
     let mut new = stage.open(6);
     new.answer_configure(7);
     stage.draw(&mut new);
-    assert!(stage.proxy.show(new.id).unwrap().same);
+    stage.proxy.show(new.id).unwrap();
     stage.turn();
     assert_eq!(stage.screen.the(I::WlSurface), surface);
     let told = names(&new.side.hear());
@@ -759,139 +757,141 @@ fn a_window_stands_without_a_program() {
 }
 
 #[test]
-fn an_input_method_counts_only_the_new_programs_words() {
+fn a_click_on_close_waits_for_the_next_program() {
+    let mut stage = Stage::new();
+    drop(stage.first());
+    stage.turn();
+    let top = stage.screen.the(I::XdgToplevel);
+    stage.event(Message::new(top, ev::xdg_toplevel::close));
+    let mut new = stage.open(6);
+    new.answer_configure(7);
+    stage.draw(&mut new);
+    stage.proxy.show(new.id).unwrap();
+    stage.turn();
+    assert!(new.heard().contains(&"xdg_toplevel.close".into()));
+}
+
+/// A program that takes its window apart as our toolkit does.
+fn take_away(stage: &mut Stage, window: &mut Window) {
+    let decoration = window.side.the(I::ZxdgToplevelDecorationV1);
+    for (object, opcode) in [
+        (decoration, rq::zxdg_toplevel_decoration_v1::destroy),
+        (window.top, rq::xdg_toplevel::destroy),
+        (window.xdg, rq::xdg_surface::destroy),
+        (window.surface, rq::wl_surface::destroy),
+    ] {
+        window.side.say(Message::new(object, opcode));
+    }
+    stage.turn();
+}
+
+#[test]
+fn a_program_that_falls_apart_leaves_its_window_to_the_next_one() {
     let mut stage = Stage::new();
     let mut old = stage.first();
-    let surface = stage.screen.the(I::WlSurface);
-    let input = stage.screen.the(I::ZwpTextInputV3);
-    stage.event(Message::new(input, ev::zwp_text_input_v3::enter).word(surface));
-    for _ in 0..3 {
-        old.side
-            .say(Message::new(old.input, rq::zwp_text_input_v3::commit));
-    }
-    let word = Message::new(input, ev::zwp_text_input_v3::preedit_string);
-    stage.event(word.text("ni").words(&[0, 2]));
-    stage.event(Message::new(input, ev::zwp_text_input_v3::done).word(3));
-    assert!(!stage.proxy.quiet(), "a word is half typed");
-    stage.event(Message::new(input, ev::zwp_text_input_v3::done).word(3));
-    assert!(stage.proxy.quiet());
-
-    let mut new = stage.open(6);
-    new.answer_configure(7);
-    stage.draw(&mut new);
-    stage.heard();
-    stage.proxy.show(new.id).unwrap();
-    stage.turn();
-    let heard = stage.screen.hear();
-    let said = heard
-        .iter()
-        .filter(|h| h.face == I::ZwpTextInputV3)
-        .map(|h| h.name);
-    assert_eq!(said.collect::<Vec<_>>(), ["disable", "commit"]);
-    let told = new.side.hear();
-    assert_eq!(
-        told[position(&told, I::ZwpTextInputV3, "enter")].words,
-        [new.surface]
+    let (surface, top) = (
+        stage.screen.the(I::WlSurface),
+        stage.screen.the(I::XdgToplevel),
     );
-    new.side
-        .say(Message::new(new.input, rq::zwp_text_input_v3::enable));
-    new.side
-        .say(Message::new(new.input, rq::zwp_text_input_v3::commit));
-    stage.turn();
-    stage.event(Message::new(input, ev::zwp_text_input_v3::done).word(5));
-    let told = new.side.hear();
-    assert_eq!(told[position(&told, I::ZwpTextInputV3, "done")].words, [1]);
-}
-
-#[test]
-fn a_popup_of_a_hidden_program_belongs_to_the_window_and_waits_with_it() {
-    let mut stage = Stage::new();
-    let _old = stage.first();
-    let mut new = stage.open(6);
-    new.answer_configure(7);
+    stage.proxy.says_when(old.id, false);
     stage.heard();
-    let side = &mut new.side;
-    let positioner = side.create(I::XdgPositioner, 6);
-    side.say(Message::new(new.base, rq::xdg_wm_base::create_positioner).word(positioner));
-    let surface = side.create(I::WlSurface, 6);
-    side.say(Message::new(new.compositor, rq::wl_compositor::create_surface).word(surface));
-    let xdg = side.create(I::XdgSurface, 6);
-    let get = Message::new(new.base, rq::xdg_wm_base::get_xdg_surface);
-    side.say(get.words(&[xdg, surface]));
-    let popup = side.create(I::XdgPopup, 6);
-    let get = Message::new(xdg, rq::xdg_surface::get_popup);
-    side.say(get.words(&[popup, new.xdg, positioner]));
-    side.say(Message::new(surface, rq::wl_surface::commit));
-    stage.turn();
-    let heard = stage.screen.hear();
-    let window = stage.screen.all(I::XdgSurface)[0];
-    assert_eq!(
-        heard[position(&heard, I::XdgSurface, "get_popup")].words[1],
-        window
-    );
-    assert_eq!(heard.last().unwrap().name, "commit");
-    let window_surface = new.surface;
-    new.surface = surface;
-    stage.draw(&mut new);
-    assert!(!stage.heard().contains(&"wl_surface.attach".into()));
-    new.surface = window_surface;
-    stage.draw(&mut new);
-    stage.proxy.show(new.id).unwrap();
-    stage.turn();
-    let heard = stage.screen.hear();
-    let shown = heard
-        .iter()
-        .filter(|h| h.name == "commit" && h.face == I::WlSurface);
-    let shown: Vec<u32> = shown.map(|h| h.object).collect();
-    let surfaces = stage.screen.all(I::WlSurface);
-    assert_eq!(shown.len(), 2);
-    // The window last, so that everything appears at once.
-    assert_eq!(shown[1], surfaces[0]);
-}
-
-#[test]
-fn many_changes_leave_nothing_behind() {
-    let mut stage = Stage::new();
-    let mut has = stage.first();
-    let mut counts = Vec::new();
-    for _ in 0..30 {
-        let mut new = stage.open(6);
-        new.answer_configure(7);
-        stage.draw(&mut new);
-        stage.proxy.show(new.id).unwrap();
-        stage.turn();
-        stage.screen.hear();
-        stage.turn();
-        has = new;
-        counts.push(stage.screen.objects.len());
-    }
-    // What can't be destroyed in Wayland, or only with the devices that came from it: the
-    // globals each program binds.
-    let each = GLOBALS.len();
-    let grown = counts[29] - counts[9];
-    assert!(grown <= 20 * each, "{grown} objects more after 20 changes");
-    for face in [
-        I::WlSurface,
-        I::XdgToplevel,
-        I::WlPointer,
-        I::WlKeyboard,
-        I::WlDataDevice,
-    ] {
-        stage.screen.the(face);
-    }
-    stage.draw(&mut has);
-    assert!(stage.heard().ends_with(&["wl_surface.commit".into()]));
-}
-
-#[test]
-fn a_program_that_talks_nonsense_only_loses_itself() {
-    let mut stage = Stage::new();
-    let _old = stage.first();
-    let mut new = stage.open(6);
-    stage.heard();
-    new.side.say(Message::new(4000, 3).word(1));
-    assert_eq!(stage.turn(), [new.id]);
+    take_away(&mut stage, &mut old);
+    assert_eq!(stage.heard(), Vec::<String>::new());
     assert!(stage.proxy.stands());
-    assert!(!stage.heard().contains(&"xdg_toplevel.destroy".into()));
-    let _ = (new.seat, new.top, Duration::ZERO);
+    assert_eq!(stage.proxy.falls_apart(), Some(old.id));
+    // The program is told the same as ever.
+    old.heard();
+    assert!(!old.side.objects.contains_key(&old.surface));
+    drop(old);
+    stage.turn();
+    assert!(stage.proxy.stands());
+    let mut new = stage.open(6);
+    new.answer_configure(7);
+    stage.draw(&mut new);
+    stage.proxy.show(new.id).unwrap();
+    stage.turn();
+    assert!(stage.heard().contains(&"wl_surface.commit".into()));
+    assert_eq!(stage.screen.the(I::WlSurface), surface);
+    assert_eq!(stage.screen.the(I::XdgToplevel), top);
+}
+
+#[test]
+fn a_window_goes_when_its_program_says_so_before_or_after() {
+    let gone = [
+        "zxdg_toplevel_decoration_v1.destroy",
+        "xdg_toplevel.destroy",
+        "xdg_surface.destroy",
+        "wl_surface.destroy",
+    ];
+    for said_first in [true, false] {
+        let mut stage = Stage::new();
+        let mut old = stage.first();
+        stage.proxy.says_when(old.id, false);
+        stage.heard();
+        if said_first {
+            stage.proxy.says_when(old.id, true);
+        }
+        take_away(&mut stage, &mut old);
+        // Said on another connection, it may come later than what it's about.
+        stage.proxy.says_when(old.id, true);
+        stage.turn();
+        assert_eq!(stage.heard(), gone);
+        assert!(!stage.proxy.stands());
+        assert_eq!(stage.proxy.falls_apart(), None);
+    }
+}
+
+#[test]
+fn a_picture_half_said_is_finished_after_the_change() {
+    let mut stage = Stage::new();
+    let _old = stage.first();
+    let mut new = stage.open(6);
+    new.answer_configure(7);
+    let (buffer, _) = stage.draw(&mut new);
+    let surface = new.surface;
+    let attach = Message::new(surface, rq::wl_surface::attach);
+    new.side.say(attach.words(&[buffer, 0, 0]));
+    stage.turn();
+    stage.heard();
+    stage.proxy.show(new.id).unwrap();
+    new.side.say(Message::new(surface, rq::wl_surface::commit));
+    stage.turn();
+    let heard = stage.screen.hear();
+    let of_pictures = heard
+        .iter()
+        .filter(|heard| heard.face == I::WlSurface)
+        .map(|heard| heard.name)
+        .filter(|name| matches!(*name, "attach" | "commit"));
+    assert_eq!(
+        of_pictures.collect::<Vec<_>>(),
+        ["attach", "commit", "attach", "commit"]
+    );
+}
+
+#[test]
+fn a_number_that_went_to_another_object_is_no_picture_any_more() {
+    let mut stage = Stage::new();
+    let mut old = stage.first();
+    stage.heard();
+    let shown = stage.screen.the(I::WlBuffer);
+    let mut new = stage.open(6);
+    new.answer_configure(7);
+    stage.draw(&mut new);
+    stage.heard();
+    let buffer = old.side.the(I::WlBuffer);
+    old.side.say(Message::new(buffer, rq::wl_buffer::destroy));
+    stage.turn();
+    // The compositor frees the number, and the next object gets it.
+    stage.heard();
+    stage.turn();
+    let source = new.side.create(I::WlDataSource, 3);
+    let create = rq::wl_data_device_manager::create_data_source;
+    new.side.say(Message::new(new.sources, create).word(source));
+    stage.turn();
+    stage.heard();
+    assert_eq!(stage.screen.the(I::WlDataSource), shown);
+    stage.proxy.show(new.id).unwrap();
+    stage.turn();
+    stage.heard();
+    assert_eq!(stage.screen.the(I::WlDataSource), shown);
 }

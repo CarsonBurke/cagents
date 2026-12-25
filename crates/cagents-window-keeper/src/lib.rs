@@ -56,6 +56,8 @@ pub const NO_KEEPER: &str = "CAGENTS_NO_KEEPER";
 const TO_END: Duration = Duration::from_secs(2);
 /// One that is told to by a signal may first ask someone something.
 const TO_END_ASKED: Duration = Duration::from_secs(20);
+/// How many words of a program are heard before everybody else has their turn.
+const WORDS_AT_ONCE: usize = 256;
 /// How long a compositor that went away is looked for.
 const TO_RECONNECT: Duration = Duration::from_secs(5);
 
@@ -82,6 +84,7 @@ pub unsafe fn run(program: OsString, arguments: Vec<OsString>, once: &[&str]) ->
         left: Vec::new(),
         started: 0,
         asked_to_end: false,
+        more: false,
     };
     let todo = keeper.course.begin(start);
     let mut end = keeper.carry_out(todo);
@@ -155,6 +158,8 @@ struct Keeper {
     left: Vec<OwnedFd>,
     started: Id,
     asked_to_end: bool,
+    /// Not every word that was said has been heard.
+    more: bool,
 }
 
 /// The compositor's side as the decisions see it.
@@ -178,6 +183,7 @@ impl Sight for Seen<'_> {
 impl Keeper {
     fn turn(&mut self) -> Option<End> {
         self.wait();
+        self.more = false;
         while let Some(signal) = self.signals.next() {
             if signal != libc::SIGINT {
                 self.asked_to_end = true;
@@ -185,7 +191,7 @@ impl Keeper {
                 for running in self.programs.values_mut() {
                     // A session that ends signals everyone itself, and a second signal means
                     // that saving takes too long. A word can't be mistaken for one.
-                    if running.speaks {
+                    if running.speaks && !running.program.words.ended() {
                         let leave = json!({ "leave": true });
                         running.program.words.say(&leave, Vec::new());
                     } else {
@@ -195,6 +201,9 @@ impl Keeper {
                 }
             }
         }
+        if self.asked_to_end && self.programs.is_empty() {
+            return Some(End::Status(0));
+        }
         // First the display: how it stands decides what a program's end means.
         let left = match self.proxy.turn() {
             Ok(left) => left,
@@ -203,40 +212,41 @@ impl Keeper {
                 return self.reconnect();
             }
         };
+        let now = Instant::now();
+        // A window nobody draws any more is there to be seen; one that is gone may still have
+        // something to write.
+        let to_end = if self.proxy.stands() {
+            TO_END
+        } else {
+            TO_END_ASKED
+        };
+        let falls_apart = self.proxy.falls_apart();
         for running in self.programs.values_mut() {
             if running.client.is_some_and(|client| left.contains(&client)) {
                 running.client = None;
+                running.until.get_or_insert(now + to_end);
+            } else if running.client.is_some() && running.client == falls_apart {
+                running.until.get_or_insert(now + TO_END_ASKED);
             }
         }
         for id in self.programs.keys().copied().collect::<Vec<_>>() {
-            loop {
-                let Some(running) = self.programs.get_mut(&id) else {
-                    break;
-                };
-                running.program.words.flush();
-                let Some((word, fds)) = running.program.words.hear() else {
-                    break;
-                };
-                running.speaks = true;
-                if word.contains_key("gone") {
-                    self.left = fds;
-                }
-                let todo = self.course.said(id, &word, Instant::now());
-                if word.contains_key("window") {
-                    self.remember();
-                }
-                if let Some(end) = self.carry_out(todo) {
+            if let Some(end) = self.hear(id) {
+                return Some(end);
+            }
+            let Some(running) = self.programs.get_mut(&id) else {
+                continue;
+            };
+            let now = Instant::now();
+            if let Some(how) = running.program.ended() {
+                // It may have said why since.
+                if let Some(end) = self.hear(id) {
                     return Some(end);
                 }
-            }
-            let now = Instant::now();
-            let running = self.programs.get_mut(&id)?;
-            if let Some(how) = running.program.ended() {
+                let client = self.programs.remove(&id).and_then(|running| running.client);
                 // Its last messages may have come after the look at the display above.
-                if let Some(client) = running.client.take() {
+                if let Some(client) = client {
                     self.proxy.leave(client);
                 }
-                self.programs.remove(&id);
                 let seen = Seen(&self.proxy, &self.programs);
                 let todo = self.course.ended(id, how, &seen, now);
                 if self.asked_to_end && self.programs.is_empty() {
@@ -253,6 +263,38 @@ impl Keeper {
         let seen = Seen(&self.proxy, &self.programs);
         let todo = self.course.turn(&seen, Instant::now());
         self.carry_out(todo)
+    }
+
+    /// What a program has said since.
+    fn hear(&mut self, id: Id) -> Option<End> {
+        for heard in 0.. {
+            let running = self.programs.get_mut(&id)?;
+            running.program.words.flush();
+            if heard == WORDS_AT_ONCE {
+                self.more = true;
+                break;
+            }
+            let (word, fds) = running.program.words.hear()?;
+            let closing = word.get("closing") == Some(&Value::Bool(true));
+            if (closing || !running.speaks)
+                && let Some(client) = running.client
+            {
+                self.proxy.says_when(client, closing);
+            }
+            running.speaks = true;
+            let todo = self.course.said(id, &word, Instant::now());
+            // They belong to this word only if someone is told of it.
+            if todo.iter().any(|next| matches!(next, Do::Pass(..))) {
+                self.left = fds;
+            }
+            if word.contains_key("window") {
+                self.remember();
+            }
+            if let Some(end) = self.carry_out(todo) {
+                return Some(end);
+            }
+        }
+        None
     }
 
     fn wait(&self) {
@@ -272,7 +314,8 @@ impl Keeper {
             self.proxy.paces().then(|| now + proxy::PACE),
         ];
         let ends = self.programs.values().filter_map(|running| running.until);
-        let next = times.into_iter().flatten().chain(ends).min();
+        let more = (self.more || self.proxy.has_more()).then_some(now);
+        let next = times.into_iter().flatten().chain(ends).chain(more).min();
         process::wait(&on, next.map(|next| next.saturating_duration_since(now)));
     }
 
@@ -280,6 +323,13 @@ impl Keeper {
         let mut todo = VecDeque::from(todo);
         while let Some(next) = todo.pop_front() {
             match next {
+                // Everybody was asked to end, and nobody comes after them.
+                Do::Start(_) if self.asked_to_end => {
+                    self.course.not_started();
+                    if self.programs.is_empty() {
+                        return Some(End::Status(0));
+                    }
+                }
                 Do::Start(start) => {
                     todo.extend(match self.start(&start) {
                         Ok(id) => self.course.started(id, Instant::now()),
@@ -311,9 +361,8 @@ impl Keeper {
                 Do::Show(id) => {
                     let client = self.programs.get(&id).and_then(|running| running.client);
                     match client.map(|client| self.proxy.show(client)) {
-                        Some(Ok(shown)) => {
-                            let took = shown.took.as_micros() as u64;
-                            let word = json!({ "shown": { "same": shown.same, "us": took } });
+                        Some(Ok(took)) => {
+                            let word = json!({ "shown": { "us": took.as_micros() as u64 } });
                             self.say(id, &word, Vec::new());
                             self.remember();
                         }
