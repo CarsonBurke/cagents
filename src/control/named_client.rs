@@ -136,6 +136,18 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + timeout)
     }
 
+    /// Whether a card's worktree is currently blocked from removal by hosted
+    /// work or a running process, attributed to this connection's caller.
+    /// `Ok(None)` from a daemon that predates it; `Ok(Some(None))` when
+    /// nothing blocks removal.
+    pub fn removal_blocker(
+        &mut self,
+        request: crate::work::RemovalBlocker,
+        timeout: Duration,
+    ) -> Result<Option<Option<String>>, ControlError> {
+        self.request_named_until(request, Instant::now() + timeout)
+    }
+
     /// Fetches the remotes of the project `scope` names so work that landed
     /// upstream counts as landed. `Ok(None)` from a daemon that predates it.
     pub fn work_fetch(
@@ -1454,6 +1466,19 @@ mod tests {
                     force: true,
                     sign_in: crate::terminal_ipc::named::SignIn::Finished,
                 })
+                .unwrap(),
+            None
+        );
+        // Nor can it say whether a worktree removal is currently blocked.
+        assert_eq!(
+            client
+                .removal_blocker(
+                    crate::work::RemovalBlocker {
+                        scope: crate::work::Scope::All,
+                        item: "feature".into(),
+                    },
+                    Duration::from_secs(5),
+                )
                 .unwrap(),
             None
         );

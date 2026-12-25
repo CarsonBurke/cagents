@@ -110,6 +110,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         crate::mobile::access::Request,
         crate::terminal::typing::Typing,
         crate::work::PlanClearing,
+        crate::work::RemovalBlocker,
         crate::work::Restore,
         crate::workspace_model::arrange::Arrangement,
         crate::worktree_deletion::Request,
