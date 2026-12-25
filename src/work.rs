@@ -99,6 +99,12 @@ impl Session {
         self.state.goes_on() && self.standing != Some(Standing::Limited)
     }
 
+    /// Whether a usage limit stopped it with work under way, such as subagents
+    /// that go on. It takes the work up again once there is usage.
+    pub fn halted_by_limit(&self) -> bool {
+        self.state.goes_on() && self.standing == Some(Standing::Limited)
+    }
+
     /// The same as the command line names it. A terminal where no agent has
     /// been observed has nothing to name.
     pub fn shown(&self) -> Option<Shown> {

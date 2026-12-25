@@ -111,8 +111,11 @@ pub fn next_step(
     if let Some(problem) = sent_back.filter(|problem| problem.needs_you()) {
         return Some(NextStep::NeedsYou(Need::Problem(problem.clone())));
     }
-    if holder_is(Standing::Limited) {
-        let limit = holder.and_then(|holder| holder.limit.clone());
+    // An agent on it that isn't its holder can be stopped with work under way.
+    if holder_is(Standing::Limited) || agents().any(Session::halted_by_limit) {
+        let limit = holder
+            .filter(|holder| holder.state == Standing::Limited)
+            .and_then(|holder| holder.limit.clone());
         return Some(NextStep::UnderWay(Going::Limited(limit)));
     }
     if sent_back == Some(&SendBack::Sent) {
@@ -554,6 +557,11 @@ mod tests {
         }];
         assert_eq!(
             next_step(&limited, Some(&holder(Standing::Limited)), None, NOW),
+            Some(NextStep::UnderWay(Going::Limited(None)))
+        );
+        // Whether or not the daemon counts it as the one that holds the work.
+        assert_eq!(
+            alone(&limited),
             Some(NextStep::UnderWay(Going::Limited(None)))
         );
         limited.sessions[0].state = ActivityState::Approval;
