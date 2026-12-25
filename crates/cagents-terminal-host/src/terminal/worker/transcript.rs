@@ -16,7 +16,9 @@ const FULL_INTERVAL: Duration = Duration::from_secs(5);
 /// Only a program that prints the same over and over repeats that much. Then
 /// the last repeat counts as recorded, so none is recorded twice.
 const COMPARED: usize = 4 << 10;
-/// Has that much in it whatever sizes it names in between.
+/// Less than this may be in there by chance.
+const SURE: usize = 16;
+/// Has room for the sizes between what is compared.
 const COMPARED_READ: u64 = 64 << 10;
 
 pub(super) struct TranscriptOptions {
@@ -69,28 +71,42 @@ impl TranscriptOptions {
 /// What of `printed` came after `recorded`, the end of the terminal's
 /// transcript, which lacks its start if `cut`. `None` if that can't be told.
 fn unrecorded(recorded: &[u8], cut: bool, printed: &Printed) -> Option<Vec<u8>> {
-    // The transcript names the terminal's sizes in between.
+    // Only the transcript names the terminal's sizes.
     let recorded = without_sizes(recorded);
     let mut bytes = without_sizes(&printed.bytes);
     let (recorded, cut) = match recorded.strip_prefix(TRANSCRIPT_TRUNCATED_MARKER) {
         Some(rest) => (rest, true),
         None => (recorded.as_slice(), cut),
     };
+    if !cut && !printed.cut && bytes.starts_with(recorded) {
+        return Some(bytes.split_off(recorded.len()));
+    }
     let end = &recorded[recorded.len().saturating_sub(COMPARED)..];
-    let both_whole = !cut && !printed.cut && end.len() == recorded.len();
-    let through = if both_whole && bytes.starts_with(end) {
-        end.len()
-    } else if let Some(at) = memchr::memmem::rfind(&bytes, end) {
-        at + end.len()
-    } else if !printed.cut {
-        // It may open with output from before `printed` began.
-        (1..=end.len().min(bytes.len()))
-            .rev()
-            .find(|&shared| end.ends_with(&bytes[..shared]))?
-    } else {
+    if end.len() < SURE {
         return None;
+    }
+    let place = |length| {
+        let at = memchr::memmem::rfind(&bytes, &end[end.len() - length..])?;
+        Some(at + length)
     };
-    Some(bytes.split_off(through))
+    let mut through = place(end.len());
+    if through.is_none() {
+        // Part of it isn't in `bytes` like that: output from before they began,
+        // a cleared scrollback, or a place where an earlier version lost some.
+        // The longest end without that is, and so is every shorter one.
+        let (mut least, mut most) = (SURE, end.len());
+        while least < most {
+            let length = least.midpoint(most);
+            match place(length) {
+                Some(found) => {
+                    through = Some(found);
+                    least = length + 1;
+                }
+                None => most = length,
+            }
+        }
+    }
+    Some(bytes.split_off(through?))
 }
 
 pub(super) struct TranscriptWriter {
@@ -608,17 +624,35 @@ mod tests {
             text(prompts[2..].to_vec())
         );
         assert_eq!(missing(prompts, false, prompts, false), nothing);
-        // It was recorded before the output that is known began.
-        let earlier = [b"earlier\r\n".as_slice(), &prompts[..6]].concat();
+
+        // It opens with what another shell printed, its scrollback was cleared,
+        // and an earlier version left something out.
+        let with_more = |before: &[u8], more: &[u8], after: &[u8]| {
+            let recorded = [before, more, after].concat();
+            missing(&recorded, false, &all, false)
+        };
+        let (start, end) = (lines(0..2980), lines(2980..2990));
+        for recorded in [
+            with_more(b"$ an earlier shell\r\n", &start, &end),
+            with_more(&start, b"\x1b[3J", &end),
+            with_more(&lines(0..2970), b"", &end),
+        ] {
+            assert_eq!(recorded, text(lines(2990..3000)));
+        }
+        let begun = lines(0..5);
         assert_eq!(
-            missing(&earlier, false, prompts, false),
-            text(prompts[6..].to_vec())
+            with_more(b"$ an earlier shell\r\n", b"", &begun),
+            text(all[begun.len()..].to_vec())
         );
 
-        // Whatever can't be placed isn't recorded twice.
+        // Whatever can't be placed isn't recorded twice, such as a prompt.
+        let busy = [prompts.as_slice(), &lines(0..50), prompts].concat();
+        let cleared = [busy.as_slice(), b"\x1b[3J", b"$ "].concat();
+        let after = [busy.as_slice(), b"ls\r\na\r\n$ "].concat();
+        assert_eq!(missing(&cleared, false, &after, false), None);
         assert_eq!(missing(b"something else\r\n", false, &all, true), None);
-        assert_eq!(missing(b"something else", false, &all, false), None);
-        assert_eq!(missing(b"", false, &all, true), nothing);
+        assert_eq!(missing(b"something el", false, &all, false), None);
+        assert_eq!(missing(b"", false, &all, true), None);
         assert_eq!(
             missing(&lines(0..500), true, &lines(1000..3000), true),
             None
@@ -635,6 +669,7 @@ mod tests {
             typed_crash_tests::Holders,
         };
         const FIXTURE: &str = "CAGENTS_TRANSCRIPT_CRASH_FIXTURE";
+        const NEXT: &str = "CAGENTS_TRANSCRIPT_CRASH_NEXT";
         const NAME: &str = "terminal::worker::transcript::tests::the_next_daemon_records_what_a_killed_one_had_in_its_hands";
 
         if let Some(directory) = std::env::var_os(FIXTURE) {
@@ -650,6 +685,8 @@ mod tests {
             let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
             let holders = paths.directory.join("holders");
             let records = crate::terminal::holder::discover(&holders, &proof.boot_id).unwrap();
+            let next = std::env::var_os(NEXT).is_some();
+            assert_eq!(records.len(), usize::from(next));
             let (mut recovery, adoption) = if let [record] = records.as_slice() {
                 let socket = crate::terminal::holder::socket(&holders, record.terminal);
                 let (mut recovery, _) = holder::inspect(&socket, record, &proof).unwrap();
@@ -679,7 +716,6 @@ mod tests {
                 boot_id: proof.boot_id,
                 host_incarnation: proof.host_incarnation,
             };
-            let first = adoption.is_none();
             let handle = TerminalHandle::spawn(
                 recovery.source.clone(),
                 TerminalConfig {
@@ -691,7 +727,7 @@ mod tests {
                 |_| {},
             )
             .unwrap();
-            if first {
+            if !next {
                 wait_for_text(&handle, "ready");
                 handle.input(b"2000\n").unwrap();
                 crate::test_timing::eventually("a full transcript", || {
@@ -701,9 +737,9 @@ mod tests {
                 handle.input(b"2020\n").unwrap();
                 wait_for_text(&handle, "line 2020");
                 fs::write(directory.join("shown"), "").unwrap();
-                loop {
-                    thread::park();
-                }
+                // Ends with the test if that doesn't kill it.
+                let _ = io::Read::read(&mut io::stdin(), &mut [0]);
+                return;
             }
             wait_for_text(&handle, "line 2020");
             handle.input(b"2040\n").unwrap();
@@ -715,31 +751,26 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let _holders = Holders::under(directory.path());
         let daemon = || {
-            std::process::Command::new(std::env::current_exe().unwrap())
+            let mut daemon = std::process::Command::new(std::env::current_exe().unwrap());
+            daemon
                 .args(["--exact", NAME, "--nocapture"])
+                .stdin(std::process::Stdio::piped())
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .env("HOME", directory.path())
                 .env("XDG_RUNTIME_DIR", directory.path())
-                .env(FIXTURE, directory.path())
-                .spawn()
-                .unwrap()
+                .env(FIXTURE, directory.path());
+            daemon
         };
         let recorded = || {
             let recorded = fs::read(directory.path().join("terminal.log")).unwrap();
             String::from_utf8(without_sizes(&recorded)).unwrap()
         };
-        let mut killed = daemon();
-        let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
-        while !directory.path().join("shown").exists() {
-            let ended = killed.try_wait().unwrap();
-            if ended.is_some() || Instant::now() >= deadline {
-                let _ = killed.kill();
-                let _ = killed.wait();
-                panic!("the first daemon never showed its output: {ended:?}");
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        let mut killed = daemon().spawn().unwrap();
+        crate::test_timing::eventually("the first daemon's output", || {
+            assert_eq!(killed.try_wait().unwrap(), None);
+            directory.path().join("shown").exists()
+        });
         killed.kill().unwrap();
         killed.wait().unwrap();
         println!(
@@ -751,7 +782,13 @@ mod tests {
             }
         );
 
-        assert!(daemon().wait().unwrap().success());
+        let mut next = daemon().env(NEXT, "1").spawn().unwrap();
+        let mut ended = None;
+        crate::test_timing::eventually("the next daemon's end", || {
+            ended = next.try_wait().unwrap();
+            ended.is_some()
+        });
+        assert!(ended.unwrap().success());
         let recorded = recorded();
         let kept = recorded
             .strip_prefix(std::str::from_utf8(TRANSCRIPT_TRUNCATED_MARKER).unwrap())

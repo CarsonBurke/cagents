@@ -7,8 +7,9 @@
 //! requests it was carrying out, and input on its way to a terminal.
 //! [`let_go`] finishes those, or tells the client that a request wasn't taken,
 //! so that it can ask the next daemon the same. Whatever doesn't finish in time
-//! is left as a crash leaves it. Output needs no waiting for: a terminal's
-//! helper has it, and the next daemon records what this one didn't get to.
+//! is left as a crash leaves it. Output isn't waited for: on Linux a terminal's
+//! helper keeps the newest, and the next daemon records what of that this one
+//! didn't get to.
 
 use super::{
     delivery::{InHand, Outbound},
