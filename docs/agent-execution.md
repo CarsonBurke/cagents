@@ -57,12 +57,13 @@ A session can also start and drive agents on a linked device with `--device NAME
 ```sh
 cagents agent list
 cagents agent status 1a2b --tail 40
+cagents agent wait --timeout 300
 cagents agent wait 1a2b 9f8e --any --timeout 300
 cagents agent send 1a2b 'Investigate the first finding' --wait
-cagents agent requests 1a2b
+cagents agent requests
 cagents agent answer 1a2b REQUEST_ID submit --field choice='review first'
 cagents agent interrupt 1a2b
-cagents agent close 1a2b
+cagents agent close 1a2b 9f8e
 cagents agent close --interrupted
 ```
 
@@ -88,11 +89,23 @@ started follow under "Other agents that stopped" when you list yours
 `agent status` names the command that goes on with one. If cagents can't say
 whether anything was cut off, both commands say so (`data.stopped_unknown`).
 
-In a terminal you opened you can also read and answer an agent you didn't start,
-one that another agent or an automation did: `agent status`, `requests` and
-`answer` take its ID, which `cagents automation run` and `cagents work steward`
-give while a run waits for you. Stop an automation's run with
-`cagents automation cancel`. An agent can answer only the agents it started.
+In a terminal you opened you can also act on an agent you didn't start, one that
+another agent or an automation did, or that a person took over: `agent status`,
+`requests`, `answer`, `interrupt` and `close` take its ID, which
+`cagents automation run` and `cagents work steward` give while a run waits for
+you. They also take the session ID `cagents ls --all` lists, of an agent or of a
+chat a person started. An agent with Full approvals can do the same from its
+session, read when it runs the command. One with limited approvals, or on a
+linked computer, acts only on the agents it started.
+
+Acting on an agent this way doesn't take it over: it keeps its owner, its run and
+its automation. A run that another agent interrupted or closed says so, and from
+which session, in its `status`. An interrupt withdraws the prompts waiting for the
+agent only for its owner; for anyone else they stay, and the first of them runs
+next. Interrupting an automation's run cancels it, and the automation starts
+again when it is next due. If its run waits and hasn't started, use
+`cagents automation cancel`. A chat no agent record is of has no runs: its
+`status` is its line in `cagents ls` and what it waits on.
 
 A run that needs something from you adds a `hint:` line to the output of
 `spawn`, `send`, `status` and `wait`, after the run's notes and before its
@@ -205,16 +218,20 @@ with its `session`, `provider`, `title`, `agent` and the `failure` that stopped
 it, and `data.in_app_only`, how many more only their panes in the app can
 reopen. `agent close` still retires a stopped agent.
 
-Every command takes an agent by its exact name, or an agent or run by its whole ID or any unique prefix of one, matched against the caller's open agents and their latest runs; an ambiguous prefix fails and names the candidates. An agent handle stands for its latest run, and a run handle for its agent. A whole ID outside that list is passed on as an agent, or to `wait` as an older run. Names resolve without case sensitivity and take precedence over ID prefixes. People read eight-character IDs; JSON always carries whole ones.
+Every command takes an agent by its exact name, or an agent or run by its whole ID or any unique prefix of one, matched against the caller's open agents and their latest runs; an ambiguous prefix fails and names the candidates. An agent handle stands for its latest run, and a run handle for its agent. A whole ID outside that list is passed on as an agent, or to `wait` as an older run. The ID of an agent's session, as `cagents ls` lists it, names the agent too. Names resolve without case sensitivity and take precedence over ID prefixes. People read eight-character IDs; JSON always carries whole ones.
 
-Human output is compact: one line per agent, and a run's state followed by the last 20 lines of its result (`--tail N`, or `--full`). Lines before those that show a picture in Markdown are printed too, up to eight. `--json` before `agent` selects the regular CLI envelope. Spawn/send return `data.agent`, `data.run`, `data.created`, and `data.idempotency_key`, plus `data.timed_out` with `--wait`; status returns `data.agent`, `data.run`, and `data.timed_out`; wait always returns `data.results` (each with `agent`, `run`, and `outcome`), `data.timed_out`, `data.ended_by`, and the aggregate `data.outcome`; list returns `data.agents`, a compact row per agent: its `id`, `name`, `provider`, `model`, `account`, lowercase `state`, `taken_over` where a person took the agent over after its run was interrupted, latest `run`, `project` name, `directory`, `channel` or `worktree`, hosted `session` and `console` IDs, `stopped` where work was cut off, and `created_at` in Unix seconds, leaving out what an agent lacks, such as a name or model it was not given. There `id` is the agent's ID and `session` its session's, where a session listing's `id` is the session's and `agent` the agent's. `agent status` prints an agent's whole record, its hosted session's and console's launch recipes included, though no recipe includes its `environment`, whose values can be credentials. `agent list --fields name,state,run` returns only those fields of each row, stating every field named; requests, answer, and interrupt return `data.requests`, the requests still pending.
+Human output is compact: one line per agent, and a run's state followed by the last 400 lines of its result (`--tail N`, or `--full`). Lines before those that show a picture in Markdown are printed too, up to eight. `--json` before `agent` selects the regular CLI envelope. Spawn/send return `data.agent`, `data.run`, `data.created`, and `data.idempotency_key`, plus `data.timed_out` with `--wait`; status returns `data.agent`, `data.run`, and `data.timed_out`; wait always returns `data.results` (each with `agent`, `run`, and `outcome`), `data.timed_out`, `data.ended_by`, and the aggregate `data.outcome`; list returns `data.agents`, a compact row per agent: its `id`, `name`, `provider`, `model`, `account`, lowercase `state`, `taken_over` where a person took the agent over after its run was interrupted, latest `run`, `project` name, `directory`, `channel` or `worktree`, hosted `session` and `console` IDs, `stopped` where work was cut off, `background` where an agent left a command running or will go on by itself (the STILL GOING column in the text; `data.background_unknown` is true when the sessions could not be listed), and `created_at` in Unix seconds, leaving out what an agent lacks, such as a name or model it was not given. There `id` is the agent's ID and `session` its session's, where a session listing's `id` is the session's and `agent` the agent's. `agent status` prints an agent's whole record, its hosted session's and console's launch recipes included, though no recipe includes its `environment`, whose values can be credentials. `agent list --fields name,state,run` returns only those fields of each row, stating every field named; requests, answer, and interrupt return `data.requests`, the requests still pending; `agent requests` without an agent returns `data.agents` instead, each with its `agent` and `requests`, or the `error` that kept them from being read.
 
 An agent can start another turn on its own after its last run ends. While that
 turn is active, `list` reports the agent's current state. `status` and `wait`
 report the current activity alongside the saved run. Their JSON includes a
 `state` field alongside `run` when the live state differs from `run.state`.
 
-`wait` returns once every handle has settled or is waiting for input, or with `--any` once one has. An agent handle waits for its standing run and checks the live turn. An explicit run ID waits for that run's recorded outcome. `--wait` on spawn or send does the same for the run just accepted. Both are bounded by `--timeout` seconds (60 by default) and report the last known state when it passes; a waiting run is polled until then, so one answered meanwhile is not reported stale.
+`agent requests` without an agent lists what each of your agents waiting for input asks, and `--all` what every session's agent and chat asks.
+
+`agent close` takes several agents, and closes none if a name or a shortened ID among them matches nothing. If some can't be closed the others still are, and the error names both. With `--json`, one handle gives `data.agent`, or `data.chat` for a chat that is no agent's, and several give `data.agents` and `data.chats`; an error has `closed`, `chats` and the IDs in `failed`.
+
+`wait` without a handle is for every agent of yours that is working, queued or waiting for input. It returns once every handle has settled or is waiting for input, or with `--any` once one has. An agent handle waits for its standing run and checks the live turn. An explicit run ID waits for that run's recorded outcome. `--wait` on spawn or send does the same for the run just accepted. Both are bounded by `--timeout` seconds (60 by default) and report the last known state when it passes; a waiting run is polled until then, so one answered meanwhile is not reported stale.
 
 Waiting commands outlast the background service. When an update, a crash or `cagents daemon restart` replaces it, `agent wait`, `agent spawn --wait`, `agent send --wait`, `ask`, `reply --wait`, `inbox --wait`, `command run --wait`, `automation propose --wait`, `automation proposal --wait`, `terminal wait` and `transcript --follow` go on with the one that takes over, still bounded by their timeout. They never start it on this computer, and give up once none has answered for five minutes, or at once when the new one no longer speaks their protocol. `send`, `ask` and `reply` also look for the service that takes over, for 90 seconds, and leave their message once even if the first had already kept it. Where that can't be told, as with an older service, the error says the message may or may not have been sent. `agent spawn`, `agent send` and `command run`, `create` and `edit` in a session look for it as long, and their key does the work once.
 
@@ -250,7 +267,8 @@ You can tell that nobody asked for it. Where a run went on, the conversation
 says that cagents did that by itself, at what time, and which attempt it is, and
 so does `agent status`, as the diagnostic of the run. To stop it, press Stop in
 the conversation, or run `cagents agent interrupt AGENT`, which also works before
-it has gone on. It then stays stopped, whatever happens to cagents or the
+it has gone on, and for an agent you didn't start as described
+[above](#results-and-retries). It then stays stopped, whatever happens to cagents or the
 computer.
 
 These runs don't go on by themselves:
@@ -506,7 +524,8 @@ from taking the person's decision or voice. They are:
   as the person's own;
 - operating a cagents agent from its conversation, such as interrupting it,
   which takes it over from the session that started it as the person; its
-  owner uses `cagents agent interrupt` and `cagents agent close`;
+  owner, or any agent with Full permission, uses `cagents agent interrupt`,
+  `answer` and `close`, which don't;
 - the window's own starting, resuming and handing over of conversations and
   terminals, and writing the session a pane starts or resumes, which the
   window would launch as the person's (`cagents agent spawn`, `cagents agent
@@ -519,15 +538,16 @@ from taking the person's decision or voice. They are:
 - accepting what removing a worktree from the Work board would lose.
 
 Each refusal says which, and what to do instead. Browser panes keep their own
-rules: an agent moves or closes one, directly or by closing its channel or
-project, only while its lineage controls it.
+rules: an agent moves one only while its lineage controls it. It closes one,
+directly or by closing its channel or project, while its lineage controls it or,
+with Full permission, whoever controls it.
 
 A hosted session can move a pane it controls into another channel, of any
 open project, with `cagents channel move --to CHANNEL`, or another session's
 pane by naming it (`cagents channel move SESSION --to CHANNEL`) when it has
-Full permission; a browser pane moves only while its lineage controls it, as
-`cagents browser close` would close it. It can also create the channel
-with `--new TITLE`, adding `--project PATH` to make it in another project. A
+Full permission; a browser pane moves only while its lineage controls it. It
+can also create the channel with `--new TITLE`, adding `--project PATH` to
+make it in another project. A
 terminal started with `cagents terminal spawn` has no saved pane until it is
 moved, by its ID, to the channel that is to show it. The
 move preserves its conversation, draft and tab and leaves the current channel
@@ -565,7 +585,8 @@ directly, as it controls those sessions. It does not control the panes of
 the sessions those started in turn, and a session never controls its
 parent's. The list shows who controls each pane; run by the person,
 it lists every agent's pane. `cagents browser close ID` closes one; the ID can
-be a unique prefix, and closing needs the same.
+be a unique prefix of a listed pane. Closing needs the same control, or Full
+permission, which closes any pane by its whole ID.
 
 With `--json`, `browser.open` and `browser.close` return the pane as
 `data.browser`, and `browser.list` returns the panes as `data.browsers`. Each
@@ -585,7 +606,8 @@ The person takes a pane over by clicking or typing in it, or with its Take
 over button, and gives it back with "Return to NAME". The agent gets no
 message, since a message would start a chat agent's turn. It sees the
 hand-over in `cagents browser list`, and while the person has a pane, the
-agent's close or move of it is refused with a message that says so.
+agent's close or move of it is refused with a message that says so. An agent
+with Full permission can still close it.
 
 Once no session of the lineage is left, its panes stay open and become the
 person's for good, labelled "Opened by NAME"; nothing closes them

@@ -84,6 +84,8 @@ const BUNDLED: &[&str] = &[
     "3720056af233ab26970761c80fc7059b6c9f67223aad032047d7d4838e166ea4",
     // Agents end their work and wait for others as their user has them.
     "7dcd267d18f5daf66f5748b99aaa76d4200b33940b41719b03d5239de744f999",
+    // Agents with Full approvals answer, stop and close any session's agent.
+    "0418990a08033e1d2d80a93f1b4e0f765530a1a62760bc3e157a41cd0d9e6701",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its

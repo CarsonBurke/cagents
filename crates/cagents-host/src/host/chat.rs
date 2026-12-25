@@ -30,7 +30,7 @@ pub(in crate::host) use account_recovery::{REACHED, Reached};
 mod lost_execution;
 use lost_execution::*;
 pub(in crate::host) use lost_execution::{
-    fence_lost_automation, let_go_of_lost, lost_processes, nothing_runs,
+    SCHEDULED_AGENT, fence_lost_automation, let_go_of_lost, lost_processes, nothing_runs,
 };
 mod upgrade;
 use commands::*;

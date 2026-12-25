@@ -4631,7 +4631,7 @@ fn closing_an_agent_while_it_moves_closes_it_where_it_arrives() {
     );
     assert!(
         closes_on_arrival(host, &Authority::session(token), id).is_none(),
-        "only its owner waits for that"
+        "only whoever may close it waits for that"
     );
     closes_on_arrival(host, &Authority::default(), id)
         .unwrap()
