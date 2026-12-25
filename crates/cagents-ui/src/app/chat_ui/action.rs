@@ -2,15 +2,20 @@ use super::*;
 use iced::runtime::clipboard::WriteResult;
 
 /// Result of asking the daemon's `chat.account_route.v1` which account a new
-/// local draft should start on.
+/// draft should start on.
 #[derive(Clone, Debug)]
 pub enum CapacityRouteOutcome {
     /// The daemon selected and reserved an account for the draft.
     Routed(crate::terminal_ipc::named::ChatAccountRouteReply),
-    /// The daemon could not answer (offline, busy, or predates the route), so
-    /// the window may fall back to the draft's shown account when it is not
-    /// blocked.
+    /// The daemon could not answer (offline or busy), so the window may fall
+    /// back to the draft's shown account when it is not blocked.
     Fallback,
+    /// The daemon predates the route. A device can keep an older one, so
+    /// there the window moves the draft off a blocked account by itself.
+    Unsupported,
+    /// The daemon selected another account, which doesn't have every skill
+    /// the draft names as the shown account has it.
+    LacksSkill,
     /// The daemon explicitly refused the send (for example, all accounts are
     /// blocked after refreshing stale alternates, or daemon shutdown
     /// committed).
@@ -435,6 +440,9 @@ pub enum Action {
     ProbeFigures(Target),
     /// What a device's daemon said of the images asked about.
     FiguresProbed(Target, Vec<images::figure::Probed>),
+    /// A picture a person waits for lacks memory that Markdown images out of
+    /// sight hold.
+    MakeImageRoom,
     /// A while after a Markdown image could not be shown: it is looked at
     /// again if it is still near the viewport.
     RecheckFigure(Target, u64),
@@ -1153,6 +1161,7 @@ impl Action {
             Self::RecheckPagePreview(..) => "RecheckPagePreview",
             Self::ProbeFigures(..) => "ProbeFigures",
             Self::FiguresProbed(..) => "FiguresProbed",
+            Self::MakeImageRoom => "MakeImageRoom",
             Self::RecheckFigure(..) => "RecheckFigure",
             Self::FigureOutOfSight => "FigureOutOfSight",
             Self::Figure(..) => "Figure",
@@ -1417,6 +1426,7 @@ impl Action {
                 | Self::RecheckPagePreview(..)
                 | Self::ProbeFigures(..)
                 | Self::FiguresProbed(..)
+                | Self::MakeImageRoom
                 | Self::RecheckFigure(..)
                 | Self::FigureOutOfSight
                 | Self::SelectionPrepared(..)
@@ -1665,7 +1675,7 @@ impl Action {
                 ImageRef::Transcript(target, _) | ImageRef::Viewer(ViewerHost::Pane(target), _),
                 ImageCommand::OpenExternally,
             )
-            | Self::Figure(target, _, FigureCommand::Open | FigureCommand::OpenSource) => {
+            | Self::Figure(target, _, FigureCommand::Open { .. } | FigureCommand::OpenSource) => {
                 Some(*target)
             }
             // The copy the window keeps of a page is this computer's.

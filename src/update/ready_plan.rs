@@ -244,8 +244,8 @@ impl Reservation<'_> {
 
     fn phase(&self) -> Result<Phase, UpdateError> {
         if !self.plan.ready.same_boot()? {
-            // Runtime custody expires at reboot. Keep the checkpoint for the
-            // ordinary saved-work restore.
+            // Runtime custody expires at reboot. The next daemon sets the
+            // checkpoint aside and starts from saved work.
             return Ok(Phase::Released);
         }
         let state = self.state();
