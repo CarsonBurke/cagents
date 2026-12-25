@@ -115,6 +115,7 @@ import dev.cagents.mobile.client.buttonRows
 import dev.cagents.mobile.client.choose
 import dev.cagents.mobile.client.initialAnswers
 import dev.cagents.mobile.client.type
+import dev.cagents.mobile.client.typedFor
 import dev.cagents.mobile.protocol.Choice
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
@@ -143,6 +144,9 @@ typealias DecisionAnswer = (request: String, action: String, answers: List<Field
  */
 @Stable
 class DecisionSheetState internal constructor(selected: String?) {
+    /** Takes what was typed towards a request that is gone without it, answered elsewhere or withdrawn. */
+    internal var onLeft: (String) -> Unit = {}
+
     /** The request in front of the person, by ID; the first when it is gone. */
     var selected by mutableStateOf(selected)
 
@@ -162,6 +166,13 @@ class DecisionSheetState internal constructor(selected: String?) {
 
     /** The action being sent for a request, while it is on its way. */
     private val sending = mutableStateMapOf<String, String>()
+
+    /** The requests as they last waited, which says of one that is gone what its fields were. */
+    private val asked = HashMap<String, PendingRequest>()
+    private var waiting = emptySet<String>()
+
+    /** The requests this phone answered, whose words went with the answer. */
+    private val answered = HashSet<String>()
 
     /** Each request whose end was in view, as it was then. */
     private val read = mutableStateMapOf<String, PendingRequest>()
@@ -186,8 +197,13 @@ class DecisionSheetState internal constructor(selected: String?) {
     }
 
     internal fun sendingFor(request: String): String? = sending[request]
-    internal fun setSending(request: String, action: String?) {
-        if (action == null) sending -= request else sending[request] = action
+    internal fun sends(request: String, action: String) { sending[request] = action }
+
+    /** The answer on its way to [request] was [taken] by the computer or not. */
+    internal fun sent(request: String, taken: Boolean) {
+        sending -= request
+        if (taken) answered += request
+        if (request !in waiting) letGo(request)
     }
 
     /** The request to show of [requests]: the one selected, else the first. */
@@ -226,17 +242,31 @@ class DecisionSheetState internal constructor(selected: String?) {
         replying = false
     }
 
-    /** Forgets what was answered of requests no longer pending. */
+    /**
+     * Forgets what was answered of requests no longer among [requests], the
+     * ones waiting now, and hands over what was typed for them. One whose
+     * answer is on its way stays until the computer has said whether it took it.
+     */
     internal fun keepOnly(requests: List<PendingRequest>) {
-        val ids = requests.mapTo(HashSet()) { it.id }
-        listOf(answers, notes, noting, sending, read).forEach { map -> map.keys.retainAll(ids) }
+        waiting = requests.mapTo(HashSet()) { it.id }
+        requests.forEach { asked[it.id] = it }
+        val held = asked.keys + answers.keys + notes.keys + noting.keys + read.keys + answered
+        held.filter { it !in waiting && it !in sending }.forEach(::letGo)
+    }
+
+    private fun letGo(request: String) {
+        val typed = asked.remove(request)?.takeIf { request !in answered }
+            ?.let { typedFor(it, answers[request].orEmpty(), notes[request].orEmpty().takeIf { request in noting }.orEmpty()) }
+        listOf(answers, notes, noting, read).forEach { map -> map.keys.remove(request) }
+        answered -= request
+        typed?.let(onLeft)
     }
 }
 
 /** A [DecisionSheetState] kept for as long as its caller, starting at [request] when given. */
 @Composable
-fun rememberDecisionSheetState(key: Any, request: String? = null): DecisionSheetState =
-    rememberSaveable(key, saver = DecisionSheetState.Saver) { DecisionSheetState(request) }
+internal fun rememberDecisionSheetState(key: Any, request: String? = null, onLeft: (String) -> Unit): DecisionSheetState =
+    rememberSaveable(key, saver = DecisionSheetState.Saver) { DecisionSheetState(request) }.also { it.onLeft = onLeft }
 
 /** What the computer serves that a decision uses. */
 data class DecisionFeatures(val typedAnswers: Boolean, val notes: Boolean) {
@@ -277,7 +307,6 @@ fun DecisionSheet(
     leading: @Composable () -> Unit = {},
     trailing: @Composable () -> Unit = {},
 ) {
-    LaunchedEffect(requests) { state.keepOnly(requests) }
     val request = state.current(requests) ?: return
     val decision = remember(request, directory) { Decision(request, directory) }
 
@@ -532,9 +561,9 @@ private fun DecisionPanel(
     val live = enabled && armed && sending == null
     val answers = state.answersFor(request)
     val send: (Choice, List<FieldAnswer>, String) -> Unit = { action, sent, note ->
-        state.setSending(request.id, action.id)
+        state.sends(request.id, action.id)
         onAnswer(request.id, action.id, sent, note) { taken ->
-            state.setSending(request.id, null)
+            state.sent(request.id, taken)
             if (taken) {
                 // The next waiting request, in the order they came.
                 state.selected = requests.getOrNull(position + 1)?.id ?: requests.getOrNull(position - 1)?.id

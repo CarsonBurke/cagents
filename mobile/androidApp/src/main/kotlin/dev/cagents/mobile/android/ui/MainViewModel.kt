@@ -162,6 +162,9 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     /** What is being written to each conversation, one for all the screens that show it. */
     internal val chatDrafts = OpenChatDrafts(viewModelScope) { computer, session, scope -> ChatDraft(outgoing, graph.drafts, computer, session, scope) }
 
+    /** What was typed towards questions that were gone before it was sent. */
+    internal val leftAnswers = LeftAnswers(viewModelScope, chatDrafts, { settings.value.computer }) { _messages.trySend(ShortMessage(it)) }
+
     /** The messages that weren't sent or may not have been, also from before the app last ended. */
     internal val unconfirmed = UnconfirmedMessages(
         graph.sends,
@@ -203,6 +206,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
                 drafts.move(settings.value.computer, from, to)
                 outgoing.moved(from, to)
                 unconfirmed.moved(from, to)
+                leftAnswers.moved(from, to)
             }
             if (moves.kept != before) keptMoves.keep(settings.value.computer, moves.kept)
             _moved.value = moves.kept.moved

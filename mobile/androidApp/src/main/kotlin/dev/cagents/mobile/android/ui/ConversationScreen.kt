@@ -531,8 +531,10 @@ private fun BottomPanel(
     // It opens on the request the lists name, which the person tapped the
     // row for, and keeps what it opened on in front: a request that comes
     // later and leads doesn't take its place under the person's finger.
-    val decisions = rememberDecisionSheetState(session, request = leadingRequest)
+    val decisions = rememberDecisionSheetState(session, request = leadingRequest) { vm.leftAnswers.leave(session, it) }
     val requests = state.requests
+    // Not of what is stale: what it lacks may only not have come back yet.
+    if (conversation.loaded && !conversation.stale) LaunchedEffect(requests) { decisions.keepOnly(requests) }
     LaunchedEffect(requests.map { it.id }, leadingRequest) {
         decisions.keepInFront(requests, leadingRequest)
     }
@@ -611,7 +613,10 @@ internal fun WritingPanel(
     // Also for one that has ended: it may be why, and may go on by itself.
     if (state.readOnly == null) limited()
 
-    if (blocked == null) UnconfirmedNotice(vm, session, watch, connected, visible)
+    if (blocked == null) {
+        UnconfirmedNotice(vm, session, watch, connected, visible)
+        LeftAnswerNotice(vm, session)
+    }
     SendAgainDialog(vm, watch, connected && blocked == null, onSent)
 
     if (state.queued.isNotEmpty()) QueuedMessages(vm, session, state, caps, connected)
@@ -729,6 +734,16 @@ private fun UnconfirmedNotice(vm: MainViewModel, session: String, watch: Convers
             },
             action = "OK".takeUnless { asking },
         ) { vm.unconfirmed.dismiss(unconfirmed.message.key) }
+    }
+}
+
+/** Offers what was typed towards a question that is gone, which the message box had no room for: it has a message of its own. */
+@Composable
+private fun LeftAnswerNotice(vm: MainViewModel, session: String) {
+    val waiting by vm.leftAnswers.waiting.collectAsStateWithLifecycle()
+    if (session !in waiting) return
+    Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+        Notice(LEFT_ANSWER_KEPT, action = "Add to message") { vm.leftAnswers.bringBack(session) }
     }
 }
 

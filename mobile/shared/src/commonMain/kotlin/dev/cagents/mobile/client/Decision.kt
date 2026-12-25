@@ -397,6 +397,18 @@ fun type(answers: Answers, field: RequestField, text: String): Answers {
 }
 
 /**
+ * What the person typed towards [request] and hasn't sent: their own words
+ * among [answers] and the [note] being written, in order. Never a secret, a
+ * choice, or words the field came with. Null when there are none.
+ */
+fun typedFor(request: PendingRequest, answers: Answers, note: String): String? {
+    val own = request.fields.filterNot { it.secret }.mapNotNull { field ->
+        answers[field.id]?.typed?.trim()?.takeIf { it != field.initial.trim() }
+    }
+    return (own + note.trim()).filter { it.isNotEmpty() }.joinToString("\n\n").ifEmpty { null }
+}
+
+/**
  * A request's description split as the desktop splits it
  * (`question_and_context` in the desktop's chat view): what precedes the
  * first fence that opens a line is what the agent says; the fence holds the
