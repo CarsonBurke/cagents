@@ -524,6 +524,9 @@ impl Cagents {
                 MatchMiss::NotText => {
                     format!("{name} isn’t shown as text here, so its match isn’t either.")
                 }
+                MatchMiss::Missing => {
+                    "That file isn’t among this checkout’s files. It may have been deleted.".into()
+                }
             },
         ));
     }

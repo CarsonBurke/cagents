@@ -20,6 +20,15 @@ const READ_TIME: Duration = Duration::from_secs(20);
 /// How long a listing told to stop has to answer with what it reached.
 const STOP_TIME: Duration = Duration::from_secs(1);
 
+/// Drops `value` on a thread that may block: freeing every path of a large
+/// checkout takes longer than a frame.
+fn drop_off_thread<T: Send + 'static>(value: T) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => drop(runtime.spawn_blocking(move || drop(value))),
+        Err(_) => drop(value),
+    }
+}
+
 /// The files one read listed.
 #[derive(Clone)]
 pub struct Listed {
@@ -37,6 +46,17 @@ impl Listed {
     }
 }
 
+impl Drop for Listed {
+    fn drop(&mut self) {
+        // A query still being ranked holds them too, and frees them there.
+        if let Some(files) = Arc::into_inner(std::mem::take(&mut self.files))
+            && !files.is_empty()
+        {
+            drop_off_thread(files);
+        }
+    }
+}
+
 /// Counts the files: a message or the palette written to a log would
 /// otherwise carry every path.
 impl std::fmt::Debug for Listed {
@@ -46,6 +66,17 @@ impl std::fmt::Debug for Listed {
             .field("files", &self.files.len())
             .field("whole", &self.whole)
             .finish()
+    }
+}
+
+/// What to do about more files than a listing takes. A device often can't
+/// send the Files view of a checkout that large either, so what is offered is
+/// what it answers with then: browsing its folders.
+fn too_many(on_device: bool) -> &'static str {
+    if on_device {
+        "There are too many to list from the device. Choose Browse files on the device in the project's menu."
+    } else {
+        "There are too many to list."
     }
 }
 
@@ -94,7 +125,7 @@ impl Source {
                         Err("This folder isn't there any more.".into())
                     }
                     MentionFilesRead::Unavailable(MentionFilesUnavailable::TooLarge) => {
-                        Err("There are too many to list.".into())
+                        Err(too_many(crate::device::is_remote()).into())
                     }
                     // Only an answer to a list the request named.
                     MentionFilesRead::Unchanged => Err("Git didn't list them.".into()),
@@ -124,10 +155,10 @@ impl Source {
         // A folder's walk still answers with what it reached.
         cancel.cancel();
         match tokio::time::timeout(STOP_TIME, reading).await {
-            Ok(Ok(Ok(listed))) => Ok(Listed {
-                whole: false,
-                ..listed
-            }),
+            Ok(Ok(Ok(mut listed))) => {
+                listed.whole = false;
+                Ok(listed)
+            }
             _ => Err("Listing them took too long.".into()),
         }
     }
@@ -349,7 +380,10 @@ impl Cagents {
         };
         files.listing = match result {
             Ok(listed) => Listing::Read(listed),
-            Err(error) => Listing::Failed(error),
+            Err(error) => {
+                self.palette.enter_waits = false;
+                Listing::Failed(error)
+            }
         };
         self.find_palette_files()
     }
@@ -376,7 +410,14 @@ impl Cagents {
             return self.find_palette_files();
         }
         files.answer = Some(Answer { query, rows });
-        self.show_late_palette_results()
+        let shown = self.show_late_palette_results();
+        // Finding nothing, it says so rather than closing on a late Enter.
+        if std::mem::take(&mut self.palette.enter_waits)
+            && matches!(self.palette.selected, Some(EntryIdentity::File(..)))
+        {
+            return Task::batch([shown, self.update_palette(Action::Submit)]);
+        }
+        shown
     }
 
     /// Lists again when the checkout in front is no longer the one listed,
@@ -390,6 +431,7 @@ impl Cagents {
             return Task::none();
         }
         self.palette.files = None;
+        self.palette.enter_waits = false;
         let shown = self.show_late_palette_results();
         Task::batch([shown, self.find_palette_files()])
     }
@@ -409,7 +451,9 @@ impl Cagents {
             .enumerate()
             .filter_map(|(place, (candidate, row))| {
                 let path = RepoPath::parse(&candidate.path).ok()?;
-                let quality = if named.is_some_and(|last| place <= last) {
+                let quality = if query.is_name_of(candidate) {
+                    ranking::Quality::Named
+                } else if named.is_some_and(|last| place <= last) {
                     ranking::Quality::File
                 } else {
                     ranking::Quality::FileLetters
@@ -476,9 +520,7 @@ impl Cagents {
                 "Files couldn't be read. {}",
                 design::failure_cause(error)
             )),
-            Listing::Read(listed)
-                if !listed.whole && !files.pending(&query) && files.shown(&query).is_empty() =>
-            {
+            Listing::Read(listed) if !listed.whole && !files.pending(&query) => {
                 Some("This folder is too large to search all of its files.".into())
             }
             Listing::Read(_) | Listing::Reading => None,

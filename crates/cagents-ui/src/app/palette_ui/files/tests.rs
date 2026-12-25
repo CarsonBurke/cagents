@@ -80,7 +80,8 @@ fn nothing_is_said_to_match_until_the_files_are_read() {
     typed(&mut app, query);
     assert!(app.palette.matches.is_empty());
     assert_eq!(app.palette_empty_caption(query), "Looking through files…");
-    // Enter waits for the file rather than closing the palette.
+    // Enter waits for the file rather than closing the palette, which stays
+    // to say that none was found.
     drop(app.update(Message::Palette(Action::Submit)));
     assert!(app.palette.is_open());
 
@@ -88,6 +89,7 @@ fn nothing_is_said_to_match_until_the_files_are_read() {
     assert_eq!(app.palette_empty_caption(query), "Looking through files…");
     let ranked = ranking_of(&app, query);
     drop(app.update(ranked));
+    assert!(app.palette.is_open());
     assert_eq!(app.palette_empty_caption(query), "No matching results");
     // More of what found nothing finds nothing, without looking again.
     typed(&mut app, "zzqx978.rst");
@@ -217,6 +219,185 @@ fn a_file_takes_the_highlight_unless_it_was_moved() {
     let ranked = ranking_of(&app, "settings");
     drop(app.update(ranked));
     assert_eq!(app.palette.selected, chosen);
+}
+
+/// The file `query` finds is on its way behind an older, narrowed one.
+fn typed_on(app: &mut Cagents) {
+    // Eight better matches for "zq" leave the one meant out of its answer.
+    let mut paths: Vec<String> = (0..SHOWN).map(|index| format!("zq{index}.rs")).collect();
+    paths[0] = "zq_main.rs".into();
+    paths.push("src/zq_long_name_main.rs".into());
+    paths.push("azq/main.rs".into());
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    found(app, &paths, "zq");
+    typed(app, "zq main.rs");
+    assert_eq!(files(app), ["zq_main.rs"]);
+    assert!(app.palette_files_pending());
+}
+
+#[test]
+fn enter_waits_for_the_best_file_rather_than_opening_an_older_row() {
+    let (mut app, _) = worktree_app();
+    typed_on(&mut app);
+    drop(app.update(Message::Palette(Action::Submit)));
+    assert!(app.palette.is_open() && app.pending_panel_open.is_none());
+    // Another is best once all are ranked, and is what opens.
+    let Message::Palette(Action::FilesRanked {
+        generation,
+        query,
+        rows,
+    }) = ranking_of(&app, "zq main.rs")
+    else {
+        unreachable!("a ranking answers");
+    };
+    let Listing::Read(listed) = &searched(&app).listing else {
+        panic!("the files are listed");
+    };
+    let other = rows
+        .into_iter()
+        .filter(|row| listed.files[row.index].text != "zq_main.rs")
+        .collect::<Vec<_>>();
+    let best = listed.files[other[0].index].path.clone();
+    drop(app.update(Message::Palette(Action::FilesRanked {
+        generation,
+        query,
+        rows: other,
+    })));
+    assert!(!app.palette.is_open());
+    assert_eq!(app.pending_panel_open.as_ref().unwrap().path, best);
+}
+
+#[test]
+fn a_waiting_enter_is_forgotten_once_something_else_is_done() {
+    let submit = || Message::Palette(Action::Submit);
+    let (mut app, _) = worktree_app();
+    typed_on(&mut app);
+    drop(app.update(submit()));
+    assert!(app.palette.enter_waits());
+    typed(&mut app, "zq main");
+    assert!(!app.palette.enter_waits(), "another query");
+
+    drop(app.update(submit()));
+    assert!(app.palette.enter_waits());
+    drop(app.step_palette_selection(false));
+    assert!(!app.palette.enter_waits(), "the highlight was moved");
+
+    typed(&mut app, "zq main.rs");
+    drop(app.update(submit()));
+    assert!(app.palette.enter_waits());
+    app.palette.files.as_mut().unwrap().key.canonical_path = "/elsewhere".into();
+    drop(app.follow_palette_files());
+    assert!(!app.palette.enter_waits(), "another checkout");
+
+    drop(app.update(submit()));
+    assert!(app.palette.enter_waits());
+    drop(app.update(Message::Palette(Action::Close)));
+    assert!(!app.palette.enter_waits(), "the palette closed");
+    assert!(app.pending_panel_open.is_none());
+}
+
+#[test]
+fn a_late_file_leaves_the_highlight_on_another_result() {
+    let (mut app, _) = worktree_app();
+    typed(&mut app, "newterm");
+    let command = Some(EntryIdentity::Command(Command::NewTerminal));
+    assert_eq!(app.palette.selected, command);
+    list(&mut app, &["newterm.rs"]);
+    let ranked = ranking_of(&app, "newterm");
+    drop(app.update(ranked));
+    let first = app.palette.results().next().unwrap();
+    assert!(is_file(first), "the file is the better match");
+    assert_eq!(app.palette.selected, command);
+}
+
+#[test]
+fn a_file_s_whole_name_ranks_as_a_name() {
+    let (mut app, _) = worktree_app();
+    found(&mut app, &["src/Zqx.rs", "src/zqx.rs.orig"], "zqx.rs");
+    let qualities = |app: &Cagents| -> Vec<ranking::Quality> {
+        app.palette
+            .results()
+            .filter_map(|entry| entry.found.as_ref())
+            .map(|found| found.quality)
+            .collect()
+    };
+    let named_first = [ranking::Quality::Named, ranking::Quality::File];
+    assert_eq!(qualities(&app), named_first);
+    // A command called the same still comes first.
+    let (mut app, _) = worktree_app();
+    found(&mut app, &["settings"], "settings");
+    assert_eq!(qualities(&app), [ranking::Quality::Named]);
+    assert!(!is_file(app.palette.results().next().unwrap()));
+}
+
+#[test]
+fn a_list_cut_short_is_said_beside_the_files_it_found() {
+    let (mut app, _) = worktree_app();
+    typed(&mut app, "main.rs");
+    let generation = searched(&app).generation;
+    let result = Ok(Listed::new(["main.rs".into()], false));
+    drop(app.update(Message::Palette(Action::FilesListed { generation, result })));
+    assert_eq!(app.palette_files_note(), None, "not while it is ranked");
+    let ranked = ranking_of(&app, "main.rs");
+    drop(app.update(ranked));
+    assert_eq!(files(&app), ["main.rs"]);
+    assert!(app.palette_files_note().unwrap().contains("too large"));
+}
+
+#[test]
+fn a_large_list_is_freed_off_the_update_thread() {
+    struct Freed(std::sync::mpsc::Sender<std::thread::ThreadId>);
+    impl Drop for Freed {
+        fn drop(&mut self) {
+            let _ = self.0.send(std::thread::current().id());
+        }
+    }
+    let runtime = current_thread_runtime();
+    let _entered = runtime.enter();
+    let (sender, freed) = std::sync::mpsc::channel();
+    drop_off_thread(Freed(sender));
+    let thread = freed.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_ne!(thread, std::thread::current().id());
+}
+
+/// A device's listing has to fit in one message; one read here doesn't.
+#[test]
+fn a_checkout_too_large_for_a_message_is_listed_on_this_computer() {
+    use crate::repository::MAX_MENTION_FILES_BYTES;
+    use std::io::Write as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let git = |arguments: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        command
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .arg("-C")
+            .arg(directory.path())
+            .args(arguments);
+        command
+    };
+    assert!(git(&["init", "-q"]).status().unwrap().success());
+    // Only the index holds them, which is all a listing reads.
+    let name = "n".repeat(240);
+    let count = MAX_MENTION_FILES_BYTES / name.len() + 1;
+    let index: String = (0..count)
+        .map(|file| {
+            format!("100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\t{file:06}/{name}\n")
+        })
+        .collect();
+    let mut update = git(&["update-index", "--index-info"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = update.stdin.take().unwrap();
+    input.write_all(index.as_bytes()).unwrap();
+    drop(input);
+    assert!(update.wait().unwrap().success());
+    let listed = Source::Checkout(directory.path().to_path_buf())
+        .list(&CancellationToken::new())
+        .expect("all of them are listed");
+    assert_eq!(listed.files.len(), count);
 }
 
 #[test]

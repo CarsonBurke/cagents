@@ -380,7 +380,8 @@ impl Cagents {
                 // typing a query, scrolling, or files found for a query update
                 // only `self.palette` (and close any chrome popup) and refresh
                 // the palette directly without touching other projected
-                // workspace state.
+                // workspace state. An Enter waiting for those files may open
+                // one.
                 if matches!(
                     action,
                     palette_ui::Action::Open
@@ -398,7 +399,8 @@ impl Cagents {
                         | palette_ui::Action::Scrolled { .. }
                         | palette_ui::Action::FilesListed { .. }
                         | palette_ui::Action::FilesRanked { .. }
-                ) && !self.update_tail_may_close_or_commit()
+                ) && !self.palette.enter_waits()
+                    && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
                 }

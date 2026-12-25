@@ -46,6 +46,8 @@ pub enum MatchMiss {
     Busy,
     /// The file is shown as something other than its text, such as a picture.
     NotText,
+    /// The file isn't in the list, as when it was deleted since it was found.
+    Missing,
 }
 
 impl MatchTarget {
@@ -300,6 +302,20 @@ mod tests {
         // One the list doesn't hold leaves the other's line alone.
         open(&mut runtime, "missing.txt");
         assert_eq!(runtime.selected_path(), Some(Path::new("other.txt")));
+
+        // It says so rather than doing nothing.
+        let missed = runtime.open_file(card, "missing.txt".into());
+        let mut stream = iced::runtime::task::into_stream(missed).expect("the miss is said");
+        let said = iced::futures::executor::block_on(iced::futures::StreamExt::next(&mut stream));
+        assert!(matches!(
+            said,
+            Some(iced::runtime::Action::Output(
+                RepositoryAction::MatchMissed {
+                    miss: MatchMiss::Missing,
+                    ..
+                }
+            ))
+        ));
     }
 
     #[test]

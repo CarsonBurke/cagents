@@ -55,6 +55,14 @@ impl Query {
         self.terms == other.terms
     }
 
+    /// Whether the query is `candidate`'s whole name, or its whole path.
+    pub fn is_name_of(&self, candidate: &Candidate) -> bool {
+        let [word] = self.terms.as_slice() else {
+            return false;
+        };
+        *word == candidate.folded || *word == candidate.folded[candidate.name..]
+    }
+
     /// Whether every file this query matches also matched `earlier`, so
     /// ranking can start from `earlier`'s matches: each of its words is
     /// still there, at least as long, and more may follow.

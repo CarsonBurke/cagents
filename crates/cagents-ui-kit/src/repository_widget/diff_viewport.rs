@@ -574,6 +574,12 @@ impl RepositoryRuntime {
                     conflicted: false,
                 }
             }
+            None if matches!(self.files, FileListState::Ready(_)) => {
+                return Task::done(RepositoryAction::MatchMissed {
+                    card,
+                    miss: MatchMiss::Missing,
+                });
+            }
             None => return Task::none(),
         };
         self.open_file_entry(card, file)

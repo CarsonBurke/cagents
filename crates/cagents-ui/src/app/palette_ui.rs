@@ -69,6 +69,9 @@ pub(super) struct State {
     /// The highlight was moved since the query was typed, so results that
     /// arrive later leave it where it is.
     moved: bool,
+    /// Enter was pressed while the files that may answer it were on their
+    /// way: the best of them is opened once they are here.
+    enter_waits: bool,
 }
 
 /// The palette's page as the keys held on it see it: a page the palette
@@ -92,6 +95,7 @@ impl State {
     /// Opens the palette's field on `query`, as a new page.
     fn open_page(&mut self, query: String) {
         self.refusal = None;
+        self.enter_waits = false;
         self.query = Some(query);
         self.results.reset();
         self.pages = self.pages.wrapping_add(1);
@@ -100,6 +104,11 @@ impl State {
     /// Spends the mark [`Self::query_entered`] left for the press it marks.
     pub(super) fn take_query_entered(&mut self) -> bool {
         std::mem::take(&mut self.query_entered)
+    }
+
+    /// Whether an Enter waits for files on their way.
+    pub(super) fn enter_waits(&self) -> bool {
+        self.enter_waits
     }
 
     pub(super) fn page(&self) -> Page {
@@ -1113,6 +1122,7 @@ impl Cagents {
                     self.refresh_palette();
                 } else {
                     self.palette.query = Some(query);
+                    self.palette.enter_waits = false;
                     self.filter_palette();
                 }
                 self.capture_first_palette_entry();
@@ -1198,11 +1208,12 @@ impl Cagents {
                 )))
             }
             Action::Submit => {
+                // The best file for what was typed may not be here yet.
+                if self.palette_files_pending() && self.palette_takes_late_files() {
+                    self.palette.enter_waits = true;
+                    return Task::none();
+                }
                 let Some(selected) = self.palette.selected.as_ref() else {
-                    // The file typed may be about to be listed.
-                    if self.palette_files_pending() {
-                        return Task::none();
-                    }
                     return self.update_palette(Action::Close);
                 };
                 if let EntryIdentity::File(..) = selected {
@@ -1900,6 +1911,7 @@ impl Cagents {
             .and_then(|entry| entry.identity.clone());
         self.palette.selected = selected;
         self.palette.moved = true;
+        self.palette.enter_waits = false;
         self.reveal_palette_selection()
     }
 
@@ -1926,6 +1938,7 @@ impl Cagents {
             .and_then(|entry| entry.identity.clone());
         self.palette.selected = selected;
         self.palette.moved = true;
+        self.palette.enter_waits = false;
         self.reveal_palette_selection()
     }
 
@@ -2030,6 +2043,7 @@ impl Cagents {
             self.palette.entries = Vec::new();
             self.palette.matches = Vec::new();
             self.palette.files = None;
+            self.palette.enter_waits = false;
             return;
         }
         let moving = self.palette_is_picker();
@@ -2058,16 +2072,24 @@ impl Cagents {
         }
     }
 
-    /// Shows results that came after the query was typed. The best of all is
-    /// highlighted, as if they had been there, unless the highlight was moved
-    /// since and what it is on is still listed. An Enter still held doesn't
-    /// run another result than the one it was pressed on.
+    /// Whether files that arrive now may take the highlight: nothing listed
+    /// has it, or a file it wasn't moved to does. Any other result it is on
+    /// keeps it, as Enter may be about to be pressed for that one.
+    fn palette_takes_late_files(&self) -> bool {
+        self.selected_palette_index().is_none()
+            || (!self.palette.moved
+                && matches!(self.palette.selected, Some(EntryIdentity::File(..))))
+    }
+
+    /// Shows results that came after the query was typed, and highlights the
+    /// best of all where [`Self::palette_takes_late_files`]. An Enter still
+    /// held doesn't run another result than the one it was pressed on.
     fn show_late_palette_results(&mut self) -> Task<Message> {
         if self.palette.query.is_none() {
             return Task::none();
         }
         self.filter_palette();
-        if !self.palette.moved || self.selected_palette_index().is_none() {
+        if self.palette_takes_late_files() {
             let before = self.palette.selected.take();
             self.capture_first_palette_entry();
             if self.palette.selected != before {
@@ -3008,7 +3030,10 @@ impl Cagents {
                 "Move pane to another project's channel…".into()
             }
             None if self.palette.move_pane.is_some() => "Move pane to channel…".into(),
-            None => "Search everything: / commands, > actions, @ panes, # channels, : line".into(),
+            None => {
+                "Search everything, files too: / commands, > actions, @ panes, # channels, : line"
+                    .into()
+            }
         };
         let input = crate::ui_controls::field::search(placeholder, query)
             .id(widget::Id::new("palette.query"))
