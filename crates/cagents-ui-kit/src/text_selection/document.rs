@@ -777,6 +777,8 @@ impl Operation for FindCaret {
 
 /// Scrolls the document's own scrollable, the first one met.
 struct ScrollBody<F> {
+    /// Whether that scrollable is anchored to its end.
+    from_end: bool,
     /// How far to go, given the part of the content on screen.
     by: F,
     visited: bool,
@@ -810,10 +812,14 @@ impl<F: FnMut(Rectangle) -> Vector + Send> Operation for ScrollBody<F> {
             to(translation.x, by.x, content.width, bounds.width),
             to(translation.y, by.y, content.height, bounds.height),
         );
-        if by.x.abs() > 0.01 || by.y.abs() > 0.01 {
+        // The scrollable draws at a whole-pixel offset, so the rest of a
+        // fractional height is no distance to go.
+        if by.x.abs() > 0.5 || by.y.abs() > 0.5 {
             self.changed = true;
+            // One anchored to its end counts its offset from there.
+            let y = if self.from_end { -by.y } else { by.y };
             state.scroll_by(
-                operation::scrollable::AbsoluteOffset { x: by.x, y: by.y },
+                operation::scrollable::AbsoluteOffset { x: by.x, y },
                 bounds,
                 content,
             );
@@ -822,15 +828,18 @@ impl<F: FnMut(Rectangle) -> Vector + Send> Operation for ScrollBody<F> {
 }
 
 /// Scrolls the first scrollable in `content` by as far as `by` says, given the
-/// part of it on screen. Returns whether it moved.
+/// part of it on screen. It is anchored to its end when `from_end`. Returns
+/// whether it moved.
 pub(super) fn scroll_first<Message>(
     content: &mut Element<'_, Message>,
     tree: &mut Tree,
     layout: Layout<'_>,
     renderer: &Renderer,
+    from_end: bool,
     by: impl FnMut(Rectangle) -> Vector + Send,
 ) -> bool {
     let mut scroll = ScrollBody {
+        from_end,
         by,
         visited: false,
         changed: false,
@@ -1120,6 +1129,7 @@ impl<'a, Message: 'a> Body<'a, Message> {
             &mut tree.children[0],
             layout,
             renderer,
+            false,
             by,
         )
     }
