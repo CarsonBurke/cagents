@@ -95,6 +95,7 @@ pub enum Capability {
     SearchFiles,
     SendOnce,
     ChatReopens,
+    ChatOwnWindow,
 }
 
 impl Capability {
@@ -181,6 +182,7 @@ impl Capability {
         Self::SearchFiles,
         Self::SendOnce,
         Self::ChatReopens,
+        Self::ChatOwnWindow,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -269,6 +271,7 @@ impl Capability {
             Self::SearchFiles => "device.files.search.v1",
             Self::SendOnce => "agent.send_once.v1",
             Self::ChatReopens => "chat.reopens.v1",
+            Self::ChatOwnWindow => "chat.own_window.v1",
         }
     }
 
