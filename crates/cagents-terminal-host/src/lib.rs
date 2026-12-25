@@ -35,6 +35,7 @@ pub mod terminal {
     pub use worker::holder::{
         inspect as inspect_holder, inspect_current as inspect_current_holder,
     };
+    pub use worker::stop_reading_output;
     pub use worker::{ADOPT_TERMINAL_BEFORE_COMMIT, set_torture_fault_hook};
     pub use worker::{InputHandoffRefusal, InputSettling};
     pub use worker::{UpgradePreview, UpgradeSnapshot, UpgradeView};
