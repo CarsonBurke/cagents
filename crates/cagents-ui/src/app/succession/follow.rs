@@ -394,11 +394,11 @@ mod tests {
                 if client.read_exact(&mut length).is_err() {
                     continue;
                 }
-                let mut ask = vec![0; u32::from_le_bytes(length) as usize];
+                let mut ask = vec![0; u32::from_be_bytes(length) as usize];
                 client.read_exact(&mut ask).unwrap();
                 let hello = serde_json::json!({ "hello": &*answers.lock().unwrap() });
                 let hello = serde_json::to_vec(&hello).unwrap();
-                let length = u32::try_from(hello.len()).unwrap().to_le_bytes();
+                let length = u32::try_from(hello.len()).unwrap().to_be_bytes();
                 client.write_all(&[&length[..], &hello].concat()).unwrap();
             }
         });
