@@ -321,8 +321,11 @@ impl Actor {
                 // it has yet to start, is closed as it is: no turn to stop.
                 let courier_only = self.adapter.busy_only_for_courier();
                 let busy = self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
-                if busy && !courier_only && !interrupt_sent && self.pending.is_empty() {
-                    match self.adapter.command(Command::Interrupt) {
+                // One read can bring the end of the interrupted turn together
+                // with the start of another, which needs its own interrupt.
+                let unstopped = !interrupt_sent || self.adapter.unstopped_turn_runs();
+                if busy && !courier_only && unstopped && self.pending.is_empty() {
+                    match self.adapter.interrupt_for_close() {
                         Ok(step) => {
                             // A provider that names a turn only once it has
                             // started holds the stop until then, and sends it
@@ -938,6 +941,26 @@ impl Actor {
         Ok(())
     }
 
+    /// Refuses every command the ended actor never took up, then closes the
+    /// queue, so that one sent from now on is refused as it is sent.
+    pub(super) fn refuse_queued(&mut self, reason: &str) {
+        while let Ok(request) = self.incoming.try_recv() {
+            match request {
+                CommandRequest::Actor(command, reply) => {
+                    let _effects = InputEffects(match &command {
+                        ActorCommand::RetainedProvider { effects, .. } => Some(effects.clone()),
+                        _ => None,
+                    });
+                    let _ = reply.send(Err(Rejection::Refused(reason.into())));
+                }
+                CommandRequest::CloseIfIdle(request) => {
+                    let _ = request.reply.send(Err(Rejection::Refused(reason.into())));
+                }
+            }
+        }
+        self.incoming = crossbeam_channel::never();
+    }
+
     /// Returns whether this batch granted an idle close.
     pub(super) fn drain_commands(&mut self, closing: bool) -> Result<bool, String> {
         let mut idle_close_granted = false;
@@ -1437,13 +1460,6 @@ impl Actor {
                 &command,
                 Command::Prompt { .. } | Command::RunScheduled { .. }
             ) && !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
-            let queues = matches!(
-                &command,
-                Command::Prompt {
-                    mode: super::super::PromptMode::Queue,
-                    ..
-                }
-            );
             // A scheduled run the provider refuses waits for the next idle
             // moment; the conversation has nothing to show for it.
             let scheduled_run = matches!(&command, Command::RunScheduled { .. });
@@ -1528,14 +1544,9 @@ impl Actor {
             };
             match prepared {
                 Ok(step) => {
-                    // Until the provider answers, a message only given to its
-                    // queue has started nothing that would end again.
-                    let starts_turn = starts_turn
-                        && !(queues
-                            && matches!(
-                                step.prompt_acknowledgement,
-                                Some(PromptAcknowledgement::Pending(_))
-                            ));
+                    // A message only given to the provider's queue has
+                    // started nothing that would end again.
+                    let starts_turn = starts_turn && !step.prompt_queued;
                     let prompt_request = match &step.prompt_acknowledgement {
                         Some(PromptAcknowledgement::Pending(request)) if interactive_prompt => {
                             Some(request.clone())
@@ -1848,6 +1859,10 @@ impl Actor {
             || !self.output.is_empty()
             || self.adapter.compaction_pending()
             || self.adapter.first_model_pending()
+            // Closed now, the provider could go on with what was stopped the
+            // next time it opens the conversation. A turn under way keeps it
+            // open by itself.
+            || (self.adapter.stop_unconfirmed() && !state.busy)
         {
             UpdateReadiness::Unready
         } else if state.holds_work() {
@@ -2085,6 +2100,7 @@ impl Actor {
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
+            prompt_queued: false,
             // Its messages begin the turn it starts, as follow-ups would.
             follow_ups: _,
             held_prompt: Some(HeldPrompt::Turn(request)),
@@ -2674,15 +2690,27 @@ impl Actor {
         if let Some((reply, outcome)) = courier_answer {
             let _ = reply.send(outcome);
         }
-        if let Some(PromptAcknowledgement::Settled { request, result }) =
-            step.prompt_acknowledgement
-            && let Some(index) = self
+        for (request, result) in step
+            .prompt_acknowledgement
+            .map_or_else(Vec::new, PromptAcknowledgement::settled)
+        {
+            if let Some(index) = self
                 .prompt_replies
                 .iter()
                 .position(|(pending, _)| *pending == request)
-            && let Some((_, reply)) = self.prompt_replies.remove(index)
-        {
-            let _ = reply.send(result.map_err(Rejection::Refused));
+                && let Some((_, reply)) = self.prompt_replies.remove(index)
+            {
+                let _ = reply.send(result.map_err(|reason| {
+                    // The adapter may be unable to tell what became of it.
+                    if crate::chat::failure::DeliveryOutcome::parse(&reason)
+                        .is_some_and(|outcome| outcome.unknown)
+                    {
+                        Rejection::Unacknowledged(reason)
+                    } else {
+                        Rejection::Refused(reason)
+                    }
+                }));
+            }
         }
         if self.first_model_reply.is_some()
             && !self.adapter.first_model_pending()

@@ -143,7 +143,7 @@ fn pull_requests_are_listed_around_an_open_one() {
         with("comet", "d", 4, 1),
     ];
     let mut state = viewing(board(&["atlas", "comet"], items.clone()), Vec::new());
-    state.set_pull_request_filter(PullRequestFilter::Any);
+    state.set_pull_request_filter(PullRequestFilter::With);
     let beside = |state: &State, project: &str, number, forward| -> Vec<u64> {
         let project = format!("/{project}/.git");
         (state
@@ -171,7 +171,7 @@ fn pull_requests_are_listed_around_an_open_one() {
         with("atlas", "d", 7, 4),
     ];
     let mut state = viewing(board(&["atlas"], twice.clone()), Vec::new());
-    state.set_pull_request_filter(PullRequestFilter::Any);
+    state.set_pull_request_filter(PullRequestFilter::With);
     state.go_on_from(CardRef::of(&twice[0]));
     assert_eq!(beside(&state, "atlas", 5, true), [6, 7]);
     state.go_on_from(CardRef::of(&twice[2]));
@@ -202,6 +202,8 @@ fn pressing(key: &str, modifiers: Modifiers) -> keyboard::Event {
         "Up" => Key::Named(Named::ArrowUp),
         "Home" => Key::Named(Named::Home),
         "End" => Key::Named(Named::End),
+        "PageDown" => Key::Named(Named::PageDown),
+        "PageUp" => Key::Named(Named::PageUp),
         "Enter" => Key::Named(Named::Enter),
         "Escape" => Key::Named(Named::Escape),
         character => Key::Character(character.into()),
@@ -215,6 +217,15 @@ fn pressing(key: &str, modifiers: Modifiers) -> keyboard::Event {
         text: None,
         repeat: false,
     }
+}
+
+/// The key of `code` pressed on a layout that types `character` with it.
+fn typing(character: &str, code: keyboard::key::Code, modifiers: Modifiers) -> keyboard::Event {
+    let mut event = pressing(character, modifiers);
+    if let keyboard::Event::KeyPressed { physical_key, .. } = &mut event {
+        *physical_key = keyboard::key::Physical::Code(code);
+    }
+    event
 }
 
 /// Presses a key the view answers, and does what it asks for.
@@ -392,7 +403,7 @@ fn leaving_a_page_returns_the_keyboard_to_its_row() {
 #[test]
 fn typing_finds_work_and_enter_opens_the_first() {
     let mut state = viewing(two_projects(), Vec::new());
-    state.update(Action::Step(1));
+    state.update(Action::Step(ListStep::Next));
     // As the project's name does.
     state.update(Action::Query("s".into()));
     assert_eq!(shown(&state), ["First", "Second", "1 older"]);
@@ -418,7 +429,7 @@ fn typing_finds_work_and_enter_opens_the_first() {
 
     // Escape empties the field, then leaves it for the list.
     state.update(Action::Query("third".into()));
-    state.update(Action::Step(1));
+    state.update(Action::Step(ListStep::Next));
     let effects = state.update(Action::ClearFilter);
     assert!(matches!(effects[..], [Effect::Focus(_)]), "{effects:?}");
     assert_eq!(shown(&state).len(), 6);
@@ -447,13 +458,14 @@ fn a_list_of_pull_requests_waits_for_github_before_it_says_there_are_none() {
         assert!(shown(&state).is_empty());
         state
     };
-    let none = "Nothing with a pull request";
+    let none = "No open pull requests";
     let mut state = on(work::Forge::Pending, None);
     assert!(says(&state, "Reading your work…"));
-    assert!(!says(&state, none) && !says(&state, "Show all"));
+    assert!(!says(&state, none) && !says(&state, "Show 3 in Branches"));
     // The other project's have been read.
     state.update(Action::Project(Some("/comet/.git".into())));
-    assert!(says(&state, "Nothing with a pull request in comet"));
+    state.update(Action::PullRequests(PullRequestFilter::With));
+    assert!(says(&state, "No open pull requests in comet"));
 
     // Git couldn't be read, so GitHub won't be asked.
     assert!(says(
@@ -461,27 +473,20 @@ fn a_list_of_pull_requests_waits_for_github_before_it_says_there_are_none() {
         none
     ));
 
-    let mut state = on(
-        work::Forge::Unavailable {
-            reason: "gh is not signed in".into(),
-        },
-        None,
-    );
+    let unavailable = || work::Forge::Unavailable {
+        reason: "gh is not signed in".into(),
+    };
+    let mut state = on(unavailable(), None);
     assert!(says(&state, "Couldn’t read the pull requests"));
-    assert!(says(&state, "Show all"));
-    // Another choice beside it doesn't hide the cause.
-    state.update(Action::WorkedOn(true));
-    assert!(says(&state, "Couldn’t read the pull requests"));
-    // Nor does a search, which may be for one of those.
+    assert!(says(&state, "Show 3 in Branches"));
+    // Nor does a search hide the cause, which may be for one of those.
     state.update(Action::Query("nowhere".into()));
     assert!(says(&state, "The pull requests couldn’t be read."));
 
     // With no branch to offer in their place either.
     let mut board = two_projects();
     board.items.clear();
-    board.projects[0].forge = work::Forge::Unavailable {
-        reason: "gh is not signed in".into(),
-    };
+    board.projects[0].forge = unavailable();
     let mut state = viewing(board, Vec::new());
     state.update(Action::PullRequests(PullRequestFilter::With));
     assert!(says(&state, "Couldn’t read the pull requests"));
@@ -494,85 +499,142 @@ fn a_list_of_pull_requests_waits_for_github_before_it_says_there_are_none() {
     assert!(says(&on(synced, None), none));
 }
 
-/// With nothing listed, the view says what was looked for, or which choices
-/// leave nothing. Work that only those hide is one press away, and what is
-/// typed stays.
+/// Two projects' branches, and one pull request of the second.
+fn with_a_pull_request() -> Board {
+    let mut board = two_projects();
+    let mut opened = branch("comet", "d", "wip", 1);
+    opened.pull_request = Some(pull_request(48, "Keep labels upright"));
+    board.items.push(opened);
+    board
+}
+
+/// Work that has no pull request yet is not behind an empty list: it opens on
+/// the branches, and on the pull requests again once there is one.
 #[test]
-fn an_empty_list_says_what_hides_the_work_and_offers_it_again() {
+fn a_project_without_a_pull_request_opens_on_its_branches() {
+    let mut state = viewing(two_projects(), Vec::new());
+    state.set_pull_request_filter(PullRequestFilter::With);
+    assert_eq!(state.pull_request_filter(), PullRequestFilter::Without);
+    assert_eq!(shown(&state).len(), 6);
+
+    state.show_board(Some(&Arc::new(with_a_pull_request())));
+    state.shown_again(true);
+    assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
+    assert_eq!(shown(&state), ["Keep labels upright"]);
+
+    // So does each project, and the choice that is kept stays what it was.
+    let project = |name: &str| Action::Project(Some(format!("/{name}/.git").into()));
+    assert!(state.update(project("atlas")).is_empty());
+    assert_eq!(state.pull_request_filter(), PullRequestFilter::Without);
+    state.update(project("comet"));
+    assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
+
+    // Nor is a tab chosen by looking for a branch in the other projects.
+    state.update(project("atlas"));
+    state.update(Action::Query("third".into()));
+    assert!(says(&state, "Look in all projects"));
+    let effects = state.update(Action::ShowElsewhere);
+    assert!(matches!(effects[..], [Effect::Reveal(_)]), "{effects:?}");
+    assert_eq!(shown(&state), ["Third"]);
+    // The window hands over what the settings keep after every change.
+    state.set_pull_request_filter(PullRequestFilter::With);
+    state.shown_again(true);
+    assert_eq!(shown(&state), ["Third"]);
+    state.update(Action::Query(String::new()));
+
+    // Someone who asks for the pull requests is shown that there are none.
+    state.update(project("atlas"));
+    state.update(Action::PullRequests(PullRequestFilter::With));
+    assert!(says(&state, "No open pull requests in atlas"));
+    state.show_board(Some(&Arc::new(two_projects())));
+    state.shown_again(true);
+    assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
+
+    // GitHub may still have some.
+    for forge in [
+        work::Forge::Pending,
+        work::Forge::Unavailable {
+            reason: "gh is not signed in".into(),
+        },
+    ] {
+        let mut board = two_projects();
+        board.projects[0].forge = forge;
+        let mut state = viewing(board, Vec::new());
+        state.set_pull_request_filter(PullRequestFilter::With);
+        assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
+    }
+}
+
+/// With nothing listed, the view says what there is none of. Work under the
+/// other tab or in another project is one press away, and what is typed
+/// stays.
+#[test]
+fn an_empty_list_says_what_it_lacks_and_where_there_is_work() {
     let mut state = viewing(two_projects(), Vec::new());
     state.update(Action::Query("no such thing".into()));
     assert!(says(&state, "Nothing matches “no such thing”"));
-    assert!(!says(&state, "Show all"), "there is nothing more to show");
+    assert!(state.elsewhere().is_none(), "there is nothing more to show");
+    assert!(state.update(Action::ShowElsewhere).is_empty());
 
-    let project = |name: &str| Action::Project(Some(format!("/{name}/.git").into()));
     let with = || Action::PullRequests(PullRequestFilter::With);
-    let without = || Action::PullRequests(PullRequestFilter::Without);
-    for (choices, words) in [
-        (vec![with()], "Nothing with a pull request"),
-        (vec![Action::WorkedOn(true)], "Nothing being worked on"),
-        (
-            vec![Action::WorkedOn(true), without()],
-            "Nothing matches these filters",
-        ),
-        (
-            vec![project("atlas"), with()],
-            "Nothing with a pull request in atlas",
-        ),
-        (vec![project("empty")], "Nothing in empty"),
-    ] {
-        let mut state = viewing(two_projects(), Vec::new());
-        for choice in choices {
-            state.update(choice);
-        }
-        assert!(shown(&state).is_empty(), "{words}");
-        assert!(says(&state, words), "{words}");
-        assert!(says(&state, "Show all"), "{words}");
-        state.update(Action::ShowAll);
-        assert_eq!(shown(&state).len(), 6, "{words}");
-    }
-
-    // The keyboard goes on in the list.
     let mut state = viewing(two_projects(), Vec::new());
     state.update(with());
-    state.update(Action::Query("third".into()));
-    assert!(says(&state, "Nothing matches “third”"));
-    assert!(says(
-        &state,
-        "Branches without a pull request are left out."
-    ));
-    let effects = state.update(Action::ShowAll);
-    assert!(matches!(effects[..], [Effect::Reveal(_)]), "{effects:?}");
-    assert_eq!(shown(&state), ["Third"]);
-    assert_eq!(current(&state).as_deref(), Some("Third"));
-
-    // Only that search was widened. The settings, taken again as the list is
-    // read, leave it so, and the list goes back to them once it is cleared.
-    state.set_pull_request_filter(PullRequestFilter::With);
-    assert_eq!(shown(&state), ["Third"]);
-    state.update(Action::ClearFilter);
-    assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
-
-    // Its project comes back with it.
-    state.update(project("comet"));
-    state.update(Action::Query("third".into()));
-    state.update(Action::ShowAll);
-    assert_eq!(state.filter.project, None);
-    state.update(Action::ClearFilter);
-    assert_eq!(state.filter.project, Some("/comet/.git".into()));
-    state.update(Action::Project(None));
-
-    // Pressed with nothing typed, it is a choice about the list, and kept.
-    let effects = state.update(Action::ShowAll);
+    assert!(says(&state, "No open pull requests"));
+    // The old row is not counted, as the tab doesn't count it.
+    assert!(says(&state, "Show 3 in Branches"));
+    let effects = state.update(Action::ShowElsewhere);
     assert!(
         matches!(
             effects[..],
             [
                 Effect::Reveal(_),
-                Effect::SavePullRequestFilter(PullRequestFilter::Any)
+                Effect::SavePullRequestFilter(PullRequestFilter::Without)
             ]
         ),
         "{effects:?}"
     );
+    assert_eq!(shown(&state).len(), 6);
+
+    // The keyboard goes on in the list.
+    state.update(with());
+    state.update(Action::Query("third".into()));
+    assert!(says(&state, "Nothing matches “third”"));
+    assert!(says(&state, "Show 1 in Branches"));
+    state.update(Action::ShowElsewhere);
+    assert_eq!(shown(&state), ["Third"]);
+    assert_eq!(current(&state).as_deref(), Some("Third"));
+
+    // It is in another project, which no setting keeps.
+    state.update(Action::Project(Some("/atlas/.git".into())));
+    assert!(says(&state, "Nothing matches “third”"));
+    assert!(says(&state, "Look in all projects"));
+    let effects = state.update(Action::ShowElsewhere);
+    assert!(matches!(effects[..], [Effect::Reveal(_)]), "{effects:?}");
+    assert_eq!(state.filter.project, None);
+    assert_eq!(shown(&state), ["Third"]);
+
+    let mut state = viewing(two_projects(), Vec::new());
+    state.update(Action::PullRequests(PullRequestFilter::Without));
+    state.update(Action::Project(Some("/empty/.git".into())));
+    assert!(says(&state, "No branches without a pull request in empty"));
+    assert!(says(&state, "Look in all projects"));
+}
+
+/// The daemon sends the board again each time it has read the projects. The
+/// rows are worked out again only when that found something.
+#[test]
+fn a_board_with_the_same_work_leaves_the_rows_alone() {
+    let mut state = viewing(two_projects(), Vec::new());
+    state.rows[0].title = "As it was".into();
+    let mut later = two_projects();
+    later.generated_at_unix_ms += 5_000;
+    later.projects[0].scanned_at_unix_ms = Some(NOW + 5_000);
+    state.show_board(Some(&Arc::new(later.clone())));
+    assert_eq!(state.rows[0].title, "As it was");
+    assert_eq!(state.board.as_deref(), Some(&later), "but it is the board");
+    later.items[0].subject = Some("Reworded".into());
+    state.show_board(Some(&Arc::new(later)));
+    assert!(state.rows.iter().all(|row| row.title != "As it was"));
 }
 
 /// While someone goes through the list, work that changes stays where it is
@@ -581,8 +643,8 @@ fn an_empty_list_says_what_hides_the_work_and_offers_it_again() {
 #[test]
 fn rows_hold_their_places_until_the_person_comes_back() {
     let mut state = viewing(two_projects(), Vec::new());
-    state.update(Action::Step(1));
-    state.update(Action::Step(1));
+    state.update(Action::Step(ListStep::Next));
+    state.update(Action::Step(ListStep::Next));
     assert_eq!(current(&state).as_deref(), Some("Second"));
     let changed = board(
         &["atlas", "comet"],
@@ -665,8 +727,8 @@ fn no_project_offers_a_folder_to_open() {
 fn the_rows_are_options_the_keyboard_moves_through_and_keep_their_node() {
     use iced_accessibility::{A11yId, accesskit::NodeId};
     let mut state = viewing(two_projects(), Vec::new());
-    state.update(Action::Step(1));
-    let effects = state.update(Action::Step(1));
+    state.update(Action::Step(ListStep::Next));
+    let effects = state.update(Action::Step(ListStep::Next));
     let focused = match effects.as_slice() {
         [Effect::Reveal(id)] => NodeId::from(A11yId::from(id.clone())),
         effects => panic!("{effects:?}"),
@@ -699,7 +761,7 @@ fn the_rows_are_options_the_keyboard_moves_through_and_keep_their_node() {
     }));
 }
 
-/// Beneath its title a row says what holds its work up before what it is
+/// Beneath its title a row says all that holds its work up before what it is
 /// about, and only while GitHub's word on it is recent. A screen reader
 /// hears the row as it is drawn.
 #[test]
@@ -737,8 +799,8 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     let passing = name(&item);
     assert!(
         passing.starts_with(
-            "Open Keep labels upright, open pull request #48, \
-             Labels stay upright while the map turns., Checks: 3 passed, \
+            "Open Keep labels upright, open pull request #48, Checks: 3 passed, \
+             Labels stay upright while the map turns, \
              3 files, 40 lines added, 2 lines removed, "
         ),
         "{passing}"
@@ -751,7 +813,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     });
     let failing = name(&item);
     assert!(
-        failing.contains("#48, 2 checks fail, Checks: 2 failing, 3 passed, 3 files"),
+        failing.contains("#48, 2 checks fail, Checks: 2 failing, 3 passed, Labels stay"),
         "{failing}"
     );
     // GitHub was asked whether it conflicts, and doesn't know yet.
@@ -770,7 +832,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     });
     let conflicting = name(&item);
     assert!(
-        conflicting.contains("#48, Has merge conflicts, Checks: 2 failing, 3 passed, 3 files"),
+        conflicting.contains("#48, Has merge conflicts, 2 checks fail, Checks: 2 failing"),
         "{conflicting}"
     );
     set(&mut item, |pull_request| {
@@ -779,7 +841,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     });
     let reviewed = name(&item);
     assert!(
-        reviewed.contains("#48, Changes requested, Checks: 2 failing, 3 passed, 3 files"),
+        reviewed.contains("#48, Changes requested, 2 checks fail, Checks: 2 failing"),
         "{reviewed}"
     );
     set(&mut item, |pull_request| {
@@ -796,7 +858,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     }];
     let asking = name(&item);
     assert!(
-        asking.contains("#48, Waiting for your answer, Has merge conflicts, Checks: "),
+        asking.contains("#48, Waiting for your answer, Has merge conflicts, 2 checks fail, "),
         "{asking}"
     );
 
@@ -864,10 +926,7 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
 
     let author = state(&item, &[(session(1), cut_off(None))]);
     let name = row_name(&author);
-    assert!(
-        name.starts_with("Open Filed, local, Cut off. Open its chat to carry on, "),
-        "{name}"
-    );
+    assert!(name.starts_with("Open Filed, local, Cut off, "), "{name}");
     let stranger = state(&item, &[(session(2), cut_off(None))]);
     assert!(!row_name(&stranger).contains("Cut off"));
 
@@ -884,12 +943,12 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
     let limited = state(&item, &[(session(2), limit.clone())]);
     let name = row_name(&limited);
     assert!(name.contains(", Out of usage until 17:00, "), "{name}");
-    assert!(!name.contains("an agent is working"), "{name}");
+    assert!(!name.contains("Being worked on"), "{name}");
     let both = state(
         &item,
         &[(session(1), cut_off(None)), (session(2), limit.clone())],
     );
-    assert!(row_name(&both).contains(", Cut off. "));
+    assert!(row_name(&both).contains(", Cut off, "));
     item.sessions = vec![agent(2, ActivityState::Idle)];
     let mut two = state(
         &item,
@@ -902,18 +961,23 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
     settled.sort();
     assert_eq!(settled, [session(1), session(2)]);
     item.sessions = vec![agent(2, ActivityState::Approval)];
-    let asking = row_name(&state(&item, &[(session(2), limit.clone())]));
+    let mut waits = state(&item, &[(session(2), limit.clone())]);
+    let asking = row_name(&waits);
     assert!(asking.contains("Waiting for your permission"), "{asking}");
     assert!(!asking.contains("Out of usage"), "{asking}");
+    // Its question is answered in its chat, a key away.
+    waits.update(Action::Step(ListStep::Next));
+    let opens = waits.key(&pressing("c", Modifiers::empty()));
+    assert!(matches!(opens, Some(Action::OpenChat(chat)) if chat == session(2)));
 
     // Tried again, it is at work before the daemon takes its record back.
     item.sessions = vec![agent(2, ActivityState::Working)];
     let again = row_name(&state(&item, &[(session(2), cut_off(None))]));
-    assert!(again.contains("an agent is working"), "{again}");
+    assert!(again.contains("Being worked on"), "{again}");
     assert!(!again.contains("Cut off"), "{again}");
     // A command it left running doesn't make up for a turn that ended early.
     item.sessions = vec![agent(2, ActivityState::LeftRunning)];
-    assert!(row_name(&state(&item, &[(session(2), cut_off(None))])).contains(", Cut off. "));
+    assert!(row_name(&state(&item, &[(session(2), cut_off(None))])).contains(", Cut off, "));
 
     item.sessions = vec![agent(3, ActivityState::Working)];
     let carried_on = state(&item, &[(session(1), cut_off(None))]);
@@ -2354,7 +2418,7 @@ fn a_projects_mark_selects_all_of_its_rows_and_lets_them_go() {
     let mark = |state: &mut State, project: &str| {
         state.update(Action::CheckProject(project.into()));
     };
-    state.update(Action::Step(1));
+    state.update(Action::Step(ListStep::Next));
     state.update(Action::ToggleCurrent);
     mark(&mut state, "/atlas/.git");
     assert_eq!(picked(&state), ["First", "Second"]);
@@ -2372,8 +2436,8 @@ fn the_keyboard_arrives_on_a_row() {
     let mut state = inbox();
     let first = state.shown[0].clone();
     assert_eq!(state.keyboard_focus(), Some(row_id(&first)));
-    state.update(Action::Step(1));
-    state.update(Action::Step(1));
+    state.update(Action::Step(ListStep::Next));
+    state.update(Action::Step(ListStep::Next));
     let second = state.shown[1].clone();
     assert_eq!(state.keyboard_focus(), Some(row_id(&second)));
 }
@@ -2566,6 +2630,59 @@ fn shift_and_the_arrows_select_up_to_the_row_reached() {
     assert_eq!(picked(&state), ["First", "Second", "Third"]);
 }
 
+/// The page keys go as far as still shows the row they left, and select with
+/// Shift as the arrows do.
+#[test]
+fn page_keys_step_by_what_the_list_shows() {
+    let none = Modifiers::empty();
+    let mut state = inbox();
+    // Room for three rows.
+    let height = list::height_of(&[Line::Row(0), Line::Row(1), Line::Row(2)]);
+    state.scroll.set((0.0, height));
+    press(&mut state, "Home", none);
+    let mut walked = Vec::new();
+    for key in ["PageDown", "PageDown", "PageDown", "PageUp"] {
+        press(&mut state, key, none);
+        walked.extend(current(&state));
+    }
+    assert_eq!(
+        walked,
+        ["Candidate 3", "Candidate 5", "Candidate 6", "Candidate 4"]
+    );
+    press(&mut state, "Home", none);
+    press(&mut state, "PageDown", Modifiers::SHIFT);
+    assert_eq!(
+        picked(&state),
+        ["Candidate 1", "Candidate 2", "Candidate 3"]
+    );
+}
+
+/// The letters the view answers are found by their keys on a layout of
+/// another script.
+#[test]
+fn letters_answer_on_cyrillic_and_greek_layouts() {
+    use keyboard::key::Code;
+    let none = Modifiers::empty();
+    let mut state = listed(vec![candidate(1, "One", 10)]);
+    state.set_halts(HashMap::from([(session(1), cut_off(None))]));
+    press(&mut state, "Home", none);
+    assert!(matches!(
+        state.key(&typing("ф", Code::KeyA, Modifiers::CTRL)),
+        Some(Action::SelectAll)
+    ));
+    for character in ["с", "ψ"] {
+        assert!(matches!(
+            state.key(&typing(character, Code::KeyC, none)),
+            Some(Action::OpenChat(chat)) if chat == session(1)
+        ));
+    }
+    state.open_page(id(1));
+    assert!(matches!(
+        state.key(&typing("с", Code::KeyC, none)),
+        Some(Action::Page(page::Action::FocusComposer))
+    ));
+}
+
 /// Before the list is drawn, no key acts on rows nobody sees.
 #[test]
 fn keys_wait_for_the_list() {
@@ -2576,7 +2693,7 @@ fn keys_wait_for_the_list() {
     }
     assert!(state.key(&pressing("a", Modifiers::CTRL)).is_none());
     assert!(state.update(Action::OpenCurrent).is_empty());
-    assert!(state.update(Action::Step(1)).is_empty());
+    assert!(state.update(Action::Step(ListStep::Next)).is_empty());
     read(&mut state, Ok(Vec::new()));
     assert_eq!(press(&mut state, "Down", Modifiers::empty()).len(), 1);
 }
@@ -2755,14 +2872,13 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
     let widths = [900.0, 360.0, 285.0];
     let header = assert_controls_whole(|| view.header(), 1_200.0, &widths);
     for expected in [
-        "Filter 4 candidates",
+        "Filter candidates",
         "Choose project",
         "Board",
         "Worktrees",
         "Candidates",
-        "Only what an agent is on, 1 candidate",
-        "Only here, no pull request yet, 3 candidates",
-        "Pull requests, 1 candidate",
+        "Pull requests: 1",
+        "Branches without a pull request: 3",
     ] {
         assert!(header.iter().any(|name| name == expected), "{header:?}");
     }
@@ -3260,7 +3376,7 @@ fn a_row_says_where_its_work_is_in_the_steward_queue() {
         branch("atlas", "b", "Second", 2),
     ];
     let mut state = viewing(board(&["atlas"], items.to_vec()), Vec::new());
-    assert!(!row_name(&state).contains("steward"));
+    assert!(!row_name(&state).contains("stewarded"));
     let queue = Queue {
         entries: vec![
             entry(ItemRef::of(&items[1]), Stage::Queued),
@@ -3268,12 +3384,54 @@ fn a_row_says_where_its_work_is_in_the_steward_queue() {
         ],
     };
     state.set_steward(Some(Arc::new(queue)));
-    let said = "Queued 2 in the steward queue";
+    let said = ", Will be stewarded, ";
     assert!(row_name(&state).contains(said), "{}", row_name(&state));
     state.show_board(Some(&Arc::new(board(&["atlas"], vec![items[0].clone()]))));
     assert!(row_name(&state).contains(said), "{}", row_name(&state));
     state.set_steward(None);
-    assert!(!row_name(&state).contains("steward"));
+    assert!(!row_name(&state).contains("stewarded"));
+}
+
+/// Work that was to be merged says that no pull request was found from its
+/// branch once GitHub was read after its run ended.
+#[test]
+fn a_row_to_be_merged_says_that_no_pull_request_was_found_for_it() {
+    use crate::steward_ui::test_support::entry;
+    use steward::{Mode, Queue, State as Stage};
+    let item = branch("atlas", "a", "First", 1);
+    let detached = Item {
+        key: work::ItemKey::Worktree("/trees/atlas-a".into()),
+        ..item.clone()
+    };
+    let name = |item: &Item, forge: work::Forge| {
+        let mut done = entry(ItemRef::of(item), Stage::Done);
+        done.mode = Mode::Merge;
+        done.finished_at_unix_ms = Some(NOW);
+        let mut board = board(&["atlas"], vec![item.clone()]);
+        board.projects[0].forge = forge;
+        let mut state = viewing(board, Vec::new());
+        state.set_steward(Some(Arc::new(Queue {
+            entries: vec![done],
+        })));
+        row_name(&state)
+    };
+    let synced = |at_unix_ms| work::Forge::Synced {
+        at_unix_ms,
+        error: None,
+    };
+    let known = ", Stewarded, but no pull request was found, ";
+    let unknown = ", Stewarded, ";
+    let later = NOW + 5 * 60_000;
+    for (item, forge, said) in [
+        (&item, synced(later), known),
+        (&item, synced(NOW), unknown),
+        (&item, work::Forge::Pending, unknown),
+        (&item, work::Forge::NotGitHub, unknown),
+        (&detached, synced(later), unknown),
+    ] {
+        let name = name(item, forge);
+        assert!(name.contains(said), "{name}");
+    }
 }
 
 #[test]
@@ -3325,6 +3483,100 @@ fn the_selected_work_is_marked_for_the_steward_queue() {
         }
     );
     assert_eq!(picked(&state), ["First", "Second"]);
+}
+
+/// One key puts the row it is on in the steward queue and takes it off again,
+/// or does so for all that are selected.
+#[test]
+fn s_marks_for_stewarding_and_takes_the_mark_back() {
+    use crate::steward_ui::test_support::entry;
+    use steward::{Queue, Request, State as Stage};
+    let items = [
+        branch("atlas", "a", "First", 1),
+        branch("atlas", "b", "Second", 2),
+    ];
+    let mut state = viewing(board(&["atlas"], items.to_vec()), Vec::new());
+    state.update(Action::Step(ListStep::Next));
+    let key = pressing("s", Modifiers::empty());
+    assert!(state.key(&key).is_none(), "there is no queue");
+    let asked = |state: &mut State| match &press(state, "s", Modifiers::empty())[..] {
+        [] => None,
+        [Effect::Steward(steward_ui::Command::Ask(asked))] => Some(asked.clone()),
+        effects => panic!("{effects:?}"),
+    };
+    let marks = |items: &[Item]| {
+        Some(Request::Mark {
+            items: items.iter().map(ItemRef::of).collect(),
+            mode: steward::Mode::Soft,
+        })
+    };
+    state.set_steward(Some(Arc::default()));
+    assert_eq!(asked(&mut state), marks(&items[..1]));
+
+    let waiting = entry(ItemRef::of(&items[0]), Stage::Queued);
+    let ids = vec![waiting.id];
+    state.set_steward(Some(Arc::new(Queue {
+        entries: vec![waiting],
+    })));
+    assert_eq!(asked(&mut state), Some(Request::Remove { ids }));
+    // Of two selected, the one not marked yet is.
+    state.update(Action::SelectAll);
+    assert_eq!(asked(&mut state), marks(&items[1..]));
+
+    // An agent has it, so there is nothing to take back.
+    state.update(Action::ClearSelection);
+    state.set_steward(Some(Arc::new(Queue {
+        entries: vec![entry(ItemRef::of(&items[0]), Stage::Running)],
+    })));
+    assert_eq!(asked(&mut state), None);
+}
+
+/// A pull request that lacks commits made in its worktree is not all there is
+/// to review. A branch without one has nothing to be behind.
+#[test]
+fn a_row_says_that_commits_of_its_pull_request_were_not_pushed() {
+    let said = "Has commits that aren’t pushed";
+    let mut item = branch("atlas", "a", "wip", 1);
+    item.head_comparison = Some(work::HeadComparison {
+        unpushed: Some(true),
+        unpulled: None,
+    });
+    let name = |item: &Item| row_name(&viewing(board(&["atlas"], vec![item.clone()]), Vec::new()));
+    assert!(!name(&item).contains(said));
+    item.pull_request = Some(pull_request(48, "Keep labels upright"));
+    assert!(name(&item).contains(said), "{}", name(&item));
+    item.head_comparison = Some(work::HeadComparison {
+        unpushed: Some(false),
+        unpulled: Some(true),
+    });
+    assert!(!name(&item).contains(said));
+}
+
+/// A row is as tall as what there is to say of it, up to two lines, or three
+/// in a list beside another pane.
+#[test]
+fn a_row_is_as_tall_as_its_words() {
+    let height = |summary: Option<&str>, width: f32| {
+        let mut item = branch("atlas", "a", "First", 1);
+        item.summary = summary.map(str::to_owned);
+        let state = viewing(board(&["atlas"], vec![item]), Vec::new());
+        let work = work_ui::State::default();
+        crate::ui_controls::accessibility_probe::control_bounds(
+            state.view(&work, false, &crate::daemon_health::State::Responsive),
+            width,
+        )
+        .into_iter()
+        .find(|(name, _)| name.starts_with("Open First, "))
+        .map(|(_, bounds)| bounds.height)
+        .expect("the row")
+    };
+    let long = "Labels stay upright while the map turns under them. ".repeat(12);
+    let line = height(Some("Labels stay upright."), 900.0) - height(None, 900.0);
+    assert!(line > 0.0);
+    let lines = |tall: f32| ((tall - height(None, 900.0)) / line).round() as u32;
+    assert_eq!(lines(height(Some(&long), 900.0)), 2);
+    assert_eq!(lines(height(Some("Labels stay upright."), 420.0)), 1);
+    assert_eq!(lines(height(Some(&long), 420.0)), 3);
 }
 
 /// Why the queue couldn't be changed is said on the page that asked, or by

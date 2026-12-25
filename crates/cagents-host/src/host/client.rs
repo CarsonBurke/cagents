@@ -1632,11 +1632,6 @@ pub(super) fn process_request(
     ))
 }
 
-/// No client sends this yet; its GitHub read has already spent part of the
-/// 120-second device-operation deadline before the writer is wanted. Cleanup is
-/// routine, so it waits for a free gate without holding anyone back.
-const MERGED_WORKTREE_REMOVAL_PATIENCE: Duration = Duration::from_secs(10);
-
 /// The requests that hold the control gate exclusively, and how long each waits
 /// for it: half of what its client allows for the reply, leaving the other
 /// half for admitted work.
@@ -1991,19 +1986,10 @@ fn answer_wire_request(
     })?;
     let gate = control_gate(host);
     if let ClientRequest::DeviceOperation {
-        operation:
-            crate::device_service::Operation::RemoveMergedWorktree {
-                request: removal_request,
-            },
+        operation: crate::device_service::Operation::RemoveMergedWorktree { .. },
     } = &request
     {
-        return own_admission::remove_merged_worktree(
-            host,
-            client_id,
-            &gate,
-            &request,
-            removal_request,
-        );
+        return own_admission::keep_merged_worktree(host, client_id, &gate, &request);
     }
     if let ClientRequest::DeviceOperation {
         operation: crate::device_service::Operation::CloseTerminalProof(proof),
