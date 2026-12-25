@@ -627,6 +627,25 @@ impl Batch {
         // A crash before rename leaves a hard link to "pending", which restore
         // skips. Both operations use the same held destination directory.
         let recovery = self.directory.descriptor();
+        // SAFETY: the call takes no arguments and can't fail.
+        if metadata.is_file() && metadata.uid() != unsafe { libc::geteuid() } {
+            // Putting a file back can take a hard link, which another user's
+            // file may refuse. That is found out while it is still in place.
+            // SAFETY: both names are single components and both directory
+            // descriptors stay open.
+            let linked = unsafe {
+                libc::linkat(parent.descriptor(), old.as_ptr(), recovery, new.as_ptr(), 0)
+            };
+            if linked != 0 {
+                let error = io::Error::last_os_error();
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("it belongs to another user and can't be kept for undo: {error}"),
+                ));
+            }
+            fs_safety::unlink_within(&self.directory, OsStr::new(&slot))
+                .map_err(io::Error::other)?;
+        }
         // SAFETY: both names are single components and the retained directory
         // descriptor stays open through linkat.
         if unsafe { libc::linkat(recovery, c"pending".as_ptr(), recovery, new.as_ptr(), 0) } != 0 {
@@ -637,10 +656,7 @@ impl Batch {
         let result =
             unsafe { libc::renameat(parent.descriptor(), old.as_ptr(), recovery, new.as_ptr()) };
         if result != 0 {
-            let error = io::Error::last_os_error();
-            fs_safety::unlink_within(&self.directory, OsStr::new(&slot))
-                .map_err(io::Error::other)?;
-            return Err(error);
+            return self.not_taken(OsStr::new(&slot), io::Error::last_os_error());
         }
         let slot = OsStr::new(&slot);
         let preserved = self.seal(slot, metadata);
@@ -659,6 +675,30 @@ impl Batch {
         }
         self.kept = true;
         Ok(None)
+    }
+
+    /// Settles a move into `slot` that failed with `error`. On a network folder
+    /// it may have happened all the same, and then the slot has the only copy.
+    fn not_taken(&mut self, slot: &OsStr, error: io::Error) -> io::Result<Option<String>> {
+        // Opened, since a network folder may remember an entry that is gone.
+        let placeholder = fs_safety::open_beneath(&self.directory, Path::new(slot))
+            .map_err(io::Error::other)
+            .and_then(|file| file.metadata())
+            .and_then(|slot| {
+                fs_safety::metadata_beneath(&self.directory, Path::new(PENDING))
+                    .map(|pending| identity(&pending) == identity(&slot))
+                    .map_err(io::Error::other)
+            });
+        if matches!(placeholder, Ok(true)) {
+            // Left behind, it restores nothing.
+            let _ = fs_safety::unlink_within(&self.directory, slot);
+            return Err(error);
+        }
+        self.kept = true;
+        Ok(Some(format!(
+            "{error}; if the file is gone, it is kept in {}, copy it from there",
+            self.directory.path().join(slot).display()
+        )))
     }
 
     fn seal(&self, slot: &OsStr, selected: &Metadata) -> io::Result<()> {
@@ -1359,6 +1399,35 @@ mod tests {
         assert_eq!(fs::read(selected.join("nested")).unwrap(), b"keep");
         store.finish(batch).unwrap();
         assert!(store.list(&checkout).unwrap().is_empty());
+    }
+
+    /// A move over a network can be reported as failed once it is done.
+    #[test]
+    fn a_file_that_moved_though_the_move_failed_is_kept() {
+        let fixture = tempfile::tempdir().unwrap();
+        let checkout = fixture.path().join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        let checkout = Root::open(&checkout).unwrap();
+        let store = Store::open(&checkout, &checkout).unwrap();
+        let path = RepoPath::parse("draft").unwrap();
+        let failed = || io::Error::from_raw_os_error(libc::EIO);
+
+        let mut batch = store.begin(&checkout, std::slice::from_ref(&path)).unwrap();
+        let slot = batch.directory.path().join("0");
+        fs::hard_link(batch.directory.path().join(PENDING), &slot).unwrap();
+        batch.not_taken(OsStr::new("0"), failed()).unwrap_err();
+        assert!(!slot.exists());
+        assert!(!store.finish(batch).unwrap());
+
+        let mut batch = store.begin(&checkout, std::slice::from_ref(&path)).unwrap();
+        let slot = batch.directory.path().join("0");
+        fs::write(&slot, "work").unwrap();
+        let said = batch.not_taken(OsStr::new("0"), failed()).unwrap().unwrap();
+        assert!(said.contains(&slot.display().to_string()), "{said}");
+        assert!(store.finish(batch).unwrap());
+        assert_eq!(fs::read(&slot).unwrap(), b"work");
+        let kept = store.list(&checkout).unwrap();
+        assert_eq!(kept.len(), 1);
     }
 
     /// A checkout mounted by itself has nowhere above it to save into, nor
