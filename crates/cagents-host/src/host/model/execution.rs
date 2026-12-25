@@ -12,7 +12,11 @@ pub(super) use admission::{limit_reached, rehome_automation_agent};
 pub(in crate::host) use limits::{Cause, CutRun, HeldRun};
 
 use super::super::chat::{CodexListenerRoots, replays};
-use super::{Registry, repository_key};
+use super::{
+    Registry,
+    records::{agent_over_stored, read_list, readable, run_over_stored},
+    repository_key,
+};
 use crate::{
     account::{AccountId, routing::Hold},
     agent::Provider,
@@ -709,7 +713,7 @@ fn take_back_in(tx: &Transaction<'_>, mut run: Run, carry_on: bool) -> Result<Ru
     tx.execute(
         "UPDATE agent_runs SET state = 'accepted', revision = ?2, record = ?3, stop_asked = 0
          WHERE id = ?1",
-        params![id, run.revision, encode(&run)?],
+        params![id, run.revision, run_over_stored(tx, &run)?],
     )?;
     let resumption =
         carry_on.then_some("INSERT OR IGNORE INTO agent_run_update_resumptions(run) VALUES (?1)");
@@ -1076,7 +1080,9 @@ impl Registry {
     /// messaging it might never let the update start. Nor does an automation's
     /// run that is tried again, which its scheduler does after the update, or
     /// a new agent's that waits for an agent slot, which the update defers, or
-    /// for the later version an update brings.
+    /// for the later version an update brings. Nor does an agent this version
+    /// can't read: nothing here runs its work, and an update may bring back the
+    /// version that does.
     pub(crate) fn agent_update_holds(
         &self,
         session: Option<TerminalId>,
@@ -1090,7 +1096,7 @@ impl Registry {
             .db
             .prepare(&format!(
                 "SELECT a.record, a.session_id,
-                 EXISTS(SELECT 1 FROM agent_launches p WHERE p.agent = a.id)
+                 EXISTS(SELECT 1 FROM agent_launches p WHERE p.agent = a.id), a.id
              FROM live_agents a WHERE (
                  EXISTS(SELECT 1 FROM agent_launches p WHERE p.agent = a.id)
                  OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND
@@ -1114,18 +1120,19 @@ impl Registry {
                         row.get::<_, String>(0)?,
                         row.get::<_, Option<String>>(1)?,
                         row.get::<_, bool>(2)?,
+                        row.get::<_, String>(3)?,
                     ))
                 },
             )
             .map_err(|error| error.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?;
-        let mut holds = records
+        let mut holds: Vec<_> = records
             .iter()
             .take(MAX_UPDATE_HOLDS)
-            .map(|(record, session, launching)| {
-                let agent: Agent = decode(record)?;
-                Ok(AgentUpdateHold {
+            .filter_map(|(record, session, launching, id)| {
+                let agent: Agent = readable("agents", id, decode(record))?;
+                Some(AgentUpdateHold {
                     session: session
                         .as_deref()
                         .filter(|_| !launching)
@@ -1137,7 +1144,7 @@ impl Registry {
                     ),
                 })
             })
-            .collect::<Result<Vec<_>, String>>()?;
+            .collect();
         if records.len() > MAX_UPDATE_HOLDS {
             holds.push(AgentUpdateHold {
                 session: None,
@@ -1194,7 +1201,8 @@ impl Registry {
                 "SELECT a.record, active.id, EXISTS(SELECT 1 FROM agent_runs r
                    WHERE r.agent = a.id AND {UNSENT}
                    AND substr(r.idempotency_key, 1, length(?1)) <> ?1),
-                   EXISTS(SELECT 1 FROM agent_policies p WHERE p.agent = a.id AND p.interactive = 1)
+                   EXISTS(SELECT 1 FROM agent_policies p WHERE p.agent = a.id AND p.interactive = 1),
+                   a.id
                  FROM agent_runs active JOIN live_agents a ON a.id = active.agent
                  WHERE active.state IN ('running', 'waiting')
                    AND a.session_id IS NOT NULL {target}"
@@ -1212,15 +1220,18 @@ impl Registry {
                         row.get::<_, String>(1)?,
                         row.get::<_, bool>(2)?,
                         row.get::<_, bool>(3)?,
+                        row.get::<_, String>(4)?,
                     ))
                 },
             )
             .map_err(|error| error.to_string())?;
         let mut risks = BTreeMap::new();
         for record in records {
-            let (record, run, queued_prompts, interactive) =
+            let (record, run, queued_prompts, interactive, id) =
                 record.map_err(|error| error.to_string())?;
-            let agent: Agent = decode(&record)?;
+            let Some(agent) = readable("agents", &id, decode::<Agent>(&record)) else {
+                continue;
+            };
             // As [`continues_after_update`] decides once the turn stops.
             let continues = !interactive && !matches!(agent.origin, Origin::Automation { .. });
             if let Some(HostedSession::Chat(chat)) = agent.session {
@@ -1412,7 +1423,7 @@ impl Registry {
                 };
                 tx.execute(
                     "UPDATE agents SET record = ?2 WHERE id = ?1",
-                    params![agent.id.to_string(), encode(&agent)?],
+                    params![agent.id.to_string(), agent_over_stored(tx, &agent)?],
                 )
                 .map_err(|error| error.to_string())?;
             } else {
@@ -1631,16 +1642,12 @@ impl Registry {
             let mut query = self
                 .db
                 .prepare(
-                    "SELECT a.record FROM live_agents a JOIN panes p
+                    "SELECT a.id, a.record FROM live_agents a JOIN panes p
                      ON p.kind = 'chat' AND p.resource = a.session_id
                      WHERE p.provider_session IS NULL",
                 )
                 .map_err(|error| error.to_string())?;
-            let rows = query
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|error| error.to_string())?;
-            rows.map(|row| decode(&row.map_err(|error| error.to_string())?))
-                .collect()
+            read_list("agents", &mut query, [])?.collect()
         })();
         let candidates = match candidates {
             Ok(candidates) => candidates,
@@ -2047,7 +2054,11 @@ impl Registry {
         agent.closed = true;
         tx.execute(
             "UPDATE agents SET closed=1,record=?2 WHERE id=?1 AND record=?3 AND closed=0",
-            params![agent.id.to_string(), encode(&agent)?, record],
+            params![
+                agent.id.to_string(),
+                agent_over_stored(&tx, &agent)?,
+                record
+            ],
         )
         .map_err(|error| error.to_string())?;
         tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
@@ -2256,25 +2267,39 @@ impl Registry {
         conversation: &str,
         or_closed: bool,
     ) -> Result<Option<Agent>, String> {
+        let among = if or_closed { "1" } else { "closed = 0" };
+        self.agent_in(conversation, among, |agent| {
+            matches!(agent.origin, Origin::Child { .. })
+        })
+    }
+
+    /// The first `wanted` agent in the provider's `conversation`, open ones
+    /// first, `among` those whose rows meet that condition.
+    fn agent_in(
+        &self,
+        conversation: &str,
+        among: &str,
+        wanted: impl Fn(&Agent) -> bool,
+    ) -> Result<Option<Agent>, String> {
         let conversation = conversation.to_lowercase();
         if conversation.is_empty() {
             return Ok(None);
         }
         let candidates = self
             .db
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "WITH seen(session) AS MATERIALIZED (
                      SELECT resource FROM panes
                      WHERE kind = 'terminal' AND instr(lower(descriptor), ?1) > 0
                  )
                  SELECT record, session_id IS NOT NULL AND session_id IN seen AS shown
                  FROM agents
-                 WHERE (closed = 0 OR ?2) AND (shown OR instr(lower(record), ?1) > 0)
-                 ORDER BY closed, closed * rowid DESC",
-            )
+                 WHERE {among} AND (shown OR instr(lower(record), ?1) > 0)
+                 ORDER BY closed, closed * rowid DESC"
+            ))
             .and_then(|mut query| {
                 query
-                    .query_map(params![conversation, or_closed], |row| {
+                    .query_map([&conversation], |row| {
                         Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
                     })?
                     .collect::<Result<Vec<_>, _>>()
@@ -2283,7 +2308,7 @@ impl Registry {
         for (record, shown) in candidates {
             let agent: Agent = decode(&record)?;
             // A prompt may name a conversation too, so only the session counts.
-            if matches!(agent.origin, Origin::Child { .. })
+            if wanted(&agent)
                 && (shown
                     || encode(&agent.session)?
                         .to_lowercase()
@@ -2318,14 +2343,39 @@ impl Registry {
         id: AgentId,
         source: &HostedSession,
     ) -> Result<(), String> {
-        self.db
-            .execute(
-                "DELETE FROM agent_launches WHERE agent = ?1 AND source = ?2",
-                params![id.to_string(), encode(source)?],
-            )
-            .map_err(|e| e.to_string())?;
+        self.remove_of_source(
+            "SELECT source FROM agent_launches WHERE agent = ?1",
+            "DELETE FROM agent_launches WHERE agent = ?1 AND source = ?2",
+            &id.to_string(),
+            source,
+        )
+    }
+
+    /// Runs `remove` for `key` and what `select` finds saved under it, if that
+    /// is exactly `source` as this version reads it. A later release may have
+    /// saved more of it.
+    fn remove_of_source(
+        &self,
+        select: &str,
+        remove: &str,
+        key: &str,
+        source: &HostedSession,
+    ) -> Result<(), String> {
+        let stored: Option<String> = self
+            .db
+            .query_row(select, [key], |row| row.get(0))
+            .optional()
+            .map_err(|error| error.to_string())?;
+        if let Some(stored) = stored
+            && decode::<HostedSession>(&stored).is_ok_and(|kept| kept == *source)
+        {
+            self.db
+                .execute(remove, [key, &stored])
+                .map_err(|error| error.to_string())?;
+        }
         Ok(())
     }
+
     /// A post-commit once-only fence, shared by interactive and scheduled
     /// dispatch. The caller performs no launch/send until this commit returns.
     /// An accepted-but-unproved run is never redispatched after a restart.
@@ -2459,13 +2509,12 @@ impl Registry {
     /// Retirement is exact-source fenced: a late close from the old daemon
     /// incarnation cannot revoke the authority of its authenticated successor.
     pub(crate) fn retire_agent_authority(&mut self, source: &HostedSession) -> Result<(), String> {
-        self.db
-            .execute(
-                "DELETE FROM agent_authorities WHERE session_id = ?1 AND source = ?2",
-                params![source.id().to_string(), encode(source)?],
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(())
+        self.remove_of_source(
+            "SELECT source FROM agent_authorities WHERE session_id = ?1",
+            "DELETE FROM agent_authorities WHERE session_id = ?1 AND source = ?2",
+            &source.id().to_string(),
+            source,
+        )
     }
 
     /// [`Self::retire_agent_authority`] after confirmed teardown. `by_process`
@@ -2745,10 +2794,11 @@ impl Registry {
     pub(crate) fn run_ahead_of(&self, run: RunId) -> Result<Option<RunId>, String> {
         self.db
             .query_row(
-                "SELECT e.id FROM agent_runs r JOIN agent_runs e ON e.agent = r.agent
-                 WHERE r.id = ?1 AND e.rowid < r.rowid
-                   AND e.state IN ('accepted', 'running', 'waiting')
-                 ORDER BY e.rowid LIMIT 1",
+                &format!(
+                    "SELECT e.id FROM agent_runs r JOIN agent_runs e ON e.agent = r.agent
+                     WHERE r.id = ?1 AND e.rowid < r.rowid AND {NOT_FINISHED}
+                     ORDER BY e.rowid LIMIT 1"
+                ),
                 [run.to_string()],
                 |row| row.get::<_, String>(0),
             )
@@ -2764,15 +2814,17 @@ impl Registry {
     /// automation's scheduler starts it. What the person started comes first,
     /// then the caller with the least unfinished work, so that one that starts
     /// agents without end can't keep a free slot from the others, and then the
-    /// oldest.
+    /// oldest. A run that can't be read, or whose agent can't, stays queued,
+    /// and what the agent has behind it does too.
     pub(crate) fn queued_agent_runs(&self) -> Result<Vec<Accepted>, String> {
         let mut query = self
             .db
             .prepare(&format!(
-                "SELECT r.record, a.record FROM agent_runs r JOIN live_agents a ON a.id = r.agent
+                "SELECT r.record, a.record, r.id, a.id
+                 FROM agent_runs r JOIN live_agents a ON a.id = r.agent
                  WHERE {UNSENT} AND NOT ({SCHEDULED}) AND NOT ({held}) AND NOT {newer}
                    AND NOT EXISTS(SELECT 1 FROM agent_runs e WHERE e.agent = r.agent
-                       AND e.rowid < r.rowid AND e.state IN ('accepted', 'running', 'waiting'))
+                       AND e.rowid < r.rowid AND {NOT_FINISHED})
                  ORDER BY r.origin <> ?1, (SELECT count(*) FROM agent_runs o WHERE o.origin = r.origin
                        AND o.state IN ('accepted', 'running', 'waiting')), r.rowid",
                 held = limits::HELD,
@@ -2781,19 +2833,25 @@ impl Registry {
             .map_err(|e| e.to_string())?;
         let rows = query
             .query_map([encode(&Origin::User)?], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
             })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|e| e.to_string())?;
-        rows.iter()
-            .map(|(run, agent)| {
-                Ok(Accepted {
-                    agent: decode(agent)?,
-                    run: decode(run)?,
+        Ok(rows
+            .iter()
+            .filter_map(|(run, agent, run_id, agent_id)| {
+                Some(Accepted {
+                    agent: readable("agents", agent_id, decode(agent))?,
+                    run: readable("agent_runs", run_id, decode(run))?,
                     created: true,
                 })
             })
-            .collect()
+            .collect())
     }
 
     /// Refuses a new agent whose place was closed while it waited to start.
@@ -2997,7 +3055,9 @@ impl Registry {
     }
 
     /// The ID and state of the agent's latest run, without its record, or
-    /// `None` for an agent that has no run.
+    /// `None` for an agent that has no run. One that is over in a state this
+    /// version has no word for is none either, since a listing asks for that of
+    /// each agent.
     pub(crate) fn latest_agent_run_state(
         &self,
         agent: AgentId,
@@ -3018,9 +3078,34 @@ impl Registry {
         else {
             return Ok(None);
         };
-        let run = run.parse().map_err(|_| "Stored agent run ID is invalid")?;
-        let state = State::from_key(&state).ok_or("Stored agent run state is invalid")?;
-        Ok(Some((run, state)))
+        self.known_run_state(&run, &state)
+    }
+
+    /// The run `id` and the state `saved` of it. In one that only a later
+    /// version has a word for it counts as under way until it is over, so that
+    /// nobody ends it without being told of it.
+    fn known_run_state(&self, id: &str, saved: &str) -> Result<Option<(RunId, State)>, String> {
+        let state = State::from_key(saved).ok_or("Stored agent run state is invalid");
+        let state = match readable("agent_runs", id, state) {
+            Some(state) => state,
+            None if self.run_is_over(id)? => return Ok(None),
+            None => State::Running,
+        };
+        let id = id.parse().map_err(|_| "Stored agent run ID is invalid")?;
+        Ok(Some((id, state)))
+    }
+
+    fn run_is_over(&self, id: &str) -> Result<bool, String> {
+        self.db
+            .query_row(
+                "SELECT CASE WHEN json_valid(record)
+                             THEN json_extract(record, '$.finished_ms') IS NOT NULL
+                             ELSE 0 END
+                 FROM agent_runs WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
     }
 
     /// The first failed run can still supply its original prompt when every
@@ -3058,17 +3143,18 @@ impl Registry {
         decode(&record)
     }
 
+    /// The ID and state of [`Self::standing_agent_run`], without its record.
+    /// `None` where it is over in a state this version has no word for, as for
+    /// [`Self::latest_agent_run_state`].
     pub(crate) fn standing_agent_run_state(
         &self,
         agent: AgentId,
-    ) -> Result<(RunId, State), String> {
+    ) -> Result<Option<(RunId, State)>, String> {
         let (run, state): (String, String) =
             self.standing_agent_run_value(agent, "r.id, r.state", |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })?;
-        let run = run.parse().map_err(|_| "Stored agent run ID is invalid")?;
-        let state = State::from_key(&state).ok_or("Stored agent run state is invalid")?;
-        Ok((run, state))
+        self.known_run_state(&run, &state)
     }
 
     fn standing_agent_run_value<T>(
@@ -3095,15 +3181,11 @@ impl Registry {
         let mut statement = self
             .db
             .prepare_cached(&format!(
-                "SELECT record FROM {source} WHERE (?1 IS NULL OR origin=?1)
+                "SELECT id, record FROM {source} WHERE (?1 IS NULL OR origin=?1)
                  ORDER BY rowid DESC LIMIT 1024"
             ))
             .map_err(|error| error.to_string())?;
-        let records = statement
-            .query_map([origin], |row| row.get::<_, String>(0))
-            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-            .map_err(|error| error.to_string())?;
-        records.iter().map(|record| decode(record)).collect()
+        read_list("agents", &mut statement, [origin])?.collect()
     }
 
     /// The open agents hosting any of `sessions`, each read by its session.
@@ -3113,16 +3195,12 @@ impl Registry {
     ) -> Result<Vec<Agent>, String> {
         let mut statement = self
             .db
-            .prepare_cached("SELECT record FROM live_agents WHERE session_id = ?1")
+            .prepare_cached("SELECT id, record FROM live_agents WHERE session_id = ?1")
             .map_err(|error| error.to_string())?;
         let mut agents = Vec::new();
         for session in sessions.into_iter().collect::<BTreeSet<_>>() {
-            let record = statement
-                .query_row([session.to_string()], |row| row.get::<_, String>(0))
-                .optional()
-                .map_err(|error| error.to_string())?;
-            if let Some(record) = record {
-                agents.push(decode(&record)?);
+            for agent in read_list("agents", &mut statement, [session.to_string()])? {
+                agents.push(agent?);
             }
         }
         Ok(agents)
@@ -3174,28 +3252,42 @@ impl Registry {
         version: u32,
     ) -> Result<Vec<(AgentId, String)>, String> {
         let source = live_agent_source(version);
-        let mut query = self.db.prepare_cached(&format!(
-            "SELECT a.record, (SELECT r.request FROM agent_runs r WHERE r.agent=a.id ORDER BY r.rowid LIMIT 1)
-             FROM {source} a ORDER BY a.rowid DESC LIMIT 1024",
-        )).map_err(|error| error.to_string())?;
+        let mut query = self
+            .db
+            .prepare_cached(&format!(
+                "SELECT a.id, a.record, r.id, r.request FROM {source} a LEFT JOIN agent_runs r
+                 ON r.rowid=(SELECT min(first.rowid) FROM agent_runs first WHERE first.agent=a.id)
+             ORDER BY a.rowid DESC LIMIT 1024",
+            ))
+            .map_err(|error| error.to_string())?;
         let rows = query
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
             })
             .map_err(|error| error.to_string())?;
-        rows.map(|row| {
-            let (agent, request) = row.map_err(|error| error.to_string())?;
-            let agent: Agent = decode(&agent)?;
-            let request: Option<Submit> = request.as_deref().map(decode).transpose()?;
-            Ok((
+        let mut labels = Vec::new();
+        for row in rows {
+            let (id, agent, run, request) = row.map_err(|error| error.to_string())?;
+            let Some(agent) = readable("agents", &id, decode::<Agent>(&agent)) else {
+                continue;
+            };
+            let request = run.zip(request).and_then(|(run, request)| {
+                readable("agent_runs", &run, decode::<Submit>(&request))
+            });
+            labels.push((
                 agent.id,
                 crate::agent_execution::agent_label(
                     agent.name.as_deref().unwrap_or_default(),
                     request.as_ref().map(Submit::subject),
                 ),
-            ))
-        })
-        .collect()
+            ));
+        }
+        Ok(labels)
     }
 
     /// Bind the daemon-issued descriptor once. Adoption may later replace it
@@ -3262,7 +3354,7 @@ impl Registry {
             "UPDATE agents SET record = ?2, session_id = ?3 WHERE id = ?1",
             params![
                 id.to_string(),
-                encode(&agent)?,
+                agent_over_stored(&tx, &agent)?,
                 agent
                     .session
                     .as_ref()
@@ -3470,7 +3562,7 @@ impl Registry {
                  WHEN json_extract(record, '$.process_end') IS NULL THEN ?2
                  ELSE json_set(?2, '$.process_end', json_extract(record, '$.process_end')) END
              WHERE id = ?1",
-            params![agent.id.to_string(), encode(agent)?],
+            params![agent.id.to_string(), agent_over_stored(tx, agent)?],
         )
         .map_err(|e| e.to_string())?;
         tx.execute(
@@ -3735,7 +3827,7 @@ impl Registry {
             "UPDATE agents SET record = ?2, session_id = ?3 WHERE id = ?1",
             params![
                 agent.id.to_string(),
-                encode(&agent)?,
+                agent_over_stored(&tx, &agent)?,
                 successor.id().to_string()
             ],
         )
@@ -3823,8 +3915,8 @@ impl Registry {
                 } else {
                     end
                 };
-                let records = tx.prepare(&format!("SELECT r.record, ({UNSENT}) FROM agent_runs r WHERE r.agent = ?1 AND r.state IN ('accepted', 'running', 'waiting')"))
-                    .map_err(|e| e.to_string())?.query_map([agent.id.to_string()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))
+                let records = tx.prepare(&format!("SELECT r.record, ({UNSENT}), r.id FROM agent_runs r WHERE r.agent = ?1 AND r.state IN ('accepted', 'running', 'waiting')"))
+                    .map_err(|e| e.to_string())?.query_map([agent.id.to_string()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, String>(2)?)))
                     .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>).map_err(|e| e.to_string())?;
                 // A stop leaves unsent queued prompts for the resumed
                 // successor, unless it cut short the work they wait on: what
@@ -3832,10 +3924,15 @@ impl Registry {
                 // looked. Closing the agent withdraws them with everything else.
                 // A run a confirmed update stopped ended because of the
                 // update, so the prompts behind it still go after it.
+                // One that can't be read stays as it is, for the release that
+                // reads it, and what waits behind it goes on waiting.
                 let records = records
                     .into_iter()
-                    .map(|(record, unsent)| {
-                        let run: Run = decode(&record)?;
+                    .filter_map(|(record, unsent, id)| {
+                        let run: Run = readable("agent_runs", &id, decode(&record))?;
+                        Some((run, unsent))
+                    })
+                    .map(|(run, unsent)| {
                         let suspended = if unsent {
                             None
                         } else {
@@ -3914,7 +4011,7 @@ impl Registry {
                         .checked_add(1)
                         .ok_or("Agent run revision exhausted")?;
                     tx.execute("UPDATE agent_runs SET state = 'cancelled', revision = ?2, record = ?3 WHERE id = ?1",
-                        params![run.id.to_string(), run.revision, encode(&run)?]).map_err(|e| e.to_string())?;
+                        params![run.id.to_string(), run.revision, run_over_stored(&tx, &run)?]).map_err(|e| e.to_string())?;
                     super::automation_attention::stage(&tx, &run)?;
                 }
                 if end == ProcessEnd::Closed {
@@ -3931,7 +4028,7 @@ impl Registry {
                     agent.closed = true;
                     tx.execute(
                         "UPDATE agents SET closed = 1, record = ?2 WHERE id = ?1",
-                        params![agent.id.to_string(), encode(&agent)?],
+                        params![agent.id.to_string(), agent_over_stored(&tx, &agent)?],
                     )
                     .map_err(|e| e.to_string())?;
                     changed = true;
@@ -4096,7 +4193,7 @@ impl Registry {
             "UPDATE agents SET record = ?2, session_id = ?3 WHERE id = ?1",
             params![
                 agent.id.to_string(),
-                encode(&agent)?,
+                agent_over_stored(&tx, &agent)?,
                 successor.id.to_string()
             ],
         )
@@ -4178,7 +4275,7 @@ impl Registry {
             agent.session = Some(next);
             tx.execute(
                 "UPDATE agents SET record = ?2 WHERE id = ?1",
-                params![agent.id.to_string(), encode(&agent)?],
+                params![agent.id.to_string(), agent_over_stored(&tx, &agent)?],
             )
             .map_err(|error| error.to_string())?;
             adopted += 1;
@@ -4352,7 +4449,7 @@ impl Registry {
         .map_err(|error| error.to_string())?;
         tx.execute(
             "UPDATE agents SET closed = 1, record = ?2 WHERE id = ?1",
-            params![id.to_string(), encode(&agent)?],
+            params![id.to_string(), agent_over_stored(&tx, &agent)?],
         )
         .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
@@ -4421,19 +4518,29 @@ impl Registry {
         now_ms: u64,
         retained: &Retained,
     ) -> Result<(), String> {
-        let records = self
-            .db
-            .prepare(
-                &format!("SELECT r.record FROM agent_runs r WHERE r.state IN ('accepted', 'running', 'waiting')
-                 AND NOT ({UNSENT})"),
-            )
-            .map_err(|error| error.to_string())?
-            .query_map([], |row| row.get::<_, String>(0))
-            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-            .map_err(|error| error.to_string())?;
-        for record in records {
-            let run: Run = decode(&record)?;
-            let agent = self.agent(run.agent)?;
+        let runs: Vec<Run> = {
+            let mut query = self
+                .db
+                .prepare(
+                    &format!("SELECT r.id, r.record FROM agent_runs r WHERE r.state IN ('accepted', 'running', 'waiting')
+                     AND NOT ({UNSENT})"),
+                )
+                .map_err(|error| error.to_string())?;
+            read_list("agent_runs", &mut query, [])?.collect::<Result<_, _>>()?
+        };
+        for run in runs {
+            // Like a run that can't be read, one whose agent, or automation or
+            // its firings, can't be stays for the release that reads it.
+            let Some(agent) = readable("agents", &run.agent.to_string(), self.agent(run.agent))
+            else {
+                continue;
+            };
+            if let Origin::Automation { id } = agent.origin {
+                let firing = super::automations::firing_may_go_on(&self.db, id, agent.id);
+                if readable("automations", &id.to_string(), firing).is_none() {
+                    continue;
+                }
+            }
             let retained_actor = agent.session.as_ref().filter(|source| {
                 matches!(source, HostedSession::Chat(chat) if
                     chat.native_continuity.is_supported_retained_actor()
@@ -4460,7 +4567,8 @@ impl Registry {
     }
 
     /// Settles what the agent in `source` had been sent, whose process is gone
-    /// with no word of how any of it ended. Its unsent prompts stay queued.
+    /// with no word of how any of it ended. Its unsent prompts stay queued, and
+    /// a run that can't be read stays as it is.
     pub(in crate::host) fn settle_lost_agent_runs(
         &mut self,
         source: &HostedSession,
@@ -4474,19 +4582,20 @@ impl Registry {
         }) else {
             return Ok(());
         };
-        let records = self
-            .db
-            .prepare(&format!(
-                "SELECT r.record FROM agent_runs r WHERE r.agent = ?1
-                 AND r.state IN ('accepted', 'running', 'waiting') AND NOT ({UNSENT})"
-            ))
-            .map_err(|error| error.to_string())?
-            .query_map([agent.id.to_string()], |row| row.get::<_, String>(0))
-            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-            .map_err(|error| error.to_string())?;
-        for record in records {
+        let runs: Vec<Run> = {
+            let mut query = self
+                .db
+                .prepare(&format!(
+                    "SELECT r.id, r.record FROM agent_runs r WHERE r.agent = ?1
+                     AND r.state IN ('accepted', 'running', 'waiting') AND NOT ({UNSENT})"
+                ))
+                .map_err(|error| error.to_string())?;
+            read_list("agent_runs", &mut query, [agent.id.to_string()])?
+                .collect::<Result<_, _>>()?
+        };
+        for run in runs {
             self.settle_lost_run(
-                &decode(&record)?,
+                &run,
                 false,
                 "The agent's process was lost without proof of this prompt's final outcome. Its effects may have occurred; inspect the conversation before sending more work.",
                 now_ms,
@@ -4682,7 +4791,7 @@ impl Registry {
         run.result.diagnostic = by.map(|by| format!("{STOPPED_BY_ANOTHER}{by}"));
         tx.execute(
             "UPDATE agent_runs SET record = ?2 WHERE id = ?1",
-            params![run.id.to_string(), encode(&run)?],
+            params![run.id.to_string(), run_over_stored(&tx, &run)?],
         )
         .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())
@@ -5062,7 +5171,7 @@ fn apply_run_update(
             id.to_string(),
             state_key(run.state),
             run.revision,
-            encode(&run)?
+            run_over_stored(tx, &run)?
         ],
     )?;
     super::automation_attention::stage(tx, &run)?;
@@ -5236,6 +5345,10 @@ pub(super) fn process_ended(tx: &Connection, agent: AgentId) -> Result<bool, Str
 /// resumption leaves it waiting. Expects the run's table alias `r`.
 const UNSENT: &str = "r.state = 'accepted'
     AND NOT EXISTS(SELECT 1 FROM agent_dispatches d WHERE d.run = r.id)";
+
+/// A run that what its agent has behind it waits for. In a state only a later
+/// release knows it may be under way too. Expects the run's table alias `e`.
+const NOT_FINISHED: &str = "e.state NOT IN ('succeeded', 'failed', 'cancelled', 'interrupted')";
 
 /// A run its automation's scheduler dispatches, rather than the courier: any
 /// of an automation's, until what stopped one leaves it to go on. From then on

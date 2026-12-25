@@ -5,7 +5,9 @@
 use super::super::{
     command_runs::{self, AcceptedCommand, Prepared, SubmissionError},
     commands::remember_command_project_in,
-    lineage, mailbox, repository_key, take_ordinal, views, worktree_repair,
+    lineage, mailbox,
+    records::agent_over_stored,
+    repository_key, take_ordinal, views, worktree_repair,
 };
 use super::{
     Registry, SCHEDULED, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND,
@@ -315,7 +317,7 @@ impl Registry {
                     agent.spec.target.placement = Some(agent.placement.clone());
                     tx.execute(
                         "UPDATE agents SET record = ?2 WHERE id = ?1",
-                        params![agent.id.to_string(), encode(&agent)?],
+                        params![agent.id.to_string(), agent_over_stored(tx, &agent)?],
                     )
                     .map_err(|error| error.to_string())?;
                 }
@@ -638,12 +640,13 @@ impl Registry {
                         substr(json_extract(r.request, '$.prompt'), 1, ?2),
                         coalesce(json_array_length(r.request, '$.attachments'), 0),
                         json_extract(r.record, '$.provider_key') IS NOT NULL,
-                        {slot}, {held}
+                        {slot}, {held}, {newer}
                  FROM agent_runs r
                  WHERE r.agent = ?1 AND r.state = 'accepted' AND NOT ({SCHEDULED})
                  ORDER BY r.rowid",
                 slot = awaits_slot(),
                 held = limits::HELD,
+                newer = holds::WAITS_FOR_NEWER,
             ))
             .map_err(|error| error.to_string())?;
         let rows = query
@@ -656,6 +659,7 @@ impl Registry {
                     row.get::<_, bool>(4)?,
                     row.get::<_, bool>(5)?,
                     row.get::<_, bool>(6)?,
+                    row.get::<_, bool>(7)?,
                 ))
             })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
@@ -663,9 +667,11 @@ impl Registry {
         // What stopped the run that holds up those behind it.
         let mut stopped = None;
         let mut waiting = Vec::new();
-        for (id, key, prompt, files, given, slot, held) in rows {
+        for (id, key, prompt, files, given, slot, held, newer) in rows {
             let id: RunId = id.parse().map_err(|_| "Stored agent run ID is invalid")?;
-            if held {
+            if newer {
+                stopped = Some(For::Newer);
+            } else if held && stopped != Some(For::Newer) {
                 stopped = Some(if limits::stopped_by_usage(&self.db, id)? {
                     For::Usage
                 } else {
@@ -1169,10 +1175,7 @@ fn previous_acceptance(
 /// Whether the view `agent` is placed in still shows its pane.
 fn pane_in_placement(db: &Connection, agent: &Agent) -> Result<bool, String> {
     let card = crate::model::CardId::from_uuid(agent.id.as_uuid());
-    Ok(views::read(db, &agent.placement)?
-        .panes
-        .iter()
-        .any(|pane| pane.id == card))
+    Ok(views::owner(db, card)?.as_ref() == Some(&agent.placement))
 }
 
 /// Whether a follow-up can no longer be shown where `agent` is placed: its
@@ -1222,7 +1225,7 @@ pub(in crate::host::model) fn rehome_automation_agent(
         "UPDATE agents SET record=CASE WHEN json_extract(record,'$.process_end') IS NULL THEN ?2
              ELSE json_set(?2,'$.process_end',json_extract(record,'$.process_end')) END
          WHERE id=?1",
-        params![id.to_string(), encode(&agent)?],
+        params![id.to_string(), agent_over_stored(tx, &agent)?],
     )
     .map_err(|error| error.to_string())?;
     Ok(true)
