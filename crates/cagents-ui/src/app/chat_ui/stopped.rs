@@ -272,6 +272,8 @@ impl Runtime {
                     format!("{provider} paused while idle. Send a message to resume.")
                 } else if self.can_send_after_idle_resume() {
                     format!("{provider} stopped. Send a message to continue.")
+                } else if self.restarted_after_stop && snapshot.resumes_after_stop {
+                    format!("{provider} stopped again. The chat and your draft are kept.")
                 } else {
                     format!("{provider} stopped. The chat and your draft are kept.")
                 },
@@ -325,8 +327,13 @@ impl Runtime {
                 guidance: if ended {
                     format!("{provider} stopped. The chat and your draft are kept.")
                 } else {
+                    let place = if self.session.terminal.is_some() {
+                        " in its terminal"
+                    } else {
+                        ""
+                    };
                     format!(
-                        "This chat lost its link to the {provider} session, which may still be running in its terminal. Your draft is kept."
+                        "This chat lost its link to the {provider} session, which may still be running{place}. Your draft is kept."
                     )
                 },
                 primary: Some(("Reconnect", Press::Reconnect, enabled)),

@@ -107,6 +107,13 @@ impl Runtime {
         // number it first appeared with for as long as it stays listed.
         self.child_ordinals.observe(&snapshot.subagents);
         self.observe_stopped_followups(&snapshot);
+        if !snapshot.exited {
+            if self.snapshot.resumes_after_stop {
+                self.restarted_after_stop = true;
+            } else if self.snapshot.busy && !snapshot.busy {
+                self.restarted_after_stop = false;
+            }
+        }
         // The turn that was told to stop has ended. An agent started again
         // here counts its turns anew, so a later one could share its number.
         if self.snapshot.busy && !snapshot.busy {

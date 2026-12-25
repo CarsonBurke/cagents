@@ -23172,6 +23172,170 @@ fn a_failed_resume_offers_to_try_again_and_resumes_when_pressed() {
     assert_eq!(attempt.session, source);
 }
 
+/// The provider in `target` stops by itself, and its daemon says it can start
+/// it again where it stopped.
+fn stop_resumably(app: &mut Cagents, target: Target, handle: &ClientHandle) {
+    publish(app, target, handle, |snapshot| {
+        snapshot.busy = false;
+        snapshot.exited = true;
+        snapshot.error = Some(format!("{}exit status: 3", chat::failure::PROVIDER_EXITED));
+        snapshot.resumes_after_stop = true;
+    });
+}
+
+/// Presses Resume chat in `card` and answers with its provider, running again.
+fn resume_after_stop(app: &mut Cagents, card: CardId) -> (Target, Arc<ClientHandle>) {
+    let source = chat_runtime(app, card).session.clone();
+    drop(app.handle_chat_ui(Action::Reconnect(chat_runtime(app, card).target)));
+    let attempt = app.chat_ui.attempt(card).expect("Resume starts");
+    assert_eq!(attempt.intent, chat::Intent::Resume);
+    assert_eq!(attempt.session, source);
+    let resume = attempt.target;
+    let handle = Arc::new(ClientHandle::fixture(
+        source,
+        Snapshot {
+            ready: true,
+            session_id: Some(KNOWN_THREAD.into()),
+            ..Default::default()
+        },
+    ));
+    answer_start(app, resume, Ok(handle.clone()));
+    assert!(!app.chat_start_pending(card));
+    (chat_runtime(app, card).target, handle)
+}
+
+/// A provider that stopped by itself is resumed in its own pane, once its
+/// daemon says it can be, and nothing written there goes by itself.
+#[test]
+fn an_agent_that_stopped_by_itself_resumes_in_its_pane() {
+    for provider in [Provider::Codex, Provider::Antigravity, Provider::Muse] {
+        let label = provider.label();
+        let (mut app, card, target, handle) = history_app_for(provider);
+        // Until its daemon says so, it may be running still.
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.exited = true;
+            snapshot.error = Some("The connection closed".into());
+        });
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.resumes_in_place(), "{label}");
+        assert!(
+            runtime
+                .stopped(false, false)
+                .primary
+                .is_none_or(|(words, ..)| words != "Resume chat"),
+            "{label}"
+        );
+
+        stop_resumably(&mut app, target, &handle);
+        write(&mut app, card, "keep this draft");
+        let offer = chat_runtime(&app, card).stopped(false, false);
+        assert_eq!(
+            offer.guidance,
+            format!("{label} stopped. The chat and your draft are kept.")
+        );
+        assert_eq!(
+            offer.primary,
+            Some(("Resume chat", stopped::Press::Reconnect, true))
+        );
+        assert_eq!(offer.secondary, None, "{label}");
+        // Sending doesn't start it: that is what the button is for.
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert!(app.chat_ui.attempt(card).is_none(), "{label}");
+
+        resume_after_stop(&mut app, card);
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.resumes_in_place(), "{label}");
+        assert_eq!(runtime.composer.text(), "keep this draft");
+        assert_eq!(sent(&app, card), None, "{label}");
+    }
+}
+
+/// What waited behind the turn a stop cut short stays put when the provider
+/// runs again, until the reader sends it.
+#[test]
+fn what_waited_when_an_agent_stopped_by_itself_waits_for_the_reader() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Muse);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+    });
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.followups.push(followup(1, "Then ship it", &[]));
+    // Written after a stop asked for here, it was to go once the turn ended.
+    runtime.release_followups(1);
+    stop_resumably(&mut app, target, &handle);
+
+    let (target, handle) = resume_after_stop(&mut app, card);
+    publish(&mut app, target, &handle, |_| {});
+    drop(app.dispatch_queued(target));
+    assert_eq!(sent(&app, card), None);
+    assert_eq!(held(&app, card).as_deref(), Some("Then ship it"));
+    assert!(chat_runtime(&app, card).followups_wait_for_reader());
+
+    app.chat_runtime_mut(target).unwrap().send_followups();
+    drop(app.dispatch_queued(target));
+    assert_eq!(sent(&app, card).as_deref(), Some("Then ship it"));
+}
+
+/// Work an update stopped never presses Resume for an agent that stopped by
+/// itself.
+#[test]
+fn an_agent_that_stopped_by_itself_is_not_started_for_waiting_work() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Antigravity);
+    stop_resumably(&mut app, target, &handle);
+    assert!(
+        app.resume_lost_work(card, "Carry on".into(), None)
+            .is_some()
+    );
+    assert!(app.chat_ui.attempt(card).is_none());
+    app.chat_ui.resuming_on_attach.insert(card, 1);
+    drop(app.dispatch_queued(target));
+    assert!(app.chat_ui.attempt(card).is_none());
+    assert_eq!(held(&app, card).as_deref(), Some("Carry on"));
+}
+
+/// An agent that stops again before it finished a turn says so, and one that
+/// did not start says that, each with a way to go on.
+#[test]
+fn an_agent_that_stops_again_says_so_until_it_finishes_a_turn() {
+    let guidance = |app: &Cagents, card| chat_runtime(app, card).stopped(false, false).guidance;
+    let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+    stop_resumably(&mut app, target, &handle);
+
+    drop(app.handle_chat_ui(Action::Reconnect(target)));
+    let refused = chat_runtime_attempt(&app, card);
+    answer_start(
+        &mut app,
+        refused,
+        Err(chat::StartFailure::retry("fixture: still stopping")),
+    );
+    let offer = chat_runtime(&app, card).stopped(false, false);
+    assert_eq!(
+        offer.guidance,
+        "Codex did not start again. The chat and your draft are kept."
+    );
+    assert_eq!(
+        offer.primary,
+        Some(("Try again", stopped::Press::Reconnect, true))
+    );
+
+    let (target, handle) = resume_after_stop(&mut app, card);
+    stop_resumably(&mut app, target, &handle);
+    assert_eq!(
+        guidance(&app, card),
+        "Codex stopped again. The chat and your draft are kept."
+    );
+
+    let (target, handle) = resume_after_stop(&mut app, card);
+    publish(&mut app, target, &handle, |snapshot| snapshot.busy = true);
+    publish(&mut app, target, &handle, |snapshot| snapshot.busy = false);
+    stop_resumably(&mut app, target, &handle);
+    assert_eq!(
+        guidance(&app, card),
+        "Codex stopped. The chat and your draft are kept."
+    );
+}
+
 fn daemon_proof(daemon: &str) -> crate::model::HostSessionProof {
     crate::model::HostSessionProof {
         host_session_id: format!("{daemon}-host").into(),
