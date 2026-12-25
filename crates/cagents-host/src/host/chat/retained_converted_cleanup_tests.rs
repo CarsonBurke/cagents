@@ -165,9 +165,15 @@ fn pending_converted_cleanup_preserves_independent_terminal_worker() {
     spec.execution = Some(context.clone());
     let prepared = chat::protocol::Prepared::of(&source.launch, adapter.as_ref()).unwrap();
     let environment = spec.environment.clone();
-    let pending =
-        Handle::start_remote_owned(spec, source.clone(), prepared, environment, None, |_| {})
-            .unwrap();
+    let pending = Handle::start_remote_owned(
+        spec,
+        source.clone(),
+        prepared,
+        environment,
+        Vec::new(),
+        |_| {},
+    )
+    .unwrap();
     let identity = pending.actor_identity().unwrap();
     cleanup.0.push(identity.record.clone());
     let inspection = Handle::inspect_remote(&identity.record, first.clone()).unwrap();

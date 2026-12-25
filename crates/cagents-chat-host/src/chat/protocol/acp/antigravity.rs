@@ -12,6 +12,7 @@ use crate::agent::antigravity::{
 };
 use crate::agent_execution::permission::Restriction;
 use crate::chat::{self, Launch};
+use crate::instance::{OwnedLock, owned_file_lock};
 use std::{
     fs::OpenOptions,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -239,7 +240,67 @@ pub(super) struct PermissionSettings {
     /// The account's settings directory, as the launch spells it.
     root: PathBuf,
     /// Where `document` is written, for as long as the process may read it.
-    directory: Option<tempfile::TempDir>,
+    directory: Option<PrivateDirectory>,
+}
+
+const PRIVATE_DIRECTORY: &str = "cagents-agy-chat-settings-";
+const SETTINGS_FILE: &str = "settings.json";
+
+/// The directory of one conversation's settings. It is removed with this, and
+/// locked until then: a killed process leaves it behind unlocked, for
+/// [`remove_abandoned`] to find.
+struct PrivateDirectory {
+    directory: tempfile::TempDir,
+    _lock: OwnedLock,
+}
+
+impl PrivateDirectory {
+    fn create_in(parent: &Path) -> std::io::Result<Self> {
+        remove_abandoned(parent);
+        let directory = tempfile::Builder::new()
+            .prefix(PRIVATE_DIRECTORY)
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)?;
+        let lock = lock_directory(directory.path(), libc::LOCK_EX)?;
+        Ok(Self {
+            directory,
+            _lock: lock,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        self.directory.path()
+    }
+}
+
+fn lock_directory(path: &Path, operation: i32) -> std::io::Result<OwnedLock> {
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    owned_file_lock(directory, operation)
+}
+
+/// Removes the settings of conversations whose process was killed. Nothing
+/// reads them any more: a provider without the process that answers it can't
+/// go on. One without a settings file is still being made.
+fn remove_abandoned(parent: &Path) {
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(PRIVATE_DIRECTORY.as_bytes())
+        {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(_lock) = lock_directory(&path, libc::LOCK_EX | libc::LOCK_NB)
+            && path.join(SETTINGS_FILE).exists()
+            && let Err(error) = std::fs::remove_dir_all(&path)
+        {
+            tracing::warn!(%error, "cannot remove an ended conversation's private settings");
+        }
+    }
 }
 
 /// What restricts a conversation started with the bypass switch, which keeps
@@ -310,20 +371,17 @@ impl PermissionSettings {
     /// conversation data and MCP configuration from the selected account.
     pub(super) fn place(&mut self) -> Result<Vec<String>, String> {
         let write = || -> std::io::Result<_> {
-            let mut builder = tempfile::Builder::new();
-            builder
-                .prefix("cagents-agy-settings-")
-                .permissions(std::fs::Permissions::from_mode(0o700));
-            let directory = if cfg!(test) || crate::test_binary::is_test_binary() {
-                builder.tempdir()?
+            let parent = if cfg!(test) || crate::test_binary::is_test_binary() {
+                std::env::temp_dir()
             } else {
-                builder.tempdir_in(crate::instance::runtime_directory()?)?
+                crate::instance::runtime_directory()?
             };
+            let directory = PrivateDirectory::create_in(&parent)?;
             let file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(directory.path().join("settings.json"))?;
+                .open(directory.path().join(SETTINGS_FILE))?;
             serde_json::to_writer(file, self.document.as_ref())?;
             let path = settings_directory_argument(&self.root, &directory.path().canonicalize()?);
             let name = path
@@ -628,6 +686,40 @@ mod tests {
             bypass_restrictions(&launch, &sandboxed),
             vec![Restriction::Sandbox]
         );
+    }
+
+    #[test]
+    fn settings_a_killed_process_left_behind_are_removed_and_those_in_use_stay() {
+        let parent = tempfile::tempdir().unwrap();
+        let make = || PrivateDirectory::create_in(parent.path()).unwrap();
+        let used = make();
+        std::fs::write(used.path().join(SETTINGS_FILE), "{}").unwrap();
+        // Its lock went with the process, which had no time to remove it.
+        let PrivateDirectory {
+            directory,
+            _lock: lock,
+        } = make();
+        let abandoned = directory.keep();
+        std::fs::write(abandoned.join(SETTINGS_FILE), "{}").unwrap();
+        drop(lock);
+        let PrivateDirectory {
+            directory,
+            _lock: lock,
+        } = make();
+        let unfinished = directory.keep();
+        drop(lock);
+        // Earlier versions lock nothing, so theirs may be in use.
+        let earlier = parent.path().join("cagents-agy-settings-earlier");
+        std::fs::create_dir(&earlier).unwrap();
+        std::fs::write(earlier.join(SETTINGS_FILE), "{}").unwrap();
+
+        let next = make();
+        assert!(!abandoned.exists());
+        assert!(used.path().join(SETTINGS_FILE).exists());
+        assert!(unfinished.exists() && earlier.exists() && next.path().exists());
+        let path = next.path().to_owned();
+        drop(next);
+        assert!(!path.exists());
     }
 
     #[test]

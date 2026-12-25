@@ -876,13 +876,13 @@ pub(super) fn start_publishing(
             .map(|(_, opened)| opened.directory.as_ref()),
     )?;
     let mut initial = adapter.initialize_for_start().map_err(setup_error)?;
-    initial.events.extend(
-        untrusted
-            .clone()
-            .into_iter()
-            .chain(assumes_sandbox.then(super::super::agent_execution::sandbox::notice))
-            .map(chat::Event::Item),
-    );
+    let opening = untrusted
+        .into_iter()
+        .chain(assumes_sandbox.then(super::super::agent_execution::sandbox::notice))
+        .collect::<Vec<_>>();
+    initial
+        .events
+        .extend(opening.iter().cloned().map(chat::Event::Item));
     let store = chat::runtime::preflight_for_start(&spec, &mut initial).map_err(setup_error)?;
     if terminate_source && source.is_none() {
         return Err(error("Source termination requires an exact host proof"));
@@ -1374,14 +1374,14 @@ pub(super) fn start_publishing(
             );
         let handle = if let Some(prepared) = prepared {
             // The helper creates and owns the sole live reducer and Store, so
-            // it is told of the row that only `initial` here has.
+            // it is told of the rows that only `initial` here has.
             drop((adapter, initial, store));
             Handle::start_remote_owned(
                 spec,
                 session.clone(),
                 prepared,
                 recovery_environment,
-                untrusted,
+                opening,
                 notify,
             )
         } else {

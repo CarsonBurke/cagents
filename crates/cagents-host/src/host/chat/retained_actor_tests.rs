@@ -5765,7 +5765,7 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
         lost.clone(),
         chat::protocol::Prepared::of(&lost.launch, adapter.as_ref()).unwrap(),
         environment,
-        None,
+        Vec::new(),
         |_| {},
     )
     .unwrap();

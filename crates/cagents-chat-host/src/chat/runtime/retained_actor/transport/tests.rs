@@ -197,7 +197,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
             mailbox_batches: 0,
             provider_directory_observed: false,
             recovery_environment: BTreeMap::new(),
-            opening: None,
+            opening: Vec::new(),
         }
     };
     let reject = || {
@@ -434,7 +434,7 @@ while IFS= read -r frame; do :; done
         mailbox_batches: 0,
         provider_directory_observed: false,
         recovery_environment: BTreeMap::new(),
-        opening: None,
+        opening: Vec::new(),
     };
     let server = Server::start(startup, &control, || Ok(()), || {}).unwrap();
     let provider = server.identity.record.root.clone();
@@ -941,7 +941,7 @@ fn removed_or_replaced_home_can_only_adopt_the_exact_helper_for_close() {
                 source.clone(),
                 prepared,
                 BTreeMap::new(),
-                None,
+                Vec::new(),
                 |_| {},
             )
             .unwrap(),
@@ -1177,7 +1177,7 @@ exec /bin/sleep 60
             source.clone(),
             prepared,
             BTreeMap::new(),
-            None,
+            Vec::new(),
             |_| {},
         )
         .unwrap(),
@@ -1346,7 +1346,8 @@ fn helper_restores_descriptor_seal_before_any_provider_exec() {
     let limit = crate::descriptor_limit::test_support::raise_with_fixture_limit();
     // This execs the real retained-helper entry and its real provider
     // spawning path. Omitting the entry seal leaks both inherited FDs.
-    let actor = RemoteActor::spawn(spec, source, prepared, BTreeMap::new(), None, |_| {}).unwrap();
+    let actor =
+        RemoteActor::spawn(spec, source, prepared, BTreeMap::new(), Vec::new(), |_| {}).unwrap();
     struct Owner(RemoteActor);
     impl Drop for Owner {
         fn drop(&mut self) {
@@ -4769,7 +4770,7 @@ done"#;
         source.clone(),
         prepared,
         BTreeMap::new(),
-        None,
+        Vec::new(),
         |_| {},
     )
     .unwrap();
@@ -5579,7 +5580,7 @@ fn a_helper_makes_the_adapter_prepared_for_every_json_lines_provider_and_none_fo
         mailbox_batches: 0,
         provider_directory_observed: false,
         recovery_environment: BTreeMap::new(),
-        opening: None,
+        opening: Vec::new(),
     };
     let encoded_some = serde_json::to_value(&claude_startup).unwrap();
     assert!(encoded_some["prepared_identity"].is_object());
@@ -5588,7 +5589,7 @@ fn a_helper_makes_the_adapter_prepared_for_every_json_lines_provider_and_none_fo
     assert!(decoded_some.prepared_identity.is_some());
 
     // An older daemon names no row to open with, and a named one arrives whole.
-    assert!(decoded_some.opening.is_none());
+    assert!(decoded_some.opening.is_empty());
     let opening = chat::Item {
         id: "opening".into(),
         role: chat::Role::System,
@@ -5602,10 +5603,10 @@ fn a_helper_makes_the_adapter_prepared_for_every_json_lines_provider_and_none_fo
         started_at: None,
         at: None,
     };
-    claude_startup.opening = Some(opening.clone());
+    claude_startup.opening = vec![opening.clone()];
     let encoded = serde_json::to_vec(&claude_startup).unwrap();
     let decoded: Startup = serde_json::from_slice(&encoded).unwrap();
-    assert_eq!(decoded.opening, Some(opening));
+    assert_eq!(decoded.opening, [opening]);
 
     claude_startup.source.launch.provider = Provider::Omp;
     claude_startup.prepared_identity = None;

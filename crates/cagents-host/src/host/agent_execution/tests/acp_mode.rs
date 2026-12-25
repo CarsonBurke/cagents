@@ -1100,6 +1100,125 @@ fn native_resume_retries_the_unnamed_acp_agents_initial_prompt_once() {
     );
 }
 
+/// In a helper of its own, such a chat goes on as another chat, which owes the
+/// person the same first prompt.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_resume_sends_a_held_agent_the_first_prompt_its_sign_in_refused() {
+    first_prompt_follows_the_sign_in(|host, agent, _| {
+        let resumed = crate::host::agent_execution::resume::resume(
+            host,
+            &Authority::default(),
+            &agent.to_string(),
+        )
+        .unwrap();
+        assert!(resumed.note.is_none(), "{:?}", resumed.note);
+        assert_eq!(resumed.agent, Some(agent));
+        resumed.session
+    });
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_window_sends_a_held_agent_the_first_prompt_its_sign_in_refused() {
+    first_prompt_follows_the_sign_in(|host, _, stopped| {
+        const WINDOW: crate::host::state::ClientId = 17;
+        let _window = host.lock().unwrap().register_client(WINDOW);
+        let ServerResponse::ChatResumePrepared { session } = crate::host::chat::process(
+            host,
+            WINDOW,
+            ClientRequest::ChatPrepareResume { source: stopped },
+        )
+        .unwrap() else {
+            panic!("the window was not given a chat to start");
+        };
+        let id = session.id;
+        crate::host::chat::process(
+            host,
+            WINDOW,
+            ClientRequest::ChatStart {
+                session,
+                source: None,
+                terminate_source: false,
+                execution_environment: Default::default(),
+            },
+        )
+        .unwrap();
+        id
+    });
+}
+
+fn first_prompt_follows_the_sign_in(
+    reopen: impl FnOnce(&SharedHost, crate::model::AgentId, chat::Session) -> crate::model::TerminalId,
+) {
+    if isolated_retained() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let proof = host.lock().unwrap().proof().clone();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    let provider = install_fixture_provider(root, "agy", "agy");
+    std::fs::create_dir_all(root.join("home/.gemini")).unwrap();
+    let signed_out = provider.join("signed-out");
+    std::fs::write(&signed_out, "").unwrap();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Antigravity;
+    spec.permission_mode = Some("plan".into());
+    let person = Authority::default();
+    let accepted = submit(&host, &person, request.clone()).unwrap();
+    let refused = settled(&host, accepted.run.id);
+    assert_eq!(refused.state, State::Failed, "{refused:?}");
+    let registry = registry(&host).unwrap();
+    let bound = || {
+        let agent = registry.lock().unwrap().agent(accepted.agent.id).unwrap();
+        let Some(HostedSession::Chat(session)) = agent.session else {
+            panic!("the agent has no chat")
+        };
+        session
+    };
+    let stopped = bound();
+    assert!(stopped.launch.session_id.is_none());
+    let sent = || -> Vec<Value> {
+        frames(&provider)
+            .into_iter()
+            .filter(|frame| frame["method"] == "session/prompt")
+            .collect()
+    };
+    assert!(sent().is_empty());
+
+    std::fs::remove_file(signed_out).unwrap();
+    let reopened = reopen(&host, accepted.agent.id, stopped.clone());
+    assert_ne!(reopened, stopped.id);
+    assert_eq!(bound().id, reopened);
+    let latest = || {
+        registry
+            .lock()
+            .unwrap()
+            .latest_agent_run(accepted.agent.id)
+            .unwrap()
+    };
+    eventually(
+        || latest().id != accepted.run.id,
+        "the first prompt was not sent again",
+    );
+    let answered = settled(&host, latest().id);
+    assert_eq!(answered.state, State::Succeeded, "{answered:?}");
+    let [prompt]: [Value; 1] = sent().try_into().unwrap();
+    assert_eq!(prompt["params"]["prompt"][0]["text"], request.prompt);
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
 fn resume_unnamed_acp_agent(test: &str, native: bool) {
     if isolated(test).is_some() {
         return;

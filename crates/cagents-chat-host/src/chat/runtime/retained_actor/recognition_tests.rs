@@ -323,7 +323,7 @@ for line in sys.stdin:
             source.clone(),
             prepared,
             BTreeMap::new(),
-            None,
+            Vec::new(),
             |_| {},
         )
         .unwrap(),

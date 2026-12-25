@@ -202,9 +202,15 @@ fn cleanup_after_publication(installed: bool, unknown_installed: bool) {
     spec.execution = Some(context.clone());
     let prepared = chat::protocol::Prepared::of(&source.launch, adapter.as_ref()).unwrap();
     let environment = spec.environment.clone();
-    let pending =
-        Handle::start_remote_owned(spec, source.clone(), prepared, environment, None, |_| {})
-            .unwrap();
+    let pending = Handle::start_remote_owned(
+        spec,
+        source.clone(),
+        prepared,
+        environment,
+        Vec::new(),
+        |_| {},
+    )
+    .unwrap();
     let identity = pending.actor_identity().unwrap();
     struct Cleanup(crate::daemon::holder_registry::Record);
     impl Drop for Cleanup {

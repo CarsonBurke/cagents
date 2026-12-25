@@ -266,7 +266,7 @@ impl Handle {
         source: chat::Session,
         prepared: chat::protocol::Prepared,
         recovery_environment: BTreeMap<String, String>,
-        opening: Option<chat::Item>,
+        opening: Vec<chat::Item>,
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         RemoteActor::spawn(

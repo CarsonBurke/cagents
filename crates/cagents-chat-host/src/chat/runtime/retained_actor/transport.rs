@@ -644,9 +644,9 @@ struct Startup {
     mailbox_batches: usize,
     provider_directory_observed: bool,
     recovery_environment: BTreeMap<String, String>,
-    /// A row the conversation opens with, which only the daemon could word.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    opening: Option<chat::Item>,
+    /// Rows the conversation opens with, which only the daemon could word.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    opening: Vec<chat::Item>,
 }
 
 /// The startup payload can change independently of the resident protocol.
@@ -1793,7 +1793,7 @@ impl RemoteActor {
         source: chat::Session,
         prepared: chat::protocol::Prepared,
         recovery_environment: BTreeMap<String, String>,
-        opening: Option<chat::Item>,
+        opening: Vec<chat::Item>,
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         if !supports_retained_json_lines(source.launch.provider)

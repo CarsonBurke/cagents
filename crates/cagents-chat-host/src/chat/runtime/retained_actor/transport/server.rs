@@ -120,7 +120,7 @@ impl Server {
         let mut initial = spec_and_adapter.1.initialize()?;
         initial
             .events
-            .extend(startup.opening.map(chat::Event::Item));
+            .extend(startup.opening.into_iter().map(chat::Event::Item));
         let mut store = super::super::super::preflight(spec, &mut initial)?;
         let journal = Arc::new(Mutex::new(Journal::open(store.retained_directory()?)?));
         let changed = Arc::new(std::sync::atomic::AtomicU64::new(1));

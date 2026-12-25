@@ -146,7 +146,7 @@ fn start_created(
             source.clone(),
             prepared,
             BTreeMap::new(),
-            None,
+            Vec::new(),
             notify,
         )
         .unwrap(),
