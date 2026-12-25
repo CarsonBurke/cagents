@@ -2290,7 +2290,8 @@ impl Cagents {
                 if url.scheme() == "file" {
                     self.open_document_link(Some(card), url.as_str())
                 } else {
-                    self.open_link_in(url, self.settings.link_destination(Some(gesture)))
+                    let destination = self.settings.link_destination(Some(gesture));
+                    self.open_pane_link(Some(card), url, destination)
                 }
             }
             Message::OpenDocumentLink(card, uri) => self.open_document_link(Some(card), &uri),
