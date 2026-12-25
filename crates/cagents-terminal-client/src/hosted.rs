@@ -1847,13 +1847,18 @@ impl HostedTerminalHandle {
         let (completed_tx, completed_rx) = crossbeam_channel::bounded(1);
         self.try_command(ClientCommand::ShutdownTerminal(completed_tx))?;
         let asked = Instant::now();
+        let mut waited_for_daemon = asked;
         loop {
-            match completed_rx.recv_timeout(ATTACHMENT_TIMEOUT) {
+            match completed_rx.recv_timeout(HANDSHAKE_POLL_INTERVAL) {
                 Ok(()) => return Ok(()),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(TerminalSendError::Closed),
+            }
+            if !self.has_current_attachment() && asked.elapsed() < RECONNECT_TIMEOUT {
                 // It waits for the next daemon along with everything else.
-                Err(RecvTimeoutError::Timeout)
-                    if !self.has_current_attachment() && asked.elapsed() < RECONNECT_TIMEOUT => {}
-                Err(_) => return Err(TerminalSendError::Closed),
+                waited_for_daemon = Instant::now();
+            } else if waited_for_daemon.elapsed() >= ATTACHMENT_TIMEOUT {
+                return Err(TerminalSendError::Closed);
             }
         }
     }
@@ -2383,8 +2388,9 @@ impl Reconnect {
     }
 
     /// The daemon did something for the view. That it attached the terminal
-    /// doesn't show as much: one that is still taking over can do that and
-    /// refuse everything else.
+    /// doesn't show as much, nor does anything it answers after it refused
+    /// something: one that is still taking over lets the view look at the
+    /// terminal, and do nothing to it.
     fn served(&mut self) {
         self.since = None;
         self.delay = INITIAL_RECONNECT_DELAY;
@@ -3497,7 +3503,9 @@ fn serve_connection(
                     }
                     _ => return ConnectionEnd::Retry,
                 };
-                reconnect.served();
+                if connection.finishing.is_none() {
+                    reconnect.served();
+                }
                 if account.close(published, outbox, typing_held) == Err(Stopped) {
                     return ConnectionEnd::Stop;
                 }
@@ -3592,7 +3600,9 @@ fn serve_connection(
                     return ConnectionEnd::Retry;
                 };
                 published.typing_settled(usize::from(kind.is_typed()));
-                if !matches!(kind, PendingRequest::Attach | PendingRequest::AttachOrSpawn) {
+                if connection.finishing.is_none()
+                    && !matches!(kind, PendingRequest::Attach | PendingRequest::AttachOrSpawn)
+                {
                     reconnect.served();
                 }
                 // Diagnostic correlation only; IDs are scoped to this connection.

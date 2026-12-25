@@ -492,30 +492,36 @@ fn nothing_that_waits_reaches_another_program() {
 }
 
 /// The clipboard can still be read when the terminal turns out to run another
-/// program.
+/// program. Whoever finds that out first, the person hears of it.
 #[cfg(feature = "ui")]
 #[test]
 fn what_waits_behind_a_paste_for_another_program_is_told() {
-    let mut mock = MockHost::begin(false);
-    mock.attach();
-    mock.worker(uuid::Uuid::new_v4());
-    settle(&mut mock, 1);
-    let surface = crate::TerminalSurface::from(mock.handle.clone());
-    let paste = surface.reserve_input().unwrap();
-    surface.input("behind it").unwrap();
-    assert!(!surface.take_typing_lost());
-    mock.leave();
-    mock.turn = Some(DaemonTurn::FIRST.next());
-    mock.resume();
-    mock.attach();
-    assert!(!surface.take_typing_lost(), "it can still be the same");
-    mock.worker(uuid::Uuid::new_v4());
-    settle(&mut mock, 1);
-    assert!(surface.take_typing_lost());
-    assert!(!surface.take_typing_lost());
-    paste.paste("text".into(), PasteOrigin::Clipboard).unwrap();
-    nothing_else(&mut mock);
-    mock.stop();
+    for discarded_first in [false, true] {
+        let mut mock = MockHost::begin(false);
+        mock.attach();
+        mock.worker(uuid::Uuid::new_v4());
+        settle(&mut mock, 1);
+        let surface = crate::TerminalSurface::from(mock.handle.clone());
+        let paste = surface.reserve_input().unwrap();
+        surface.input("behind it").unwrap();
+        assert!(!surface.take_typing_lost());
+        mock.leave();
+        mock.turn = Some(DaemonTurn::FIRST.next());
+        mock.resume();
+        mock.attach();
+        assert!(!surface.take_typing_lost(), "it can still be the same");
+        mock.worker(uuid::Uuid::new_v4());
+        settle(&mut mock, 1);
+        if discarded_first {
+            paste.discard();
+        }
+        assert!(surface.take_typing_lost());
+        assert!(!surface.take_typing_lost());
+        paste.paste("text".into(), PasteOrigin::Clipboard).unwrap();
+        assert!(!surface.take_typing_lost());
+        nothing_else(&mut mock);
+        mock.stop();
+    }
 }
 
 /// The daemon that takes over says what runs in the terminal. What was typed for

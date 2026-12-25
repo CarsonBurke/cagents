@@ -24,7 +24,7 @@ use cagents::{
 use uuid::Uuid;
 
 use super::ClientCommand;
-use crate::surface::KeyIdentity;
+use crate::key_identity::KeyIdentity;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sent {
