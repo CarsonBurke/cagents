@@ -3190,6 +3190,48 @@ fn a_review_that_takes_a_while_to_load_is_waited_for() {
     assert!(left.is_cancelled());
 }
 
+/// The next read waits its turn from the end of a slow one.
+#[test]
+fn a_slow_read_is_not_followed_by_another_at_once() {
+    let (mut state, answer) = reading("slow-read-turn.invalid", &["a.rs"]);
+    let asked = Instant::now() - 2 * REVIEW_REFRESH_INTERVAL;
+    state.last_refresh = Some(asked);
+    state.load_started = Some(asked);
+    assert!(state.is_reading());
+    finish_load(&mut state, answer);
+    assert!(!state.is_reading());
+    assert!(!state.review_refresh_due(Instant::now()));
+    assert!(state.review_refresh_due(Instant::now() + REVIEW_REFRESH_INTERVAL));
+}
+
+/// Why a press failed goes once what it asked for is so all the same, and a
+/// read that fails in the background doesn't take its place.
+#[test]
+fn why_a_mark_failed_goes_once_github_has_it() {
+    let (mut state, answer) = reading("kept-mark-answered.invalid", &["a.rs"]);
+    finish_load(&mut state, answer.clone());
+    drop(state.update(Action::ToggleViewed(path("a.rs"))));
+    let refused = ViewedOutcome::NotApplied("GitHub refused.".into());
+    let refused = viewed_answer(&state, vec![(path("a.rs"), true, refused)]);
+    drop(state.update(refused));
+    let failed = state.notice.clone();
+    assert!(failed.is_some());
+    read_when_due(&mut state, answer.clone());
+    drop(
+        state.update(Action::Discussion(discussion_ui::Action::Loaded {
+            generation: state.generation,
+            load: state.load_generation,
+            result: Err("The connection was lost.".into()),
+        })),
+    );
+    assert_eq!(state.notice, failed);
+
+    let mut marked = answer;
+    marked.files.files = vec![remote_file("a.rs", true)];
+    read_when_due(&mut state, marked);
+    assert_eq!(state.notice, None);
+}
+
 /// Reads in the background don't take away why something pressed failed.
 #[test]
 fn why_a_press_failed_stays_until_it_is_dismissed_or_pressed_again() {

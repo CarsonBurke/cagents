@@ -497,6 +497,52 @@ impl Limited {
         self
     }
 
+    /// The person opens the conversation again. Its new process knows of no
+    /// limit.
+    fn open_again(&self) {
+        let session = self.wait().unwrap().session;
+        let opened = resume::reopen(&self.host, &session, resume::Basis::Prompt)
+            .unwrap()
+            .session
+            .id;
+        assert_eq!(opened, self.chat.id, "a direct process keeps its ID");
+        let handle = self.handle(opened);
+        eventually("it taking a prompt", || handle.takes_courier());
+        assert_eq!(handle.failure(), None);
+    }
+
+    /// Another session's message for the conversation.
+    fn mail(&self) -> crate::agent_execution::mailbox::Message {
+        let sent = super::super::process(
+            &self.host,
+            Authority::default(),
+            Operation::SendMessage(Outgoing {
+                to: To::Session(self.chat.id.to_string()),
+                body: "from another session".into(),
+                wait_ms: None,
+            }),
+        );
+        let Reply::Sent(mail) = sent.unwrap() else {
+            panic!("sent receipt");
+        };
+        mail.message
+    }
+
+    fn is_pending(&self, mail: &crate::agent_execution::mailbox::Message) -> bool {
+        use crate::agent_execution::mailbox::State;
+        let stored = with_registry(&self.host, |registry| registry.message(mail.id));
+        stored.unwrap().unwrap().state == State::Pending
+    }
+
+    /// The message begins a turn, now that nothing goes before it.
+    fn assert_given(&self, mail: &crate::agent_execution::mailbox::Message) {
+        eventually("the message being given", || {
+            self.scan();
+            !self.is_pending(mail) && self.prompts().len() == 2
+        });
+        assert!(self.prompts()[1].contains(&mail.body));
+    }
+
     /// Several looks later, the conversation is where it was and has been
     /// asked nothing more than `prompts`.
     fn assert_stays(&self, prompts: usize) {
@@ -1224,6 +1270,62 @@ fn a_wait_outlives_a_reboot_and_is_asked_once() {
     chat.assert_goes_on_where_it_is();
     let handle = chat.handle(chat.running()[0].0);
     assert_eq!(handle.permission_mode().as_deref(), Some("plan"));
+}
+
+/// A message from another session doesn't come instead of the stopped turn in
+/// a process that was opened since, which reports no limit. It follows.
+#[test]
+fn a_message_from_another_session_waits_for_usage_after_a_reboot() {
+    if isolated("host::agent_execution::continuation::tests::a_message_from_another_session_waits_for_usage_after_a_reboot").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    let mail = chat.mail();
+    chat.assert_rests();
+    assert!(chat.is_pending(&mail));
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+    chat.account_is_back();
+    eventually("the message following", || {
+        chat.scan();
+        !chat.is_pending(&mail) && chat.prompts().len() == 3
+    });
+    let prompts = chat.prompts();
+    assert!(
+        prompts[1].contains(chat::CONTINUE_PAST_LIMIT),
+        "{prompts:?}"
+    );
+    assert!(prompts[2].contains(&mail.body), "{prompts:?}");
+}
+
+/// Once the person has the conversation stay stopped, nothing goes before the
+/// message.
+#[test]
+fn a_message_from_another_session_waits_for_no_conversation_that_stays_stopped() {
+    if isolated("host::agent_execution::continuation::tests::a_message_from_another_session_waits_for_no_conversation_that_stays_stopped").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    let mail = chat.mail();
+    chat.assert_rests();
+    assert!(chat.is_pending(&mail));
+    chat.plan(Some(LimitWaitChange::Stop));
+    chat.assert_given(&mail);
+}
+
+/// Nor where its usage has been back for so long that only the person starts
+/// it.
+#[test]
+fn a_message_from_another_session_waits_for_no_wait_long_over() {
+    if isolated("host::agent_execution::continuation::tests::a_message_from_another_session_waits_for_no_wait_long_over").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    chat.reset_passed(Duration::from_secs(25 * 60 * 60));
+    let mail = chat.mail();
+    chat.assert_given(&mail);
 }
 
 #[test]

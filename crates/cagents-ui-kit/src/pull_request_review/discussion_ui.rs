@@ -1068,7 +1068,13 @@ impl State {
                         }
                     }
                     Err(error) => {
-                        self.notice = Some(format!("Could not load review discussion. {error}"))
+                        self.pending_still_unread(&error);
+                        // Why something pressed failed is said only once;
+                        // this read is owed, and says so again if it fails.
+                        if self.failed_press().is_none() {
+                            self.notice =
+                                Some(format!("Could not load review discussion. {error}"));
+                        }
                     }
                 }
             }
@@ -1833,9 +1839,7 @@ impl State {
     /// Reads the pending comments again after a press on Submit that sent
     /// nothing, and says `why` there, or until when GitHub won't be asked.
     fn reread_pending(&mut self, why: String) -> ActionTask {
-        let limit = (self.target.as_ref())
-            .and_then(|target| self.api.polling_rate_limit(&target.repository.authority()));
-        self.discussion.submit_error = Some(match limit {
+        self.discussion.submit_error = Some(match self.read_limit() {
             Some(limit) => {
                 self.arm_review_catch_up(Instant::now());
                 format!("{UNREAD} {limit}")
@@ -1843,6 +1847,21 @@ impl State {
             None => why,
         });
         self.reload_keeping_notice()
+    }
+
+    /// The rate limit that keeps the pull request from being read, if any.
+    fn read_limit(&self) -> Option<crate::github::polling::RateLimit> {
+        (self.target.as_ref())
+            .and_then(|target| self.api.polling_rate_limit(&target.repository.authority()))
+    }
+
+    /// Says why the pending comments a refused submission waits for couldn't
+    /// be read this time either, in place of a time that is over.
+    pub(super) fn pending_still_unread(&mut self, error: &str) {
+        if (self.discussion.submit_error.as_ref()).is_some_and(|said| said.starts_with(UNREAD)) {
+            let why = (self.read_limit()).map_or_else(|| error.into(), |limit| limit.to_string());
+            self.discussion.submit_error = Some(format!("{UNREAD} {why}"));
+        }
     }
 
     pub(super) fn pending_count(&self) -> u64 {
