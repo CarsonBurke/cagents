@@ -476,8 +476,14 @@ impl Handle {
                     ensure_unnamed()?;
                     Ok(found)
                 },
-                begins: &|| {
+                verified: &|| {
                     ensure_held()?;
+                    if cancellation.is_cancelled() {
+                        return Err("the daemon is about to stop".into());
+                    }
+                    Ok(())
+                },
+                before_decide: &|| {
                     if cancellation.is_cancelled() {
                         return Err("the daemon is about to stop".into());
                     }
