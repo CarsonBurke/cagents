@@ -6554,6 +6554,7 @@ fn a_shell_starts_again_in_the_folder_it_was_in_last() {
         fs::set_permissions(&last, fs::Permissions::from_mode(0)).unwrap();
         assert_eq!(prior_output::last_directory(&again), None);
     }
+    fs::remove_dir(&last).unwrap();
     // What it printed itself since is newer.
     crate::secure_file::open_private_append_file(again.transcript_path.as_ref().unwrap())
         .unwrap()
