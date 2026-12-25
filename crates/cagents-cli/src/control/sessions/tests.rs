@@ -1738,6 +1738,28 @@ fn ls_grammar_accepts_provider_and_attention_filters_across_views() {
     assert!(args.rollup);
 }
 
+/// Each was taken and then ignored, so a flat or whole list came back.
+#[test]
+fn ls_refuses_a_channel_or_limit_its_view_cannot_follow() {
+    use clap::Parser;
+    for ignored in [
+        ["--channel", "--tree"].as_slice(),
+        &["--channel", "--rollup"],
+        &["--tree", "--limit", "5"],
+        &["--rollup", "--limit", "5"],
+    ] {
+        let words = ["cagents", "ls"].iter().chain(ignored);
+        let Err(error) = cagents::control::grammar::Cli::try_parse_from(words) else {
+            panic!("{ignored:?} was taken");
+        };
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{ignored:?}"
+        );
+    }
+}
+
 #[test]
 fn rollup_and_topology_human_surface_cold_caches_providers_accounts_and_blocks() {
     const HOUR_MS: u64 = 3_600_000;

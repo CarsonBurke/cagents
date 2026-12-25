@@ -314,6 +314,13 @@ impl ControlError {
         }
     }
 
+    /// Whether the daemon may have carried the request out although it never
+    /// answered. Nothing here says whether it did, so a command that hands
+    /// work over must not tell its caller simply to run it again.
+    pub fn may_have_been_carried_out(&self) -> bool {
+        matches!(self, Self::ReplyTimeout { .. }) || self.is_connection_closed()
+    }
+
     /// Whether one daemon is taking over from another: the one this connection
     /// reached is stopping or gone, or is the next and has yet to finish. What
     /// was asked can be asked again of the one that takes over.
@@ -2649,13 +2656,15 @@ impl ControlClient {
         // Keep receiving this exact worker's output during recovery RPCs even
         // when completion returns an error; envelope and foreign-ID checks stay.
         self.terminal_streams.insert(terminal_id);
-        let response = self.request_attached(
+        let response = self.request_attached_with_deadline(
             ClientRequest::CompletePendingTerminal {
                 pane,
                 terminal_id,
                 options,
             },
             terminal_id,
+            // It starts the terminal, as `spawn` does.
+            Instant::now() + TERMINAL_SPAWN_REPLY_TIMEOUT,
         )?;
         let terminal = match response {
             ServerResponse::Spawned { terminal } if terminal.session.id == terminal_id => terminal,
@@ -3974,14 +3983,6 @@ impl ControlClient {
         }
     }
 
-    fn request_attached(
-        &mut self,
-        request: ClientRequest,
-        terminal_id: TerminalId,
-    ) -> Result<ServerResponse, ControlError> {
-        self.request_attached_before(request, terminal_id, None)
-    }
-
     fn request_attached_before(
         &mut self,
         request: ClientRequest,
@@ -4176,7 +4177,10 @@ impl ControlClient {
         if let Some(deadline) = deadline {
             // Only the holder's acknowledgement can need the longer spawn
             // budget. Sending its request must still use normal I/O.
-            let write_deadline = if matches!(envelope.request, ClientRequest::Spawn { .. }) {
+            let write_deadline = if matches!(
+                envelope.request,
+                ClientRequest::Spawn { .. } | ClientRequest::CompletePendingTerminal { .. }
+            ) {
                 deadline.min(Instant::now() + io_timeout())
             } else {
                 deadline
