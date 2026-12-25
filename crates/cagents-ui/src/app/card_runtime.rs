@@ -418,6 +418,12 @@ pub(super) struct PullRequestPane {
 }
 
 impl PullRequestPane {
+    /// Whether its lists or a review are on it, rather than beneath a branch,
+    /// where they need no reads. They catch up once the branch is gone.
+    pub(super) fn shows_review(&self) -> bool {
+        self.branch.is_none()
+    }
+
     /// Forgets that a pull request came from the candidates once the pane
     /// shows neither it nor why it didn't open.
     pub(super) fn keep_origin(&mut self) {
