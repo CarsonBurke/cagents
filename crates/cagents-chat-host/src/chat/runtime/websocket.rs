@@ -785,16 +785,17 @@ mod tests {
         let server = thread::spawn(move || {
             let (stream, _) = crate::descriptor::accept(&listener).unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
+                .set_read_timeout(Some(Duration::from_secs(30)))
                 .unwrap();
             stream
                 .set_write_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut socket = tungstenite::accept(stream).unwrap();
             assert!(matches!(socket.read().unwrap(), Message::Text(_)));
-            socket
-                .send(Message::Text(json!({"ready":true}).to_string().into()))
-                .unwrap();
+            // More than may be written to a provider, as a page of history with
+            // many pictures is.
+            let page = json!({"ready":true, "page":"x".repeat(FRAME_LIMIT)});
+            socket.send(Message::Text(page.to_string().into())).unwrap();
             assert!(matches!(socket.read().unwrap(), Message::Close(_)));
             // Model an application reply already in flight when the client
             // closes. Write its server frame directly because tungstenite's
@@ -826,7 +827,7 @@ mod tests {
         let mut initial = adapter.initialize().unwrap();
         let store = preflight(&spec, &mut initial).unwrap();
         let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
-        initialized.recv_timeout(Duration::from_secs(5)).unwrap();
+        initialized.recv_timeout(Duration::from_secs(30)).unwrap();
         let (closed, settled) = crossbeam_channel::bounded(1);
         let closing = handle.clone();
         let closer = thread::spawn(move || closed.send(closing.close()).unwrap());

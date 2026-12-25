@@ -188,7 +188,7 @@ const FRAME_LIMIT: usize = 32 * 1024 * 1024;
 /// The most one frame read from a provider may hold. A page of a saved
 /// conversation is one frame with every screenshot in it, and refusing it
 /// ends the chat each time it opens. The buffer grows only as far as a frame
-/// needs and is given back after it.
+/// needs.
 const READ_LIMIT: usize = 128 * 1024 * 1024;
 /// A settled provider has no partial frame to preserve. Keep enough space for
 /// ordinary protocol lines, but do not make every retained actor keep the
