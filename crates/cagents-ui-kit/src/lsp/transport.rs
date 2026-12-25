@@ -381,8 +381,19 @@ pub(super) struct LaunchSpec {
     pub(super) root: PathBuf,
 }
 
-pub(super) type TransportFactory =
-    Arc<dyn Fn(&LaunchSpec) -> Result<Transport, LaunchError> + Send + Sync>;
+/// A server being opened. Dropping it abandons the attempt.
+pub(super) type Opening =
+    std::pin::Pin<Box<dyn Future<Output = Result<Transport, LaunchError>> + Send>>;
+
+pub(super) type TransportFactory = Arc<dyn Fn(LaunchSpec) -> Opening + Send + Sync>;
+
+pub(super) fn transport_factory<F, O>(open: F) -> TransportFactory
+where
+    F: Fn(LaunchSpec) -> O + Send + Sync + 'static,
+    O: Future<Output = Result<Transport, LaunchError>> + Send + 'static,
+{
+    Arc::new(move |spec| Box::pin(open(spec)))
+}
 
 /// Why a server's process could not be launched.
 #[derive(Debug, Clone, PartialEq, Eq)]

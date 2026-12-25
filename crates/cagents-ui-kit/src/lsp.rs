@@ -1685,7 +1685,21 @@ async fn run_session(context: SessionContext, mut commands: commands::Receiver) 
     if context.retired.load(Ordering::Acquire) {
         return;
     }
-    let transport = match (context.transport)(&context.launch) {
+    let opening = (context.transport)(context.launch.clone());
+    let opened = tokio::select! {
+        biased;
+        _ = async {
+            if !context.retired.load(Ordering::Acquire) {
+                context.retirement.notified().await;
+            }
+        } => return,
+        _ = commands.closed() => {
+            fail_overloaded(&commands, &context).await;
+            return;
+        }
+        opened = opening => opened,
+    };
+    let transport = match opened {
         Ok(transport) => transport,
         Err(LaunchError::Missing { program }) => {
             context
@@ -1712,8 +1726,8 @@ async fn run_session(context: SessionContext, mut commands: commands::Receiver) 
         && (context.retired.load(Ordering::Acquire)
             || !child.publish(Arc::clone(&context.process_group)))
     {
-        // Retirement may have claimed the empty slot while synchronous spawn
-        // was finishing. Never republish a group after the fallback has closed.
+        // Retirement may have claimed the empty slot while the server was
+        // being opened. Never republish a group after the fallback has closed.
         return;
     }
     // Retained rather than detached: a fatal message a server writes just
@@ -1762,14 +1776,7 @@ async fn run_session(context: SessionContext, mut commands: commands::Receiver) 
         }
         _ = commands.closed() => {
             teardown(protocol, child, stderr_drain, &context.process_group).await;
-            if let Some(reason) = commands.failure() {
-                fail_queued_requests(&commands, &context, reason).await;
-                context.set_status(LspStatus::Failed {
-                    server: context.key.server_id.to_string(),
-                    reason: reason.to_owned(),
-                    stderr_tail: context.stderr.snapshot(),
-                }).await;
-            }
+            fail_overloaded(&commands, &context).await;
             return;
         }
         result = tokio::time::timeout(INITIALIZE_TIMEOUT, initialize) => result,
@@ -1916,6 +1923,22 @@ async fn run_session(context: SessionContext, mut commands: commands::Receiver) 
         .status
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = LspStatus::Disabled;
+}
+
+/// Reports a session whose command queue overflowed before the server was
+/// ready. A queue closed for any other reason has nobody left to tell.
+async fn fail_overloaded(commands: &commands::Receiver, context: &SessionContext) {
+    let Some(reason) = commands.failure() else {
+        return;
+    };
+    fail_queued_requests(commands, context, reason).await;
+    context
+        .set_status(LspStatus::Failed {
+            server: context.key.server_id.to_string(),
+            reason: reason.to_owned(),
+            stderr_tail: context.stderr.snapshot(),
+        })
+        .await;
 }
 
 /// Requests admitted before overload must settle explicitly too, even when
@@ -2721,7 +2744,7 @@ impl LspManager {
             process_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             epoch: std::time::Instant::now(),
             snapshots: Arc::new(SnapshotStore::default()),
-            transport: Arc::new(spawn_process_transport),
+            transport: transport_factory(|spec| async move { spawn_process_transport(&spec) }),
             retiring: Vec::new(),
             flusher: None,
             launch_barrier: None,

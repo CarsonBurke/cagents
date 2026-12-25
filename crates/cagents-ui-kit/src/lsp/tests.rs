@@ -175,7 +175,7 @@ fn queued_status_and_progress_cannot_cross_a_session_restart() {
         // masquerade as readiness while the genuine new server starts.
         let replacement = Arc::new(Mutex::new(None));
         let output = Arc::clone(&replacement);
-        manager.set_transport(Arc::new(move |_| {
+        manager.set_transport(transport_factory(move |_| {
             let (transport, handle) = fake_transport(|incoming| {
                 if incoming.method == "shutdown" {
                     vec![json!({"jsonrpc":"2.0", "id":incoming.id, "result":null})]
@@ -184,7 +184,7 @@ fn queued_status_and_progress_cannot_cross_a_session_restart() {
                 }
             });
             *output.lock().unwrap() = Some(handle);
-            Ok(transport)
+            std::future::ready(Ok(transport))
         }));
         manager.restart(doc);
         let new_handle = handle_of(&replacement).await;
@@ -508,7 +508,7 @@ fn asynchronous_workspace_members_and_independent_islands_keep_correct_sessions_
                 let factory = Arc::clone(&manager.transport);
                 let roots = Arc::new(Mutex::new(Vec::new()));
                 let launches = Arc::clone(&roots);
-                manager.set_transport(Arc::new(move |spec| {
+                manager.set_transport(transport_factory(move |spec| {
                     launches.lock().unwrap().push(spec.root.clone());
                     factory(spec)
                 }));
@@ -1303,8 +1303,8 @@ fn session_cap_evicts_idle_lru_and_refuses_busy_eviction() {
     block_on(async {
         let (_root, worktree, _) = workspace();
         let mut manager = rust_manager().with_lifecycle(600, 2);
-        manager.set_transport(Arc::new(|_| {
-            Err("unused transport in admission test".into())
+        manager.set_transport(transport_factory(|_| {
+            std::future::ready(Err("unused transport in admission test".into()))
         }));
         let settings = manager.servers[0].clone();
         let key = |name: &str| SessionKey {
@@ -1464,8 +1464,8 @@ fn cap_selects_least_recently_used_idle_session_with_fake_clock() {
     block_on(async {
         let (_root, worktree, _) = workspace();
         let mut manager = rust_manager().with_lifecycle(600, 2);
-        manager.set_transport(Arc::new(|_| {
-            Err("unused transport in admission test".into())
+        manager.set_transport(transport_factory(|_| {
+            std::future::ready(Err("unused transport in admission test".into()))
         }));
         let settings = manager.servers[0].clone();
         let key = |name: &str| SessionKey {
@@ -1841,7 +1841,7 @@ fn closed_workspace_session_launches_its_canonical_key_root() {
         let factory = Arc::clone(&manager.transport);
         let roots = Arc::new(Mutex::new(Vec::new()));
         let launches = Arc::clone(&roots);
-        manager.set_transport(Arc::new(move |spec| {
+        manager.set_transport(transport_factory(move |spec| {
             launches.lock().unwrap().push(spec.root.clone());
             factory(spec)
         }));
@@ -1938,7 +1938,7 @@ fn shutdown_awaits_idle_retirement_already_started_by_watcher() {
         let mut manager = rust_manager().with_lifecycle(1, 1);
         let slot = Arc::new(Mutex::new(None));
         let sink = Arc::clone(&slot);
-        manager.set_transport(Arc::new(move |_| {
+        manager.set_transport(transport_factory(move |_| {
             let (transport, handle) = fake_transport(|message| {
                 if message.method == "initialize" {
                     vec![json!({"jsonrpc":"2.0", "id":message.id,
@@ -1948,7 +1948,7 @@ fn shutdown_awaits_idle_retirement_already_started_by_watcher() {
                 } // deliberately leave shutdown unanswered
             });
             *sink.lock().unwrap() = Some(handle);
-            Ok(transport)
+            std::future::ready(Ok(transport))
         }));
         let events = manager.events();
         let doc = LspDocumentId(1);
@@ -2025,7 +2025,7 @@ fn delayed_initialization_retains_only_current_changes_and_resynchronizes() {
         let slot = Arc::new(Mutex::new(None));
         let sink = Arc::clone(&slot);
         let mut manager = rust_manager();
-        manager.set_transport(Arc::new(move |_| {
+        manager.set_transport(transport_factory(move |_| {
             let (transport, handle) = fake_transport(|incoming| {
                 if incoming.method == "shutdown" {
                     vec![json!({"jsonrpc":"2.0", "id":incoming.id, "result":null})]
@@ -2034,7 +2034,7 @@ fn delayed_initialization_retains_only_current_changes_and_resynchronizes() {
                 }
             });
             *sink.lock().unwrap() = Some(handle);
-            Ok(transport)
+            std::future::ready(Ok(transport))
         }));
         let initial = "a".repeat(64 * 1024);
         manager.open_for_test(
@@ -2099,44 +2099,72 @@ fn delayed_initialization_retains_only_current_changes_and_resynchronizes() {
     });
 }
 
+/// Floods a session that isn't ready yet, and checks that nothing accepted is
+/// left waiting.
+async fn overload_before_ready(manager: &mut LspManager, doc: LspDocumentId) {
+    let mut expected = std::collections::HashSet::new();
+    // The Open is already queued. Enough request barriers must stop
+    // admission instead of retaining an arbitrary command history.
+    for _ in 0..256 {
+        expected.insert(manager.request_hover(doc, LspPosition::new(0, 0)));
+    }
+    let events = manager.events();
+    let mut failed = std::collections::HashSet::new();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            LspEvent::RequestFailed { request, .. } => {
+                failed.insert(request);
+            }
+            LspEvent::Status {
+                status: LspStatus::Failed { reason, .. },
+                ..
+            } => {
+                assert!(reason.contains("bounded budget"));
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(failed, expected);
+    assert!(manager.status(doc).can_restart());
+}
+
 #[test]
 fn initializing_session_overload_settles_accepted_requests_and_remains_restartable() {
     block_on(async {
         let (_root, worktree, file) = workspace();
         let mut manager = rust_manager();
-        manager.set_transport(Arc::new(|_| Ok(fake_transport(|_| Vec::new()).0)));
+        let slot = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&slot);
+        manager.set_transport(transport_factory(move |_| {
+            let (transport, handle) = fake_transport(|_| Vec::new());
+            *sink.lock().unwrap() = Some(handle);
+            std::future::ready(Ok(transport))
+        }));
         let doc = LspDocumentId(1);
         manager.open_for_test(doc, &file, &worktree, rust_language(), 1, "text");
-        let mut expected = std::collections::HashSet::new();
-        // The Open is already queued. Enough request barriers must stop
-        // admission instead of retaining an arbitrary command history.
-        for _ in 0..256 {
-            expected.insert(manager.request_hover(doc, LspPosition::new(0, 0)));
-        }
-        let events = manager.events();
-        let mut failed = std::collections::HashSet::new();
-        let deadline = tokio::time::Instant::now() + WAIT;
-        loop {
-            let event = tokio::time::timeout_at(deadline, events.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            match event {
-                LspEvent::RequestFailed { request, .. } => {
-                    failed.insert(request);
-                }
-                LspEvent::Status {
-                    status: LspStatus::Failed { reason, .. },
-                    ..
-                } => {
-                    assert!(reason.contains("bounded budget"));
-                    break;
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(failed, expected);
-        assert!(manager.status(doc).can_restart());
+        handle_of(&slot).await.wait_for("initialize").await;
+        overload_before_ready(&mut manager, doc).await;
+        manager.begin_shutdown().await;
+    });
+}
+
+#[test]
+fn opening_session_overload_settles_accepted_requests_and_remains_restartable() {
+    block_on(async {
+        let (_root, worktree, file) = workspace();
+        let mut manager = rust_manager();
+        let openings = install_unopened(&mut manager);
+        let doc = LspDocumentId(1);
+        manager.open_for_test(doc, &file, &worktree, rust_language(), 1, "text");
+        wait_for_openings(&openings, 1).await;
+        overload_before_ready(&mut manager, doc).await;
+        assert_eq!(openings.load(Ordering::Acquire), 0);
         manager.begin_shutdown().await;
     });
 }
@@ -2925,10 +2953,10 @@ fn shutdown_interrupts_an_unanswered_initialize() {
         let mut manager = rust_manager();
         let slot = Arc::new(Mutex::new(None));
         let sink = Arc::clone(&slot);
-        manager.set_transport(Arc::new(move |_| {
+        manager.set_transport(transport_factory(move |_| {
             let (transport, handle) = fake_transport(|_| Vec::new());
             *sink.lock().unwrap() = Some(handle);
-            Ok(transport)
+            std::future::ready(Ok(transport))
         }));
         manager.open_for_test(
             LspDocumentId(1),
@@ -2951,6 +2979,78 @@ fn shutdown_interrupts_an_unanswered_initialize() {
                 .iter()
                 .any(|method| method == "initialized")
         );
+    });
+}
+
+/// Installs a server that never finishes opening. The count is of openings
+/// still held, so it falls when a session abandons one.
+fn install_unopened(manager: &mut LspManager) -> Arc<AtomicUsize> {
+    struct Held(Arc<AtomicUsize>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let count = Arc::new(AtomicUsize::new(0));
+    let openings = Arc::clone(&count);
+    manager.set_transport(transport_factory(move |_| {
+        openings.fetch_add(1, Ordering::AcqRel);
+        let held = Held(Arc::clone(&openings));
+        async move {
+            let _held = held;
+            std::future::pending::<Result<Transport, LaunchError>>().await
+        }
+    }));
+    count
+}
+
+async fn wait_for_openings(openings: &AtomicUsize, expected: usize) {
+    tokio::time::timeout(WAIT, async {
+        while openings.load(Ordering::Acquire) != expected {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the openings settle");
+}
+
+#[test]
+fn shutdown_interrupts_a_server_that_is_still_opening() {
+    block_on(async {
+        let (_guard, worktree, file) = workspace();
+        let mut manager = rust_manager();
+        let openings = install_unopened(&mut manager);
+        let doc = LspDocumentId(1);
+        manager.open_for_test(doc, &file, &worktree, rust_language(), 1, "a\n");
+        wait_for_openings(&openings, 1).await;
+        assert_eq!(manager.status(doc), LspStatus::Starting);
+
+        tokio::time::timeout(SESSION_REAP_TIMEOUT / 2, manager.begin_shutdown())
+            .await
+            .expect("an unopened server must not hold the application open until the reap limit");
+        assert_eq!(openings.load(Ordering::Acquire), 0);
+    });
+}
+
+#[test]
+fn restart_replaces_a_server_that_is_still_opening() {
+    block_on(async {
+        let (_guard, worktree, file) = workspace();
+        // One process slot, so the replacement waits for the old session.
+        let mut manager = rust_manager().with_lifecycle(600, 1);
+        let openings = install_unopened(&mut manager);
+        let events = manager.events();
+        let doc = LspDocumentId(1);
+        manager.open_for_test(doc, &file, &worktree, rust_language(), 1, "a\n");
+        wait_for_openings(&openings, 1).await;
+
+        install_fake(&mut manager, incremental_capabilities(), |_| Vec::new());
+        manager.restart(doc);
+        tokio::time::timeout(SESSION_REAP_TIMEOUT / 2, await_ready(&events, doc))
+            .await
+            .expect("the replacement starts without waiting for the reap limit");
+        assert_eq!(openings.load(Ordering::Acquire), 0);
+        manager.begin_shutdown().await;
     });
 }
 
@@ -5010,7 +5110,7 @@ fn install_fake_registry(
     let registry: Arc<Mutex<Vec<(PathBuf, FakeHandle)>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&registry);
     let handler = Arc::new(handler);
-    manager.set_transport(Arc::new(move |spec: &LaunchSpec| {
+    manager.set_transport(transport_factory(move |spec| {
         let capabilities = capabilities.clone();
         let handler = Arc::clone(&handler);
         let (transport, handle) = fake_transport(move |incoming| match incoming.method.as_str() {
@@ -5026,10 +5126,8 @@ fn install_fake_registry(
             })],
             _ => handler(incoming),
         });
-        sink.lock()
-            .expect("registry")
-            .push((spec.root.clone(), handle));
-        Ok(transport)
+        sink.lock().expect("registry").push((spec.root, handle));
+        std::future::ready(Ok(transport))
     }));
     registry
 }
