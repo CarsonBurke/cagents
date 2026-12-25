@@ -2137,6 +2137,13 @@ unsaved changes, waits while you answer under its toolbar: **Enter** accepts and
 **Escape** refuses. When a page keeps asking, **Block more dialogs** refuses the
 rest until it loads again. Closing the pane doesn't ask.
 
+A development server on this computer with a certificate of its own opens after
+you choose **Open anyway**, once for each server until you close the window. Its
+page is marked **Not verified**. When you open another such server under the same
+name with a different certificate, the first page says that it can't load more
+and offers **Reload**. Other sites whose certificate can't be verified don't
+open.
+
 A page out of view for a while is unloaded to save memory, and loads again,
 scrolled where you left it, when you come back. One you have typed or pasted
 into stays loaded until it goes to another page or reloads, so a half-written

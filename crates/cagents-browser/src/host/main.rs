@@ -191,6 +191,10 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
             Some(why) => wire::Sandbox::Off { why, notify },
         });
     }
+    if !snapshots {
+        // Those of an earlier run that ended without clearing them.
+        host::clear_exceptions();
+    }
     let writer = host::start(channel.clone());
     let requests = channel.clone();
     let reader = std::thread::Builder::new()

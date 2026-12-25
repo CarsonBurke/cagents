@@ -60,6 +60,10 @@ name = "dialogs"
 required-features = ["engine"]
 
 [[test]]
+name = "certificates"
+required-features = ["engine"]
+
+[[test]]
 name = "file_drop"
 required-features = ["engine"]
 
@@ -99,5 +103,7 @@ tokio = { workspace = true, features = ["rt", "time"], optional = true }
 zbus = { workspace = true, features = ["tokio"], optional = true }
 
 [dev-dependencies]
+# A development server with a certificate of its own.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tempfile.workspace = true
 rustix = { workspace = true, features = ["fs", "net"] }

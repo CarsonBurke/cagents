@@ -312,6 +312,37 @@ Chromium's subprocesses.
   when the pane is told to go elsewhere, after which the page asks nothing
   more, and with a pane that hibernates. An agent answers the dialogs of a
   pane it drives over DevTools; while it isn't connected they are dismissed.
+- The person can open an `https` server on this computer though its
+  certificate can't be verified, as a development server's own can't. The
+  same dialog asks, and names the device where the address leads to one. Only
+  `localhost`, names under it and loopback addresses are asked about: a public
+  name is refused, even one that resolves to loopback, as is a revoked or
+  broken certificate. An answer is for one name, one port and one certificate,
+  and lasts as long as the window; a changed certificate is asked about again.
+  The toolbar says **Not verified** while such a page shows. An agent's pane
+  neither asks nor uses the person's answers. Chromium would have an agent's
+  profile inherit them, so each is given a refusal of its own for every name
+  the person accepts, before Chromium has their answer.
+  Chromium records an exception for a name and a certificate on every port,
+  and in the profile, so the host keeps the list that decides. It clears
+  Chromium's when it starts and ends, and before a page opens on another port,
+  and refuses what a page loads from a port that wasn't allowed. It can't see
+  WebSockets: those reach another port of the same name if it has the very
+  certificate the person accepted. A service worker's own requests to such a
+  server are refused by Chromium, whatever the person answered. A page can
+  still open unasked over a connection that was already there, and has then run
+  its scripts. The host notices, marks it, and loads it again to ask, for which
+  it closes every connection of the person's profile, other panes' too.
+  Chromium's record holds one certificate for each name, so of two servers with
+  the same name and different certificates only the one opened last stands. The
+  other's page can load nothing more. A row under its toolbar says so and offers
+  to reload, over new connections, which asks about its certificate again. Until
+  then the page keeps the keyboard and goes on with what it has. Going to
+  another server can also clear Chromium's record of every name. The pages that
+  had one then say the same, but open again without asking. Neither page can
+  load from the other's server, and a page isn't told of a server it only loads
+  parts from. With names of their own, such as `app.localhost` and
+  `api.localhost`, two servers' certificates can stand at once.
 - Chromium downloads a file in the person's pane itself, so the page's
   cookies, redirects and form posts apply. The host tells the UI the file's
   suggested name and size, then waits. The UI makes a private directory in

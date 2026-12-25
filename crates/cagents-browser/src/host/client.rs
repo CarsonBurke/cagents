@@ -602,6 +602,8 @@ wrap_load_handler! {
             let pane = self.pane.0;
             host::send(Event::Loading { pane, loading: is_loading == 1 }, Vec::new());
             if is_loading == 0 {
+                host::certificate_gone(pane);
+                host::tell_cut_off();
                 host::loaded(pane);
             }
             if let Some(browser) = browser.and_then(|browser| browser.host()) {
@@ -630,7 +632,9 @@ wrap_load_handler! {
             if main {
                 host::committed(self.pane.0);
                 let arrival = arrival(transition_type);
-                host::send(Event::Document { pane: self.pane.0, arrival }, Vec::new());
+                let unverified = !self.pane.1
+                    && browser.as_deref().is_some_and(|browser| host::unverified(self.pane.0, browser));
+                host::send(Event::Document { pane: self.pane.0, arrival, unverified }, Vec::new());
                 host::restore_scroll(self.pane.0, frame);
                 if let Some(browser) = browser.and_then(|browser| browser.host()) {
                     send_history(self.pane.0, &browser);
@@ -760,6 +764,23 @@ wrap_resource_request_handler! {
     }
 }
 
+wrap_resource_request_handler! {
+    struct RefusedBuilder;
+
+    // Refuses a request: see `host::overreaching`.
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut cef::Request>,
+            _callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            ReturnValue::CANCEL
+        }
+    }
+}
+
 wrap_request_handler! {
     struct RequestBuilder {
         pane: Pane,
@@ -832,7 +853,12 @@ wrap_request_handler! {
                 return i32::from(url != "about:blank");
             }
             if !self.pane.1 {
-                return 0;
+                let main = frame.is_none_or(|frame| frame.is_main() == 1);
+                if main {
+                    host::certificate_gone(self.pane.0);
+                }
+                let url = request.map(|request| CefString::from(&request.url()).to_string());
+                return url.is_some_and(|url| !host::may_browse(&url, main)).into();
             }
             let main = frame.as_ref().is_none_or(|frame| frame.is_main() == 1);
             let parent = frame
@@ -875,21 +901,56 @@ wrap_request_handler! {
             1
         }
 
-        // Only an agent's pane hears its main frame's responses, to tell
-        // the UI of a PDF it won't show.
+        // An agent's pane hears its main frame's responses, to tell the UI
+        // of a PDF it won't show. The person's hears of nothing but what is
+        // refused: CEF gives a request that is heard its cookies itself, even
+        // one a page makes of another site without them. It asks here again
+        // where a request is redirected.
         fn resource_request_handler(
             &self,
             _browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
-            _request: Option<&mut cef::Request>,
+            request: Option<&mut cef::Request>,
             is_navigation: ::std::os::raw::c_int,
             _is_download: ::std::os::raw::c_int,
             _request_initiator: Option<&CefString>,
             _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
         ) -> Option<ResourceRequestHandler> {
             let main = frame.is_some_and(|frame| frame.is_main() == 1);
-            (self.pane.1 && is_navigation != 0 && main)
+            if !self.pane.1 {
+                let refused = !(is_navigation != 0 && main)
+                    && host::has_exceptions()
+                    && request.is_some_and(|request| {
+                        host::overreaching(&CefString::from(&request.url()).to_string())
+                    });
+                return refused.then(RefusedBuilder::new);
+            }
+            (is_navigation != 0 && main)
                 .then(|| MainResponseBuilder::new(self.pdf.clone()))
+        }
+
+        // Chromium asks only for the page a pane opens, and refuses the
+        // certificate of anything else it loads.
+        fn on_certificate_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            cert_error: Errorcode,
+            request_url: Option<&CefString>,
+            ssl_info: Option<&mut Sslinfo>,
+            callback: Option<&mut Callback>,
+        ) -> ::std::os::raw::c_int {
+            if self.pane.1 || host::is_retiring(self.pane.0) {
+                return 0;
+            }
+            let certificate = ssl_info
+                .and_then(|info| info.x509_certificate())
+                .and_then(|certificate| host::der(&certificate));
+            let (Some(url), Some(certificate), Some(callback)) =
+                (text(request_url), certificate, callback)
+            else {
+                return 0;
+            };
+            host::certificate_refused(self.pane.0, cert_error, &url, certificate, callback).into()
         }
 
         fn on_render_process_terminated(
