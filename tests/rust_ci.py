@@ -61,8 +61,49 @@ class Planning(unittest.TestCase):
     def needed(self, event, lanes="", sha="", **environment):
         return [lane for lane in ci.LANES if ci.needed(lane, event, lanes, sha, environment)]
 
+    def of_main(self, conclusion, **left):
+        """Which lanes a run of main tests, or what refuses each, after a `Rust compile` run that ended in CONCLUSION
+        and LEFT these verdicts, None for one GitHub refuses; with what it printed, by lane."""
+        class Kept:
+            def read(self, path):
+                lane = re.fullmatch(r"actions/runs/9/artifacts\?name=rust-compile-(\w+)-2", path)[1]
+                if left.get(lane, "") is None:
+                    raise warm.Cold("HTTP 502")
+                return {"artifacts": [lane] if lane in left else []}
+
+            def download(self, lane, path):
+                with zipfile.ZipFile(path, "w") as packed:
+                    packed.writestr("verdict.json", json.dumps({"sha": SHA, "lane": lane, "result": left[lane][0], "step": left[lane][1],
+                                                                "diagnostics": ["said"], "failed_tests": []}))
+
+        event = self.repo / "event.json"
+        event.write_text(json.dumps({"workflow_run": {"id": 9, "run_attempt": 2, "head_sha": SHA, "conclusion": conclusion,
+                                                      "html_url": "https://github.example/runs/9"}}))
+        answers, said = {}, {}
+        for lane in ci.LANES:
+            with mock.patch.object(ci.warm_target, "GitHub", return_value=Kept()), contextlib.redirect_stderr(io.StringIO()) as printed:
+                try:
+                    answers[lane] = ci.needed(lane, "workflow_run", "", "", {"GITHUB_EVENT_PATH": str(event)})
+                except ci.Refused as error:
+                    answers[lane] = str(error)
+            said[lane] = printed.getvalue()
+        return answers, said
+
     def test_a_commit_of_main_that_compiled_runs_every_lane(self):
-        self.assertEqual(self.needed("workflow_run"), list(ci.LANES))
+        self.assertEqual(self.of_main("success"), (dict.fromkeys(ci.LANES, True), dict.fromkeys(ci.LANES, "")))
+
+    def test_a_commit_of_main_that_did_not_runs_the_lanes_that_do(self):
+        # Warnings and what only the shipped executable lacks leave the tests to run, and
+        # so does a lane whose verdict says nothing of the code, is missing or can't be read.
+        for others in ({"cli": ("passed", None), "ui": ("failed", "lint"), "host": ("failed", "shipped")}, {"cli": ("none", "setup"), "ui": None}):
+            with self.subTest(others=others):
+                answers, said = self.of_main("failure", editor=("failed", "check"), **others)
+                refusal = f"the editor lane does not compile at {SHA}, as https://github.example/runs/9 says"
+                self.assertEqual(answers, dict.fromkeys(ci.LANES, True) | {"editor": refusal})
+                self.assertEqual(json.loads(said["editor"]), {"sha": SHA, "lane": "editor", "result": "none", "step": "compile",
+                                                              "diagnostics": [], "failed_tests": []})
+                self.assertEqual({lane for lane in ci.LANES if "to see whether it compiles" in said[lane]},
+                                 {lane for lane in ci.LANES if lane != "editor" and not others.get(lane)})
 
     def test_only_scripts_the_lane_is_known_to_use_stay_in_its_checkout(self):
         self.assertEqual(ci.hide_scripts(self.repo, "editor"), ["scripts/install-ceditor", "scripts/release"])
@@ -381,9 +422,9 @@ class Running(unittest.TestCase):
         self.assertEqual(test[:len(ci.USER_SCOPE)], list(ci.USER_SCOPE))
         test = test[len(ci.USER_SCOPE):]
         self.assertEqual(test[-2:], ["--", "--show-output"])
-        test = test[:-2]
-        self.assertEqual(test, ci.lane_command(ROOT, "cli"))
-        self.assertEqual([word for word in build if word not in ("--allow-warnings", "--no-run")], test)
+        # What the verdict reads there pairs what Cargo says with what its programs printed.
+        self.assertEqual(test[:-2], ci.lane_command(ROOT, "cli", "--in-order"))
+        self.assertEqual([word for word in build if word not in ("--allow-warnings", "--no-run")], ci.lane_command(ROOT, "cli"))
         self.assertLess(build.index("--allow-warnings"), build.index("test"))
         self.assertEqual(build[-1], "--no-run")
 
@@ -407,7 +448,8 @@ class Running(unittest.TestCase):
                 tests = ci.lane_command(ROOT, "host")
                 self.assertEqual(runs[1], ([sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"),
                                             *tests[tests.index("cargo"):]], "build.log", None))
-                self.assertEqual(runs[2], ([*ci.USER_SCOPE, *tests, "--", "--show-output"], "test.log", sys.executable))
+                self.assertEqual(runs[2], ([*ci.USER_SCOPE, *ci.lane_command(ROOT, "host", "--in-order"), "--", "--show-output"],
+                                           "test.log", sys.executable))
                 # Without it those tests would start whatever daemon they find.
                 (out / "host-helper").write_text("")
                 self.assertEqual((ci.main(["test", "host"]), len(runs)), (2, 3))
@@ -445,7 +487,7 @@ print("said by", os.path.basename(sys.argv[0]))
                 (home / name).write_text(does if does.startswith("#!") else f'#!/bin/sh\n{does}echo "$1 ran, ${{RUST_TEST_THREADS-as many}} at once" >> "$0.ran"; echo "said by ${{0##*/}}"\n')
                 (home / name).chmod(0o755)
             environment = {name: value for name, value in os.environ.items() if name != "RUST_TEST_THREADS"}
-            with mock.patch.dict(ci.LONGEST_THREADS, long_one=7):
+            with mock.patch.dict(ci.LONGEST_SETTINGS, long_one={"RUST_TEST_THREADS": "7"}):
                 self.assertEqual(ci.run_in_two([str(home / "cargo")], home, environment, "long_one"), 0)
             for name, ran in (("first", "ran, as many at once"), ("long_one", "ran, 7 at once"), ("long_one_more", "ran")):
                 self.assertEqual((home / f"{name}-0a1b.ran").read_text(), f"--show-output {ran}\n")
@@ -465,6 +507,7 @@ print("said by", os.path.basename(sys.argv[0]))
     def test_the_longest_program_is_one_the_lane_has(self):
         for lane, longest in ci.LONGEST.items():
             self.assertIn(longest.replace("_", "-"), ci.lane_command(ROOT, lane))
+        self.assertLessEqual(ci.LONGEST_SETTINGS.keys(), set(ci.LONGEST.values()))
 
     def test_a_command_that_answers_adds_the_rest_to_the_log(self):
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, mock.patch.object(sys, "stdout", mock.Mock()):
@@ -533,16 +576,35 @@ print("said by", os.path.basename(sys.argv[0]))
             ci.lane_command(ROOT, "cef")
 
 
-# What two failing harnesses and their Cargo print, as the log keeps it.
-FAILED = """\
-     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b)
+# What Cargo and its harnesses print where two of them fail, as the log keeps it. One of the
+# tests, and one that passes, runs a harness of its own that fails.
+AGAIN = """\
+
+running 1 test
+test {0} ... FAILED
+
+failures:
+
+---- {0} stdout ----
+thread '{0}' panicked at src/a.rs:3:5:
+
+failures:
+    {0}
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.01s
+
+"""
+FAILED = f"""\
+     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)
+
+running 2 tests
 test a::one ... FAILED
 test a::two ... ok
 
 failures:
 
 ---- a::one stdout ----
-thread 'a::one' panicked at src/a.rs:3:5:
+{AGAIN.format("a::one")}
 failures:
     not::a_test
 
@@ -550,6 +612,25 @@ failures:
     a::one
 
 test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p cagents --lib`
+     Running unittests src/lib.rs (target/debug/deps/cagents_ids-0a1b2c3d4e5f6071)
+
+running 1 test
+test i::one ... ok
+
+successes:
+
+---- i::one stdout ----
+{AGAIN.format("a::helper")}
+successes:
+    i::one
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/cli_contracts.rs (target/debug/deps/cli_contracts-0a1b2c3d4e5f6071)
+
+running 2 tests
 
 failures:
 
@@ -561,18 +642,22 @@ failures:
 
 test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 
+what a process says that a test left behind
+error: test failed, to rerun pass `-p cagents-cli --test cli_contracts`
 error: 2 targets failed:
     `-p cagents --lib`
     `-p cagents-cli --test cli_contracts`
 """
-CRASHED = FAILED.replace("error: 2 targets failed:\n", "error: 3 targets failed:\n    `-p cagents-os --lib`\n")
-# As many harnesses as results, though the crashed one gave none.
-MISLEADING = """\
+CRASHED = FAILED.replace("     Running tests/cli_contracts.rs", """\
+     Running unittests src/lib.rs (target/debug/deps/cagents_os-0a1b2c3d4e5f6071)
+
+running 1 test
 error: test failed, to rerun pass `-p cagents-os --lib`
 
 Caused by:
-  process didn't exit successfully: `cagents_os-0a1b` (signal: 11, SIGSEGV: invalid memory reference)
-""" + CRASHED.replace("test result: FAILED. 0", "test result: FAILED. 0 passed\n\nfailures:\n    fake::test\n\ntest result: FAILED. 0")
+  process didn't exit successfully: `cagents_os-0a1b2c3d4e5f6071` (signal: 11, SIGSEGV: invalid memory reference)
+     Running tests/cli_contracts.rs""").replace("error: 2 targets failed:\n    `-p cagents --lib`\n",
+                                                "error: 3 targets failed:\n    `-p cagents --lib`\n    `-p cagents-os --lib`\n")
 BROKEN = """\
 \x1b[1m\x1b[31merror[E0308]\x1b[0m: mismatched types
    --> src/a.rs:7:9
@@ -738,14 +823,13 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(lines[:2] + lines[-2:-1], ["The end of test.log:", "line 60", "line 99"])
         self.assertEqual(json.loads(lines[-1])["stopped"][0]["part"], "test")
 
-    def test_a_crashed_harness_is_named_and_leaves_the_others_unpaired(self):
-        for log in (CRASHED, MISLEADING):
-            found = self.verdict(0, 101, "", log)
-            self.assertEqual((found["result"], found["step"]), ("failed", "tests"))
-            self.assertEqual({entry["target"] for entry in found["failed_tests"]}, {None})
-            self.assertEqual(found["failed_targets"],
-                             ["-p cagents-os --lib", "-p cagents --lib", "-p cagents-cli --test cli_contracts"])
-            self.assertIn("harness `-p cagents-os --lib`", ci.summary(found))
+    def test_a_crashed_harness_is_named_beside_the_failed_tests_of_others(self):
+        found, others = self.verdict(0, 101, "", CRASHED), self.verdict(0, 101, "", FAILED)
+        self.assertEqual((found["result"], found["step"]), ("failed", "tests"))
+        self.assertEqual(found["failed_tests"], others["failed_tests"])
+        self.assertEqual(found["failed_targets"], ["-p cagents --lib", "-p cagents-os --lib", "-p cagents-cli --test cli_contracts"])
+        self.assertIn("harness `-p cagents-os --lib`", ci.summary(found))
+        self.assertNotIn("harness", ci.summary(others))
 
     def test_a_passing_test_that_skipped_what_it_is_for_is_named(self):
         log = ("running 3 tests\ntest a::skipped ... ok\ntest a::real ... ok\ntest b::scope ... ok\n\nsuccesses:\n\n"
@@ -795,8 +879,8 @@ class Verdicts(unittest.TestCase):
 KEEPING = ["Pack the build output for later runs", "Keep the build output"]
 
 
-# That a run tests main: a push's commit compiled, and none after it was tested yet.
-OF_MAIN = ("github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' "
+# That a run tests main: a push's commit was checked, and none after it was tested yet.
+OF_MAIN = ("contains(fromJSON('[\"success\", \"failure\"]'), github.event.workflow_run.conclusion) && github.event.workflow_run.event == 'push' "
            "&& (github.event.workflow_run.run_attempt == 1 || github.event.workflow_run.head_sha == github.sha)")
 
 
@@ -833,7 +917,7 @@ class Workflow(unittest.TestCase):
                                        "Keep the build output"})
         self.assertLessEqual(sum(limits.values()) + 5, int(job))
 
-    def test_main_is_tested_at_each_commit_that_compiled_and_no_other(self):
+    def test_main_is_tested_at_each_commit_that_was_checked_and_no_other(self):
         self.assertIn("  workflow_run:\n    workflows:\n      - Rust compile\n    types:\n      - completed\n    branches:\n      - main\n", WORKFLOW)
         self.assertTrue(COMPILE_WORKFLOW.startswith("name: Rust compile\n"))
         [condition] = re.findall(r"^    if: >-\n((?:      .+\n)+)", WORKFLOW, re.MULTILINE)
@@ -844,7 +928,8 @@ class Workflow(unittest.TestCase):
         self.assertEqual(re.findall(r"^\s*ref: (.+)$", WORKFLOW, re.MULTILINE), ["${{ env.TESTED }}"])
         self.assertIn('test "$(git rev-parse HEAD)" = "$TESTED"\n', steps()["Verify the source remains unchanged"])
         [title] = re.findall(r"^run-name: >-\n((?:  .+\n)+)", WORKFLOW, re.MULTILINE)
-        self.assertEqual(" ".join(title.split()), "${{ github.event_name == 'workflow_run' && format('Rust at {0}', github.event.workflow_run.head_sha) "
+        self.assertEqual(" ".join(title.split()), "${{ github.event_name == 'workflow_run' && format(github.event.workflow_run.conclusion == 'failure' "
+                                                  "&& 'Rust at {0}, where it compiles' || 'Rust at {0}', github.event.workflow_run.head_sha) "
                                                   "|| inputs.places && format('Rust in {0}', inputs.places) || 'Rust' }}")
 
     def test_no_run_step_expands_what_a_caller_wrote(self):
@@ -986,11 +1071,13 @@ class Workflow(unittest.TestCase):
                       steps()["Decide whether the lane has to run"])
 
     def test_landings_made_while_main_is_tested_share_the_next_run(self):
-        # Two groups, so that one run of main compiles while the other tests. One
-        # that has nothing to test is in neither, and so replaces none that waits.
+        # Two groups, so that one run of main compiles while the other tests. One where
+        # only some lanes compile, or that has nothing to test, is in neither, and so
+        # replaces none that waits to test them all.
         group = " ".join(re.search(r"^  group: >-\n((?:    .*\n)+)", WORKFLOW, re.MULTILINE)[1].split())
         even = " || ".join(f"endsWith(github.run_number, '{digit}')" for digit in "02468")
-        self.assertEqual(group, f"rust-${{{{ {OF_MAIN} && (({even}) && 'main-even' || 'main-odd') || github.run_id }}}}")
+        self.assertEqual(group, f"rust-${{{{ {OF_MAIN} && (github.event.workflow_run.conclusion == 'failure' && 'main-partly' "
+                                f"|| ({even}) && 'main-even' || 'main-odd') || github.run_id }}}}")
         self.assertNotIn("cancel-in-progress", WORKFLOW)
 
     def test_a_branchs_job_waits_for_its_place_and_mains_only_for_a_runner(self):

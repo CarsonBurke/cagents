@@ -123,13 +123,13 @@ impl Store {
         if version > FORGE_ACTIVITY_SCHEMA_VERSION {
             return Err(newer());
         }
-        // Losing the last write to a power cut costs at most one pin or one
-        // activity stamp; every other fact is re-read from Git.
+        // `send_back` records must survive a power loss alongside the mailbox
+        // so an agent is not sent the same message twice.
         connection
             .execute_batch(
                 "PRAGMA busy_timeout=1000;
                  PRAGMA journal_mode=WAL;
-                 PRAGMA synchronous=NORMAL;",
+                 PRAGMA synchronous=FULL;",
             )
             .map_err(failed)?;
         if version != SCHEMA_VERSION
@@ -221,7 +221,10 @@ impl Store {
         stamps: &[(PathBuf, u64)],
         forget_before_unix_ms: u64,
     ) -> Result<(), String> {
-        let tx = self.0.transaction().map_err(failed)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(failed)?;
         {
             let mut upsert = tx
                 .prepare(
@@ -264,7 +267,13 @@ impl Store {
         let mut pins = BTreeMap::new();
         for row in rows {
             let (repository, item, placement) = row.map_err(failed)?;
-            if let Ok(column) = placement.parse() {
+            let column = placement.parse();
+            crate::host::try_out::saw(
+                "pins",
+                &format!("{}\n{item}", String::from_utf8_lossy(&repository)),
+                column.is_ok(),
+            );
+            if let Ok(column) = column {
                 pins.insert((path(repository), item), column);
             }
         }
@@ -314,7 +323,10 @@ impl Store {
             .filter(|item| !keep(item))
             .collect::<Vec<_>>();
         if !gone.is_empty() {
-            let tx = self.0.transaction().map_err(failed)?;
+            let tx = self
+                .0
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(failed)?;
             {
                 let mut delete = tx
                     .prepare("DELETE FROM pins WHERE repository = ?1 AND item = ?2")
@@ -396,7 +408,10 @@ impl Store {
             return Ok(());
         }
         let at = stored(at_unix_ms);
-        let tx = self.0.transaction().map_err(failed)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(failed)?;
         {
             let mut update = tx
                 .prepare(

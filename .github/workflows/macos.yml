@@ -1,4 +1,8 @@
 name: macOS behavior
+run-name: >-
+  ${{ ((inputs.step != '' && inputs.step != 'all') || inputs.suite != '' || inputs.filter != '') &&
+      format('macOS behavior [narrow: step={0} suite={1} filter={2}]', inputs.step, inputs.suite, inputs.filter) ||
+      'macOS behavior' }}
 
 # Runs on a Mac what the main build sentinel can only type-check: file watching,
 # the Trash, volumes, ports, processes, finding tools and opening the window.
@@ -7,6 +11,26 @@ on:
   schedule:
     - cron: "41 9 * * *"
   workflow_dispatch:
+    inputs:
+      step:
+        description: "Run one step or all"
+        default: "all"
+        type: choice
+        options:
+          - all
+          - system
+          - daemon
+          - service
+          - ui
+          - app
+      suite:
+        description: "Optional single suite inside the selected step (e.g. recovery, chat-host)"
+        default: ""
+        type: string
+      filter:
+        description: "Optional libtest filter passed to the selected suite"
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -27,8 +51,23 @@ jobs:
   behavior:
     name: Behavior on Apple Silicon
     runs-on: macos-15
-    timeout-minutes: 180
+    timeout-minutes: 225
     steps:
+      - name: Validate narrow run inputs
+        if: ${{ inputs.suite != '' || inputs.filter != '' }}
+        env:
+          INPUT_STEP: ${{ inputs.step }}
+          INPUT_SUITE: ${{ inputs.suite }}
+          INPUT_FILTER: ${{ inputs.filter }}
+        run: |
+          if [ -z "$INPUT_STEP" ] || [ "$INPUT_STEP" = all ] || [ "$INPUT_STEP" = app ]; then
+            echo "::error::suite and filter inputs require a specific test step (system, daemon, service, ui)" >&2
+            exit 2
+          fi
+          case $INPUT_FILTER in
+            -*) echo "::error::filter must be a libtest name substring, not a flag" >&2; exit 2 ;;
+          esac
+
       - name: Check out the tested revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -40,6 +79,7 @@ jobs:
       # Compiles the terminal library; the version and digest are those of
       # .github/release-macos-steps.
       - name: Install Zig
+        id: zig
         run: |
           version=$(sed -n 's/^ZIG_VERSION=//p' .github/release-macos-steps)
           digest=$(sed -n 's/^ZIG_SHA256=//p' .github/release-macos-steps)
@@ -55,18 +95,35 @@ jobs:
       # main's sentinel ignores.
       - name: Files, folders, ports and tools
         timeout-minutes: 45
+        if: ${{ inputs.step == '' || inputs.step == 'all' || inputs.step == 'system' }}
+        env:
+          CAGENTS_MACOS_SUITE: ${{ inputs.suite }}
+          CAGENTS_MACOS_TEST_FILTER: ${{ inputs.filter }}
         run: scripts/test-macos system "$RUNNER_TEMP/macos"
       - name: Processes
         timeout-minutes: 45
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.zig.outcome == 'success' && (inputs.step == '' || inputs.step == 'all' || inputs.step == 'daemon') }}
+        env:
+          CAGENTS_MACOS_SUITE: ${{ inputs.suite }}
+          CAGENTS_MACOS_TEST_FILTER: ${{ inputs.filter }}
         run: scripts/test-macos daemon "$RUNNER_TEMP/macos"
+      - name: Coming back and changing versions
+        timeout-minutes: 45
+        if: ${{ !cancelled() && steps.zig.outcome == 'success' && (inputs.step == '' || inputs.step == 'all' || inputs.step == 'service') }}
+        env:
+          CAGENTS_MACOS_SUITE: ${{ inputs.suite }}
+          CAGENTS_MACOS_TEST_FILTER: ${{ inputs.filter }}
+        run: scripts/test-macos service "$RUNNER_TEMP/macos"
       - name: The interface and the Trash
         timeout-minutes: 45
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.zig.outcome == 'success' && (inputs.step == '' || inputs.step == 'all' || inputs.step == 'ui') }}
+        env:
+          CAGENTS_MACOS_SUITE: ${{ inputs.suite }}
+          CAGENTS_MACOS_TEST_FILTER: ${{ inputs.filter }}
         run: scripts/test-macos ui "$RUNNER_TEMP/macos"
       - name: Open the app
         timeout-minutes: 30
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.zig.outcome == 'success' && (inputs.step == '' || inputs.step == 'all' || inputs.step == 'app') }}
         run: scripts/test-macos app "$RUNNER_TEMP/macos"
 
       - name: Keep the logs and pictures

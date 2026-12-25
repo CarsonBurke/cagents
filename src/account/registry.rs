@@ -43,6 +43,11 @@ const VERSION_WITHOUT_SIGN_OUT: u32 = 5;
 // Older writers would discard pending and confirmed sign-out records.
 const VERSION_WITH_SIGN_OUT: u32 = 6;
 // Older writers cannot preserve the separate Antigravity records.
+//
+// After an update is undone, the version from before it starts no agent if this
+// one saved the accounts under a number it doesn't know. So a new number is
+// written only once the versions that can be returned to read it, and what is
+// added until then goes into a key of its own, which they keep.
 const VERSION: u32 = 7;
 /// A registry larger than this is not one cagents wrote.
 const MAX_BYTES: u64 = 256 * 1024;
@@ -123,6 +128,13 @@ impl Registered {
     pub fn conflicts_with(&self, reported: &Identity) -> bool {
         self.email.is_some() && reported.email.is_some() && !self.identity().same_login(reported)
     }
+
+    /// Whether the home reports what this account wasn't added as: another
+    /// login or, for Codex, an API key, where each use is billed.
+    pub fn replaced_by(&self, reported: &Identity) -> bool {
+        self.conflicts_with(reported)
+            || self.provider == Provider::Codex && self.email.is_some() && reported.email.is_none()
+    }
 }
 
 /// How an account's reported login compares with the one it was added with.
@@ -156,6 +168,15 @@ pub enum ArchiveState {
     Duplicate,
     SignOutPending,
     SignedOut,
+}
+
+/// What of the registry decides which accounts work may go to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choosable {
+    /// Each with its login, whose allowance is the one it has.
+    accounts: BTreeMap<Uuid, (Identity, Option<ArchiveState>)>,
+    defaults: BTreeMap<String, String>,
+    project_defaults: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// The whole registry.
@@ -204,6 +225,10 @@ pub struct Registry {
     /// leaves them alone even when they hold a working login.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     released: Vec<Uuid>,
+    /// What a later version saved beside these, kept for when it is back. What
+    /// it adds to an account isn't.
+    #[serde(flatten)]
+    others: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -432,6 +457,20 @@ impl Registry {
 
     pub fn registered(&self) -> &[Registered] {
         &self.records.accounts
+    }
+
+    pub fn choosable(&self) -> Choosable {
+        let accounts = self.records.accounts.iter();
+        Choosable {
+            accounts: accounts
+                .map(|account| {
+                    let state = self.archive_state(account.key);
+                    (account.key, (account.identity(), state))
+                })
+                .collect(),
+            defaults: self.defaults.clone(),
+            project_defaults: self.project_defaults.clone(),
+        }
     }
 
     pub fn find(&self, key: Uuid) -> Option<&Registered> {
@@ -883,7 +922,7 @@ impl Registry {
     /// already registered: separate homes can hold the same login but have
     /// different histories. Repeating an unambiguous active linked home returns
     /// its original key without changing metadata. Linking an archived home
-    /// restores its row.
+    /// restores its row unless its sign-out is still pending.
     pub fn link(
         &mut self,
         provider: Provider,
@@ -946,7 +985,11 @@ impl Registry {
                     == Some(&path)
         }) {
             let key = existing.key;
-            self.clear_archive(key);
+            if !self.unarchive(key) {
+                return Err(
+                    "This account is still being signed out; finish archiving it first".into(),
+                );
+            }
             return Ok(key);
         }
         self.records.accounts.push(Registered {
@@ -2051,6 +2094,24 @@ impl Store {
         }
         after_write(&registry);
         Ok((registry, result))
+    }
+
+    /// Whether this version can use the accounts saved here, which is a copy
+    /// of the original. It leaves them as its next change to them would, also
+    /// where there were none.
+    #[cfg(feature = "host")]
+    pub fn try_out(&self) -> io::Result<()> {
+        let _lock = self.lock()?;
+        let path = self.path();
+        let mut registry = read(&path)?;
+        if registry.is_newer() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the accounts were saved by a newer cagents",
+            ));
+        }
+        registry.version = registry.version_for_write();
+        write(&path, &registry).map(drop)
     }
 
     /// Discovery grants no authority to rename or delete orphan/parked homes.

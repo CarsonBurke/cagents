@@ -176,8 +176,13 @@ impl Cagents {
             return Task::none();
         }
         // A control's focus goes with it, so the page takes the keyboard
-        // back, with the match it was on selected.
-        if browser.typing == Some(ChromeControl::Find) {
+        // back, with the match it was on selected. Closing from one of the
+        // bar's own buttons leaves `Other` until the next frame unless it is
+        // cleared here; the address bar keeps its own focus.
+        if matches!(
+            browser.typing,
+            Some(ChromeControl::Find | ChromeControl::Other)
+        ) {
             browser.typing = None;
         }
         browser_command(
@@ -639,5 +644,61 @@ mod tests {
                 .any(|message| matches!(message, Message::BrowserView(_, Action::CloseFind))),
             "{escape:?}"
         );
+    }
+
+    #[test]
+    fn uncaptured_escape_closes_find_and_returns_typing_to_the_page() {
+        use super::super::tests::KeyPress;
+        use cagents_browser::protocol::{Dialog, DialogKind};
+        use keyboard::key::Named;
+
+        for control in [Some(ChromeControl::Other), None] {
+            let (mut app, card) = super::super::browser_menu::tests::app_with_page();
+            drop(app.update_browser_view(card, Action::OpenFind));
+            drop(app.update(Message::BrowserTyping { card, control }));
+            assert_eq!(typing(&app, card), control);
+            assert!(find(&app, card).is_some());
+
+            drop(app.update(KeyPress::named(Named::Escape).message(false)));
+            assert!(find(&app, card).is_none(), "control: {control:?}");
+            assert_eq!(typing(&app, card), None, "control: {control:?}");
+        }
+
+        // Closing directly from a find-bar button returns typing to the page,
+        // while closing from the address bar leaves its focus intact.
+        for (control, expected) in [
+            (Some(ChromeControl::Other), None),
+            (Some(ChromeControl::Address), Some(ChromeControl::Address)),
+        ] {
+            let (mut app, card) = super::super::browser_menu::tests::app_with_page();
+            drop(app.update_browser_view(card, Action::OpenFind));
+            drop(app.update(Message::BrowserTyping { card, control }));
+            drop(app.update_browser_view(card, Action::CloseFind));
+            assert!(find(&app, card).is_none(), "control: {control:?}");
+            assert_eq!(typing(&app, card), expected, "control: {control:?}");
+        }
+
+        // While the page waits on a dialog, uncaptured Escape does not close
+        // the find bar behind it.
+        let (mut app, card) = super::super::browser_menu::tests::app_with_page();
+        drop(app.update_browser_view(card, Action::OpenFind));
+        drop(app.browser_dialog_changed(
+            card,
+            Some(Dialog {
+                id: 1,
+                kind: DialogKind::Confirm,
+                origin: Some("https://example.test".into()),
+                embedder: None,
+                message: "Confirm?".into(),
+                again: false,
+            }),
+        ));
+        drop(app.update(Message::BrowserTyping {
+            card,
+            control: Some(ChromeControl::Other),
+        }));
+        drop(app.update(KeyPress::named(Named::Escape).message(false)));
+        assert!(find(&app, card).is_some());
+        assert_eq!(typing(&app, card), Some(ChromeControl::Other));
     }
 }

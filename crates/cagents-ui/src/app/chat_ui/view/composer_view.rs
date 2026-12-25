@@ -1,9 +1,20 @@
 use super::*;
 
-fn transfer_row(children: Vec<Element<'_, Message>>) -> Element<'_, Message> {
-    widget::row::with_children(children)
+/// Minimum width reserved for an attachment transfer caption beside its
+/// controls before the controls move beneath it.
+const TRANSFER_MIN_LABEL_WIDTH: f32 = 160.0;
+
+fn transfer_row<'a>(
+    label: impl Into<Element<'a, Message>>,
+    controls: impl IntoIterator<Item = Element<'a, Message>>,
+) -> Element<'a, Message> {
+    crate::ui_controls::labeled_controls(label, controls)
+        .min_label(TRANSFER_MIN_LABEL_WIDTH)
         .spacing(step::GAP_S)
-        .align_y(Alignment::Center)
+        .label_gap(step::GAP_S)
+        .stacked_gap(space::XS)
+        .stacked_align(iced::alignment::Horizontal::Left)
+        .stack_if_shorter()
         .into()
 }
 
@@ -100,7 +111,10 @@ impl Runtime {
         if self.turn_under_way() {
             // A turn being stopped takes nothing steered into it; what is
             // written meanwhile waits for it to stop.
-            match self.snapshot.capabilities.steer && !self.snapshot.stopping() {
+            match self.snapshot.capabilities.steer
+                && !self.snapshot.stopping()
+                && !self.stop_on_return
+            {
                 // A message taken back from the queue goes back the way it
                 // was queued unless the other chord says otherwise.
                 true if self.resend == Some(PromptMode::Queue) => {
@@ -174,7 +188,7 @@ impl Runtime {
         });
         // A Stop on its way is not asked for twice: the control says it is
         // under way until the provider has taken it.
-        let stopping = self.commands.stopping();
+        let stopping = self.stopping();
         let tooltip = if stopping {
             crate::interaction::RichTip::new("Stopping…")
         } else if armed {
@@ -208,15 +222,34 @@ impl Runtime {
                 .selected(true)
                 .tone(crate::design::Tone::Themed(design::destructive_color));
         }
-        // Disabled while the stop is on its way, it still says so on hover.
+        // Disabled while the stop is on its way, or when the chat cannot be
+        // stopped right now, it still says why on hover and to assistive tools.
         if stopping {
             let provider = self.session.launch.provider.label();
-            return crate::interaction::disabled_tooltip(
-                control,
-                format!("{provider} is stopping this turn."),
-            );
+            control = control.disabled_reason(format!("{provider} is stopping this turn."));
+        } else if !available {
+            control = control.disabled_reason(self.stop_disabled_reason());
         }
         control.into()
+    }
+
+    /// Why Stop cannot be pressed right now when no stop is already on its way.
+    fn stop_disabled_reason(&self) -> Cow<'static, str> {
+        if self.closed_elsewhere {
+            "This chat was closed in another window.".into()
+        } else if self.queued.is_some() {
+            "Your first message is still being sent.".into()
+        } else if self.provider_stopped() {
+            format!("{} isn't running.", self.session.launch.provider.label()).into()
+        } else if self.disconnected && !self.reconnects_quietly() {
+            if self.rejoin.follows() {
+                "Reconnecting to this chat. Stop is available once it's back.".into()
+            } else {
+                "This chat isn't connected. Reconnect to stop this turn.".into()
+            }
+        } else {
+            "This chat isn't ready to stop right now.".into()
+        }
     }
 
     /// Whether the composer is empty, nothing is on its way into it and no
@@ -501,13 +534,13 @@ impl Runtime {
         if self.attachment_inserts.transfers.percent().is_none() {
             return Some(caption.into());
         }
-        Some(transfer_row(vec![
-            caption.width(Length::Fill).into(),
-            crate::ui_controls::button::quiet("Cancel")
+        Some(transfer_row(
+            caption.width(Length::Fill),
+            [crate::ui_controls::button::quiet("Cancel")
                 .compact()
                 .on_press(action(Action::CancelAttachmentTransfers(target)))
-                .into(),
-        ]))
+                .into()],
+        ))
     }
 
     fn unsent_attachments_row(&self, target: Target) -> Option<Element<'_, Message>> {
@@ -518,7 +551,7 @@ impl Runtime {
         } else {
             "Retry"
         };
-        Some(transfer_row(vec![
+        let label = widget::row::with_children(vec![
             crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
             design::caption(unsent.caption())
                 .live(Live::Polite)
@@ -526,15 +559,22 @@ impl Runtime {
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .width(Length::Fill)
                 .into(),
-            crate::ui_controls::button::secondary(again)
-                .compact()
-                .on_press(action(Action::RetryUnsentAttachments(target)))
-                .into(),
-            crate::ui_controls::button::quiet("Discard")
-                .compact()
-                .on_press(action(Action::DiscardUnsentAttachments(target)))
-                .into(),
-        ]))
+        ])
+        .spacing(step::GAP_S)
+        .align_y(Alignment::Center);
+        Some(transfer_row(
+            label,
+            [
+                crate::ui_controls::button::secondary(again)
+                    .compact()
+                    .on_press(action(Action::RetryUnsentAttachments(target)))
+                    .into(),
+                crate::ui_controls::button::quiet("Discard")
+                    .compact()
+                    .on_press(action(Action::DiscardUnsentAttachments(target)))
+                    .into(),
+            ],
+        ))
     }
 
     /// The draft's images side by side, large enough to be recognized before
@@ -649,14 +689,7 @@ impl Runtime {
         )
         .on_open(Some(action(Action::ToggleQuote(target, index))))
         .on_history(history(false), history(true));
-        crate::interaction::tooltip_above(
-            tile,
-            if open {
-                "Hide these lines"
-            } else {
-                "Show these lines"
-            },
-        )
+        crate::interaction::tooltip_above(tile, quote_tip(open))
     }
 
     /// Whether the draft is fixed: while the provider starts or changes
@@ -1151,10 +1184,20 @@ impl Runtime {
                 None if chosen.is_none() => chat::permission_mode::own(provider).into(),
                 None => "Permissions".into(),
             };
-            let name = if must_choose {
-                "Choose permissions".to_owned()
+            let waits = self.permission_mode_from_next_turn().is_some();
+            let (label, name) = if must_choose {
+                (label, "Choose permissions".to_owned())
+            } else if waits {
+                let now = snapshot.permission_mode.as_deref().map_or_else(
+                    || chat::permission_mode::own(provider).into(),
+                    |now| Cow::Borrowed(chat::permission_mode::label(provider, now)),
+                );
+                let name = format!("Choose permissions, now {now}, next turn {label}");
+                // What a narrow footer cuts off is the name's end.
+                (format!("Next turn: {label}").into(), name)
             } else {
-                format!("Choose permissions, now {label}")
+                let name = format!("Choose permissions, now {label}");
+                (label, name)
             };
             controls.permissions = Some(if transitioning {
                 footer_cell(crate::ui_controls::FadeText::caption(label))
@@ -1183,15 +1226,16 @@ impl Runtime {
                 .class(crate::ui_controls::control_style(open, None))
                 .padding(CONTROL_PADDING)
                 .on_press(action(Action::PermissionPicker(target, !open)));
-                crate::interaction::menu_tooltip_above(
-                    anchor,
-                    crate::workspace_widget::shortcut_tooltip_named(
-                        crate::workspace_widget::GlobalShortcut::ChatPermissions,
-                        shortcuts,
-                        "Choose permissions",
-                    ),
-                    open,
-                )
+                let mut tooltip = crate::workspace_widget::shortcut_tooltip_named(
+                    crate::workspace_widget::GlobalShortcut::ChatPermissions,
+                    shortcuts,
+                    "Choose permissions",
+                );
+                if waits {
+                    let now = snapshot.permission_mode.as_deref();
+                    tooltip = tooltip.note(chat::permission_mode::this_turn_keeps(provider, now));
+                }
+                crate::interaction::menu_tooltip_above(anchor, tooltip, open)
             });
         }
         controls
@@ -1678,7 +1722,10 @@ impl Runtime {
             let default_effort = reasoning_default(&self.snapshot, model, catalog);
             settings.push(
                 widget::container(design::popover_section_label("Reasoning effort"))
-                    .padding([0.0, design::POPOVER_ROW_INSET_X])
+                    .padding(design::with_vertical_rail(iced::Padding::from([
+                        0.0,
+                        design::POPOVER_ROW_INSET_X,
+                    ])))
                     .into(),
             );
             settings.push(reasoning_control(
@@ -1713,7 +1760,10 @@ impl Runtime {
                             action(Action::Command(target, Command::SetFastMode { enabled }))
                         })),
                 )
-                .padding([space::XXS, design::POPOVER_ROW_INSET_X]),
+                .padding(design::with_vertical_rail(iced::Padding::from([
+                    space::XXS,
+                    design::POPOVER_ROW_INSET_X,
+                ]))),
                 fast_mode_tooltip(mode),
             ));
         }
@@ -1723,12 +1773,7 @@ impl Runtime {
             pane.push(
                 widget::column::with_children(settings)
                     .spacing(space::S)
-                    // Align the footer's trailing edge with the model rows above,
-                    // which reserve the vertical scrollbar gutter.
-                    .padding(design::with_vertical_rail(iced::Padding::from([
-                        space::XXS,
-                        0.0,
-                    ])))
+                    .padding(iced::Padding::from([space::XXS, 0.0]))
                     .into(),
             );
         }
@@ -1772,4 +1817,112 @@ pub(super) fn send_changes_control<'a>(
             .on_press(action(submit)),
         crate::interaction::RichTip::new("Ask for changes to the plan").shortcut(chord),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::chat_ui::test_support::{laid_out, mounted_chat};
+
+    /// On a narrow composer, unsent-attachment recovery buttons stack beneath
+    /// the warning instead of crushing the caption; on a wide composer, they
+    /// stay inline on one row.
+    #[test]
+    fn narrow_unsent_attachments_row_stacks_controls_instead_of_crushing_caption() {
+        let (mut app, target, _handle) = mounted_chat(&[]);
+        app.leave_attachment_unsent(target.card);
+        {
+            let runtime = app.chat_runtime_mut(target).expect("chat runtime");
+            let unsent = runtime
+                .attachment_inserts
+                .unsent
+                .as_mut()
+                .expect("unsent attachment");
+            unsent.reason = "The connection dropped.".into();
+            unsent.send = Some(PromptMode::Send);
+        }
+        let runtime = app.chat_runtime(target).expect("chat runtime");
+        let renderer = crate::app::tests::headless_renderer();
+        let lay_out = |width: f32| {
+            let mut element = runtime
+                .unsent_attachments_row(target)
+                .expect("unsent attachments row");
+            laid_out(&mut element, &renderer, iced::Size::new(width, 2000.0)).1
+        };
+
+        // Narrow 236px composer content width (260px pane minus padding).
+        let narrow = lay_out(236.0);
+        let [narrow_label, narrow_again, narrow_discard] = narrow.children() else {
+            panic!("expected label, Send again, Discard: {narrow:?}");
+        };
+        let [_, narrow_caption] = narrow_label.children() else {
+            panic!("expected icon and caption: {narrow_label:?}");
+        };
+        let narrow_label = narrow_label.bounds();
+        let narrow_caption = narrow_caption.bounds();
+        let narrow_again = narrow_again.bounds();
+        let narrow_discard = narrow_discard.bounds();
+        assert!(
+            narrow_caption.width >= 180.0 && narrow_caption.height > 0.0,
+            "warning caption must stay legible at 236px: {narrow_caption:?}"
+        );
+        assert!(
+            narrow_again.y >= narrow_label.y + narrow_label.height,
+            "Send again stacks beneath warning: label={narrow_label:?}, again={narrow_again:?}"
+        );
+        assert!(
+            narrow_discard.y >= narrow_label.y + narrow_label.height,
+            "Discard stacks beneath warning: label={narrow_label:?}, discard={narrow_discard:?}"
+        );
+        assert_eq!(narrow_again.x, 0.0);
+        assert!(
+            narrow_again.x + narrow_again.width <= 236.0 + 0.5,
+            "Send again stays within width: {narrow_again:?}"
+        );
+        assert!(
+            narrow_discard.x >= 0.0 && narrow_discard.x + narrow_discard.width <= 236.0 + 0.5,
+            "Discard stays within width: {narrow_discard:?}"
+        );
+        assert!(
+            narrow_discard.y >= narrow_again.y + narrow_again.height
+                || narrow_discard.x >= narrow_again.x + narrow_again.width,
+            "stacked buttons must not overlap: again={narrow_again:?}, discard={narrow_discard:?}"
+        );
+
+        // Wide 600px composer: warning and buttons stay inline on one row.
+        let wide = lay_out(600.0);
+        let [wide_label, wide_again, wide_discard] = wide.children() else {
+            panic!("expected label, Send again, Discard: {wide:?}");
+        };
+        let wide_label = wide_label.bounds();
+        let wide_again = wide_again.bounds();
+        let wide_discard = wide_discard.bounds();
+        assert!(
+            wide_label.width >= TRANSFER_MIN_LABEL_WIDTH && wide_label.height > 0.0,
+            "{wide_label:?}"
+        );
+        assert!(
+            wide_again.x >= wide_label.x + wide_label.width,
+            "Send again sits beside warning: label={wide_label:?}, again={wide_again:?}"
+        );
+        assert!(
+            wide_discard.x >= wide_again.x + wide_again.width,
+            "Discard sits beside Send again: again={wide_again:?}, discard={wide_discard:?}"
+        );
+        assert!(
+            wide_discard.x + wide_discard.width <= 600.0 + 0.5,
+            "{wide_discard:?}"
+        );
+        assert!(
+            (wide_label.center_y() - wide_again.center_y()).abs() < 0.5
+                && (wide_again.center_y() - wide_discard.center_y()).abs() < 0.5,
+            "wide row stays vertically centered: label={wide_label:?}, again={wide_again:?}, discard={wide_discard:?}"
+        );
+        assert!(
+            wide.size().height < narrow.size().height,
+            "wide single-row ({}) is shorter than narrow stacked ({})",
+            wide.size().height,
+            narrow.size().height
+        );
+    }
 }

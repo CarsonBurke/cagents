@@ -196,6 +196,15 @@ fn protocol_error_classifies_reply_timeouts_and_unwraps_unsent_errors() {
     assert_eq!(unsent_closed.kind, "connection");
     assert_eq!(error_exit_code(&unsent_closed), ExitCode::FAILURE);
     assert_eq!(unsent_closed.details, Some(json!({ "sent": false })));
+    assert!(unsent_closed.message.contains("nothing was done"));
+
+    let reset = protocol_error(ControlError::Frame(FrameError::Io(
+        io::ErrorKind::ConnectionReset.into(),
+    )));
+    assert_eq!(reset.kind, "connection");
+    assert_eq!(error_exit_code(&reset), ExitCode::FAILURE);
+    assert_eq!(reset.details, None);
+    assert!(reset.message.contains("check whether it did"), "{reset:?}");
 
     let unsent_timeout = protocol_error(ControlError::NotSent(Box::new(reply_timeout())));
     assert_eq!(unsent_timeout.kind, "timeout");
@@ -572,6 +581,28 @@ fn release_upgrade_preserves_the_selected_version_and_review_options() {
         version: Some(version), yes: true, interrupt: true, ..
     }} if version == "0.2.3")
     );
+}
+
+/// The command itself updates, whichever version's service runs, and needs no
+/// service to do it.
+#[test]
+fn update_runs_in_the_command_that_was_typed() {
+    use clap::Parser;
+    for (arguments, asked, goes_back) in [
+        (&["cagents", "update"][..], None, false),
+        (&["cagents", "update", "0.2.21"][..], Some("0.2.21"), false),
+        (&["cagents", "update", "--back"][..], None, true),
+    ] {
+        let command = super::Cli::try_parse_from(arguments).unwrap().command;
+        assert!(!super::routes_to_staged_owner(&command));
+        assert!(!super::staged_command_requires_daemon(&command));
+        assert!(matches!(
+            command,
+            super::TopCommand::Update { version, back }
+                if version.as_deref() == asked && back == goes_back
+        ));
+    }
+    assert!(super::Cli::try_parse_from(["cagents", "update", "0.2.20", "--back"]).is_err());
 }
 
 /// A hosted session stops a development daemon with a runtime of its own,
@@ -1390,6 +1421,31 @@ fn a_cagents_terminal_starts_no_window_but_a_window_there_still_opens_others() {
     cagents::device::select(Some("fixture-remote")).unwrap();
     assert_eq!(refusal(true), Some("launch"));
     assert_eq!(refusal(false), Some("permission_denied"));
+
+    // A screen that explains why the window didn't open comes forward.
+    let slot = cagents::device::window_slot(Some("work")).unwrap().unwrap();
+    let _screen = cagents::instance::hold_device_reconnect(&slot)
+        .unwrap()
+        .unwrap();
+    assert_eq!(refusal(false), None, "it is the one to use, raised or not");
+    let screen = UnixListener::bind(paths.directory.with_file_name(format!(
+        "{}-reconnect-{slot}",
+        if cagents::instance::IS_DEVELOPMENT {
+            "cagents-development-ui.activate"
+        } else {
+            "cagents-ui.activate"
+        },
+    )))
+    .unwrap();
+    let raised = thread::spawn(move || {
+        let (mut stream, _) = screen.accept().unwrap();
+        let mut request = String::new();
+        BufReader::new(&stream).read_line(&mut request).unwrap();
+        stream.write_all(b"ok\n").unwrap();
+        request
+    });
+    assert_eq!(refusal(false), None);
+    assert_eq!(raised.join().unwrap(), "activate\n");
 }
 
 #[test]
@@ -2264,6 +2320,11 @@ fn project_and_channel_open_name_a_separate_git_directory_from_its_checkout() {
 
     let mut model = model_with_channels(&metadata, &[]);
     model.projects[0].name = name;
+    // The key says nothing of the folder, but it was opened just now.
+    assert_eq!(
+        project_line(&model.projects[0]),
+        format!("{}\tprimary", primary.display())
+    );
     let ResolvedChannel::Spawn {
         repository, name, ..
     } = (ChannelCommand::Spawn {
@@ -2330,6 +2391,46 @@ fn open_folder_identity_survives_git_initialization_for_projects_and_channels() 
     assert_eq!(repository, root);
     model.projects.clear();
     assert!(resolve_repository(Some(root), Some(&model)).is_err());
+}
+
+#[test]
+fn an_open_folder_becomes_a_git_project_under_its_own_key() {
+    let Some(checkout) = git_checkout() else {
+        return;
+    };
+    let root = checkout.path().canonicalize().unwrap();
+    let inside = root.join("inside");
+    std::fs::create_dir(&inside).unwrap();
+    let resolved = |path: &Path| {
+        let model = WorkspaceModel {
+            projects: vec![ModelProject {
+                kind: cagents::model::ProjectKind::Folder,
+                repository: path.to_owned(),
+                name: "Folder".into(),
+                ordinal: 0,
+            }],
+            ..Default::default()
+        };
+        let ResolvedProject::Open {
+            repository, kind, ..
+        } = (ProjectCommand::Open {
+            path: Some(path.to_owned()),
+        })
+        .resolved_with_model(Some(&model))
+        .unwrap()
+        else {
+            panic!("expected open");
+        };
+        (repository, kind)
+    };
+    assert_eq!(
+        resolved(&root),
+        (root.clone(), cagents::model::ProjectKind::Git)
+    );
+    assert_eq!(
+        resolved(&inside),
+        (inside.clone(), cagents::model::ProjectKind::Folder)
+    );
 }
 
 #[test]
@@ -3375,7 +3476,8 @@ fn terminal_write_types_its_text_and_presses_enter_where_asked() {
     };
     assert_eq!(typed(&["npm test"]), "npm test");
     assert_eq!(typed(&["npm test", "--enter"]), "npm test\r");
-    assert_eq!(typed(&["--enter", "-y"]), "-y\r");
+    assert_eq!(typed(&["--enter", "--", "-y"]), "-y\r");
+    assert_eq!(typed(&["--", "--newline"]), "--newline");
     assert_eq!(typed(&["--enter"]), "\r");
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), "one\ntwo\n").unwrap();
@@ -3384,9 +3486,21 @@ fn terminal_write_types_its_text_and_presses_enter_where_asked() {
     assert_eq!(typed(&["--file", path, "--enter"]), "one\ntwo\r");
     std::fs::write(file.path(), "one\r\n").unwrap();
     assert_eq!(typed(&["--file", path, "--enter"]), "one\r");
+    std::fs::write(file.path(), "--leading-dash\n").unwrap();
+    assert_eq!(typed(&["--file", path]), "--leading-dash\n");
 
     let id = cagents::model::TerminalId::new().to_string();
-    assert!(super::Cli::try_parse_from(["cagents", "terminal", "write", &id]).is_err());
+    for refused in [&[][..], &["--newline"], &["--enter", "-y"], &["-z"]] {
+        assert!(
+            super::Cli::try_parse_from(
+                ["cagents", "terminal", "write", &id]
+                    .into_iter()
+                    .chain(refused.iter().copied()),
+            )
+            .is_err(),
+            "{refused:?}"
+        );
+    }
 }
 
 #[test]
@@ -3427,4 +3541,118 @@ fn opening_cagents_waits_for_a_closed_window_as_long_as_the_person_knows_why() {
     assert_eq!(exit.unwrap(), PredecessorExit::Released);
     let exit = PredecessorWait::new().wait(|| Ok(true), || true, || panic!("told at once"));
     assert_eq!(exit.unwrap(), PredecessorExit::Raised);
+}
+
+#[test]
+fn arguments_want_json_stops_at_double_dash() {
+    let wants = |argv: &[&str]| {
+        let arguments = argv.iter().map(OsString::from).collect::<Vec<_>>();
+        arguments_want_json(&arguments)
+    };
+    assert!(wants(&["cagents", "--json", "send", "id", "hi"]));
+    assert!(wants(&["cagents", "send", "id", "--json"]));
+    assert!(wants(&["cagents", "ls", "--fields", "id,state"]));
+    assert!(wants(&["cagents", "ls", "--fields=id,state"]));
+    assert!(wants(&["cagents", "--json", "send", "id", "--", "hello"]));
+    assert!(!wants(&["cagents", "send", "id", "--", "--json"]));
+    assert!(!wants(&["cagents", "send", "id", "--", "--fields", "id"]));
+    assert!(!wants(&["cagents", "send", "id", "--", "--fields=id"]));
+    assert!(!wants(&["--json"]));
+    assert!(!wants(&[]));
+}
+
+#[test]
+fn diagnostics_accepts_explicit_local_device_and_refuses_remotes() {
+    const CHILD: &str = "CAGENTS_TEST_DIAGNOSTICS_DEVICE";
+    let name = thread::current().name().unwrap().to_owned();
+    if std::env::var(CHILD).as_deref() != Ok(name.as_str()) {
+        let root = tempfile::tempdir().unwrap();
+        for leaf in ["home", "runtime", "config", "data", "cache", "state"] {
+            std::fs::create_dir(root.path().join(leaf)).unwrap();
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", root.path().join("home"))
+            .env("XDG_RUNTIME_DIR", root.path().join("runtime"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env(CHILD, &name)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        // The harness leaves its `test NAME ... ` on the first one's line.
+        let successes = stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(&line[line.find('{')?..]).ok())
+            .collect::<Vec<_>>();
+        assert_eq!(successes.len(), 2, "{stdout}");
+        assert!(
+            successes
+                .iter()
+                .all(|value| value["ok"] == true && value["command"] == "diagnostics"),
+            "{successes:?}"
+        );
+        let errors = stderr
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect::<Vec<_>>();
+        assert_eq!(errors.len(), 1, "{stderr}");
+        assert_eq!(errors[0]["error"]["kind"], "diagnostics_local_only");
+        assert!(
+            errors[0]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("local"),
+            "{}",
+            errors[0]
+        );
+        return;
+    }
+    assert_eq!(
+        run_from_with_staged_lookup(["cagents", "--json", "diagnostics"], |_, _| panic!(
+            "diagnostics routed"
+        )),
+        ExitCode::SUCCESS
+    );
+    assert_eq!(
+        run_from_with_staged_lookup(
+            ["cagents", "--json", "--device", "local", "diagnostics"],
+            |_, _| panic!("diagnostics routed"),
+        ),
+        ExitCode::SUCCESS
+    );
+    assert_eq!(
+        run_from_with_staged_lookup(
+            ["cagents", "--json", "--device", "other", "diagnostics"],
+            |_, _| panic!("diagnostics routed"),
+        ),
+        ExitCode::FAILURE
+    );
+}
+
+#[test]
+fn a_window_is_told_that_this_computer_was_chosen() {
+    let options = |device, local_chosen| {
+        let arguments: Vec<String> = window_device_arguments(device, local_chosen)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let options = instance::ui_options::parse(&arguments).unwrap().unwrap();
+        (
+            options.device.map(str::to_owned),
+            options.device_window_scoped,
+        )
+    };
+    assert_eq!(options(None, true), (Some("local".to_owned()), false));
+    // Nobody named a computer, so the window may say why it opened here.
+    assert_eq!(options(None, false), (None, false));
+    let device = (Some("build-host".to_owned()), true);
+    assert_eq!(options(Some("build-host"), false), device);
+    assert_eq!(options(Some("build-host"), true), device);
 }

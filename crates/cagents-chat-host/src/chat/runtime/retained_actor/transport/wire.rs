@@ -173,6 +173,7 @@ pub(super) fn close_only_method(method: &str) -> bool {
             | "recognize_sources"
             | "snapshot"
             | "newest"
+            | "unread"
             | "presentation"
             | "presentation_codec"
             | "presentation_binary"

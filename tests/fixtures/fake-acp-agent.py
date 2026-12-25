@@ -9,7 +9,8 @@ copy the shapes of Antigravity 1.5.15's and Muse 1.4.23's `initialize` and
 `acp --disable-telemetry` are accepted and ignored, but for Antigravity's
 `--app-data-dir DIR`, which keeps that process's conversations apart from
 the ones it lists otherwise, as `agy` keeps them in ~/.gemini/DIR rather
-than ~/.gemini/antigravity-cli.
+than ~/.gemini/antigravity-cli, and `--cli_dir_name DIR`, the private
+settings it was started with: without them it exits at once.
 
 Each conversation is saved under the explicitly supplied FAKE_ACP_STATE
 inside a marked fixture home as the session updates it sent, so
@@ -27,7 +28,7 @@ word:
   edits       one edit across several files (a two-hunk change, a new file and
               a deleted one), then a long rewrite of a single file
   permission  an edit that asks for approval first; refusing fails the edit,
-              stopping the turn cancels it
+              stopping the turn cancels it. Muse in allowAll doesn't ask
   hold        thinks until the turn is stopped (at most 60 seconds)
   background  starts a command in the background and waits, silent, for it
               to finish (FAKE_ACP_BACKGROUND_SECONDS, default 20); stopping
@@ -169,6 +170,7 @@ Files under FAKE_ACP_STATE switch states that last across processes:
   no-images       advertises no inline images; files still go as links
   reject-mode     rejects a request to set the mode
   ignore-mode     returns its current config without changing mode
+  hold-mode       never answers a request to set the mode
   legacy-models   Muse advertises models through the dedicated model setter
   model-reply     reject, ignore, or empty: refuses, keeps its model, or
                   returns an empty settings response
@@ -394,16 +396,32 @@ def wait_for_pipe_marker(path, present):
     return True
 
 
+def agy_settings_path():
+    """The settings this process was started to read: the account's, or the
+    private ones `--cli_dir_name` names. What real agy does without the
+    latter is not recorded. This one stops, so that a chat whose pinned
+    settings got lost fails instead of appearing to ask as it should."""
+    name = None
+    for index, argument in enumerate(ARGS):
+        if argument == "--cli_dir_name" and index + 1 < len(ARGS):
+            name = ARGS[index + 1]
+        elif argument.startswith("--cli_dir_name="):
+            name = argument.split("=", 1)[1]
+    if name is None:
+        return AGY_DATA / "settings.json"
+    # agy cleans the joined path by its text, before any link in it counts.
+    settings = Path(os.path.normpath(AGY_DATA / name)) / "settings.json"
+    if not settings.is_file():
+        print("agy (fixture): the private settings named at launch are missing",
+              file=sys.stderr, flush=True)
+        raise SystemExit(1)
+    return settings
+
+
 def agy_proceeds_without_asking():
     if "--dangerously-skip-permissions" in ARGS:
         return True
-    cli_directory = AGY_DATA
-    for index, argument in enumerate(ARGS):
-        if argument == "--cli_dir_name" and index + 1 < len(ARGS):
-            cli_directory = AGY_DATA / ARGS[index + 1]
-        elif argument.startswith("--cli_dir_name="):
-            cli_directory = AGY_DATA / argument.split("=", 1)[1]
-    settings = require_fixture_home("HOME", cli_directory / "settings.json")
+    settings = require_fixture_home("HOME", agy_settings_path())
     try:
         return json.loads(settings.read_text()).get("toolPermission") == "always-proceed"
     except FileNotFoundError:
@@ -874,6 +892,8 @@ class Agent:
             if behavior == "empty":
                 return reply(id, {})
         if option == "mode":
+            if marked("hold-mode"):
+                return
             if marked("reject-mode"):
                 return fail(id, -32603, "Mode change refused by fixture")
             if not marked("ignore-mode"):
@@ -908,6 +928,8 @@ class Agent:
         session = self.sessions.get(params.get("sessionId"))
         if session is None:
             return fail(id, -32002, "Unknown session")
+        if marked("hold-mode"):
+            return
         session.mode = params["modeId"]
         reply(id, {})
         session.update({"sessionUpdate": "current_mode_update", "currentModeId": session.mode},
@@ -1271,7 +1293,7 @@ class Agent:
         session.update({"sessionUpdate": "tool_call", "toolCallId": edit,
                         "title": "Edit config.toml", "kind": "edit", "status": "pending",
                         "content": diff, "locations": [{"path": path}]})
-        if SHAPE == "agy" and (
+        if SHAPE == "muse" and session.mode == "allowAll" or SHAPE == "agy" and (
             marked("permission-follows-switch") and "--dangerously-skip-permissions" in ARGS
             or marked("permission-follows-settings") and agy_proceeds_without_asking()
         ) and (session.mode == "accept-edits" or not marked("organisation-account")):
@@ -1894,6 +1916,8 @@ if __name__ == "__main__":
     if SHAPE == "agy" and marked("launches"):
         with open_fixture_write("FAKE_ACP_STATE", Path(MARKS) / "launches", "a") as launches:
             launches.write(json.dumps(sys.argv[1:]) + "\n")
+    if SHAPE == "agy":
+        agy_settings_path()
     try:
         Agent().run()
     except (BrokenPipeError, KeyboardInterrupt):

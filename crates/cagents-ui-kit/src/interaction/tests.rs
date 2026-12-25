@@ -2889,6 +2889,159 @@ fn a_focus_holding_layer_takes_back_a_keyboard_taken_without_a_press() {
     assert_eq!(focused_controls(&mut tips), [Id::new("taken.query")]);
 }
 
+/// While `focus_holding_covering_layer` holds exclusivity, Tab traversal
+/// (`focus_next` / `focus_previous`) stays inside the front layer and its open
+/// popover overlays, never reaching controls in the base layer; toggling
+/// exclusivity keeps the same `Layers` tree so retained state in either layer
+/// survives.
+#[test]
+fn focus_holding_covering_layer_keeps_traversal_inside_front_and_its_popover() {
+    use cosmic::iced::advanced::widget::operation::{Outcome, focusable};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+
+    let view = |exclusive: bool, popup_open: bool| {
+        let base: Element<'static, u8> = widget::column::with_children(vec![
+            widget::button::text("Settings")
+                .id(Id::new("covering.settings"))
+                .on_press(1)
+                .into(),
+            widget::text_input("", "")
+                .id(Id::new("covering.base"))
+                .on_input(|_| 2)
+                .into(),
+        ])
+        .into();
+        let mut trigger = widget::popover(
+            widget::button::text("Open picker")
+                .id(Id::new("covering.trigger"))
+                .on_press(3),
+        );
+        if popup_open {
+            trigger = trigger.popup(widget::column::with_children(vec![
+                widget::text_input("", "")
+                    .id(Id::new("covering.popup.search"))
+                    .on_input(|_| 4)
+                    .into(),
+                widget::button::text("Choice")
+                    .id(Id::new("covering.popup.choice"))
+                    .on_press(5)
+                    .into(),
+            ]));
+        }
+        let front: Element<'static, u8> = widget::column::with_children(vec![
+            widget::button::text("First")
+                .id(Id::new("covering.first"))
+                .on_press(6)
+                .into(),
+            trigger.into(),
+        ])
+        .into();
+        focus_holding_covering_layer(base, front, true, exclusive)
+    };
+
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut cache = Cache::new();
+    let run_op = |ui: &mut UserInterface<'_, u8, Theme, Renderer>,
+                  renderer: &Renderer,
+                  mut op: Box<dyn Operation>| {
+        loop {
+            ui.operate(renderer, op.as_mut());
+            match op.finish() {
+                Outcome::Chain(next) => op = next,
+                _ => break,
+            }
+        }
+    };
+    let focused_all = |ui: &mut UserInterface<'_, u8, Theme, Renderer>, renderer: &Renderer| {
+        #[derive(Default)]
+        struct All(Vec<Id>);
+        impl Operation for All {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&Id>,
+                _: Rectangle,
+                state: &mut dyn operation::Focusable,
+            ) {
+                if state.is_focused()
+                    && let Some(id) = id
+                {
+                    self.0.push(id.clone());
+                }
+            }
+        }
+        let mut all = All::default();
+        ui.operate(renderer, &mut all);
+        all.0
+    };
+
+    // Before exclusivity activates (e.g., while reading where focus came from),
+    // the base control is still visible to focus operations.
+    let mut ui = UserInterface::build(
+        view(false, false),
+        Size::new(600.0, 400.0),
+        cache,
+        &mut renderer,
+    );
+    run_op(
+        &mut ui,
+        &renderer,
+        Box::new(focusable::focus::<()>(Id::new("covering.base"))),
+    );
+    assert_eq!(focused_all(&mut ui, &renderer), [Id::new("covering.base")]);
+    cache = ui.into_cache();
+
+    // Once exclusive, focusing a front control unfocuses the base, and
+    // focus_next / focus_previous wrap strictly within front.
+    let mut ui = UserInterface::build(
+        view(true, false),
+        Size::new(600.0, 400.0),
+        cache,
+        &mut renderer,
+    );
+    run_op(
+        &mut ui,
+        &renderer,
+        Box::new(focusable::focus::<()>(Id::new("covering.trigger"))),
+    );
+    assert_eq!(
+        focused_all(&mut ui, &renderer),
+        [Id::new("covering.trigger")]
+    );
+    run_op(&mut ui, &renderer, Box::new(focusable::focus_next::<()>()));
+    assert_eq!(focused_all(&mut ui, &renderer), [Id::new("covering.first")]);
+    run_op(
+        &mut ui,
+        &renderer,
+        Box::new(focusable::focus_previous::<()>()),
+    );
+    assert_eq!(
+        focused_all(&mut ui, &renderer),
+        [Id::new("covering.trigger")]
+    );
+    cache = ui.into_cache();
+
+    // With a popover open in front, focus_next walks front and its popover
+    // overlay without dual focus and without ever reaching base controls.
+    let mut ui = UserInterface::build(
+        view(true, true),
+        Size::new(600.0, 400.0),
+        cache,
+        &mut renderer,
+    );
+    for expected in [
+        "covering.popup.search",
+        "covering.popup.choice",
+        "covering.first",
+        "covering.trigger",
+    ] {
+        run_op(&mut ui, &renderer, Box::new(focusable::focus_next::<()>()));
+        assert_eq!(focused_all(&mut ui, &renderer), [Id::new(expected)]);
+    }
+}
+
 #[test]
 fn font_zoom_accepts_layout_variants_without_claiming_typing() {
     use cosmic::iced::keyboard::{
@@ -3381,7 +3534,8 @@ fn filter_entry_keeps_editing_keys_and_down_enters_the_first_result() {
 }
 
 /// A letter typed while a picker's row has focus goes on searching, and
-/// a chord, a control key or Space (which presses the row) does not.
+/// a chord, a control key or Space (which presses the row) does not. Option
+/// types on macOS, so a letter with it goes on searching there.
 #[test]
 fn typing_on_a_focused_result_row_goes_to_the_search() {
     use cosmic::iced::{advanced::clipboard, keyboard};
@@ -3443,6 +3597,7 @@ fn typing_on_a_focused_result_row_goes_to_the_search() {
         ("w", keyboard::Modifiers::empty()),
         ("O", keyboard::Modifiers::SHIFT),
         ("a", keyboard::Modifiers::CTRL),
+        ("s", keyboard::Modifiers::LOGO),
         ("x", keyboard::Modifiers::ALT),
         (" ", keyboard::Modifiers::empty()),
         ("\u{8}", keyboard::Modifiers::empty()),
@@ -3454,7 +3609,12 @@ fn typing_on_a_focused_result_row_goes_to_the_search() {
         .iter()
         .filter(|message| message.starts_with("typed"))
         .collect();
-    assert_eq!(typed, ["typed w", "typed O"]);
+    let expected: &[&str] = if cfg!(target_os = "macos") {
+        &["typed w", "typed O", "typed x"]
+    } else {
+        &["typed w", "typed O"]
+    };
+    assert_eq!(typed, expected);
 }
 
 #[test]

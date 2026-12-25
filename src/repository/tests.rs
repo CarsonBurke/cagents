@@ -21,13 +21,19 @@ fn conflict_marker_scan_finds_block_edges_only() {
     assert!(scan(
         b"a\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> side\n"
     ));
+    assert!(scan(
+        b"a\n<<<<<<< HEAD\nours\n||||||| base\nold\n=======\ntheirs\n>>>>>>> side\n"
+    ));
+    assert!(scan(b"<<<<<<<\tHEAD\nours\n"));
     assert!(scan(b"<<<<<<< HEAD\r\nours\r\n"));
     assert!(scan(b"x\n>>>>>>> side"));
     assert!(scan(b"x\n<<<<<<<\n"));
     assert!(scan(b"x\n>>>>>>>"));
+    assert!(!scan(b"clean text\nwith no markers\n"));
     assert!(!scan(b"Title\n=======\n"));
     assert!(!scan(b"<<<<<<<< eight\n"));
     assert!(!scan(b"  <<<<<<< indented\n"));
+    assert!(!scan(b"\t>>>>>>> indented\n"));
     assert!(!scan(b"<<<<<<"));
     assert!(!scan(b""));
     // Git merges a file holding NUL as binary and writes no markers.

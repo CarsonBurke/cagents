@@ -663,13 +663,13 @@ pub(super) enum IdleResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StopProgress {
     Pending,
-    Accepted { reader: bool },
+    Accepted,
 }
 
 /// Who asked for a Stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StopBy {
-    /// The person, in the conversation: the turn's outcome says so.
+    /// The person, in the conversation.
     Reader,
     /// Someone from outside it, as `cagents agent interrupt` does, who may
     /// have asked for the background `subagents` to end with the turn.
@@ -689,7 +689,6 @@ impl StopBy {
 pub(super) struct StopRequest {
     pub(super) request_id: String,
     pub(super) generation: u64,
-    pub(super) reader: bool,
     pub(super) in_courier_gap: bool,
     pub(super) held_message: Option<String>,
 }
@@ -715,17 +714,19 @@ pub(super) fn sent_permission_change(request: &Value) -> Option<chat::Permission
     serde_json::from_value(update.clone()).ok()
 }
 
-/// What a failed answer to a [`permission_control`] request means.
-pub(super) fn permission_failure(request: &Value) -> &'static str {
+/// What a [`permission_control`] request that failed for the reason `why` is
+/// reported as.
+pub(super) fn permission_failure(request: &Value, why: &str) -> String {
+    use chat::failure::permission::{change_failed, change_unread, read_failed};
     if !changes_permissions(request) {
-        "Claude couldn't report its permission settings"
+        read_failed(why)
     } else if string(request, "subtype") == "get_settings"
         && request.get("_cagents_permission_update").is_some()
     {
         // Claude had taken the change, and only the read after it failed.
-        "Claude took the permission settings change but couldn't confirm it"
+        change_unread(why)
     } else {
-        "Claude couldn't change its permission settings"
+        change_failed(why)
     }
 }
 

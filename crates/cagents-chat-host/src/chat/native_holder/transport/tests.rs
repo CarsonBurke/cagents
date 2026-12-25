@@ -252,6 +252,11 @@ fn legacy_adopt_json_keeps_exact_source_and_proof_without_claiming_a_new_role() 
 
 use super::*;
 
+/// Starts a server for a conversation that its project holds to nothing.
+fn spawn(spec: ProcessSpec, source: Session) -> Result<Holder, String> {
+    super::spawn(spec, source, ProjectLimits::Nothing)
+}
+
 #[cfg(target_os = "linux")] // Beneath a private subreaper, which only Linux has.
 #[test]
 fn idle_control_and_orphan_listener_reap_tools_without_reaping_or_killing_provider() {
@@ -1167,7 +1172,13 @@ fn original_directory_pin_survives_native_adoption_and_path_replacement() {
         Some("Native holder has inconsistent ownership evidence"),
         "a source without the issued listener must still fail before provider creation"
     );
-    let mut holder = spawn(spec, source.clone()).unwrap();
+    // What the project holds the conversation to goes with its server as well.
+    let limits = ProjectLimits::of(Some(&crate::project_trust::CodexTrust {
+        limits: BTreeMap::from([("sandbox", "read-only")]),
+        ..Default::default()
+    }));
+    assert!(matches!(limits, ProjectLimits::Kept(_)));
+    let mut holder = super::spawn(spec, source.clone(), limits.clone()).unwrap();
     let record = holder.identity.record.clone();
     let deadline = Instant::now() + TIMEOUT;
     while std::fs::read_to_string(cwd.join("observed"))
@@ -1221,7 +1232,8 @@ fn original_directory_pin_survives_native_adoption_and_path_replacement() {
         }
     }
     let _cleanup = Cleanup(detached);
-    let (mut adopted, _) = adopt(&record, &source, &proof).unwrap();
+    let (mut adopted, recovery) = adopt(&record, &source, &proof).unwrap();
+    assert_eq!(recovery.project_limits, limits);
     let (identity, pin) = adopted.pinned_launch_directory().unwrap();
     assert_eq!(identity, expected);
     #[cfg(target_os = "linux")]
@@ -2321,7 +2333,7 @@ fn timed_park_requires_the_holder_capability_and_survives_a_lost_reply() {
     let mut holder = spawn(spec, source.clone()).unwrap();
     let server = holder.identity.record.root.clone();
     let identity = super::super::tests::server_identity();
-    let provider_version = super::super::verified_codex_version(&identity.user_agent)
+    let provider_version = super::super::codex_version(&identity.user_agent)
         .unwrap()
         .to_owned();
     holder
@@ -2699,4 +2711,11 @@ fn send_and_receive_handle_would_block_and_report_clean_timeout() {
     )
     .unwrap_err();
     assert_ne!(closed_write_err, "Native holder write timed out");
+}
+
+/// An earlier version takes only holders with a number it knows, and holders
+/// outlive the version that started them.
+#[test]
+fn the_protocol_number_is_the_one_every_version_takes() {
+    assert_eq!(PROTOCOL, 3);
 }

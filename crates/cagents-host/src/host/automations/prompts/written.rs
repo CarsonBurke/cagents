@@ -377,7 +377,7 @@ impl Look {
             own,
             since_ms,
             unsure,
-            untold: false,
+            untold: snapshot.items.iter().any(|item| item.is_unread()),
         }
     }
 
@@ -459,6 +459,11 @@ impl Look {
             }
         }
         let mail = self.mail.iter().any(|mail| !shown.mail.contains(&mail.id));
+        // As in `fresh`, any before the first one shown is an older one.
+        let unread = items
+            .iter()
+            .skip_while(|item| !shown.items.is_empty() && !shown.items.contains(&item.id))
+            .any(|item| item.is_unread() && !shown.items.contains(&item.id));
         let theirs = |theirs: bool| {
             fresh.iter().any(|said| said.theirs == theirs)
                 || waiting.iter().any(|waiting| waiting.theirs == theirs)
@@ -467,7 +472,7 @@ impl Look {
             Since::Theirs
         } else if taken_back {
             Since::TakenBack
-        } else if mail || theirs(false) {
+        } else if mail || unread || theirs(false) {
             Since::Unknown
         } else {
             Since::Nothing
@@ -1053,6 +1058,26 @@ mod tests {
         assert_eq!(theirs, [false, true]);
         let (_, _, shown) = look.show(&now.items, Asked::default(), None).unwrap();
         assert_eq!(shown.hold(), Some(UNTOLD));
+    }
+
+    /// What a chat's helper of another version says in words this one doesn't
+    /// know may be the person's.
+    #[test]
+    fn a_message_that_cannot_be_read_holds_the_prompt() {
+        let before = holds(&["Look."], &[]);
+        let mut now = before.clone();
+        now.items.push(Arc::new(Item {
+            role: Role::System,
+            ..(*item("unread", chat::subject::UNREAD_ITEM)).clone()
+        }));
+        let shown_before = shown(&before, true);
+        assert_eq!(shown_before.hold(), None);
+        assert_eq!(since(&before, &[], &shown_before), Since::Nothing);
+        assert_eq!(since(&now, &[], &shown_before), Since::Unknown);
+
+        let shown_with_it = shown(&now, true);
+        assert_eq!(shown_with_it.hold(), Some(UNTOLD));
+        assert_eq!(since(&now, &[], &shown_with_it), Since::Nothing);
     }
 
     /// Taken for an agent's, a message must not take the person's words along.

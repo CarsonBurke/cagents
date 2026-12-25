@@ -2041,8 +2041,4 @@ impl Drop for Monitor {
 const REMOTE_EVENTS: &str = "a shared, network or FUSE filesystem may omit native change events";
 
 #[cfg(test)]
-#[allow(
-    clippy::cloned_ref_to_slice_refs,
-    reason = "an assertion's expected `[value.clone()]` reads as the value it expects"
-)]
 mod tests;

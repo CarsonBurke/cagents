@@ -16,15 +16,17 @@ mod codex_owners;
 mod commands;
 mod publish;
 pub(super) mod trust;
+pub(in crate::host) use publish::recorded_agent_for_resume;
 use publish::*;
-pub(in crate::host) use trust::mode_within_limits;
+pub(super) use publish::{LaunchFence, StartExecutionError};
+pub(in crate::host) use trust::{mode_within_limits, off_notice, settle_payers};
 mod account_recovery;
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use account_recovery::BEFORE_RETAINED_UPGRADE_CONFIRMATION;
 use account_recovery::*;
 pub(in crate::host) use account_recovery::{
     AutomaticSwitch, DirectResume, can_resume_parked_direct, can_resume_stopped_login,
-    recover_account, reopened_unnamed_login, resume_direct,
+    may_be_named, recover_account, reopened_unnamed_login, resume_direct,
 };
 #[cfg(test)]
 pub(in crate::host) use account_recovery::{REACHED, Reached};
@@ -49,11 +51,13 @@ pub(super) use upgrade::{
 };
 pub(super) mod codex_reconnect;
 mod console_relaunch;
+mod crashed;
 mod stopped_login;
 pub(super) use console_relaunch::{
     checkpoint as console_checkpoint, end_unpaired as end_unpaired_console, matched_cli,
     require_ended as require_console_ended,
 };
+pub(in crate::host) use crashed::{CrashResume, crash_resume};
 #[cfg(test)]
 pub(super) mod console_relaunch_tests;
 #[cfg(test)]
@@ -133,7 +137,7 @@ pub(super) use native_cleanup::{NativeClose, close_retained as close_retained_na
 pub(in crate::host) use native_recovery::reconcile_reopened_authority;
 pub(super) use native_recovery::restore_orphaned_native;
 pub(super) use native_recovery::restore_orphaned_native_preserving;
-pub(super) use native_recovery::{AdoptionFailures, reconnect_held_agent};
+pub(super) use native_recovery::{AdoptionFailures, reattach_left, reconnect_held_agent};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, Weak},
@@ -291,6 +295,24 @@ impl Record {
         let mut stream = self.stream();
         stream.returning_terminal = value;
         stream.returning_to = None;
+    }
+
+    /// See [`presentation::ChatStream::mode_known`].
+    pub(in crate::host) fn mode_known(&self) -> bool {
+        self.stream().mode_known
+    }
+
+    pub(in crate::host) fn set_mode_known(&self, known: bool) {
+        self.stream().mode_known = known;
+    }
+
+    /// See [`presentation::ChatStream::starts_unnoted`].
+    pub(in crate::host) fn starts_unnoted(&self) -> bool {
+        self.stream().starts_unnoted
+    }
+
+    pub(in crate::host) fn set_starts_unnoted(&self, unnoted: bool) {
+        self.stream().starts_unnoted = unnoted;
     }
 
     /// The terminal this stopped chat still waits for, where that one started
@@ -788,6 +810,63 @@ thread_local! {
     static ATTENTION_REGISTRY_REACHED: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
 }
 
+fn registry_automation_owns_attention(
+    registry: &super::model::Registry,
+    id: TerminalId,
+) -> Result<bool, String> {
+    registry
+        .agent_for_session(id)
+        .and_then(|agent| match agent {
+            Some(agent) => Ok(matches!(
+                agent.origin,
+                crate::agent_execution::Origin::Automation { .. }
+            )),
+            // An observation can arrive just after the saved run
+            // moves to history. Its attention is still run-scoped.
+            None => registry.archived_automation_session(id),
+        })
+}
+
+/// Whether `id`'s attention belongs to an automation run (or ownership could
+/// not be verified) rather than a session-scoped notification.
+///
+/// Always called outside `HostState` and `ChatStream`.
+fn automation_owns_attention(host: &SharedHost, id: TerminalId) -> bool {
+    let owned = match super::agent_execution::registry(host) {
+        Ok(registry) => {
+            #[cfg(test)]
+            ATTENTION_REGISTRY_REACHED.with(|signal| {
+                if let Some(signal) = signal.borrow_mut().take() {
+                    let _ = signal.send(());
+                }
+            });
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            registry_automation_owns_attention(&registry, id)
+        }
+        Err(_) if super::workspace_reopening(host) => {
+            #[cfg(target_os = "linux")]
+            {
+                super::model::Registry::read_reopening_workspace(|registry| {
+                    registry_automation_owns_attention(registry, id)
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Err("The agent execution registry is unavailable".into())
+            }
+        }
+        Err(_) => return false,
+    };
+    match owned {
+        Ok(true) => true,
+        Err(error) => {
+            tracing::warn!(%error, "cannot resolve native attention ownership");
+            true
+        }
+        Ok(false) => false,
+    }
+}
+
 fn changed_for_instance(
     host: &Weak<HostLock>,
     id: TerminalId,
@@ -811,39 +890,13 @@ fn changed_for_instance(
     if matches!(
         &update,
         Update::Attention(_) | Update::AttentionContext { .. }
-    ) {
+    ) && automation_owns_attention(&host, id)
+    {
         // Scheduled outcomes belong to the accepted run, not its temporary
         // provider process. The scheduler publishes committed run evidence.
         // Read outside HostState; a failed ownership read cannot safely turn
         // that evidence into a second, session-scoped notification.
-        if let Ok(registry) = super::agent_execution::registry(&host) {
-            #[cfg(test)]
-            ATTENTION_REGISTRY_REACHED.with(|signal| {
-                if let Some(signal) = signal.borrow_mut().take() {
-                    let _ = signal.send(());
-                }
-            });
-            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let automation_owns_attention = registry.agent_for_session(id).and_then(|agent| {
-                match agent {
-                    Some(agent) => Ok(matches!(
-                        agent.origin,
-                        crate::agent_execution::Origin::Automation { .. }
-                    )),
-                    // An observation can arrive just after the saved run
-                    // moves to history. Its attention is still run-scoped.
-                    None => registry.archived_automation_session(id),
-                }
-            });
-            match automation_owns_attention {
-                Ok(true) => return,
-                Err(error) => {
-                    tracing::warn!(%error, "cannot resolve native attention ownership");
-                    return;
-                }
-                Ok(false) => {}
-            }
-        }
+        return;
     }
     let predecessors = if matches!(update, Update::TurnStarted { .. }) {
         super::notifications::predecessor_sessions(&host, id).unwrap_or_else(|error| {
@@ -857,7 +910,7 @@ fn changed_for_instance(
         let Some(stream_arc) = host.chat_presentation().stream(id) else {
             return;
         };
-        let stream = stream_arc.lock();
+        let mut stream = stream_arc.lock();
         // Validate the producer under the same leaf stream lock that publishes
         // its update. A retired callback must never target a replacement
         // sharing this pane ID.
@@ -877,6 +930,18 @@ fn changed_for_instance(
             let handle = stream.handle.clone();
             drop(stream);
             save_ended_queue(&host, &original, current, execution, &handle);
+            return;
+        }
+        if let Update::ForkMade(fork) = &update {
+            drop(stream);
+            super::agent_execution::continuation::fork_made(&host, fork);
+            return;
+        }
+        if matches!(update, Update::LeftToDo) {
+            let execution = stream.execution_instance;
+            let handle = stream.handle.clone();
+            drop(stream);
+            super::agent_execution::continuation::left_to_do_changed(&host, id, execution, &handle);
             return;
         }
         if let Update::TurnStarted { generation } = &update {
@@ -904,11 +969,14 @@ fn changed_for_instance(
             }
             _ => {}
         }
-        if matches!(update, Update::Activity { .. }) {
+        // A usage limit is a failure, and one may come after the activity.
+        if matches!(update, Update::Activity { .. } | Update::FailureChanged) {
             host.tally_updates().notify_one();
-            if let Some(work) = host.services().work() {
-                work.activity_changed(id);
-            }
+        }
+        if matches!(update, Update::Activity { .. })
+            && let Some(work) = host.services().work()
+        {
+            work.activity_changed(id);
         }
         if matches!(
             &update,
@@ -922,19 +990,32 @@ fn changed_for_instance(
         {
             schedules.wake();
         }
-        if let Some(notifications) = host.services().notifications()
-            && stream.handle.actor_identity().is_none()
-            && matches!(
-                &update,
-                Update::Activity { state, .. }
-                    if state.at_rest() || *state == crate::agent::ActivityState::Working
-            )
-        {
-            host.services()
-                .sandbox_approvals()
-                .settle_provider_waiting(&stream.session, &notifications);
+        if matches!(
+            &update,
+            Update::Activity { state, .. }
+                if state.at_rest() || *state == crate::agent::ActivityState::Working
+        ) {
+            stream.attention_observed = true;
+            if let Some(notifications) = host.services().notifications()
+                && stream.handle.actor_identity().is_none()
+            {
+                host.services()
+                    .sandbox_approvals()
+                    .settle_provider_waiting(&stream.session, &notifications);
+            }
         }
         if let Update::Attention(evidence) | Update::AttentionContext { evidence, .. } = &update {
+            stream.attention_observed = true;
+            if evidence.kind == crate::notifications::Kind::Waiting
+                && let Some(reconciled) = stream.reconciled_waiting_generation
+                && evidence
+                    .key
+                    .rsplit_once(":waiting:")
+                    .and_then(|(_, generation)| generation.parse::<u64>().ok())
+                    .is_some_and(|generation| generation <= reconciled)
+            {
+                return;
+            }
             if evidence.kind == crate::notifications::Kind::Failed {
                 super::unfinished::failed(&host, &stream.current_session());
             }
@@ -1102,6 +1183,7 @@ fn changed_for_instance(
         notifications.clear_session_waiting(id);
     }
     let proof = state.proof_handle();
+    let shutting_down = state.shutting_down();
     let HostState {
         chats,
         clients,
@@ -1121,6 +1203,29 @@ fn changed_for_instance(
     let provider_ended = completed && !handle.provider_running();
     if provider_ended {
         claude_settings.unwatch(id);
+    }
+    let mut ended_session = None;
+    let mut lost_helper_check = None;
+    if !shutting_down {
+        if handle.provider_confirmed_stopped() {
+            let mut stream = record.stream();
+            if !stream.provider_end_noted {
+                stream.provider_end_noted = true;
+                ended_session = Some(stream.session.clone());
+            }
+        } else if matches!(update, Update::Observed { .. })
+            && handle.lost_helper()
+            && let Some(identity) = handle.actor_identity()
+        {
+            let stream = record.stream();
+            if !stream.provider_end_noted {
+                lost_helper_check = Some((
+                    identity.record,
+                    stream.session.clone(),
+                    proof.as_ref().clone(),
+                ));
+            }
+        }
     }
     let released = completed && !record.handle().owns_work();
     // A phone goes on showing a conversation whose idle provider was let go,
@@ -1238,6 +1343,13 @@ fn changed_for_instance(
         .chat_presentation
         .set_has_unconfirmed_deliberate_closes(!state.unconfirmed_deliberate_closes.is_empty());
     drop(state);
+    if let Some(source) = ended_session {
+        super::agent_execution::note_provider_ended(&host, source);
+    } else if let Some((owner, source, host_proof)) = lost_helper_check
+        && Handle::inspect_abandoned_actor(&owner, &host_proof).unwrap_or(false)
+    {
+        super::agent_execution::note_provider_ended(&host, source);
+    }
     if withdraw_deliberate_close {
         super::state::forget_deliberate_close(&host, id);
     }
@@ -1592,6 +1704,58 @@ pub(super) fn start_for_paired_resume(
     start(host, client, session, None, false, None, Default::default())
 }
 
+/// Start a provider replacing a completed local chat record that still owns
+/// its exit failure under `session.id`, preserving subscribers and leaving the
+/// failed record intact if restart fails.
+pub(super) fn start_replacing_completed(
+    host: &SharedHost,
+    client: ClientId,
+    session: Session,
+) -> Result<ServerResponse, ProtocolError> {
+    let session = normalize_start_session(host, session)?;
+    let id = session.id;
+    let replacing = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&id)
+            .filter(|record| {
+                record.handle().is_completed()
+                    && record.handle().actor_identity().is_none()
+                    && !record.handle().is_read_only_history()
+                    && !record.returning_terminal()
+                    && session.proof.as_ref() == Some(state.proof())
+                    && record.session().launch.provider == session.launch.provider
+                    && record.session().launch.recipe == session.launch.recipe
+                    && record.handle().session_id() == session.launch.session_id
+            })
+            .map(CloseTarget::from_record)
+    };
+    let start = start_publishing(
+        host,
+        client,
+        session,
+        None,
+        false,
+        None,
+        Default::default(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        replacing.as_ref(),
+    )?;
+    let (response, published) = start.into_response(host)?;
+    finish_start(host, id, &response);
+    // An agent follows only a start that no longer holds its reservation.
+    drop(published);
+    if let Some(started) = host.chat_presentation().session(id) {
+        super::agent_execution::follow_restart(host, &started);
+    }
+    Ok(response)
+}
+
 /// The exact worker the boot pass launched. A named retained resume still
 /// has to authenticate its conversation before the saved pane can follow it.
 pub(super) enum BootProvider {
@@ -1620,6 +1784,7 @@ pub(super) fn start_for_boot_resume(
         false,
         None,
         Default::default(),
+        None,
         None,
         None,
         None,
@@ -1717,6 +1882,7 @@ fn start(
     )
 }
 
+#[cfg(test)]
 pub(super) fn start_execution(
     host: &SharedHost,
     client: ClientId,
@@ -1737,37 +1903,79 @@ pub(super) fn start_execution(
     )
 }
 
+pub(super) fn start_execution_fenced(
+    host: &SharedHost,
+    client: ClientId,
+    session: Session,
+    context: Arc<chat::protocol::ExecutionContext>,
+    launch_fence: Option<LaunchFence<'_>>,
+) -> Result<ServerResponse, StartExecutionError> {
+    start_with_execution_fenced(
+        host,
+        client,
+        session,
+        None,
+        false,
+        None,
+        Default::default(),
+        Some(context),
+        None,
+        None,
+        launch_fence,
+    )
+}
+
+/// Whether an earlier daemon can have run `provider` in itself. Since then each
+/// conversation has a helper, as those of the others always had.
+pub(super) fn ran_in_daemon(provider: Provider) -> bool {
+    matches!(
+        provider,
+        Provider::Antigravity | Provider::Muse | Provider::Omp
+    )
+}
+
 /// Discovery can route an old presentation descriptor to recovery, but grants
 /// no launch authority. Recovery authenticates the complete issued descriptor
 /// with the holder before attaching, and never falls back to recipe execution.
 pub(super) fn has_native_owner(session: &Session) -> Result<bool, ProtocolError> {
-    if !matches!(session.launch.provider, Provider::Codex | Provider::Claude) {
-        return Ok(false);
-    }
     use crate::daemon::holder_registry::{self as registry, Kind};
     let directory = registry::directory(Kind::Native).map_err(retryable_unavailable)?;
     let socket = registry::socket(&directory, session.id);
-    if session.launch.provider == Provider::Codex {
-        let record = registry::execution_record(&socket).map_err(|failure| {
-            retryable_unavailable(format!("Cannot read holder record: {failure}"))
-        })?;
-        if let Some(record) = record {
-            let boot = crate::daemon::read_boot_id().map_err(|error| {
-                retryable_unavailable(format!("Cannot read kernel boot: {error}"))
-            })?;
-            if !record.boot.as_str().is_empty() && record.boot != boot
-                || chat::runtime::codex_execution_abandoned(&record.holder, &record.root)
-                    .map_err(retryable_unavailable)?
-            {
-                return Ok(false);
-            }
+    let record = registry::execution_record(&socket).map_err(|failure| {
+        retryable_unavailable(format!("Cannot read holder record: {failure}"))
+    })?;
+    let Some(record) = record else {
+        return Ok(false);
+    };
+    if record.kind == Kind::Native
+        && (record.application == crate::instance::APPLICATION_ID
+            || registry::production_role_pair(&record.application, crate::instance::APPLICATION_ID))
+    {
+        let boot = crate::daemon::read_boot_id()
+            .map_err(|error| retryable_unavailable(format!("Cannot read kernel boot: {error}")))?;
+        let recorded = record.boot.as_str();
+        if !recorded.is_empty()
+            && recorded.len() <= 128
+            && recorded == recorded.trim()
+            && record.boot != boot
+        {
+            return Ok(false);
         }
     }
-    registry::recovery_candidate(&socket, Kind::Native)
+    let Some(record) = registry::recovery_candidate(&socket, Kind::Native)
         // Unsupported retained protocols still own this allocation. Discovery
         // fences launch; only authenticated recovery may interpret its version.
-        .map(|record| record.is_some())
-        .map_err(retryable_unavailable)
+        .map_err(retryable_unavailable)?
+    else {
+        return Ok(false);
+    };
+    let abandoned = if session.launch.provider == Provider::Codex {
+        chat::runtime::codex_execution_abandoned(&record.holder, &record.root)
+    } else {
+        chat::runtime::retained_actor_abandoned(&record.holder, &record.root)
+    }
+    .map_err(retryable_unavailable)?;
+    Ok(!abandoned)
 }
 
 /// Whether `session`'s complete proof names a kernel boot other than this one,
@@ -1892,7 +2100,7 @@ fn reserve_unhosted_allocation(
 }
 
 /// What a pane's Close asks of a conversation with no resident actor. An agent
-/// lost with an earlier boot ends as an agent. A plain retained Claude
+/// lost with an earlier boot ends as an agent. A plain retained
 /// conversation an earlier boot left, with no owner, agent or launch, has
 /// nothing to close. Everything else needs its exact close receipt.
 pub(super) fn close_retained_from_pane(host: &SharedHost, session: &Session) -> Result<(), String> {
@@ -1903,7 +2111,6 @@ pub(super) fn close_retained_from_pane(host: &SharedHost, session: &Session) -> 
         return Ok(());
     }
     let plain = session.native_continuity.is_retained_actor()
-        && session.launch.provider == Provider::Claude
         && from_earlier_boot(host, session)
         // An owner or resident has something to close, through its receipt.
         && !has_native_owner(session).map_err(|error| error.message)?
@@ -2381,7 +2588,7 @@ fn publication_refusal(
     proof: &HostSessionProof,
     reservation_id: TerminalId,
     reservation: &Session,
-    replacing_login: Option<&CloseTarget>,
+    replacing_completed: Option<&CloseTarget>,
 ) -> Option<ProtocolError> {
     const MESSAGE: &str = "Native startup ownership changed before attachment publication";
     let transient = state.shutting_down()
@@ -2389,7 +2596,7 @@ fn publication_refusal(
         || state.proof() != proof
         || state.chats.get(&session.id).is_some_and(|current| {
             current.handle().owns_work()
-                && !replacing_login.is_some_and(|owner| owner.replaces_completed(current))
+                && !replacing_completed.is_some_and(|owner| owner.replaces_completed(current))
         });
     if transient {
         Some(retryable_unavailable(MESSAGE))
@@ -2677,12 +2884,7 @@ fn codex_terminal_view(
                     .shutdown()
                     .map_err(|error| unavailable(error.to_string()))?;
             }
-            let mut unpaired = session.clone();
-            unpaired.launch.session_id = handle
-                .confirmed_session_id()
-                .or_else(|| session.launch.session_id.clone());
-            chat::protocol::align_resume_identity(&mut unpaired.launch).map_err(unavailable)?;
-            unpaired.native_continuity = handle.native_continuity();
+            let mut unpaired = handle.confirmed_source(&session).map_err(unavailable)?;
             unpaired.terminal = None;
             handle
                 .update_native_source(unpaired.clone(), None, None)
@@ -3701,6 +3903,52 @@ impl CloseTarget {
     }
 }
 
+/// Closes what a completed local worker of an automation still owns, and
+/// proves that nothing else has its conversation.
+fn close_completed_owner(
+    host: &SharedHost,
+    handle: &Handle,
+    source: &Session,
+) -> Result<(), String> {
+    handle.decide_detached_work(super::agent_execution::detached_work_on_close(
+        host, source.id,
+    ));
+    handle.close_for_resume()?;
+    if has_native_owner(source).map_err(|error| error.message)? {
+        return Err("The automation's native owner has not confirmed its stop".into());
+    }
+    Ok(())
+}
+
+/// Proves that nothing runs any more of an automation's conversation whose
+/// provider exited by itself in the middle of a run. The conversation stays to
+/// be opened again for the next run. An error leaves its owner in place.
+pub(super) fn settle_exited_automation(
+    host: &SharedHost,
+    source: &Session,
+    handle: &Handle,
+) -> Result<(), String> {
+    let hosted = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&source.id)
+            .filter(|record| record.handle().same_attachment(handle))
+            .map(Record::session)
+            .ok_or("The exact automation provider changed before settlement")?
+    };
+    // A helper publishes how its provider ended only once it is closed.
+    if retained_actor::finish_exited_attachment_for_start(host, &hosted)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(());
+    }
+    if handle.actor_identity().is_some() || !handle.is_completed() {
+        return Err("The automation provider has not confirmed its stop".into());
+    }
+    close_completed_owner(host, handle, &hosted)
+}
+
 /// The page kept of a conversation whose close is proved: its newest messages,
 /// wherever its readers left the window they share. A helper that did not
 /// publish those as it ended, being older or for want of room, leaves only
@@ -3715,7 +3963,6 @@ fn ended_page(handle: &Handle) -> Option<chat::Snapshot> {
     }
     Some(shown)
 }
-
 /// A settled fresh run keeps its stopped conversation for the workspace or run
 /// history. Its provider and optional console no longer occupy runtime slots.
 pub(super) fn settle_fresh_automation(
@@ -3769,13 +4016,7 @@ pub(super) fn settle_fresh_automation(
         // A completed local worker can still own a detached Codex app-server
         // after transport loss. Join and close its exact owner as ChatClose
         // does before publishing a stop or releasing capacity.
-        handle.decide_detached_work(super::agent_execution::detached_work_on_close(
-            host, source.id,
-        ));
-        handle.close_for_resume()?;
-        if has_native_owner(&target.source).map_err(|error| error.message)? {
-            return Err("The automation's native owner has not confirmed its stop".into());
-        }
+        close_completed_owner(host, handle, &target.source)?;
         let _ = return_listener_allocation(&target.source);
     }
     super::agent_execution::flush_observations(host, source.id, target.instance)?;

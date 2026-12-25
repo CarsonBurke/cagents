@@ -30,7 +30,9 @@ impl RepositoryRuntime {
         }
         let save_finished = matches!(
             action,
-            RepositoryAction::SaveFinished { .. } | RepositoryAction::RetainedSaveFinished { .. }
+            RepositoryAction::SaveFinished { .. }
+                | RepositoryAction::RetainedSaveFinished { .. }
+                | RepositoryAction::WorkspaceEditWritten { .. }
         );
         let opens_comparison = matches!(
             action,
@@ -250,11 +252,7 @@ impl RepositoryRuntime {
                 // either: no rebuild, no assignment to `files`, no repaint.
                 // A comparison that could not be named again last time, for
                 // a save or a choice in progress, gets another chance.
-                let rebase = self.refresh_head_basis(identity.card);
-                if self.search_failed() {
-                    return Task::batch([rebase, self.refresh_selected_status(identity.card)]);
-                }
-                rebase
+                self.recheck_change(identity.card)
             }
             RepositoryAction::FilesLoaded { identity, result } => {
                 if !self.accepts_file_list(&identity) || identity.path != Path::new(".") {
@@ -309,7 +307,7 @@ impl RepositoryRuntime {
                     self.drop_mutable_diffs();
                 }
                 let refresh_selected =
-                    (self.mutation_refresh_pending || background_changed || self.search_failed())
+                    (self.mutation_refresh_pending || background_changed || self.search_due())
                         && result.is_ok();
                 self.files = result.map_or_else(FileListState::Failed, FileListState::Ready);
                 let rebase = self.refresh_head_basis(identity.card);
@@ -401,6 +399,7 @@ impl RepositoryRuntime {
                 // The link went down under the read, which says nothing of
                 // the file. The watch reads it once the device answers again.
                 let mut line = None;
+                let mut conflict_open = None;
                 if let Some(watch) = &self.document_watch {
                     match &result {
                         Ok(_) => watch.arrived(),
@@ -412,6 +411,7 @@ impl RepositoryRuntime {
                             // An open has nothing to show meanwhile and says
                             // so. Its line waits for the read that follows.
                             line = self.pending_line.clone();
+                            conflict_open = self.pending_conflict_open.clone();
                         }
                         Err(_) => {}
                     }
@@ -454,7 +454,12 @@ impl RepositoryRuntime {
                     )),
                     Err(error) => Err(error),
                 };
-                let opening = matches!(self.document, DocumentState::Loading { predecessor: None });
+                // Nothing of the file was shown before, also where an earlier
+                // read of it failed.
+                let opening = matches!(
+                    self.document,
+                    DocumentState::Loading { predecessor: None } | DocumentState::Failed { .. }
+                );
                 // This pane was opened for one file, not to browse its
                 // directory, so a link out of that directory is followed the
                 // way any editor follows one: the pane is the target's.
@@ -477,11 +482,18 @@ impl RepositoryRuntime {
                     });
                     return Task::batch([load, shown]);
                 }
-                // A file that went away before its edits were saved: they are
-                // shown as they would be had it gone while they were open.
-                let gone =
-                    opening && unsaved.is_some() && matches!(&result, Err(FileIoError::Missing(_)));
-                let result = if gone {
+                // A file that went away, or that its device can't read, before
+                // its edits were saved: they are shown as they would be had
+                // that happened while they were open.
+                let problem = match &result {
+                    _ if !opening || unsaved.is_none() => None,
+                    Err(FileIoError::Missing(_)) => Some(DiskProblem::Deleted),
+                    Err(error @ FileIoError::Device(_)) => Some(DiskProblem::Unreadable {
+                        cause: error.to_string(),
+                    }),
+                    _ => None,
+                };
+                let result = if problem.is_some() {
                     Ok(LoadedFile {
                         source: identity.path.clone(),
                         content: FileContent::Editable {
@@ -659,9 +671,16 @@ impl RepositoryRuntime {
                 let kept = matches!(&self.document, DocumentState::Loading { predecessor: Some(document) }
                     if matches!(&result, Ok(LoadedFile { source, content: FileContent::Editable { .. } })
                         if *source == document.source));
+                // Where the reader was in unsaved text is no place in the
+                // file's own, and is gone to once that text is back. A place
+                // asked for since comes before it.
+                let place = self.pending_editor_navigation.clone().filter(|_| {
+                    unsaved.is_some() && self.pending_line.is_none() && self.pending_match.is_none()
+                });
                 let task = self.update_inner(RepositoryAction::FileLoaded { identity, result });
                 if matches!(self.document, DocumentState::Failed { .. }) {
                     self.pending_line = line;
+                    self.pending_conflict_open = conflict_open;
                 }
                 self.original_read_attested = attested;
                 if attested && let DocumentState::Editable(document) = &mut self.document {
@@ -684,11 +703,19 @@ impl RepositoryRuntime {
                     }
                     if opening && let Some(unsaved) = unsaved {
                         let edits = document.recover_unsaved(unsaved);
-                        if gone {
-                            document.note_disk_problem(DiskProblem::Deleted);
+                        if let Some(problem) = problem {
+                            document.note_disk_problem(problem);
                         }
                         self.push_lsp_edits(edits);
                         self.refresh_find_matches();
+                        self.pending_editor_navigation = place;
+                        if self.apply_pending_editor_navigation()
+                            && let DocumentState::Editable(document) = &mut self.document
+                        {
+                            document
+                                .content
+                                .restore_scroll_position(self.viewports.editor);
+                        }
                     }
                 }
                 if background {
@@ -730,6 +757,7 @@ impl RepositoryRuntime {
                     // move the retained buffer's original caret or selection.
                     self.pending_editor_navigation = None;
                     self.pending_line = None;
+                    self.pending_conflict_open = None;
                     self.pending_match = None;
                     // The accepted read can finish while another surface or
                     // dialog owns the keyboard. Let the shell restore focus
@@ -790,6 +818,10 @@ impl RepositoryRuntime {
                             .content
                             .restore_scroll_position(self.viewports.editor);
                     }
+                    let pending_conflict = self
+                        .pending_conflict_open
+                        .take()
+                        .filter(|path| *path == identity.path);
                     let line = match self.pending_line.take() {
                         Some((path, line, column)) if path == identity.path => {
                             self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Edit);
@@ -797,7 +829,13 @@ impl RepositoryRuntime {
                         }
                         _ => None,
                     };
-                    let line = line.or_else(|| self.land_pending_match(identity.card));
+                    let line = line
+                        .or_else(|| self.land_pending_match(identity.card))
+                        .or_else(|| {
+                            (pending_conflict.is_some() && self.pending_fragment.is_none())
+                                .then(|| self.land_pending_conflict(identity.card))
+                                .flatten()
+                        });
                     let fragment = self
                         .pending_fragment
                         .take()
@@ -967,7 +1005,13 @@ impl RepositoryRuntime {
                             .restore_scroll_position(self.viewports.editor);
                     }
                 }
+                let pending_conflict = self.pending_conflict_open.take().filter(|path| {
+                    self.selected
+                        .as_ref()
+                        .is_some_and(|file| file.path == *path)
+                });
                 let mut line_task = Task::none();
+                let mut landed_explicit = false;
                 if let Some((path, line, column)) = self.pending_line.take()
                     && self.selected.as_ref().is_some_and(|file| file.path == path)
                     && matches!(self.document, DocumentState::Editable(_))
@@ -981,8 +1025,17 @@ impl RepositoryRuntime {
                     line_task = self
                         .place_on_line(identity.card, line, column)
                         .unwrap_or_else(Task::none);
+                    landed_explicit = true;
                 }
                 if let Some(task) = self.land_pending_match(identity.card) {
+                    line_task = task;
+                    landed_explicit = true;
+                }
+                if !landed_explicit
+                    && pending_conflict.is_some()
+                    && self.pending_fragment.is_none()
+                    && let Some(task) = self.land_pending_conflict(identity.card)
+                {
                     line_task = task;
                 }
                 self.refresh_find_matches();
@@ -1353,7 +1406,15 @@ impl RepositoryRuntime {
                     self.last_editor_input = EditorInput::Source;
                 }
                 self.language.context_menu_at = None;
-                if !matches!(action, text_editor::Action::Scroll { .. }) {
+                // Giving the keyboard to the rename field clears the editor's
+                // selection, which isn't the reader leaving the name.
+                let naming = matches!(
+                    self.language.refactor,
+                    Some(RefactorPopup::Naming { .. } | RefactorPopup::Working { .. })
+                );
+                if !matches!(action, text_editor::Action::Scroll { .. })
+                    && !(naming && matches!(action, text_editor::Action::ClearSelection))
+                {
                     self.dismiss_editor_results();
                 }
                 let moved = !matches!(
@@ -1390,8 +1451,18 @@ impl RepositoryRuntime {
                 Task::none()
             }
             RepositoryAction::Language { card, action } => {
-                let diagnostic = matches!(action, EditorLspAction::Diagnostic(_));
+                let to_editor = match action {
+                    EditorLspAction::Diagnostic(_) => true,
+                    // The field that had the keyboard goes away.
+                    EditorLspAction::Dismiss => {
+                        matches!(self.language.refactor, Some(RefactorPopup::Naming { .. }))
+                    }
+                    _ => false,
+                };
                 match action {
+                    EditorLspAction::Next(forward) if self.language.refactor.is_some() => {
+                        self.next_fix(forward);
+                    }
                     EditorLspAction::Next(forward) if !self.language.completions.is_empty() => {
                         let count = self.language.completions.len();
                         self.language.selected = if forward {
@@ -1404,12 +1475,21 @@ impl RepositoryRuntime {
                     EditorLspAction::Dismiss => self.dismiss_editor_results(),
                     _ => {}
                 }
-                if diagnostic {
+                if to_editor {
                     self.focus_editor(card)
                 } else {
                     Task::none()
                 }
             }
+            RepositoryAction::WorkspaceEditRead { ticket, read, .. } => {
+                self.workspace_edit_read(ticket, read);
+                Task::none()
+            }
+            RepositoryAction::WorkspaceEditWritten {
+                card,
+                ticket,
+                result,
+            } => self.workspace_edit_written(card, ticket, result),
             RepositoryAction::Save { card, overwrite } => self.request_save(card, overwrite),
             RepositoryAction::ReadingDue { identity } => {
                 if self.accepts_selected(&identity) && self.retains_reload_buffer() {
@@ -1862,8 +1942,16 @@ impl RepositoryRuntime {
                 document.resolve_disk_state();
                 self.update_inner(RepositoryAction::Reload { card })
             }
-            RepositoryAction::Undo { card } => self.step_history(card, false),
-            RepositoryAction::Redo { card } => self.step_history(card, true),
+            RepositoryAction::Undo { card } => {
+                let task = self.step_history(card, false);
+                self.note_refactor_stepped();
+                task
+            }
+            RepositoryAction::Redo { card } => {
+                let task = self.step_history(card, true);
+                self.note_refactor_stepped();
+                task
+            }
             RepositoryAction::BackToFiles { card } => {
                 if self.descriptor.selected_file.is_some() || self.blocks_navigation() {
                     return Task::none();
@@ -1901,6 +1989,7 @@ impl RepositoryRuntime {
                 {
                     return Task::none();
                 }
+                self.pending_conflict_open = None;
                 self.capture_native_viewport();
                 if surface == SourceSurface::Editor {
                     self.align_editor_to_diff();
@@ -1924,6 +2013,7 @@ impl RepositoryRuntime {
                     && self.markdown_mode == MarkdownMode::Edit;
                 let was_preview = self.source_surface == SourceSurface::Editor
                     && self.markdown_mode == MarkdownMode::Preview;
+                self.pending_conflict_open = None;
                 self.capture_native_viewport();
                 // Returning to Edit follows whichever surface was on screen:
                 // Diff aligns to the diff line, and a scrolled Preview aligns
@@ -2124,7 +2214,16 @@ impl RepositoryRuntime {
                 {
                     return Task::none();
                 }
-                self.open_comparison(card, file, basis, None)
+                let open_conflict = !self.trail.travelling
+                    && file.conflicted
+                    && basis == DiffBasis::IndexToWorktree
+                    && conflicts::is_text_conflict_status(file.status.as_deref());
+                let path = file.path.clone();
+                let task = self.open_comparison(card, file, basis, None);
+                if open_conflict && matches!(self.document, DocumentState::Loading { .. }) {
+                    self.pending_conflict_open = Some(path);
+                }
+                task
             }
             RepositoryAction::OpenCommittedFile {
                 card,
@@ -2279,6 +2378,7 @@ impl RepositoryRuntime {
                 if !self.can_select_diff_basis(&basis) {
                     return Task::none();
                 }
+                self.pending_conflict_open = None;
                 self.capture_native_viewport();
                 self.basis_resolution = None;
                 self.followed = None;

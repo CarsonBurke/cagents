@@ -33,6 +33,23 @@ Pane membership has two writers:
   `chat_reader_held`) stay out too, so only the window they were written in
   sends them.
 
+Beside each window's `sessions.sqlite3` is a `carried.sqlite3`, with what the
+window's next process must show again whatever ends this one: an update, a crash
+or a kill. The window's store takes a whole snapshot, a second or so after a
+change; this file takes single values and has them within a tenth of a second.
+Each is JSON under a key (the window or a pane) and a facet (such as what is
+typed outside the chats). Each save of the window's store says, in the same
+commit, how many of these changes it has. So a value counts as missed once a
+version that doesn't keep the file, or the facet, has saved the window: then what
+the store has wins. Text that was never saved and gives way to other text
+this way stays in the file for 30 days. The rules for adding a facet are at the
+top of `crates/cagents-window-store/src/persistence/carried.rs`.
+
+What is too large for a value is a file in `carried/` beside it, named after its
+SHA-256, that the value names. That is where a picture pasted for a chat on
+another computer is until that computer has it. A file goes once no value names
+it.
+
 The window's `cards` table carries the same descriptor the daemon's pane
 carries (`shared_kind` strips only browser scroll and the repository project),
 plus local presentation. Each window reconciles its copy against the daemon
@@ -77,7 +94,7 @@ every other window answers the pushed edit by reading that full model again.
 
 ### Runtime directory leaks (tmpfs, RAM-backed)
 
-- Retained Claude helpers publish a `.final` receipt with the full final
+- Chat helpers publish a `.final` receipt with the full final
   transcript snapshot (up to 34 MiB) and a small `.retired` receipt. Nothing
   removes either: `final_snapshot::remove` has no caller. 106 pairs held 58 MB.
 - A transcript cache directory with an actor journal is reclaimable only after
@@ -110,6 +127,7 @@ pane JSON, in `pending_chat_admissions`, and in `.final` receipts.
 | What every conversation used: counts by quarter of an hour, model, directory and account | daemon | yes | `usage.sqlite3` |
 | What was said in every conversation the providers keep, for searching | daemon | yes | `messages.sqlite3`, in the cache directory |
 | Which chats are at work, what stopped ones left unfinished, whose last turn failed, and which of those the person marked as done | daemon | yes | `chats.sqlite3` |
+| Which permission mode somebody picked for each conversation | daemon | yes | `chats.sqlite3` |
 | What each agent was last asked and how it last ended, a line each, with the times, until the chat is ended or 180 days pass | daemon | yes | `chats.sqlite3` |
 | Active channel/worktree, focused pane, per-worktree focus | window | no | window store |
 | Window layout (`window_view_v1`), workspace history | window | no | window store |
@@ -791,7 +809,8 @@ stores, so an old copy can never feed a later upgrade or seed.
   - A run or an agent that an older daemon would get wrong without the table has
     a row in `holds`: its ID, and the name of the feature it needs. A daemon that
     doesn't know that feature leaves the run in its agent's queue, where it can
-    be cancelled, and starts nothing behind it.
+    be cancelled, and starts nothing behind it. It doesn't start the provider of
+    an agent marked itself either, but one that already runs goes on.
   - `last_opened` names the build that opened the store last, so that one that
     finds another there can look again at what may have changed since.
   - `schema/published.txt` records every definition. A test refuses one that
@@ -881,9 +900,9 @@ stores, so an old copy can never feed a later upgrade or seed.
   the run's result says so.
 - Schema 73 changes nothing the store has. It says that tables may stand beside
   the ones a daemon knows. The 73 → 72 step drops all of those, whichever release
-  added them, and ends what `holds` keeps waiting, with what waits behind it in
-  the same agent's queue: a prompt not yet sent as cancelled, with the reason and
-  its text, and a run waiting to go on after an update as interrupted.
+  added them, and ends what `holds` keeps waiting, with everything else that the
+  same agent has yet to begin: a prompt not yet sent as cancelled, with the
+  reason and its text, and a run waiting to go on after an update as interrupted.
 - An added field needs no step: a reader skips it. An automation's
   `account_chosen`, whether someone chose the account it names, is absent from
   definitions saved before it was kept, and an older daemon drops it from those

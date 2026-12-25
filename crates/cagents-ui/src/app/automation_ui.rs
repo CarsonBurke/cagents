@@ -2,6 +2,7 @@ use super::*;
 use crate::automation_ui::{Action, Effect, TargetChoice, openable_run_agent};
 use cosmic::iced::futures::SinkExt;
 
+mod kept;
 pub(super) mod transport;
 
 #[cfg(test)]
@@ -29,6 +30,60 @@ impl HistoryOpen {
 }
 
 type AheadReply = (crate::automations::Response, HostSessionProof);
+
+pub(super) type AutomationReply = (
+    crate::automations::Response,
+    Vec<(crate::model::AgentId, String)>,
+    Option<crate::workspace_model::WorkspaceModel>,
+    HostSessionProof,
+);
+
+/// Sends `request` on a fresh automation connection; when `opens_run` is set
+/// and the reply carries an openable run agent, opens its writable pane if
+/// allowed, reads back the updated workspace model, and fetches agent labels
+/// so the accepted title reaches this window before adoption.
+pub(super) fn open_run_on_client(
+    context: transport::Context,
+    request: crate::automations::Request,
+    opens_run: bool,
+    opens_writable_pane: bool,
+) -> Result<AutomationReply, String> {
+    let activity = super::request_failure::Activity::automation(&request);
+    let scoped = context.is_scoped();
+    let failed = |error| super::request_failure::message(error, activity, scoped);
+    let mut client = context.connect(activity)?;
+    let mut response = client.request_with_visibility(request).map_err(failed)?;
+    let mut opened_model = None;
+    let mut labels = Vec::new();
+    if opens_run
+        && let crate::automations::Response::Detail(detail) = &mut response
+        && let Some(agent) = openable_run_agent(detail)
+    {
+        if opens_writable_pane {
+            use crate::agent_execution::{HostedSession, Surface};
+            let session = match agent.spec.surface {
+                Surface::Chat => agent.session.clone(),
+                Surface::Terminal => agent.console.clone().map(HostedSession::Terminal),
+            };
+            let opens_chat = agent.spec.surface == Surface::Chat;
+            if let Some(session) = session.filter(HostedSession::has_complete_proof)
+                && client
+                    .open_automation_pane(agent.id, session)
+                    .map_err(failed)?
+            {
+                detail.chat_detached |= opens_chat;
+                // This read follows the explicit open on the same host. Its
+                // canonical placement and proof can reach this window before
+                // the watcher.
+                opened_model = Some(client.read_workspace_model().map_err(failed)?);
+            }
+        }
+        // An explicit Open must have its accepted title before adoption, even
+        // if it overtook the workspace watcher.
+        labels = client.read_agent_labels().map_err(failed)?;
+    }
+    Ok((response, labels, opened_model, client.proof().clone()))
+}
 
 /// Reads made along with the pane's own, each expected to be what it asks for
 /// next; see [`crate::automation_ui::State::read_with`]. The pane is given a
@@ -196,12 +251,16 @@ impl Cagents {
     /// Whether the automations themselves are in view: an Automations card
     /// showing its Commands tab shows the commands instead.
     pub(super) fn automations_visible(&self) -> bool {
-        !self.automation_ui.shows_commands()
-            && self.durable.cards.iter().any(|card| {
-                card.kind == CardKind::Automations
-                    && card.existence.is_open()
-                    && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-            })
+        !self.automation_ui.shows_commands() && self.automations_pane_visible()
+    }
+
+    /// Whether the Automations pane is in view, whichever of its tabs it shows.
+    fn automations_pane_visible(&self) -> bool {
+        self.durable.cards.iter().any(|card| {
+            card.kind == CardKind::Automations
+                && card.existence.is_open()
+                && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
+        })
     }
 
     /// The projects a new automation can run in. Automations run on the
@@ -477,7 +536,14 @@ impl Cagents {
         if !listed.is_empty() {
             self.acknowledge_listed_failures(&listed);
         }
-        match effect {
+        let restores_draft_dialog_focus = was_draft_dialog
+            && !self.automation_ui.draft_dialog_open()
+            && !self.modal_covers(ModalLayer::AutomationDraft)
+            && !matches!(
+                effect,
+                Some(Effect::ReviewProposal { .. } | Effect::OpenRun(_))
+            );
+        let task = match effect {
             None if self.automation_ui.question().is_some()
                 && self.automation_ui.question() != was_asking =>
             {
@@ -497,23 +563,17 @@ impl Cagents {
                 .map(cosmic::Action::App),
                 None => Task::none(),
             },
-            None if !was_draft_dialog && self.automation_ui.draft_dialog_open() => {
+            None if !was_draft_dialog
+                && self.automation_ui.draft_dialog_open()
+                && !self.modal_covers(ModalLayer::AutomationDraft) =>
+            {
                 iced::widget::operation::focus(crate::automation_ui::draft_dialog_focus_id())
                     .map(cosmic::Action::App)
             }
             // A new automation begins with its instructions, and what was
             // pressed into them is typed on from there.
-            None if wrote_placeholder
-                || (starts_new
-                    && self.automation_ui.has_draft()
-                    && !self.automation_ui.draft_dialog_open()) =>
-            {
-                iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
-                    .map(cosmic::Action::App)
-            }
-            None if was_draft_dialog
-                && self.automation_ui.has_draft()
-                && !self.automation_ui.draft_dialog_open() =>
+            None if !self.modal_is_open()
+                && (wrote_placeholder || (starts_new && self.automation_ui.has_draft())) =>
             {
                 iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
                     .map(cosmic::Action::App)
@@ -553,53 +613,7 @@ impl Cagents {
                         return Ok((response, Vec::new(), None, host));
                     }
                     tokio::task::spawn_blocking(move || {
-                        let activity = super::request_failure::Activity::automation(&request);
-                        let scoped = context.is_scoped();
-                        let mut client = context.connect(activity)?;
-                        let mut response =
-                            client.request_with_visibility(request).map_err(|error| {
-                                super::request_failure::message(error, activity, scoped)
-                            })?;
-                        let mut opened_model = None;
-                        if opens_writable_pane
-                            && let crate::automations::Response::Detail(detail) = &mut response
-                            && let Some(agent) = openable_run_agent(detail)
-                        {
-                            use crate::agent_execution::{HostedSession, Surface};
-                            let session = match agent.spec.surface {
-                                Surface::Chat => agent.session.clone(),
-                                Surface::Terminal => {
-                                    agent.console.clone().map(HostedSession::Terminal)
-                                }
-                            };
-                            let opens_chat = agent.spec.surface == Surface::Chat;
-                            if let Some(session) = session.filter(HostedSession::has_complete_proof)
-                                && client.open_automation_pane(agent.id, session).map_err(
-                                    |error| {
-                                        super::request_failure::message(error, activity, scoped)
-                                    },
-                                )?
-                            {
-                                detail.chat_detached |= opens_chat;
-                                // This read follows the explicit open on the
-                                // same host. Its canonical placement and proof
-                                // can reach this window before the watcher.
-                                opened_model =
-                                    Some(client.read_workspace_model().map_err(|error| {
-                                        super::request_failure::message(error, activity, scoped)
-                                    })?);
-                            }
-                        }
-                        // An explicit Open must have its accepted title before
-                        // adoption, even if it overtook the workspace watcher.
-                        let labels = if opens_run {
-                            client.read_agent_labels().map_err(|error| {
-                                super::request_failure::message(error, activity, scoped)
-                            })?
-                        } else {
-                            Vec::new()
-                        };
-                        Ok::<_, String>((response, labels, opened_model, client.proof().clone()))
+                        open_run_on_client(context, request, opens_run, opens_writable_pane)
                     })
                     .await
                     .unwrap_or_else(|error| Err(error.to_string()))
@@ -658,6 +672,17 @@ impl Cagents {
                     revision,
                 })
             }
+        };
+        if restores_draft_dialog_focus {
+            let focus = if self.modal_is_open() || !self.automation_ui.has_draft() {
+                self.focus_after_dialog()
+            } else {
+                iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
+                    .map(cosmic::Action::App)
+            };
+            Task::batch([focus, task])
+        } else {
+            task
         }
     }
 

@@ -5,7 +5,9 @@
 use super::super::{
     command_runs::{self, AcceptedCommand, Prepared, SubmissionError},
     commands::remember_command_project_in,
-    lineage, mailbox, repository_key, take_ordinal, views, worktree_repair,
+    lineage, mailbox,
+    records::agent_over_stored,
+    repository_key, take_ordinal, views, worktree_repair,
 };
 use super::{
     Registry, SCHEDULED, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND,
@@ -26,8 +28,8 @@ use crate::{
         waiting_work::{For, TEXT_BYTES},
     },
     commands::RunError,
-    model::{AgentId, ChannelId, RunId},
-    workspace_model::TARGET_PROJECT_NOT_OPEN,
+    model::{AgentId, ChannelId, RunId, TerminalId},
+    workspace_model::{TARGET_PROJECT_NOT_OPEN, request_title},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -46,6 +48,9 @@ pub(in crate::host) struct Selection<'a> {
     /// being refused. An automation's is refused either way: its schedule
     /// starts it.
     pub(in crate::host) waits_for_slot: bool,
+    /// What to name a channel made for a new agent, rather than after its
+    /// prompt.
+    pub(in crate::host) title: Option<&'a str>,
     /// What its caller settled of a new agent by what starts it.
     pub(in crate::host) led: Led,
 }
@@ -155,10 +160,12 @@ impl Registry {
             .into());
         }
 
+        let title = command_runs::title_in(&tx, prepared)?;
         let selection = Selection {
             spec: selected,
             directory,
             waits_for_slot: true,
+            title: Some(&title),
             led,
             ..Default::default()
         };
@@ -303,10 +310,10 @@ impl Registry {
                         creator,
                     )? {
                         Some(channel) => channel,
-                        None => prompt_channel(
+                        None => titled_channel(
                             tx,
                             &agent.spec.target.repository,
-                            &request.prompt,
+                            request_title(&request.prompt),
                             &agent.spec,
                             creator,
                         )?,
@@ -315,7 +322,7 @@ impl Registry {
                     agent.spec.target.placement = Some(agent.placement.clone());
                     tx.execute(
                         "UPDATE agents SET record = ?2 WHERE id = ?1",
-                        params![agent.id.to_string(), encode(&agent)?],
+                        params![agent.id.to_string(), agent_over_stored(tx, &agent)?],
                     )
                     .map_err(|error| error.to_string())?;
                 }
@@ -376,10 +383,17 @@ impl Registry {
                     _ => None,
                 };
                 // A saved conversation's channel is named after it rather
-                // than after the prompt that goes on with it.
+                // than after the prompt that goes on with it, and a saved
+                // command's after the command.
                 let placement = match left {
                     Some(channel) => Placement::Channel(channel),
-                    None => place_new_agent(tx, spec, request.subject(), creator)?,
+                    None => {
+                        let title = selection
+                            .title
+                            .map(str::to_owned)
+                            .or_else(|| request_title(request.subject()));
+                        place_new_agent(tx, spec, title, creator)?
+                    }
                 };
                 let mut spec = spec.clone();
                 if matches!(spec.target.placement, Some(Placement::Worktree { .. })) {
@@ -623,6 +637,13 @@ pub(in crate::host) struct WaitingRun {
     pub(in crate::host) waits: For,
 }
 
+/// Follow-up work produced when [`Registry::drop_waiting_run`] removes a queued run.
+pub(in crate::host) struct DropWaitingOutcome {
+    /// Linked device name that now has a durable removal reply stored on the
+    /// original `state = 'read'` message row and should be woken to drain it.
+    pub(in crate::host) cross_device_reply: Option<String>,
+}
+
 impl Registry {
     /// `agent`'s runs that no provider has been given, in the order they go.
     /// One that carries on a turn was given before, so it only holds up the
@@ -638,12 +659,13 @@ impl Registry {
                         substr(json_extract(r.request, '$.prompt'), 1, ?2),
                         coalesce(json_array_length(r.request, '$.attachments'), 0),
                         json_extract(r.record, '$.provider_key') IS NOT NULL,
-                        {slot}, {held}
+                        {slot}, {held}, {newer}
                  FROM agent_runs r
                  WHERE r.agent = ?1 AND r.state = 'accepted' AND NOT ({SCHEDULED})
                  ORDER BY r.rowid",
                 slot = awaits_slot(),
                 held = limits::HELD,
+                newer = holds::WAITS_FOR_NEWER,
             ))
             .map_err(|error| error.to_string())?;
         let rows = query
@@ -656,6 +678,7 @@ impl Registry {
                     row.get::<_, bool>(4)?,
                     row.get::<_, bool>(5)?,
                     row.get::<_, bool>(6)?,
+                    row.get::<_, bool>(7)?,
                 ))
             })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
@@ -663,9 +686,11 @@ impl Registry {
         // What stopped the run that holds up those behind it.
         let mut stopped = None;
         let mut waiting = Vec::new();
-        for (id, key, prompt, files, given, slot, held) in rows {
+        for (id, key, prompt, files, given, slot, held, newer) in rows {
             let id: RunId = id.parse().map_err(|_| "Stored agent run ID is invalid")?;
-            if held {
+            if newer {
+                stopped = Some(For::Newer);
+            } else if held && stopped != Some(For::Newer) {
                 stopped = Some(if limits::stopped_by_usage(&self.db, id)? {
                     For::Usage
                 } else {
@@ -687,17 +712,23 @@ impl Registry {
     }
 
     /// Ends `run`, one of `agent`'s [`Self::waiting_agent_runs`], for good
-    /// and for the reason `why`, as the person dropped it. Returns it, or
-    /// `None` where it may have gone to the provider. `undelivered` is
-    /// whether the dispatcher that claimed it is known to hold its prompt back.
+    /// and for the reason `why`, as the person dropped it. Atomically records
+    /// the removal reply to the message's sender (locally or as a durable
+    /// cross-device reply blob) in the same transaction. Returns `None` where
+    /// the run may already have gone to the provider. `undelivered` is whether
+    /// the dispatcher that claimed it is known to hold its prompt back.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::host) fn drop_waiting_run(
         &mut self,
         agent: AgentId,
         run: RunId,
         undelivered: bool,
         why: &str,
+        agent_label: &str,
+        agent_title: Option<&str>,
+        agent_session: Option<TerminalId>,
         now_ms: u64,
-    ) -> Result<Option<WaitingRun>, String> {
+    ) -> Result<Option<DropWaitingOutcome>, String> {
         let Some(waiting) = self
             .waiting_agent_runs(agent)?
             .into_iter()
@@ -722,8 +753,19 @@ impl Registry {
         };
         let revision = read_agent_run(&tx, run)?.revision;
         advance_agent_run_in(&tx, run, revision, dropped, now_ms, Settler::PutAway)?;
+        let (local_posted, cross_device_reply) = mailbox::record_removed_run_reply_in(
+            &tx,
+            &waiting.key,
+            agent_label,
+            agent_title,
+            agent_session,
+            now_ms,
+        )?;
         tx.commit().map_err(|error| error.to_string())?;
-        Ok(Some(waiting))
+        if local_posted {
+            self.mail_posted.notify();
+        }
+        Ok(Some(DropWaitingOutcome { cross_device_reply }))
     }
 }
 
@@ -1169,10 +1211,7 @@ fn previous_acceptance(
 /// Whether the view `agent` is placed in still shows its pane.
 fn pane_in_placement(db: &Connection, agent: &Agent) -> Result<bool, String> {
     let card = crate::model::CardId::from_uuid(agent.id.as_uuid());
-    Ok(views::read(db, &agent.placement)?
-        .panes
-        .iter()
-        .any(|pane| pane.id == card))
+    Ok(views::owner(db, card)?.as_ref() == Some(&agent.placement))
 }
 
 /// Whether a follow-up can no longer be shown where `agent` is placed: its
@@ -1217,12 +1256,12 @@ pub(in crate::host::model) fn rehome_automation_agent(
     if let Some(channel) = preferred {
         destination.target.placement = Some(Placement::Channel(channel));
     }
-    agent.placement = place_new_agent(tx, &destination, prompt, None)?;
+    agent.placement = place_new_agent(tx, &destination, request_title(prompt), None)?;
     tx.execute(
         "UPDATE agents SET record=CASE WHEN json_extract(record,'$.process_end') IS NULL THEN ?2
              ELSE json_set(?2,'$.process_end',json_extract(record,'$.process_end')) END
          WHERE id=?1",
-        params![id.to_string(), encode(&agent)?],
+        params![id.to_string(), agent_over_stored(tx, &agent)?],
     )
     .map_err(|error| error.to_string())?;
     Ok(true)
@@ -1253,7 +1292,7 @@ fn unused_name(tx: &Transaction<'_>, origin: &str, name: &str) -> Result<String,
 fn place_new_agent(
     tx: &Transaction<'_>,
     spec: &Spec,
-    prompt: &str,
+    title: Option<String>,
     creator: Option<crate::agent_execution::Lineage>,
 ) -> Result<Placement, String> {
     let repository = &spec.target.repository;
@@ -1268,15 +1307,15 @@ fn place_new_agent(
         require_placement(tx, &placement, repository)?;
         Ok(placement)
     } else {
-        prompt_channel(tx, repository, prompt, spec, creator).map(Placement::Channel)
+        titled_channel(tx, repository, title, spec, creator).map(Placement::Channel)
     }
 }
 
-/// A new channel for an agent placed nowhere, named from its prompt.
-fn prompt_channel(
+/// A new channel for an agent placed nowhere, named after its work.
+fn titled_channel(
     tx: &Transaction<'_>,
     repository: &std::path::Path,
-    prompt: &str,
+    title: Option<String>,
     spec: &crate::agent_execution::Spec,
     creator: Option<crate::agent_execution::Lineage>,
 ) -> Result<ChannelId, String> {
@@ -1288,8 +1327,7 @@ fn prompt_channel(
         params![
             channel.to_string(),
             repository_key(repository)?,
-            crate::workspace_model::request_title(prompt)
-                .unwrap_or_else(|| format!("{} agent", spec.provider.label())),
+            title.unwrap_or_else(|| format!("{} agent", spec.provider.label())),
             ordinal,
             creator.map(|lineage| lineage.to_string()),
         ],

@@ -335,7 +335,15 @@ impl Client {
 
     fn connect_matched_until(socket: &Path, deadline: Instant) -> Result<Self, ControlError> {
         Self::connect_authenticated(socket, deadline, |stream| {
-            ControlClient::from_stream_with_deadline(stream, deadline)
+            let client = ControlClient::from_stream_with_deadline(stream, deadline)?;
+            // An older daemon that takes this build's requests is still the
+            // one being replaced.
+            if client.protocol() != crate::terminal_ipc::PROTOCOL_VERSION {
+                return Err(ControlError::UnsupportedVersion {
+                    actual: client.protocol(),
+                });
+            }
+            Ok(client)
         })
     }
 
@@ -647,6 +655,21 @@ impl Client {
             .map_err(|error| invalid(error.to_string()))
     }
 
+    /// The conversations that a pane or an open agent shows and that ran in this
+    /// source, also those it no longer [lists](Self::list_chats).
+    #[cfg(target_os = "linux")]
+    pub(super) fn saved_chats(&mut self) -> Result<Vec<crate::chat::Session>, UpdateError> {
+        if self.protocol() < SAVED_CHATS_PROTOCOL {
+            return Ok(Vec::new());
+        }
+        let proof = self.proof().clone();
+        let (model, _) = self
+            .verified()?
+            .read_workspace_state()
+            .map_err(|error| invalid(error.to_string()))?;
+        Ok(chats_run_by(&proof, model))
+    }
+
     /// A daemon-bound monotonic fence for the split terminal/chat inventory
     /// RPCs. Preflight only issues an ephemeral capability; it never stops,
     /// adopts or replays a session. No capability is confirmed by this reader.
@@ -681,6 +704,21 @@ impl Client {
         self.verified()?
             .capture_chat_snapshot(session)
             .map_err(|error| invalid(error.to_string()))
+    }
+
+    /// As [`Self::capture_chat_snapshot`], or nothing where the source refuses.
+    /// After an error its answer can still come, and would pass for the next
+    /// one's.
+    #[cfg(target_os = "linux")]
+    pub(super) fn shown_chat(
+        &mut self,
+        session: crate::chat::Session,
+    ) -> Result<Option<crate::chat::Snapshot>, UpdateError> {
+        match self.verified()?.capture_chat_snapshot(session) {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(ControlError::Remote { .. }) => Ok(None),
+            Err(error) => Err(invalid(error.to_string())),
+        }
     }
 
     /// Ends one listed conversation through the source's own authenticated
@@ -809,6 +847,33 @@ impl InstalledIdentity {
     }
 }
 
+/// The conversations in `model` that ran in the service of `proof`, each once.
+/// A pane and an agent can disagree on one, and the service knows which is right.
+#[cfg(target_os = "linux")]
+fn chats_run_by(
+    proof: &HostSessionProof,
+    model: crate::workspace_model::WorkspaceModel,
+) -> Vec<crate::chat::Session> {
+    use crate::{agent_execution::HostedSession, model::CardKind};
+    let panes = model.views.into_iter().flat_map(|view| view.panes);
+    let shown = panes.filter_map(|pane| match pane.kind {
+        CardKind::Chat(chat) => Some(chat),
+        _ => None,
+    });
+    let agents = model.agents.into_iter().filter(|agent| !agent.closed);
+    let run = agents.filter_map(|agent| match agent.session {
+        Some(HostedSession::Chat(chat)) => Some(chat),
+        _ => None,
+    });
+    let mut chats = Vec::new();
+    for chat in shown.chain(run) {
+        if chat.proof.as_ref() == Some(proof) && !chats.contains(&chat) {
+            chats.push(chat);
+        }
+    }
+    chats
+}
+
 /// Frozen lifecycle and inspector contract, using the wire variant names.
 /// Named variants define each qualified operation; unselected commands grant
 /// no source authority. Remaining reachable payloads, including errors and
@@ -907,6 +972,10 @@ pub const UNSOLICITED_SINCE: &[(&str, &str, u16)] = &[
     ),
 ];
 
+/// The release from which a source is asked for its saved workspace.
+#[cfg(any(target_os = "linux", test, feature = "test-support"))]
+const SAVED_CHATS_PROTOCOL: u16 = 318;
+
 /// Lifecycle requests and their replies that the source clients use only with
 /// a source whose protocol has them, from the protocol that introduced each.
 /// From there they are frozen like the rest of [`LIFECYCLE_VARIANTS`].
@@ -934,6 +1003,12 @@ pub const LIFECYCLE_SINCE: &[(&str, &str, u16)] = &[
         "ChatReadRetiredQueueAttestation",
         crate::terminal_ipc::RETIRED_QUEUE_ATTESTATION_PROTOCOL,
     ),
+    (
+        "ClientRequest",
+        "ReadWorkspaceSnapshot",
+        SAVED_CHATS_PROTOCOL,
+    ),
+    ("ServerResponse", "workspace_snapshot", SAVED_CHATS_PROTOCOL),
     ("ClientRequest", "ChatListPage", 236),
     ("ServerResponse", "chat_listed_page", 236),
     (
@@ -1538,6 +1613,10 @@ pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
         330,
         "the intermediate protocol from #9607 has no release qualified for live update",
     ),
+    (
+        331,
+        "the intermediate protocol with returned drafts has no release qualified for live update",
+    ),
 ];
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1954,6 +2033,74 @@ mod prepare_receipt_tests {
         _directory: tempfile::TempDir,
     }
 
+    /// 0.2.19 lists none whose idle provider it stopped, though it has its mode.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn saved_chats_are_the_ones_this_service_ran() {
+        use crate::{
+            agent_execution::{Agent, HostedSession},
+            chat::Session,
+            model::{CardId, CardKind, ChannelId},
+            workspace_model::{
+                WorkspaceModel,
+                views::{Pane, Scope, View},
+            },
+        };
+        let chat = |proof: &HostSessionProof| -> Session {
+            serde_json::from_value(serde_json::json!({
+                "id": TerminalId::new(),
+                "launch": {
+                    "provider": "Claude",
+                    "recipe": {
+                        "program": "claude",
+                        "arguments": [],
+                        "working_directory": "/repo",
+                        "environment": {},
+                    },
+                    "session_id": "conversation",
+                },
+                "proof": proof,
+            }))
+            .unwrap()
+        };
+        let pane = |chat: &Session| Pane {
+            id: CardId::new(),
+            title: "Chat".into(),
+            user_title: None,
+            agent_title: None,
+            pending_terminal_start: false,
+            width_fraction: 0.5,
+            kind: CardKind::Chat(chat.clone()),
+            scope: None,
+        };
+        let proof = lease_proof();
+        let mut before = proof.clone();
+        before.host_incarnation = crate::model::HostIncarnation::new("before");
+        let channel = ChannelId::new();
+        let agent = |chat: &Session, closed| Agent {
+            session: Some(HostedSession::Chat(chat.clone())),
+            closed,
+            ..Agent::fixture_placed_in(channel)
+        };
+        let [shown, both, headless, closed] = std::array::from_fn(|_| chat(&proof));
+        let mut later = shown.clone();
+        later.launch.session_id = Some("continued".into());
+        let model = WorkspaceModel {
+            views: vec![View {
+                panes: vec![pane(&shown), pane(&chat(&before)), pane(&both)],
+                ..View::empty(Scope::Channel(channel))
+            }],
+            agents: vec![
+                agent(&both, false),
+                agent(&later, false),
+                agent(&headless, false),
+                agent(&closed, true),
+            ],
+            ..WorkspaceModel::default()
+        };
+        assert_eq!(chats_run_by(&proof, model), [shown, both, later, headless]);
+    }
+
     fn lease_proof() -> HostSessionProof {
         HostSessionProof {
             host_session_id: HostSessionId::new("busy-source"),
@@ -2342,6 +2489,9 @@ mod prepare_receipt_tests {
         assert_eq!(source.finish().len(), 5);
     }
 
+    /// Long beside what a busy computer adds to a sleep or a request.
+    const PAUSE: Duration = Duration::from_millis(100);
+
     #[test]
     fn a_terminal_that_stays_unavailable_ends_the_look_in_the_sources_own_words() {
         let mut source = leased_source(vec![closing_terminal(false)], None);
@@ -2355,14 +2505,15 @@ mod prepare_receipt_tests {
         let mut source = leased_source(vec![closing_terminal(true); 200], None);
         source.client = source
             .client
-            .with_busy_patience(BusyPatience::shared_for(Duration::from_millis(50)));
-        source.client.busy_pause = Duration::from_millis(10);
+            .with_busy_patience(BusyPatience::shared_for(5 * PAUSE));
+        source.client.busy_pause = PAUSE;
         let error = source.client.inventory_generation().unwrap_err();
         assert!(
             matches!(&error, UpdateError::Invalid(message) if message.contains("pending for Build")),
             "{error:?}"
         );
-        assert!((2..=6).contains(&source.finish().len()));
+        let fenced = source.finish().len();
+        assert!((2..=6).contains(&fenced), "{fenced} fences");
     }
 
     /// The same refusal of a stop is final: only reads are asked again.
@@ -2432,8 +2583,8 @@ mod prepare_receipt_tests {
         let mut source = leased_source(vec![busy(); 200], None);
         source.client = source
             .client
-            .with_busy_patience(BusyPatience::shared_for(Duration::from_millis(50)));
-        source.client.busy_pause = Duration::from_millis(10);
+            .with_busy_patience(BusyPatience::shared_for(5 * PAUSE));
+        source.client.busy_pause = PAUSE;
         let started = Instant::now();
         let error = source.client.inventory_generation().unwrap_err();
         assert!(
@@ -2443,9 +2594,8 @@ mod prepare_receipt_tests {
         );
         let fenced = source.asked.try_iter().count();
         assert!((2..=6).contains(&fenced), "{fenced} fences");
-        // The retry stops once a pause would cross the deadline, which may
-        // still be a few milliseconds ahead; be past it.
-        std::thread::sleep(Duration::from_millis(60));
+        // The retry stops once a pause would cross the deadline; be past it.
+        std::thread::sleep(PAUSE + Duration::from_millis(10));
         let error = source.client.shutdown_preflight().unwrap_err();
         assert!(
             matches!(&error, UpdateError::SourceBusy { message, .. } if message == STILL_BUSY_TO_STOP)

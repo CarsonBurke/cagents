@@ -11,7 +11,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -100,9 +100,9 @@ pub use project_list::{
     attention_mark, checkouts_toggle_focus_id, clamp_expanded_width, commit_message_focus_id_for,
     effective_width, files_block_id, files_block_id_for, files_filter_focus_id,
     files_filter_focus_id_for, files_scroll_id, files_scroll_id_for, focused_row,
-    in_progress_focus_id, in_progress_holds_focus, opaque_row_fill, publish_branch_focus_id,
-    publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id, push_focus_id,
-    resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
+    in_progress_focus_id, in_progress_holds_focus, opaque_row_fill, pane_attention_indicator,
+    publish_branch_focus_id, publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id,
+    push_focus_id, resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
     selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
 use project_list::{
@@ -264,7 +264,9 @@ impl SidebarMode {
 /// Coarse filters which can be combined with the free-text query. A view
 /// saved by a build that had a pull request filter restores as `All`; its
 /// list now lives in the Worktrees pane (see `known_or_default`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum SidebarFilter {
     #[default]
     All,
@@ -1598,8 +1600,12 @@ impl SidebarProject {
         {
             return checkout;
         }
+        // Saved rows have no Git order, so one at the key itself, as of a
+        // folder that became a repository, is looked for first.
         self.worktrees
-            .first()
+            .iter()
+            .find(|worktree| worktree.path == checkout)
+            .or_else(|| self.worktrees.first())
             .map_or(checkout, |worktree| worktree.path.as_path())
     }
 
@@ -1629,15 +1635,24 @@ impl SidebarProject {
         })
     }
 
-    /// Whether an open pull request merges into `branch`, going by the last
-    /// list read while GitHub gives no newer one.
-    pub fn pull_requests_target(&self, branch: &str) -> bool {
-        self.display_pull_requests().iter().any(|pull_request| {
-            pull_request.base_ref == branch
-                && matches!(
-                    pull_request.state,
-                    Some(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
-                )
+    /// Whether pull requests merge into `branch`: one is open or draft, or
+    /// one merged lately, as with a branch that releases are gathered on. It
+    /// goes by the last list read while GitHub gives no newer one, and nothing
+    /// is known until a list names some pull request.
+    pub fn pull_requests_target(&self, branch: &str) -> Option<bool> {
+        let listed = self.display_pull_requests();
+        (!listed.is_empty()).then(|| {
+            listed.iter().any(|pull_request| {
+                pull_request.base_ref == branch
+                    && matches!(
+                        pull_request.state,
+                        Some(
+                            WorktreePullRequestState::Open
+                                | WorktreePullRequestState::Draft
+                                | WorktreePullRequestState::Merged
+                        )
+                    )
+            })
         })
     }
 
@@ -2583,7 +2598,8 @@ pub struct SidebarPullRequest {
     /// Whose credentials read it, when known.
     pub reader: Option<u64>,
     /// When this row's own GitHub read occurred (Unix ms), which vouches for
-    /// the checks and review details this row carries.
+    /// the checks and review details this row carries. Its checks can come
+    /// from an earlier read than the rest, which this is then.
     pub read_at: Option<u64>,
     /// When any credential-scoped read last confirmed this pull request's
     /// lifecycle state (Unix ms), which may be newer than `read_at`.
@@ -2665,11 +2681,11 @@ impl SidebarPullRequest {
 impl SidebarPullRequest {
     /// Read with the credentials and timestamp of `read`.
     pub fn read_by(self, read: Option<crate::work::Read>) -> Self {
-        let read_at = read.map(|read| read.at_unix_ms);
+        let confirmed_at = read.map(|read| read.at_unix_ms);
         Self {
             reader: read.map(|read| read.reader),
-            read_at,
-            confirmed_at: read_at,
+            read_at: confirmed_at.map(|at| self.read_at.map_or(at, |checks| checks.min(at))),
+            confirmed_at,
             ..self
         }
     }
@@ -2736,6 +2752,7 @@ impl SidebarPullRequest {
             .parse::<jiff::Timestamp>()
             .ok()
             .and_then(|at| u64::try_from(at.as_millisecond()).ok());
+        row.read_at = pull_request.checks_read_at;
         row.review = pull_request.work_review();
         row.merges_cleanly = pull_request.merges_cleanly();
         row.size = pull_request.work_diff().map(|diff| PullRequestSize {
@@ -3400,7 +3417,7 @@ pub use source_control_model::{
     ReviewPosition, ReviewScope, SourceControlModel, TreeGitStatus,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum SidebarSelection {
     Project(ProjectId),
     Worktree {
@@ -3420,7 +3437,9 @@ struct PanelSelection {
     basis: Option<DiffBasis>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum FileListMode {
     #[default]
     Tree,
@@ -3428,7 +3447,7 @@ pub enum FileListMode {
 }
 
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub enum ChangeTreeScope {
     Branch,
@@ -4257,6 +4276,34 @@ impl HeldDecisionBar {
     }
 }
 
+/// What the user opened, folded and picked in the panel for one worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct WorktreeView {
+    /// Sections toggled away from their default. Storing the toggles rather
+    /// than the open set keeps `default()` meaningful: `Changes` starts open
+    /// and the rest start closed.
+    toggled_sections: BTreeSet<PanelSection>,
+    files_query: String,
+    files_filter_open: bool,
+    files_page: usize,
+    /// File-tree folders the user opened. Everything else renders collapsed,
+    /// so a fresh worktree shows its top level and loading a whole project
+    /// tree stays cheap.
+    expanded_directories: BTreeSet<RepoPath>,
+    /// Which view of the Git panel is showing.
+    changes_tab: ChangesTab,
+    /// Whether `changes_tab` is settled: chosen by the user, or picked once
+    /// from the first read. Until then the first read picks it; see
+    /// [`SidebarState::settle_changes_tab`].
+    changes_tab_settled: bool,
+    /// Whether the user chose `changes_tab`, which is the only pick kept.
+    changes_tab_chosen: bool,
+    /// Change review starts open; only folders the user folded are stored.
+    collapsed_change_directories: BTreeMap<ChangeTreeScope, BTreeSet<RepoPath>>,
+    change_pages: BTreeMap<ChangeTreeScope, usize>,
+    panel_selection: Option<PanelSelection>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SidebarState {
     nav: SharedRevisioned<NavigationListState>,
@@ -4274,6 +4321,8 @@ pub struct SidebarState {
     failures: BTreeMap<CardId, Failure>,
     /// Cards whose agent asked for scheduled work the user has not decided.
     approval_requests: BTreeSet<CardId>,
+    /// Browser panes out of view whose page waits for an answer.
+    page_dialogs: BTreeSet<CardId>,
     /// Cards whose agent goes on by itself once its account has usage again.
     /// The background service keeps the wait, so it outlasts the process that
     /// met the limit.
@@ -4302,33 +4351,22 @@ pub struct SidebarState {
     /// focused pane's conversation, when the last projection gave it one.
     followed_card: Option<CardId>,
     active_worktree: Option<ActiveWorktreeKey>,
+    /// How the panel shows `active_worktree`.
+    worktree_view: WorktreeView,
+    /// How the worktrees shown before it were left, latest last, so going
+    /// back to one finds it the same.
+    parked_views: VecDeque<(PathBuf, WorktreeView)>,
     /// A worktree the panel shows in place of the one focus names, such as
     /// the one chosen in the context inspector.
     panel_pin: Option<PathBuf>,
-    /// Sections toggled away from their default. Storing the toggles rather
-    /// than the open set keeps `default()` meaningful: `Changes` starts open
-    /// and the rest start closed.
-    toggled_sections: BTreeSet<PanelSection>,
     /// Compact mode only: whether the source-control popover is showing.
     panel_open: bool,
-    files_query: String,
-    files_filter_open: bool,
     /// Whether a failed Git command's whole output is spelled out beneath it.
     git_output_shown: bool,
     /// The tree/flat arrangement the user chose for changed files; read
     /// through [`Self::change_list_mode`], which is flat until they choose.
     change_list_mode: FileListMode,
     change_list_mode_chosen: bool,
-    /// Which view of the Git panel is showing. Local to the surface, like
-    /// every other draft here, so a worktree switch resets it.
-    changes_tab: ChangesTab,
-    /// Whether `changes_tab` is settled for the bound worktree: chosen by
-    /// the user, or picked once from its first read. Until then the first
-    /// read picks it; see [`Self::settle_changes_tab`].
-    changes_tab_settled: bool,
-    /// Whether the user chose `changes_tab`, which is the only pick a saved
-    /// view keeps.
-    changes_tab_chosen: bool,
     attention_projection: Option<AttentionProjection>,
     #[cfg(any(test, feature = "test-support"))]
     attention_projection_rebuilds: usize,
@@ -4356,14 +4394,6 @@ pub struct SidebarState {
     /// Worktrees currently displayed in secondary open inspectors so git
     /// confirmations (conflict markers, abort) are accepted for them too.
     secondary_worktrees: HashSet<ActiveWorktreeKey>,
-    /// File-tree folders the user opened. Everything else renders collapsed,
-    /// so a fresh worktree shows its top level and loading a whole project
-    /// tree stays cheap.
-    expanded_directories: BTreeSet<RepoPath>,
-    /// Change review starts open; only folders the user folded are stored.
-    collapsed_change_directories: BTreeMap<ChangeTreeScope, BTreeSet<RepoPath>>,
-    change_pages: BTreeMap<ChangeTreeScope, usize>,
-    files_page: usize,
     publish: Option<PublishDraft>,
     /// The worktree whose panel asks how to pull.
     pull_choice: Option<ActiveWorktreeKey>,
@@ -4375,7 +4405,6 @@ pub struct SidebarState {
     /// without an entry offers no stashing: its device may not know how.
     stashes: HashMap<ActiveWorktreeKey, Vec<Stash>>,
     git_confirmation: Option<GitConfirmation>,
-    panel_selection: Option<PanelSelection>,
     /// The changed files picked for one command on them all; read through
     /// [`Self::picked_changes`].
     change_selection: Option<ChangeSelection>,

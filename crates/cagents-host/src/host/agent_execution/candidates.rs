@@ -4,7 +4,7 @@ use super::{SharedHost, caller, registry};
 use crate::host::candidates::{Reviewer, SentFeedback};
 use crate::host::chat::Availability;
 use crate::host::model::Registry;
-use crate::host::unfinished::Who;
+use crate::host::unfinished::{Stops, Who};
 use crate::{
     account::AccountId,
     agent::{ActivityState, Provider},
@@ -296,6 +296,10 @@ pub(in crate::host) fn deliver_author(
     feedback_id: Uuid,
     text: &FeedbackText,
 ) -> Result<FeedbackDelivery, String> {
+    let message_id = MessageId::from_uuid(feedback_id);
+    if let Some(delivery) = previous_author_feedback(host, author, by, message_id, text)? {
+        return Ok(delivery);
+    }
     let outgoing = Outgoing {
         to: To::Session(author.session.to_string()),
         body: text.text.clone(),
@@ -315,7 +319,7 @@ pub(in crate::host) fn deliver_author(
         device: None,
     });
     let message = Message {
-        id: MessageId::from_uuid(feedback_id),
+        id: message_id,
         from,
         to: Party {
             lineage: Some(author.lineage),
@@ -331,9 +335,6 @@ pub(in crate::host) fn deliver_author(
     };
     {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(delivery) = previous_author_feedback(&store, author, by, message.id, text)? {
-            return Ok(delivery);
-        }
         let lineage = store
             .session_lineage(author.session)?
             .unwrap_or(Lineage(author.session));
@@ -383,12 +384,37 @@ pub(in crate::host) fn deliver_author(
 /// An idempotent handoff may already have posted its message before the
 /// daemon saved the candidate's receipt.
 pub(in crate::host) fn previous_author_feedback(
-    store: &Registry,
+    host: &SharedHost,
     author: &Author,
     by: Option<Reviewer>,
     id: MessageId,
     text: &FeedbackText,
 ) -> Result<Option<FeedbackDelivery>, String> {
+    let registry = registry(host)?;
+    let found = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        previous_author_feedback_in(&store, author, by, id, text)?
+    };
+    let Some((delivery, heal_halt)) = found else {
+        return Ok(None);
+    };
+    // A crash between posting a pending message and clearing its halt leaves
+    // the pre-restart halt standing. Heal only pre-restart halts after
+    // releasing the registry lock.
+    if let Some((session, who)) = heal_halt {
+        crate::host::unfinished::wrote(host, session, who, Stops::default());
+        super::mailbox::wake(host);
+    }
+    Ok(Some(delivery))
+}
+
+fn previous_author_feedback_in(
+    store: &Registry,
+    author: &Author,
+    by: Option<Reviewer>,
+    id: MessageId,
+    text: &FeedbackText,
+) -> Result<Option<(FeedbackDelivery, Option<(TerminalId, Who)>)>, String> {
     let Some(posted) = store.message(id)? else {
         return Ok(None);
     };
@@ -397,11 +423,15 @@ pub(in crate::host) fn previous_author_feedback(
         || posted.to.lineage != Some(author.lineage)
         || !text.is(&posted.body)
     {
-        return Ok(Some(FeedbackDelivery::Failed(
-            "This feedback ID already belongs to another message".into(),
-        )));
+        let reason = "This feedback ID already belongs to another message".into();
+        return Ok(Some((FeedbackDelivery::Failed(reason), None)));
     }
-    Ok(Some(FeedbackDelivery::Sent { message: id }))
+    let heal_halt = if posted.state == crate::agent_execution::mailbox::State::Pending {
+        super::mailbox::writes(store, &starter(by), &posted.from, author.lineage)?
+    } else {
+        None
+    };
+    Ok(Some((FeedbackDelivery::Sent { message: id }, heal_halt)))
 }
 
 fn feedback_key(candidate: CandidateId, feedback_id: Uuid) -> String {
@@ -443,6 +473,8 @@ pub(in crate::host) fn previous_new_feedback(
     let registry = registry(host)?;
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
     let origin = starter(by);
+    let project = store.project_of_repository(&candidate.project)?;
+    let project = project.as_ref().unwrap_or(&candidate.project);
     let Some(request) =
         store.submitted_request(&origin, &feedback_key(candidate.id, feedback_id))?
     else {
@@ -451,7 +483,7 @@ pub(in crate::host) fn previous_new_feedback(
     if !text.is(&request.prompt)
         || !matches!(&request.destination, Destination::New(spec)
             if spec.target.directory == candidate.worktree
-                && spec.target.repository == candidate.project
+                && spec.target.repository == *project
                 && spec.target.channel().is_some()
                 && provider.is_none_or(|provider| spec.provider == provider)
                 && account.is_none_or(|account| spec.account.as_ref() == Some(account)))
@@ -474,11 +506,15 @@ pub(in crate::host) fn deliver_new(
     provider: Option<Provider>,
     account: Option<AccountId>,
 ) -> Result<FeedbackDelivery, String> {
+    let project = registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .project_of_repository(&candidate.project)?;
     let spec = Spec {
         provider: choose_provider(host, candidate, provider, account.as_ref())?,
         account: account.clone(),
         target: Target {
-            repository: candidate.project.clone(),
+            repository: project.unwrap_or_else(|| candidate.project.clone()),
             directory: candidate.worktree.clone(),
             placement: Some(Placement::Channel(channel)),
         },

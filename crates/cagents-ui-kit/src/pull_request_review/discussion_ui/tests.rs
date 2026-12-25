@@ -1040,6 +1040,7 @@ fn a_write_under_way_is_named_for_what_it_is() {
         (
             Mutation::Edit {
                 comment: "comment".into(),
+                original: Some("Why?".into()),
                 body: "Why not?".into(),
             },
             "Your edited comment is still being saved.",
@@ -1732,6 +1733,29 @@ fn pending_comment() -> PullRequestConversation {
     }
 }
 
+/// The same comment once it is published.
+fn published_comment() -> PullRequestConversation {
+    let mut conversation = pending_comment();
+    let comment = &mut conversation.threads[0].comments[0];
+    comment.viewer_can_update = true;
+    comment.comment_state = Some(crate::github::RemoteValue("SUBMITTED".into()));
+    conversation
+}
+
+/// Has that comment open with `text` added to it, and the GitHub it is on.
+fn editing(text: &str) -> (State, Arc<ScriptedApi>) {
+    let mut state = ready();
+    let api = Arc::new(ScriptedApi::new());
+    *api.context.lock().unwrap() = state.context.clone();
+    *api.conversation.lock().unwrap() = published_comment();
+    state.api = api.clone();
+    state.git = Arc::new(RemoteOnly);
+    read_discussion(&mut state, published_comment());
+    drop(state.update_discussion(Action::Edit("comment".into())));
+    write_draft(&mut state, text);
+    (state, api)
+}
+
 fn read_discussion(state: &mut State, conversation: PullRequestConversation) {
     drop(state.update_discussion(Action::Loaded {
         generation: state.generation,
@@ -2219,6 +2243,13 @@ fn a_draft_whose_comment_is_not_returned_says_why() {
     assert_eq!(lost(&state), Some(Lost::Unread));
 }
 
+/// Whether a press asks to send the open comment. A press on the box also has
+/// the editor clear its selection.
+fn asks_to_send(pressed: &super::super::Action) -> bool {
+    matches!(pressed, super::super::Action::Discussion(Action::Fenced { action, .. })
+        if matches!(**action, Action::Save | Action::SaveNow))
+}
+
 /// A box says why it can't be sent before it is tried, on every kind of
 /// draft. What GitHub didn't return can still be answered, but not edited.
 #[test]
@@ -2233,10 +2264,7 @@ fn a_draft_that_cannot_be_sent_is_not_offered_to_be() {
         .into_iter()
         .flatten()
         .flatten()
-        .any(|action| {
-            matches!(action, super::super::Action::Discussion(Action::Fenced { action, .. })
-                if matches!(*action, Action::Save | Action::SaveNow))
-        })
+        .any(|action| asks_to_send(&action))
     };
     let cut = || PullRequestConversation {
         threads_truncated: true,
@@ -2851,6 +2879,157 @@ fn a_draft_comments_disabled_actions_say_why() {
         described(&state, "Delete draft comment").as_deref(),
         Some("Your review change is still being sent. Try again once it's done.")
     );
+
+    let mut published = published_comment();
+    published.threads[0].comments[0].viewer_can_update = false;
+    read_discussion(&mut state, published);
+    assert_eq!(
+        described(&state, "Edit comment").as_deref(),
+        Some("GitHub doesn't allow you to edit this comment")
+    );
+}
+
+#[test]
+fn a_published_comment_is_edited_in_the_same_box() {
+    use crate::pull_request_review::tests::{element_texts, press_named};
+    let mut state = ready();
+    read_discussion(&mut state, published_comment());
+    let presses = |state: &State, name: &str| {
+        press_named(|| state.annotation("file.rs", None, Some(7), false), name)
+    };
+    assert!(presses(&state, "Delete draft comment").is_none());
+    let pressed = presses(&state, "Edit comment").unwrap().pop().unwrap();
+    drop(state.update_inner(pressed));
+    assert_eq!(
+        draft(&state),
+        Some((Destination::Edit("comment".into()), "Rename this".into()))
+    );
+    let texts = element_texts(state.annotation("file.rs", None, Some(7), false));
+    for (text, shown) in [
+        ("Edit comment", true),
+        ("Save comment", true),
+        ("Add to review", false),
+        ("Comment now", false),
+    ] {
+        assert_eq!(texts.iter().any(|shows| shows == text), shown, "{text}");
+    }
+
+    let saves = |state: &State| {
+        let pressed = presses(state, "Save comment").unwrap();
+        pressed.iter().any(asks_to_send)
+    };
+    assert!(!saves(&state), "nothing changed yet");
+    write_draft(&mut state, " too");
+    assert!(saves(&state));
+}
+
+/// A box opened and left as it was gives way to the next one.
+#[test]
+fn an_unchanged_edit_gives_way_to_another_comment() {
+    let (mut state, _) = editing("");
+    drop(state.update_discussion(Action::Begin(anchor())));
+    assert_eq!(
+        draft(&state),
+        Some((Destination::Line(anchor()), String::new()))
+    );
+    drop(state.update_discussion(Action::Edit("comment".into())));
+    write_draft(&mut state, " too");
+    drop(state.update_discussion(Action::Begin(anchor())));
+    assert!(matches!(draft(&state), Some((Destination::Edit(_), _))));
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("Save or cancel the open comment first.")
+    );
+}
+
+/// Runs a save of the open comment, and has what GitHub answered.
+async fn save_comment(state: &mut State) {
+    let task = state.update_discussion(Action::Save);
+    let answer = reanchor_receipt_tests::outputs(task).await.pop();
+    let Some(super::super::Action::Discussion(finished)) = answer else {
+        panic!("an answer: {answer:?}");
+    };
+    drop(state.update_discussion(finished));
+}
+
+/// Text written elsewhere is replaced only once the person was told of it and
+/// it is on screen.
+#[tokio::test]
+async fn a_refused_edit_keeps_its_text_and_takes_the_comment_as_it_is_now() {
+    let (mut state, api) = editing(" too");
+    let mut changed = published_comment();
+    changed.threads[0].resolved = true;
+    changed.threads[0].comments[0].body = "Rename both".into();
+    *api.conversation.lock().unwrap() = changed.clone();
+    // Read in the background, it may not have been noticed.
+    read_discussion(&mut state, changed.clone());
+
+    for _ in 0..2 {
+        save_comment(&mut state).await;
+        assert_eq!(state.notice.as_deref(), Some(discussion::CHANGED_ELSEWHERE));
+        assert_eq!(draft(&state).unwrap().1, "Rename this too");
+        assert!(api.updates.lock().unwrap().is_empty());
+    }
+
+    state.discussion.drafts_saved = true;
+    read_discussion(&mut state, changed);
+    assert!(state.drafts_need_save(), "with the comment it now changes");
+    assert!(state.discussion.expanded.contains("thread"));
+    save_comment(&mut state).await;
+    assert_eq!(
+        *api.updates.lock().unwrap(),
+        [("comment".to_owned(), "Rename this too".to_owned())]
+    );
+    assert_eq!(draft(&state), None);
+    assert_eq!(state.notice.as_deref(), Some("Comment updated."));
+}
+
+#[test]
+fn an_unanswered_edit_settles_when_github_shows_it() {
+    for (body, arrived) in [("Rename this too\r\n", true), ("Rename this", false)] {
+        let (mut state, _) = editing(" too");
+        drop(state.update_discussion(Action::Save));
+        drop(state.update_discussion(Action::Finished {
+            generation: state.generation,
+            outcome: Outcome::Unknown("The connection was lost.".into()),
+        }));
+        let asks = |state: &State| {
+            (state.discussion_notice(false))
+                .map(crate::pull_request_review::tests::element_texts)
+                .is_some_and(|texts| {
+                    (texts.iter()).any(|text| text.starts_with("Your edit may have been saved."))
+                })
+        };
+        assert!(asks(&state));
+
+        state.discussion.drafts_saved = true;
+        drop(state.take_effects());
+        let mut read = published_comment();
+        read.threads[0].comments[0].body = body.into();
+        read_discussion(&mut state, read);
+        // The box went from under the keyboard, which goes back to Edit.
+        let back = Effect::CatchKeyboard(Some(state.edit_id("comment")));
+        assert_eq!(state.take_effects().contains(&back), arrived, "{body}");
+        assert_eq!(asks(&state), !arrived, "{body}");
+        assert_eq!(draft(&state).is_none(), arrived, "{body}");
+        assert_eq!(state.drafts_need_save(), arrived, "{body}");
+    }
+}
+
+#[test]
+fn an_edit_left_halfway_comes_back_with_what_it_started_from() {
+    let (state, _) = editing(" too");
+    let saved = serde_json::to_value(state.local_drafts()).unwrap();
+    let mut older = saved.clone();
+    let composer = older["composer"].as_object_mut().unwrap();
+    composer.remove("original").unwrap();
+    for (saved, original) in [(saved, Some("Rename this")), (older, None)] {
+        let mut restored = ready();
+        restored.restore_drafts(serde_json::from_value(saved).unwrap(), None);
+        assert_eq!(draft(&restored).unwrap().1, "Rename this too");
+        let composer = restored.discussion.composer.as_ref().unwrap();
+        assert_eq!(composer.original.as_deref(), original);
+    }
 }
 
 #[test]
@@ -3222,6 +3401,7 @@ fn a_file_comment_opens_above_the_diff_of_the_selected_file_only() {
     assert!(!state.has_annotation("file.rs", Some(1), Some(1), false));
 
     // One draft at a time: a line comment cannot replace it.
+    write_draft(&mut state, "Rename this");
     drop(state.update_discussion(Action::Begin(anchor())));
     assert!(matches!(
         state.discussion.composer.as_ref().unwrap().destination,
@@ -3530,6 +3710,55 @@ fn press_in_box(state: &State, name: &str) -> Option<Action> {
         .collect();
     assert!(asked.len() < 2, "one action: {asked:?}");
     asked.first().map(|action| (*action).clone())
+}
+
+/// What pressing "Ask about this" on the discussion of line 7 asks for.
+fn press_ask(state: &State) -> Option<Action> {
+    let pressed = crate::pull_request_review::tests::press_named(
+        || state.annotation("file.rs", None, Some(7), false),
+        "Ask about this",
+    )?;
+    let [super::super::Action::Discussion(asked)] = &pressed[..] else {
+        panic!("one action: {pressed:?}");
+    };
+    Some(asked.clone())
+}
+
+#[test]
+fn asking_about_a_discussion_hands_over_its_quote() {
+    let mut state = ready().with_agents();
+    read_discussion(&mut state, pending_comment());
+    write_comment(&mut state, "Something else");
+    drop(state.take_effects());
+    let asked = press_ask(&state).expect("it can be pressed");
+    drop(state.update_discussion(asked));
+    let effects = state.take_effects();
+    let [Effect::AskAbout(quote)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert!(quote.starts_with("About file.rs:7, in a discussion on pull request #1:\n"));
+    assert!(quote.contains("\n> Rename this\n"));
+    assert_eq!(state.answer_text().trim_end(), "Something else");
+}
+
+/// It writes nothing on GitHub, so nothing being sent there holds it.
+#[test]
+fn a_discussion_can_be_asked_about_while_github_is_busy() {
+    let mut state = ready().with_agents();
+    read_discussion(&mut state, pending_comment());
+    drop(state.take_effects());
+    state.discussion.busy = true;
+    assert!(!state.can_mutate_discussion());
+    let asked = press_ask(&state).expect("it can be pressed");
+    drop(state.update_discussion(asked));
+    assert!(matches!(&state.take_effects()[..], [Effect::AskAbout(_)]));
+}
+
+#[test]
+fn a_shell_without_agents_offers_none() {
+    let mut state = ready();
+    read_discussion(&mut state, pending_comment());
+    assert!(press_ask(&state).is_none());
 }
 
 /// What Ctrl+Enter in the box `id` of `element` asks for, unfenced.
@@ -4915,4 +5144,575 @@ fn applied_mutation_during_rate_limit_respects_limit_and_arms_catch_up() {
     assert!(state.review_is_refreshing());
     assert_eq!(state.load_generation, before + 1);
     assert!(!state.review_catch_up_owed);
+}
+
+#[tokio::test]
+async fn editing_a_parked_draft_while_loading_flushes_once_cache_arrives() {
+    use super::super::Action as ReviewAction;
+    use reanchor_receipt_tests::outputs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cache::Store> =
+        Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+    let mut state = ready();
+    state.cache = Some(store.clone());
+    let key = state.snapshot().unwrap().key;
+
+    drop(state.update_discussion(Action::ToggleReview));
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Initial comment");
+    write_summary(&mut state, "Initial summary");
+    for receipt in outputs(state.persist_cache()).await {
+        drop(state.update(receipt));
+    }
+    assert!(!state.drafts_need_save());
+    assert!(state.restart_blocker().is_none());
+
+    // Park PR #1's draft by switching to PR #2, then return to PR #1 while it loads.
+    drop(state.update(ReviewAction::Open(target(2))));
+    let open = state.update(ReviewAction::Open(target(1)));
+    let mut cached = outputs(open).await;
+    assert_eq!(cached.len(), 1);
+    let cached = cached.pop().unwrap();
+    assert!(matches!(
+        &cached,
+        ReviewAction::Cached {
+            result: Ok(Some(_)),
+            ..
+        }
+    ));
+    assert_eq!(state.load, LoadState::Loading);
+    assert!(state.range.is_none());
+    assert!(state.discussion.review_open);
+
+    // Edit both composer and summary through `State::update` while `range` is still `None`.
+    let append =
+        text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(" + edited".to_owned())));
+    assert!(
+        outputs(state.update(ReviewAction::Discussion(Action::Composer(append.clone()))))
+            .await
+            .is_empty()
+    );
+    assert!(
+        outputs(state.update(ReviewAction::Discussion(Action::Summary(append))))
+            .await
+            .is_empty()
+    );
+    assert!(state.drafts_dirty, "dirty flag must survive missing range");
+    assert!(state.drafts_need_save());
+    assert!(state.range.is_none());
+
+    // Adopting the older cached snapshot must keep the newer local edits and leave them dirty
+    // for the `persist_cache()` call at the end of `State::update`.
+    drop(state.update_inner(cached));
+    assert!(state.range.is_some());
+    assert_eq!(state.load, LoadState::Ready);
+    assert_eq!(
+        state
+            .discussion
+            .composer
+            .as_ref()
+            .unwrap()
+            .content
+            .text()
+            .trim_end(),
+        "Initial comment + edited"
+    );
+    assert_eq!(
+        state.discussion.summary.text().trim_end(),
+        "Initial summary + edited"
+    );
+    assert!(state.drafts_dirty);
+
+    let receipts = outputs(state.persist_cache()).await;
+    assert_eq!(receipts.len(), 1);
+    for receipt in receipts {
+        assert!(matches!(
+            &receipt,
+            ReviewAction::CacheSaved {
+                result: Ok(true),
+                ..
+            }
+        ));
+        drop(state.update(receipt));
+    }
+    assert!(!state.drafts_need_save());
+    assert!(!state.waits_for_draft());
+    assert!(state.restart_blocker().is_none());
+
+    let saved = store.load(&key).unwrap().unwrap().drafts.unwrap();
+    assert_eq!(
+        saved.composer.as_ref().unwrap().body.trim_end(),
+        "Initial comment + edited"
+    );
+    assert_eq!(saved.summary.trim_end(), "Initial summary + edited");
+}
+
+#[tokio::test]
+async fn cancelling_a_parked_draft_while_loading_is_not_clobbered_by_cache_and_persists_removal() {
+    use super::super::Action as ReviewAction;
+    use reanchor_receipt_tests::outputs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cache::Store> =
+        Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+    let mut state = ready();
+    state.cache = Some(store.clone());
+    let key = state.snapshot().unwrap().key;
+
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Discard while loading");
+    for receipt in outputs(state.persist_cache()).await {
+        drop(state.update(receipt));
+    }
+    assert!(!state.drafts_need_save());
+
+    drop(state.update(ReviewAction::Open(target(2))));
+    let open = state.update(ReviewAction::Open(target(1)));
+    let cached = outputs(open).await.pop().unwrap();
+    assert_eq!(state.load, LoadState::Loading);
+    assert!(state.range.is_none());
+    assert!(state.discussion.composer.is_some());
+
+    assert!(
+        outputs(state.update(ReviewAction::Discussion(Action::Cancel)))
+            .await
+            .is_empty()
+    );
+    assert!(state.discussion.composer.is_none());
+    assert!(
+        state.cache_dirty,
+        "cancel must remain dirty until persisted"
+    );
+    assert!(state.drafts_need_save());
+
+    drop(state.update_inner(cached));
+    assert!(state.range.is_some());
+    assert!(
+        state.discussion.composer.is_none(),
+        "cached snapshot must not resurrect a draft cancelled while loading"
+    );
+    assert!(state.cache_dirty);
+
+    let receipts = outputs(state.persist_cache()).await;
+    assert_eq!(receipts.len(), 1);
+    for receipt in receipts {
+        assert!(matches!(
+            &receipt,
+            ReviewAction::CacheSaved {
+                result: Ok(true),
+                ..
+            }
+        ));
+        drop(state.update(receipt));
+    }
+    assert!(!state.drafts_need_save());
+    assert!(!state.waits_for_draft());
+    assert!(state.restart_blocker().is_none());
+    assert!(store.load(&key).unwrap().unwrap().drafts.is_none());
+}
+
+#[tokio::test]
+async fn cancelling_a_parked_draft_while_loading_then_failed_load_does_not_wedge_restart_blocker() {
+    use super::super::Action as ReviewAction;
+    use reanchor_receipt_tests::outputs;
+
+    for moved_head in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let store: Arc<dyn cache::Store> =
+            Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+        let mut state = ready();
+        state.cache = Some(store);
+
+        drop(state.update_discussion(Action::Begin(anchor())));
+        write_draft(&mut state, "Cancel before offline failure");
+        for receipt in outputs(state.persist_cache()).await {
+            drop(state.update(receipt));
+        }
+        assert!(!state.drafts_need_save());
+
+        drop(state.update(ReviewAction::Open(target(2))));
+        let mut reopened = target(1);
+        if moved_head {
+            Arc::make_mut(&mut reopened.pull_request).head_ref_oid = "f".repeat(40);
+        }
+        let open = state.update(ReviewAction::Open(reopened));
+        let cached = if moved_head {
+            outputs(open).await.pop().unwrap()
+        } else {
+            drop(open);
+            ReviewAction::Cached {
+                generation: state.generation,
+                result: Ok(None),
+            }
+        };
+
+        assert!(
+            outputs(state.update(ReviewAction::Discussion(Action::Cancel)))
+                .await
+                .is_empty()
+        );
+        assert!(state.discussion.composer.is_none());
+        assert!(state.cache_dirty);
+        assert!(state.drafts_need_save());
+
+        drop(state.update_inner(cached));
+        assert!(state.range.is_none(), "{moved_head}");
+        assert!(state.discussion.composer.is_none(), "{moved_head}");
+        assert_eq!(state.load, LoadState::Loading);
+
+        // Attempting to leave while the load is still in flight records a SAVING refusal.
+        drop(state.update(ReviewAction::Close));
+        assert!(state.target.is_some());
+        assert_eq!(state.notice.as_deref(), Some(SAVING));
+
+        // Once the load fails with no snapshot available, nothing can be saved and there is no
+        // draft text left to lose, so navigation and quit must immediately unblock.
+        drop(state.update(ReviewAction::Loaded {
+            generation: state.generation,
+            load: state.load_generation,
+            result: Err("Offline".into()),
+        }));
+        assert!(matches!(state.load, LoadState::Failed(_)));
+        assert!(!state.waits_for_draft(), "{moved_head}");
+        assert_eq!(state.restart_blocker(), None, "{moved_head}");
+        assert_eq!(state.notice, None, "{moved_head}");
+
+        drop(state.update(ReviewAction::Close));
+        assert!(state.target.is_none(), "{moved_head}");
+    }
+}
+
+#[tokio::test]
+async fn editing_a_parked_draft_while_loading_then_failed_load_surfaces_retry_instead_of_saving() {
+    use super::super::Action as ReviewAction;
+    use reanchor_receipt_tests::outputs;
+
+    for moved_head in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let store: Arc<dyn cache::Store> =
+            Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+        let mut state = ready();
+        state.cache = Some(store.clone());
+        let key = state.snapshot().unwrap().key;
+
+        drop(state.update_discussion(Action::Begin(anchor())));
+        write_draft(&mut state, "Original");
+        for receipt in outputs(state.persist_cache()).await {
+            drop(state.update(receipt));
+        }
+        assert!(!state.drafts_need_save());
+
+        drop(state.update(ReviewAction::Open(target(2))));
+        let mut reopened = target(1);
+        if moved_head {
+            Arc::make_mut(&mut reopened.pull_request).head_ref_oid = "f".repeat(40);
+        }
+        let open = state.update(ReviewAction::Open(reopened));
+        let cached = if moved_head {
+            outputs(open).await.pop().unwrap()
+        } else {
+            drop(open);
+            ReviewAction::Cached {
+                generation: state.generation,
+                result: Ok(None),
+            }
+        };
+
+        let edit = text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(
+            " + offline edit".to_owned(),
+        )));
+        assert!(
+            outputs(state.update(ReviewAction::Discussion(Action::Composer(edit))))
+                .await
+                .is_empty()
+        );
+        assert!(state.drafts_dirty);
+        assert!(state.drafts_need_save());
+
+        drop(state.update_inner(cached));
+        assert!(state.range.is_none(), "{moved_head}");
+        assert_eq!(
+            state
+                .discussion
+                .composer
+                .as_ref()
+                .unwrap()
+                .content
+                .text()
+                .trim_end(),
+            "Original + offline edit"
+        );
+
+        drop(state.update(ReviewAction::Open(target(2))));
+        assert_eq!(state.refused(2), Some(SAVING));
+
+        drop(state.update(ReviewAction::Loaded {
+            generation: state.generation,
+            load: state.load_generation,
+            result: Err("Offline".into()),
+        }));
+        assert!(matches!(state.load, LoadState::Failed(_)));
+        assert_ne!(state.restart_blocker(), Some(SAVING), "{moved_head}");
+        assert_eq!(state.restart_blocker(), Some(UNSAVED), "{moved_head}");
+        assert!(state.unsaved_draft_reason().is_some(), "{moved_head}");
+        assert_eq!(state.refused(2), Some(UNSAVED), "{moved_head}");
+        assert!(
+            super::super::tests::element_texts(state.notice(false))
+                .iter()
+                .any(|text| text == "Retry saving draft"),
+            "{moved_head}"
+        );
+
+        // Retrying the draft save reloads the PR and flushes the edited draft once loaded.
+        drop(state.update_inner(ReviewAction::RetryCacheSave));
+        assert_eq!(state.load, LoadState::Loading, "{moved_head}");
+        let mut next = loaded(vec![entry("file.rs", ChangeKind::Modified)], vec![]);
+        if moved_head {
+            let head = Oid::parse("f".repeat(40)).unwrap();
+            next.context.head_oid = head.as_str().to_owned();
+            next.pull_request.head_ref_oid = head.as_str().to_owned();
+            next.range.head = head;
+        }
+        drop(state.update_inner(ReviewAction::Loaded {
+            generation: state.generation,
+            load: state.load_generation,
+            result: Ok(Arc::new(next)),
+        }));
+        let receipts = outputs(state.persist_cache()).await;
+        assert_eq!(receipts.len(), 1, "{moved_head}");
+        for receipt in receipts {
+            assert!(matches!(
+                &receipt,
+                ReviewAction::CacheSaved {
+                    result: Ok(true),
+                    ..
+                }
+            ));
+            drop(state.update(receipt));
+        }
+        assert!(!state.drafts_need_save(), "{moved_head}");
+        assert_eq!(state.restart_blocker(), None, "{moved_head}");
+        let saved = store.load(&key).unwrap().unwrap().drafts.unwrap();
+        assert_eq!(
+            saved.composer.as_ref().unwrap().body.trim_end(),
+            "Original + offline edit"
+        );
+    }
+
+    // Cancelling an edited draft after the load already failed immediately clears the blocker.
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cache::Store> =
+        Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+    let mut state = ready();
+    state.cache = Some(store);
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Original");
+    for receipt in outputs(state.persist_cache()).await {
+        drop(state.update(receipt));
+    }
+    drop(state.update(ReviewAction::Open(target(2))));
+    drop(state.update(ReviewAction::Open(target(1))));
+    let edit =
+        text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(" + abandon".to_owned())));
+    drop(state.update(ReviewAction::Discussion(Action::Composer(edit))));
+    drop(state.update_inner(ReviewAction::Cached {
+        generation: state.generation,
+        result: Ok(None),
+    }));
+    drop(state.update(ReviewAction::Loaded {
+        generation: state.generation,
+        load: state.load_generation,
+        result: Err("Offline".into()),
+    }));
+    assert_eq!(state.restart_blocker(), Some(UNSAVED));
+    drop(state.update(ReviewAction::Close));
+    assert!(state.target.is_some());
+    assert_eq!(state.notice.as_deref(), Some(UNSAVED));
+
+    drop(state.update(ReviewAction::Discussion(Action::Cancel)));
+    assert_eq!(state.notice, None);
+    assert_eq!(state.restart_blocker(), None);
+    assert!(!state.waits_for_draft());
+    drop(state.update(ReviewAction::Close));
+    assert!(state.target.is_none());
+}
+
+#[tokio::test]
+async fn noop_and_cleared_fresh_actions_while_loading_do_not_hide_saved_cached_draft() {
+    use super::super::Action as ReviewAction;
+    use reanchor_receipt_tests::outputs;
+
+    for moved_head in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let store: Arc<dyn cache::Store> =
+            Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+        let mut writer = ready();
+        writer.cache = Some(store.clone());
+        let key = writer.snapshot().unwrap().key;
+        drop(writer.update_discussion(Action::Begin(anchor())));
+        write_draft(&mut writer, "Saved on disk");
+        for receipt in outputs(writer.persist_cache()).await {
+            drop(writer.update(receipt));
+        }
+        assert!(!writer.drafts_need_save());
+        drop(writer);
+
+        // Fresh state with no parked draft opens PR #1 while the cached snapshot loads.
+        let mut state = State::new(
+            Arc::new(ScriptedApi::new()),
+            RepositoryService::system("git"),
+        )
+        .with_cache(Some(store.clone()));
+        let mut reopened = target(1);
+        if moved_head {
+            Arc::make_mut(&mut reopened.pull_request).head_ref_oid = "f".repeat(40);
+        }
+        let open = state.update(ReviewAction::Open(reopened));
+        let cached = outputs(open).await.pop().unwrap();
+        assert_eq!(state.load, LoadState::Loading);
+        assert!(state.range.is_none());
+        assert!(state.discussion.composer.is_none());
+
+        // No-op or blocked discussion actions while loading must neither mark drafts dirty
+        // nor block leaving.
+        for action in [
+            Action::Cancel,
+            Action::Undo,
+            Action::Event(ReviewEvent::Approve),
+            Action::Begin(anchor()),
+            Action::Summary(text_editor::Action::Edit(text_editor::Edit::Backspace)),
+            Action::CommentBox(text_editor::Action::Edit(text_editor::Edit::Insert('x'))),
+            Action::HandedOver(None),
+            Action::Finished {
+                generation: state.generation.wrapping_sub(1),
+                outcome: Outcome::Applied,
+            },
+        ] {
+            assert!(
+                outputs(state.update(ReviewAction::Discussion(action)))
+                    .await
+                    .is_empty(),
+                "{moved_head}"
+            );
+        }
+        assert!(!state.drafts_need_save(), "{moved_head}");
+        assert!(!state.cache_dirty && !state.drafts_dirty, "{moved_head}");
+        assert!(!state.waits_for_draft(), "{moved_head}");
+        assert_eq!(state.restart_blocker(), None, "{moved_head}");
+
+        // Typing into an empty summary and deleting it before `Cached` arrives on a fresh
+        // (non-parked) open must still allow the saved cached draft to restore.
+        drop(state.update(ReviewAction::Discussion(Action::Summary(
+            text_editor::Action::Edit(text_editor::Edit::Insert('x')),
+        ))));
+        assert!(state.drafts_need_save(), "{moved_head}");
+        drop(state.update(ReviewAction::Discussion(Action::Summary(
+            text_editor::Action::SelectAll,
+        ))));
+        drop(state.update(ReviewAction::Discussion(Action::Summary(
+            text_editor::Action::Edit(text_editor::Edit::Delete),
+        ))));
+        assert!(!state.discussion.has_draft(), "{moved_head}");
+
+        drop(state.update_inner(cached));
+        assert_eq!(
+            state
+                .discussion
+                .composer
+                .as_ref()
+                .expect("saved cached draft must restore")
+                .content
+                .text()
+                .trim_end(),
+            "Saved on disk",
+            "{moved_head}"
+        );
+        assert!(!state.drafts_need_save(), "{moved_head}");
+        assert!(!state.drafts_dirty, "{moved_head}");
+        assert_eq!(state.restart_blocker(), None, "{moved_head}");
+
+        if moved_head {
+            drop(state.update(ReviewAction::Loaded {
+                generation: state.generation,
+                load: state.load_generation,
+                result: Err("Offline".into()),
+            }));
+            assert_eq!(state.restart_blocker(), None);
+            assert_eq!(state.unsaved_draft_reason(), None);
+        } else {
+            assert!(outputs(state.persist_cache()).await.is_empty());
+            let saved = store.load(&key).unwrap().unwrap().drafts.unwrap();
+            assert_eq!(saved.composer.unwrap().body.trim_end(), "Saved on disk");
+        }
+    }
+}
+
+#[tokio::test]
+async fn clearing_a_parked_summary_while_loading_is_not_clobbered_by_cache_and_persists_removal() {
+    use super::super::Action as ReviewAction;
+    use reanchor_receipt_tests::outputs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cache::Store> =
+        Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+    let mut state = ready();
+    state.cache = Some(store.clone());
+    let key = state.snapshot().unwrap().key;
+
+    drop(state.update_discussion(Action::ToggleReview));
+    write_summary(&mut state, "Initial summary");
+    for receipt in outputs(state.persist_cache()).await {
+        drop(state.update(receipt));
+    }
+    assert!(!state.drafts_need_save());
+
+    drop(state.update(ReviewAction::Open(target(2))));
+    let open = state.update(ReviewAction::Open(target(1)));
+    let cached = outputs(open).await.pop().unwrap();
+    assert_eq!(state.load, LoadState::Loading);
+    assert!(state.range.is_none());
+    assert_eq!(
+        state.discussion.summary.text().trim_end(),
+        "Initial summary"
+    );
+
+    drop(state.update(ReviewAction::Discussion(Action::Summary(
+        text_editor::Action::SelectAll,
+    ))));
+    assert!(
+        outputs(state.update(ReviewAction::Discussion(Action::Summary(
+            text_editor::Action::Edit(text_editor::Edit::Delete),
+        ))))
+        .await
+        .is_empty()
+    );
+    assert!(!state.discussion.has_draft());
+    assert!(state.drafts_dirty);
+    assert!(state.drafts_need_save());
+
+    drop(state.update_inner(cached));
+    assert!(state.range.is_some());
+    assert!(
+        state.discussion.summary.text().is_empty(),
+        "cached snapshot must not resurrect a parked summary cleared while loading"
+    );
+    assert!(state.drafts_dirty);
+
+    let receipts = outputs(state.persist_cache()).await;
+    assert_eq!(receipts.len(), 1);
+    for receipt in receipts {
+        assert!(matches!(
+            &receipt,
+            ReviewAction::CacheSaved {
+                result: Ok(true),
+                ..
+            }
+        ));
+        drop(state.update(receipt));
+    }
+    assert!(!state.drafts_need_save());
+    assert!(!state.waits_for_draft());
+    assert!(state.restart_blocker().is_none());
+    assert!(store.load(&key).unwrap().unwrap().drafts.is_none());
 }

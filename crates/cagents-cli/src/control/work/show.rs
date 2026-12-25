@@ -7,21 +7,21 @@ use super::super::{
     format, human_output, older_service, protocol_error, sessions,
 };
 use super::{
-    Daemon,
+    Daemon, format_project,
     holders::{doing, holder_json, met_cache},
-    item_argument, pull_request_standing,
+    item_argument, pull_request_conflicts, pull_request_standing,
 };
 use cagents::{
     agent::Provider,
     work::{
-        Scope,
+        Board, PullRequestState, Request, Response, Scope,
         holders::{Contributor, Standing},
         show::{Asked, Occupant, Shown, Subject},
     },
 };
-use cagents_work_client::FRESH_BOARD_TIMEOUT;
+use cagents_work_client::{BOARD_TIMEOUT, FRESH_BOARD_TIMEOUT};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Said where nobody's work is known.
 const NOBODY: &str = "No chat or terminal on this computer is known to have worked on it.";
@@ -40,12 +40,9 @@ pub(super) fn show(
 ) -> Result<CommandOutput, AppError> {
     let program = format::program();
     let show_all = show_all_command(&program, subject, project.as_deref());
-    let shown = read(
-        &mut Daemon::connect(context, false)?,
-        Subject::parse(subject),
-        project,
-        context,
-    )?;
+    let mut daemon = Daemon::connect(context, false)?;
+    let shown = read(&mut daemon, Subject::parse(subject), project, context)?;
+    let mergeable = read_mergeable(&mut daemon, &shown);
     let now_ms = cagents::chat::now_ms().unwrap_or_default();
     Ok(format::listing_output(
         "work.show",
@@ -54,6 +51,7 @@ pub(super) fn show(
         |shown| {
             show_human(
                 &shown,
+                mergeable,
                 &program,
                 &show_all,
                 budget::line_width(),
@@ -61,20 +59,15 @@ pub(super) fn show(
                 now_ms,
             )
         },
-        |shown| show_json(&shown, now_ms),
+        |shown| show_json(&shown, mergeable, now_ms),
     ))
 }
 
 /// The command that lists every session that worked on `subject`.
-fn show_all_command(program: &str, subject: &str, project: Option<&std::path::Path>) -> String {
+fn show_all_command(program: &str, subject: &str, project: Option<&Path>) -> String {
     let mut command = format!("{program} work show");
     if let Some(project) = project {
-        let project = project.display().to_string();
-        let separator = if project.starts_with('-') { '=' } else { ' ' };
-        command.push_str(&format!(
-            " --project{separator}{}",
-            format::shell_word(&project)
-        ));
+        command.push_str(&format_project(&project.display().to_string()));
     }
     if subject.starts_with('-') {
         command.push_str(" --limit 0 -- ");
@@ -85,6 +78,44 @@ fn show_all_command(program: &str, subject: &str, project: Option<&std::path::Pa
         command.push_str(" --limit 0");
     }
     command
+}
+
+/// Whether the shown open pull request merges cleanly, read from the project's
+/// cached Work board without rescanning. Returns `None` for closed or merged
+/// pull requests, pull requests off the board, or if the board could not be
+/// read.
+fn read_mergeable(daemon: &mut Daemon, shown: &Shown) -> Option<bool> {
+    let place = shown.project.as_ref()?;
+    let pull = shown.pull_request.as_ref()?;
+    if pull.state != Some(PullRequestState::Open) {
+        return None;
+    }
+    let Response::Board(board) = daemon
+        .send(
+            Request::Board {
+                scope: Scope::Project(place.repository.clone()),
+                fresh: false,
+            },
+            BOARD_TIMEOUT,
+        )
+        .ok()?
+    else {
+        return None;
+    };
+    board_mergeable(&board, &place.repository, pull.number)
+}
+
+fn board_mergeable(board: &Board, project: &Path, number: u64) -> Option<bool> {
+    board.items.iter().find_map(|item| {
+        let pull = item.pull_request.as_ref()?;
+        if item.project.as_path() != project
+            || pull.number != number
+            || pull.state != PullRequestState::Open
+        {
+            return None;
+        }
+        pull.mergeable
+    })
 }
 
 /// What the daemon says of `subject`, in the project a command covers.
@@ -135,7 +166,7 @@ fn names_its_project(subject: &Subject) -> bool {
 /// holder is reported. `in_worktree` are agents there that aren't known to
 /// have worked on it. The asking session's own row says so in `relation`, as
 /// `cagents ls` does.
-fn show_json(shown: &Shown, now_ms: u64) -> Value {
+fn show_json(shown: &Shown, mergeable: Option<bool>, now_ms: u64) -> Value {
     let session = |contributor: &Contributor| {
         let mut row = holder_json(contributor, now_ms, Detail::Sparse);
         if shown.asker == Some(contributor.lineage) {
@@ -150,6 +181,11 @@ fn show_json(shown: &Shown, now_ms: u64) -> Value {
             .put("url", &pull.url)
             .put("state", pull.state)
             .put("draft", pull.draft)
+            .put(
+                "conflicts",
+                pull.state
+                    .and_then(|state| pull_request_conflicts(state, mergeable)),
+            )
             .put("checks", pull.checks)
             .put("review", pull.review)
             .into_value()
@@ -208,6 +244,7 @@ fn incomplete(shown: &Shown) -> bool {
 /// may be missing from that.
 fn show_human(
     shown: &Shown,
+    mergeable: Option<bool>,
     program: &str,
     show_all: &str,
     width: usize,
@@ -318,7 +355,7 @@ fn show_human(
         .into_iter()
         .flatten()
         .collect();
-    let mut human = format!("{}\n\n{sessions}", heading(shown).join("\n"));
+    let mut human = format!("{}\n\n{sessions}", heading(shown, mergeable).join("\n"));
     if !notes.is_empty() {
         human.push_str("\n\n");
         human.push_str(&notes.join("\n"));
@@ -339,7 +376,7 @@ fn show_human(
 
 /// What it is, how it stands and where it is: the pull request, or else the
 /// branch or the worktree of a card that has none.
-fn heading(shown: &Shown) -> Vec<String> {
+fn heading(shown: &Shown, mergeable: Option<bool>) -> Vec<String> {
     let branch = shown.branch.as_deref().map(format::plain);
     let worktree = shown
         .worktree
@@ -371,7 +408,7 @@ fn heading(shown: &Shown) -> Vec<String> {
     };
     let standing = pull
         .state
-        .map(|state| pull_request_standing(state, pull.draft, pull.checks, pull.review));
+        .map(|state| pull_request_standing(state, pull.draft, mergeable, pull.checks, pull.review));
     let place = match (branch, worktree) {
         (Some(branch), Some(worktree)) => Some(format!("{branch} in {worktree}")),
         (branch, worktree) => branch.or(worktree),

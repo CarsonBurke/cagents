@@ -2298,7 +2298,19 @@ fn read_retired_owners(path: &Path) -> Result<Vec<RetirementEvidence>, String> {
         let actor: String = row.get(0).map_err(|error| error.to_string())?;
         let ownership: String = row.get(1).map_err(|error| error.to_string())?;
         let ownership: crate::host::model::NativeActorOwnership =
-            serde_json::from_str(&ownership).map_err(|error| error.to_string())?;
+            match serde_json::from_str(&ownership) {
+                Ok(ownership) => ownership,
+                Err(error) => {
+                    let (_, owner) = crate::host::model::unknown_providers_owner(&ownership)
+                        .ok_or_else(|| error.to_string())?;
+                    retired.push(RetirementEvidence {
+                        owner,
+                        installed: false,
+                        confirmed_session: None,
+                    });
+                    continue;
+                }
+            };
         let receipt = row
             .get_ref(2)
             .ok()
@@ -2344,10 +2356,14 @@ fn read_census(path: &Path) -> Result<Census, String> {
         if index >= MAX_CENSUS_ROWS {
             return Err("The retained actor census exceeds its inspection bound".into());
         }
-        let ownership: crate::host::model::NativeActorOwnership =
-            serde_json::from_str(&row.map_err(|error| error.to_string())?)
-                .map_err(|error| error.to_string())?;
-        census.push((ownership.source().id, ownership.owner().clone()));
+        let encoded = row.map_err(|error| error.to_string())?;
+        census.push(
+            match serde_json::from_str::<crate::host::model::NativeActorOwnership>(&encoded) {
+                Ok(ownership) => (ownership.source().id, ownership.owner().clone()),
+                Err(error) => crate::host::model::unknown_providers_owner(&encoded)
+                    .ok_or_else(|| error.to_string())?,
+            },
+        );
     }
     Ok(census)
 }

@@ -277,6 +277,38 @@ fn opening_a_paused_automation_acknowledges_its_pauses() {
     no_ack(&app, notice(1).id);
 }
 
+/// The pane goes on showing an automation in the window's next process, once
+/// it is in view. Nobody need be at the window then, so its pauses stay
+/// unseen.
+#[test]
+fn an_automation_shown_again_by_the_next_process_keeps_its_pauses_unseen() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.workspace.resize_viewport(1_500.0);
+    app.account_ui.registry_ready = true;
+    app.sidebar_model.data_state = sidebar::SidebarDataState::Ready;
+    drop(app.update_notifications(Action::HostBound(proof("automation-again").into())));
+    drop(app.open_utility_card(CardKind::Automations));
+    drop(app.update_automation_ui(crate::automation_ui::Action::Select(automation(0))));
+    show_automation(&mut app, automation(0));
+    let kept = app.kept_automations().unwrap();
+
+    app.automation_ui = Default::default();
+    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    drop(app.update_notifications(Action::Snapshot(Snapshot {
+        notices: vec![notice(0)],
+        diagnostic: None,
+    })));
+    app.reopen_automations(kept);
+    assert!(app.return_to_automations().is_none(), "it is out of view");
+    assert!(app.automation_ui.is_returning());
+
+    app.workspace.resize_viewport(1_500.0);
+    assert!(app.return_to_automations().is_some());
+    show_automation(&mut app, automation(0));
+    no_ack(&app, notice(0).id);
+    assert_eq!(app.sidebar_state.automation_attention(), 1);
+}
+
 #[test]
 fn merged_worktree_daemon_notice_mirrors_acknowledges_retires_and_activates() {
     use crate::notifications::{MergedWorktree, MergedWorktreeReason};

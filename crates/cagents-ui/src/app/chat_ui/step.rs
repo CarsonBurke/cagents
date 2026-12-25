@@ -1282,6 +1282,8 @@ impl Runtime {
             (chat::STOPPED_BY_UPDATE_NOTICE, true) => "cagents stopped an earlier turn to update",
             (chat::CUT_OFF_NOTICE, false) => chat::CUT_OFF_NOTICE,
             (chat::CUT_OFF_NOTICE, true) => "An earlier turn was cut off",
+            // The reply just above it, whatever has started since.
+            (chat::CUT_SHORT_NOTICE, _) => chat::CUT_SHORT_NOTICE,
             (_, false) => chat::STOPPED_NOTICE,
             (_, true) => "You stopped an earlier turn",
         })
@@ -2387,10 +2389,22 @@ mod tests {
             .0
         };
 
-        let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[
+        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[
             builtin_read.clone(),
             shell_read.clone(),
         ]);
+        for item in [&builtin_read, &shell_read] {
+            let previous = runtime.cache.edit().remove(&item.id);
+            let opened = CachedItem::updated(
+                &item.content,
+                runtime.syntax_theme,
+                previous,
+                true,
+                false,
+                None,
+            );
+            runtime.cache.edit().insert(item.id.clone(), opened);
+        }
 
         let builtin_cached = &runtime.cache[&builtin_read.id];
         let builtin_drawn = drawn_call(&builtin_read.content, builtin_cached);

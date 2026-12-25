@@ -52,6 +52,8 @@ pub fn run_worker(job_id: &str) -> Result<(), UpdateError> {
         &mut survivors,
     );
     let outcome = finish_worker(&state, &mut job, result, &mut survivors);
+    #[cfg(target_os = "linux")]
+    takeover::forget(job_id);
     #[cfg(target_os = "macos")]
     if outcome.is_err() {
         drop(survivors);
@@ -125,7 +127,10 @@ pub(super) fn finish_worker(
     let unattached = || survivors.ready_unattached();
     #[cfg(not(target_os = "linux"))]
     let unattached = unattached_after_update;
-    job.in_flight = survivors.in_flight_outcomes(unattached);
+    let outcomes = survivors.in_flight_outcomes(unattached);
+    if !outcomes.is_empty() {
+        job.in_flight = outcomes;
+    }
     if let Err(error) = write_job(state, job) {
         if result.is_ok() {
             return Err(error);
@@ -150,12 +155,14 @@ pub(super) fn completion_message(
             pane_notes,
         }) => {
             let message = match handoff {
-                Handoff::NoDaemon => NO_DAEMON_INSTALLED,
-                Handoff::Served => "Update installed; saved windows reopened",
+                Handoff::NoDaemon => NO_DAEMON_INSTALLED.into(),
+                Handoff::Served => updated(job),
+                #[cfg(target_os = "linux")]
+                Handoff::Replaced => updated(job),
             };
             match pane_notes {
                 Some(notes) => format!("{message}\n\n{notes}"),
-                None => message.into(),
+                None => message,
             }
         }
         Err(_) if settled_failure => job.message.clone(),
@@ -616,6 +623,7 @@ pub(super) fn perform_update(
             verify_reopened_service(
                 &recovery,
                 state,
+                &installation.target(job),
                 job,
                 install_result.is_ok().then_some(survivors),
                 reopen_result.is_ok(),
@@ -741,6 +749,7 @@ pub(super) fn restore_previous_build(
 pub(super) fn verify_reopened_service(
     recovery: &recovery::Context,
     state: &Path,
+    target: &Path,
     job: &UpdateJob,
     successor: Option<&mut floor::Survivors>,
     windows_ready: bool,
@@ -755,20 +764,15 @@ pub(super) fn verify_reopened_service(
     let (receipt, recording_error) = if let Some(absence) = absence {
         (absence, None)
     } else {
-        let target = state
-            .parent()
-            .ok_or_else(|| invalid("Update state has no installation root"))?
-            .join("versions")
-            .join(&job.version);
         let recorded = if windows_ready {
-            census.verify_with_target_retiring(&target, state, &job.id)
+            census.verify_with_target_retiring(target, state, &job.id)
         } else {
-            census.verify_with_target(&target, state, &job.id)
+            census.verify_with_target(target, state, &job.id)
         };
         match recorded {
             Ok(receipt) => (receipt, None),
             #[cfg(target_os = "linux")]
-            Err(error) => (census.verify_with_target_transient(&target)?, Some(error)),
+            Err(error) => (census.verify_with_target_transient(target)?, Some(error)),
             #[cfg(not(target_os = "linux"))]
             Err(error) => return Err(error),
         }
@@ -1477,7 +1481,7 @@ pub(super) fn finish_handoff(
         return Ok(Handoff::Served);
     };
     let outcome_path = recovery::outcome_path(state, &job.id);
-    let target = installation.prefix.join("versions").join(&job.version);
+    let target = installation.target(job);
     // Persistence is subordinate to restoring service. Keep recording errors
     // separate so disk-full or an unwritable job directory cannot suppress the
     // one permitted start after shutdown has already been requested.
@@ -1960,11 +1964,7 @@ pub(super) fn run_installer(
         )
         .env(
             "CAGENTS_INSTALL_OWNER_CLI",
-            installation
-                .prefix
-                .join("versions")
-                .join(&installation.version)
-                .join("bin/cagents"),
+            installation.root.join("bin/cagents"),
         )
         .env_remove("CAGENTS_INSTALL_RESULT_FD")
         .env_remove("ENV")

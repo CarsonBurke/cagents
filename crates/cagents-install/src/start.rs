@@ -8,7 +8,7 @@ use std::{
     process::ExitStatus,
 };
 
-const NAME: &str = "start";
+pub(crate) const NAME: &str = "start";
 const TEXT: &str = include_str!("start.sh");
 /// What a program ends with to say that this version cannot run here.
 pub const CANNOT_RUN: u8 = 70;

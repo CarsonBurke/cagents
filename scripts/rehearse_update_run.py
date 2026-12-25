@@ -163,7 +163,7 @@ def staged_candidate(root, archive_dir, version, installer, *, record=False, tra
              'command':command,'tree':candidate_tree(candidate)}
     if record:
         # The product installer prints this exact executable and invocation.
-        expected=f'Staged cagents {version}; existing windows and the previous service state were preserved. Run cagents daemon upgrade to apply it when ready.'
+        expected=f'Staged cagents {version}; existing windows and the previous service state were preserved. Run cagents update {version} to switch to it.'
         if Path(transcript).read_text().splitlines().count(expected)!=1:
             raise RuntimeError('stage did not print the exact installed upgrade command')
         with tarfile.open(source,'r:gz') as archive:

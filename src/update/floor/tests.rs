@@ -1286,6 +1286,7 @@ listener.bind(sys.argv[2]);listener.listen()
     let guard = crate::instance::UiUpdateGuard::acquire().unwrap();
     let installation = Installation {
         prefix: root.join("install"),
+        root: root.join("install/versions/old"),
         version: "old".into(),
     };
     let marker = root.join("unexpected-daemon-start");
@@ -4349,7 +4350,7 @@ fn terminal_update_prompts_once_through_idle_wait_and_typed_stop() {
             };
             worker_job.confirmation = None;
             worker_job.message = match &result {
-                Ok(()) => "Update installed; saved windows reopened".into(),
+                Ok(()) => updated(&worker_job),
                 Err(error) => error.to_string(),
             };
             write_job(&path, &worker_job).unwrap();

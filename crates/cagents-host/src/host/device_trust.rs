@@ -104,6 +104,14 @@ impl SharedPeers {
         self.lock().lineage(token)
     }
 
+    fn begin_request(&self, client: ClientId) -> bool {
+        self.lock().begin_request(client, Instant::now())
+    }
+
+    fn end_request(&self, client: ClientId) -> bool {
+        self.lock().end_request(client, Instant::now())
+    }
+
     #[cfg(test)]
     pub(in crate::host) fn issue(
         &self,
@@ -121,6 +129,20 @@ impl SharedPeers {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapabilityState {
+    /// Active while `now < expires`.
+    Live,
+    /// Passively lapsed because its lifetime passed unproved. No further
+    /// request or renewal is admitted; if an accepted request is already in
+    /// flight, the connection stays open until that request queues its reply,
+    /// then closes after draining.
+    Lapsed,
+    /// Explicitly ended because the peer was forgotten or re-keyed. The
+    /// connection is aborted at once, even while a request is in flight.
+    Revoked,
+}
+
 struct Capability {
     token: String,
     peer: uuid::Uuid,
@@ -130,15 +152,79 @@ struct Capability {
     ceiling: Ceiling,
     /// When it lapses unless the connection proves itself again.
     expires: Instant,
-    /// Ended, because it lapsed or its peer was forgotten or re-keyed. Its
-    /// connection is being closed.
-    revoked: bool,
+    /// Whether the capability is live, passively lapsed, or explicitly
+    /// revoked.
+    state: CapabilityState,
+    /// Accepted requests currently running on this connection. While non-zero,
+    /// a passive lapse marks the capability [`CapabilityState::Lapsed`] and
+    /// defers closing the connection until the last in-flight request finishes
+    /// queuing its reply.
+    in_flight: usize,
 }
 
 impl Capability {
     fn live(&self, now: Instant) -> bool {
-        !self.revoked && now < self.expires
+        self.state == CapabilityState::Live && now < self.expires
     }
+}
+
+/// Keeps a peer connection open across a passive capability lapse while an
+/// already-accepted request finishes and queues its reply. Explicit revocation
+/// (`unlink` or re-key) still aborts the connection at once.
+#[must_use = "the request stays in flight only while this guard lives"]
+pub(in crate::host) struct InFlightRequest {
+    peers: SharedPeers,
+    client: ClientId,
+    delivery: Arc<DeliveryQueue>,
+    active: bool,
+}
+
+impl InFlightRequest {
+    /// Marks the request done after its reply has been queued. Returns `true`
+    /// when the connection's capability passively lapsed while this request
+    /// ran and the queue has now been asked to close after draining that reply.
+    pub(in crate::host) fn finish(mut self) -> bool {
+        self.complete()
+    }
+
+    fn complete(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.active = false;
+        if self.peers.end_request(self.client) {
+            self.delivery.close_after_drain();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for InFlightRequest {
+    fn drop(&mut self) {
+        let _ = self.complete();
+    }
+}
+
+/// Tracks an in-flight request on `client` while it holds a live peer session
+/// capability. Returns `None` for local connections, mail relays, and
+/// connections whose capability has already ended.
+pub(in crate::host) fn begin_request(
+    host: &SharedHost,
+    client: ClientId,
+    delivery: &Arc<DeliveryQueue>,
+) -> Option<InFlightRequest> {
+    let peers = host.peers();
+    if !peers.begin_request(client) {
+        return None;
+    }
+    Some(InFlightRequest {
+        peers: peers.clone(),
+        client,
+        delivery: Arc::clone(delivery),
+        active: true,
+    })
 }
 
 /// What a connection that relays a linked computer's mail may do: relay for
@@ -182,6 +268,10 @@ impl Peers {
         // A connection holds one capability: proving it again replaces the
         // last, with whatever ceiling the new proof vouched for.
         let token = format!("{CAPABILITY_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        let in_flight = self
+            .connections
+            .get(&client)
+            .map_or(0, |capability| capability.in_flight);
         self.connections.insert(
             client,
             Capability {
@@ -190,10 +280,43 @@ impl Peers {
                 lineage,
                 ceiling,
                 expires: Instant::now() + CAPABILITY_LIFETIME,
-                revoked: false,
+                state: CapabilityState::Live,
+                in_flight,
             },
         );
         token
+    }
+
+    fn begin_request(&mut self, client: ClientId, now: Instant) -> bool {
+        let Some(capability) = self.connections.get_mut(&client) else {
+            return false;
+        };
+        if !capability.live(now) {
+            return false;
+        }
+        capability.in_flight += 1;
+        true
+    }
+
+    /// Finishes one in-flight request for `client`. Returns `true` when no
+    /// requests remain in flight and the capability passively lapsed, so the
+    /// caller should close the connection after draining the queued reply.
+    fn end_request(&mut self, client: ClientId, now: Instant) -> bool {
+        let Some(capability) = self.connections.get_mut(&client) else {
+            return false;
+        };
+        capability.in_flight = capability.in_flight.saturating_sub(1);
+        if capability.in_flight > 0 {
+            return false;
+        }
+        match capability.state {
+            CapabilityState::Live if now >= capability.expires => {
+                capability.state = CapabilityState::Lapsed;
+                true
+            }
+            CapabilityState::Lapsed => true,
+            CapabilityState::Live | CapabilityState::Revoked => false,
+        }
     }
 
     /// The live capability `token` names.
@@ -292,15 +415,18 @@ impl Peers {
     }
 
     /// Ends every capability `peer`'s connections hold, returning those
-    /// connections to close.
+    /// connections to close at once (including any that passively lapsed while
+    /// waiting for an in-flight request to finish).
     fn revoke(&mut self, peer: uuid::Uuid) -> Vec<ClientId> {
         self.listings.remove(&peer);
         let sessions = self
             .connections
             .iter_mut()
-            .filter(|(_, capability)| capability.peer == peer && !capability.revoked)
+            .filter(|(_, capability)| {
+                capability.peer == peer && capability.state != CapabilityState::Revoked
+            })
             .map(|(client, capability)| {
-                capability.revoked = true;
+                capability.state = CapabilityState::Revoked;
                 *client
             });
         let relays = self
@@ -314,20 +440,25 @@ impl Peers {
         sessions.chain(relays).collect()
     }
 
-    /// Ends the capabilities that lapsed by `now`, returning their
-    /// connections to close and when the next live one lapses.
+    /// Ends the capabilities that lapsed by `now`, returning idle connections
+    /// to close immediately and when the next live one lapses. Connections
+    /// with an accepted request in flight are marked lapsed so no further
+    /// request is admitted, and close once that request finishes queuing its
+    /// reply.
     fn lapse(&mut self, now: Instant) -> (Vec<ClientId>, Option<Instant>) {
         let mut lapsed = Vec::new();
         let mut next = None::<Instant>;
         for (client, capability) in &mut self.connections {
-            if capability.revoked {
+            if capability.state != CapabilityState::Live {
                 continue;
             }
             if now < capability.expires {
                 next = Some(next.map_or(capability.expires, |at| at.min(capability.expires)));
             } else {
-                capability.revoked = true;
-                lapsed.push(*client);
+                capability.state = CapabilityState::Lapsed;
+                if capability.in_flight == 0 {
+                    lapsed.push(*client);
+                }
             }
         }
         (lapsed, next)
@@ -910,22 +1041,14 @@ pub(in crate::host) fn authenticate_relay_at(
     Ok(())
 }
 
-/// The label the person's link gave the linked computer `peer`, by which
-/// messages from its sessions name it.
-pub(in crate::host) fn peer_label_at(path: &Path, peer: uuid::Uuid) -> Option<String> {
-    let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
-    Store::load(path)
-        .ok()?
-        .peer(peer)
-        .map(|stored| stored.label.clone())
-        .filter(|label| !label.is_empty())
-}
-
 /// What messages here call the linked computer `peer`: the label the
 /// person's link gave it or, where there is none to read, another computer.
 /// Nothing a sender says of itself changes it.
-fn computer_at(path: &Path, peer: uuid::Uuid) -> String {
-    peer_label_at(path, peer)
+pub(in crate::host) fn computer_at(path: &Path, peer: uuid::Uuid) -> String {
+    let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
+    Store::load(path)
+        .ok()
+        .and_then(|store| store.peer(peer).map(|stored| stored.label.clone()))
         .filter(|label| label.chars().any(char::is_alphanumeric))
         .unwrap_or_else(|| ANOTHER_COMPUTER.to_owned())
 }

@@ -9,23 +9,26 @@
 //! checkout it holds open and keeps recovery copies. A device's save goes to
 //! the device through [`DeviceFiles::save`].
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use super::device_host;
 pub use super::device_host::DeviceFiles;
 use super::{
     CommittedChoice, FileListRead, FileMatches, RepositoryFile, ResolvedBasis, has_commit,
-    load_directory_files, load_directory_listing, read_history, read_repository_files,
+    in_history, load_directory_files, load_directory_listing, read_history, read_repository_files,
     resolve_basis, resolved_branch_basis, search_directory_files,
 };
 use crate::{
     device_folders::DeviceSession,
     diff_view::read_repository_diff,
-    editor::{FileIoError, FileRead, PdfTone},
+    editor::{FileIoError, FileRead, PdfTone, unsaved::Place},
     file_watch::FileWatch,
     repository::{
         CancellationToken, CommitSummary, DiffBasis, DiffContent, FileInventoryDigest,
-        HistoryRevision, Oid, PullRequestGit, RepoPath, ValidatedRefName,
+        HistoryRevision, Oid, PullRequestGit, RepoPath, RepositoryService, ValidatedRefName,
     },
 };
 
@@ -61,6 +64,15 @@ impl FileHost {
     /// servers) applies to them.
     pub fn is_local(&self) -> bool {
         matches!(self, Self::Local)
+    }
+
+    /// Which file `path` is, for the copy of its unsaved text. None for a
+    /// device that isn't known, whose files can't be told from another's.
+    pub(super) fn place(&self, path: PathBuf) -> Option<Place> {
+        match self {
+            Self::Local => Some(Place::new(None, path)),
+            Self::Device(device) => Some(Place::new(Some(device.name()?), path)),
+        }
     }
 
     /// Reports changes to the pane's files, unless this host can't.
@@ -99,7 +111,16 @@ impl FileHost {
                 if let Err(lost @ FileIoError::DeviceLost(_)) = result {
                     return Err(lost);
                 }
-                Ok(FileRead::from_device(worktree, result))
+                let unsaved = device.name().and_then(|name| {
+                    crate::editor::left_unsaved(
+                        path,
+                        result.as_ref().map(|(file, _)| file),
+                        |path| Place::new(Some(name.clone()), worktree.join(path)),
+                        // The device's clock may differ from this one's.
+                        |_| None,
+                    )
+                });
+                Ok(FileRead::from_device(worktree, result, unsaved))
             }
         }
     }
@@ -202,20 +223,68 @@ impl FileHost {
         worktree: &Path,
         revision: HistoryRevision,
         path: &Path,
+        cancellation: &CancellationToken,
     ) -> Result<Vec<CommitSummary>, String> {
         let path = Some(RepoPath::parse(path).map_err(|error| error.to_string())?);
         match self {
-            Self::Local => read_history(worktree, revision, path),
+            Self::Local => read_history(worktree, revision, path, cancellation),
             Self::Device(device) => Self::connect(device).and_then(|mut session| {
                 device_host::history(session.as_mut(), worktree, revision, path)
             }),
         }
     }
 
-    /// Whether the repository still has the commit `oid`.
-    pub(super) fn has_commit(&self, worktree: &Path, oid: &Oid) -> Result<bool, String> {
+    /// The last of the commits `HEAD` reaches that changed `path`.
+    pub(super) fn last_commit_of(
+        &self,
+        worktree: &Path,
+        path: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<CommitSummary>, String> {
+        let path = RepoPath::parse(path).map_err(|error| error.to_string())?;
         match self {
-            Self::Local => has_commit(worktree, oid),
+            Self::Local => RepositoryService::system("git")
+                .last_commit(worktree, Some(&path), cancellation)
+                .map_err(|error| error.to_string()),
+            Self::Device(device) => Self::connect(device)
+                .and_then(|mut session| {
+                    device_host::history(
+                        session.as_mut(),
+                        worktree,
+                        HistoryRevision::Head,
+                        Some(path),
+                    )
+                })
+                .map(|page| page.into_iter().next()),
+        }
+    }
+
+    /// Whether `HEAD` reaches the commit `oid`, `None` for one the repository
+    /// doesn't have, and from a device that doesn't know the question. Asked
+    /// before any history is paged, which walks all of it for a file few
+    /// commits changed.
+    pub(super) fn in_history(
+        &self,
+        worktree: &Path,
+        oid: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<bool>, String> {
+        match self {
+            Self::Local => in_history(worktree, oid, cancellation),
+            Self::Device(device) => Self::connect(device)
+                .and_then(|mut session| device_host::in_history(session.as_mut(), worktree, oid)),
+        }
+    }
+
+    /// Whether the repository still has the commit `oid`.
+    pub(super) fn has_commit(
+        &self,
+        worktree: &Path,
+        oid: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Local => has_commit(worktree, oid, cancellation),
             Self::Device(device) => Self::connect(device)
                 .and_then(|mut session| device_host::has_commit(session.as_mut(), worktree, oid)),
         }

@@ -11,8 +11,8 @@ const DEFAULT_WAIT: &str = "90";
 // flattens these options (see `deferred_commands_keep_their_own_summaries`).
 #[derive(Debug, clap::Args)]
 pub struct MessageArgs {
-    /// The message, which may begin with `-`; a lone `-` reads standard input.
-    #[arg(value_name = "MESSAGE", allow_hyphen_values = true)]
+    /// The message; pass `--` before text beginning with `-`, or a lone `-` to read standard input.
+    #[arg(value_name = "MESSAGE")]
     pub text: Option<String>,
     /// Read the message from this file, or from standard input for `-`.
     #[arg(long, value_name = "FILE", conflicts_with = "text")]

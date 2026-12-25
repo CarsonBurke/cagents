@@ -39,7 +39,10 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Condvar, Mutex, MutexGuard, Weak},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -93,10 +96,35 @@ struct Watcher {
 
 /// What ends a watcher's pause or connection: being stopped, or asked to
 /// connect again at once.
-#[derive(Default)]
 struct Control {
     state: Mutex<ControlState>,
     changed: Condvar,
+    /// Monotonic generation bumped whenever a durable cross-device removal
+    /// reply is queued for this device. Initialized to `1` (dirty) so a fresh
+    /// watcher drains any crash-left rows on its first tick, then skips
+    /// scanning SQLite on steady-state ticks once caught up.
+    removed_replies_gen: AtomicU64,
+}
+
+impl Default for Control {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            changed: Condvar::new(),
+            removed_replies_gen: AtomicU64::new(1),
+        }
+    }
+}
+
+/// Why [`Control::pause_in_state`] returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pause {
+    /// The relay was stopped.
+    Stop,
+    /// The pause ran its full course.
+    TimedOut,
+    /// The relay was explicitly asked to connect again at once.
+    Woken,
 }
 
 /// What a relay holds of the sessions on its device.
@@ -175,6 +203,17 @@ impl Control {
         self.changed.notify_all();
     }
 
+    fn removed_replies_gen(&self) -> u64 {
+        self.removed_replies_gen.load(Ordering::Acquire)
+    }
+
+    /// Marks durable cross-device removal replies dirty and kicks the watcher
+    /// so it immediately drains them.
+    fn wake_for_removed_reply(&self) {
+        self.removed_replies_gen.fetch_add(1, Ordering::AcqRel);
+        self.kick();
+    }
+
     fn set_relay_state(&self, relay_state: RelayState) {
         self.state().relay_state = relay_state;
     }
@@ -217,7 +256,7 @@ impl Control {
     /// Makes the connection again at once if it is down; an open one stays.
     fn retry(&self) {
         let mut state = self.state();
-        if state.hangup.is_none() {
+        if !state.stopped && state.hangup.is_none() {
             state.kicked = true;
             state.relay_state = RelayState::Connecting;
             self.changed.notify_all();
@@ -239,15 +278,15 @@ impl Control {
     }
 
     /// Records `next_state` unless stopped or already kicked, then waits
-    /// `pause` or until kicked; returns `false` once stopped.
-    fn pause_in_state(&self, pause: Duration, next_state: RelayState) -> bool {
+    /// `pause` or until kicked.
+    fn pause_in_state(&self, pause: Duration, next_state: RelayState) -> Pause {
         let mut state = self.state();
         if state.stopped {
-            return false;
+            return Pause::Stop;
         }
         if state.kicked {
             state.kicked = false;
-            return true;
+            return Pause::Woken;
         }
         state.relay_state = next_state;
         state.directory = Held::Awaited;
@@ -255,8 +294,14 @@ impl Control {
             .changed
             .wait_timeout_while(state, pause, |state| !state.stopped && !state.kicked)
             .unwrap_or_else(|p| p.into_inner());
-        state.kicked = false;
-        !state.stopped
+        if state.stopped {
+            state.kicked = false;
+            Pause::Stop
+        } else if std::mem::take(&mut state.kicked) {
+            Pause::Woken
+        } else {
+            Pause::TimedOut
+        }
     }
 }
 
@@ -366,6 +411,22 @@ impl Relays {
         }
     }
 
+    /// Marks cross-device removal replies dirty for `device` and kicks its
+    /// watcher so it drains them immediately.
+    pub(super) fn wake_for_removed_reply(&self, device: &str) {
+        if let Some(watcher) = self.state().watchers.get(device) {
+            watcher.control.wake_for_removed_reply();
+        }
+    }
+
+    /// Makes the connection to `device` again at once if it is down; an open
+    /// one stays.
+    pub(super) fn retry(&self, device: &str) {
+        if let Some(watcher) = self.state().watchers.get(device) {
+            watcher.control.retry();
+        }
+    }
+
     /// Kicks any watcher whose watch excluded a session for a full local
     /// mailbox once that session has dropped below [`MAX_PENDING`].
     pub(super) fn kick_with_room(&self, registry: &SharedRegistry) {
@@ -456,12 +517,22 @@ impl Relays {
     }
 }
 
+/// Small margin past a shared `.down` expiry so the next retry dials cleanly
+/// after the record expires instead of hitting `.down` a millisecond early.
+const DOWN_MARGIN: Duration = Duration::from_millis(100);
+
 /// Why a connection to a device ended.
 enum Failure {
     /// The device's daemon predates the relay.
     Unsupported,
     /// The device answered with a refusal.
     Refused(ControlError),
+    /// A shared SSH `.down` record held this attempt back without dialling,
+    /// until `until`.
+    HeldDown {
+        reason: String,
+        until: std::time::SystemTime,
+    },
     Failed(String),
 }
 
@@ -484,7 +555,7 @@ impl std::fmt::Display for Failure {
                 "its cagents predates relaying mail; update it there to receive its mail here",
             ),
             Self::Refused(error) => error.fmt(f),
-            Self::Failed(error) => f.write_str(error),
+            Self::HeldDown { reason, .. } | Self::Failed(reason) => f.write_str(reason),
         }
     }
 }
@@ -516,15 +587,25 @@ fn connect(
     deadline: Instant,
     connected: impl FnOnce(Hangup) -> std::io::Result<()>,
 ) -> Result<(ControlClient, Proved), Failure> {
-    let socket = crate::device::registry()
-        .connect_saved(device)?
-        .existing_socket_path()?;
-    prove(
-        ControlClient::connect_with_hangup_before(&socket, deadline, connected)?,
-        device,
-        link,
-        deadline,
-    )
+    let endpoint = crate::device::registry().connect_saved(device)?;
+    let socket = endpoint.existing_socket_path()?;
+    let client = ControlClient::connect_with_hangup_before(&socket, deadline, connected).map_err(
+        |error| {
+            if !matches!(error, ControlError::Connect(_) | ControlError::Configure(_))
+                && let Some(until) = endpoint
+                    .existing_down_until()
+                    .filter(|&until| until > std::time::SystemTime::now())
+            {
+                Failure::HeldDown {
+                    reason: error.to_string(),
+                    until,
+                }
+            } else {
+                error.into()
+            }
+        },
+    )?;
+    prove(client, device, link, deadline)
 }
 
 /// What became of a request to a device: a refusal, which asking again
@@ -589,6 +670,73 @@ impl Pace {
     }
 }
 
+/// Tracks consecutive connection failures to choose the pause before the next
+/// retry, resetting once a connection is proved (unless the watch itself is
+/// refused) or on an explicit wake.
+#[derive(Default)]
+struct Backoff {
+    failures: u32,
+}
+
+impl Backoff {
+    fn next_pause(&mut self) -> Duration {
+        let pause = FIRST_RETRY
+            .saturating_mul(1 << self.failures.min(8))
+            .min(LAST_RETRY);
+        self.failures = self.failures.saturating_add(1);
+        pause
+    }
+
+    /// Pause until a shared `.down` record expires without counting the
+    /// skipped attempt as another failure in this watcher's own backoff.
+    fn held_down_pause(until: std::time::SystemTime, now: std::time::SystemTime) -> Duration {
+        until
+            .duration_since(now)
+            .unwrap_or_default()
+            .saturating_add(DOWN_MARGIN)
+            .clamp(FIRST_RETRY, LAST_RETRY)
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
+    }
+
+    /// Resets backoff when a proved relay loses its transport before a watch
+    /// finishes, while letting repeated watch refusals keep backing off.
+    fn note_connected_end(&mut self, failure: &Failure) {
+        if !matches!(failure, Failure::Refused(_)) {
+            self.reset();
+        }
+    }
+
+    /// Updates the failure count after `pause_in_state` returns; returns
+    /// `false` once the relay has stopped.
+    fn finish_pause(&mut self, outcome: Pause) -> bool {
+        match outcome {
+            Pause::Stop => false,
+            Pause::TimedOut => true,
+            Pause::Woken => {
+                self.reset();
+                true
+            }
+        }
+    }
+}
+
+fn record_hangup(control: &Control, backoff: &mut Backoff, hangup: Hangup) -> std::io::Result<()> {
+    let mut state = control.state();
+    if state.stopped {
+        return Err(std::io::Error::other("the relay stopped"));
+    }
+    // Connecting answers any kick from before; one from now on ends
+    // this connection to make it again.
+    if std::mem::take(&mut state.kicked) {
+        backoff.reset();
+    }
+    state.hangup = Some(hangup);
+    Ok(())
+}
+
 /// Relays `device`'s mail by `link` until stopped.
 fn watch(
     device: &str,
@@ -597,22 +745,37 @@ fn watch(
     host: &Weak<HostLock>,
     registry: &SharedRegistry,
 ) {
-    let mut failures = 0u32;
+    watch_over(
+        |deadline, ctrl, backoff| {
+            connect(device, link, deadline, |hangup| {
+                record_hangup(ctrl, backoff, hangup)
+            })
+        },
+        |pause, next_state| control.pause_in_state(pause, next_state),
+        device,
+        control,
+        host,
+        registry,
+    );
+}
+
+fn watch_over(
+    mut open: impl FnMut(Instant, &Control, &mut Backoff) -> Result<(ControlClient, Proved), Failure>,
+    mut wait: impl FnMut(Duration, RelayState) -> Pause,
+    device: &str,
+    control: &Control,
+    host: &Weak<HostLock>,
+    registry: &SharedRegistry,
+) {
+    let mut backoff = Backoff::default();
     let mut said = None::<String>;
     let mut strayed = false;
+    let mut clean_removed_replies_gen = 0u64;
     loop {
-        let connected = connect(device, link, Instant::now() + REQUEST, |hangup| {
-            let mut state = control.state();
-            if state.stopped {
-                return Err(std::io::Error::other("the relay stopped"));
-            }
-            // Connecting answers any kick from before; one from now on ends
-            // this connection to make it again.
-            state.kicked = false;
-            state.hangup = Some(hangup);
-            Ok(())
-        });
+        let connected = open(Instant::now() + REQUEST, control, &mut backoff);
+        let mut entered_connected = false;
         let ended = connected.and_then(|(mut client, proved)| {
+            entered_connected = true;
             control.set_relay_state(RelayState::Connected);
             if said.take().is_some() {
                 tracing::info!(%device, "relaying mail from the device again");
@@ -620,6 +783,17 @@ fn watch(
             let mut refused = BTreeSet::new();
             let mut pace = Pace::default();
             while !control.stopped() {
+                drain_removed_replies(
+                    device,
+                    proved,
+                    &mut client,
+                    control,
+                    registry,
+                    &mut clean_removed_replies_gen,
+                )?;
+                if control.stopped() {
+                    break;
+                }
                 let answered = carry(
                     device,
                     proved,
@@ -632,7 +806,7 @@ fn watch(
                 )?;
                 // Only a device that answers is in reach again: one that
                 // refuses each watch is asked ever less often.
-                failures = 0;
+                backoff.reset();
                 control.rest(pace.rest(Instant::now(), answered));
             }
             Ok(())
@@ -649,8 +823,16 @@ fn watch(
         };
         // Ended to be made again at once, which is no failure.
         if kicked {
+            backoff.reset();
             control.set_relay_state(RelayState::Connecting);
             continue;
+        }
+        // A proved connection that later lost its transport during a watch
+        // (including before the 120s `RELAY_WATCH` returned) starts its next
+        // backoff from `FIRST_RETRY` instead of ratcheting to `LAST_RETRY`,
+        // while repeated watch refusals still back off.
+        if entered_connected {
+            backoff.note_connected_end(&failure);
         }
         let reason = sanitize_reason(&failure.to_string());
         if said.as_ref() != Some(&reason) {
@@ -659,20 +841,139 @@ fn watch(
         }
         let (pause, next_state) = match failure {
             Failure::Unsupported => (UNSUPPORTED_RETRY, RelayState::NeedsUpdate),
-            Failure::Failed(_) | Failure::Refused(_) => (
-                FIRST_RETRY
-                    .saturating_mul(1 << failures.min(8))
-                    .min(LAST_RETRY),
+            Failure::HeldDown { until, .. } => (
+                Backoff::held_down_pause(until, std::time::SystemTime::now()),
                 RelayState::BackingOff { reason },
             ),
+            Failure::Failed(_) | Failure::Refused(_) => {
+                (backoff.next_pause(), RelayState::BackingOff { reason })
+            }
         };
-        failures = failures.saturating_add(1);
         // Natural retry wakeups keep `BackingOff` / `NeedsUpdate` until `prove`
         // succeeds, preserving error context and avoiding hourly flicker.
-        if !control.pause_in_state(pause, next_state) {
+        if !backoff.finish_pause(wait(pause, next_state)) {
             return;
         }
     }
+}
+
+/// Sends any durable cross-device removal replies stored on `state = 'read'`
+/// messages carried from `device`, clearing each row's `delivery_claim` once
+/// the remote device accepts (idempotent under its deterministic `reply_id`)
+/// or permanently refuses it, while keeping it intact on transient failures.
+///
+/// Gated by `control.removed_replies_gen()` against `clean_gen` so steady-state
+/// relay ticks perform zero SQLite scans when no new cross-device removal
+/// replies have been written.
+fn drain_removed_replies(
+    device: &str,
+    proved: Proved,
+    client: &mut ControlClient,
+    control: &Control,
+    registry: &SharedRegistry,
+    clean_gen: &mut u64,
+) -> Result<(), Failure> {
+    let seen_gen = control.removed_replies_gen();
+    if seen_gen == *clean_gen {
+        return Ok(());
+    }
+    let pending = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry
+            .pending_device_removal_replies(device)
+            .map_err(Failure::Failed)?
+    };
+    if pending.is_empty() {
+        *clean_gen = seen_gen;
+        return Ok(());
+    }
+    if trust::allowed_links().map_err(Failure::Failed)?.get(device) != Some(&proved.link) {
+        return Err(Failure::Failed("its link changed".into()));
+    }
+    let mut all_cleared = true;
+    for reply in pending {
+        if control.stopped() {
+            return Ok(());
+        }
+        let request = Relay::Reply {
+            id: reply.reply_id,
+            lineage: reply.lineage,
+            title: reply.title,
+            reply_to: reply.original_id,
+            body: reply.body,
+            wait_ms: None,
+        };
+        match client
+            .relay(request, Instant::now() + REQUEST)
+            .map_err(answered)
+        {
+            Ok(Some(RelayReply::Replied { .. })) => {
+                registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear_device_removal_reply(reply.original_id, &reply.claim_blob)
+                    .map_err(Failure::Failed)?;
+            }
+            Ok(Some(_)) => {
+                return Err(Failure::Failed("the device answered out of turn".into()));
+            }
+            Ok(None) => return Err(Failure::Unsupported),
+            Err(Failure::Refused(ControlError::Remote {
+                code: ProtocolErrorCode::StoreBusy | ProtocolErrorCode::QueueFull,
+                message,
+                ..
+            })) => {
+                all_cleared = false;
+                tracing::debug!(
+                    %device,
+                    original = %reply.original_id,
+                    error = %message,
+                    "deferring cross-device removal reply due to transient remote pressure"
+                );
+            }
+            Err(Failure::Refused(ControlError::Remote {
+                code,
+                message,
+                retryable: true,
+            })) => {
+                all_cleared = false;
+                tracing::debug!(
+                    %device,
+                    original = %reply.original_id,
+                    ?code,
+                    error = %message,
+                    "deferring cross-device removal reply due to retryable remote refusal"
+                );
+            }
+            Err(Failure::Refused(
+                error @ ControlError::Remote {
+                    code:
+                        ProtocolErrorCode::InvalidRequest
+                        | ProtocolErrorCode::PermissionDenied
+                        | ProtocolErrorCode::NotAdmitted,
+                    retryable: false,
+                    ..
+                },
+            )) => {
+                tracing::warn!(
+                    %device,
+                    original = %reply.original_id,
+                    %error,
+                    "clearing permanently refused cross-device removal reply"
+                );
+                registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear_device_removal_reply(reply.original_id, &reply.claim_blob)
+                    .map_err(Failure::Failed)?;
+            }
+            Err(failure) => return Err(failure),
+        }
+    }
+    if all_cleared {
+        *clean_gen = seen_gen;
+    }
+    Ok(())
 }
 
 /// Waits for the mail `device` gives over `client`, keeps it here, and only
@@ -734,7 +1035,7 @@ fn carry(
     // up the socket mid-`Acknowledge`; the next `carry` re-populates `full`
     // under `registry` before blocking in a watch again.
     control.set_full(BTreeSet::new());
-    let (mail, directory) = match answer? {
+    let (mail, directory) = match answer.map_err(answered)? {
         Some((RelayReply::Mail(mail), directory)) => (mail, directory),
         Some(_) => return Err(Failure::Failed("the device answered out of turn".into())),
         None => return Err(Failure::Unsupported),
@@ -813,10 +1114,13 @@ fn carry(
         super::wake(&host);
     }
     for (lineage, ids) in taken {
-        match client.relay(
-            Relay::Acknowledge { lineage, ids },
-            Instant::now() + REQUEST,
-        )? {
+        match client
+            .relay(
+                Relay::Acknowledge { lineage, ids },
+                Instant::now() + REQUEST,
+            )
+            .map_err(answered)?
+        {
             Some(RelayReply::Acknowledged) => {}
             _ => return Err(Failure::Failed("the device answered out of turn".into())),
         }
@@ -1189,6 +1493,14 @@ pub(in crate::host) fn links_changed(host: &SharedHost) {
     }
 }
 
+/// Wakes the relay watcher for `device` so it immediately drains any newly
+/// queued cross-device removal reply.
+pub(super) fn wake_reply(host: &SharedHost, device: &str) {
+    if let Some(courier) = super::courier_handle(host) {
+        courier.0.devices.wake_for_removed_reply(device);
+    }
+}
+
 /// Records that this computer's session of `lineage` proved itself to
 /// `device`, which keeps the mail it gets there for it, and makes the
 /// connection to the device again at once if it is down.
@@ -1209,7 +1521,13 @@ pub(in crate::host) fn reached(host: &SharedHost, device: &str, lineage: Lineage
                 courier.0.devices.kick(device);
             }
         }
-        Ok(false) => {}
+        // The session was already known to use the device, so an open relay
+        // already carries its mail; a downed one reconnects at once.
+        Ok(false) => {
+            if let Some(courier) = super::courier_handle(host) {
+                courier.0.devices.retry(device);
+            }
+        }
         Err(error) => {
             tracing::warn!(%device, %error, "cannot record that a session used the device; its mail there stays there");
         }
@@ -1739,12 +2057,15 @@ mod tests {
         assert!(control.seen().is_some());
         control.state().kicked = false;
         // A device out of reach may have started and ended any since.
-        assert!(control.pause_in_state(
-            Duration::ZERO,
-            RelayState::BackingOff {
-                reason: "timeout".into()
-            }
-        ));
+        assert_eq!(
+            control.pause_in_state(
+                Duration::ZERO,
+                RelayState::BackingOff {
+                    reason: "timeout".into()
+                }
+            ),
+            Pause::TimedOut
+        );
         assert_eq!(control.seen(), None);
 
         control.set_directory(listed());
@@ -2639,16 +2960,432 @@ mod tests {
 
         // If a kick races in before `pause_in_state`, it must not overwrite
         // `Connecting` with the prior failure's state.
-        assert!(c_backoff.pause_in_state(
-            Duration::from_secs(60),
-            RelayState::BackingOff {
-                reason: "stale failure".into(),
-            },
-        ));
+        assert_eq!(
+            c_backoff.pause_in_state(
+                Duration::from_secs(60),
+                RelayState::BackingOff {
+                    reason: "stale failure".into(),
+                },
+            ),
+            Pause::Woken
+        );
         assert_eq!(c_backoff.state().relay_state, RelayState::Connecting);
 
         drop(tx);
         relays.stop();
+    }
+
+    #[test]
+    fn reached_wakes_backed_off_relay_for_known_lineage_without_disturbing_open_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::host::service::test_host();
+        host.lock()
+            .unwrap()
+            .install_model(Registry::at(&dir.path().join("registry.sqlite3")).unwrap());
+        let courier = Courier::start(&host).unwrap();
+        courier.wait_for_scan(0);
+
+        // Record `(device, lineage)` once so later `reached` calls take the
+        // `Ok(false)` path from `note_device_lineage`.
+        let lineage = Lineage(TerminalId::new());
+        assert!(
+            super::super::registry(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .note_device_lineage("desktop", lineage)
+                .unwrap()
+        );
+
+        let handle = super::super::courier_handle(&host).unwrap();
+
+        // A downed watcher parked in `LAST_RETRY` backoff wakes immediately.
+        let backing_off = Arc::new(Control::default());
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let parked = backing_off.clone();
+        let watcher_thread = std::thread::spawn(move || {
+            let outcome = parked.pause_in_state(
+                LAST_RETRY,
+                RelayState::BackingOff {
+                    reason: "network down".into(),
+                },
+            );
+            let _ = done_tx.send(outcome);
+        });
+        handle.0.devices.state().watchers.insert(
+            "desktop".into(),
+            Watcher {
+                link: link(1),
+                control: backing_off.clone(),
+                thread: watcher_thread,
+            },
+        );
+        eventually(
+            || {
+                matches!(
+                    backing_off.state().relay_state,
+                    RelayState::BackingOff { .. }
+                )
+            },
+            "watcher never entered backing-off pause",
+        );
+
+        reached(&host, "desktop", lineage);
+        let outcome = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("backed-off watcher should wake immediately on reached()");
+        assert_eq!(outcome, Pause::Woken);
+        assert_eq!(backing_off.state().relay_state, RelayState::Connecting);
+        let watcher = handle.0.devices.state().watchers.remove("desktop").unwrap();
+        watcher.thread.join().unwrap();
+
+        // A watcher parked in `UNSUPPORTED_RETRY` (`NeedsUpdate`) also wakes
+        // immediately once a returning session reaches the device.
+        let needs_update = Arc::new(Control::default());
+        let (update_tx, update_rx) = std::sync::mpsc::channel();
+        let parked = needs_update.clone();
+        let update_thread = std::thread::spawn(move || {
+            let outcome = parked.pause_in_state(UNSUPPORTED_RETRY, RelayState::NeedsUpdate);
+            let _ = update_tx.send(outcome);
+        });
+        handle.0.devices.state().watchers.insert(
+            "desktop".into(),
+            Watcher {
+                link: link(1),
+                control: needs_update.clone(),
+                thread: update_thread,
+            },
+        );
+        eventually(
+            || needs_update.state().relay_state == RelayState::NeedsUpdate,
+            "watcher never entered needs-update pause",
+        );
+
+        reached(&host, "desktop", lineage);
+        let outcome = update_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("needs-update watcher should wake immediately on reached()");
+        assert_eq!(outcome, Pause::Woken);
+        assert_eq!(needs_update.state().relay_state, RelayState::Connecting);
+        let watcher = handle.0.devices.state().watchers.remove("desktop").unwrap();
+        watcher.thread.join().unwrap();
+
+        // An already-connected watcher holding an active `Hangup` is left
+        // undisturbed by `reached` for a known lineage and by `retry()`.
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let server_host = host.clone();
+        let server = std::thread::spawn(move || serve_fixture_user(peer, 91, server_host));
+        let mut client = ControlClient::from_stream(stream).unwrap();
+        let hangup = client.hangup().unwrap();
+        let connected = Arc::new(Control::default());
+        {
+            let mut state = connected.state();
+            state.relay_state = RelayState::Connected;
+            state.hangup = Some(hangup);
+        }
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+        handle.0.devices.state().watchers.insert(
+            "desktop".into(),
+            Watcher {
+                link: link(1),
+                control: connected.clone(),
+                thread: std::thread::spawn(move || {
+                    let _ = hold_rx.recv();
+                }),
+            },
+        );
+
+        reached(&host, "desktop", lineage);
+        connected.retry();
+        assert!(!connected.state().kicked);
+        assert_eq!(connected.state().relay_state, RelayState::Connected);
+        assert_eq!(
+            client.device_relay_statuses().unwrap(),
+            Some(vec![DeviceRelayStatus {
+                device: "desktop".into(),
+                state: RelayState::Connected,
+            }])
+        );
+
+        // A brand-new lineage still kicks the open relay so the device's watch
+        // stops excluding it.
+        let newcomer = Lineage(TerminalId::new());
+        reached(&host, "desktop", newcomer);
+        assert!(connected.state().kicked);
+        assert_eq!(connected.state().relay_state, RelayState::Connecting);
+        assert!(client.device_relay_statuses().is_err());
+
+        drop(client);
+        drop(hold_tx);
+        let watcher = handle.0.devices.state().watchers.remove("desktop").unwrap();
+        watcher.control.stop();
+        watcher.thread.join().unwrap();
+        drop(connected);
+        server.join().unwrap();
+        drop(courier);
+    }
+
+    #[test]
+    fn pause_in_state_distinguishes_explicit_wake_from_timeout_and_resets_backoff() {
+        let control = Control::default();
+        let mut backoff = Backoff::default();
+
+        // Natural timer expiry reports `TimedOut`, preserves `BackingOff`, and
+        // keeps escalating the backoff delay up to `LAST_RETRY`.
+        assert_eq!(backoff.next_pause(), FIRST_RETRY);
+        let timed_out = control.pause_in_state(
+            Duration::ZERO,
+            RelayState::BackingOff {
+                reason: "timeout".into(),
+            },
+        );
+        assert_eq!(timed_out, Pause::TimedOut);
+        assert_eq!(
+            control.state().relay_state,
+            RelayState::BackingOff {
+                reason: "timeout".into(),
+            }
+        );
+        assert!(backoff.finish_pause(timed_out));
+        assert_eq!(backoff.next_pause(), FIRST_RETRY * 2);
+
+        while backoff.next_pause() < LAST_RETRY {
+            assert!(backoff.finish_pause(Pause::TimedOut));
+        }
+        assert_eq!(backoff.next_pause(), LAST_RETRY);
+
+        // Waking a parked watcher via `retry()` reports `Woken` and resets the
+        // backoff so a transient failure after reconnect waits `FIRST_RETRY`.
+        let woken_by_retry = std::thread::scope(|scope| {
+            let parked = scope.spawn(|| {
+                control.pause_in_state(
+                    LAST_RETRY,
+                    RelayState::BackingOff {
+                        reason: "retry-offline".into(),
+                    },
+                )
+            });
+            eventually(
+                || {
+                    control.state().relay_state
+                        == RelayState::BackingOff {
+                            reason: "retry-offline".into(),
+                        }
+                },
+                "watcher never entered backing-off pause for retry",
+            );
+            control.retry();
+            parked.join().unwrap()
+        });
+        assert_eq!(woken_by_retry, Pause::Woken);
+        assert_eq!(control.state().relay_state, RelayState::Connecting);
+        assert!(backoff.finish_pause(woken_by_retry));
+        assert_eq!(backoff.next_pause(), FIRST_RETRY);
+
+        // Waking a parked watcher via `kick()` likewise reports `Woken` and
+        // resets the backoff.
+        while backoff.next_pause() < LAST_RETRY {
+            assert!(backoff.finish_pause(Pause::TimedOut));
+        }
+        let woken_by_kick = std::thread::scope(|scope| {
+            let parked = scope.spawn(|| {
+                control.pause_in_state(
+                    LAST_RETRY,
+                    RelayState::BackingOff {
+                        reason: "kick-offline".into(),
+                    },
+                )
+            });
+            eventually(
+                || {
+                    control.state().relay_state
+                        == RelayState::BackingOff {
+                            reason: "kick-offline".into(),
+                        }
+                },
+                "watcher never entered backing-off pause for kick",
+            );
+            control.kick();
+            parked.join().unwrap()
+        });
+        assert_eq!(woken_by_kick, Pause::Woken);
+        assert_eq!(control.state().relay_state, RelayState::Connecting);
+        assert!(backoff.finish_pause(woken_by_kick));
+        assert_eq!(backoff.next_pause(), FIRST_RETRY);
+
+        // A `retry()` that races in before `pause_in_state` also reports
+        // `Woken` without overwriting `Connecting` and resets the backoff.
+        while backoff.next_pause() < LAST_RETRY {
+            assert!(backoff.finish_pause(Pause::TimedOut));
+        }
+        control.retry();
+        let pre_woken = control.pause_in_state(
+            LAST_RETRY,
+            RelayState::BackingOff {
+                reason: "stale".into(),
+            },
+        );
+        assert_eq!(pre_woken, Pause::Woken);
+        assert_eq!(control.state().relay_state, RelayState::Connecting);
+        assert!(backoff.finish_pause(pre_woken));
+        assert_eq!(backoff.next_pause(), FIRST_RETRY);
+
+        // Stopping a parked watcher reports `Stop` and ends the loop even if
+        // `retry()` is called afterwards.
+        let stopped = std::thread::scope(|scope| {
+            let parked = scope.spawn(|| {
+                control.pause_in_state(
+                    LAST_RETRY,
+                    RelayState::BackingOff {
+                        reason: "stop-offline".into(),
+                    },
+                )
+            });
+            eventually(
+                || {
+                    control.state().relay_state
+                        == RelayState::BackingOff {
+                            reason: "stop-offline".into(),
+                        }
+                },
+                "watcher never entered backing-off pause for stop",
+            );
+            control.stop();
+            parked.join().unwrap()
+        });
+        assert_eq!(stopped, Pause::Stop);
+        assert!(!backoff.finish_pause(stopped));
+        control.retry();
+        assert_eq!(
+            control.pause_in_state(
+                LAST_RETRY,
+                RelayState::BackingOff {
+                    reason: "stopped".into(),
+                },
+            ),
+            Pause::Stop
+        );
+    }
+
+    #[test]
+    fn connected_watch_drop_resets_backoff_and_held_down_does_not_amplify_failures() {
+        let now = std::time::SystemTime::now();
+        assert_eq!(Backoff::held_down_pause(now, now), FIRST_RETRY);
+        assert_eq!(
+            Backoff::held_down_pause(now + Duration::from_secs(10), now),
+            Duration::from_secs(10) + DOWN_MARGIN
+        );
+        assert_eq!(
+            Backoff::held_down_pause(now + Duration::from_secs(3600), now),
+            LAST_RETRY
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::host::service::test_host();
+        host.lock()
+            .unwrap()
+            .install_model(Registry::at(&dir.path().join("registry.sqlite3")).unwrap());
+        let registry = super::super::registry(&host).unwrap();
+        let weak_host = Arc::downgrade(&host);
+        let control = Control::default();
+        let mut servers = Vec::new();
+        let mut open_client = |client_id: u64, drop_stream: bool| {
+            let (stream, peer) = UnixStream::pair().unwrap();
+            let server_host = host.clone();
+            servers.push(std::thread::spawn(move || {
+                serve_fixture_user(peer, client_id, server_host);
+            }));
+            let client = ControlClient::from_stream(stream).unwrap();
+            let hangup = client.hangup().unwrap();
+            if drop_stream {
+                hangup.hang_up();
+            }
+            (client, hangup)
+        };
+        let proved = Proved {
+            link: link(1),
+            peer: uuid::Uuid::nil(),
+        };
+
+        let mut attempt = 0u32;
+        let mut pauses = Vec::new();
+
+        watch_over(
+            |_deadline, ctrl, backoff| {
+                attempt += 1;
+                match attempt {
+                    // 1..=3: ordinary connect failures escalate 2s -> 4s -> 8s.
+                    1..=3 => Err(Failure::Failed("unreachable".into())),
+                    // 4..=5: cached shared `.down` rejections wait out `.down`
+                    // without advancing `backoff.failures` past 3.
+                    4..=5 => Err(Failure::HeldDown {
+                        reason: "cached down".into(),
+                        until: std::time::SystemTime::now() + Duration::from_secs(15),
+                    }),
+                    // 6..=11: ordinary connect failures continue from failures=3
+                    // (16s -> 32s -> 64s -> 128s -> 256s -> LAST_RETRY 300s).
+                    6..=11 => Err(Failure::Failed("still unreachable".into())),
+                    // 12..=13: connect + prove succeeds (`Connected`), then the
+                    // watch stream drops before `RELAY_WATCH` returns -> resets
+                    // backoff to `FIRST_RETRY` (2s) every time instead of
+                    // ratcheting to `LAST_RETRY`.
+                    12..=13 => {
+                        let (client, hangup) = open_client(100 + u64::from(attempt), true);
+                        record_hangup(ctrl, backoff, hangup).unwrap();
+                        Ok((client, proved))
+                    }
+                    // 14..=15: connect succeeds, then remote refuses the watch
+                    // itself (`PermissionDenied` -> `Failure::Refused`) -> keeps
+                    // escalating backoff (4s -> 8s).
+                    14..=15 => {
+                        let (client, hangup) = open_client(100 + u64::from(attempt), false);
+                        record_hangup(ctrl, backoff, hangup).unwrap();
+                        Ok((client, proved))
+                    }
+                    _ => unreachable!("test stops after attempt 15"),
+                }
+            },
+            |pause, next_state| {
+                let before_pause = control.state().relay_state.clone();
+                control.set_relay_state(next_state);
+                pauses.push((pause, before_pause));
+                if pauses.len() == 15 {
+                    Pause::Stop
+                } else {
+                    Pause::TimedOut
+                }
+            },
+            "desktop",
+            &control,
+            &weak_host,
+            &registry,
+        );
+
+        for server in servers {
+            server.join().unwrap();
+        }
+
+        assert_eq!(attempt, 15);
+        assert_eq!(pauses.len(), 15);
+        assert_eq!(pauses[0].0, FIRST_RETRY);
+        assert_eq!(pauses[1].0, FIRST_RETRY * 2);
+        assert_eq!(pauses[2].0, FIRST_RETRY * 4);
+        for (pause, _) in &pauses[3..=4] {
+            assert!(
+                (Duration::from_secs(14)..=Duration::from_secs(16)).contains(pause),
+                "unexpected held-down pause: {pause:?}"
+            );
+        }
+        assert_eq!(pauses[5].0, FIRST_RETRY * 8);
+        assert_eq!(pauses[6].0, FIRST_RETRY * 16);
+        assert_eq!(pauses[7].0, FIRST_RETRY * 32);
+        assert_eq!(pauses[8].0, FIRST_RETRY * 64);
+        assert_eq!(pauses[9].0, FIRST_RETRY * 128);
+        assert_eq!(pauses[10].0, LAST_RETRY);
+        assert_eq!(pauses[11], (FIRST_RETRY, RelayState::Connected));
+        assert_eq!(pauses[12], (FIRST_RETRY, RelayState::Connected));
+        assert_eq!(pauses[13], (FIRST_RETRY * 2, RelayState::Connected));
+        assert_eq!(pauses[14], (FIRST_RETRY * 4, RelayState::Connected));
     }
 
     #[test]
@@ -2663,5 +3400,306 @@ mod tests {
         let bounded = sanitize_reason(&huge);
         assert!(bounded.ends_with('…'));
         assert_eq!(bounded.chars().count(), REASON_CHARS + 1);
+    }
+
+    #[test]
+    fn drain_removed_replies_delivers_idempotently_and_preserves_on_transient_failure() {
+        use crate::{
+            agent_execution::{Destination, HostedSession, Submit, Update, mailbox::Inbox},
+            host::model::{MESSAGE_RUN_KEY, MessageHandoff, removal_reply_id},
+            model::ProjectKind,
+        };
+
+        const NAME: &str = "host::agent_execution::mailbox::devices::tests::drain_removed_replies_delivers_idempotently_and_preserves_on_transient_failure";
+        if isolated(NAME).is_some() {
+            return;
+        }
+        let now = super::super::super::now;
+        let (device, request, device_registry_path) = fixture();
+        let peer = link_desktop();
+        let local: SharedRegistry = Arc::new(Mutex::new(
+            Registry::at(&device_registry_path.with_file_name("here-drain.sqlite3")).unwrap(),
+        ));
+        let device_registry = super::super::registry(&device).unwrap();
+
+        let (here, there) = (Lineage(TerminalId::new()), Lineage(TerminalId::new()));
+        let linked = peer_lineage(peer, here);
+        device_registry
+            .lock()
+            .unwrap()
+            .note_peer_lineage(peer, here, linked, now())
+            .unwrap();
+        local
+            .lock()
+            .unwrap()
+            .note_device_lineage("desktop", here)
+            .unwrap();
+
+        // Record the original message on the remote device AND carry it locally.
+        let orig = mail(there, linked, None, "Check the failing job");
+        device_registry.lock().unwrap().post_message(&orig).unwrap();
+        let mut carried = orig.clone();
+        carried.from.lineage = Some(peer_lineage(peer, there));
+        carried.from.device = Some("desktop".into());
+        carried.to.lineage = Some(here);
+
+        // Bind a local agent at `here` in a running turn, queue `carried`, and
+        // drop its waiting run so `drop_waiting_run` persists the durable blob.
+        let agent = {
+            let mut reg = local.lock().unwrap();
+            let project = device_registry_path.with_file_name("project");
+            reg.apply(&ModelEdit::OpenProject {
+                repository: project.clone(),
+                name: "Service fixture".into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+            let accepted = reg.submit_agent(&Origin::User, &request, now()).unwrap();
+            let recipe = crate::model::LaunchRecipe::shell(project).unwrap();
+            let hosted = HostedSession::Chat(crate::chat::Session {
+                id: here.0,
+                proof: None,
+                terminal: None,
+                native_continuity: Default::default(),
+                owned_codex_listener: None,
+                launch: crate::chat::Launch {
+                    provider: accepted.agent.spec.provider,
+                    recipe,
+                    session_id: None,
+                    draft_model: None,
+                },
+            });
+            reg.bind_agent(accepted.agent.id, None, hosted.clone())
+                .unwrap();
+            reg.register_agent_authority(&hosted).unwrap();
+            reg.update_agent_run(
+                accepted.run.id,
+                accepted.run.revision,
+                Update::Started {
+                    provider_key: "turn".into(),
+                },
+                now(),
+            )
+            .unwrap();
+            reg.keep_carried_message(&carried, "desktop").unwrap();
+            let handoff = reg
+                .hand_message_to_agent(
+                    carried.id,
+                    here.0,
+                    &accepted.agent.origin,
+                    &Submit {
+                        name: None,
+                        destination: Destination::Existing(accepted.agent.id),
+                        prompt: carried.body.clone(),
+                        idempotency_key: format!("{MESSAGE_RUN_KEY}{}", carried.id),
+                    },
+                    false,
+                    now(),
+                )
+                .unwrap();
+            let MessageHandoff::Accepted(queued) = handoff else {
+                panic!("expected queued run");
+            };
+            let outcome = reg
+                .drop_waiting_run(
+                    accepted.agent.id,
+                    queued.run.id,
+                    false,
+                    "Removed",
+                    "Worker",
+                    Some("Worker"),
+                    Some(here.0),
+                    now(),
+                )
+                .unwrap()
+                .expect("removed waiting run");
+            assert_eq!(outcome.cross_device_reply.as_deref(), Some("desktop"));
+            accepted.agent
+        };
+
+        let control = Control::default();
+        let mut clean_gen = 0u64;
+        // 1. Transient transport disconnect preserves the durable reply blob
+        // and leaves the dirty generation unclean so the next tick retries.
+        let (mut broken_client, proved) = relay(&device, 81);
+        broken_client.hangup().unwrap().hang_up();
+        assert!(matches!(
+            drain_removed_replies(
+                "desktop",
+                proved,
+                &mut broken_client,
+                &control,
+                &local,
+                &mut clean_gen,
+            ),
+            Err(Failure::Failed(_))
+        ));
+        assert_eq!(clean_gen, 0);
+        assert_eq!(
+            local
+                .lock()
+                .unwrap()
+                .pending_device_removal_replies("desktop")
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 2. Fresh connection delivers the reply under its deterministic ID,
+        // clears the local blob, and advances `clean_gen` so steady-state ticks
+        // skip SQLite scans until another removal reply is queued.
+        let (mut client, proved) = relay(&device, 82);
+        let pending_before = local
+            .lock()
+            .unwrap()
+            .pending_device_removal_replies("desktop")
+            .unwrap();
+        assert_eq!(pending_before.len(), 1);
+        assert!(
+            drain_removed_replies(
+                "desktop",
+                proved,
+                &mut client,
+                &control,
+                &local,
+                &mut clean_gen,
+            )
+            .is_ok()
+        );
+        assert_eq!(clean_gen, control.removed_replies_gen());
+        assert!(
+            local
+                .lock()
+                .unwrap()
+                .pending_device_removal_replies("desktop")
+                .unwrap()
+                .is_empty()
+        );
+        let duplicate = client
+            .relay(
+                Relay::Reply {
+                    id: pending_before[0].reply_id,
+                    lineage: pending_before[0].lineage,
+                    title: pending_before[0].title.clone(),
+                    reply_to: pending_before[0].original_id,
+                    body: pending_before[0].body.clone(),
+                    wait_ms: None,
+                },
+                Instant::now() + REQUEST,
+            )
+            .unwrap();
+        assert!(matches!(duplicate, Some(RelayReply::Replied { .. })));
+        let remote_replies = device_registry
+            .lock()
+            .unwrap()
+            .peek_messages(
+                Some(there),
+                &Inbox {
+                    all: false,
+                    replies_to: Some(orig.id),
+                },
+            )
+            .unwrap();
+        assert_eq!(remote_replies.len(), 1);
+        let delivered = &remote_replies[0];
+        assert_eq!(delivered.id, removal_reply_id(orig.id));
+        assert_eq!(delivered.reply_to, Some(orig.id));
+        assert_eq!(delivered.to.lineage, Some(there));
+        assert!(
+            delivered.body.contains("Worker's chat"),
+            "{}",
+            delivered.body
+        );
+
+        // 3. A permanently refused reply (original unknown on remote) is cleared
+        // once `wake_for_removed_reply` bumps the dirty generation so the
+        // watcher does not retry it forever.
+        let unknown = Message {
+            id: MessageId::new(),
+            from: carried.from.clone(),
+            to: carried.to.clone(),
+            reply_to: None,
+            body: "never existed on remote".into(),
+            wait_until_ms: None,
+            state: State::Pending,
+            created_ms: now(),
+        };
+        {
+            let mut reg = local.lock().unwrap();
+            reg.keep_carried_message(&unknown, "desktop").unwrap();
+            let handoff = reg
+                .hand_message_to_agent(
+                    unknown.id,
+                    here.0,
+                    &agent.origin,
+                    &Submit {
+                        name: None,
+                        destination: Destination::Existing(agent.id),
+                        prompt: unknown.body.clone(),
+                        idempotency_key: format!("{MESSAGE_RUN_KEY}{}", unknown.id),
+                    },
+                    false,
+                    now(),
+                )
+                .unwrap();
+            let MessageHandoff::Accepted(queued) = handoff else {
+                panic!("expected queued run");
+            };
+            reg.drop_waiting_run(
+                agent.id,
+                queued.run.id,
+                false,
+                "Removed",
+                "Worker",
+                Some("Worker"),
+                Some(here.0),
+                now(),
+            )
+            .unwrap()
+            .unwrap();
+        }
+        // Without a dirty bump, steady-state ticks skip scanning SQLite.
+        assert!(
+            drain_removed_replies(
+                "desktop",
+                proved,
+                &mut client,
+                &control,
+                &local,
+                &mut clean_gen,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            local
+                .lock()
+                .unwrap()
+                .pending_device_removal_replies("desktop")
+                .unwrap()
+                .len(),
+            1
+        );
+        // Waking for the new removal reply bumps the generation and drains it.
+        control.wake_for_removed_reply();
+        assert!(
+            drain_removed_replies(
+                "desktop",
+                proved,
+                &mut client,
+                &control,
+                &local,
+                &mut clean_gen,
+            )
+            .is_ok()
+        );
+        assert_eq!(clean_gen, control.removed_replies_gen());
+        assert!(
+            local
+                .lock()
+                .unwrap()
+                .pending_device_removal_replies("desktop")
+                .unwrap()
+                .is_empty()
+        );
     }
 }

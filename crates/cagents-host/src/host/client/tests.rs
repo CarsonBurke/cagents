@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::model::TerminalId;
+use crate::{model::TerminalId, terminal_ipc::capabilities::read_hello};
 
 #[test]
 fn command_run_refuses_an_unavailable_command_without_launching() {
@@ -3056,6 +3056,7 @@ fn explicit_close_retains_registered_original_until_actual_holder_receipt() {
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     let handle = crate::terminal::TerminalHandle::spawn(
         source.clone(),
@@ -6071,6 +6072,218 @@ fn capability_hello_answers_only_clients_that_offered_capabilities() {
     }
 }
 
+/// A client in the range gets its answers in its own number, to a request made
+/// by name as to any other, and keeps to the number it began with.
+#[test]
+fn every_protocol_in_the_range_is_answered_in_its_own_number() {
+    use crate::terminal_ipc::{
+        OLDEST_PROTOCOL,
+        named::{Frame, NamedEnvelope, Operation, WorkspaceSequence, WorkspaceSequenceReply},
+        read_frame, write_frame,
+    };
+
+    let (proof, host) = panic_test_host("protocol-range");
+    let directory = crate::fixture_tempdir().unwrap();
+    host.lock().unwrap().install_model(
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+    );
+    for protocol in OLDEST_PROTOCOL..=PROTOCOL_VERSION {
+        let (mut client, daemon) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+        let shared = Arc::clone(&host);
+        let server = thread::spawn(move || serve_fixture_user(daemon, 1, shared));
+        let ask = |request_id, request| ClientEnvelope {
+            version: protocol,
+            request_id,
+            proof: Some(proof.clone()),
+            request,
+        };
+        let connect = ask(
+            1,
+            ClientRequest::Connect {
+                expected_host: Some(proof.clone()),
+                resume: Vec::new(),
+            },
+        );
+        write_frame(&mut client, &Capabilities::supported().with_frame(connect)).unwrap();
+        let hello = read_hello::<ServerEnvelope>(&mut client, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello.envelope.version, protocol);
+        let capability = WorkspaceSequence::CAPABILITY;
+        assert!(
+            hello
+                .capabilities
+                .unwrap()
+                .is_some_and(|names| names.contains(capability))
+        );
+
+        write_frame(&mut client, &ask(2, ClientRequest::List)).unwrap();
+        let listed: ServerEnvelope = read_frame(&mut client).unwrap().unwrap();
+        assert_eq!((listed.version, listed.request_id), (protocol, Some(2)));
+
+        let named = |version, request_id| {
+            NamedEnvelope::new(
+                version,
+                request_id,
+                proof.clone(),
+                capability,
+                WorkspaceSequence,
+            )
+            .unwrap()
+        };
+        write_frame(&mut client, &named(protocol, 3).wire()).unwrap();
+        let Frame::Named(reply) = FrameCodec::new(MAX_FRAME_BYTES)
+            .read_decoding(&mut client, Frame::<ServerEnvelope>::decode)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("a request made by name is answered by name")
+        };
+        assert_eq!((reply.version, reply.request_id), (protocol, 3));
+        reply.decode_payload::<WorkspaceSequenceReply>().unwrap();
+
+        write_frame(&mut client, &named(protocol + 1, 4).wire()).unwrap();
+        let refused: ServerEnvelope = read_frame(&mut client).unwrap().unwrap();
+        assert_eq!((refused.version, refused.request_id), (protocol, Some(4)));
+        assert!(matches!(
+            refused.message,
+            ServerMessage::Error(error) if error.code == ProtocolErrorCode::UnsupportedVersion
+        ));
+        drop(client);
+        server.join().unwrap();
+    }
+}
+
+/// A client newer than this daemon learns the daemon's protocol from the
+/// refusal, and is served once it greets again in that one.
+#[test]
+fn a_newer_client_is_served_after_it_greets_again_in_this_protocol() {
+    use crate::terminal_ipc::{read_frame, write_frame};
+
+    let (proof, host) = panic_test_host("greeted-again");
+    let directory = crate::fixture_tempdir().unwrap();
+    host.lock().unwrap().install_model(
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+    );
+    let (mut client, daemon) = UnixStream::pair().unwrap();
+    client.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+    let server = thread::spawn(move || serve_fixture_user(daemon, 1, host));
+    let greet = |version| {
+        Capabilities::supported().with_frame(ClientEnvelope {
+            version,
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: Some(proof.clone()),
+                resume: Vec::new(),
+            },
+        })
+    };
+    write_frame(&mut client, &greet(PROTOCOL_VERSION + 1)).unwrap();
+    let refused: ServerEnvelope = read_frame(&mut client).unwrap().unwrap();
+    assert_eq!(
+        (refused.version, refused.request_id),
+        (PROTOCOL_VERSION, Some(1))
+    );
+    assert!(matches!(
+        refused.message,
+        ServerMessage::Error(error) if error.code == ProtocolErrorCode::UnsupportedVersion
+    ));
+
+    write_frame(&mut client, &greet(PROTOCOL_VERSION)).unwrap();
+    let hello = read_hello::<ServerEnvelope>(&mut client, MAX_FRAME_BYTES)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        hello.envelope.message,
+        ServerMessage::Response {
+            response: ServerResponse::Connected { .. }
+        }
+    ));
+    let list = ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: 2,
+        proof: Some(proof.clone()),
+        request: ClientRequest::List,
+    };
+    write_frame(&mut client, &list).unwrap();
+    let listed: ServerEnvelope = read_frame(&mut client).unwrap().unwrap();
+    assert_eq!(
+        (listed.version, listed.request_id),
+        (PROTOCOL_VERSION, Some(2))
+    );
+    drop(client);
+    server.join().unwrap();
+}
+
+/// A view that resumes its terminal with its hello hears what it goes on with,
+/// and nothing the daemon wouldn't do for it.
+#[test]
+fn a_resuming_hello_is_answered_what_a_view_goes_on_with() {
+    use crate::terminal_ipc::{capabilities::Capability, write_frame};
+
+    let (_, host) = panic_test_host("resuming-hello");
+    let device_id = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
+    host.set_device_id(Some(device_id));
+    let leaving = Capabilities::only(Capability::DaemonLeaving);
+    let identity = Capabilities::only(Capability::DeviceIdentity);
+    for (offer, expected) in [
+        (None, None),
+        (Some(Capabilities::default()), Some(Capabilities::default())),
+        (Some(leaving), Some(leaving)),
+        (Some(identity), Some(identity)),
+        (
+            Some(Capabilities::supported()),
+            Some(
+                identity
+                    .with(Capability::DaemonLeaving)
+                    .with(Capability::TerminalTyping),
+            ),
+        ),
+    ] {
+        let (mut client, daemon) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+        let host = Arc::clone(&host);
+        let server = thread::spawn(move || serve(daemon, 1, host));
+        let connect = ClientEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: None,
+                resume: vec![ResumeCursor {
+                    terminal_id: TerminalId::new(),
+                    generation: 0,
+                    event_sequence: 0,
+                }],
+            },
+        };
+        match offer {
+            Some(offer) => write_frame(&mut client, &offer.with_frame(connect)).unwrap(),
+            None => write_frame(&mut client, &connect).unwrap(),
+        }
+        let hello = read_hello::<ServerEnvelope>(&mut client, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            hello.envelope.message,
+            ServerMessage::Response {
+                response: ServerResponse::Connected { .. },
+            }
+        ));
+        assert_eq!(hello.capabilities.unwrap(), expected);
+        assert_eq!(
+            hello.device_id,
+            expected
+                .filter(|answer| answer.contains(Capability::DeviceIdentity))
+                .map(|_| device_id)
+        );
+        drop(client);
+        server.join().unwrap();
+    }
+}
+
 #[test]
 fn device_identity_hello_refuses_a_different_device_before_resuming() {
     use crate::terminal_ipc::{capabilities::Capability, write_frame};
@@ -6759,6 +6972,128 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
         .handle
         .clone();
     assert!(handle.transcript_location().is_some());
+    handle
+        .shutdown_until(Instant::now() + Duration::from_secs(5))
+        .unwrap();
+}
+
+#[test]
+fn device_terminal_recovery_returns_none_for_verified_closed_receipt_on_automatic_open() {
+    use crate::{
+        control::ControlClient,
+        daemon::{HostLease, RuntimePaths},
+        model::{LaunchRecipe, TerminalContinuity, TerminalSession},
+        terminal_ipc::named::{RecoverTerminal, TerminalRecoveryOpen},
+    };
+
+    let name = thread::current().name().unwrap().to_owned();
+    let Some(root) = super::super::exit_drain_tests::private_runtime_case(&name, None) else {
+        return;
+    };
+    let proof = HostSessionProof {
+        host_session_id: uuid::Uuid::new_v4().to_string().into(),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: uuid::Uuid::new_v4().to_string().into(),
+    };
+    let paths = RuntimePaths::discover().unwrap();
+    let _lease = HostLease::acquire(&paths, &proof).unwrap();
+    let _listener = std::os::unix::net::UnixListener::bind(&paths.socket).unwrap();
+    let mut state = HostState::new(proof.clone());
+    let proc_root = root.join("proc");
+    std::fs::create_dir(&proc_root).unwrap();
+    state.terminal_recovery_proc_root = Some(proc_root);
+    let host = Arc::new(super::super::state::HostLock::new(state));
+
+    let source = TerminalSession {
+        id: TerminalId::new(),
+        launch: LaunchRecipe {
+            program: "/bin/cat".into(),
+            arguments: Vec::new(),
+            working_directory: root,
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        },
+        transcript_path: None,
+        resume_hint: None,
+        owned_codex_listener: None,
+        predecessor: None,
+        recovery_origin: None,
+        continuity: TerminalContinuity::Live {
+            host_session_id: "departed".into(),
+            boot_id: proof.boot_id.clone(),
+            host_incarnation: "departed".into(),
+        },
+    };
+    let holders = paths.socket.parent().unwrap().join("holders");
+    crate::secure_file::prepare_private_directory(&holders).unwrap();
+    let current = crate::terminal::holder::Process::read(std::process::id() as i32).unwrap();
+    let dead = crate::terminal::holder::Process {
+        pid: current.pid,
+        start: current.start.wrapping_add(1),
+    };
+    let record = crate::terminal::holder::Record {
+        version: 5,
+        build: None,
+        kind: crate::daemon::holder_registry::Kind::Terminal,
+        application: crate::instance::APPLICATION_ID.into(),
+        boot: proof.boot_id,
+        terminal: source.id,
+        holder: dead.clone(),
+        root: dead,
+    };
+    let recovery = crate::terminal::holder::Recovery {
+        source: source.clone(),
+        previous_sources: Vec::new(),
+        relaunches: Vec::new(),
+        options: crate::terminal::TerminalSpawnOptions::default(),
+        execution_environment: None,
+        execution_recipe: None,
+        archived_history: None,
+        launched_ceiling: None,
+    };
+    crate::terminal::holder::cleanup::publish_in(&holders, &record, &recovery).unwrap();
+
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let daemon_host = Arc::clone(&host);
+    let server = thread::spawn(move || serve_fixture_user(peer, 1, daemon_host));
+    let mut client = ControlClient::from_stream(stream).unwrap();
+
+    // Automatic open (`explicit_retry: false`) must not spawn or error — it
+    // returns `Ok(None)` so the caller offers relaunch.
+    let automatic = client
+        .recover_terminal_on_device(RecoverTerminal {
+            source: source.clone(),
+            open: Some(Box::new(TerminalRecoveryOpen {
+                explicit_retry: false,
+                options: Default::default(),
+                capture: None,
+            })),
+        })
+        .expect("automatic open of already-closed terminal should settle as None");
+    assert!(automatic.is_none());
+    assert!(client.list().unwrap().is_empty());
+
+    // Explicit retry (`explicit_retry: true`) still launches cleanly.
+    let retried = client
+        .recover_terminal_on_device(RecoverTerminal {
+            source: source.clone(),
+            open: Some(Box::new(TerminalRecoveryOpen {
+                explicit_retry: true,
+                options: Default::default(),
+                capture: None,
+            })),
+        })
+        .expect("explicit retry should relaunch cleanly")
+        .expect("explicit retry should return an attached worker");
+    assert!(retried.started_here);
+    assert_eq!(retried.session.predecessor, Some(source.id));
+    assert_eq!(client.list().unwrap().len(), 1);
+
+    drop(client);
+    server.join().unwrap();
+    let handle = host.lock().unwrap().terminals[&retried.session.id]
+        .handle
+        .clone();
     handle
         .shutdown_until(Instant::now() + Duration::from_secs(5))
         .unwrap();

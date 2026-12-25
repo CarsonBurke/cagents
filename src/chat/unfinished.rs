@@ -120,6 +120,10 @@ pub struct Reply {
     /// None from a daemon that predates it, which would refuse that.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting: Vec<Chat>,
+    /// Those of `waiting`, by their chat, that go on only once a later version
+    /// of cagents is back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_for_newer: Vec<TerminalId>,
 }
 
 /// Says that `commands` were still running, each by what it does where the

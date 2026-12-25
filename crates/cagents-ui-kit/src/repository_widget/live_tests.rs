@@ -705,8 +705,12 @@ async fn a_pane_opened_for_one_linked_file_edits_what_the_link_leads_to() {
     assert!(matches!(browsing.document, DocumentState::ReadOnly { .. }));
 }
 
-/// Edits a crash left behind come back with their file, and wait for the
-/// reader before they are saved over it.
+fn on_this_computer(path: &Path) -> crate::editor::unsaved::Place {
+    crate::editor::unsaved::Place::new(None, path.to_owned())
+}
+
+/// Edits a crash left behind come back with their file, unsaved as they were,
+/// and wait for the reader only where the file is not as they were made to.
 #[tokio::test]
 async fn edits_a_crash_left_behind_come_back_with_their_file() {
     if test_support::isolated_test(
@@ -717,9 +721,8 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
     let copies = tempfile::tempdir().unwrap();
     crate::editor::unsaved::keep_in(copies.path().join("unsaved"));
     for (case, on_disk) in [
-        ("kept", Some("text")),
-        ("saved by hand", Some("text")),
-        ("reloaded", Some("text")),
+        ("saved", Some("text")),
+        ("discarded", Some("text")),
         ("undone", Some("text")),
         ("already there", Some("my text")),
         ("gone", None),
@@ -732,7 +735,7 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
         let path = root.path().join("live.txt");
         crate::editor::unsaved::leave_for_test(
             &copies.path().join("unsaved"),
-            &path,
+            &on_this_computer(&path),
             "text",
             "my text",
         );
@@ -743,17 +746,21 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
         assert!(runtime.configure_save_recovery(Default::default(), vec![root.path().to_owned()]));
         runtime.set_auto_save(true);
         assert_eq!(runtime.editor_text().as_deref(), Some("my text"), "{case}");
-        let left = || crate::editor::unsaved::find(&path, None).map(|found| found.text);
+        let left =
+            || crate::editor::unsaved::find(&on_this_computer(&path)).map(|found| found.text);
         if case == "already there" {
             assert!(!runtime.is_dirty() && !runtime.has_save_conflict());
             assert_eq!(left(), None);
             continue;
         }
-        assert!(runtime.is_dirty() && runtime.has_save_conflict(), "{case}");
-        assert!(runtime.auto_save_revision().is_none(), "{case}");
+        let newer = on_disk == Some("newer");
+        let asks = newer || case == "gone";
+        assert!(runtime.is_dirty(), "{case}");
+        assert_eq!(runtime.has_save_conflict(), asks, "{case}");
+        assert_eq!(runtime.save_error().is_some(), case == "gone", "{case}");
+        assert_eq!(runtime.auto_save_revision().is_none(), asks, "{case}");
         assert_eq!(left().as_deref(), Some("my text"), "{case}");
         // Closing it says that the file is newer only where it is.
-        let newer = on_disk == Some("newer");
         let closing = if newer {
             ClosingSave::Overwrite
         } else {
@@ -778,25 +785,26 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
                     overwrite: false,
                 }
             }
-            "kept" | "kept over newer" => RepositoryAction::KeepBufferVersion { card },
-            "saved by hand" => RepositoryAction::Save {
+            "kept over newer" => RepositoryAction::KeepBufferVersion { card },
+            "saved" => RepositoryAction::Save {
                 card,
                 overwrite: false,
             },
-            "reloaded" | "newer reloaded" => RepositoryAction::Reload { card },
+            "discarded" => RepositoryAction::DiscardEdits { card },
+            "newer reloaded" => RepositoryAction::Reload { card },
             _ => RepositoryAction::Undo { card },
         };
         let task = runtime.update(action);
         settle(&mut runtime, task).await;
         assert!(!runtime.has_save_conflict(), "{case}");
-        if case.starts_with("kept") {
+        if case == "kept over newer" {
             assert!(runtime.auto_save_revision().is_some());
             let task = runtime.request_save(card, false);
             settle(&mut runtime, task).await;
         }
         let expected = if matches!(
             case,
-            "reloaded" | "undone" | "newer reloaded" | "newer undone"
+            "discarded" | "undone" | "newer reloaded" | "newer undone"
         ) {
             on_disk.unwrap()
         } else {
@@ -830,6 +838,58 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
     }
 }
 
+/// The caret, the selection and what is in view are places in the unsaved
+/// text, which can be longer than the file.
+#[tokio::test]
+async fn unsaved_text_comes_back_with_the_readers_place_in_it() {
+    if test_support::isolated_test(
+        "repository_widget::live_tests::unsaved_text_comes_back_with_the_readers_place_in_it",
+    ) {
+        return;
+    }
+    let copies = tempfile::tempdir().unwrap();
+    crate::editor::unsaved::keep_in(copies.path().join("unsaved"));
+    let root = retained_save_tests::Checkout::new();
+    let path = root.path().join("live.txt");
+    std::fs::write(&path, "first\nlast\n").unwrap();
+    crate::editor::unsaved::leave_for_test(
+        &copies.path().join("unsaved"),
+        &on_this_computer(&path),
+        "first\nlast\n",
+        "first\nsecond\nthird, typed\nlast\n",
+    );
+    let position = |line, column| crate::model::EditorPosition { line, column };
+    let place = crate::model::EditorNavigation {
+        caret: position(2, 12),
+        selection: Some(position(1, 3)),
+        scroll_line: 1,
+        scroll_vertical: 4.0,
+        scroll_horizontal: 0.0,
+    };
+    let card = CardId::new();
+    let opened_at = async |line: Option<usize>| {
+        let mut runtime = RepositoryRuntime::new_directory(RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: root.path().into(),
+            worktree: root.path().into(),
+            selected_file: Some("live.txt".into()),
+            reveal: None,
+        });
+        let task = runtime.open_file(card, "live.txt".into());
+        runtime.restore_opening_editor(place);
+        if let Some(line) = line {
+            runtime.go_to_line_on_open(line, None);
+        }
+        settle(&mut runtime, task).await;
+        assert!(runtime.is_dirty() && !runtime.has_save_conflict());
+        runtime.navigation().unwrap().editor.unwrap()
+    };
+    assert_eq!(opened_at(None).await, place);
+    // A line of the file asked for meanwhile, the last here, is where that
+    // line now is.
+    assert_eq!(opened_at(Some(2)).await.caret, position(3, 0));
+}
+
 /// A power cut can undo a save the disk didn't confirm. Its text is then
 /// offered again, but not over what anybody wrote since.
 #[tokio::test]
@@ -859,7 +919,7 @@ async fn text_of_an_unconfirmed_save_is_kept() {
             })
             .unwrap();
     };
-    let left = || crate::editor::unsaved::find(&path, None).map(|found| found.text);
+    let left = || crate::editor::unsaved::find(&on_this_computer(&path)).map(|found| found.text);
     for confirmed in [false, true] {
         write("text", -60);
         let (card, mut runtime) = opened(root.path(), "live.txt").await;
@@ -908,7 +968,11 @@ async fn text_of_an_unconfirmed_save_is_kept() {
         let expected = if confirmed { "text" } else { "mine" };
         assert_eq!(runtime.editor_text().as_deref(), Some(expected));
         assert_eq!(runtime.has_save_conflict(), !confirmed);
-        assert!(runtime.newer_on_disk().is_none());
+        // The file is the older one here, so nothing calls it newer.
+        assert_eq!(
+            runtime.newer_on_disk(),
+            (!confirmed).then_some(OTHER_ON_DISK)
+        );
 
         // The save lasted after all.
         write("mine", -60);
@@ -934,7 +998,7 @@ async fn recovered_edits_of_an_older_file_stay_a_choice_when_it_comes_back() {
         let path = root.path().join("live.txt");
         crate::editor::unsaved::leave_for_test(
             &copies.path().join("unsaved"),
-            &path,
+            &on_this_computer(&path),
             "first",
             "my text",
         );
@@ -1242,7 +1306,12 @@ async fn text_older_than_the_file_is_always_asked_about() {
         std::fs::write(&path, "v1").unwrap();
         if recovered {
             let directory = copies.path().join("unsaved");
-            crate::editor::unsaved::leave_for_test(&directory, &path, "v0", "mine");
+            crate::editor::unsaved::leave_for_test(
+                &directory,
+                &on_this_computer(&path),
+                "v0",
+                "mine",
+            );
         }
         let (card, mut runtime) = opened(root.path(), "live.txt").await;
         assert!(runtime.configure_save_recovery(Default::default(), vec![root.path().to_owned()]));
@@ -3238,55 +3307,244 @@ async fn a_staged_change_with_unsaved_edits_is_found_in_its_commit() {
     assert_eq!(runtime.diff_basis, head_change(root, "HEAD"));
 }
 
-/// The pane's own read while Git doesn't say where the change went. Returns how
-/// often it was asked.
-async fn refresh_unanswered(runtime: &mut RepositoryRuntime, card: CardId) -> usize {
+/// The pane's own read while Git is still looking for where the change went.
+/// Returns the answers it will give.
+async fn refresh_searching(runtime: &mut RepositoryRuntime, card: CardId) -> Vec<RepositoryAction> {
     let mut tasks = vec![runtime.refresh_visible(card)];
-    let mut failed = 0;
+    let mut answers = Vec::new();
     while let Some(task) = tasks.pop() {
         let Some(mut stream) = iced::runtime::task::into_stream(task) else {
             continue;
         };
         while let Some(action) = stream.next().await {
-            if let iced::runtime::Action::Output(mut action) = action {
-                if let RepositoryAction::DiffBasisRefreshed { result, .. } = &mut action {
-                    *result = Err("Git didn't answer".into());
-                    failed += 1;
+            if let iced::runtime::Action::Output(action) = action {
+                if matches!(action, RepositoryAction::DiffBasisRefreshed { .. }) {
+                    answers.push(action);
+                } else {
+                    tasks.push(runtime.update(action));
                 }
-                tasks.push(runtime.update(action));
             }
         }
     }
-    failed
+    answers
+}
+
+/// The pane's own read while Git doesn't say where the change went. Returns how
+/// often it was asked.
+async fn refresh_unanswered(runtime: &mut RepositoryRuntime, card: CardId) -> usize {
+    let answers = refresh_searching(runtime, card).await;
+    let asked = answers.len();
+    for mut answer in answers {
+        if let RepositoryAction::DiffBasisRefreshed { result, .. } = &mut answer {
+            *result = Err("Git didn't answer".into());
+        }
+        let task = runtime.update(answer);
+        settle(runtime, task).await;
+    }
+    asked
 }
 
 /// Git failing to say where the change went doesn't make it a discarded one.
-/// The rows stay, and the next status asks again.
+/// The rows stay, the pane says so, and it is asked again once a commit lands or
+/// after a while.
 #[tokio::test]
 async fn a_failed_search_for_the_change_being_read_is_tried_again() {
+    for commits in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (card, mut runtime) = reading_change(root, false).await;
+        git(root, &["commit", "-qam", "two"]);
+        for asked in [1, 0] {
+            assert_eq!(refresh_unanswered(&mut runtime, card).await, asked);
+            assert!(runtime.search_failed() && !runtime.lost_change());
+            assert_eq!(tests::top_text(&runtime), "line 120");
+        }
+        let change = if commits {
+            git(root, &["commit", "-qm", "three", "--allow-empty"]);
+            head_change(root, "HEAD~1")
+        } else {
+            runtime.departed.as_mut().unwrap().search = Search::Failed {
+                retry_at: Instant::now(),
+            };
+            head_change(root, "HEAD")
+        };
+        refresh(&mut runtime, card).await;
+        assert_reading(&runtime, &change);
+    }
+}
+
+/// A commit is on screen as it was. When Git fails to say what became of it, it
+/// is searched for with the next lists. Then the pane says so, and asks again
+/// after a while or once `HEAD` moves.
+#[tokio::test]
+async fn a_failed_search_for_the_commit_being_read_is_tried_again() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let (card, mut runtime) = reading_change(root, false).await;
     git(root, &["commit", "-qam", "two"]);
-    assert_eq!(refresh_unanswered(&mut runtime, card).await, 1);
-    assert!(runtime.finds_change() && !runtime.lost_change());
-    assert_eq!(tests::top_text(&runtime), "line 120");
-
     refresh(&mut runtime, card).await;
     let committed = head_change(root, "HEAD");
     assert_reading(&runtime, &committed);
 
-    // A commit is on screen as it was. It is searched for with the next lists,
-    // but not with each of them until `HEAD` moves.
     git(root, &["commit", "-qm", "reworded", "--amend"]);
     for asked in [1, 1, 1, 0, 0] {
         assert_eq!(refresh_unanswered(&mut runtime, card).await, asked);
     }
     assert_reading(&runtime, &committed);
-    assert!(!runtime.finds_change());
+    assert!(runtime.search_failed());
+    assert!(runtime.search_wait().unwrap() > SEARCH_RETRY / 2);
+    runtime.departed.as_mut().unwrap().search = Search::Failed {
+        retry_at: Instant::now(),
+    };
+    for asked in [1, 0] {
+        assert_eq!(refresh_unanswered(&mut runtime, card).await, asked);
+        assert!(runtime.search_failed());
+    }
     git(root, &["commit", "-qm", "reworded again", "--amend"]);
     refresh(&mut runtime, card).await;
     assert_reading(&runtime, &head_change(root, "HEAD"));
+    assert!(!runtime.search_failed());
+}
+
+/// `HEAD` moves on while it is searched for the change being read. What it has
+/// then is searched once that ends, with no other list read.
+#[tokio::test]
+async fn a_head_that_moves_during_a_search_is_searched_after_it() {
+    for committed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (card, mut runtime) = reading_change(root, false).await;
+        if committed {
+            git(root, &["commit", "-qam", "two"]);
+            refresh(&mut runtime, card).await;
+            git(root, &["commit", "-qm", "three", "--allow-empty"]);
+        } else {
+            git(root, &["stash", "-q"]);
+        }
+        let answers = refresh_searching(&mut runtime, card).await;
+        assert_eq!(answers.len(), 1);
+
+        if committed {
+            git(root, &["reset", "-q", "--soft", "HEAD~1"]);
+            git(root, &["commit", "-qm", "two again", "--amend"]);
+        } else {
+            git(root, &["stash", "pop", "-q"]);
+            git(root, &["commit", "-qam", "two"]);
+        }
+        assert!(refresh_searching(&mut runtime, card).await.is_empty());
+        assert!(runtime.finds_change());
+        for answer in answers {
+            let task = runtime.update(answer);
+            settle(&mut runtime, task).await;
+        }
+        assert_reading(&runtime, &head_change(root, "HEAD"));
+    }
+}
+
+/// A device whose checkout is a folder here.
+#[derive(Debug, Clone, Default)]
+struct CheckoutDevice {
+    /// What it answers instead of whether `HEAD` has a commit.
+    refusal: Option<String>,
+    /// The questions about history it was asked.
+    asked: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+impl DeviceFiles for CheckoutDevice {
+    fn connect(&self) -> Result<Box<dyn crate::device_folders::DeviceSession>, String> {
+        Ok(Box::new(self.clone()))
+    }
+
+    fn save(
+        &self,
+        request: crate::repository::editor_file::FileWriteRequest,
+    ) -> Result<
+        crate::repository::editor_file::FileWriteOutcome,
+        crate::device_service::FileSaveFailure,
+    > {
+        panic!("nothing is saved to {}", request.path.display());
+    }
+}
+
+impl crate::device_folders::DeviceSession for CheckoutDevice {
+    fn entries(
+        &mut self,
+        path: &Path,
+    ) -> Result<(PathBuf, Vec<crate::device_service::Entry>), String> {
+        Err(format!("{} isn't listed", path.display()))
+    }
+
+    fn repository(
+        &mut self,
+        request: crate::repository::RepositoryRequest,
+    ) -> Result<crate::repository::RepositoryReply, String> {
+        use crate::repository::RepositoryRequest;
+
+        let question = match &request {
+            RepositoryRequest::InHistory { .. } => Some("whether HEAD has it"),
+            RepositoryRequest::History(_) => Some("a page"),
+            _ => None,
+        };
+        self.asked.lock().unwrap().extend(question);
+        if let Some(refusal) = &self.refusal
+            && matches!(request, RepositoryRequest::InHistory { .. })
+        {
+            return Err(refusal.clone());
+        }
+        cagents_source_control::answer_repository(request, &CancellationToken::new())
+    }
+
+    fn lost(&self) -> bool {
+        false
+    }
+}
+
+/// A commit made on top of the one being read costs a device one question. One
+/// from before that question still answers from its history, but one that can't
+/// answer isn't asked for it as well.
+#[tokio::test]
+async fn a_device_pages_no_history_for_a_commit_head_still_has() {
+    let outdated = format!(
+        "{}: unknown variant `InHistory`",
+        crate::repository::UNREADABLE_REQUEST
+    );
+    for (refusal, asked, answered) in [
+        (None, &["whether HEAD has it"][..], true),
+        (Some(outdated), &["whether HEAD has it", "a page"][..], true),
+        (
+            Some("git timed out".to_owned()),
+            &["whether HEAD has it"][..],
+            false,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (card, mut runtime) = reading_change(root, false).await;
+        let device = CheckoutDevice {
+            refusal,
+            ..CheckoutDevice::default()
+        };
+        runtime.set_file_host(FileHost::Device(Arc::new(device.clone())));
+        git(root, &["commit", "-qam", "two"]);
+        refresh(&mut runtime, card).await;
+        let committed = head_change(root, "HEAD");
+        assert_reading(&runtime, &committed);
+
+        device.asked.lock().unwrap().clear();
+        git(root, &["commit", "-qm", "three", "--allow-empty"]);
+        refresh(&mut runtime, card).await;
+        assert_reading(&runtime, &committed);
+        assert_eq!(*device.asked.lock().unwrap(), asked);
+        assert_eq!(runtime.search_wait().is_none(), answered);
+        if !answered {
+            continue;
+        }
+
+        git(root, &["reset", "-q", "--soft", "HEAD~1"]);
+        git(root, &["commit", "-qm", "two again", "--amend"]);
+        refresh(&mut runtime, card).await;
+        assert_reading(&runtime, &head_change(root, "HEAD"));
+    }
 }
 
 /// A staged change that was edited again before all of it was committed.

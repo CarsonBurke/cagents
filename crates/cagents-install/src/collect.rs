@@ -257,6 +257,7 @@ mod tests {
                     version: "4".into(),
                     verified: false,
                     tried: false,
+                    asked: false,
                 });
             })
             .unwrap();
