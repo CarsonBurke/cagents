@@ -549,8 +549,11 @@ mod tests {
         };
         let (mut runtime, _handle) = view::prepared_runtime_for_test(&[item.clone()]);
         {
-            let mut cache = runtime.cache.edit();
-            let cached = cache.get_mut(&item.id).expect("prepared image cache entry");
+            let cached = runtime
+                .cache
+                .edit()
+                .get_mut(&item.id)
+                .expect("prepared image cache entry");
             cached.image = None;
             cached.image_unavailable = true;
             cached.image_unreadable = false;
