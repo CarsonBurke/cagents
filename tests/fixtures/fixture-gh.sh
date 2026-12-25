@@ -975,7 +975,7 @@ api() {
         shift
     done
     # The one field a review's mutation asks for.
-    case $query in 'mutation('*) mutation=${query#*\{} mutation=${mutation%%\(*} ;; esac
+    case $query in 'mutation('*) mutation=${query#*\{}; mutation=${mutation%%\(*} ;; esac
     # As in gh, parameters make a request a POST unless a method is given.
     if [ -z "$method" ]; then
         if "$fields"; then method=POST; else method=GET; fi
