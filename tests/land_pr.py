@@ -1356,9 +1356,20 @@ unittest.main()
         self.pr(body="Repairs #3839")
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("#9098", self.output)
+        self.assertNotIn('"Repairs #3839"', self.output)
         self.pr(body="Repairs #3839 and repairs #9098")
         self.assertEqual(self.run_land(), 0, self.output)
         self.assertTrue(self.merged()["commit_message"].endswith("\n\nRepairs #3839\n\nRepairs #9098"), self.merged())
+
+    def test_one_refusal_names_every_issue(self):
+        self.cargo_feature("crates/os/src/lib.rs")
+        broken = {"github_compile": self.github_run(red=("cli",), issue=9099)["github"]}
+        self.sentinel(red=("host",), **self.github_run(), **broken)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("main's tests fail in the host lane at cccccccccccc (#3839), main's Rust run on GitHub fails in the host lane "
+                      "at dddddddddddd (#9098) and main does not compile on GitHub in the cli lane at dddddddddddd (#9099), "
+                      "and #7 changes what they build", self.output)
+        self.assertIn('add "Repairs #3839", "Repairs #9098" and "Repairs #9099" to its description', self.output)
 
     def test_a_dry_run_reports_the_red_lane_refusal(self):
         self.sentinel(red=("host", "cli"))
@@ -1488,8 +1499,8 @@ unittest.main()
         self.assertEqual(defaults("cagents"), {"off": False, "on": True})
         self.assertEqual(defaults("cagents-os"), {"off": True})
 
-    def land_fix_on_main(self, path, message):
-        """Main's failing commit, then a fix to PATH landed after it."""
+    def land_fix_on_main(self, path, message, merged=True):
+        """Main's failing commit, then a fix to PATH landed after it, which the PR has MERGED or not."""
         failing = self.git(self.origin, "rev-parse", "main")
         other = self.root / "other"
         self.git(self.root, "clone", "-q", str(self.origin), str(other))
@@ -1497,10 +1508,113 @@ unittest.main()
         (other / path).write_text("fixed\n")
         self.commit(message, other)
         self.git(other, "push", "-q", "origin", "main")
-        self.git(self.repo, "fetch", "-q", "origin")
-        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
-        self.git(self.repo, "push", "-q", "origin", "feature")
+        if merged:
+            self.git(self.repo, "fetch", "-q", "origin")
+            self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
+            self.git(self.repo, "push", "-q", "origin", "feature")
         return failing
+
+    def land_on_main(self, path, message):
+        """Another commit on main, which the PR does not have."""
+        other = self.root / "other"
+        (other / path).write_text(message)
+        self.commit(message, other)
+        self.git(other, "push", "-q", "origin", "main")
+        return self.git(other, "rev-parse", "HEAD")
+
+    def test_a_landed_fix_counts_for_a_pr_from_before_it(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        failing = self.land_fix_on_main("crates/host/src/fix.rs", "fix: the host lane\n\nRepairs #3839", merged=False)
+        self.sentinel(red=("host",), sha=failing)
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("a fix for the host lane (#3839) is on main", self.output)
+        # Taken back since, it repairs nothing; put back, it does.
+        fix = self.git(self.origin, "rev-parse", "main")
+        undone = self.land_on_main("crates/host/src/fix.rs", f'Revert "fix: the host lane"\n\nThis reverts commit {fix}.')
+        self.assertEqual(self.run_land("--dry-run"), land.REFUSED, self.output)
+        self.land_on_main("crates/host/src/fix.rs", f'Reapply "fix: the host lane"\n\nThis reverts commit {undone}.')
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+
+    def test_a_revert_of_a_likely_commit_is_a_fix(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.land_fix_on_main("crates/host/src/other.rs", "feat: older", merged=False)
+        passed = self.git(self.origin, "rev-parse", "main")
+        beside = self.land_on_main("crates/host/src/beside.rs", "feat: in the range, and not named")
+        suspect = self.land_on_main("crates/host/src/new.rs", "feat: breaks it (#40)")
+        failing = self.land_on_main("crates/host/src/top.rs", "feat: on top")
+
+        def red(*likely, **more):
+            self.sentinel(snapshot={"state": "open", "sha": failing, "red_lanes": ["host"], "passed": passed, "likely": likely} | more)
+            return self.run_land("--dry-run")
+
+        self.land_on_main("crates/host/src/beside.rs", f"revert: beside\n\nThis reverts commit {beside}.")
+        self.assertEqual(red(suspect[:10]), land.REFUSED, self.output)
+        self.assertIn(f"Land the fix first (a revert of {suspect[:12]}, named there as Likely, counts too)", self.output)
+        self.assertEqual(red(), land.REFUSED, self.output)
+        self.assertIn("Land the fix first; if", self.output)
+        undone = self.land_on_main("crates/host/src/new.rs", f"revert: what broke it\n\nThis reverts commit {suspect[:10]}.")
+        self.assertEqual(red(suspect[:10]), 0, self.output)
+        self.assertIn("a fix for the host lane (#3839) is on main", self.output)
+        # It could not break a lane that failed before it landed, and an issue that names nobody accepts no revert.
+        self.assertEqual(red(suspect[:10], failed_at={"host": beside}), land.REFUSED, self.output)
+        self.assertEqual(red(), land.REFUSED, self.output)
+        # GitHub's Revert button names the pull request.
+        self.land_on_main("crates/host/src/new.rs", f"feat: again\n\nThis reverts commit {undone}.")
+        self.assertEqual(red(suspect[:10]), land.REFUSED, self.output)
+        self.land_on_main("crates/host/src/new.rs", 'Revert "feat: breaks it" (#41)\n\nReverts o/r#40')
+        self.assertEqual(red(suspect[:10]), 0, self.output)
+        self.land_on_main("crates/host/src/new.rs", "feat: and again\n\nReverts o/r#41")
+        self.assertEqual(red(suspect[:10]), land.REFUSED, self.output)
+
+    def test_a_revert_names_commits_and_this_repositorys_pull_requests(self):
+        for text, said in (("This reverts commit ABCDEF1234.", ("abcdef1234",)), ("Reverts o/r#12", ("#12",)), ("* Reverts #12\r\n", ("#12",)),
+                           ("Reverts x/y#12", ()), ("It reverts o/r#12", ()), ("```\nReverts o/r#12\n```", ())):
+            with self.subTest(text=text):
+                self.assertEqual(land.landing_checks.reverted(text, "o/r"), said)
+
+    def test_a_refusal_names_the_commit_each_lane_failed_at(self):
+        self.cargo_feature("crates/host/src/lib.rs", "crates/dictate/src/lib.rs")
+        self.sentinel(snapshot={"state": "open", "sha": "c" * 40, "red_lanes": ["dictate", "host"], "failed_at": {"host": "e" * 40}})
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("main's tests fail in the dictate lane at cccccccccccc and in the host lane at eeeeeeeeeeee (#3839)", self.output)
+
+    def test_a_pr_that_reverts_a_likely_commit_lands(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        beside = self.git(self.origin, "rev-parse", "main")
+        self.land_fix_on_main("crates/host/src/new.rs", "feat: breaks it (#40)", merged=False)
+        failing = self.git(self.origin, "rev-parse", "main")
+        self.sentinel(snapshot={"state": "open", "sha": failing, "red_lanes": ["host"], "likely": [failing[:10]]})
+        self.pr(body=f"This reverts commit {beside}.")
+        self.assertEqual(self.run_land("--dry-run"), land.REFUSED, self.output)
+        for body in (f"This reverts commit {failing}.", "Reverts o/r#40"):
+            with self.subTest(body=body):
+                self.pr(body=body)
+                self.assertEqual(self.run_land(), 0, self.output)
+                self.assertIn("which #7 says it repairs", self.output)
+                self.assertTrue(self.merged()["commit_message"].endswith("\n\nRepairs #3839"), self.merged())
+
+    def test_what_repairs_the_compile_issue_repairs_the_lanes_that_did_not_compile(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        failing = self.land_fix_on_main("crates/host/src/fix.rs", "fix: compile again\n\nRepairs #9099", merged=False)
+
+        def land_with(unbuilt, body=""):
+            snapshot = {"state": "open", "sha": failing, "red_lanes": ["host"], "unbuilt": unbuilt}
+            compiled = {"github_compile": self.github_run(red=(), issue=9099)["github"]}
+            self.sentinel(red=(), **self.github_run(snapshot=snapshot), **compiled)
+            self.pr(body=body)
+            return self.run_land("--dry-run")
+
+        self.assertEqual(land_with(["host"]), 0, self.output)
+        self.assertIn("a fix for the host lane (#9098) is on main", self.output)
+        # Never where its tests ran and failed.
+        self.assertEqual(land_with([]), land.REFUSED, self.output)
+        self.assertEqual(land_with([], "Repairs #9099"), land.REFUSED, self.output)
+        # The PR may be that fix. What it says is all that main's history gets.
+        failing = self.git(self.origin, "rev-parse", "main")
+        self.assertEqual(land_with(["host"]), land.REFUSED, self.output)
+        self.assertEqual(land_with(["host"], "Repairs #9099"), 0, self.output)
+        self.assertIn("\n\nRepairs #9099\n", self.output)
+        self.assertNotIn("Repairs #9098", self.output)
 
     def test_a_fix_landed_since_the_red_verdict_lets_others_land_before_the_retest(self):
         self.cargo_feature("crates/host/src/lib.rs")
@@ -1509,6 +1623,14 @@ unittest.main()
         self.sentinel(red=("host",), sha=failing)
         self.assertEqual(self.run_land(), 0, self.output)
         self.assertIn("a fix for the host lane (#3839) is on main, awaiting the sentinel's retest", self.output)
+
+    def test_a_fix_counts_for_a_lane_the_newest_run_has_yet_to_judge(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        failing = self.land_fix_on_main("crates/host/src/fix.rs", "fix: restore the host lane\n\nRepairs #3839")
+        newest = {"state": "open", "sha": self.git(self.origin, "rev-parse", "main"), "red_lanes": ["host", "ui"]}
+        self.sentinel(snapshot=newest | {"failed_at": {"host": failing}})
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("a fix for the host lane (#3839) is on main", self.output)
 
     def test_a_landed_fix_only_covers_the_lanes_it_touches(self):
         self.cargo_feature("crates/host/src/lib.rs")

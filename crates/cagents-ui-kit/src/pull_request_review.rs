@@ -1584,6 +1584,8 @@ impl State {
             ask_agent: None,
             marks_refused: None,
         };
+        // Before the file an effect opens is shown, or not, for them.
+        runtime.set_discussed_files(self.discussed_files());
         for effect in self.take_effects() {
             match effect {
                 Effect::OpenFile {

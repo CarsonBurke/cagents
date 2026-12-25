@@ -7976,6 +7976,7 @@ fn find_request(client: &ClientHandle) -> crate::chat::find::Request {
         retry: false,
         known: None,
         words: false,
+        message: None,
     }
 }
 

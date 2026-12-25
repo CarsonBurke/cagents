@@ -4735,9 +4735,8 @@ impl Cagents {
             .flat_map(|project| {
                 std::iter::once(project.repository.as_path())
                     .chain(
-                        project.repository.parent().filter(|parent| {
-                            sidebar::is_primary_worktree(&project.repository, parent)
-                        }),
+                        Some(project.primary_worktree())
+                            .filter(|primary| *primary != project.repository),
                     )
                     .chain(
                         project
@@ -4772,10 +4771,8 @@ impl Cagents {
             .find(|project| project.id == id)?;
         let roots = std::iter::once(project.repository.clone())
             .chain(
-                project
-                    .repository
-                    .parent()
-                    .filter(|parent| sidebar::is_primary_worktree(&project.repository, parent))
+                Some(project.primary_worktree())
+                    .filter(|primary| *primary != project.repository)
                     .map(Path::to_path_buf),
             )
             .chain(
