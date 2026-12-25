@@ -8,6 +8,7 @@ use cosmic::widget::text_editor;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 
+mod commit;
 mod diagnostics_and_launch;
 mod types;
 use diagnostics_and_launch::*;
@@ -146,6 +147,8 @@ pub(super) struct State {
     commit_directory: PathBuf,
     /// Commit messages this window saved for folders not opened since.
     saved_commits: Vec<crate::model::UnsentDeviceCommit>,
+    /// The commit on its way, for as long as `pending` is one.
+    committing: Option<commit::Committing>,
     busy: bool,
     /// The device this window is switching to, until the switch settles.
     switching: Option<String>,
@@ -631,6 +634,7 @@ impl Default for State {
             commit_message_edited: false,
             commit_directory: PathBuf::new(),
             saved_commits: Vec::new(),
+            committing: None,
             busy: false,
             switching: None,
             ready_switch: None,
@@ -2076,6 +2080,9 @@ impl Cagents {
                     | Action::Path(_)
                     | Action::Pathspec(_)
                     | Action::CommitMessage(_)
+                    | Action::Committed { .. }
+                    | Action::CommitSlow { .. }
+                    | Action::CancelCommit
                     | Action::WorktreeName(_)
                     | Action::WorktreeBranch(_)
                     | Action::DeviceOpened { .. }
@@ -2621,6 +2628,18 @@ impl Cagents {
                 self.device_ui.commit_message_edited = true;
                 return Task::none();
             }
+            Action::Committed { generation, result } => {
+                return self.device_committed(generation, result);
+            }
+            Action::CommitSlow { generation } => {
+                let cancellable = !crate::device::is_remote()
+                    || crate::device_service::repository_change::device_stops_changes();
+                return self.device_commit_slow(generation, cancellable);
+            }
+            Action::CancelCommit => {
+                self.cancel_device_commit();
+                return Task::none();
+            }
             Action::Edit(action) => {
                 let is_edit = action.is_edit();
                 if !is_edit || self.device_ui.file_revision.is_some() {
@@ -3053,16 +3072,6 @@ impl Cagents {
                         if matches!(
                             pending,
                             Some(Operation::Git {
-                                operation: GitOperation::Commit { .. },
-                                ..
-                            })
-                        ) && !self.device_ui.commit_message_edited
-                        {
-                            self.device_ui.commit_message.clear();
-                        }
-                        if matches!(
-                            pending,
-                            Some(Operation::Git {
                                 operation: GitOperation::Worktrees
                                     | GitOperation::CreateWorktree { .. }
                                     | GitOperation::RemoveWorktree { .. },
@@ -3378,6 +3387,13 @@ impl Cagents {
         self.device_ui.notice = None;
         let generation = self.device_ui.generation;
         let writing_file = matches!(operation, Operation::Write { .. });
+        if let Operation::Git {
+            root,
+            operation: GitOperation::Commit { message },
+        } = operation
+        {
+            return self.start_device_commit(generation, root, message);
+        }
         if let Operation::Git {
             operation: GitOperation::RecreateWorktree { path, .. },
             ..
@@ -4180,6 +4196,8 @@ impl Cagents {
         }
         if let Some(caption) = state.queued_browse_caption() {
             rows.push(design::caption(caption).into());
+        } else if let Some(committing) = &state.committing {
+            rows.push(committing.progress());
         } else if state.busy && !state.saving() {
             // A save says so beside the open file's Save.
             rows.push(design::caption("Connecting…").into());
@@ -4264,6 +4282,7 @@ impl Cagents {
                 .into(),
                 widget::row::with_children(vec![
                     crate::ui_controls::field::text("Commit message", &state.commit_message)
+                        .id(widget::Id::new(commit::MESSAGE_ID))
                         .on_input(|value| Message::Device(Action::CommitMessage(value)))
                         .width(Length::Fill)
                         .into(),

@@ -102,7 +102,8 @@ Files and Git work in a device window as they do on this computer: a file opens
 in an editor tab, which edits text up to 8 MiB, and **Source control** commits,
 pulls and pushes on the device. **Browse device files…** in the device menu
 browses any folder there, edits UTF-8 text files up to 512 KiB, and runs Git
-status, unstaged/staged diff, stage, unstage, and commit. It can also list
+status, unstaged/staged diff, stage, unstage, and commit. A commit there waits
+for its hooks and can be cancelled as in **Source control**. It can also list
 worktrees and remove a clean one without forcing deletion.
 
 **Cancel** in **Source control** stops a commit, push, pull or fetch on the

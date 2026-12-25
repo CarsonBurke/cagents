@@ -283,6 +283,16 @@ pub enum Action {
     WorktreeBranch(String),
     CreateWorktreeFromBranch,
     CommitMessage(String),
+    /// What became of the commit.
+    Committed {
+        generation: u64,
+        result: Result<crate::repository::CommitOutcome, String>,
+    },
+    /// The commit has run for a moment, so it may be time to offer its Cancel.
+    CommitSlow {
+        generation: u64,
+    },
+    CancelCommit,
     OpenProject,
     /// Opens the dialog as a chooser for a project folder on the device,
     /// which is what Open repository means in a device window.
