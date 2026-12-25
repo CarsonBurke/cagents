@@ -5,6 +5,7 @@ The fixtures exercise archive extraction, coordinator selection, re-entry and
 publication without compiling Rust, opening windows or starting a real daemon.
 They do not replace the Rust source-inspection or install-guard contracts.
 """
+import contextlib
 import fcntl
 import gzip
 import hashlib
@@ -53,12 +54,27 @@ EDITOR_MEMBERS = (
 INSTALL_TIMEOUT_SECONDS = 60
 
 COORDINATOR = r'''
-import hashlib, json, os, pathlib, subprocess, sys
+import fcntl, hashlib, json, os, pathlib, subprocess, sys
 args = sys.argv[1:]
 log = pathlib.Path(os.environ['FIXTURE_CALLS'])
 def record(event, **fields):
     with log.open('a') as output:
         output.write(json.dumps(dict(event=event, **fields)) + '\n')
+fence = os.environ.get('FIXTURE_LAUNCH_FENCE')
+def inherited_fence_is_valid():
+    descriptor = os.environ['CAGENTS_UI_UPDATE_GUARD_FD']
+    if not fence:
+        return descriptor == 'fixture-only'
+    return os.path.sameopenfile(int(descriptor), os.open(fence, os.O_RDONLY)) and fence_state() == 'held'
+def fence_state():
+    probe = os.open(fence, os.O_RDONLY)
+    try:
+        fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return 'free'
+    except BlockingIOError:
+        return 'held'
+    finally:
+        os.close(probe)
 forbidden = os.environ.get('FIXTURE_FORBIDDEN_CLI')
 if forbidden and pathlib.Path(sys.argv[0]).resolve() == pathlib.Path(forbidden):
     pathlib.Path(os.environ['FIXTURE_FORBIDDEN_EXECUTION']).write_text('executed\n')
@@ -99,7 +115,7 @@ elif args[0] == 'coordinate-install':
     sys.exit(result.returncode)
 elif args[0] == 'verify-install-guard':
     assert args in (['verify-install-guard'], ['verify-install-guard', '--stage-only'])
-    assert os.environ['CAGENTS_UI_UPDATE_GUARD_FD'] == 'fixture-only'
+    assert inherited_fence_is_valid()
     stage_only = args[1:] == ['--stage-only']
     record('verify', stage_only=stage_only)
     if os.environ.get('FIXTURE_WINDOWS_PREPARED') and not stage_only:
@@ -130,7 +146,7 @@ elif args[0] == 'select-install':
     switch.replace(prefix / 'current')
 elif args[0] == 'take-over-update':
     assert len(args) == 2
-    assert os.environ['CAGENTS_UI_UPDATE_GUARD_FD'] == 'fixture-only'
+    assert inherited_fence_is_valid()
     outcomes = os.environ.get('FIXTURE_TAKE_OVER')
     if outcomes:
         version_root = pathlib.Path(sys.argv[0]).resolve().parents[1]
@@ -447,14 +463,14 @@ class InstallerCoordinator(unittest.TestCase):
     def python(self, path, body):
         self.executable(path, f"#!{sys.executable}\n" + body)
 
-    def install(self, *options, version=VERSION):
+    def install(self, *options, version=VERSION, pass_fds=()):
         command = ["/bin/sh", str(ROOT / "install.sh"), "--prefix", str(self.prefix)]
         if version is not None:
             command.extend(("--version", version))
         command.extend(options)
         with subprocess.Popen(command, env=self.environment, cwd=self.directory,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              text=True, start_new_session=True) as process:
+                              text=True, start_new_session=True, pass_fds=pass_fds) as process:
             try:
                 stdout, stderr = process.communicate(timeout=INSTALL_TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired:
@@ -2518,6 +2534,50 @@ esac
                 self.assertTrue((self.prefix / 'versions/old').is_dir(), 'the previous version stays')
                 self.calls.unlink()
                 shutil.rmtree(self.prefix)
+
+    @contextlib.contextmanager
+    def worker_with_launch_fence(self):
+        """An update's worker that holds the launch fence, and a tar that notes whether it is held."""
+        fence, unpacked = self.directory / 'launch-fence', self.directory / 'fence-while-unpacking'
+        self.executable(self.tools / 'tar',
+                        f'#!/bin/sh\nif /usr/bin/flock -n -s {fence} true; then echo free; else echo held; fi >> {unpacked}\n'
+                        'exec /usr/bin/tar "$@"\n')
+        with fence.open('w') as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.environment.update(CAGENTS_UI_UPDATE_GUARD_FD=str(held.fileno()),
+                                    FIXTURE_LAUNCH_FENCE=str(fence), FIXTURE_WINDOWS_PREPARED='1')
+            yield held, lambda: set(unpacked.read_text().split())
+
+    def test_messages_are_taken_while_the_new_version_is_unpacked(self):
+        self.environment['FIXTURE_TAKE_OVER'] = 'updated'
+        self.installed_cli(guarded=True)
+        with self.worker_with_launch_fence() as (held, while_unpacking):
+            result = self.install('--prepare-candidate', JOB, pass_fds=(held.fileno(),))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(while_unpacking(), {'free'})
+            self.assertEqual([e['event'] for e in self.events()], ['verify', 'take-over'],
+                             'the fence is held again before the new version is put in place')
+            with (self.directory / 'launch-fence').open() as other, self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+    def test_a_flock_that_cannot_wait_leaves_the_launch_fence_held(self):
+        self.executable(self.tools / 'flock', '#!/bin/sh\nexit 64\n')
+        self.installed_cli(guarded=True)
+        with self.worker_with_launch_fence() as (held, while_unpacking):
+            result = self.install('--prepare-candidate', JOB, pass_fds=(held.fileno(),))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(while_unpacking(), {'held'})
+
+    def test_a_version_installed_while_it_is_unpacked_is_left_alone(self):
+        self.installed_cli(guarded=True)
+        candidate = self.prefix / 'versions' / VERSION
+        self.executable(self.tools / 'sync', f'#!/bin/sh\nmkdir -p "{candidate}"\necho theirs > "{candidate}/mark"\n')
+        with self.worker_with_launch_fence() as (held, _):
+            result = self.install('--prepare-candidate', JOB, pass_fds=(held.fileno(),))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('was installed in the meantime', result.stderr)
+        self.assertEqual((candidate / 'mark').read_text(), 'theirs\n')
+        self.assertEqual([path.name for path in self.prefix.iterdir() if path.name.startswith('.staging')], [])
 
     def test_unmarked_existing_candidate_cannot_be_claimed_by_an_ordinary_install(self):
         candidate = self.prepare_candidate()
