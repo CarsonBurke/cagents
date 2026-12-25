@@ -1198,7 +1198,7 @@ impl Cagents {
             if nothing_written {
                 return;
             }
-            let held_in_doubt = runtime.may_have_arrived();
+            let held_in_doubt = runtime.draft_may_have_arrived();
             let files = !attachments.is_empty();
             runtime.prepend_to_draft_with_selection(&text, attachments, true);
             if let Some(after) = &sent_after {
@@ -2504,6 +2504,356 @@ pub(in crate::app) mod tests {
             runtime.composer_note(),
             Some(composer_note::MAY_HAVE_ARRIVED)
         );
+    }
+
+    /// Setting aside a draft that may have arrived while editing a recalled
+    /// prompt keeps the mark with the waiting text: it hides on the edited
+    /// prompt, stays persisted, warns when recalled, returns when the edited
+    /// prompt is sent, and clears once the restored draft is replaced or sent.
+    #[test]
+    fn a_message_that_may_have_arrived_keeps_its_warning_when_set_aside() {
+        let project = tempfile::tempdir().unwrap();
+        let (mut app, card) = reopen_in_doubt(project.path());
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .remember("an older prompt".into());
+        let typed = || text_editor::Action::Edit(text_editor::Edit::Insert('!'));
+
+        drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+        edit(&mut app, card, typed());
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim(), "!an older prompt");
+        assert_eq!(runtime.composer_note(), None);
+        assert!(runtime.may_have_arrived());
+        let saved = app.persistent_workspace();
+        assert_eq!(saved.chat_drafts_sending[&card], SentAfter::Unseen);
+        let mut restored = restart_with_saved_draft(&saved, project.path());
+        assert_eq!(
+            restored.persistent_workspace().chat_drafts_sending,
+            saved.chat_drafts_sending
+        );
+
+        // Walking back to the waiting draft shows its warning; stepping past it
+        // to the sent prompt or back to the edited draft hides it again.
+        drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim(),
+            "run the migration"
+        );
+        assert_eq!(
+            chat_runtime(&app, card).composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+        drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim(),
+            "an older prompt"
+        );
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        drop(app.update(Message::ChatUi(Action::HistoryNewer(target))));
+        assert_eq!(
+            chat_runtime(&app, card).composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+        drop(app.update(Message::ChatUi(Action::HistoryNewer(target))));
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim(),
+            "!an older prompt"
+        );
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+
+        // Sending the edited prompt returns the set-aside draft with its mark.
+        submit(&mut app, card);
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim(), "run the migration");
+        assert_eq!(
+            runtime.composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+        assert!(runtime.history.set_aside().is_empty());
+
+        // Replacing the returned draft clears the warning cleanly.
+        edit(&mut app, card, text_editor::Action::SelectAll);
+        write(&mut app, card, "something else");
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer_note(), None);
+        assert!(!runtime.may_have_arrived());
+        assert!(app.persistent_workspace().chat_drafts_sending.is_empty());
+    }
+
+    /// Writing on in a waiting marked draft keeps its warning on that draft
+    /// alone, replacing it clears the mark, dismissing while viewing it clears
+    /// only that waiting draft's mark, and folding set-aside drafts back into
+    /// the composer keeps the warning.
+    #[test]
+    fn a_set_aside_message_that_may_have_arrived_swaps_dismisses_and_returns() {
+        let typed = || text_editor::Action::Edit(text_editor::Edit::Insert('!'));
+
+        // 1. Editing the waiting marked draft swaps it back to live with its
+        // warning, while the other draft waits without one.
+        let project = tempfile::tempdir().unwrap();
+        let (mut app, card) = reopen_in_doubt(project.path());
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .remember("older".into());
+        drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+        edit(&mut app, card, typed());
+        assert_eq!(chat_runtime(&app, card).composer.text().trim(), "!older");
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+
+        drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+        edit(&mut app, card, typed());
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim(), "!run the migration");
+        assert_eq!(
+            runtime.composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+        submit(&mut app, card);
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim(), "!older");
+        assert_eq!(runtime.composer_note(), None);
+        assert!(!runtime.may_have_arrived());
+
+        // 2. Replacing the recalled waiting draft clears its mark immediately.
+        let project = tempfile::tempdir().unwrap();
+        let (mut app, card) = reopen_in_doubt(project.path());
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .remember("older".into());
+        drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+        edit(&mut app, card, typed());
+        drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+        edit(&mut app, card, text_editor::Action::SelectAll);
+        write(&mut app, card, "brand new");
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim(), "brand new");
+        assert_eq!(runtime.composer_note(), None);
+        assert!(!runtime.may_have_arrived());
+
+        // 3. Dismissing the warning while viewing the waiting draft clears its
+        // mark without affecting the edited draft, and updates unsent marks.
+        let project = tempfile::tempdir().unwrap();
+        let (mut app, card) = reopen_in_doubt(project.path());
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .remember("older".into());
+        drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+        edit(&mut app, card, typed());
+        drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+        let mark_before = app.unsent_marks().find(|(id, _)| *id == card);
+        drop(app.update(Message::ChatUi(Action::DismissComposerNote(target))));
+        let mark_after = app.unsent_marks().find(|(id, _)| *id == card);
+        assert_ne!(mark_before, mark_after);
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        assert!(!chat_runtime(&app, card).may_have_arrived());
+        assert!(app.persistent_workspace().chat_drafts_sending.is_empty());
+        drop(app.update(Message::ChatUi(Action::HistoryNewer(target))));
+        submit(&mut app, card);
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim(),
+            "run the migration"
+        );
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+
+        // 4. Returning set-aside drafts into the composer (e.g. closed in
+        // another window) keeps the mark with the combined text.
+        let project = tempfile::tempdir().unwrap();
+        let (mut app, card) = reopen_in_doubt(project.path());
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .remember("older".into());
+        drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+        edit(&mut app, card, typed());
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.return_set_aside();
+        runtime.settle_composer_note();
+        assert_eq!(runtime.composer.text().trim(), "run the migration\n!older");
+        assert_eq!(
+            runtime.composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+    }
+
+    /// A file that may have arrived stays warned on an edited recalled prompt
+    /// that carries it, clears if that file is removed or sent, and keeps the
+    /// waiting text warned when the text itself may have arrived.
+    #[test]
+    fn a_file_that_may_have_arrived_follows_when_borrowed_or_stays_aside() {
+        let project = tempfile::tempdir().unwrap();
+        let notes = project.path().join("notes.txt");
+        std::fs::write(&notes, "notes").unwrap();
+        let file = Attachment::file(&notes);
+        let typed = || text_editor::Action::Edit(text_editor::Edit::Insert('!'));
+
+        // 1. Text + file both in doubt: borrowing the file warns on the edited
+        // prompt, and sending it leaves the waiting text warned on return.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        write(&mut app, card, "read this");
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_attachments(vec![file.clone()]);
+        submit(&mut app, card);
+        close_confirmed(&mut app, card);
+        let reopened = reopen_with(&mut app, card, vec![user_said("u-1", "read this")]);
+        let target = chat_runtime(&app, reopened).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .remember("older".into());
+        drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+        edit(&mut app, reopened, typed());
+        let runtime = chat_runtime(&app, reopened);
+        assert_eq!(runtime.composer.text().trim(), "!older");
+        assert_eq!(runtime.attachments, [file.clone()]);
+        assert_eq!(
+            runtime.composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+        submit(&mut app, reopened);
+        let runtime = chat_runtime(&app, reopened);
+        assert_eq!(runtime.composer.text().trim(), "read this");
+        assert!(runtime.attachments.is_empty());
+        assert_eq!(
+            runtime.composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+
+        // 2. Removing the borrowed file from the recalled prompt leaves that
+        // prompt unwarned while keeping the file and warning on the set-aside draft.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        write(&mut app, card, "read this");
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_attachments(vec![file.clone()]);
+        submit(&mut app, card);
+        close_confirmed(&mut app, card);
+        let reopened = reopen_with(&mut app, card, vec![user_said("u-1", "read this")]);
+        let target = chat_runtime(&app, reopened).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .remember("older".into());
+        drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(runtime.remove_attachment(0));
+        runtime.settle_composer_note();
+        assert_eq!(runtime.composer.text().trim(), "older");
+        assert!(runtime.attachments.is_empty());
+        assert_eq!(runtime.composer_note(), None);
+        assert!(runtime.may_have_arrived());
+        submit(&mut app, reopened);
+        let runtime = chat_runtime(&app, reopened);
+        assert_eq!(runtime.composer.text().trim(), "read this");
+        assert_eq!(runtime.attachments, [file.clone()]);
+        assert_eq!(
+            runtime.composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+
+        // 3. Picture-only doubt beside unrelated text: sending the borrowed
+        // file with the edited prompt leaves the returning unrelated text clear.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        closed_while_sending(&mut app, project.path(), 1, "", vec![file.clone()]);
+        let open = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        write(&mut app, open, "typed since");
+        drop(app.return_kept_text(open));
+        let target = chat_runtime(&app, open).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .remember("older".into());
+        drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+        edit(&mut app, open, typed());
+        assert_eq!(
+            chat_runtime(&app, open).composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+        submit(&mut app, open);
+        let runtime = chat_runtime(&app, open);
+        assert_eq!(runtime.composer.text().trim(), "typed since");
+        assert!(runtime.attachments.is_empty());
+        assert_eq!(runtime.composer_note(), None);
+        assert!(!runtime.may_have_arrived());
+    }
+
+    /// Local composer commands (such as `/permissions` and `/resume`) clear or
+    /// swap the text via `finish_history_walk_after_send(&[])` while leaving
+    /// attachments in the composer; a doubtful attachment kept there must keep
+    /// its warning, whether or not an unmarked draft returns from `set_aside`.
+    #[test]
+    fn local_command_keeps_warning_on_retained_doubtful_attachment() {
+        let project = tempfile::tempdir().unwrap();
+        let notes = project.path().join("notes.txt");
+        std::fs::write(&notes, "notes").unwrap();
+        let file = Attachment::file(&notes);
+
+        // 1. No set-aside draft: clearing the command text keeps the file mark.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        closed_while_sending(&mut app, project.path(), 1, "", vec![file.clone()]);
+        let open = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        write(&mut app, open, "/permissions");
+        drop(app.return_kept_text(open));
+        let target = chat_runtime(&app, open).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(
+            runtime.composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+        runtime.finish_history_walk_after_send(&[]);
+        runtime.settle_composer_note();
+        assert!(runtime.composer.text().trim().is_empty());
+        assert_eq!(runtime.attachments, [file.clone()]);
+        assert_eq!(
+            runtime.composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+        assert!(runtime.remove_attachment(0));
+        runtime.settle_composer_note();
+        assert_eq!(runtime.composer_note(), None);
+        assert!(!runtime.may_have_arrived());
+
+        // 2. Unmarked set-aside draft: returning it keeps the retained file's
+        // warning without marking the returning text itself.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        closed_while_sending(&mut app, project.path(), 1, "", vec![file.clone()]);
+        let open = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        write(&mut app, open, "waiting draft");
+        let target = chat_runtime(&app, open).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .remember("/permissions".into());
+        drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+        edit(
+            &mut app,
+            open,
+            text_editor::Action::Edit(text_editor::Edit::Insert(' ')),
+        );
+        drop(app.return_kept_text(open));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(
+            runtime.composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+        runtime.finish_history_walk_after_send(&[]);
+        runtime.settle_composer_note();
+        assert_eq!(runtime.composer.text().trim(), "waiting draft");
+        assert_eq!(runtime.attachments, [file]);
+        assert_eq!(
+            runtime.composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+        assert!(runtime.remove_attachment(0));
+        runtime.settle_composer_note();
+        assert_eq!(runtime.composer.text().trim(), "waiting draft");
+        assert_eq!(runtime.composer_note(), None);
+        assert!(!runtime.may_have_arrived());
     }
 
     /// A message with a file can't be found in the conversation by its words,

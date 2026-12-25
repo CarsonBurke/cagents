@@ -1,8 +1,10 @@
 use super::*;
 use crate::model::{RecoveredChatPromptScope, RecoveredChatPrompts};
-use cagents_ui_composer::history::{Draft, History, Prompt, RecoveryChange, RecoverySource, Step};
+use cagents_ui_composer::history::{
+    Draft, History, Prompt, RecoveryChange, RecoverySource, SetAside, Step,
+};
 
-pub(super) type PromptHistory = History<EditorDraft>;
+pub(super) type PromptHistory = History<EditorDraft, Option<composer_note::MaybeSent>>;
 
 /// Native state which the history owner puts aside and restores intact.
 pub(super) struct EditorDraft {
@@ -72,8 +74,30 @@ impl Runtime {
     /// submission is separate, so its edits leave the walk and the parked
     /// draft as they are.
     pub(super) fn adopt_recalled_prompt(&mut self) {
-        if !self.recalling_saved_submission() {
-            self.history.adopt_recalled(|editor| editor.composer.text());
+        if self.recalling_saved_submission() || !self.history.is_browsing() {
+            return;
+        }
+        let sent = self.take_live_maybe_sent();
+        let carried_file = sent
+            .as_ref()
+            .is_some_and(composer_note::MaybeSent::has_files)
+            && self.history.draft().is_some_and(|draft| {
+                draft
+                    .attachments
+                    .iter()
+                    .any(|file| file.reference.is_none() && self.attachments.contains(file))
+            });
+        let Some(adopted) = self
+            .history
+            .adopt_recalled(|editor| editor.composer.text(), sent)
+        else {
+            return;
+        };
+        self.draft_echo = None;
+        if let Some(mark) = adopted.mark.flatten() {
+            self.adopt_maybe_sent(mark);
+        } else if adopted.files_went_along && carried_file {
+            self.adopt_maybe_sent(composer_note::MaybeSent::files_only());
         }
     }
 
@@ -91,8 +115,11 @@ impl Runtime {
             return;
         }
         self.restore_unsent_after_recall();
-        while let Some(draft) = self.history.take_set_aside() {
-            self.prepend_to_draft(&draft.text, draft.attachments);
+        self.draft_echo = None;
+        while let Some(SetAside { prompt, mark }) = self.history.take_set_aside() {
+            let mark = mark.filter(|sent| sent.holds(&prompt.text, &prompt.attachments));
+            self.prepend_to_draft(&prompt.text, prompt.attachments);
+            self.merge_maybe_sent(mark);
         }
     }
 
@@ -229,6 +256,7 @@ impl Runtime {
         self.rest_queue_key();
         self.placed_offer = None;
         let parked = self.history.finish_send(sent);
+        let kept_files = parked.is_none() && self.live_maybe_sent_files();
         // An empty draft doesn't hold back one that waits.
         if let Some(draft) = parked.filter(|draft| {
             !draft.editor.composer.is_empty()
@@ -236,13 +264,19 @@ impl Runtime {
                 || self.history.set_aside().is_empty()
         }) {
             self.restore_history_draft(draft);
-        } else if let Some(draft) = self.history.take_set_aside() {
-            let mut composer = text_editor::Content::with_text(&draft.text);
+        } else if let Some(SetAside { prompt, mark }) = self.history.take_set_aside() {
+            let mark = mark.filter(|sent| sent.holds(&prompt.text, &prompt.attachments));
+            let mut composer = text_editor::Content::with_text(&prompt.text);
             composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-            self.merge_attachments(draft.attachments);
+            self.merge_attachments(prompt.attachments);
             self.replace_draft(composer);
+            self.draft_echo = None;
+            self.restore_maybe_sent(kept_files.then(composer_note::MaybeSent::files_only));
+            self.merge_maybe_sent(mark);
         } else {
             self.replace_draft(text_editor::Content::new());
+            self.restore_maybe_sent(kept_files.then(composer_note::MaybeSent::files_only));
+            self.draft_echo = None;
         }
     }
 
@@ -331,7 +365,7 @@ impl Runtime {
         self.history
             .set_aside()
             .iter()
-            .map(|waiting| waiting.text.as_str())
+            .map(|waiting| waiting.prompt.text.as_str())
             .chain([draft.as_str()])
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
