@@ -27,6 +27,8 @@ pub enum RecordedWork {
     /// A setting that worktree alone has.
     Setting(String),
     Staged,
+    /// Files discarded there, in this folder.
+    Discarded(PathBuf),
 }
 
 impl fmt::Display for RecordedWork {
@@ -39,6 +41,7 @@ impl fmt::Display for RecordedWork {
             Self::Submodules => formatter.write_str("the repositories of its submodules"),
             Self::Setting(name) => write!(formatter, "the setting {name}"),
             Self::Staged => formatter.write_str("staged changes"),
+            Self::Discarded(_) => formatter.write_str("discarded files kept for Undo"),
         }
     }
 }
@@ -54,6 +57,21 @@ impl RecordedWork {
             )),
             _ => None,
         }
+    }
+
+    /// Where to copy it from by hand, if it is files. Undo knows a worktree by
+    /// its folder, so it finds nothing for one that is made again.
+    pub fn copying_advice(&self) -> Option<String> {
+        let Self::Discarded(store) = self else {
+            return None;
+        };
+        Some(format!(
+            "Undo no longer finds them, so copy what you need from {}. The files in each folder \
+             there are numbered from 0, in the order in which its {} names them after the \
+             worktree.",
+            store.display(),
+            kept_discards::MANIFEST
+        ))
     }
 }
 
@@ -113,9 +131,13 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if let Some(name) = self.own_setting(admin, cancellation)? {
             return Ok(Some(RecordedWork::Setting(name)));
         }
+        let discarded = || -> Result<Option<RecordedWork>, RepositoryError> {
+            let store = kept_discards::find(admin).map_err(unreadable)?;
+            Ok(store.map(RecordedWork::Discarded))
+        };
         // `git worktree add --no-checkout` leaves no index, so nothing staged.
         if !admin.join("index").try_exists().map_err(unreadable)? {
-            return Ok(None);
+            return discarded();
         }
         let [no_ext_diff, no_textconv] = git_read::PLAIN_DIFF;
         // Without a commit it compares with nothing.
@@ -133,7 +155,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             "--quiet",
         ])?
         .is_some();
-        Ok((!staged_nothing).then_some(RecordedWork::Staged))
+        if !staged_nothing {
+            return Ok(Some(RecordedWork::Staged));
+        }
+        discarded()
     }
 
     /// How to get the missing worktree recorded at `admin` back at `path` with
@@ -354,7 +379,7 @@ impl MissingWorktree {
             let bring_back = service
                 .bring_back_advice(&admin, path, cancellation)
                 .map_err(|error| unreadable(&error))?;
-            let commits = commits_beside(repository, common, &admin, cancellation);
+            let beside = will_go_too(repository, common, &admin, &work, cancellation);
             let keep = work
                 .keeping_command(&admin)
                 .map(|command| {
@@ -363,10 +388,11 @@ impl MissingWorktree {
                          {command}\n\n"
                     )
                 })
+                .or_else(|| work.copying_advice().map(|advice| format!("{advice}\n\n")))
                 .unwrap_or_default();
             return Err(format!(
                 "Git still keeps {work} of the worktree that was at {place}, which would go with \
-                 Git's record of it. {elsewhere}\n\n{bring_back}{commits}\n\n\
+                 Git's record of it. {elsewhere}\n\n{bring_back}{beside}\n\n\
                  {keep}To do without {work} and anything else only that record holds, {discard}"
             ));
         }
@@ -433,6 +459,11 @@ impl MissingWorktree {
         format!("{held}To leave it as it is, choose {other}.")
     }
 
+    /// The directory of Git's record that was looked at.
+    pub fn admin(&self) -> &Path {
+        &self.admin
+    }
+
     /// Saves the commits that only its log still reaches, before the record
     /// goes.
     pub fn save(&self) -> Result<KeptCommits, String> {
@@ -497,23 +528,40 @@ fn holds_submodules(admin: &Path) -> io::Result<bool> {
     }
 }
 
-/// A paragraph on the commits that only the log of the missing worktree
-/// recorded at `admin` still reaches, which go along with whatever else its
-/// record holds. Empty without any.
-pub fn commits_beside(
+/// A paragraph each on the commits that only the log of the missing worktree
+/// recorded at `admin` still reaches and on the files discarded there, which go
+/// along with the `work` its record holds. Empty without any.
+pub fn will_go_too(
     repository: &Path,
     common: &Path,
     admin: &Path,
+    work: &RecordedWork,
     cancellation: &CancellationToken,
 ) -> String {
-    match abandoned(repository, common, admin, true, cancellation) {
+    let commits = match abandoned(repository, common, admin, true, cancellation) {
         Ok(commits) if commits.is_empty() => String::new(),
         Ok(commits) => format!(
             "\n\nCommits it moved away from would go too. {}",
             keep_commits(&commits)
         ),
         Err(error) => format!("\n\nAlso, {error}."),
+    };
+    if matches!(work, RecordedWork::Discarded(_)) {
+        return commits;
     }
+    let files = match kept_discards::find(admin) {
+        Ok(None) => String::new(),
+        Ok(Some(store)) => format!(
+            "\n\nDiscarded files kept for Undo would go too. They are in {}.",
+            store.display()
+        ),
+        Err(error) => {
+            format!(
+                "\n\nWhether discarded files kept for Undo would go too can't be read: {error}."
+            )
+        }
+    };
+    commits + &files
 }
 
 /// How to keep `commits`, which nothing but a worktree's own log leads to.

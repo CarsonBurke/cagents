@@ -8,7 +8,10 @@
 
 use cagents::{
     fs_safety::{self, FileRevision, Root},
-    repository::{RepoPath, SavedDiscard},
+    repository::{
+        RepoPath, SavedDiscard,
+        kept_discards::{BATCH, LEFT, MANIFEST, PENDING, STORE},
+    },
 };
 use std::{
     collections::{BTreeSet, HashMap},
@@ -26,9 +29,6 @@ const MAX_FILES: usize = 32_768;
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 8 * 1024 * 1024;
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const MANIFEST: &str = "original-paths";
-const PENDING: &str = "pending";
-const LEFT: &str = "left-by-git";
 /// Prefixes a checkout of what Git is about to write, only ever read back.
 const EXPORT: &str = "export-";
 /// Prefixes the file an undo took away from a slot's path to make room.
@@ -64,7 +64,7 @@ impl Store {
 
     fn name() -> String {
         // SAFETY: geteuid has no arguments or memory preconditions.
-        format!(".cagents-discard-{}", unsafe { libc::geteuid() })
+        format!("{STORE}{}", unsafe { libc::geteuid() })
     }
 
     /// The store inside the checkout's own Git directory, for a checkout with
@@ -213,7 +213,7 @@ impl Store {
         // The temporary directory owns setup cleanup until the receipt is durable.
         // Once a source can move, only expiry or restore may retire its record.
         let staging = tempfile::Builder::new()
-            .prefix("discard-")
+            .prefix(BATCH)
             .rand_bytes(16)
             .tempdir_in(self.directory.path())?;
         let directory = Root::open_local(staging.path())?;
@@ -1164,7 +1164,7 @@ fn identity(metadata: &Metadata) -> (u64, u64) {
 
 fn is_batch_id(name: &OsStr) -> bool {
     name.as_bytes()
-        .strip_prefix(b"discard-")
+        .strip_prefix(BATCH.as_bytes())
         .is_some_and(|suffix| !suffix.is_empty() && suffix.iter().all(u8::is_ascii_alphanumeric))
 }
 

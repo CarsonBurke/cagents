@@ -734,8 +734,8 @@ moment while it creates, deletes or restores them, and says so instead.
 A new worktree can take the place of one whose folder is gone. Commits that only
 the old one still knew are saved in a snapshot first. If Git still keeps changes
 you staged there or a merge set aside, an unfinished merge or rebase, settings
-you gave that worktree alone, or a checked-out commit on no branch, nothing is
-made. The message has the commands that bring the old worktree back or let it
+you gave that worktree alone, files you discarded there, or a checked-out commit
+on no branch, nothing is made. The message has the commands that bring the old worktree back or let it
 go; or give the new one another name. Which folders a sparse checkout showed
 isn't kept; choose them again. Nor is anything made while the old worktree is
 locked, or may be on a disk that isn't connected: the folder that held it is
@@ -1411,7 +1411,8 @@ they differ from its own.
 
 Before a worktree goes, the daemon writes the time, its path, its branch and its
 last commit in `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/deleted-worktrees.log`.
-If it can't write there, the worktree stays.
+If it can't write there, the worktree stays. A worktree that stays after all gets
+a line that says why, also when the daemon stopped halfway.
 
 Everything is checked again right before the deletion, and once more after the
 folder has been taken away: if anything was written in it meanwhile, the worktree

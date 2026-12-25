@@ -1550,6 +1550,15 @@ fn check_removable_worktree(
     {
         return Err(worktree_snapshot::ContentError::SetAside.to_string());
     }
+    if let Some(store) =
+        crate::repository::kept_discards::find(&git.private).map_err(|error| error.to_string())?
+    {
+        return Err(format!(
+            "it keeps files that were discarded there, for Undo. Put them back first, or copy what \
+             you need from {} and delete that folder on the device.",
+            store.display()
+        ));
+    }
     // Git refuses a worktree with a checked-out submodule, one whose
     // directory holds a `.git`; a submodule never checked out there is
     // removed like any directory. Only a gitlink can hold one: every other

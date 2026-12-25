@@ -1534,6 +1534,45 @@ fn changes_a_merge_set_aside_in_a_missing_worktree_can_go_to_the_stash() {
     assert!(fixture.request.replaces_missing);
 }
 
+/// Undo would have found them in Git's directory for the worktree, which goes.
+#[test]
+fn files_discarded_in_a_missing_worktree_are_named_before_they_go() {
+    let mut fixture = Fixture::new();
+    let (destination, admin) = missing_worktree(&mut fixture, |_, _| {});
+    let store = admin.join(".cagents-discard-1000");
+    let batch = store.join("discard-0123abcd");
+    fs::create_dir_all(&batch).unwrap();
+    // As one that was stopped before it took anything leaves it.
+    fs::write(store.join("lock"), "").unwrap();
+    fs::write(batch.join("original-paths"), "").unwrap();
+    fs::write(batch.join("pending"), "").unwrap();
+    let work = || {
+        fixture
+            .service
+            .recorded_work(&admin, &CancellationToken::new())
+            .unwrap()
+    };
+    assert_eq!(work(), None);
+    fs::write(batch.join("0"), "unsaved").unwrap();
+    assert_eq!(work(), Some(RecordedWork::Discarded(store.clone())));
+
+    let named = store.to_str().unwrap();
+    let refusal = fixture.refusal("foo", &destination);
+    assert!(
+        refusal.contains("still keeps discarded files kept for Undo"),
+        "{refusal}"
+    );
+    assert!(refusal.contains(named), "{refusal}");
+    // Nor do they go unnamed with other work.
+    let git_dir = format!("--git-dir={}", admin.display());
+    fixture.git(&[git_dir.as_str(), "read-tree", "--empty"]);
+    let refusal = fixture.refusal("foo", &destination);
+    assert!(refusal.contains("still keeps staged changes"), "{refusal}");
+    assert!(refusal.contains("would go too"), "{refusal}");
+    assert!(refusal.contains(named), "{refusal}");
+    assert_eq!(fs::read_to_string(batch.join("0")).unwrap(), "unsaved");
+}
+
 #[test]
 fn a_rejected_worktree_recreation_preserves_the_original_journal() {
     let mut fixture = Fixture::new();

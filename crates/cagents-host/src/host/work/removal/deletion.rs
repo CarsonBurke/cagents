@@ -19,8 +19,8 @@ use crate::{
         worktree_removal::{Reservation, ensure_left},
     },
     repository::{
-        CREATION_LOCK, ON_ANOTHER_DEVICE, RepositoryService, WorktreeRecord, commits_beside,
-        may_be_disconnected, refuse_nested_worktrees,
+        CREATION_LOCK, ON_ANOTHER_DEVICE, RepositoryService, WorktreeRecord, may_be_disconnected,
+        refuse_nested_worktrees, will_go_too,
     },
     worktree_cleanup::{
         FencedTarget, WORKTREE_CHANGED, WRITTEN_MEANWHILE, forget_missing, recover_now,
@@ -255,6 +255,7 @@ fn refuse_losing_record(
                          again. "
                     )
                 })
+                .or_else(|| work.copying_advice().map(|advice| format!("{advice} ")))
                 .unwrap_or_default();
             let ways_out = ways_out(
                 repository,
@@ -262,7 +263,7 @@ fn refuse_losing_record(
                 common,
                 &admin,
                 &work.to_string(),
-                &commits_beside(repository, common, &admin, cancellation),
+                &will_go_too(repository, common, &admin, &work, cancellation),
                 cancellation,
             );
             Err(format!(
