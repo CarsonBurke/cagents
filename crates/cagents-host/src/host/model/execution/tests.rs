@@ -6179,11 +6179,11 @@ fn source_since_boot() -> HostedSession {
     session
 }
 
-/// With every slot taken by agents that wait for an answer, their idle owner
-/// still gets the question and can answer it. The answered run goes on at
-/// once, and nothing else starts until the count is below the limit again.
+/// Agents whose provider waits for an answer hold no slot, so a message still
+/// starts their idle owner. The answered runs go on at once, and nothing else
+/// starts until the count is below the limit again.
 #[test]
-fn agents_that_wait_for_an_answer_leave_their_slots_to_whoever_answers() {
+fn agents_stopped_on_a_question_leave_their_slots_to_a_message_for_their_owner() {
     let (mut registry, _directory, mut request) = fixture();
     registry.use_concurrency(concurrency::Setting::fixed(2));
     let (owner, source) = agent_in_a_turn(&mut registry, &request);
@@ -6212,9 +6212,9 @@ fn agents_that_wait_for_an_answer_leave_their_slots_to_whoever_answers() {
                 .unwrap()
         })
         .collect();
-    let question = pending_message(&mut registry, &source, "May I?", 5);
+    let message = pending_message(&mut registry, &source, "They ask you", 5);
     assert!(matches!(
-        hand_message(&mut registry, &owner.agent, &source, &question, 6),
+        hand_message(&mut registry, &owner.agent, &source, &message, 6),
         MessageHandoff::NoSlot
     ));
 
@@ -6227,7 +6227,7 @@ fn agents_that_wait_for_an_answer_leave_their_slots_to_whoever_answers() {
         })
         .collect();
     assert!(matches!(
-        hand_message(&mut registry, &owner.agent, &source, &question, 8),
+        hand_message(&mut registry, &owner.agent, &source, &message, 8),
         MessageHandoff::Accepted(_)
     ));
     for run in &asked {
@@ -6245,6 +6245,57 @@ fn agents_that_wait_for_an_answer_leave_their_slots_to_whoever_answers() {
         panic!("answered runs hold their slots again");
     };
     assert_eq!((refusal.running, refusal.limit), (3, 2));
+}
+
+/// With every slot taken, a message whose sender waits for the answer still
+/// starts its idle recipient, after what was sent to it earlier. Once nobody
+/// waits any more, messages wait for a slot again.
+#[test]
+fn a_question_reaches_its_recipient_while_every_slot_is_taken() {
+    let (mut registry, _directory, mut request) = fixture();
+    registry.use_concurrency(concurrency::Setting::fixed(1));
+    let (asked, source) = agent_in_a_turn(&mut registry, &request);
+    let run = registry.agent_run(asked.run.id).unwrap();
+    registry
+        .update_agent_run(
+            run.id,
+            run.revision,
+            Update::Finished {
+                state: State::Succeeded,
+                result: Default::default(),
+            },
+            2,
+        )
+        .unwrap();
+    request.idempotency_key = "asker".into();
+    registry.submit_agent(&Origin::User, &request, 3).unwrap();
+
+    let report = pending_message(&mut registry, &source, "When you can", 4);
+    let question = crate::agent_execution::mailbox::Message {
+        id: crate::model::MessageId::new(),
+        body: "Which one?".into(),
+        wait_until_ms: Some(100),
+        created_ms: 5,
+        ..report.clone()
+    };
+    registry.post_message(&question).unwrap();
+
+    assert!(matches!(
+        hand_message(&mut registry, &asked.agent, &source, &report, 100),
+        MessageHandoff::NoSlot
+    ));
+    assert!(matches!(
+        hand_message(&mut registry, &asked.agent, &source, &question, 6),
+        MessageHandoff::Behind
+    ));
+    assert!(matches!(
+        hand_message(&mut registry, &asked.agent, &source, &report, 7),
+        MessageHandoff::Accepted(_)
+    ));
+    assert!(matches!(
+        hand_message(&mut registry, &asked.agent, &source, &question, 8),
+        MessageHandoff::Accepted(_)
+    ));
 }
 
 /// `count` agents of one caller, each cut off in the process `session` makes.

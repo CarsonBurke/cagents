@@ -813,9 +813,10 @@ pub(super) fn run_waits_for_slot(db: &Connection, run: RunId) -> Result<bool, St
 /// another caller's agents are not this caller's to wait on or close. A run
 /// holds one while it is its agent's head and either starting or running, or
 /// while its interruption is unacknowledged, its agent is open, and its
-/// process may still run. A run that waits for an answer holds none: whoever
-/// has to answer may need a slot to do so, and with every slot held by such
-/// runs nobody could. Once answered it goes on at once, even past the limit.
+/// process may still run. A run whose provider waits for an answer to a
+/// question or a permission prompt holds none: whoever has to answer may need
+/// a slot to be reached, and with every slot held by such runs nobody could.
+/// Once answered it goes on at once, even past the limit.
 /// Runs queued behind a head wait for it and hold nothing. Neither does a
 /// head that waits for a slot, nor an automation's run that waits for its
 /// account, which may take days.
@@ -824,8 +825,8 @@ fn concurrency_refusal(
     origin: &Origin,
     slots: usize,
 ) -> Result<Option<LimitReached>, String> {
-    // Agents stand still until such an automation has answered their prompts,
-    // so it doesn't wait for unrelated runs to finish.
+    // Other agents' work waits for the answers of such an automation, so it
+    // doesn't wait for unrelated runs to finish.
     if let Origin::Automation { id } = origin
         && super::super::automation_prompts::answers_prompts(db, *id)?
     {
