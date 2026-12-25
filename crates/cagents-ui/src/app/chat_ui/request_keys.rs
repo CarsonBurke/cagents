@@ -1423,7 +1423,7 @@ mod tests {
         assert_eq!(asked, ["Submit"]);
         chat.runtime().queue_key_rests.set(None);
         let (asked, _) = chat.plays(Task::none(), [keys([enter(true)])]);
-        assert_eq!(asked, ["Submit"]);
+        assert_eq!(asked, ["RequestKeyIgnored"]);
         assert!(chat.runtime().commands.is_idle());
 
         // The message just sent emptied the box.
