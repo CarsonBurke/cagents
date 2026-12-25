@@ -64,6 +64,48 @@ fn a_resting_key_does_nothing_until_another_is_pressed() {
     assert!(!answer_key_rests(&named(Named::Enter)));
 }
 
+/// The window never sees the key an open menu takes. Pressed again right after
+/// it, that key does nothing behind the menu, and in the menu it goes on
+/// working.
+#[test]
+fn a_key_a_menu_took_does_nothing_behind_it_pressed_again() {
+    use super::{answer_key_pressed_again, note_answer_key, rest_menu_key};
+    use cosmic::iced::keyboard::{Key, key::Named};
+    use cosmic::iced::{Event, mouse};
+    use std::time::Duration;
+
+    super::set_second_press_for_test(Duration::from_secs(60));
+    let enter = Key::Named(Named::Enter);
+    let escape = Key::Named(Named::Escape);
+    let space = Key::Character(" ".into());
+    let pressed = |key: &Key, repeat| Event::Keyboard(press(key.clone(), repeat));
+    for (key, other) in [(&enter, &escape), (&escape, &enter), (&space, &enter)] {
+        rest_menu_key(&pressed(key, false));
+        rest_menu_key(&pressed(key, false));
+        assert!(!answer_key_pressed_again(), "{key:?} in the menu");
+        for repeat in [false, true] {
+            note_answer_key(&pressed(key, repeat));
+            assert!(answer_key_pressed_again(), "{key:?}, held {repeat}");
+        }
+        note_answer_key(&pressed(other, false));
+        assert!(!answer_key_pressed_again(), "{other:?} after {key:?}");
+        note_answer_key(&pressed(key, false));
+        assert!(!answer_key_pressed_again(), "{key:?} after {other:?}");
+    }
+
+    rest_menu_key(&pressed(&enter, false));
+    note_answer_key(&Event::Mouse(mouse::Event::ButtonPressed(
+        mouse::Button::Left,
+    )));
+    note_answer_key(&pressed(&enter, false));
+    assert!(!answer_key_pressed_again(), "after a click");
+
+    // An arrow the menu took rests nothing.
+    rest_menu_key(&pressed(&Key::Named(Named::ArrowDown), false));
+    note_answer_key(&pressed(&enter, false));
+    assert!(!answer_key_pressed_again(), "after an arrow");
+}
+
 /// A key that closed something is spent for as long as it is held down.
 #[test]
 fn a_key_that_closed_something_is_spent_until_the_next_press() {
