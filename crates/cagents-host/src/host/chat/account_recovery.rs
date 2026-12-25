@@ -12,6 +12,50 @@ use crate::{
 /// settings the conversation had, before its window is answered.
 const TAKES_SETTINGS: Duration = Duration::from_secs(10);
 
+/// Limit-held queued messages taken from a closed original during an automatic
+/// account switch so the caller can submit them onto the successor (or restore
+/// them for recovery if starting or sending fails).
+pub(in crate::host) struct CarriedLimitQueue {
+    original: Session,
+    current: Session,
+    execution: uuid::Uuid,
+    handle: Handle,
+    messages: Vec<chat::QueuedMessage>,
+}
+
+impl CarriedLimitQueue {
+    pub(in crate::host) fn take_messages(&mut self) -> Vec<chat::QueuedMessage> {
+        std::mem::take(&mut self.messages)
+    }
+
+    pub(in crate::host) fn restore_remaining(
+        self,
+        host: &SharedHost,
+        remaining: Vec<chat::QueuedMessage>,
+    ) {
+        commands::restore_carried_queue(
+            host,
+            &self.original,
+            self.current,
+            self.execution,
+            &self.handle,
+            remaining,
+        );
+    }
+
+    pub(in crate::host) fn restore_all(self, host: &SharedHost) {
+        let messages = self.messages;
+        commands::restore_carried_queue(
+            host,
+            &self.original,
+            self.current,
+            self.execution,
+            &self.handle,
+            messages,
+        );
+    }
+}
+
 /// An automatic switch of an idle conversation, rather than the recovery of
 /// one whose account is gone.
 pub(in crate::host) struct AutomaticSwitch<'a, 'gate> {
@@ -31,6 +75,9 @@ pub(in crate::host) struct AutomaticSwitch<'a, 'gate> {
     /// The switch gives the conversation the settings it had. Without this
     /// its caller does.
     pub(in crate::host) keeps_settings: bool,
+    /// When `Some`, the caller takes custody of any limit-held queue from the
+    /// closed original to submit onto the successor itself.
+    pub(in crate::host) carried_queue: Option<&'a mut Option<CarriedLimitQueue>>,
 }
 
 impl AutomaticSwitch<'_, '_> {
@@ -43,6 +90,7 @@ impl AutomaticSwitch<'_, '_> {
             withdrawn: &|| false,
             chosen: false,
             keeps_settings: true,
+            carried_queue: None,
         }
     }
 }
@@ -563,7 +611,26 @@ pub(in crate::host) fn recover_account(
         .keeps_settings
         .then(|| Carried::take(host, &source, &moving.original.handle, &replacement.launch))
         .transpose()?;
+    let carry_limit_queue =
+        switch.carried_queue.is_some() && moving.original.handle.limit_held_queue();
+    if carry_limit_queue {
+        host.exited_queue_archive()
+            .mark_returned(moving.original.instance);
+    }
     if let Err(failure) = moving.close(host, &source, switch.generation, history) {
+        if carry_limit_queue {
+            host.exited_queue_archive()
+                .forget_resident(moving.original.instance);
+            if failure.code != ProtocolErrorCode::NotAdmitted {
+                let _ = commands::archive_completed_queue(
+                    host,
+                    &moving.original.source,
+                    source.clone(),
+                    moving.original.instance,
+                    &moving.original.handle,
+                );
+            }
+        }
         // After any other failure the original may have closed, and what
         // opens the conversation next owes it the mode.
         if failure.code == ProtocolErrorCode::NotAdmitted
@@ -573,10 +640,21 @@ pub(in crate::host) fn recover_account(
         }
         return Err(failure);
     }
+    let taken_queue = carry_limit_queue
+        .then(|| moving.original.handle.take_exited_recovery_queue())
+        .flatten()
+        .filter(|messages| !messages.is_empty())
+        .map(|messages| CarriedLimitQueue {
+            original: moving.original.source.clone(),
+            current: source.clone(),
+            execution: moving.original.instance,
+            handle: moving.original.handle.clone(),
+            messages,
+        });
     #[cfg(test)]
     reached(Reached::Closed);
     let successor = replacement.id;
-    let response = start_successor(
+    let response = match start_successor(
         host,
         client,
         &source,
@@ -584,7 +662,21 @@ pub(in crate::host) fn recover_account(
         &mut switch.shared,
         carried.as_ref(),
         execution_environment,
-    )?;
+    ) {
+        Ok(response) => response,
+        Err(failure) => {
+            if let Some(taken) = taken_queue {
+                taken.restore_all(host);
+            } else if carry_limit_queue {
+                host.exited_queue_archive()
+                    .forget_resident(moving.original.instance);
+            }
+            return Err(failure);
+        }
+    };
+    if let Some(slot) = switch.carried_queue {
+        *slot = taken_queue;
+    }
     super::super::agent_execution::continuation::switched(host, source.id, successor);
     Ok(response)
 }

@@ -272,6 +272,15 @@ impl Adapter for Claude {
                     .all(|submission| submission.courier)))
         .then_some(proved)
     }
+    fn limit_held_queue(&self) -> bool {
+        !self.held.is_empty()
+            && self.held_state == BufferedState::ForUsageLimit
+            && self.queued.is_empty()
+            && !self
+                .submissions
+                .values()
+                .any(|submission| submission.hold == Some(Hold::ForReader))
+    }
     fn queued_turn_pending(&self) -> bool {
         self.queued_turn_reserved
     }

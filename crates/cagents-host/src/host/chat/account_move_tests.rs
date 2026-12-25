@@ -589,6 +589,7 @@ fn a_switch_taken_back_before_it_starts_reserves_nothing() {
             withdrawn: &|| true,
             chosen: false,
             keeps_settings: true,
+            carried_queue: None,
         }),
         Default::default(),
     )
@@ -1211,6 +1212,7 @@ fn a_move_withdrawn_before_the_close_changes_nothing() {
             withdrawn: &|| withdrawn.get(),
             chosen: false,
             keeps_settings: true,
+            carried_queue: None,
         }),
         Default::default(),
     )

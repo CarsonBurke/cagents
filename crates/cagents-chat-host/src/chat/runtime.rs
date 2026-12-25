@@ -970,6 +970,7 @@ struct Inner {
     prompt_cache: PromptCache,
     /// Also set while a stop is unconfirmed: either way no turn may start yet.
     compaction_pending: Arc<AtomicBool>,
+    limit_held_queue: Arc<AtomicBool>,
     courier_steering: Arc<CourierSteering>,
     courier_names: Arc<Mutex<LocalNames>>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
@@ -1355,6 +1356,11 @@ struct Actor {
     agent_addresses: AgentAddresses,
     prompt_cache: PromptCache,
     compaction_pending: Arc<AtomicBool>,
+    limit_held_queue: Arc<AtomicBool>,
+    /// Set when [`IdleClose::AccountSwitch`] closes a provider whose queue was
+    /// held solely for a usage limit, so its snapshot clears `queued_messages`
+    /// while `exited_recovery_queue` hands the exact messages to the move.
+    carried_limit_queue: bool,
     courier_steering: Arc<CourierSteering>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
     tracked_compaction: Option<uuid::Uuid>,

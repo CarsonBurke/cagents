@@ -1547,11 +1547,16 @@ impl Claude {
                         && frame["isReplay"] != true
                         && let Some(kind) = blocking_turn_failure(&message)
                     {
-                        let hold_result = if kind == chat::failure::FailureKind::Authentication {
-                            self.turn_sign_in_failed = true;
-                            self.hold_queue_for_sign_in(step)
-                        } else {
-                            self.hold_queue_for_reader(step)
+                        let hold_result = match kind {
+                            chat::failure::FailureKind::Authentication => {
+                                self.turn_sign_in_failed = true;
+                                self.hold_queue_for_sign_in(step)
+                            }
+                            chat::failure::FailureKind::AccountLimit
+                            | chat::failure::FailureKind::NoAllowance => {
+                                self.hold_queue_for_usage_limit(step)
+                            }
+                            _ => self.hold_queue_for_reader(step),
                         };
                         if let Err(hold_error) = hold_result {
                             tracing::warn!(

@@ -1163,8 +1163,12 @@ struct Submission {
 /// What becomes of a message being taken out of Claude Code's queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hold {
-    /// It waits for the reader. Strictly outranks `ForSignIn`.
+    /// It waits for the reader. Strictly outranks `ForUsageLimit` and
+    /// `ForSignIn`.
     ForReader,
+    /// It waits for a usage-limit move or the reader. Outranks `ForSignIn`
+    /// and is strictly outranked by `ForReader`.
+    ForUsageLimit,
     /// It waits for sign-in recovery or the reader.
     ForSignIn,
     /// The reader has written since, so it goes again.
@@ -1175,7 +1179,10 @@ enum Hold {
 
 impl Hold {
     fn is_held_for_reader(self) -> bool {
-        matches!(self, Self::ForReader | Self::ForSignIn)
+        matches!(
+            self,
+            Self::ForReader | Self::ForUsageLimit | Self::ForSignIn
+        )
     }
 }
 
@@ -1187,10 +1194,15 @@ enum BufferedState {
     /// blocking failure.
     #[default]
     NextTurn,
-    /// Held for the reader after a reader/owner Stop, usage limit, or send
-    /// failure. Stays idle until the reader sends a new message, chooses Send
-    /// now, or removes it. Strictly outranks `ForSignIn`.
+    /// Held for the reader after a reader/owner Stop or send failure. Stays
+    /// idle until the reader sends a new message, chooses Send now, or removes
+    /// it. Strictly outranks `ForUsageLimit` and `ForSignIn`.
     ForReader,
+    /// Held after a usage limit (`AccountLimit` or `NoAllowance`). Stays idle
+    /// on this account until carried onto another account, or until the reader
+    /// sends a new message, chooses Send now, or removes it. Outranks
+    /// `ForSignIn` and is strictly outranked by `ForReader`.
+    ForUsageLimit,
     /// Held after a sign-in failure. Stays idle until either a replayed user
     /// turn ends without a sign-in failure, or sign-in recovery is confirmed
     /// while idle with no unanswered user prompt ahead of the queue.
@@ -1202,7 +1214,10 @@ enum BufferedState {
 
 impl BufferedState {
     fn is_held_for_reader(self) -> bool {
-        matches!(self, Self::ForReader | Self::ForSignIn)
+        matches!(
+            self,
+            Self::ForReader | Self::ForUsageLimit | Self::ForSignIn
+        )
     }
 }
 

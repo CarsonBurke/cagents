@@ -911,7 +911,7 @@ fn for_sign_in_vs_for_reader_precedence() {
     assert_eq!(adapter.held_state, BufferedState::ForReader);
     assert_eq!(adapter.submissions[&steer].hold, Some(Hold::ForReader));
 
-    // A usage limit upgrades ForSignIn to ForReader.
+    // A usage limit upgrades ForSignIn to ForUsageLimit.
     let mut adapter = working();
     queue(&mut adapter, "p1", PromptMode::Queue, true);
     adapter
@@ -923,6 +923,7 @@ fn for_sign_in_vs_for_reader_precedence() {
         }))
         .unwrap();
     assert_eq!(adapter.held_state, BufferedState::ForSignIn);
+    assert!(!adapter.limit_held_queue());
     adapter
         .receive(json!({
             "type": "result",
@@ -932,8 +933,9 @@ fn for_sign_in_vs_for_reader_precedence() {
             "result": "You've hit your limit · resets 5pm (UTC)",
         }))
         .unwrap();
-    assert_eq!(adapter.held_state, BufferedState::ForReader);
+    assert_eq!(adapter.held_state, BufferedState::ForUsageLimit);
     assert!(adapter.capabilities().queue_holds);
+    assert!(adapter.limit_held_queue());
 
     // A native stop upgrades ForSignIn to ForReader too.
     let mut adapter = working();
@@ -1767,4 +1769,129 @@ fn replayed_auth_error_and_queued_prompt_start_signals_do_not_poison_turns() {
     end_turn(&mut adapter);
     assert!(adapter.turn_prompt.is_none());
     assert!(adapter.queued_turn_pending());
+}
+
+#[test]
+fn usage_limit_sets_for_usage_limit_outranked_by_stop_and_reports_limit_held_queue() {
+    const AUTH: &str = "Not logged in · Please run /login";
+    const LIMIT: &str = "You've hit your weekly limit · resets Nov 8, 8am (UTC)";
+
+    // Usage limit on a running turn sets ForUsageLimit and reports
+    // limit_held_queue() == true once idle with no wire-queued steers.
+    let mut adapter = working();
+    queue(&mut adapter, "P1", PromptMode::Queue, true);
+    queue(&mut adapter, "P2", PromptMode::Queue, true);
+    assert!(!adapter.limit_held_queue());
+    adapter
+        .receive(json!({
+            "type": "result",
+            "uuid": "limit-r1",
+            "subtype": "success",
+            "is_error": true,
+            "result": LIMIT,
+        }))
+        .unwrap();
+    assert_eq!(adapter.held_state, BufferedState::ForUsageLimit);
+    assert!(adapter.capabilities().queue_holds);
+    assert!(adapter.limit_held_queue());
+    assert!(!adapter.queued_turn_pending());
+
+    // A subsequent sign-in failure must never downgrade ForUsageLimit.
+    adapter
+        .receive(json!({
+            "type": "assistant",
+            "uuid": "auth-after-limit",
+            "error": "authentication_failed",
+            "message": {"id": "auth-after-limit", "role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": AUTH}]}
+        }))
+        .unwrap();
+    assert_eq!(adapter.held_state, BufferedState::ForUsageLimit);
+    assert!(adapter.limit_held_queue());
+
+    // Reader Stop strictly outranks ForUsageLimit and clears limit_held_queue().
+    adapter.interrupt_by_reader().unwrap();
+    assert_eq!(adapter.held_state, BufferedState::ForReader);
+    assert!(adapter.capabilities().queue_holds);
+    assert!(!adapter.limit_held_queue());
+
+    // A later usage limit must never downgrade ForReader back to ForUsageLimit.
+    adapter
+        .receive(json!({
+            "type": "result",
+            "uuid": "limit-after-stop",
+            "subtype": "success",
+            "is_error": true,
+            "result": LIMIT,
+        }))
+        .unwrap();
+    assert_eq!(adapter.held_state, BufferedState::ForReader);
+    assert!(!adapter.limit_held_queue());
+
+    // In-flight steer held with ForUsageLimit keeps limit_held_queue() false
+    // while still on the wire, then true once cancelled into held; Stop
+    // upgrades Hold::ForUsageLimit to Hold::ForReader.
+    let mut adapter = working();
+    let steer = queue(&mut adapter, "S1", PromptMode::Steer, true);
+    adapter
+        .receive(json!({
+            "type": "assistant",
+            "uuid": "limit-a1",
+            "error": "rate_limit",
+            "message": {"id": "limit-a1", "role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": LIMIT}]}
+        }))
+        .unwrap();
+    assert_eq!(adapter.submissions[&steer].hold, Some(Hold::ForUsageLimit));
+    assert!(!adapter.limit_held_queue());
+    lifecycle(&mut adapter, &steer, "cancelled");
+    assert_eq!(adapter.held_state, BufferedState::ForUsageLimit);
+    assert!(adapter.queued.is_empty());
+    assert!(adapter.limit_held_queue());
+
+    // Native stop upgrades ForUsageLimit -> ForReader and clears limit_held_queue().
+    let mut adapter = working();
+    queue(&mut adapter, "P1", PromptMode::Queue, true);
+    adapter
+        .receive(json!({
+            "type": "assistant",
+            "uuid": "limit-a2",
+            "error": "rate_limit",
+            "message": {"id": "limit-a2", "role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": LIMIT}]}
+        }))
+        .unwrap();
+    assert_eq!(adapter.held_state, BufferedState::ForUsageLimit);
+    adapter
+        .receive(json!({
+            "type": "user",
+            "uuid": "native-stop-over-limit",
+            "message": {"role": "user", "content": "[Request interrupted by user]"},
+        }))
+        .unwrap();
+    end_turn(&mut adapter);
+    assert_eq!(adapter.held_state, BufferedState::ForReader);
+    assert!(!adapter.limit_held_queue());
+
+    // Non-slash prompt while idle releases ForUsageLimit (not ForSignIn).
+    let mut adapter = working();
+    queue(&mut adapter, "P1", PromptMode::Queue, true);
+    adapter
+        .receive(json!({
+            "type": "result",
+            "uuid": "limit-r2",
+            "subtype": "success",
+            "is_error": true,
+            "result": LIMIT,
+        }))
+        .unwrap();
+    assert_eq!(adapter.held_state, BufferedState::ForUsageLimit);
+    assert!(adapter.limit_held_queue());
+    let step = adapter
+        .command(Command::Prompt {
+            text: "New prompt".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    assert_eq!(written(&step), ["New prompt"]);
+    assert_eq!(adapter.held_state, BufferedState::NextTurn);
+    assert!(!adapter.limit_held_queue());
 }

@@ -285,7 +285,7 @@ impl Claude {
         for submission in self.submissions.values_mut() {
             if matches!(
                 submission.hold,
-                Some(Hold::ForReader | Hold::Released | Hold::ForRestart)
+                Some(Hold::ForReader | Hold::ForUsageLimit | Hold::Released | Hold::ForRestart)
             ) {
                 submission.hold = Some(Hold::ForRestart);
             }

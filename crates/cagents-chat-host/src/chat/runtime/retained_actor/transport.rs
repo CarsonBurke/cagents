@@ -337,6 +337,10 @@ pub struct Resident {
     /// before the courier's. A helper that predates it reports none.
     #[serde(default)]
     pub queued_input: bool,
+    /// See [`Handle::limit_held_queue`](super::super::Handle::limit_held_queue).
+    /// A helper that predates it reports false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limit_held_queue: bool,
     /// Whether the courier may steer messages into the running turn; see
     /// [`Handle::courier_entry`](super::super::Handle::courier_entry). A
     /// helper that predates it reports false, so it is never asked to.
@@ -836,6 +840,9 @@ struct Remote {
     /// When the reader is next asked to read the conversation again, after a
     /// read failed while the helper was alive.
     reread_at: Mutex<Option<Instant>>,
+    /// Overrides the helper's exit recovery queue after the daemon takes
+    /// custody for an account-limit move (or restores it if the move fails).
+    exited_queue_override: Mutex<Option<Option<Vec<chat::QueuedMessage>>>>,
 }
 /// What this attachment's follower has read of the conversation's record.
 #[derive(Default)]
@@ -1134,6 +1141,7 @@ impl RemoteActor {
             attention_turn: None,
             idle: true,
             queued_input: false,
+            limit_held_queue: false,
             steers_courier: false,
             takes_courier_steers: false,
             compact: Some(false),
@@ -1239,6 +1247,7 @@ impl RemoteActor {
             worker: Mutex::new(None),
             startup: Mutex::new(None),
             reread_at: Mutex::new(None),
+            exited_queue_override: Mutex::new(None),
             receipt_presentation: Mutex::default(),
             receipt_own_window: Mutex::default(),
             presented_generation: Default::default(),
@@ -1585,6 +1594,15 @@ impl RemoteActor {
             && !self.0.preserved.load(Ordering::Acquire)
     }
     pub fn exited_recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
+        if let Some(overridden) = self
+            .0
+            .exited_queue_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return overridden;
+        }
         if !self.state().completed {
             return None;
         }
@@ -1603,6 +1621,24 @@ impl RemoteActor {
             .flatten()
             .filter(|messages| messages.iter().all(|message| message.editable)),
         }
+    }
+
+    pub fn take_exited_recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
+        let queue = self.exited_recovery_queue();
+        *self
+            .0
+            .exited_queue_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(None);
+        queue
+    }
+
+    pub fn restore_exited_recovery_queue(&self, messages: Vec<chat::QueuedMessage>) {
+        *self
+            .0
+            .exited_queue_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Some(messages));
     }
 
     pub fn state(&self) -> Arc<Resident> {
@@ -2222,6 +2258,7 @@ impl RemoteActor {
             worker: Mutex::new(None),
             startup: Mutex::new(startup),
             reread_at: Mutex::new(None),
+            exited_queue_override: Mutex::new(None),
             receipt_presentation: Mutex::default(),
             receipt_own_window: Mutex::default(),
             presented_generation: Default::default(),

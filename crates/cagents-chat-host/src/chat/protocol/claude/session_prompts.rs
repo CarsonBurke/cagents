@@ -470,8 +470,20 @@ impl Claude {
             let held_before = self.holds_for_reader();
             let input = QueuedInput::new(id, text, attachments, chat::QueueDelivery::NextTurn);
             if self.held.is_empty() {
-                self.held_state = if self.held_state == BufferedState::ForReader {
+                self.held_state = if self.held_state == BufferedState::ForReader
+                    || self
+                        .submissions
+                        .values()
+                        .any(|submission| submission.hold == Some(Hold::ForReader))
+                {
                     BufferedState::ForReader
+                } else if self.held_state == BufferedState::ForUsageLimit
+                    || self
+                        .submissions
+                        .values()
+                        .any(|submission| submission.hold == Some(Hold::ForUsageLimit))
+                {
+                    BufferedState::ForUsageLimit
                 } else if self.turn_sign_in_failed
                     || self
                         .submissions

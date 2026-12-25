@@ -1275,6 +1275,23 @@ impl Handle {
             Owner::Remote(remote) => remote.exited_recovery_queue(),
         }
     }
+    /// Takes and clears the provider-owned recovery queue observed at exit so
+    /// a caller carrying it onto a successor does not also leave it offered
+    /// for draft recovery.
+    pub fn take_exited_recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
+        match &self.0 {
+            Owner::Local(local) => local.take_exited_recovery_queue(),
+            Owner::Remote(remote) => remote.take_exited_recovery_queue(),
+        }
+    }
+    /// Restores a previously taken recovery queue if carrying it onto a
+    /// successor failed.
+    pub fn restore_exited_recovery_queue(&self, messages: Vec<chat::QueuedMessage>) {
+        match &self.0 {
+            Owner::Local(local) => local.restore_exited_recovery_queue(messages),
+            Owner::Remote(remote) => remote.restore_exited_recovery_queue(messages),
+        }
+    }
     pub fn failure(&self) -> Option<String> {
         match &self.0 {
             Owner::Local(local) => local.failure(),
@@ -1451,6 +1468,26 @@ impl Handle {
             Owner::Remote(remote) => {
                 let state = remote.state();
                 state.idle && !state.queued_input
+            }
+        }
+    }
+    /// Whether the provider currently holds locally buffered user messages
+    /// solely because of a usage limit.
+    pub fn limit_held_queue(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.limit_held_queue(),
+            Owner::Remote(remote) => remote.state().limit_held_queue,
+        }
+    }
+    /// Whether an account-limit move may proceed: either [`Self::takes_courier`]
+    /// holds, or the conversation is idle and ready with a queue held solely
+    /// for a usage limit.
+    pub fn takes_courier_for_limit_move(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.takes_courier_for_limit_move(),
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                state.idle && (!state.queued_input || state.limit_held_queue)
             }
         }
     }

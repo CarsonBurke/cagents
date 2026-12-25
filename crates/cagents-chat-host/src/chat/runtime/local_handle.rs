@@ -334,6 +334,7 @@ impl LocalHandle {
         let agent_addresses = AgentAddresses::default();
         let prompt_cache = PromptCache::default();
         let compaction_pending = Arc::new(AtomicBool::new(false));
+        let limit_held_queue = Arc::new(AtomicBool::new(false));
         let courier_steering = Arc::new(CourierSteering::default());
         let compaction_receipts = Arc::new(Mutex::new(CompactionReceipts::default()));
         let preserve_native = Arc::new(AtomicBool::new(false));
@@ -380,6 +381,7 @@ impl LocalHandle {
             agent_addresses: agent_addresses.clone(),
             prompt_cache: prompt_cache.clone(),
             compaction_pending: compaction_pending.clone(),
+            limit_held_queue: limit_held_queue.clone(),
             courier_steering: courier_steering.clone(),
             courier_names: Arc::default(),
             compaction_receipts: compaction_receipts.clone(),
@@ -466,6 +468,8 @@ impl LocalHandle {
                     agent_addresses,
                     prompt_cache,
                     compaction_pending,
+                    limit_held_queue,
+                    carried_limit_queue: false,
                     courier_steering,
                     compaction_receipts,
                     tracked_compaction: None,
@@ -2448,6 +2452,23 @@ impl LocalHandle {
             .clone()
     }
 
+    pub(super) fn take_exited_recovery_queue(&self) -> Option<Vec<super::super::QueuedMessage>> {
+        self.0
+            .exited_recovery_queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .map(|queue| queue.to_vec())
+    }
+
+    pub(super) fn restore_exited_recovery_queue(&self, messages: Vec<super::super::QueuedMessage>) {
+        *self
+            .0
+            .exited_recovery_queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::from(messages));
+    }
+
     pub(super) fn stopped_mode_settled(&self) -> bool {
         // Read last, and here rather than as the actor ends: a mode can be
         // refused until the chat is started again.
@@ -2644,6 +2665,19 @@ impl LocalHandle {
     pub(crate) fn takes_courier(&self) -> bool {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         accepts_courier(&state) && self.can_admit_work()
+    }
+    /// Whether the adapter currently holds locally buffered user messages
+    /// solely because of a usage limit.
+    pub(crate) fn limit_held_queue(&self) -> bool {
+        self.0.limit_held_queue.load(Ordering::Acquire)
+    }
+    /// [`Self::takes_courier`], or the conversation is idle and ready with a
+    /// queue held solely for a usage limit so a limit move may carry it on.
+    pub(crate) fn takes_courier_for_limit_move(&self) -> bool {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        accepts_prompt(&state)
+            && self.can_admit_work()
+            && (state.queued_messages.is_empty() || self.limit_held_queue())
     }
     /// See [`Handle::courier_entry`](handle::Handle::courier_entry).
     pub(crate) fn courier_entry(&self) -> Option<CourierEntry> {

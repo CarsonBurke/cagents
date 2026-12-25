@@ -426,6 +426,7 @@ impl Server {
         let stop_subagent = state.capabilities.stop_subagent;
         let interrupt_stops_background = state.capabilities.interrupt_stops_background;
         let queued_input = !state.queued_messages.is_empty();
+        let limit_held_queue = self.actor.limit_held_queue();
         let steers_courier = self.actor.courier_steerable() && self.actor.can_admit_work();
         let takes_courier_steers = self.actor.takes_courier_steers();
         let compact = state.capabilities.compact;
@@ -448,6 +449,7 @@ impl Server {
         let working = activity == ActivityState::Working;
         let ready = ready && close.ready;
         let idle = prompt_eligible && !completed && !close.closing;
+        let limit_held_queue = limit_held_queue && !completed && !close.closing;
         let steers_courier = steers_courier && !completed && !close.closing;
         let takes_courier_steers = takes_courier_steers && !completed && !close.closing;
         let owns_work = close.owns_work;
@@ -509,6 +511,7 @@ impl Server {
             provider_parked: self.actor.0.provider_parked.load(Ordering::Acquire),
             idle,
             queued_input,
+            limit_held_queue,
             steers_courier,
             takes_courier_steers,
             compact: Some(compact),

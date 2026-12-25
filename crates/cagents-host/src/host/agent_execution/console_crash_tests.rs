@@ -518,6 +518,7 @@ impl Fixture {
                 withdrawn: &|| false,
                 chosen: false,
                 keeps_settings: false,
+                carried_queue: None,
             }),
             Default::default(),
         );

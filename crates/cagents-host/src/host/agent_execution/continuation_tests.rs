@@ -12716,3 +12716,268 @@ fn a_chat_whose_provider_ended_goes_on_in_the_narrower_of_shown_and_chosen() {
     assert_eq!(keeps(Some("untrusted/workspace-write"), narrow), None);
     assert_eq!(keeps(Some("unheard/of"), narrow), None);
 }
+
+impl Limited {
+    fn install_exited_queue_archive(&self) {
+        let boot = self.host.lock().unwrap().proof().boot_id.clone();
+        self.host
+            .lock()
+            .unwrap()
+            .exited_queue_archive
+            .replace(Arc::new(crate::host::chat::queue_transfer::Archive::new(
+                &self.root, boot,
+            )));
+    }
+
+    fn queue_prompt(&self, chat: TerminalId, text: &str) {
+        self.command(
+            chat,
+            Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Queue,
+            },
+        );
+    }
+
+    fn prompt_texts(&self) -> Vec<String> {
+        self.prompts()
+            .into_iter()
+            .map(|line| {
+                let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+                frame["message"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn read_exited_queue(&self, source: &chat::Session) -> Option<chat::ExitedQueue> {
+        let (ServerResponse::ChatExitedQueue { queued, .. }, _, _) = process_request(
+            &self.host,
+            WINDOW,
+            ClientRequest::ChatReadExitedQueue {
+                source: source.clone(),
+                execution: None,
+            },
+        )
+        .unwrap() else {
+            panic!("expected ChatExitedQueue response");
+        };
+        queued.map(|page| postcard::from_bytes::<chat::ExitedQueue>(&page.bytes).unwrap())
+    }
+
+    /// Opens a Claude turn that pauses until `limit-release`, queues `queued`
+    /// while it runs, waits for session confirmation, and returns the original
+    /// handle and confirmed session descriptor before releasing the limit.
+    fn open_claude_limit_turn_with_queue(
+        &self,
+        queued: &[&str],
+    ) -> (runtime::Handle, chat::Session) {
+        let original = self.handle(self.chat.id);
+        eventually("the provider becoming ready", || original.is_ready());
+        let history = self.history(&self.accounts.default);
+        std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+        std::fs::write(history, TOOL_RAN).unwrap();
+        self.prompt(self.chat.id, "USAGE_LIMIT LIMIT_ONCE_RELEASED");
+        eventually("turn 1 open", || self.root.join("turn-open").is_file());
+        eventually("session confirmed", || {
+            original.confirmed_session_id().is_some()
+        });
+        for text in queued {
+            self.queue_prompt(self.chat.id, text);
+        }
+        assert_eq!(self.prompt_texts(), ["USAGE_LIMIT LIMIT_ONCE_RELEASED"]);
+        let original_session = self.session(self.chat.id);
+        (original, original_session)
+    }
+}
+
+/// A Claude prompt held locally for a usage limit moves with the conversation
+/// onto another account, runs once each in order, and neither stays waiting
+/// nor triggers an extra continuation prompt.
+#[test]
+fn a_claude_prompt_held_for_a_limit_goes_on_under_another_account_once() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_claude_prompt_held_for_a_limit_goes_on_under_another_account_once",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("1", |accounts, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+        // Keep Account B temporarily out of usage so we can prove [P1, P2]
+        // stay held on Account A before #11180 carries them to Account B.
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    chat.install_exited_queue_archive();
+    let (original, original_session) = chat.open_claude_limit_turn_with_queue(&["P1", "P2"]);
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually(
+        "Account A hitting the usage limit with [P1, P2] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    assert!(!original.takes_courier());
+    assert!(original.takes_courier_for_limit_move());
+    assert_eq!(chat.prompt_texts(), ["USAGE_LIMIT LIMIT_ONCE_RELEASED"]);
+    let held_on_a: Vec<_> = original
+        .snapshot(None)
+        .unwrap()
+        .queued_messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(held_on_a, ["P1", "P2"]);
+
+    // Give Account B room and let #11180 carry the conversation on.
+    chat.accounts
+        .keep(&chat.accounts.other, UsageStatus::Ok, 0.1);
+    chat.look_now();
+    let successor = chat.assert_moved();
+    assert_ne!(successor, chat.chat.id);
+    let next = chat.handle(successor);
+    eventually("P1 and P2 running on Account B and settling idle", || {
+        chat.prompts().len() == 3 && next.takes_courier()
+    });
+    for _ in 0..3 {
+        chat.scan();
+    }
+    assert_eq!(
+        chat.prompt_texts(),
+        ["USAGE_LIMIT LIMIT_ONCE_RELEASED", "P1", "P2"],
+        "P1 and P2 must run exactly once each in order on Account B with no CONTINUE_ON_ACCOUNT prompt"
+    );
+    assert!(next.is_idle());
+    assert!(next.snapshot(None).unwrap().queued_messages.is_empty());
+    assert!(original.exited_recovery_queue().is_none());
+    assert!(chat.read_exited_queue(&original_session).is_none());
+    assert!(original.snapshot(None).unwrap().queued_messages.is_empty());
+    assert!(chat.wait().is_none());
+}
+
+/// Manual continue_on accepts a Claude chat whose queue is held for a usage
+/// limit, moves it to the chosen account, sends [P1, P2] once each, and leaves
+/// no archived or waiting duplicate.
+#[test]
+fn continue_on_moves_a_claude_chat_with_a_limit_held_queue_and_sends_it_once() {
+    if isolated(
+        "host::agent_execution::continuation::tests::continue_on_moves_a_claude_chat_with_a_limit_held_queue_and_sends_it_once",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("0", |_, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+    });
+    chat.install_exited_queue_archive();
+    let (original, original_session) = chat.open_claude_limit_turn_with_queue(&["P1", "P2"]);
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually(
+        "Account A hitting the usage limit with [P1, P2] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    chat.settled();
+    chat.assert_stays(1);
+
+    assert_eq!(
+        chat.continue_on(chat.chat.id, &chat.accounts.other),
+        Ok(ChatContinueOnReply::Continued)
+    );
+    let successor = chat.assert_moved();
+    let next = chat.handle(successor);
+    eventually("P1 and P2 running on Account B and settling idle", || {
+        chat.prompts().len() == 3 && next.takes_courier()
+    });
+    for _ in 0..3 {
+        chat.scan();
+    }
+    assert_eq!(
+        chat.prompt_texts(),
+        ["USAGE_LIMIT LIMIT_ONCE_RELEASED", "P1", "P2"]
+    );
+    assert!(next.is_idle());
+    assert!(next.snapshot(None).unwrap().queued_messages.is_empty());
+    assert!(original.exited_recovery_queue().is_none());
+    assert!(chat.read_exited_queue(&original_session).is_none());
+    assert!(original.snapshot(None).unwrap().queued_messages.is_empty());
+}
+
+/// A reader Stop outranks a usage limit (`limit_held_queue() == false`), so
+/// neither #11180 nor manual continue_on auto-sends a Stop-held prompt.
+#[test]
+fn a_claude_prompt_held_by_a_reader_stop_does_not_auto_send_across_a_limit() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_claude_prompt_held_by_a_reader_stop_does_not_auto_send_across_a_limit",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("1", |_, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+    });
+    let (original, _) = chat.open_claude_limit_turn_with_queue(&["P1"]);
+    // Reader Stop upgrades the queue hold to ForReader before the usage limit
+    // result settles.
+    original.command(Command::Interrupt).unwrap();
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually("Account A finishing at the usage limit", || {
+        ran_out(&original)
+    });
+    assert!(!original.limit_held_queue());
+    assert!(!original.takes_courier_for_limit_move());
+    assert!(original.snapshot(None).unwrap().capabilities.queue_holds);
+    chat.assert_stays(1);
+    chat.assert_refused(&chat.accounts.other, "message waiting");
+    assert_eq!(chat.prompt_texts(), ["USAGE_LIMIT LIMIT_ONCE_RELEASED"]);
+}
+
+/// If Account B refuses to start after Account A closed, the carried Claude
+/// queue is restored to both the closed original handle and the host archive
+/// so [P1, P2] are never silently lost.
+#[test]
+fn a_failed_account_move_keeps_the_limit_held_claude_queue_recoverable() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_failed_account_move_keeps_the_limit_held_claude_queue_recoverable",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("0", |accounts, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("refuse-start"), "").unwrap();
+    });
+    chat.install_exited_queue_archive();
+    let (original, original_session) = chat.open_claude_limit_turn_with_queue(&["P1", "P2"]);
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually(
+        "Account A hitting the usage limit with [P1, P2] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    chat.settled();
+
+    chat.assert_refused(&chat.accounts.other, "didn't move to that account");
+    assert!(original.is_completed());
+    let recovered: Vec<_> = original
+        .exited_recovery_queue()
+        .expect("original keeps recovery queue after failed move")
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(recovered, ["P1", "P2"]);
+    let archived = chat
+        .read_exited_queue(&original_session)
+        .expect("archive keeps exited queue after failed move");
+    let archived_texts: Vec<_> = archived
+        .messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(archived_texts, ["P1", "P2"]);
+    assert_eq!(chat.prompt_texts(), ["USAGE_LIMIT LIMIT_ONCE_RELEASED"]);
+}

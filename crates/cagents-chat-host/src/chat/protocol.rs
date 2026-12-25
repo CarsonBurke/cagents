@@ -1289,6 +1289,12 @@ pub trait Adapter: Send {
     fn recovery_queue(&self) -> Option<Vec<super::QueuedMessage>> {
         None
     }
+    /// Whether the adapter currently holds locally buffered user messages
+    /// solely because of a usage limit, so an account-limit move may carry
+    /// them onto another account.
+    fn limit_held_queue(&self) -> bool {
+        false
+    }
     fn command(&mut self, command: Command) -> Result<Step, String>;
     /// An earlier page nobody asked for, to fill a window that has room for
     /// it. `None` if it would take reading far more than a page, which waits

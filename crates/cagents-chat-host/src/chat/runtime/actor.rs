@@ -2007,6 +2007,9 @@ impl Actor {
         if let Some(detached) = request.mode.detached_work() {
             self.detached_work.decide(detached);
         }
+        if matches!(request.mode, IdleClose::AccountSwitch(_)) && self.adapter.limit_held_queue() {
+            self.carried_limit_queue = true;
+        }
         if matches!(request.mode, IdleClose::AccountSwitch(_))
             && matches!(
                 state.native_continuity,
@@ -2533,6 +2536,13 @@ impl Actor {
         };
         *recovery.lock().unwrap_or_else(|p| p.into_inner()) = queue;
         drop(store);
+        if self.carried_limit_queue {
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .queued_messages
+                .clear();
+        }
         if ended {
             (self.notify)(Update::QueueEnded);
         }
@@ -3470,6 +3480,16 @@ impl Actor {
                 }),
         )
         .flatten();
+        let limit_held_queue = !state.exited && self.adapter.limit_held_queue();
+        let limit_held_changed = self
+            .limit_held_queue
+            .swap(limit_held_queue, Ordering::AcqRel)
+            != limit_held_queue;
+        if limit_held_changed {
+            state.generation += 1;
+            self.dirty = true;
+            self.resident_dirty |= self.retained_observer.is_some();
+        }
         let generation = state.generation;
         let waiting_fingerprint = if activity.waits_on_user() {
             super::super::notification::waiting_fingerprint(&state.requests, |shown| {
@@ -3490,6 +3510,7 @@ impl Actor {
             && !self.stop.load(Ordering::Acquire);
         let became_available = prompt_available && !self.prompt_available;
         self.prompt_available = prompt_available;
+        let limit_move_released = limit_held_changed && limit_held_queue && prompt_available;
         // The person's queue can empty while the conversation stays idle,
         // which changes neither activity nor prompt availability.
         let courier_available = prompt_available && state.queued_messages.is_empty();
@@ -3583,7 +3604,7 @@ impl Actor {
             // retained actor, one process per Claude conversation.
             self.reclaim_idle_frame_buffer();
         }
-        if became_available || courier_released || steer_released {
+        if became_available || courier_released || steer_released || limit_move_released {
             (self.notify)(Update::PromptAvailable);
         }
         if let Some(previous) = &mut self.followed_generation

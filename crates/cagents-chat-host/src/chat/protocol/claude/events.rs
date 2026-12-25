@@ -1403,6 +1403,12 @@ impl Claude {
                         self.hold_queue_for_sign_in(&mut step)?;
                         self.unanswered_sign_in_turn |= turn_was_user_prompt;
                     }
+                    Some(
+                        chat::failure::FailureKind::AccountLimit
+                        | chat::failure::FailureKind::NoAllowance,
+                    ) => {
+                        self.hold_queue_for_usage_limit(&mut step)?;
+                    }
                     Some(_) => {
                         self.hold_queue_for_reader(&mut step)?;
                     }
@@ -1819,7 +1825,7 @@ impl Claude {
                                     true,
                                 );
                                 match hold {
-                                    Hold::ForReader | Hold::ForSignIn => {
+                                    Hold::ForReader | Hold::ForUsageLimit | Hold::ForSignIn => {
                                         step.events.push(Event::Capabilities(self.capabilities()))
                                     }
                                     Hold::Released => {

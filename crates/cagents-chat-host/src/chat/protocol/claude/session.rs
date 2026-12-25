@@ -602,17 +602,50 @@ impl Claude {
         Ok(())
     }
 
+    /// Marks locally buffered messages as held for a usage limit without
+    /// downgrading `ForReader` (upgrading `NextTurn`, `ForRestart`, and
+    /// `ForSignIn`), and asks Claude Code to withdraw any unconsumed in-flight
+    /// wire messages with `Hold::ForUsageLimit`.
+    pub(super) fn hold_for_usage_limit(&mut self) -> Result<Vec<Value>, String> {
+        for submission in self.submissions.values_mut() {
+            if matches!(
+                submission.hold,
+                Some(Hold::Released | Hold::ForRestart | Hold::ForSignIn)
+            ) {
+                submission.hold = Some(Hold::ForUsageLimit);
+            }
+        }
+        if !self.held.is_empty() && self.held_state != BufferedState::ForReader {
+            self.held_state = BufferedState::ForUsageLimit;
+        }
+        self.take_from_queue(Hold::ForUsageLimit, |_| true)
+    }
+
+    /// Holds locally buffered messages for a usage limit and writes
+    /// best-effort `cancel_async_message` requests into `step` for any
+    /// in-flight wire steers.
+    pub(super) fn hold_queue_for_usage_limit(&mut self, step: &mut Step) -> Result<(), String> {
+        let writes = self.hold_for_usage_limit()?;
+        step.writes.extend(writes);
+        Ok(())
+    }
+
     /// Marks locally buffered messages as held for sign-in recovery without
-    /// downgrading `ForReader` (upgrading `NextTurn` and `ForRestart`), and
-    /// asks Claude Code to withdraw any unconsumed in-flight wire messages
-    /// with `Hold::ForSignIn`.
+    /// downgrading `ForReader` or `ForUsageLimit` (upgrading `NextTurn` and
+    /// `ForRestart`), and asks Claude Code to withdraw any unconsumed in-flight
+    /// wire messages with `Hold::ForSignIn`.
     pub(super) fn hold_for_sign_in(&mut self) -> Result<Vec<Value>, String> {
         for submission in self.submissions.values_mut() {
             if matches!(submission.hold, Some(Hold::Released | Hold::ForRestart)) {
                 submission.hold = Some(Hold::ForSignIn);
             }
         }
-        if !self.held.is_empty() && self.held_state != BufferedState::ForReader {
+        if !self.held.is_empty()
+            && !matches!(
+                self.held_state,
+                BufferedState::ForReader | BufferedState::ForUsageLimit
+            )
+        {
             self.held_state = BufferedState::ForSignIn;
         }
         self.take_from_queue(Hold::ForSignIn, |_| true)
@@ -671,8 +704,18 @@ impl Claude {
     ) {
         match hold {
             Hold::ForReader => self.held_state = BufferedState::ForReader,
-            Hold::ForSignIn => {
+            Hold::ForUsageLimit => {
                 if self.held.is_empty() || self.held_state != BufferedState::ForReader {
+                    self.held_state = BufferedState::ForUsageLimit;
+                }
+            }
+            Hold::ForSignIn => {
+                if self.held.is_empty()
+                    || !matches!(
+                        self.held_state,
+                        BufferedState::ForReader | BufferedState::ForUsageLimit
+                    )
+                {
                     self.held_state = BufferedState::ForSignIn;
                 }
             }
@@ -743,18 +786,22 @@ impl Claude {
         }
     }
 
-    /// Releases reader-held or restart-held messages back to `NextTurn` while
-    /// leaving `ForSignIn` held until sign-in recovery is proven.
+    /// Releases reader-held, usage-limit-held, or restart-held messages back
+    /// to `NextTurn` while leaving `ForSignIn` held until sign-in recovery is
+    /// proven.
     pub(super) fn release_reader_held(&mut self, step: &mut Step) {
         let held = self.holds_for_reader();
         for submission in self.submissions.values_mut() {
-            if matches!(submission.hold, Some(Hold::ForReader | Hold::ForRestart)) {
+            if matches!(
+                submission.hold,
+                Some(Hold::ForReader | Hold::ForUsageLimit | Hold::ForRestart)
+            ) {
                 submission.hold = Some(Hold::Released);
             }
         }
         let released_buffered = matches!(
             self.held_state,
-            BufferedState::ForReader | BufferedState::ForRestart
+            BufferedState::ForReader | BufferedState::ForUsageLimit | BufferedState::ForRestart
         );
         if released_buffered {
             self.held_state = BufferedState::NextTurn;
@@ -1242,7 +1289,10 @@ impl Claude {
         );
         if turn_sign_in_failed
             && !self.held.is_empty()
-            && self.held_state != BufferedState::ForReader
+            && !matches!(
+                self.held_state,
+                BufferedState::ForReader | BufferedState::ForUsageLimit
+            )
         {
             self.held_state = BufferedState::ForSignIn;
             self.publish_held(&mut step);

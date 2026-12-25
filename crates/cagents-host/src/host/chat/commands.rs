@@ -980,6 +980,41 @@ pub(super) fn archive_completed_queue(
     archive.retain(original.clone(), current, execution, identity, &bytes)
 }
 
+/// Restores limit-held queued messages taken from a closed original if moving
+/// or sending them onto a successor fails, so they remain recoverable both in
+/// memory and in the host archive.
+pub(super) fn restore_carried_queue(
+    host: &SharedHost,
+    original: &Session,
+    current: Session,
+    execution: uuid::Uuid,
+    handle: &Handle,
+    messages: Vec<chat::QueuedMessage>,
+) {
+    if messages.is_empty() {
+        return;
+    }
+    let archive = host.exited_queue_archive();
+    archive.forget_resident(execution);
+    handle.restore_exited_recovery_queue(messages.clone());
+    if handle.actor_identity().is_some() || handle.is_read_only_history() {
+        return;
+    }
+    let queue = exited_queue(handle, messages);
+    if let Err(error) = queue_transfer::encode(&queue).and_then(|bytes| {
+        let identity = chat::exited_queue_fingerprint(
+            queue.messages.iter().map(|message| message.id.as_str()),
+        );
+        archive.retain(original.clone(), current, execution, identity, &bytes)
+    }) {
+        tracing::warn!(
+            error = %error.message,
+            chat = %original.id,
+            "could not re-archive carried queued messages after failed account move"
+        );
+    }
+}
+
 /// Saves what a provider ended holding before its exit is announced, so a
 /// daemon crash cannot lose it before a window has it. A refused write leaves
 /// it in memory, where closing the chat saves it again. A daemon shutting down
