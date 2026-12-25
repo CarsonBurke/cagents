@@ -3547,6 +3547,8 @@ impl Cagents {
                     return Task::none();
                 }
                 self.refresh_ui.source_cancel = None;
+                self.refresh_ui.source_failed = result.is_err();
+                let query = self.sidebar_state.files_query();
                 // A poll that found the folder as it was leaves the rows,
                 // and the pointer over them, alone, ending only a
                 // "Refreshing…" that a reload asked for.
@@ -3562,12 +3564,24 @@ impl Cagents {
                         true
                     }
                     Err(error) => {
-                        let source = SourceControlModel::failed_folder(key, error);
-                        let changed = self.sidebar_model.source_control.as_ref() != Some(&source);
-                        if changed {
-                            self.sidebar_model.source_control = Some(source);
+                        if let Some(source) = self.sidebar_model.source_control.as_mut().filter(
+                            |source| source_control_ui::folder_outlasts_failed_read(source, query),
+                        ) {
+                            if let Some(notice) =
+                                source_control_ui::keep_unrefreshed(source, &error)
+                            {
+                                self.status = Some(notice);
+                            }
+                            false
+                        } else {
+                            let source = SourceControlModel::failed_folder(key, error);
+                            let changed =
+                                self.sidebar_model.source_control.as_ref() != Some(&source);
+                            if changed {
+                                self.sidebar_model.source_control = Some(source);
+                            }
+                            changed
                         }
-                        changed
                     }
                 };
                 self.device_folder_read(changed)

@@ -141,6 +141,8 @@ pub(super) struct State {
     pub(super) occluded: Option<bool>,
     pub(super) source_generation: u64,
     pub(super) source_cancel: Option<CancellationToken>,
+    /// The bound worktree's last read failed, though rows may still show.
+    pub(super) source_failed: bool,
     pub(super) source_reload: SourceReload,
     pub(super) device_source_poll: source_control_ui::DeviceSourcePoll,
     pub(super) device_source_watch: device_source_watch::DeviceSourceWatch,
@@ -488,6 +490,9 @@ pub enum Action {
     Occluded(window::Id, bool),
     /// This Changes read's deadline arrived.
     SourceReload(Instant),
+    /// The deadline of the first other pane's worktree to read from the
+    /// device again arrived.
+    SecondarySourcesDue(Instant),
     /// The device was told what the panels in view show, by the watch with
     /// this id.
     DeviceSourceWatched(uuid::Uuid),
@@ -532,6 +537,19 @@ fn source_reload_stream(
     cosmic::iced::futures::stream::once(async move {
         tokio::time::sleep_until(deadline).await;
         Message::RefreshUi(Action::SourceReload(deadline.into_std()))
+    })
+}
+
+#[derive(Hash)]
+struct SecondarySourcesDeadline(Instant);
+
+fn secondary_sources_stream(
+    deadline: &SecondarySourcesDeadline,
+) -> impl cosmic::iced::futures::Stream<Item = Message> + use<> {
+    let deadline = tokio::time::Instant::from_std(deadline.0);
+    cosmic::iced::futures::stream::once(async move {
+        tokio::time::sleep_until(deadline).await;
+        Message::RefreshUi(Action::SecondarySourcesDue(deadline.into_std()))
     })
 }
 
@@ -631,6 +649,15 @@ impl Cagents {
             .map_or_else(Subscription::none, |due| {
                 Subscription::run_with(SourceReloadDeadline(due), source_reload_stream)
             });
+        // Panes nobody sees ask a device nothing; what fell due meanwhile is
+        // read once they are shown.
+        let secondary = self
+            .inspector_sources
+            .read_due()
+            .filter(|_| self.workspace_shown())
+            .map_or_else(Subscription::none, |due| {
+                Subscription::run_with(SecondarySourcesDeadline(due), secondary_sources_stream)
+            });
         let watched = self.refresh_ui.device_source_watch.subscription();
         // A lost device is looked for even while the window is in the
         // background, where its rows may still be in view.
@@ -649,14 +676,14 @@ impl Cagents {
                 Subscription::run_with(LabelsLapse(at), labels_lapse_stream)
             });
         if !self.refresh_ui.watching() || self.modal_is_open() || self.window_exit.update_prepared {
-            return Subscription::batch([source, watched, probe, lapse]);
+            return Subscription::batch([source, secondary, watched, probe, lapse]);
         }
         let refresh = self
             .refresh_deadline(Instant::now())
             .map_or_else(Subscription::none, |deadline| {
                 Subscription::run_with(RefreshDeadline(deadline), refresh_deadline_stream)
             });
-        Subscription::batch([source, watched, probe, lapse, refresh])
+        Subscription::batch([source, secondary, watched, probe, lapse, refresh])
     }
 
     /// What a watched change in `project` owes the Changes panel: `None`
@@ -1041,6 +1068,7 @@ impl Cagents {
             }
             Action::Occluded(..) => Task::none(),
             Action::SourceReload(deadline) => self.source_reload_fired(deadline),
+            Action::SecondarySourcesDue(deadline) => self.secondary_sources_due(deadline),
             Action::DeviceSourceWatched(id) => self.device_sources_watched(id),
             Action::DeviceSourceChanged(id) => {
                 self.device_sources_changed(id);
@@ -1999,6 +2027,130 @@ mod tests {
         (app, card, key)
     }
 
+    /// A window whose focused pane works in another folder of its device than
+    /// the workspace's, with the Files of both kept current: the workspace's,
+    /// which the window is bound to, and the pane's.
+    fn showing_two_device_folders() -> (Cagents, CardId, ActiveWorktreeKey, ActiveWorktreeKey) {
+        use super::super::context_sections::{Action as ContextAction, WorkspaceView};
+
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let directory = app.inspected_directory(card).unwrap().to_path_buf();
+        for folder in [PathBuf::from("/remote/notes"), directory.clone()] {
+            app.sidebar_model.projects.push(
+                SidebarProject::new(
+                    ProjectId::new(),
+                    RepositoryId::new(),
+                    "Folder".into(),
+                    folder,
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .with_kind(ProjectKind::Folder),
+            );
+        }
+        app.active_workspace = Some("/remote/notes".into());
+        let _ = app.workspace.resize_viewport(1_600.0);
+        app.open_pane_inspector_now(card);
+        drop(app.handle_context_section(ContextAction::Show(WorkspaceView::Files)));
+        drop(app.rebind_source_control());
+        let bound = app.sidebar_model.source_control.as_ref().unwrap();
+        assert_eq!(bound.key.canonical_path, PathBuf::from("/remote/notes"));
+        let bound = bound.key.clone();
+        let other = app.sidebar_model.worktree_at(&directory).unwrap();
+        assert!(app.inspector_sources.entries.contains_key(&other));
+        (app, card, bound, other)
+    }
+
+    /// What a folder's read for `query` answers.
+    fn folder_found(
+        key: &ActiveWorktreeKey,
+        query: &str,
+    ) -> Result<Option<Box<SourceControlModel>>, String> {
+        let found = repository_widget::RepositoryFile {
+            path: format!("{query}.md").into(),
+            ..Default::default()
+        };
+        source_control_ui::folder_read(
+            key.clone(),
+            None,
+            query.into(),
+            Ok(repository_widget::FileMatches::listing(vec![found])),
+        )
+    }
+
+    /// Every pane shares one filter. Clearing it in one reads the folder of
+    /// the other again, whose rows are only what the filter found.
+    #[test]
+    fn a_filter_cleared_in_one_pane_is_cleared_in_the_other() {
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_filter_cleared_in_one_pane_is_cleared_in_the_other",
+        ) {
+            return;
+        }
+        for in_the_first in [true, false] {
+            let (mut app, card, bound, other) = showing_two_device_folders();
+            drop(app.update(Message::InspectorSidebar(
+                card,
+                SidebarAction::FilesQueryChanged {
+                    key: other.clone(),
+                    query: "to".into(),
+                },
+            )));
+            drop(app.update(Message::DirectoryFilesLoaded {
+                key: bound.clone(),
+                request: app.refresh_ui.source_generation,
+                result: folder_found(&bound, "to"),
+            }));
+            drop(app.update(Message::SecondaryDirectoryFilesLoaded {
+                key: other.clone(),
+                request: app.inspector_sources.entries[&other].generation,
+                result: folder_found(&other, "to"),
+            }));
+            assert_eq!(app.refresh_ui.source_reload.due(), None);
+            assert_eq!(app.inspector_sources.read_due(), None, "results stand");
+
+            let key = if in_the_first { &bound } else { &other };
+            drop(
+                app.update(Message::Sidebar(SidebarAction::ToggleFilesFilter {
+                    key: key.clone(),
+                })),
+            );
+            assert_eq!(app.sidebar_state.files_query(), "");
+            let soon = Instant::now() + Duration::from_secs(1);
+            if in_the_first {
+                let due = app.inspector_sources.read_due().expect("read again");
+                assert!(due <= soon);
+                // Later updates don't keep putting it off.
+                drop(app.rebind_source_control());
+                assert_eq!(app.inspector_sources.read_due(), Some(due));
+                drop(app.update(Message::RefreshUi(Action::SecondarySourcesDue(due))));
+                assert!(app.inspector_sources.entries[&other].cancel.is_some());
+            } else {
+                let due = app.refresh_ui.source_reload.due().expect("read again");
+                assert!(due <= soon);
+                drop(app.rebind_source_control());
+                assert_eq!(app.refresh_ui.source_reload.due(), Some(due));
+                drop(app.update(Message::RefreshUi(Action::SourceReload(due))));
+                assert!(app.refresh_ui.source_cancel.is_some());
+            }
+        }
+    }
+
+    /// What `card`'s inspector says above the changes in `source`.
+    fn said_above_changes(app: &Cagents, card: CardId, source: &SourceControlModel) -> Vec<String> {
+        use super::super::{chat_ui::test_support::texts, context_sections::WorkspaceView};
+
+        app.workspace_panel_for(card, WorkspaceView::SourceControl, Some(source), true)
+            .notices
+            .map_or_else(Vec::new, |notices| {
+                texts(
+                    &mut notices.map(Message::Sidebar),
+                    iced::Size::new(400.0, 400.0),
+                )
+            })
+    }
+
     /// A device that reports changes is read when it does and otherwise
     /// left alone, until the panel goes away and takes its watch along.
     #[test]
@@ -2059,6 +2211,43 @@ mod tests {
         app.device_source_activity(true);
         assert_eq!(app.refresh_ui.source_reload.due(), Some(due));
 
+        // A read that failed is no news from the device, so coming back to
+        // the window tries it again at once, in either pane.
+        let second = ActiveWorktreeKey {
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: "/remote/second".into(),
+            ..key
+        };
+        app.inspector_sources.store_demoted(
+            second.clone(),
+            SourceControlModel::loading(second.clone()),
+            false,
+        );
+        drop(app.secondary_source_snapshot_task(second.clone()));
+        let request = app.inspector_sources.entries[&second].generation;
+        drop(app.secondary_source_control_loaded(second, request, Err("Lost it".into())));
+        let waits = app.inspector_sources.read_due().unwrap();
+        assert!(waits > Instant::now() + Duration::from_secs(20));
+        app.device_source_activity(true);
+        assert!(app.inspector_sources.read_due().unwrap() <= Instant::now());
+        assert_eq!(app.refresh_ui.source_reload.due(), Some(due));
+        app.inspector_sources.entries.clear();
+
+        drop(app.update_refresh(Action::SourceReload(due)));
+        let request = app.refresh_ui.source_generation;
+        drop(app.source_control_loaded(key.clone(), request, Err("Lost it".into())));
+        assert!(app.refresh_ui.device_source_watch.reports());
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due > Instant::now() + Duration::from_secs(20));
+        assert!(due <= Instant::now() + Duration::from_secs(30));
+        app.device_source_activity(true);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due <= Instant::now());
+        drop(app.update_refresh(Action::SourceReload(due)));
+        finish(&mut app);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due > Instant::now() + Duration::from_secs(4 * 60));
+
         version.store(2, Ordering::SeqCst);
         watch.receiver().recv_blocking().unwrap();
         drop(app.update_refresh(Action::DeviceSourceChanged(watch.id())));
@@ -2074,6 +2263,181 @@ mod tests {
         drop(app.update_refresh(Action::DeviceSourceChanged(watch.id())));
         assert_eq!(app.refresh_ui.source_reload.due(), None);
         assert!(!app.refresh_ui.device_source_watch.reports());
+    }
+
+    /// A second pane's Changes from a device that doesn't report changes are
+    /// read as the first pane's are, and a read that fails leaves its rows
+    /// and is tried again in a while, not at once.
+    #[test]
+    fn a_second_panes_device_changes_are_read_again_and_outlast_a_failed_read() {
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_second_panes_device_changes_are_read_again_and_outlast_a_failed_read",
+        ) {
+            return;
+        }
+        let digest = crate::repository::SnapshotDigest::fixture(1);
+        let (mut app, card, first) = showing_device_changes(digest);
+        app.refresh_ui.focused = true;
+        let shown = app.sidebar_model.source_control.as_ref().unwrap();
+        let snapshot = Arc::clone(shown.source_snapshot().unwrap());
+        let key = ActiveWorktreeKey {
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: "/remote/second".into(),
+            ..first
+        };
+        app.inspector_sources.store_demoted(
+            key.clone(),
+            SourceControlModel::loading(key.clone()),
+            false,
+        );
+        let read = |app: &mut Cagents, result: Result<SourceControlRead, String>| {
+            let request = app.inspector_sources.entries[&key].generation;
+            drop(app.secondary_source_control_loaded(key.clone(), request, result));
+            app.inspector_sources.read_due().expect("read again later")
+        };
+        let ready = SourceControlModel::ready(key.clone(), &snapshot)
+            .built_from(snapshot.clone(), Some(digest));
+        let unchanged = || {
+            Ok(SourceControlRead::Unchanged {
+                digest: Some(digest),
+            })
+        };
+        drop(app.secondary_source_snapshot_task(key.clone()));
+        assert_eq!(app.inspector_sources.read_due(), None, "one read at a time");
+        let due = read(&mut app, Ok(SourceControlRead::Changed(Box::new(ready))));
+        assert!(due <= Instant::now() + Duration::from_secs(3));
+
+        // The deadline reads it, once, and a quiet worktree ever less often.
+        let mut due = due;
+        for _ in 0..6 {
+            let generation = app.inspector_sources.entries[&key].generation;
+            drop(app.update_refresh(Action::SecondarySourcesDue(due)));
+            assert!(app.inspector_sources.entries[&key].generation > generation);
+            assert!(app.inspector_sources.entries[&key].cancel.is_some());
+            let started = app.inspector_sources.entries[&key].generation;
+            drop(app.update_refresh(Action::SecondarySourcesDue(due)));
+            assert_eq!(app.inspector_sources.entries[&key].generation, started);
+            due = read(&mut app, unchanged());
+        }
+        assert!(due > Instant::now() + Duration::from_secs(20));
+
+        // The link drops. The rows stay, and the device is left alone.
+        app.status = None;
+        drop(app.update_refresh(Action::SecondarySourcesDue(due)));
+        let lost = "Lost the connection to poll-test.";
+        let due = read(&mut app, Err(lost.into()));
+        assert!(due > Instant::now() + Duration::from_secs(20));
+        assert!(due <= Instant::now() + Duration::from_secs(30));
+        let entry = &app.inspector_sources.entries[&key];
+        assert!(matches!(
+            entry.model.data_state,
+            sidebar::SidebarDataState::Ready
+        ));
+        assert!(entry.model.source_snapshot().is_some());
+        assert!(!entry.dirty, "no other pane's update reads it sooner");
+        assert!(entry.cancel.is_none());
+        assert!(app.status.is_none(), "nobody asked for that read");
+        let outdated = ["Couldn’t refresh these changes, so they may be out of date."];
+        assert_eq!(said_above_changes(&app, card, &entry.model), outdated);
+
+        // Asked for by a person, a failure is said.
+        drop(app.reload_secondary_source_control(&key));
+        read(&mut app, Err(lost.into()));
+        let told = app.status.take().expect("a person asked for this one");
+        assert!(told.message.starts_with("Couldn't refresh"));
+        assert!(!app.inspector_sources.entries[&key].model.is_reloading());
+
+        // Coming back to the window asks at once, and finds the device.
+        app.device_source_activity(true);
+        let due = app.inspector_sources.read_due().unwrap();
+        assert!(due <= Instant::now());
+        drop(app.update_refresh(Action::SecondarySourcesDue(due)));
+        assert!(app.inspector_sources.entries[&key].cancel.is_some());
+        let due = read(&mut app, unchanged());
+        assert!(due <= Instant::now() + Duration::from_secs(3));
+        let entry = &app.inspector_sources.entries[&key];
+        assert!(said_above_changes(&app, card, &entry.model).is_empty());
+        assert!(!app.inspector_sources.take_model(&key).unwrap().1);
+    }
+
+    /// The pane the window is bound to keeps its rows as another does, and
+    /// shows the failure only where Files would wait for a tree instead.
+    #[test]
+    fn the_bound_panes_device_changes_outlast_a_failed_read() {
+        use super::super::context_sections::{Action as ContextAction, WorkspaceView};
+
+        if !in_a_device_window(
+            "app::refresh_ui::tests::the_bound_panes_device_changes_outlast_a_failed_read",
+        ) {
+            return;
+        }
+        let digest = crate::repository::SnapshotDigest::fixture(1);
+        let (mut app, card, key) = showing_device_changes(digest);
+        let shown = app.sidebar_model.source_control.clone().unwrap();
+        assert!(said_above_changes(&app, card, &shown).is_empty());
+        let lose = |app: &mut Cagents| {
+            let request = app.refresh_ui.source_generation;
+            let lost = "Lost the connection to poll-test.";
+            drop(app.source_control_loaded(key.clone(), request, Err(lost.into())));
+        };
+        app.status = None;
+        drop(app.source_control_snapshot_task(key.clone()));
+        lose(&mut app);
+        assert_eq!(app.sidebar_model.source_control.as_ref(), Some(&shown));
+        assert!(app.status.is_none(), "nobody asked for that read");
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due > Instant::now() + Duration::from_secs(20));
+        let outdated = ["Couldn’t refresh these changes, so they may be out of date."];
+        assert_eq!(said_above_changes(&app, card, &shown), outdated);
+
+        // Asked for by a person, a failure is said, and the rows stay.
+        drop(app.reload_source_control(&key));
+        lose(&mut app);
+        assert_eq!(app.sidebar_model.source_control.as_ref(), Some(&shown));
+        let told = app.status.take().expect("a person asked for this one");
+        assert!(told.message.starts_with("Couldn't refresh"));
+
+        // Files has no tree to show until a read builds it.
+        let snapshot = Arc::clone(shown.source_snapshot().unwrap());
+        app.sidebar_model.source_control = Some(
+            SourceControlModel::build(key.clone(), &snapshot, sidebar::FileTree::Deferred)
+                .built_from(snapshot, Some(digest)),
+        );
+        drop(app.handle_context_section(ContextAction::Show(WorkspaceView::Files)));
+        lose(&mut app);
+        let source = app.sidebar_model.source_control.as_ref().unwrap();
+        assert_eq!(source.failure(), Some("Lost the connection to poll-test."));
+    }
+
+    /// Without rows to keep, a failure is what the pane shows, and it is
+    /// still tried again.
+    #[test]
+    fn a_second_panes_first_device_read_that_fails_says_so_and_is_tried_again() {
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_second_panes_first_device_read_that_fails_says_so_and_is_tried_again",
+        ) {
+            return;
+        }
+        let digest = crate::repository::SnapshotDigest::fixture(1);
+        let (mut app, _, first) = showing_device_changes(digest);
+        let key = ActiveWorktreeKey {
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: "/remote/second".into(),
+            ..first
+        };
+        app.inspector_sources.store_demoted(
+            key.clone(),
+            SourceControlModel::loading(key.clone()),
+            false,
+        );
+        drop(app.secondary_source_snapshot_task(key.clone()));
+        let request = app.inspector_sources.entries[&key].generation;
+        drop(app.secondary_source_control_loaded(key.clone(), request, Err("Lost it".into())));
+        let entry = &app.inspector_sources.entries[&key];
+        assert_eq!(entry.model.failure(), Some("Lost it"));
+        let due = app.inspector_sources.read_due().unwrap();
+        assert!(due > Instant::now() + Duration::from_secs(20));
+        assert!(due <= Instant::now() + Duration::from_secs(30));
     }
 
     #[test]
