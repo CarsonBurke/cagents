@@ -346,6 +346,7 @@ impl Runtime {
 
     /// Whether a Stop pressed while this chat reconnects quietly is waiting
     /// for its connection to come back.
+    #[cfg(test)]
     pub(in crate::app::chat_ui) fn stop_waits_for_return(&self) -> bool {
         self.stop_on_return
     }

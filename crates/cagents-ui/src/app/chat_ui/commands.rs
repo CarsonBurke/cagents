@@ -1328,16 +1328,54 @@ impl Commands {
             })
     }
 
-    /// Whether the command in flight is not a prompt, slash command, or
-    /// compact, so a Stop does not risk overtaking a command whose turn has
-    /// yet to begin.
+    /// Whether the command in flight is a read, navigation, settings, or
+    /// housekeeping command rather than a turn-starting, stopping, branching,
+    /// auth-resuming, or request-answering command, so Stop or StopSubagent
+    /// can overtake it safely.
     fn non_prompt_in_flight(&self) -> bool {
         self.in_flight.as_ref().is_some_and(|pending| {
-            pending.repeat.is_some()
-                && pending.outgoing.is_none()
+            pending.outgoing.is_none()
                 && pending.carried.is_none()
                 && pending.queued.is_none()
-                && !pending.stops_turn()
+                && match pending.repeat.as_ref() {
+                    Some(
+                        Command::LoadEarlier
+                        | Command::LoadLater
+                        | Command::Refresh
+                        | Command::Seek { .. }
+                        | Command::LoadFileChanges { .. }
+                        | Command::LoadFileChangePatches { .. }
+                        | Command::ReadTextCopy { .. }
+                        | Command::ListBranches
+                        | Command::SetModel { .. }
+                        | Command::SetFastMode { .. }
+                        | Command::SetPermissionMode { .. }
+                        | Command::RefreshPermissions
+                        | Command::UpdatePermissionSettings { .. }
+                        | Command::DismissPermissionDenial { .. }
+                        | Command::SetInterruptMode { .. }
+                        | Command::RemoveQueued { .. }
+                        | Command::SideQuestion(_)
+                        | Command::StopScheduled(_)
+                        | Command::ShowSchedule(_),
+                    ) => true,
+                    Some(
+                        Command::Prompt { .. }
+                        | Command::Slash { .. }
+                        | Command::Compact
+                        | Command::Interrupt
+                        | Command::StopSubagent { .. }
+                        | Command::StartQueued { .. }
+                        | Command::SendQueuedNow
+                        | Command::RunScheduled { .. }
+                        | Command::RunMissed(_)
+                        | Command::Branch { .. }
+                        | Command::ResumeAfterLogin { .. }
+                        | Command::Answer { .. }
+                        | Command::RevisePlan { .. },
+                    )
+                    | None => false,
+                }
         })
     }
 
@@ -7144,11 +7182,41 @@ mod tests {
         assert!(commands.ahead.is_none());
         assert_eq!(commands.waiting(), 1);
 
-        // Turn-starting commands without `outgoing`/`carried` (`Compact`,
-        // `Slash`, or `Carrying::Nothing` `Prompt` such as schedule stops) have
-        // `repeat == None` and must NOT be classified as non-prompt commands
-        // that `Interrupt` or `StopSubagent` can overtake.
-        let turn_starting = [
+        // StopSubagent also overtakes non-prompt commands in flight.
+        {
+            let mut commands = Commands::default();
+            let snapshot = Snapshot {
+                busy: true,
+                turn_generation: 2,
+                ..Snapshot::default()
+            };
+            assert_eq!(
+                commands
+                    .push(
+                        PendingCommand::new(1, &Command::LoadEarlier),
+                        Command::LoadEarlier,
+                        &snapshot
+                    )
+                    .unwrap()
+                    .id,
+                1
+            );
+            let stop_sub = Command::StopSubagent { id: "child".into() };
+            let dispatched = commands
+                .push(
+                    PendingCommand::new(2, &stop_sub),
+                    stop_sub.clone(),
+                    &snapshot,
+                )
+                .expect("StopSubagent must overtake non-prompt in-flight command");
+            assert_eq!(dispatched.id, 2);
+            assert_eq!(dispatched.command, stop_sub);
+            assert_eq!(commands.ahead.as_ref().unwrap().id, 2);
+        }
+
+        // Turn-starting, stopping, branching, and request-answering commands
+        // must NOT be overtaken by `Interrupt` or `StopSubagent`.
+        let non_overtakeable = [
             Command::Compact,
             Command::Slash {
                 command: "/review".into(),
@@ -7158,8 +7226,19 @@ mod tests {
                 attachments: Vec::new(),
                 mode: PromptMode::Send,
             },
+            Command::Interrupt,
+            Command::StopSubagent { id: "other".into() },
+            Command::StartQueued { id: "q1".into() },
+            Command::SendQueuedNow,
+            Command::RunMissed(cagents::chat::schedule::Stop::All),
+            Command::Branch { id: None },
+            Command::Answer {
+                request_id: "req".into(),
+                action: "allow".into(),
+                answers: Vec::new(),
+            },
         ];
-        for in_flight in turn_starting {
+        for in_flight in non_overtakeable {
             for stop in [
                 Command::Interrupt,
                 Command::StopSubagent { id: "child".into() },
