@@ -735,10 +735,11 @@ fn saved_device_reload_failure_keeps_selection_and_allows_retry() {
 }
 
 /// What the window last reported. An update files its report among the
-/// notices as it ends.
+/// notices as it ends, except for a message refused before it was handled.
 fn last_notice(app: &Cagents) -> Option<&str> {
-    let entry = app.notices.recent().next()?;
-    Some(entry.notice.message.as_str())
+    let refused = app.status.as_ref();
+    let notice = refused.or_else(|| Some(&app.notices.recent().next()?.notice))?;
+    Some(notice.message.as_str())
 }
 
 /// A device window's Files lists the device's checkout with its Git
@@ -3580,6 +3581,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         command: sidebar::ProjectCommand::Delete,
     })));
     assert!(app.project_ui.modal_open());
+    app.status = None;
     app.notices.clear();
     drop(app.update(Message::ProjectUi(project_ui::Action::ConfirmDelete)));
     assert_eq!(last_notice(&app), None);
@@ -3592,6 +3594,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
 
     // Remove project asks first, as locally, and says the files stay
     // on the device; nothing opens the device tools.
+    app.status = None;
     app.notices.clear();
     drop(app.update(Message::Sidebar(SidebarAction::ProjectCommand {
         project_id,
