@@ -777,6 +777,29 @@ fn a_device_ssh_cannot_reach_is_reported_without_asking_it_more() {
 }
 
 #[test]
+fn a_device_that_cannot_get_cagents_from_here_says_why() {
+    let failure = diagnose_with("mac", Some("no cagents there"), None, |arguments| {
+        assert_eq!(arguments, ["device", "update", "mac", "--check"]);
+        Ok((
+            true,
+            r#"{"ok":true,"data":{"state":"install","protocol":null,"blocked":"Run this on the Mac:","install_command":"curl example | sh","note":null}}"#
+                .into(),
+        ))
+    });
+    let OpenFailure::Needs { need, blocked } = failure else {
+        panic!("not told what the device needs");
+    };
+    assert_eq!(need, device_update_ui::Need::Install);
+    assert_eq!(
+        blocked,
+        Some(device_update_ui::Blocked {
+            reason: "Run this on the Mac:".into(),
+            command: Some("curl example | sh".into()),
+        })
+    );
+}
+
+#[test]
 fn a_peer_reachability_failure_skips_update_and_status_probes() {
     let output =
         r#"{"ok":false,"error":{"kind":"device_unreachable","message":"Peer is offline."}}"#;
