@@ -526,12 +526,21 @@ action buttons on hover. **Untracked** leaves out ignored files. Lists and
 counts update by themselves; where cagents can't watch the files, as on a
 network drive, they can be a minute behind.
 
+### Create a pull request
+
+**Open or create pull request…** on a worktree publishes its branch first when
+GitHub doesn't have it, or pushes its new commits. The dialog says how many, and
+the button says so. It never pushes the branch your work lands on. If you
+committed there, choose **New worktree from this branch…** in the same menu
+first: the new branch has your commits. If the branch was published but the pull
+request wasn't created, cagents says so.
+
 ### If creating a pull request fails
 
 Your title, description, branches and draft setting are kept, so you can correct
-what is wrong and try again. Often the branch isn't on GitHub yet: push it first.
-If GitHub's answer was lost, check there, then tick **I checked GitHub; no pull request
-was created** to try again, so you don't open it twice.
+what is wrong and try again. If GitHub's answer was lost, check there, then tick
+**I checked GitHub; no pull request was created** to try again, so you don't open
+it twice.
 
 ## Pull request review
 

@@ -2798,17 +2798,28 @@ impl Cagents {
                 Task::none()
             }
             Message::SubmitPullRequest => self.submit_pull_request(crate::device::is_remote()),
+            Message::PullRequestBranchRead { read_id, result } => {
+                self.pull_request_branch_read(read_id, result);
+                Task::none()
+            }
             Message::PullRequestCreated {
                 mut dialog,
                 generation,
+                published,
                 result,
             } => {
+                if published {
+                    dialog.found_branch();
+                }
                 let saved = self.pull_request_answered(&dialog, &result);
+                // Takes the place of the notice that it is under way.
+                let key =
+                    NoticeKey::PullRequestCreate(dialog.project_id, dialog.worktree.clone());
                 let answered = match result {
                 Ok(PullRequestCreationOutcome::Created { url, .. }) => {
                     self.status = Some(TransientNotice::success(Raised::Asked, format!(
                         "Created pull request {url}"
-                    )));
+                    )).with_key(key));
                     let promoted = match dialog.candidate {
                         Some(candidate) => self.promote_candidate(candidate, url.to_string()),
                         None => Task::none(),
@@ -2826,22 +2837,54 @@ impl Cagents {
                     Task::batch([promoted, open, reread])
                 }
                 Ok(PullRequestCreationOutcome::NotCreated { failure }) => {
-                    self.status = Some(super::pull_request_cards::not_created_notice(&failure));
+                    let missing = crate::github::CreationRefusal::of(&failure)
+                        == Some(crate::github::CreationRefusal::HeadMissing);
+                    let notice = if published {
+                        super::pull_request_cards::published_not_created_notice(
+                            &dialog.branch,
+                            &failure,
+                        )
+                    } else if missing && dialog.lost_branch() {
+                        TransientNotice::failure(
+                            Raised::Asked,
+                            format!(
+                                "GitHub doesn't have {}. Check what this sends, then press again.",
+                                dialog.branch
+                            ),
+                            failure,
+                        )
+                    } else {
+                        super::pull_request_cards::not_created_notice(&failure)
+                    };
+                    self.status = Some(notice.with_key(key));
                     self.restore_pull_request_dialog(dialog, generation)
                 }
                 Ok(PullRequestCreationOutcome::OutcomeUnknown { failure }) => {
                     self.status = Some(
                         TransientNotice::warning(
                             Raised::Asked,
-                            super::pull_request_cards::PULL_REQUEST_OUTCOME_UNKNOWN,
+                            if published {
+                                format!(
+                                    "{} is on GitHub now. {}",
+                                    dialog.branch,
+                                    super::pull_request_cards::PULL_REQUEST_OUTCOME_UNKNOWN
+                                )
+                            } else {
+                                super::pull_request_cards::PULL_REQUEST_OUTCOME_UNKNOWN.to_owned()
+                            },
                         )
-                        .with_cause(failure),
+                        .with_cause(failure)
+                        .with_key(key),
                     );
                     dialog.retry_confirmation = Some(false);
                     self.restore_pull_request_dialog(dialog, generation)
                 }
                 Err(not_sent) => {
-                    self.status = Some(not_sent.notice());
+                    let mut notice = not_sent.notice();
+                    if published {
+                        notice = super::pull_request_cards::though_published(&dialog.branch, notice);
+                    }
+                    self.status = Some(notice.with_key(key));
                     self.restore_pull_request_dialog(dialog, generation)
                 }
                 };

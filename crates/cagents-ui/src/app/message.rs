@@ -775,9 +775,17 @@ pub enum Message {
     PullRequestDictationDownload,
     PullRequestDictationDismiss,
     SubmitPullRequest,
+    /// What the open create pull request dialog's branch would send, or why
+    /// it couldn't be read.
+    PullRequestBranchRead {
+        read_id: u64,
+        result: Result<Box<cagents_source_control::PullRequestBranch>, String>,
+    },
     PullRequestCreated {
         dialog: Box<PullRequestDialog>,
         generation: u64,
+        /// Whether its branch was pushed for it first.
+        published: bool,
         result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
     },
     /// Opens the page of a pull request that was just created, once no dialog
