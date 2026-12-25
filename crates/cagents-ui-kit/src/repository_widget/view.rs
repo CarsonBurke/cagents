@@ -196,7 +196,12 @@ pub(super) fn editor_context_menu(
         modifiers: modifiers.to_vec(),
         key: iced::keyboard::Key::Named(key),
     };
-    let ctrl = [Modifier::Ctrl];
+    let primary = if cfg!(target_os = "macos") {
+        Modifier::Super
+    } else {
+        Modifier::Ctrl
+    };
+    let ctrl = [primary];
     let mut entries = vec![
         (
             "Undo",
@@ -207,7 +212,7 @@ pub(super) fn editor_context_menu(
         (
             "Redo",
             EditorMenuCommand::Redo(card),
-            chord(&[Modifier::Ctrl, Modifier::Shift], "z"),
+            chord(&[primary, Modifier::Shift], "z"),
             !reading && document.history.can_redo(),
         ),
         (
@@ -2030,7 +2035,11 @@ fn image_context_menu(card: CardId) -> Vec<widget::menu::Tree<RepositoryAction>>
     let command = CopyImageCommand(card);
     let key_binds = HashMap::from([(
         KeyBind {
-            modifiers: vec![Modifier::Ctrl],
+            modifiers: vec![if cfg!(target_os = "macos") {
+                Modifier::Super
+            } else {
+                Modifier::Ctrl
+            }],
             key: iced::keyboard::Key::Character("c".into()),
         },
         command,
@@ -3394,13 +3403,7 @@ pub(super) fn editable_document_view<'a>(
                     {
                         Some(EditorLspAction::Refactor(RefactorAction::StartRename(None)))
                     }
-                    _ if press.modifiers.control()
-                        && !press.modifiers.alt()
-                        && !press.modifiers.shift()
-                        && !press.modifiers.logo()
-                        && crate::interaction::latin_key(&press.key, press.physical_key)
-                            == Some('.') =>
-                    {
+                    _ if quick_fix_chord(&press) => {
                         Some(EditorLspAction::Refactor(RefactorAction::ListFixes(None)))
                     }
                     Key::Named(Named::F12) => Some(if press.modifiers.shift() {
@@ -6638,5 +6641,112 @@ pub(super) fn empty_file_hint(runtime: &RepositoryRuntime) -> &'static str {
         "Choose a file from the sidebar."
     } else {
         "Choose a file in the inspector."
+    }
+}
+
+fn quick_fix_chord(press: &text_editor::KeyPress) -> bool {
+    quick_fix_chord_for(
+        &press.key,
+        press.physical_key,
+        press.modifiers,
+        cfg!(target_os = "macos"),
+    )
+}
+
+fn quick_fix_chord_for(
+    key: &iced::keyboard::Key,
+    physical_key: iced::keyboard::key::Physical,
+    modifiers: iced::keyboard::Modifiers,
+    macos: bool,
+) -> bool {
+    let primary = if macos {
+        modifiers.logo() && !modifiers.control()
+    } else {
+        modifiers.control() && !modifiers.logo()
+    };
+    primary
+        && !modifiers.alt()
+        && !modifiers.shift()
+        && crate::interaction::latin_key(key, physical_key) == Some('.')
+}
+
+#[cfg(test)]
+mod key_binding_tests {
+    use super::*;
+    use cosmic::iced::keyboard::{
+        Key, Modifiers,
+        key::{Code, Physical},
+    };
+
+    #[test]
+    fn quick_fix_chord_uses_cmd_period_on_macos_and_ctrl_period_elsewhere() {
+        let dot = Key::Character(".".into());
+        let period = Physical::Code(Code::Period);
+        let comma = Key::Character(",".into());
+        let comma_code = Physical::Code(Code::Comma);
+
+        // macOS: Cmd+. (with or without Caps Lock) matches; Ctrl+. and extra
+        // modifiers do not.
+        assert!(quick_fix_chord_for(&dot, period, Modifiers::LOGO, true));
+        assert!(quick_fix_chord_for(
+            &dot,
+            period,
+            Modifiers::LOGO | Modifiers::CAPS_LOCK,
+            true,
+        ));
+        assert!(!quick_fix_chord_for(&dot, period, Modifiers::CTRL, true));
+        assert!(!quick_fix_chord_for(
+            &dot,
+            period,
+            Modifiers::LOGO | Modifiers::SHIFT,
+            true,
+        ));
+        assert!(!quick_fix_chord_for(
+            &dot,
+            period,
+            Modifiers::LOGO | Modifiers::ALT,
+            true,
+        ));
+        assert!(!quick_fix_chord_for(
+            &dot,
+            period,
+            Modifiers::LOGO | Modifiers::CTRL,
+            true,
+        ));
+        assert!(!quick_fix_chord_for(
+            &comma,
+            comma_code,
+            Modifiers::LOGO,
+            true
+        ));
+
+        // Non-macOS: Ctrl+. (with or without Caps Lock) matches; Super+. and
+        // extra modifiers do not.
+        assert!(quick_fix_chord_for(&dot, period, Modifiers::CTRL, false));
+        assert!(quick_fix_chord_for(
+            &dot,
+            period,
+            Modifiers::CTRL | Modifiers::CAPS_LOCK,
+            false,
+        ));
+        assert!(!quick_fix_chord_for(&dot, period, Modifiers::LOGO, false));
+        assert!(!quick_fix_chord_for(
+            &dot,
+            period,
+            Modifiers::CTRL | Modifiers::SHIFT,
+            false,
+        ));
+        assert!(!quick_fix_chord_for(
+            &dot,
+            period,
+            Modifiers::CTRL | Modifiers::ALT,
+            false,
+        ));
+        assert!(!quick_fix_chord_for(
+            &dot,
+            period,
+            Modifiers::CTRL | Modifiers::LOGO,
+            false,
+        ));
     }
 }

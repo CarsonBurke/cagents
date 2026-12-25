@@ -674,6 +674,7 @@ fn history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_liv
             continue;
         }
 
+        save_unconfirmed_owner(&root, observed.as_ref().unwrap());
         let handle = Handle(Arc::new(Inner {
             host: Arc::downgrade(&host),
             registry: registry.clone(),
