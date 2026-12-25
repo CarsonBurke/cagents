@@ -228,6 +228,9 @@ impl Sweep {
     }
 }
 
+/// How often a wait for an idle close checks whether this daemon is parting.
+const PARTING_CHECK: Duration = Duration::from_millis(20);
+
 /// Lets a send that raced an idle close wait for its disposition without
 /// holding the host lock or entering the provider's command queue.
 #[derive(Default)]
@@ -242,17 +245,33 @@ impl Completion {
         self.changed.notify_all();
     }
 
-    pub(in crate::host) fn wait(&self, until: Instant) -> bool {
-        let finished = self.finished.lock().unwrap_or_else(|p| p.into_inner());
-        let (finished, _) = self
-            .changed
-            .wait_timeout_while(
-                finished,
-                until.saturating_duration_since(Instant::now()),
-                |finished| !*finished,
-            )
-            .unwrap_or_else(|p| p.into_inner());
-        *finished
+    /// Wakes waiters so they recheck their stop condition without marking the
+    /// close finished.
+    pub(in crate::host) fn wake(&self) {
+        drop(self.finished.lock().unwrap_or_else(|p| p.into_inner()));
+        self.changed.notify_all();
+    }
+
+    pub(in crate::host) fn wait(&self, until: Instant, mut stop: impl FnMut() -> bool) -> bool {
+        let mut finished = self.finished.lock().unwrap_or_else(|p| p.into_inner());
+        while !*finished {
+            if stop() {
+                return false;
+            }
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            // A condition variable wakes for completion, not gate changes.
+            // Sample `stop` while waiting so parting ends the wait promptly
+            // even when nothing wakes this condvar directly.
+            finished = self
+                .changed
+                .wait_timeout(finished, remaining.min(PARTING_CHECK))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        true
     }
 }
 
@@ -624,6 +643,75 @@ mod tests {
         assert_eq!(deadline(finished, Some(600_000)), 600_000);
         assert_eq!(deadline(finished, Some(60_000)), finished);
         assert_eq!(deadline(finished, None), finished + 30 * 60 * 1000);
+    }
+
+    #[test]
+    fn completion_wait_ends_promptly_when_stopped_or_finished() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Finishes normally before deadline.
+        let completion = Arc::new(Completion::default());
+        let waiter = Arc::clone(&completion);
+        let handle =
+            thread::spawn(move || waiter.wait(Instant::now() + Duration::from_secs(6), || false));
+        thread::sleep(Duration::from_millis(10));
+        completion.finish();
+        assert!(handle.join().unwrap());
+
+        // Already stopped returns immediately without waiting for `until`.
+        let completion = Completion::default();
+        let started = Instant::now();
+        assert!(!completion.wait(started + Duration::from_secs(6), || true));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // Wakes promptly when `stop` becomes true and `wake` is called.
+        let completion = Arc::new(Completion::default());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let waiter = Arc::clone(&completion);
+        let stop_flag = Arc::clone(&stopped);
+        let handle = thread::spawn(move || {
+            waiter.wait(Instant::now() + Duration::from_secs(6), || {
+                stop_flag.load(Ordering::Acquire)
+            })
+        });
+        thread::sleep(Duration::from_millis(10));
+        let woken = Instant::now();
+        stopped.store(true, Ordering::Release);
+        completion.wake();
+        assert!(!handle.join().unwrap());
+        assert!(woken.elapsed() < Duration::from_secs(1));
+
+        // Wakes promptly via `PARTING_CHECK` even if nothing calls `wake`.
+        let completion = Arc::new(Completion::default());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let waiter = Arc::clone(&completion);
+        let stop_flag = Arc::clone(&stopped);
+        let handle = thread::spawn(move || {
+            waiter.wait(Instant::now() + Duration::from_secs(6), || {
+                stop_flag.load(Ordering::Acquire)
+            })
+        });
+        thread::sleep(Duration::from_millis(10));
+        let woken = Instant::now();
+        stopped.store(true, Ordering::Release);
+        assert!(!handle.join().unwrap());
+        assert!(woken.elapsed() < Duration::from_secs(1));
+
+        // A `wake` while `stop` stays false does not cut the wait short.
+        let completion = Arc::new(Completion::default());
+        let finished = Arc::new(AtomicBool::new(false));
+        let waiter = Arc::clone(&completion);
+        let finished_check = Arc::clone(&finished);
+        let handle = thread::spawn(move || {
+            let result = waiter.wait(Instant::now() + Duration::from_secs(6), || false);
+            (result, finished_check.load(Ordering::Acquire))
+        });
+        thread::sleep(Duration::from_millis(10));
+        completion.wake();
+        thread::sleep(Duration::from_millis(40));
+        finished.store(true, Ordering::Release);
+        completion.finish();
+        assert_eq!(handle.join().unwrap(), (true, true));
     }
 
     #[test]

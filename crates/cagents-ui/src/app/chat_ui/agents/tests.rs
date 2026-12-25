@@ -1105,6 +1105,58 @@ fn started_agents_join_the_groups_and_open_their_own_panes() {
     assert_eq!(name, "Done · Finished · closed");
 }
 
+/// Agents started through cagents can be any provider's, so once the list
+/// holds one every row shows its provider's mark, and one of another provider
+/// than the conversation's names it in words too. A list of only the
+/// conversation's own subagents, which are all its provider's, shows none.
+#[test]
+fn rows_show_whose_each_agent_is_once_the_list_holds_started_agents() {
+    use crate::agent::Provider;
+    use crate::agent_execution::State;
+    let (mut runtime, _handle) =
+        runtime_with(vec![active(child("sub", Running, false), 2_000, 2_500)]);
+    assert!(!runtime.marks_providers());
+    // The conversation's own model, which an agent of its provider needn't
+    // name, and one of another provider's by the same name must.
+    Arc::make_mut(&mut runtime.snapshot).selected_model = Some("shared-model".into());
+    let own = runtime.session.launch.provider;
+    let mut same = started("Same", State::Running, false, 3_000, None);
+    same.provider = own;
+    same.model = Some("shared-model".into());
+    let other = Provider::ALL
+        .into_iter()
+        .find(|provider| *provider != own)
+        .unwrap();
+    let mut elsewhere = started("Elsewhere", State::Running, false, 1_000, None);
+    elsewhere.provider = other;
+    elsewhere.model = Some("shared-model".into());
+    let mut by_default = started("Default", State::Running, false, 500, None);
+    by_default.provider = other;
+    with_started(&mut runtime, vec![same, elsewhere, by_default]);
+    assert!(runtime.marks_providers());
+    let rows = row_names(&runtime);
+    let names: Vec<_> = runtime
+        .activity
+        .children
+        .iter()
+        .map(|child| {
+            rows.iter()
+                .find(|(id, _)| *id == started_control(child))
+                .map(|(_, name)| name.as_str())
+                .unwrap()
+        })
+        .collect();
+    let label = other.label();
+    assert_eq!(
+        names,
+        [
+            "Same · Running, opens its pane".to_owned(),
+            format!("Elsewhere · Running · {label} · shared-model, opens its pane"),
+            format!("Default · Running · {label}, opens its pane"),
+        ]
+    );
+}
+
 /// The row of a closed agent whose chat this window closed can be pressed,
 /// says that it opens, and reopens the chat. One this window kept nothing of
 /// stays a disabled row that says only what the agent did.

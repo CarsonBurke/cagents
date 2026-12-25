@@ -7,7 +7,9 @@
 //! still at work, then what finished, each newest first. Every row is one
 //! line on the inspector's list grid: the state's glyph, which alone says
 //! the state (#7624), the subagent's name, and its model in faint text where
-//! it is not the conversation's own. Its tooltip says the rest. Finished
+//! it is not the conversation's own. Beside agents started through cagents,
+//! which can be any provider's, each name follows its provider's mark. Its
+//! tooltip says the rest. Finished
 //! subagents fold behind one "N finished" row once there are more than a
 //! few, so live work stays on top.
 use super::*;
@@ -121,6 +123,20 @@ fn started_agent_icon(child: &Child) -> Icon {
         State::Cancelled => Icon::Ended,
         // Its work may have finished, partly or not at all.
         State::Interrupted => Icon::Warning,
+    }
+}
+
+/// An agent's `name` in its row, followed by the `model` to tell, if any.
+/// A long model ID gives way before the name does.
+fn with_model<'a>(name: Element<'a, Message>, model: Option<&str>) -> Element<'a, Message> {
+    match model {
+        Some(model) => crate::ui_controls::trailing_keeping(
+            name,
+            crate::ui_controls::FadeText::caption(model.to_owned()),
+            space::S,
+            NAME_KEEPS,
+        ),
+        None => name,
     }
 }
 
@@ -985,6 +1001,39 @@ impl Runtime {
         )
     }
 
+    /// Whether the Agents section's rows show their providers' marks: while
+    /// it lists agents started through cagents, which can be any provider's.
+    /// The conversation's own subagents alone need none.
+    fn marks_providers(&self) -> bool {
+        !self.activity.children.is_empty()
+    }
+
+    /// An agent's `name` in its row, after its `provider`'s mark where the
+    /// rows show them, explained by `tip`.
+    fn agent_name<'a>(
+        &self,
+        provider: Provider,
+        name: impl Into<Cow<'a, str>>,
+        tip: String,
+    ) -> Element<'a, Message> {
+        let name = crate::ui_controls::fade_text(name);
+        let named: Element<'a, Message> = if self.marks_providers() {
+            widget::row::with_children(vec![
+                crate::ui_controls::passive_icon(
+                    crate::ui_controls::provider_icon(provider),
+                    design::LEADING_ICON_SIZE,
+                ),
+                name.into(),
+            ])
+            .spacing(space::XS)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            name.into()
+        };
+        crate::interaction::tooltip(named, tip)
+    }
+
     /// One subagent's row in the Agents section: its state's glyph, its
     /// name and, where it differs, its model. Pressed, it opens the
     /// subagent's transcript; a live one offers Stop over its end, which
@@ -994,18 +1043,8 @@ impl Runtime {
         let selected = self.selected_subagent.as_deref();
         let label = self.child_label(child, CHILD_LABEL_CHARS);
         let description = self.child_description(child, &label);
-        let name = crate::interaction::tooltip(
-            Element::from(crate::ui_controls::fade_text(label)),
-            description.clone(),
-        );
-        let label = match self.other_model(child.model.as_deref()) {
-            Some(model) => crate::ui_controls::trailing(
-                name,
-                crate::ui_controls::FadeText::caption(model.to_owned()),
-                space::S,
-            ),
-            None => name,
-        };
+        let name = self.agent_name(self.session.launch.provider, label, description.clone());
+        let label = with_model(name, self.other_model(child.model.as_deref()));
         let mut row = crate::ui_controls::list_row(None, "")
             .label(label)
             .icon_element(crate::sidebar::status_glyph(
@@ -1087,10 +1126,10 @@ impl Runtime {
     }
 
     /// The row of an agent the conversation started through cagents: its
-    /// state's glyph, its name and, where it differs, its model, or its
-    /// provider where that differs. Pressed, one that `opens` brings its own
-    /// pane forward, reopening it if it was closed, or its prompt if it ended
-    /// before that was sent; another is listed for what it did.
+    /// state's glyph, its provider's mark, its name and, where it differs,
+    /// its model. Pressed, one that `opens` brings its own pane forward,
+    /// reopening it if it was closed, or its prompt if it ended before that
+    /// was sent; another is listed for what it did.
     fn started_agent_row<'a>(&'a self, child: &'a Child, opens: bool) -> Element<'a, Message> {
         let target = self.target;
         let (label, _) = crate::agent_execution::agent_label_parts(
@@ -1099,14 +1138,26 @@ impl Runtime {
         );
         let label = Self::short_description(&label, CHILD_LABEL_CHARS);
         let state = coordination::state_phrase(child.run.state);
-        let other = self.other_model(child.model.as_deref()).or_else(|| {
-            (child.provider != self.session.launch.provider).then(|| child.provider.label())
-        });
+        let elsewhere = child.provider != self.session.launch.provider;
+        // Another provider's agent is not on the conversation's model, even
+        // where both run a model of the same name.
+        let model = if elsewhere {
+            child
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+        } else {
+            self.other_model(child.model.as_deref())
+        };
+        // The mark says it to the eye; the tooltip and a screen reader need
+        // the provider's name.
+        let provider = elsewhere.then(|| child.provider.label());
         let mut description = format!("{label} · {state}");
         if child.closed {
             description.push_str(" · closed");
         }
-        if let Some(other) = other {
+        for other in provider.into_iter().chain(model) {
             description.push_str(" · ");
             description.push_str(other);
         }
@@ -1134,16 +1185,8 @@ impl Runtime {
             tip.push_str("\nOpens its ");
             tip.push_str(shown);
         }
-        let name =
-            crate::interaction::tooltip(Element::from(crate::ui_controls::fade_text(label)), tip);
-        let label = match other {
-            Some(other) => crate::ui_controls::trailing(
-                name,
-                crate::ui_controls::FadeText::caption(other.to_owned()),
-                space::S,
-            ),
-            None => name,
-        };
+        let name = self.agent_name(child.provider, label, tip);
+        let label = with_model(name, model);
         let row = crate::ui_controls::list_row(None, "")
             .label(label)
             .icon_element(crate::sidebar::status_glyph(

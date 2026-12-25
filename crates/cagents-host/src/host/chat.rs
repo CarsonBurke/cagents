@@ -16,6 +16,7 @@ mod codex_owners;
 mod commands;
 mod publish;
 pub(super) mod trust;
+pub(in crate::host) use publish::recorded_agent_for_resume;
 use publish::*;
 pub(super) use publish::{LaunchFence, StartExecutionError};
 pub(in crate::host) use trust::{mode_within_limits, off_notice, settle_payers};

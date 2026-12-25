@@ -29,6 +29,7 @@ fn plan(change: impl FnOnce(&mut Inspection)) -> RemovalPlan {
         item: "a".into(),
         inspection,
         merged_pull_request: Some(7),
+        blocker: None,
     }
 }
 

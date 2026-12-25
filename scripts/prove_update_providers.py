@@ -42,6 +42,8 @@ cut Codex turn by its rollout, and `cagents transcript` reads the first three,
 where every finished step is found once.
 """
 
+from __future__ import annotations
+
 import sys
 
 sys.dont_write_bytecode = True
@@ -1182,7 +1184,7 @@ LAUNCHERS = {
     "muse": ("acp", "fixture-acp.sh", "muse-upstream"),
     "omp": ("omp", "fixture-omp.sh", "omp"),
 }
-STUB = '''#!/usr/bin/python3
+STUB = '''#!{python}
 """Runs the counting peer; see prove_update_providers.py in ROOT/scripts."""
 import sys
 from pathlib import Path
@@ -1244,7 +1246,7 @@ def install(root, tests, scripts, providers):
         entry, run, peers = KINDS[kind]
         for name in peers:
             put(f"libexec/{kind}/peer/{name}", (fixtures / name).read_bytes())
-        put(entry, STUB.format(run=run.__name__))
+        put(entry, STUB.format(python=os.path.realpath(sys.executable), run=run.__name__))
         for relative in DIRECTORIES[provider]:
             directory(relative)
         for relative, content in STATE[provider].items():

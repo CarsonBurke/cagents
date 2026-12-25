@@ -181,7 +181,12 @@ pub(super) fn plan_clearing(
         .ok_or_else(|| invalid("The Work board is unavailable".into()))?
         .clearing_plan(host, &request)
         .map_err(invalid)?;
-    reply::<crate::work::PlanClearing>(frame, proof, plan, Vec::new())
+    reply::<crate::work::PlanClearing>(
+        frame,
+        proof,
+        crate::terminal_ipc::named::Recorded(plan),
+        Vec::new(),
+    )
 }
 
 pub(super) fn fetch(

@@ -133,19 +133,19 @@ fn a_waiting_conversation_says_when_it_continues_and_what_can_change_that() {
         (
             with(LimitWaitState::Ended),
             NOW,
-            "This chat won’t continue by itself.",
+            "Usage resets today at 15:30. This chat won’t continue by itself, but a message from another agent can start it.",
             &["Continue by itself again"],
         ),
         (
             with(LimitWaitState::Ended),
             later,
-            "stays stopped until you start it.",
+            "stays stopped until you or another agent writes to it, or you start it.",
             &["Start now"],
         ),
         (
             with(LimitWaitState::Overdue),
             "2026-12-03T17:00:00Z",
-            "Usage came back yesterday at 15:30. This chat waits for you to start it.",
+            "Usage came back yesterday at 15:30. This chat waits for you to start it, or for a message.",
             &["Start now"],
         ),
         (
@@ -585,6 +585,24 @@ fn a_reset_that_passed_is_not_shown_as_still_to_come() {
         (
             "Codex weekly limit reached".to_owned(),
             "Its reset time has passed. Send a message to try again."
+        )
+    );
+}
+
+/// Antigravity counts some models' quota apart without always saying whose
+/// ran out, so another model is worth trying after any of its limits.
+#[test]
+fn an_antigravity_limit_suggests_another_model() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Antigravity, Some("limited"));
+    let target = chat_runtime(&app, card).target;
+    stopped_by_limit(&mut app, target);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.limit_words(&runtime.failure_ui.incidents[0], &calendar(NOW)),
+        (
+            "Antigravity weekly limit reached · resets today at 15:30".to_owned(),
+            "Choose another model, or wait until it resets."
         )
     );
 }

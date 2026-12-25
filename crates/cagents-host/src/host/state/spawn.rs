@@ -382,6 +382,7 @@ pub(in crate::host) fn spawn_console_replacement(
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     let (_, handle) = start_terminal_view_owned_reserved(
         shared,
@@ -613,6 +614,9 @@ pub(super) fn start_terminal_view_owned_reserved(
     if adoption.is_some() && session.resume_hint.is_some() {
         install_session.resume_hint = session.resume_hint.clone();
     }
+    let held_ceiling = previous
+        .as_ref()
+        .and_then(|previous| previous.launched_ceiling.clone());
     #[cfg(target_os = "linux")]
     let may_defer_publication = client_id == 0
         && adoption.is_some()
@@ -660,7 +664,7 @@ pub(super) fn start_terminal_view_owned_reserved(
         None
     };
     let mut original_reservation = None;
-    let (holder_recovery, publication_source, pending_reservation) = {
+    let (mut holder_recovery, publication_source, pending_reservation) = {
         let mut registry = pending_writer
             .as_ref()
             .map(|writer| writer.lock().unwrap_or_else(|p| p.into_inner()));
@@ -819,6 +823,7 @@ pub(super) fn start_terminal_view_owned_reserved(
                 execution_environment: retained_environment.clone(),
                 execution_recipe: execution_recipe.clone(),
                 archived_history: None,
+                launched_ceiling: None,
             }
         });
         (holder, publication_source, reservation)
@@ -971,6 +976,20 @@ pub(super) fn start_terminal_view_owned_reserved(
         terminal_id,
         redraw_notifier().cloned(),
     ));
+    // Read before the program runs, whose agent could edit what this reads,
+    // and kept by its holder for the daemons that take it over.
+    let launched_ceiling = {
+        use crate::agent_execution::permission::Ceiling;
+        let recipe = execution_recipe.as_ref().unwrap_or(&session.launch);
+        if adoption.is_some() {
+            Ceiling::terminal_taken_up(recipe, held_ceiling)
+        } else {
+            Ceiling::terminal_launch_snapshot(recipe)
+        }
+    };
+    if let Some(recovery) = &mut holder_recovery {
+        recovery.launched_ceiling = launched_ceiling.as_ref().map(Into::into);
+    }
     let config = TerminalConfig {
         agent_authority,
         console_startup_owner: (paired
@@ -998,9 +1017,6 @@ pub(super) fn start_terminal_view_owned_reserved(
     };
     let wake_redraw = Arc::clone(&redraw);
     let adopting = config.adoption.is_some();
-    let launched_ceiling = crate::agent_execution::permission::Ceiling::terminal_launch_snapshot(
-        execution_recipe.as_ref().unwrap_or(&session.launch),
-    );
     let install_ceiling = launched_ceiling.clone();
     let install_options = options.clone();
     let install_environment = retained_environment.clone();
