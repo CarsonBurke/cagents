@@ -518,18 +518,20 @@ pub fn create_with_listener_for_start(
 
 /// Take up the thread of a server that crashed, with the policy and model it
 /// last had. The thread closes before any input if the server gives another.
+/// `returned` names the queued messages the person was given back.
 pub fn create_with_listener_after_crash(
     launch: &Launch,
     socket: PathBuf,
     policy: ThreadPolicy,
     model: Option<String>,
     reasoning: Option<String>,
+    returned: BTreeSet<String>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
     require_owned_listener_path(&socket)?;
     if launch.session_id.is_none() {
         return Err("Reopening a Codex conversation requires its exact thread ID".into());
     }
-    let restore = confirmed::Restore::new(policy, model, reasoning)
+    let restore = confirmed::Restore::new(policy, model, reasoning, returned)
         .ok_or("The permissions this Codex conversation had cannot be restored")?;
     create_inner(launch, Some(socket), None, Some(restore))
 }
@@ -995,6 +997,10 @@ enum Pending {
         revision: u64,
     },
     Initialize,
+    /// What a crashed server left queued, read before a new one resumes the
+    /// thread.
+    LeftQueue,
+    LeftQueueDelete,
     IdleGoal {
         revision: u64,
     },

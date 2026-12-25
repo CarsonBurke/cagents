@@ -1380,6 +1380,20 @@ impl Handle {
         }
     }
 
+    /// What a stopped provider had queued, as it last said.
+    pub fn stopped_queue(&self) -> Vec<super::super::QueuedMessage> {
+        match &self.0 {
+            Owner::Local(local) if local.is_completed() => local
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .queued_messages
+                .clone(),
+            _ => Vec::new(),
+        }
+    }
+
     /// What a stopped Codex thread last confirmed it may do. `None` when a
     /// change was still unanswered, or can't be asked for again.
     pub fn stopped_codex_policy(&self) -> Option<super::super::protocol::codex::ThreadPolicy> {

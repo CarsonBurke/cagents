@@ -305,6 +305,11 @@ impl Codex {
                     step.events.push(Event::Capabilities(self.capabilities()));
                     return Ok(step);
                 }
+                // A server too old to keep a queue left nothing in it.
+                if matches!(pending, Pending::LeftQueue) && error["code"].as_i64() == Some(-32601) {
+                    self.attach_thread(&mut step)?;
+                    return Ok(step);
+                }
                 if matches!(pending, Pending::Skills) {
                     // An app-server without a skills catalog answers with an
                     // error, and a composer that offers no completions is not
@@ -376,7 +381,13 @@ impl Codex {
                         detail: chat::TURN_FAILED.into(),
                     });
                 }
-                let fatal = matches!(pending, Pending::Initialize | Pending::Attach { .. });
+                let fatal = matches!(
+                    pending,
+                    Pending::Initialize
+                        | Pending::LeftQueue
+                        | Pending::LeftQueueDelete
+                        | Pending::Attach { .. }
+                );
                 let message = format!(
                     "{}{}",
                     if matches!(pending, Pending::StopChild(_)) {
@@ -475,40 +486,21 @@ impl Codex {
                     self.server_identity = identity;
                     step.writes
                         .push(json!({"method":"initialized","params":{}}));
-                    let pending = Pending::Attach {
-                        renamed: None,
-                        source_order: self.next_id.saturating_add(1),
-                    };
-                    let (method, mut params) = if self.thread.is_some() {
-                        (
-                            "thread/resume",
-                            json!({"threadId":self.thread,"excludeTurns":true,"initialTurnsPage":{"limit":20,"sortDirection":"desc","itemsView":"full"}}),
-                        )
+                    if self.restore.is_some() {
+                        self.list_left_queue(&mut step)?;
                     } else {
-                        ("thread/start", self.start.clone())
-                    };
-                    if let Some(restore) = &self.restore {
-                        restore.request(&mut params);
+                        self.attach_thread(&mut step)?;
                     }
-                    if let Some(projects) = &self.projects {
-                        params["config"]["projects"] = projects.clone();
+                }
+                Pending::LeftQueue => self.empty_left_queue(result, &mut step)?,
+                Pending::LeftQueueDelete => {
+                    if !self
+                        .pending
+                        .values()
+                        .any(|pending| matches!(pending, Pending::LeftQueueDelete))
+                    {
+                        self.list_left_queue(&mut step)?;
                     }
-                    self.call(&mut step, method, params, pending)?;
-                    self.call(
-                        &mut step,
-                        "model/list",
-                        json!({"limit":100}),
-                        Pending::Models,
-                    )?;
-                    // Configuration layers - the home's, the project's,
-                    // profiles and overrides - are Codex's to resolve.
-                    self.call(
-                        &mut step,
-                        "config/read",
-                        json!({"includeLayers":false,"cwd":self.cwd}),
-                        Pending::Config,
-                    )?;
-                    self.skills(&mut step)?;
                 }
                 Pending::Attach {
                     renamed,

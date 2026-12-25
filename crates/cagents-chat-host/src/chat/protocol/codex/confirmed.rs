@@ -5,7 +5,12 @@
 //! all of them: 0.177.1 brings a thread changed to `workspaceWrite` back as
 //! `readOnly`, and drops its fast tier. So they are asked for by name, and what
 //! the server took up is checked before the thread gets any input.
-use super::{SANDBOXES, Value, json};
+//!
+//! It also saves what was queued, and a new server runs that as soon as the
+//! thread resumes. The person was given those messages back when the last one
+//! stopped, to send or not, so they are taken out of the queue first.
+use super::{Codex, Pending, SANDBOXES, Step, Value, array, json, string};
+use std::collections::BTreeSet;
 
 /// What the next server must answer with, or the conversation stays closed.
 #[derive(Clone)]
@@ -144,6 +149,8 @@ pub(super) struct Restore {
     sandbox: &'static str,
     model: Option<String>,
     reasoning: Option<String>,
+    /// The queued messages the person was given back.
+    returned: BTreeSet<String>,
 }
 
 impl Restore {
@@ -151,12 +158,14 @@ impl Restore {
         policy: ThreadPolicy,
         model: Option<String>,
         reasoning: Option<String>,
+        returned: BTreeSet<String>,
     ) -> Option<Self> {
         Some(Self {
             sandbox: policy.requested_sandbox()?,
             policy,
             model,
             reasoning,
+            returned,
         })
     }
 
@@ -184,6 +193,49 @@ impl Restore {
     }
 }
 
+impl Codex {
+    pub(super) fn list_left_queue(&mut self, step: &mut Step) -> Result<(), String> {
+        self.call(
+            step,
+            "thread/queue/list",
+            json!({"threadId":self.thread, "limit":64}),
+            Pending::LeftQueue,
+        )
+    }
+
+    /// Takes out of the queue what `result` lists, and resumes the thread once
+    /// nothing is left there to run.
+    pub(super) fn empty_left_queue(
+        &mut self,
+        result: &Value,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        let left = array(result, "data")?
+            .iter()
+            .map(|entry| string(entry, "id").map(str::to_owned))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        if left.is_empty() {
+            return self.attach_thread(step);
+        }
+        // Only Codex has a message that isn't among them, or that a deletion
+        // didn't take out.
+        let returned = self.restore.as_mut().map(|restore| &mut restore.returned);
+        let Some(returned) = returned.filter(|returned| left.is_subset(returned)) else {
+            return Err("Codex would run a message that was still queued when it stopped, so it was closed again. To let it, close this chat and open it again from its history.".into());
+        };
+        returned.retain(|id| !left.contains(id));
+        for id in left {
+            self.call(
+                step,
+                "thread/queue/delete",
+                json!({"threadId":self.thread,"queuedSubmissionId":id}),
+                Pending::LeftQueueDelete,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{tests::adapter, *};
@@ -200,15 +252,29 @@ mod tests {
         })
     }
 
+    fn sent(step: &Step, method: &str) -> Vec<Value> {
+        step.writes
+            .iter()
+            .filter(|frame| frame["method"] == method)
+            .cloned()
+            .collect()
+    }
+
     /// Connect `adapter` to its thread, answering with `reply`. Gives the
     /// attach request's params and how the reply was taken.
     fn attach(adapter: &mut Codex, reply: Value) -> (Value, Result<Step, String>) {
         let initialize = adapter.initialize().unwrap();
-        let step = adapter
+        let mut step = adapter
             .receive(json!({"id":initialize.writes[0]["id"],"result":{
                 "userAgent":"codex","codexHome":adapter.expected_home.clone()
             }}))
             .unwrap();
+        if adapter.restore.is_some() {
+            let list = sent(&step, "thread/queue/list");
+            step = adapter
+                .receive(json!({"id":list[0]["id"],"result":{"data":[],"nextCursor":null}}))
+                .unwrap();
+        }
         let request = step
             .writes
             .iter()
@@ -260,7 +326,12 @@ mod tests {
 
         let mut next = super::super::tests::adapter();
         next.projects = Some(json!({"/tmp":{"trust_level":"trusted"}}));
-        next.restore = Restore::new(policy, Some("model".into()), Some("future-effort".into()));
+        next.restore = Restore::new(
+            policy,
+            Some("model".into()),
+            Some("future-effort".into()),
+            Default::default(),
+        );
         let mut reply = attach_reply("on-request", "workspaceWrite");
         reply["serviceTier"] = json!("priority");
         let (params, taken) = attach(&mut next, reply);
@@ -312,7 +383,7 @@ mod tests {
             fast,
         ] {
             let mut next = adapter();
-            next.restore = Restore::new(policy(), None, None);
+            next.restore = Restore::new(policy(), None, None, Default::default());
             let (_, taken) = attach(&mut next, reply.clone());
             assert!(taken.is_err(), "{reply}");
             assert!(!next.attached);
@@ -321,8 +392,109 @@ mod tests {
         let mut standard = attach_reply("on-request", "readOnly");
         standard["serviceTier"] = json!("default");
         let mut next = adapter();
-        next.restore = Restore::new(policy(), None, None);
+        next.restore = Restore::new(policy(), None, None, Default::default());
         attach(&mut next, standard).1.unwrap();
+    }
+
+    /// An adapter for the thread of a crashed server, which gave back `one`
+    /// and `two`, once it was told that `left` is queued.
+    fn restoring(left: &[&str]) -> (Codex, Result<Step, String>) {
+        let policy = attached("on-request", "readOnly")
+            .stopped_continuity()
+            .codex_policy()
+            .unwrap();
+        let mut next = adapter();
+        next.restore = Restore::new(policy, None, None, ["one", "two"].map(str::to_owned).into());
+        let initialize = next.initialize().unwrap();
+        let step = next
+            .receive(json!({"id":initialize.writes[0]["id"],"result":{
+                "userAgent":"codex","codexHome":next.expected_home.clone()
+            }}))
+            .unwrap();
+        assert!(sent(&step, "thread/resume").is_empty());
+        let taken = list(&mut next, &step, left);
+        (next, taken)
+    }
+
+    fn list(adapter: &mut Codex, asked: &Step, left: &[&str]) -> Result<Step, String> {
+        let request = sent(asked, "thread/queue/list").remove(0);
+        let data: Vec<_> = left.iter().map(|id| json!({"id":id,"input":[]})).collect();
+        adapter.receive(json!({"id":request["id"],"result":{"data":data,"nextCursor":null}}))
+    }
+
+    #[test]
+    fn what_a_crash_left_queued_is_taken_out_before_the_thread_resumes() {
+        let (mut next, taken) = restoring(&["one", "two"]);
+        let step = taken.unwrap();
+        let deletes = sent(&step, "thread/queue/delete");
+        assert_eq!(
+            deletes
+                .iter()
+                .map(|delete| delete["params"]["queuedSubmissionId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["one", "two"]
+        );
+        let first = next
+            .receive(json!({"id":deletes[0]["id"],"result":{"deleted":true}}))
+            .unwrap();
+        assert!(first.writes.is_empty(), "the other is still queued");
+        let both = next
+            .receive(json!({"id":deletes[1]["id"],"result":{"deleted":true}}))
+            .unwrap();
+        assert!(sent(&both, "thread/resume").is_empty());
+        let empty = list(&mut next, &both, &[]).unwrap();
+        assert_eq!(sent(&empty, "thread/resume").len(), 1);
+    }
+
+    #[test]
+    fn a_thread_that_would_run_a_queued_message_is_not_resumed() {
+        // One nobody was given back, though another was.
+        assert!(restoring(&["one", "three"]).1.is_err());
+        // One that is still there after it was deleted.
+        let (mut next, taken) = restoring(&["one"]);
+        let delete = sent(&taken.unwrap(), "thread/queue/delete").remove(0);
+        let again = next
+            .receive(json!({"id":delete["id"],"result":{"deleted":false}}))
+            .unwrap();
+        assert!(list(&mut next, &again, &["one"]).is_err());
+        // One that couldn't be deleted, or a queue that couldn't be read.
+        for code in [-32600, -32601] {
+            let (mut next, taken) = restoring(&["one"]);
+            let delete = sent(&taken.unwrap(), "thread/queue/delete").remove(0);
+            let refused = next
+                .receive(json!({"id":delete["id"],"error":{"code":code,"message":"No"}}))
+                .unwrap();
+            assert!(refused.writes.is_empty());
+            assert!(
+                refused
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Error { fatal: true, .. }))
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_that_keeps_no_queue_resumes_the_thread() {
+        let policy = attached("on-request", "readOnly")
+            .stopped_continuity()
+            .codex_policy()
+            .unwrap();
+        for (code, resumes) in [(-32601, 1), (-32600, 0)] {
+            let mut next = adapter();
+            next.restore = Restore::new(policy.clone(), None, None, Default::default());
+            let initialize = next.initialize().unwrap();
+            let step = next
+                .receive(json!({"id":initialize.writes[0]["id"],"result":{
+                    "userAgent":"codex","codexHome":next.expected_home.clone()
+                }}))
+                .unwrap();
+            let request = sent(&step, "thread/queue/list").remove(0);
+            let step = next
+                .receive(json!({"id":request["id"],"error":{"code":code,"message":"No"}}))
+                .unwrap();
+            assert_eq!(sent(&step, "thread/resume").len(), resumes);
+        }
     }
 
     #[test]

@@ -53,6 +53,11 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
         // Only Linux proves that a lost server ended.
         Provider::Codex if cfg!(target_os = "linux") && source.owns_codex_listener() => {
             handle.stopped_codex_policy()?;
+            // Its next server would run what is still queued, so it is taken
+            // out first. Only Codex has all of a message shown in part.
+            if handle.stopped_queue().iter().any(|queued| !queued.editable) {
+                return None;
+            }
             None
         }
         _ => return None,
@@ -90,11 +95,23 @@ pub(in crate::host) enum CrashResume {
     /// It was already started again after it stopped, and hasn't finished a
     /// turn since. Only a person asking for it starts it once more.
     Repeated,
+    /// Messages were still queued with it. A window that shows the chat takes
+    /// them back for the person before it asks; nothing else does.
+    Queued,
 }
 
 pub(in crate::host) fn crash_resume(host: &SharedHost, source: &Session) -> Option<CrashResume> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    match candidate(&state, source)?.basis {
+    let resume = candidate(&state, source)?;
+    if source.launch.provider == Provider::Codex
+        && state
+            .chats
+            .get(&source.id)
+            .is_some_and(|record| !record.handle().stopped_queue().is_empty())
+    {
+        return Some(CrashResume::Queued);
+    }
+    match resume.basis {
         ResumeBasis::Crashed { repeated: true, .. } => Some(CrashResume::Repeated),
         _ => Some(CrashResume::Ready),
     }

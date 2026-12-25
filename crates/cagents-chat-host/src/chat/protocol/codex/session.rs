@@ -1324,6 +1324,39 @@ impl Codex {
         Ok(())
     }
 
+    /// Start or resume the thread, and ask for what goes with it.
+    pub(super) fn attach_thread(&mut self, step: &mut Step) -> Result<(), String> {
+        let pending = Pending::Attach {
+            renamed: None,
+            source_order: self.next_id.saturating_add(1),
+        };
+        let (method, mut params) = if self.thread.is_some() {
+            (
+                "thread/resume",
+                json!({"threadId":self.thread,"excludeTurns":true,"initialTurnsPage":{"limit":20,"sortDirection":"desc","itemsView":"full"}}),
+            )
+        } else {
+            ("thread/start", self.start.clone())
+        };
+        if let Some(restore) = &self.restore {
+            restore.request(&mut params);
+        }
+        if let Some(projects) = &self.projects {
+            params["config"]["projects"] = projects.clone();
+        }
+        self.call(step, method, params, pending)?;
+        self.call(step, "model/list", json!({"limit":100}), Pending::Models)?;
+        // Configuration layers - the home's, the project's,
+        // profiles and overrides - are Codex's to resolve.
+        self.call(
+            step,
+            "config/read",
+            json!({"includeLayers":false,"cwd":self.cwd}),
+            Pending::Config,
+        )?;
+        self.skills(step)
+    }
+
     pub(super) fn call(
         &mut self,
         step: &mut Step,

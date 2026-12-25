@@ -734,6 +734,12 @@ pub(super) fn start_publishing(
                 policy,
                 model,
                 reasoning,
+                original
+                    .handle
+                    .stopped_queue()
+                    .into_iter()
+                    .map(|message| message.id)
+                    .collect(),
             )
         } else {
             chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)

@@ -109,6 +109,10 @@ thread/goal/set, get and clear, as Codex does; without it those calls are
 unknown, as to an older Codex. A thread idle with an active goal starts its
 next turn by itself, after an interrupt too, and GOAL_TURNS finished turns
 complete the goal. Resuming the thread reports the goal, or that there is none.
+With CODEX_HOME/fixture-queue.json present, an array, thread/queue/add and
+delete change it and thread/queue/list reads it. As Codex does, a server that
+resumes a thread runs what is still queued: that is moved to
+CODEX_HOME/fixture-queue-ran.json.
 """
 
 import sys
@@ -992,6 +996,7 @@ class Scenario:
         settled = (Path(codex_home) / "fixture-many-settled-children").is_file()
         settled_reply = self._many_settled(method, params) if settled else None
         idle_goal = Path(codex_home) / "fixture-idle-goal.json"
+        queue = Path(codex_home) / "fixture-queue.json"
         if method == "initialize":
             user_agent = "cagents-offline-tool-rows"
             if (Path(codex_home) / "fixture-command-pid").is_file():
@@ -1074,6 +1079,11 @@ class Scenario:
             if method == "thread/resume" and resume_audit.is_file():
                 with open_fixture_write("CODEX_HOME", resume_audit, "a") as audit:
                     audit.write(thread + "\n")
+            if method == "thread/resume" and queue.is_file() and json.loads(queue.read_text()):
+                with atomic_fixture_write("CODEX_HOME", queue.with_name("fixture-queue-ran.json")) as output:
+                    output.write(queue.read_text())
+                with atomic_fixture_write("CODEX_HOME", queue) as output:
+                    output.write("[]")
             if method == "thread/start" and (Path(codex_home) / "fixture-rollouts").is_file():
                 write_rollout(codex_home, self.thread, params.get("cwd"))
             if method == "thread/resume" and thread == self.thread \
@@ -1128,6 +1138,20 @@ class Scenario:
             after = [{"method": "thread/prediction/updated", "params": {
                 "threadId": params["threadId"], "sourceTurnId": params["sourceTurnId"],
                 "result": {"type": "completed", "text": None}}}]
+        elif method in ("thread/queue/add", "thread/queue/delete", "thread/queue/list") and queue.is_file():
+            queued = json.loads(queue.read_text())
+            if method == "thread/queue/list":
+                result = {"data": queued, "nextCursor": None}
+            else:
+                if method == "thread/queue/add":
+                    entry = {"id": str(uuid.uuid4()), "input": params["input"],
+                             "clientUserMessageId": params.get("clientUserMessageId")}
+                    result, left = {"queuedSubmission": entry}, [*queued, entry]
+                else:
+                    left = [entry for entry in queued if entry["id"] != params["queuedSubmissionId"]]
+                    result = {"deleted": len(left) < len(queued)}
+                with atomic_fixture_write("CODEX_HOME", queue) as output:
+                    output.write(json.dumps(left))
         elif method in ("skills/list", "thread/queue/list"):
             result = {"data": [], "nextCursor": None}
         elif method == "account/read":

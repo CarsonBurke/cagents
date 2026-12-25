@@ -495,6 +495,33 @@ class CodexToolRowsFixture(unittest.TestCase):
                 [f"turn-{earlier.thread}.json",
                  next(name for name in kept if name.startswith("rollout-"))]))
 
+    def test_a_server_runs_what_is_still_queued_when_it_resumes_the_thread(self):
+        import json
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
+            home = Path(directory, "home")
+            home.mkdir()
+            Path(home, "fixture-rollouts").touch()
+            queue = Path(home, "fixture-queue.json")
+            queue.write_text("[]")
+            earlier = PEER["Scenario"]()
+            earlier.request({"id": 1, "method": "thread/start", "params": {"cwd": directory}},
+                            str(home))
+            thread = {"threadId": earlier.thread}
+            ids = [earlier.request({"id": 2, "method": "thread/queue/add", "params": {
+                **thread, "input": [{"type": "text", "text": text}]}},
+                str(home))[0]["result"]["queuedSubmission"]["id"] for text in ("One", "Two")]
+            later = PEER["Scenario"]()
+            [deleted] = later.request({"id": 3, "method": "thread/queue/delete", "params": {
+                **thread, "queuedSubmissionId": ids[0]}}, str(home))
+            self.assertTrue(deleted["result"]["deleted"])
+            later.request({"id": 4, "method": "thread/resume", "params": thread}, str(home))
+            [left] = later.request({"id": 5, "method": "thread/queue/list", "params": thread},
+                                   str(home))
+            self.assertEqual(left["result"]["data"], [])
+            ran = json.loads(Path(home, "fixture-queue-ran.json").read_text())
+            self.assertEqual([entry["id"] for entry in ran], ids[1:])
+
     def test_a_resumed_thread_serves_its_every_turn_with_thread_history(self):
         import json
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
