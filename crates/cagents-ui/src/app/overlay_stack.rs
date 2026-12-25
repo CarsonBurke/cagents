@@ -777,16 +777,20 @@ impl Cagents {
                 );
             }
         }
+        let mut body: Vec<Element<'_, Message>> = vec![
+            design::title("Keep unsaved work before closing").into(),
+            notice_detail(
+                self.window_close_transient_blocker()
+                    .unwrap_or("The pending work is complete."),
+            ),
+        ];
+        if controls.len() == 1 && self.chat_ui.holds_window_close() {
+            body.push(notice_detail("The window closes by itself after that."));
+        }
         Some(dialog_ui::overlay(
             dialog_ui::confirmation_surface(
                 dialog_ui::Question::CloseWithUnsavedWork,
-                widget::column::with_children(vec![
-                    design::title("Keep unsaved work before closing").into(),
-                    notice_detail(self.window_close_transient_blocker().unwrap_or(
-                        "The pending work is complete. Cancel this dialog and close again.",
-                    )),
-                ])
-                .spacing(space::M),
+                widget::column::with_children(body).spacing(space::M),
                 widget::row::with_children(controls)
                     .spacing(space::S)
                     .wrap(),

@@ -2911,6 +2911,7 @@ impl Cagents {
             }
             self.chat_ui.finish(target, |_| true);
             self.chat_ui.abandoned.remove(&target);
+            self.chat_ui.rebinding.remove(&target);
             // An obsolete pane or registry cannot authorize retiring a
             // managed actor. Dropping a handle only detaches this window.
             if let Action::Ready(_, ready) | Action::ReadyAfterExitedQueue(_, _, _, ready) = action

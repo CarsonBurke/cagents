@@ -1175,6 +1175,9 @@ pub(super) struct State {
     /// leaves in the daemon is only known when it answers, so the answer is
     /// what retires it.
     abandoned: HashMap<Target, chat::Session>,
+    /// Starts whose answer named another conversation than their card, which
+    /// is being saved in the card's place.
+    rebinding: HashSet<Target>,
     /// Conversations being given up in the background after their card left.
     retiring: HashSet<Target>,
     first_send_rollbacks: HashMap<CardId, FirstSendRollback>,
@@ -1348,6 +1351,7 @@ impl Default for State {
             view_refusals: HashSet::new(),
             explicit_starts: HashMap::new(),
             abandoned: HashMap::new(),
+            rebinding: HashSet::new(),
             retiring: HashSet::new(),
             first_send_rollbacks: HashMap::new(),
             background_closes: HashMap::new(),
@@ -1509,6 +1513,7 @@ impl State {
             generation: _,
             reopening_deadline: _,
             abandoned: _,
+            rebinding: _,
             retiring: _,
             background_closes: _,
             stops_resumed: _,
@@ -1615,6 +1620,33 @@ impl State {
 
     pub(super) fn transition_pending(&self) -> bool {
         !self.phases.is_empty() || !self.abandoned.is_empty() || !self.retiring.is_empty()
+    }
+
+    /// Whether closing the window now could lose track of a conversation. One
+    /// that only reconnects to what its card already names is safe to leave:
+    /// the next window reconnects to it the same way.
+    pub(super) fn holds_window_close(&self) -> bool {
+        !self.abandoned.is_empty()
+            || !self.retiring.is_empty()
+            || !self.rebinding.is_empty()
+            || self.phases.values().any(|phase| match phase {
+                Phase::Starting(attempt) => {
+                    !matches!(
+                        attempt.intent,
+                        chat::Intent::Restore
+                            | chat::Intent::RestoreExisting
+                            | chat::Intent::OpenHistory
+                    ) || attempt.recovery.is_some()
+                        || attempt.shared_attachment.is_some()
+                        || attempt.upgrade_committed
+                        || attempt.upgrade_unsaved
+                        || attempt.resume_committed
+                }
+                Phase::SavingDraft { .. }
+                | Phase::SavingHistoryResume(_)
+                | Phase::Returning { .. }
+                | Phase::Closing { .. } => true,
+            })
     }
 
     /// Whether a closed chat's conversation is still being stopped. Its pane

@@ -2626,6 +2626,10 @@ impl Application for Cagents {
                 oracle_message,
             },
         );
+        let task = match self.finish_awaited_window_close() {
+            Some(close) => Task::batch([task, close]),
+            None => task,
+        };
         let task = if self
             .window_exit
             .window_close_save

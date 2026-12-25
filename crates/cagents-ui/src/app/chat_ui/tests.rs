@@ -24822,6 +24822,65 @@ fn a_chat_still_connecting_closes_at_once_and_retires_what_its_start_produced() 
     }
 }
 
+/// The main window of `app`, which can save itself.
+fn closable_window(app: &mut Cagents) -> (cosmic::iced::window::Id, tempfile::TempDir) {
+    let window = cosmic::iced::window::Id::unique();
+    app.core.set_main_window_id(Some(window));
+    let directory = tempfile::tempdir().unwrap();
+    crate::app::tests::window_close::attach_writer(app, directory.path());
+    (window, directory)
+}
+
+/// Reconnecting to a conversation the card already names can take over a
+/// minute, and the next window does it again, so the window doesn't wait.
+#[test]
+fn the_window_closes_while_a_chat_only_reconnects() {
+    let (mut app, card, target) = live_app_for(Provider::Claude, Some("reconnecting"));
+    let (window, _directory) = closable_window(&mut app);
+    disconnected(app.chat_runtime_mut(target).unwrap());
+    let session = chat_runtime(&app, card).session.clone();
+    drop(app.start_chat(card, session, chat::Intent::Restore, None, false));
+    assert!(app.chat_ui.attempt(card).is_some());
+
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert_eq!(app.window_close_transient_blocker(), None);
+    assert!(app.dialogs.transient_work_close.is_none());
+    assert!(app.window_exit.window_close_save.is_some());
+}
+
+/// What a start leaves in the daemon is known only once it answers, so the
+/// window waits for that, then closes as it was asked to, unless the person
+/// took it back.
+#[test]
+fn the_window_closes_by_itself_once_a_start_is_settled() {
+    for cancelled in [false, true] {
+        let (mut app, card, target) = starting_app();
+        let (window, _directory) = closable_window(&mut app);
+        drop(app.update(Message::WindowCloseRequested(window)));
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
+        drop(app.update(Message::CancelTransientWorkClose));
+
+        close_chat(&mut app, card);
+        drop(app.update(Message::WindowCloseRequested(window)));
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
+        assert!(app.window_exit.window_close_save.is_none());
+        if cancelled {
+            drop(app.update(Message::CancelTransientWorkClose));
+        }
+
+        answer_start(
+            &mut app,
+            target,
+            Err(chat::StartFailure::retry("fixture: executable unavailable")),
+        );
+        let retirement = retired(&mut app, card);
+        assert!(app.window_exit.window_close_save.is_none());
+        drop(app.update(Message::ChatUi(Action::Retired(retirement, Ok(())))));
+        assert!(app.dialogs.transient_work_close.is_none());
+        assert_eq!(app.window_exit.window_close_save.is_some(), !cancelled);
+    }
+}
+
 /// The failed card's own Close button did nothing.
 #[test]
 fn a_chat_whose_start_failed_closes() {
@@ -31865,12 +31924,17 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
                 reopening_admission: None,
             })),
         );
+        assert!(!app.chat_ui.holds_window_close());
         app.cards.remove(&card);
         let task = app.update(Message::ChatUi(Action::Ready(
             target,
             Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
         )));
         assert!(app.chat_start_pending(card));
+        assert!(
+            app.chat_ui.holds_window_close(),
+            "the conversation's new place is still being saved"
+        );
         assert_eq!(
             app.card_state(card).unwrap().kind,
             CardKind::Chat(source.clone())
@@ -31939,6 +32003,7 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
                 app.card_state(card).unwrap().kind,
                 CardKind::Chat(replacement.clone())
             );
+            assert!(!app.chat_ui.holds_window_close());
             assert_eq!(chat_runtime(&app, card).session, replacement.clone());
             assert_eq!(chat_runtime(&app, card).snapshot.items, history);
             app.persist();

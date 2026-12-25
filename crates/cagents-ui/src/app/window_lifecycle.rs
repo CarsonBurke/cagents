@@ -823,6 +823,15 @@ impl Cagents {
         self.begin_dirty_close(DirtyCloseIntent::Application(window), dirty)
     }
 
+    /// Closes the window once what its open question waited for is over. The
+    /// person asked for the close and hasn't taken it back.
+    pub(super) fn finish_awaited_window_close(&mut self) -> Option<Task<Message>> {
+        let window = self.dialogs.transient_work_close?;
+        (self.core.main_window_id() == Some(window)
+            && self.window_close_transient_blocker().is_none())
+        .then(|| self.request_window_close(window))
+    }
+
     pub(super) fn dirty_window_editors(&self) -> impl Iterator<Item = CardId> + '_ {
         self.durable
             .cards
@@ -1202,7 +1211,7 @@ impl Cagents {
         if self.device_ui.busy() {
             return Some("Wait for the device operation to finish.");
         }
-        if self.chat_ui.transition_pending() {
+        if self.chat_ui.holds_window_close() {
             return Some("Wait for the chat to finish starting or changing views.");
         }
         self.cards
