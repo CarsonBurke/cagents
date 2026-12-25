@@ -667,6 +667,23 @@ impl Adapter for Acp {
                 .any(|pending| !matches!(pending, Pending::ListTitle { .. }))
     }
 
+    fn mode_pending(&self) -> bool {
+        self.restart_to.is_some()
+            || self
+                .settings
+                .iter()
+                .any(|setting| matches!(setting, Setting::Mode(_)))
+            || self.pending.values().any(|pending| {
+                matches!(
+                    pending,
+                    Pending::Setting {
+                        setting: Setting::Mode(_),
+                        ..
+                    }
+                )
+            })
+    }
+
     fn outcome_pending(&self) -> bool {
         self.turn
             .as_ref()

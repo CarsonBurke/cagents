@@ -812,6 +812,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -840,6 +841,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -5072,6 +5074,7 @@ impl Adapter for Echo {
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
+            prompt_queued: false,
             follow_ups: Vec::new(),
             held_prompt: None,
             notification_preview: None,
@@ -5093,6 +5096,7 @@ impl Adapter for Echo {
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
+            prompt_queued: false,
             follow_ups: Vec::new(),
             held_prompt: None,
             notification_preview: None,
@@ -5111,6 +5115,7 @@ impl Adapter for Echo {
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
+            prompt_queued: false,
             follow_ups: Vec::new(),
             held_prompt: None,
             notification_preview: None,
@@ -5971,6 +5976,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -5992,6 +5998,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -6157,6 +6164,7 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -6183,6 +6191,7 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -6302,6 +6311,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -6324,6 +6334,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -6499,6 +6510,7 @@ impl Adapter for WebSocketFixture {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -12126,10 +12138,11 @@ fn a_message_that_meets_a_turn_just_begun_waits_for_the_next_one() {
     };
     let mut state = Snapshot::default();
     state.capabilities.queue = true;
-    let goes = |state: &Snapshot, text: &str, mode| match meets_turn(state, command(text, mode)) {
-        Command::Prompt { mode, .. } => mode,
-        other => panic!("{other:?}"),
-    };
+    let goes =
+        |state: &Snapshot, text: &str, mode| match meets_turn(state, false, command(text, mode)) {
+            Command::Prompt { mode, .. } => mode,
+            other => panic!("{other:?}"),
+        };
     assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Send);
     state.busy = true;
     assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Queue);
@@ -12139,6 +12152,36 @@ fn a_message_that_meets_a_turn_just_begun_waits_for_the_next_one() {
     // Nothing would hold it, so the provider says why it can't go.
     state.capabilities.queue = false;
     assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Send);
+}
+
+/// A provider that has yet to answer a stop can have begun another turn, which
+/// ends with the stop and takes what joined it along.
+#[test]
+fn a_message_sent_while_a_stop_is_unconfirmed_waits_in_the_queue() {
+    use super::super::PromptMode;
+    let mut state = Snapshot::default();
+    for (queue, text, mode, goes) in [
+        (true, "next", PromptMode::Send, PromptMode::Queue),
+        (true, "next", PromptMode::Steer, PromptMode::Queue),
+        (true, "/clear", PromptMode::Send, PromptMode::Send),
+        // The provider says why it can't go.
+        (false, "next", PromptMode::Send, PromptMode::Send),
+        (false, "next", PromptMode::Steer, PromptMode::Steer),
+    ] {
+        state.capabilities.queue = queue;
+        for busy in [false, true] {
+            state.busy = busy;
+            let command = Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode,
+            };
+            let Command::Prompt { mode: went, .. } = meets_turn(&state, true, command) else {
+                panic!("still a message");
+            };
+            assert_eq!(went, goes, "{text} {mode:?} {busy} {queue}");
+        }
+    }
 }
 
 /// A message the provider only takes into its queue may run now, later or
@@ -12480,6 +12523,69 @@ fn idle_resume_retains_cleanup_only_after_the_actor_grants_close() {
             grant
         );
     }
+}
+
+/// The other account's process gets the mode this one shows, which isn't yet
+/// the one the person chose last.
+#[test]
+fn an_account_switch_waits_for_the_permission_mode_just_chosen() {
+    struct Choosing;
+    impl Adapter for Choosing {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            panic!("no provider input expected")
+        }
+
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            panic!("no provider output expected")
+        }
+
+        fn mode_pending(&self) -> bool {
+            true
+        }
+    }
+
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Choosing.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle =
+        LocalHandle::start(spec, Box::new(Choosing), initial, store, None, |_| {}).unwrap();
+    assert_eq!(
+        handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Idle
+    );
+    let generation = handle.0.state.lock().unwrap().generation;
+    assert_eq!(
+        handle
+            .try_close_if_idle_for_resume(generation, DetachedWork::Spare)
+            .unwrap(),
+        IdleCloseOutcome::Changed
+    );
+    // What a retained chat's helper runs when the switch spares nothing.
+    assert_eq!(
+        handle.try_close_if_idle(generation).unwrap(),
+        IdleCloseOutcome::Changed
+    );
+    assert!(!handle.is_completed());
+    handle.close().unwrap();
 }
 
 #[test]
