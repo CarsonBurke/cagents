@@ -648,15 +648,17 @@ fn file_chrome<'a, M: Clone + 'a>(
             .id(toolbar_overflow_id(card))
             .selected(runtime.toolbar_overflow_open)
             .on_press(RepositoryAction::ToggleToolbarOverflow { card });
-        controls.push(crate::ui_controls::popover(
+        controls.push(crate::ui_controls::scrolling_popover(
             more,
             runtime.toolbar_overflow_open.then(|| {
-                widget::container(
+                widget::container(crate::ui_controls::popover_scroll(
                     widget::column::with_children(overflow)
                         .spacing(crate::design::TOOLBAR_GROUP_SPACING),
-                )
+                    widget::Id::new(format!("repository.{card}.toolbar-overflow-scroll")),
+                    OVERFLOW_MAX_HEIGHT,
+                    crate::ui_controls::SCROLLING_FRAME,
+                ))
                 .id(toolbar_overflow_content_id(card))
-                .padding(crate::design::TOOLBAR_INSET)
                 .into()
             }),
             widget::popover::Position::Bottom,
@@ -717,6 +719,9 @@ const BASIS_WIDTH: f32 = crate::design::GRID_UNIT * 40.0;
 
 /// How wide the named commands in the toolbar's overflow are.
 const OVERFLOW_COMMAND_WIDTH: f32 = crate::design::GRID_UNIT * 56.0;
+
+/// How tall the toolbar's overflow grows before it scrolls.
+const OVERFLOW_MAX_HEIGHT: f32 = 440.0;
 
 /// A command in the toolbar's overflow, by name; muted while it can't run.
 fn overflow_command<'a>(
@@ -786,14 +791,9 @@ pub(super) fn file_commands(
     }
     if !runtime.standalone {
         commands.extend(runtime.external_editors.iter().map(|editor| {
-            let icon = if Path::new(&editor.icon).is_absolute() {
-                widget::icon::from_path(PathBuf::from(&editor.icon))
-            } else {
-                widget::icon::from_name(editor.icon.clone()).handle()
-            };
             overflow_command(
-                icon,
-                format!("Open in {}", editor.name),
+                crate::external_editor::icon(editor),
+                editor.open_label(),
                 "",
                 runtime.can_open_external(),
                 RepositoryAction::OpenExternal {
