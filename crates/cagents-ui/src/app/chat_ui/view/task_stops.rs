@@ -212,7 +212,9 @@ impl Runtime {
     }
 
     /// The closing line with its commands beside its words, each with its
-    /// own Stop. It wraps, so that a narrow chat reaches every one.
+    /// own Stop. The line wraps between commands, and a command whose words
+    /// leave no room for its Stop has it beneath them, whole, and closer than
+    /// the next command.
     pub(in crate::app::chat_ui) fn closing_tasks_row<'a>(
         &self,
         glyph: TurnStateGlyph,
@@ -259,6 +261,7 @@ impl Runtime {
                 ])
                 .spacing(step::GAP_XS)
                 .align_y(Alignment::Center)
+                .wrap()
                 .into(),
             );
         }
@@ -272,8 +275,7 @@ impl Runtime {
             widget::row::with_children(cells)
                 .spacing(step::GAP_S)
                 .align_y(Alignment::Center)
-                .wrap()
-                .vertical_spacing(step::GAP_XS),
+                .wrap(),
         )
         .padding([step::GAP_XS as u16, step::TIMELINE_EDGE as u16])
         .width(Length::Fill)
@@ -352,8 +354,19 @@ impl Cagents {
         }
         let at = Instant::now();
         runtime.task_stops.press(item.clone(), name, at);
+        // Its Stop goes, and the keyboard goes from there to the composer
+        // beneath, not to the next command's Stop: the key pressed twice
+        // would stop that too. There it sends no draft either.
+        let focus = if crate::interaction::pointer_pressed_last() {
+            Task::none()
+        } else {
+            runtime.rest_composer_keys();
+            iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
+                .map(cosmic::Action::App)
+        };
         let overdue = item.clone();
         Task::batch([
+            focus,
             cosmic::task::future(async move {
                 let asked = item.clone();
                 let outcome = tokio::task::spawn_blocking(move || handle.stop_task(asked))
@@ -546,31 +559,117 @@ mod tests {
     /// has a Stop of its own, in a narrow chat too.
     #[test]
     fn the_closing_line_lists_each_command_with_its_own_stop() {
-        use crate::app::chat_ui::test_support::{button_bounds, laid_out};
-        use iced::advanced::Layout;
-
         let (app, card, ..) = left_app(true);
         let runtime = chat_runtime(&app, card);
         let (_, words) = runtime.closing_activity(false, None).unwrap();
         let lines = runtime.task_lines();
         let words = runtime.words_beside(words, &lines);
         assert_eq!(words, "2 background commands are still running:");
-        let mut row = runtime.closing_tasks_row(
+        let row = runtime.closing_tasks_row(
             TurnStateGlyph::Icon(Icon::AgentBackground),
             words,
             None,
             lines,
         );
+        for (name, bounds) in stops_in(row, 240.0, &["Stop npm run dev", "Stop tail -f log"]) {
+            assert!(bounds.x0 >= 0.0 && bounds.x1 <= 240.0, "{name}: {bounds:?}");
+        }
+    }
+
+    /// However long a command's name or the reason it wasn't stopped, its
+    /// Stop keeps its full size, under its own words and above the next
+    /// command's.
+    #[test]
+    fn long_words_leave_each_command_its_whole_stop() {
+        let (app, card, ..) = left_app(true);
+        let runtime = chat_runtime(&app, card);
+        let name = "n".repeat(NAME_CHARS);
+        let reason = "The agent didn't take it, and said why at length. ".repeat(6);
+        let line = |name: &str, item: &str, stand| TaskLine {
+            name: name.into(),
+            stop: Some(item.into()),
+            stand,
+        };
+        let row = |lines| {
+            runtime.closing_tasks_row(
+                TurnStateGlyph::Icon(Icon::AgentBackground),
+                "3 background commands are still running:".into(),
+                None,
+                lines,
+            )
+        };
+        let long = format!("Stop {name}");
+        let names = [long.as_str(), "Stop server", "Stop log"];
+        let lines = || {
+            vec![
+                line(&name, "one", Stand::Running),
+                line("server", "two", Stand::Refused(reason.clone())),
+                line("log", "three", Stand::Running),
+            ]
+        };
+        let roomy = stops_in(row(lines()), 10_000.0, &names);
+        let narrow = stops_in(row(lines()), 240.0, &names);
+        for ((name, whole), (_, bounds)) in roomy.iter().zip(&narrow) {
+            assert!(
+                bounds.x0 >= 0.0 && bounds.x1 <= 240.0,
+                "{name}: {bounds:?} is in the pane"
+            );
+            assert!(whole.x1 - whole.x0 > 0.0);
+            assert!(
+                (bounds.x1 - bounds.x0 - (whole.x1 - whole.x0)).abs() < 0.5
+                    && (bounds.y1 - bounds.y0 - (whole.y1 - whole.y0)).abs() < 0.5,
+                "{name}: {bounds:?} is as large as {whole:?}"
+            );
+        }
+        for pair in narrow.windows(2) {
+            assert!(pair[0].1.y1 <= pair[1].1.y0, "{pair:?}");
+        }
+    }
+
+    /// Pressed from the keyboard, Stop goes and the keyboard is in the
+    /// composer, where the same key pressed twice sends nothing. A click
+    /// moves no focus.
+    #[test]
+    fn the_keyboard_goes_from_a_pressed_stop_to_the_composer() {
+        use crate::app::tests::Keyboard;
+
+        let (mut app, card, target, _) = left_app(true);
+        let mut window = Keyboard::new(&mut app);
+        window.update(Message::ChatUi(Action::StopTask(target, "server".into())));
+        assert_eq!(
+            window.focused(),
+            Some(card_control_id(card, "chat-composer"))
+        );
+        assert!(chat_runtime(window.app, card).composer_keys_rest());
+
+        Keyboard::new(&mut app).click(&card_control_id(card, "chat-actions"));
+        let mut window = Keyboard::new(&mut app);
+        window.update(Message::ChatUi(Action::StopTask(target, "log".into())));
+        assert_eq!(window.focused(), None);
+    }
+
+    /// Where each Stop named in `names` is in `row`, laid out `width` wide.
+    fn stops_in<'n>(
+        mut row: Element<'_, Message>,
+        width: f32,
+        names: &[&'n str],
+    ) -> Vec<(&'n str, iced_accessibility::accesskit::Rect)> {
+        use crate::app::chat_ui::test_support::{button_bounds, laid_out};
+        use iced::advanced::Layout;
+
         let renderer = crate::app::tests::headless_renderer();
-        let (tree, layout) = laid_out(&mut row, &renderer, iced::Size::new(240.0, 400.0));
+        let (tree, layout) = laid_out(&mut row, &renderer, iced::Size::new(width, 2_000.0));
         let nodes = row.as_widget().a11y_nodes(
             Layout::new(&layout),
             &tree,
             iced::mouse::Cursor::Unavailable,
         );
-        for name in ["Stop npm run dev", "Stop tail -f log"] {
-            let bounds = button_bounds(&nodes, name).unwrap_or_else(|| panic!("{name}"));
-            assert!(bounds.x0 >= 0.0 && bounds.x1 <= 240.0, "{bounds:?}");
-        }
+        names
+            .iter()
+            .map(|name| {
+                let bounds = button_bounds(&nodes, name).unwrap_or_else(|| panic!("{name}"));
+                (*name, bounds)
+            })
+            .collect()
     }
 }
