@@ -3880,7 +3880,33 @@ fn a_pr_checkout_interrupted_while_its_branch_moved_is_finished() {
             let elsewhere = fixture.temporary.path().join("moved");
             fs::rename(destination.join("file"), elsewhere).unwrap();
         }
+        // Another window looks at the creation while Git runs.
+        let store = Arc::new(store);
+        let (theirs, id) = (Arc::clone(&store), request.operation_id);
+        fixture.intercept(move |command| {
+            if command.arguments.iter().any(|argument| argument == "merge") {
+                let operation = theirs.journaled_worktree_operation(id).unwrap().unwrap();
+                let mut payload = operation.payload.clone();
+                payload["detail"] = "It still runs".into();
+                theirs
+                    .update_operation(
+                        id,
+                        &operation.payload,
+                        &payload,
+                        PendingOperationStatus::NeedsReconciliation,
+                    )
+                    .unwrap();
+            }
+        });
         assert_eq!(release_interrupted(&fixture, &store), None);
+        assert_eq!(
+            store
+                .journaled_worktree_operation(id)
+                .unwrap()
+                .unwrap()
+                .status,
+            PendingOperationStatus::RolledBack
+        );
         assert_eq!(
             git_text(destination, &["rev-parse", "reviewed"]),
             head.as_str()

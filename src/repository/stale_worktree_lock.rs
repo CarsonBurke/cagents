@@ -352,9 +352,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 true,
             ),
         });
+        // Whoever looked at this creation meanwhile noted that it still ran.
+        // Nobody else can have ended it while its lease is held here.
+        let recorded = store
+            .journaled_worktree_operation(id)
+            .ok()
+            .flatten()
+            .map_or(lock.operation.payload, |operation| operation.payload);
         // The worktree is free either way. Only creating another one with the
         // same branch and folder would still find them taken.
-        if let Err(error) = lock.journal.persist(store, &lock.operation.payload) {
+        if let Err(error) = lock.journal.persist(store, &recorded) {
             tracing::warn!(operation = %id, %error, "could not record an interrupted checkout as over");
         }
         Ok(None)
