@@ -2274,8 +2274,7 @@ impl<'a> Attempt<'a> {
                 }
                 // The courier sends it, as it does any run in the queue.
                 self.mode_given(started, kept);
-                self.continuations
-                    .asked(self.wait.lineage, refused_before);
+                self.continuations.asked(self.wait.lineage, refused_before);
                 let sent = with_registry(self.host, |registry| {
                     registry.carry_on_held_run(run, started.id, &prompt)
                 })?;
@@ -2289,22 +2288,31 @@ impl<'a> Attempt<'a> {
                 return Ok(After::Look);
             }
             self.mode_given(started, kept);
-            self.continuations
-                .asked(self.wait.lineage, refused_before);
+            self.continuations.asked(self.wait.lineage, refused_before);
+            let name = limit_wait_prompt_name(self.wait.lineage, self.wait.stopped_ms);
+            let wait = Duration::from_secs(10);
             let sent = super::submit_work(Some(self.host), started.id, &handle, || {
-                handle.try_courier_prompt(prompt, runtime::CourierEntry::Prompt)
+                let began = Instant::now();
+                handle
+                    .begin_courier_prompt(
+                        prompt,
+                        runtime::CourierEntry::Prompt,
+                        None,
+                        vec![name],
+                        wait,
+                    )?
+                    .within(wait.saturating_sub(began.elapsed()))
+                    .unwrap_or_else(|| {
+                        Err(runtime::Rejection::Unacknowledged(
+                            chat::failure::COMMAND_UNACKNOWLEDGED.into(),
+                        ))
+                    })
             });
-            match sent {
-                Ok(()) => {}
-                Err(runtime::Rejection::Refused(reason)) => {
-                    self.wait.phase = WaitPhase::Waiting;
-                    self.save()?;
-                    return Err(reason);
-                }
-                Err(unknown) => {
-                    tracing::warn!(chat = %started.id, error = %String::from(unknown), "a limited conversation may not have been asked to go on");
-                    return Ok(After::Unsure);
-                }
+            if let Some(after) = ask_outcome(started.id, sent, || {
+                self.wait.phase = WaitPhase::Waiting;
+                self.save().map(drop)
+            })? {
+                return Ok(after);
             }
             // An interrupt between the look above and the prompt reached the
             // process before there was a turn to interrupt.
@@ -2316,6 +2324,37 @@ impl<'a> Attempt<'a> {
             Ok(After::Asked)
         })
         .unwrap_or_else(|| Err("the daemon is closing".into()))
+    }
+}
+
+/// Deterministic courier dedupe name for a saved limit wait so a retained
+/// helper never accepts the same continuation prompt twice across daemon loss.
+fn limit_wait_prompt_name(lineage: Lineage, stopped_ms: u64) -> String {
+    format!("limit-wait:{lineage}:{stopped_ms}")
+}
+
+/// Interprets the outcome of submitting a limit-wait continuation prompt.
+/// Returns `Ok(None)` when the prompt was newly sent, `Ok(Some(after))` when
+/// the attempt settles directly (`ALREADY_TAKEN` -> `Asked`, unacknowledged ->
+/// `Unsure`), or `Err` after invoking `revert` on an ordinary refusal.
+fn ask_outcome(
+    chat: TerminalId,
+    sent: Result<(), runtime::Rejection>,
+    revert: impl FnOnce() -> Result<(), String>,
+) -> Result<Option<After>, String> {
+    match sent {
+        Ok(()) => Ok(None),
+        Err(runtime::Rejection::Refused(reason)) if reason == runtime::ALREADY_TAKEN => {
+            Ok(Some(After::Asked))
+        }
+        Err(runtime::Rejection::Refused(reason)) => {
+            revert()?;
+            Err(reason)
+        }
+        Err(unknown) => {
+            tracing::warn!(%chat, error = %String::from(unknown), "a limited conversation may not have been asked to go on");
+            Ok(Some(After::Unsure))
+        }
     }
 }
 
