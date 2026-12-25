@@ -9,6 +9,12 @@ fn held_prompt_write(writes: &[serde_json::Value], request: u64) -> Result<usize
         .position(|frame| {
             (frame["method"] == "session/prompt" && frame["id"] == request)
                 || frame["type"] == "user"
+                || (frame["type"] == "prompt"
+                    && frame["id"]
+                        .as_str()
+                        .and_then(|id| id.rsplit_once('-'))
+                        .and_then(|(_, seq)| seq.parse::<u64>().ok())
+                        == Some(request))
         })
         .ok_or_else(|| "Missing the write of a prompt held for recovery".into())
 }
@@ -2425,8 +2431,8 @@ impl Actor {
         }
     }
 
-    /// Starts a turn with messages from the ACP queue. Their transcript rows
-    /// belong to the prompt's write until its last byte is written.
+    /// Starts a turn with messages from an adapter-held queue. Their transcript
+    /// rows belong to the prompt's write until its last byte is written.
     pub(super) fn project_queued_turn(&mut self, step: Step) -> Result<(), String> {
         let Step {
             writes,
@@ -2447,7 +2453,7 @@ impl Actor {
             held_prompt: Some(HeldPrompt::Turn(request)),
         } = step
         else {
-            return Err("Unexpected provider effects in an ACP queued turn".into());
+            return Err("Unexpected provider effects in a queued turn".into());
         };
         let prompt = held_prompt_write(&writes, request)?;
         let pending_len = self.pending.len();

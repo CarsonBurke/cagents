@@ -11018,10 +11018,10 @@ fn omp_snapshot_error_renders_provider_reason_once_while_idle() {
     let text = visible_text(&app, card);
     assert_eq!(
         text.iter()
-            .map(|text| text.matches("API quota exhausted").count())
+            .map(|text| text.matches("Oh My Pi usage limit reached").count())
             .sum::<usize>(),
         1,
-        "the provider reason must appear once in the chat view: {text:#?}"
+        "the classified usage-limit summary must appear once in the chat view: {text:#?}"
     );
     let runtime = chat_runtime(&app, card);
     assert!(runtime.snapshot.ready);
@@ -11029,6 +11029,25 @@ fn omp_snapshot_error_renders_provider_reason_once_while_idle() {
     assert_eq!(
         runtime.snapshot.activity(),
         crate::agent::ActivityState::Idle
+    );
+
+    show_chat_snapshot_for_test(
+        &mut app,
+        card,
+        Snapshot {
+            ready: true,
+            busy: false,
+            error: Some("Upstream model rejected the request".into()),
+            ..Snapshot::default()
+        },
+    );
+    let text = visible_text(&app, card);
+    assert_eq!(
+        text.iter()
+            .map(|text| text.matches("Upstream model rejected the request").count())
+            .sum::<usize>(),
+        1,
+        "an unclassified provider reason must appear once in the chat view: {text:#?}"
     );
 }
 

@@ -446,7 +446,7 @@ fn a_message_for_a_turn_that_has_ended_starts_the_next_one() {
             })
             .unwrap();
         assert_eq!(sent.writes[0]["type"], "prompt", "{mode:?}");
-        assert!(adapter.follow_ups.is_empty(), "{mode:?}");
+        assert!(adapter.queued.is_empty(), "{mode:?}");
     }
 }
 
@@ -478,10 +478,20 @@ fn branching_restores_the_selected_prompt_after_the_confirmed_session_reset() {
         mode,
     };
     assert!(adapter.command(prompt(PromptMode::Send)).is_err());
-    assert_eq!(
-        adapter.command(prompt(PromptMode::Queue)).unwrap().writes[0]["type"],
-        "follow_up"
-    );
+    let queued = adapter.command(prompt(PromptMode::Queue)).unwrap();
+    assert!(queued.writes.is_empty());
+    assert!(queued.prompt_queued);
+    let queued_id = match &queued.events[0] {
+        Event::QueueChanged(messages) => {
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].text, "next");
+            messages[0].id.clone()
+        }
+        other => panic!("expected QueueChanged, got {other:?}"),
+    };
+    adapter
+        .command(Command::RemoveQueued { id: queued_id })
+        .unwrap();
     assert!(
         adapter
             .command(Command::Branch {
@@ -3131,35 +3141,27 @@ fn correlated_terminal_error_snapshot_contains_provider_reason_once() {
     ] {
         events.extend(adapter.receive(frame).unwrap().events);
     }
+    let error_events = events
+        .iter()
+        .filter(|event| matches!(event, Event::Error { .. }))
+        .count();
+    assert_eq!(
+        error_events, 1,
+        "the provider reason must be reported in Event::Error once: {events:?}"
+    );
     let mut snapshot = chat::Snapshot {
         ready: true,
         ..Default::default()
     };
     chat::runtime::project_events_for_test(&mut snapshot, events);
 
-    let occurrences = snapshot
-        .items
-        .iter()
-        .map(|item| {
-            serde_json::to_string(&item.content)
-                .unwrap()
-                .matches("API quota exhausted")
-                .count()
-        })
-        .sum::<usize>()
-        + snapshot
-            .error
-            .as_deref()
-            .unwrap_or_default()
-            .matches("API quota exhausted")
-            .count();
-    assert_eq!(
-        occurrences, 1,
-        "the provider reason must occur once across transcript items and snapshot.error: items={:?}, error={:?}",
-        snapshot.items, snapshot.error
-    );
     assert_eq!(snapshot.error.as_deref(), Some("API quota exhausted"));
-    assert!(snapshot.items.is_empty());
+    assert_eq!(snapshot.items.len(), 1, "items={:?}", snapshot.items);
+    assert_eq!(snapshot.items[0].id, "assistant:1:provider-error");
+    assert_eq!(
+        chat::failure::provider_error_text(crate::agent::Provider::Omp, &snapshot.items[0]),
+        Some("API quota exhausted")
+    );
     assert!(snapshot.ready);
     assert!(!snapshot.busy);
 }
@@ -7104,12 +7106,29 @@ fn state_queue_contents_preserve_duplicates_and_older_providers_use_local_queuei
             data["queuedMessages"] = json!({"followUp":contents});
         }
         let response = adapter.receive(json!({"type":"response", "command":"get_state", "id":request["id"], "success":true,"data":data})).unwrap();
-        assert!(response.events.iter().any(
-            |event| matches!(event, Event::Capabilities(caps) if caps.queue == contents.is_some())
-        ));
+        assert!(response.events.iter().any(|event| matches!(
+            event,
+            Event::Capabilities(caps)
+                if caps.queue
+                    && caps.queue_remove
+                    && caps.queue_start
+                    && caps.queue_holds
+                    && !caps.send_queued_now
+        )));
         assert!(response.events.iter().any(|event| matches!(event, Event::Capabilities(caps) if !caps.stop_subagent && !caps.interrupt_stops_background)));
         if contents.is_some() {
-            assert!(response.events.iter().any(|event| matches!(event, Event::QueueChanged(messages) if messages.len()==3 && messages[0].text==messages[1].text && messages[2].text.is_empty())));
+            assert!(response.events.iter().any(|event| matches!(
+                event,
+                Event::QueueChanged(messages)
+                    if messages.len() == 3
+                        && messages[0].text == messages[1].text
+                        && messages[2].text.is_empty()
+                        && messages.iter().enumerate().all(|(index, message)| {
+                            message.id == format!("omp-followup-{index}")
+                                && !message.editable
+                                && message.delivery == chat::QueueDelivery::WithAgent
+                        })
+            )));
         }
     }
 }
@@ -7853,9 +7872,8 @@ fn a_native_session_confirms_the_approval_mode_it_holds() {
     assert_eq!(arguments, ["--mode", "rpc-ui"]);
 }
 
-/// OMP reports a message steered into the run and one the reader queued for
-/// after it alike, as the reader's messages within the same run. The one the
-/// reader queued begins an exchange of its own; the steer does not.
+/// A steered message stays inside the running turn, while a queued message
+/// is buffered by the adapter and begins its own turn after `agent_end`.
 #[test]
 fn omp_places_a_queued_message_it_takes_into_the_run_as_beginning_an_exchange() {
     let mut adapter = Omp {
@@ -7892,17 +7910,38 @@ fn omp_places_a_queued_message_it_takes_into_the_run_as_beginning_an_exchange() 
                 .unwrap(),
         );
     }
-    for text in ["correct it", "then this"] {
-        for kind in ["message_start", "message_end"] {
-            feed(
-                adapter
-                    .receive(json!({"type":kind,"message":user(text)}))
-                    .unwrap(),
-            );
-        }
-        feed(adapter.receive(said("On it.")).unwrap());
+    for kind in ["message_start", "message_end"] {
+        feed(
+            adapter
+                .receive(json!({"type":kind,"message":user("correct it")}))
+                .unwrap(),
+        );
     }
-    // OMP reports each of them as it starts and as it ends.
+    feed(adapter.receive(said("On it.")).unwrap());
+    feed(
+        adapter
+            .receive(json!({"type":"message_end","message":{"role":"assistant","timestamp":3,"content":[],"stopReason":"stop"}}))
+            .unwrap(),
+    );
+    feed(
+        adapter
+            .receive(json!({"type":"agent_end","isTerminal":true}))
+            .unwrap(),
+    );
+    assert!(adapter.queued_turn_pending());
+    let next = adapter.prepare_queued_turn().unwrap();
+    assert_eq!(next.writes[0]["type"], "prompt");
+    assert_eq!(next.writes[0]["message"], "then this");
+    feed(next);
+    feed(adapter.receive(json!({"type":"agent_start"})).unwrap());
+    for kind in ["message_start", "message_end"] {
+        feed(
+            adapter
+                .receive(json!({"type":kind,"message":user("then this")}))
+                .unwrap(),
+        );
+    }
+    feed(adapter.receive(said("On it.")).unwrap());
     assert_eq!(
         placed,
         [
@@ -7916,8 +7955,9 @@ fn omp_places_a_queued_message_it_takes_into_the_run_as_beginning_an_exchange() 
     );
 }
 
-/// A follow-up that interrupts aborts a turn no run started, but not while a
-/// message the person queued could be what the abort reaches.
+/// A follow-up that interrupts aborts a turn no run started: adapter-buffered
+/// queued messages do not block stopping, while steers or external OMP
+/// follow-ups do because OMP could start them by itself.
 #[test]
 fn omp_stops_the_turn_for_a_follow_up_unless_the_person_queued_a_message() {
     let mut adapter = Omp {
@@ -7929,16 +7969,20 @@ fn omp_stops_the_turn_for_a_follow_up_unless_the_person_queued_a_message() {
     adapter.receive(json!({"type":"agent_start"})).unwrap();
     adapter
         .command(Command::Prompt {
-            text: "then this".into(),
+            text: "buffered here".into(),
             attachments: Vec::new(),
             mode: PromptMode::Queue,
         })
         .unwrap();
+    let stop = adapter.interrupt_interactive_turn().unwrap();
+    assert_eq!(stop.writes[0]["type"], "abort");
+    // An external follow-up reported by OMP blocks stopping.
+    observe_queue(&mut adapter, queues(&[], &["external follow-up"]));
     assert_eq!(
         adapter.interrupt_interactive_turn().unwrap_err(),
         crate::chat::protocol::PERSON_QUEUED
     );
-    adapter.follow_ups.clear();
+    observe_queue(&mut adapter, queues(&[], &[]));
     // One they steered with could be taken back by it.
     hand(&mut adapter, "and this", PromptMode::Steer);
     assert_eq!(
@@ -7950,53 +7994,45 @@ fn omp_stops_the_turn_for_a_follow_up_unless_the_person_queued_a_message() {
     assert_eq!(stop.writes[0]["type"], "abort");
 }
 
-/// OMP takes its follow-ups in the order they were queued: once it takes
-/// one, any queued before it is no longer coming, and a steer that says the
-/// same is a steer.
+/// Buffered queued prompts dispatch strictly FIFO one per turn, and
+/// `StartQueued` during a turn promotes a later entry to go first next.
 #[test]
-fn omp_forgets_a_follow_up_queued_before_one_it_took_in() {
-    let mut adapter = Omp {
-        ready: true,
-        session_id: Some("session".into()),
-        ..Default::default()
-    };
-    let mut turn = crate::chat::turn_work::TurnWork::default();
-    let mut placed = Vec::new();
-    let mut feed = |step: Step| placed.extend(turn.place_step(&mut { step }));
-    let user = |text: &str| json!({"role":"user","timestamp":1,"content":text});
-    let said = json!({"type":"message_update","message":{"role":"assistant","timestamp":2},
-        "assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"On it."}});
-    feed(
-        adapter
-            .receive(json!({"type":"message_start","message":user("begin")}))
-            .unwrap(),
-    );
-    feed(adapter.receive(json!({"type":"agent_start"})).unwrap());
-    feed(adapter.receive(said.clone()).unwrap());
-    for text in ["dropped", "taken"] {
-        feed(
-            adapter
-                .command(Command::Prompt {
-                    text: text.into(),
-                    attachments: Vec::new(),
-                    mode: PromptMode::Queue,
-                })
-                .unwrap(),
-        );
+fn omp_dispatches_buffered_queue_fifo_and_start_queued_promotes_an_entry() {
+    let mut adapter = working_adapter();
+    for text in ["first", "second"] {
+        let step = adapter
+            .command(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Queue,
+            })
+            .unwrap();
+        assert!(step.writes.is_empty());
+        assert!(step.prompt_queued);
     }
-    for text in ["taken", "dropped"] {
-        feed(
-            adapter
-                .receive(json!({"type":"message_start","message":user(text)}))
-                .unwrap(),
-        );
-        feed(adapter.receive(said.clone()).unwrap());
-    }
-    assert_eq!(
-        placed,
-        [("begin", false), ("taken", false), ("dropped", true)]
-            .map(|(text, steered)| (text.to_owned(), steered))
-    );
+    let second_id = adapter.queued[1].input.preview.id.clone();
+    let promoted = adapter
+        .command(Command::StartQueued { id: second_id })
+        .unwrap();
+    assert!(promoted.writes.is_empty());
+    assert!(promoted.events.iter().any(|event| matches!(
+        event,
+        Event::QueueChanged(messages)
+            if messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>() == ["second", "first"]
+    )));
+    adapter
+        .receive(json!({"type":"message_end","message":{"role":"assistant","timestamp":2,"content":[],"stopReason":"stop"}}))
+        .unwrap();
+    adapter
+        .receive(json!({"type":"agent_end","isTerminal":true}))
+        .unwrap();
+    assert!(adapter.queued_turn_pending());
+    let next = adapter.prepare_queued_turn().unwrap();
+    assert_eq!(next.writes.len(), 1);
+    assert_eq!(next.writes[0]["type"], "prompt");
+    assert_eq!(next.writes[0]["message"], "second");
+    assert_eq!(adapter.queued.len(), 1);
+    assert_eq!(adapter.queued[0].input.preview.text, "first");
 }
 
 const SAVED_SESSION: &str = "00000000-0000-4000-8000-000000000001";
@@ -8820,8 +8856,8 @@ fn what_the_person_steered_is_unread_until_omp_takes_it_in() {
     assert_eq!(unread(&adapter), [] as [&str; 0]);
 }
 
-/// 18.2.9 only counts what waits, and reports a template in the words it
-/// makes of it. The count may be of a steer behind one it has read.
+/// 18.2.9 only counts what waits; adapter-buffered queued prompts are not
+/// reported as unread steers, while a steer stays unread until the count drops.
 #[test]
 fn a_steer_counted_with_a_queued_template_stays_unread() {
     let mut adapter = working_adapter();
@@ -8832,9 +8868,13 @@ fn a_steer_counted_with_a_queued_template_stays_unread() {
         let texts = unread.into_iter().map(|message| message.text);
         texts.collect::<Vec<_>>()
     };
-    let (template, _) = hand(&mut adapter, "/review", PromptMode::Queue);
-    adapter.receive(answer(&template, None)).unwrap();
-    adapter.receive(reads("Review the changes", false)).unwrap();
+    adapter
+        .command(Command::Prompt {
+            text: "/review".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
     let (steer, _) = hand(&mut adapter, "Don't push", PromptMode::Steer);
     adapter.receive(answer(&steer, None)).unwrap();
     observe_queue(&mut adapter, json!({"queuedMessageCount":1}));
@@ -8843,40 +8883,38 @@ fn a_steer_counted_with_a_queued_template_stays_unread() {
     assert_eq!(unread(&adapter), [] as [&str; 0]);
 }
 
-/// Once the state can't tell what a Stop did to a message, OMP may read it
+/// Once the state can't tell what a Stop did to a steer, OMP may read it
 /// yet, until nothing waits any more or the conversation is another.
 #[test]
 fn a_message_a_stop_left_unclear_may_still_be_read() {
-    for mode in [PromptMode::Steer, PromptMode::Queue] {
-        for (session, ending) in [
-            (
-                "session",
-                json!({"isStreaming":false,"queuedMessageCount":0}),
-            ),
-            ("another", json!({})),
-        ] {
-            let mut adapter = working_adapter();
-            let (message, _) = hand(&mut adapter, "Don't push", mode);
-            let stop = adapter.interrupt_by_reader().unwrap();
-            adapter.receive(answer(&message, None)).unwrap();
-            let both = adapter.receive(abort_reply(&stop.writes[0])).unwrap();
-            let moving = json!({"isStreaming":true,"queuedMessageCount":0});
-            let known = state(&mut adapter, &both, &moving);
-            assert_eq!(settled(&known, &message), unconfirmed(), "{mode:?}");
-            assert_eq!(adapter.unread_prompts(), chat::UnreadPrompts::Lost);
-            // It isn't whole while OMP works.
-            observe_queue(&mut adapter, moving);
-            assert_eq!(adapter.unread_prompts(), chat::UnreadPrompts::Lost);
+    for (session, ending) in [
+        (
+            "session",
+            json!({"isStreaming":false,"queuedMessageCount":0}),
+        ),
+        ("another", json!({})),
+    ] {
+        let mut adapter = working_adapter();
+        let (message, _) = hand(&mut adapter, "Don't push", PromptMode::Steer);
+        let stop = adapter.interrupt_by_reader().unwrap();
+        adapter.receive(answer(&message, None)).unwrap();
+        let both = adapter.receive(abort_reply(&stop.writes[0])).unwrap();
+        let moving = json!({"isStreaming":true,"queuedMessageCount":0});
+        let known = state(&mut adapter, &both, &moving);
+        assert_eq!(settled(&known, &message), unconfirmed());
+        assert_eq!(adapter.unread_prompts(), chat::UnreadPrompts::Lost);
+        // It isn't whole while OMP works.
+        observe_queue(&mut adapter, moving);
+        assert_eq!(adapter.unread_prompts(), chat::UnreadPrompts::Lost);
 
-            let request = adapter.request("get_state");
-            let mut reply = state_reply(&request, session);
-            for (key, value) in ending.as_object().unwrap() {
-                reply["data"][key] = value.clone();
-            }
-            adapter.receive(reply).unwrap();
-            let none = chat::UnreadPrompts::Known(Vec::new());
-            assert_eq!(adapter.unread_prompts(), none, "{mode:?} {session}");
+        let request = adapter.request("get_state");
+        let mut reply = state_reply(&request, session);
+        for (key, value) in ending.as_object().unwrap() {
+            reply["data"][key] = value.clone();
         }
+        adapter.receive(reply).unwrap();
+        let none = chat::UnreadPrompts::Known(Vec::new());
+        assert_eq!(adapter.unread_prompts(), none, "{session}");
     }
 }
 
@@ -8958,50 +8996,58 @@ const NOT_READ: &str =
     "Oh My Pi was stopped before it read this message. Send it again if you still want it read.";
 
 #[test]
-fn a_steer_or_queued_message_waits_for_oh_my_pi_to_take_it() {
-    for mode in [PromptMode::Steer, PromptMode::Queue] {
-        let mut adapter = working_adapter();
-        let (request, sent) = hand(&mut adapter, "And the docs", mode);
-        assert!(
-            matches!(&sent.prompt_acknowledgement, Some(PromptAcknowledgement::Pending(id))
-                if request["id"] == id.as_str()),
-            "{mode:?}"
-        );
-        let taken = adapter.receive(answer(&request, None)).unwrap();
-        assert_eq!(settled(&taken, &request), Some(Ok(())), "{mode:?}");
-        assert_eq!(taken.writes[0]["type"], "get_state", "{mode:?}");
-    }
+fn a_steer_waits_for_oh_my_pi_while_a_queued_message_buffers_locally() {
+    let mut adapter = working_adapter();
+    let (request, sent) = hand(&mut adapter, "And the docs", PromptMode::Steer);
+    assert!(matches!(
+        &sent.prompt_acknowledgement,
+        Some(PromptAcknowledgement::Pending(id)) if request["id"] == id.as_str()
+    ));
+    let taken = adapter.receive(answer(&request, None)).unwrap();
+    assert_eq!(settled(&taken, &request), Some(Ok(())));
+    assert_eq!(taken.writes[0]["type"], "get_state");
+
+    let queued = adapter
+        .command(Command::Prompt {
+            text: "And the tests".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
+    assert!(queued.writes.is_empty());
+    assert!(queued.prompt_acknowledgement.is_none());
+    assert!(queued.prompt_queued);
+    assert!(queued.events.iter().any(|event| matches!(
+        event,
+        Event::QueueChanged(messages)
+            if messages.len() == 1
+                && messages[0].id.starts_with("omp-queued:")
+                && messages[0].text == "And the tests"
+                && messages[0].editable
+    )));
 }
 
 #[test]
-fn a_refused_steer_or_queued_message_goes_back_and_leaves_the_others_waiting() {
+fn a_refused_steer_goes_back_and_leaves_the_others_waiting() {
     let reason = "Extension command \"/x\" cannot be queued.";
-    for mode in [PromptMode::Steer, PromptMode::Queue] {
-        let mut adapter = working_adapter();
-        // The same words twice: only the refused one stops waiting.
-        let (kept, _) = hand(&mut adapter, "/x", mode);
-        let (refused, _) = hand(&mut adapter, "/x", mode);
-        let step = adapter.receive(answer(&refused, Some(reason))).unwrap();
-        assert_eq!(
-            settled(&step, &refused),
-            Some(Err(format!(
-                "{} {reason}",
-                crate::chat::failure::OMP_PROMPT_REFUSED
-            ))),
-            "{mode:?}"
-        );
-        assert!(adapter.activity.turn_started(), "{mode:?}");
-        let waiting = if mode == PromptMode::Queue {
-            &adapter.follow_ups
-        } else {
-            &adapter.steers
-        };
-        assert_eq!(waiting.len(), 1, "{mode:?}");
-        assert_eq!(kept["id"], waiting[0].request.as_str(), "{mode:?}");
-        adapter.receive(answer(&kept, Some(reason))).unwrap();
-        // Nothing the person queued is left for a stop to reach.
-        assert!(adapter.interrupt_interactive_turn().is_ok(), "{mode:?}");
-    }
+    let mut adapter = working_adapter();
+    // The same words twice: only the refused one stops waiting.
+    let (kept, _) = hand(&mut adapter, "/x", PromptMode::Steer);
+    let (refused, _) = hand(&mut adapter, "/x", PromptMode::Steer);
+    let step = adapter.receive(answer(&refused, Some(reason))).unwrap();
+    assert_eq!(
+        settled(&step, &refused),
+        Some(Err(format!(
+            "{} {reason}",
+            crate::chat::failure::OMP_PROMPT_REFUSED
+        )))
+    );
+    assert!(adapter.activity.turn_started());
+    assert_eq!(adapter.steers.len(), 1);
+    assert_eq!(kept["id"], adapter.steers[0].request.as_str());
+    adapter.receive(answer(&kept, Some(reason))).unwrap();
+    // Nothing the person steered is left for a stop to reach.
+    assert!(adapter.interrupt_interactive_turn().is_ok());
 }
 
 #[test]
@@ -9009,7 +9055,6 @@ fn a_message_is_still_answered_for_after_the_conversation_changes() {
     for (mode, refusal) in [
         (PromptMode::Steer, None),
         (PromptMode::Steer, Some("Not now.")),
-        (PromptMode::Queue, Some("Not now.")),
         (PromptMode::Send, None),
         (PromptMode::Send, Some("Not now.")),
     ] {
@@ -9020,7 +9065,7 @@ fn a_message_is_still_answered_for_after_the_conversation_changes() {
         let (request, _) = hand(&mut adapter, "And the docs", mode);
         let state = adapter.request("get_state");
         adapter.receive(state_reply(&state, "another")).unwrap();
-        assert!(adapter.steers.is_empty() && adapter.follow_ups.is_empty());
+        assert!(adapter.steers.is_empty() && adapter.queued.is_empty());
 
         let step = adapter.receive(answer(&request, refusal)).unwrap();
         let result = settled(&step, &request).expect("the message has its answer");
@@ -9070,7 +9115,7 @@ fn readers(stored: &chat::Snapshot) -> Option<&str> {
 /// it: a refusal, other words or another conversation leave it there.
 #[test]
 fn an_offered_draft_goes_once_the_reader_has_sent_it() {
-    for mode in [PromptMode::Send, PromptMode::Queue, PromptMode::Steer] {
+    for mode in [PromptMode::Send, PromptMode::Steer] {
         let mut stored = chat::Snapshot::default();
         let mut adapter = working_adapter();
         if mode == PromptMode::Send {
@@ -9090,6 +9135,20 @@ fn an_offered_draft_goes_once_the_reader_has_sent_it() {
             assert_eq!(&offered(&mut stored, answered), left, "{mode:?} {said}");
         }
     }
+    // Buffering a queued prompt clears the matching draft offer immediately.
+    let mut stored = chat::Snapshot::default();
+    let mut adapter = working_adapter();
+    let text = "Fix the flaky test";
+    let step = suggest(&mut adapter, text);
+    assert_eq!(offered(&mut stored, step).as_deref(), Some(text));
+    let queued = adapter
+        .command(Command::Prompt {
+            text: "Fix the flaky test, and say why".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
+    assert_eq!(offered(&mut stored, queued), None);
 }
 
 #[test]
@@ -9183,8 +9242,13 @@ fn returned_messages_and_a_suggestion_are_both_offered() {
     offered(&mut stored, step);
     assert_eq!(readers(&stored), None);
     let mut change = |adapter: &mut Omp, said: &str, id: &str| {
-        let (sent, _) = hand(adapter, said, PromptMode::Queue);
-        adapter.receive(answer(&sent, None)).unwrap();
+        adapter
+            .command(Command::Prompt {
+                text: said.into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Queue,
+            })
+            .unwrap();
         let mut data = queues(&[], &[]);
         data["sessionId"] = id.into();
         let step = change_conversation(adapter, &data);
@@ -9209,8 +9273,13 @@ fn returned_messages_and_a_suggestion_are_both_offered() {
     // Sent on its own, each goes on its own.
     adapter.ready = true;
     adapter.receive(json!({"type":"agent_start"})).unwrap();
-    let (sent, _) = hand(&mut adapter, "Then the tests", PromptMode::Queue);
-    let step = adapter.receive(answer(&sent, None)).unwrap();
+    let step = adapter
+        .command(Command::Prompt {
+            text: "Then the tests".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
     assert_eq!(
         offered(&mut stored, step).as_deref(),
         Some("Check the docs\nGo on with the lexer")
@@ -9226,8 +9295,13 @@ fn a_returned_message_is_the_readers_only_if_no_one_else_worded_it() {
     let frame = "[cagents message from Builder]\nPush it.";
     assert!(!chat::asked::unnamed(frame));
     for said in [frame, "Check the docs"] {
-        let (sent, _) = hand(&mut adapter, said, PromptMode::Queue);
-        adapter.receive(answer(&sent, None)).unwrap();
+        adapter
+            .command(Command::Prompt {
+                text: said.into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Queue,
+            })
+            .unwrap();
     }
     let step = change_conversation(&mut adapter, &queues(&[], &[]));
     assert_eq!(
@@ -9246,13 +9320,15 @@ fn a_new_conversation_gives_back_the_messages_it_dropped() {
     // Newer releases list each queue; 18.2.9 only counts them.
     for cleared in [queues(&[], &[]), json!({"queuedMessageCount":0})] {
         let mut adapter = working_adapter();
-        for (text, mode) in [
-            ("Then the tests", PromptMode::Queue),
-            ("Check the docs", PromptMode::Steer),
-        ] {
-            let (sent, _) = hand(&mut adapter, text, mode);
-            adapter.receive(answer(&sent, None)).unwrap();
-        }
+        adapter
+            .command(Command::Prompt {
+                text: "Then the tests".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Queue,
+            })
+            .unwrap();
+        let (sent, _) = hand(&mut adapter, "Check the docs", PromptMode::Steer);
+        adapter.receive(answer(&sent, None)).unwrap();
         let changed = change_conversation(&mut adapter, &cleared);
         let notice = "Oh My Pi changed conversations before it read your messages. Send them again if you still want them read.";
         assert_eq!(shown(&changed), [(Role::System, notice.to_owned())]);
@@ -9261,6 +9337,12 @@ fn a_new_conversation_gives_back_the_messages_it_dropped() {
         // Kept in the chat too, as the message box may hold a draft.
         assert!(changed.events.iter().any(|event| matches!(event,
             Event::Item(Item { content: ItemContent::Delivery { body, .. }, .. }) if body == words)));
+        assert!(
+            changed
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::QueueChanged(messages) if messages.is_empty()))
+        );
         let at = |wanted: fn(&Event) -> bool| changed.events.iter().position(wanted).unwrap();
         let reset = at(|event| matches!(event, Event::Reset { .. }));
         assert!(reset < at(|event| matches!(event, Event::Item(_))));
@@ -9271,7 +9353,7 @@ fn a_new_conversation_gives_back_the_messages_it_dropped() {
                 .iter()
                 .all(|write| !matches!(text(write, "type"), "prompt" | "steer" | "follow_up"))
         );
-        assert!(adapter.steers.is_empty() && adapter.follow_ups.is_empty());
+        assert!(adapter.steers.is_empty() && adapter.queued.is_empty() && !adapter.queue_held);
 
         let again = change_conversation(&mut adapter, &json!({"sessionId":"third"}));
         assert!(shown(&again).is_empty() && returned_draft(&again).is_none());
@@ -9280,87 +9362,46 @@ fn a_new_conversation_gives_back_the_messages_it_dropped() {
 
 #[test]
 fn a_new_conversation_calls_no_message_unread_that_may_have_been_read() {
-    type Before = fn(&mut Omp, bool);
+    type Before = fn(&mut Omp);
     let cases: [(&str, Before, Option<&str>); 4] = [
         (
             "read as sent",
-            |adapter, steering| {
-                adapter.receive(reads("Check the docs", steering)).unwrap();
+            |adapter| {
+                adapter.receive(reads("Check the docs", true)).unwrap();
             },
             None,
         ),
         (
             "read in other words",
-            |adapter, steering| {
-                adapter.receive(reads("Docs, expanded", steering)).unwrap();
+            |adapter| {
+                adapter.receive(reads("Docs, expanded", true)).unwrap();
             },
             Some(LEFT_UNSURE),
         ),
         (
             "still listed after another message was read",
-            |adapter, steering| {
-                adapter.receive(reads("Someone's own", steering)).unwrap();
-                let listed = &["Check the docs"][..];
-                observe_queue(
-                    adapter,
-                    if steering {
-                        queues(listed, &[])
-                    } else {
-                        queues(&[], listed)
-                    },
-                );
+            |adapter| {
+                adapter.receive(reads("Someone's own", true)).unwrap();
+                observe_queue(adapter, queues(&["Check the docs"], &[]));
             },
             Some(LEFT_UNREAD),
         ),
-        ("waiting", |_, _| {}, Some(LEFT_UNREAD)),
+        ("waiting", |_| {}, Some(LEFT_UNREAD)),
     ];
     for (case, before, notice) in cases {
-        for mode in [PromptMode::Steer, PromptMode::Queue] {
-            let mut adapter = working_adapter();
-            let (sent, _) = hand(&mut adapter, "Check the docs", mode);
-            adapter.receive(answer(&sent, None)).unwrap();
-            before(&mut adapter, mode == PromptMode::Steer);
-            let changed = change_conversation(&mut adapter, &queues(&[], &[]));
-            let expected = notice.map(|notice| (Role::System, notice.to_owned()));
-            assert_eq!(shown(&changed), Vec::from_iter(expected), "{case} {mode:?}");
-            assert_eq!(
-                returned_draft(&changed),
-                notice.map(|_| "Check the docs"),
-                "{case} {mode:?}"
-            );
-        }
-    }
-}
-
-/// Releases that only count their queue don't say which message left it. One
-/// steer fewer than there were may have been read in other words, so the box
-/// isn't given it as one still to send.
-#[test]
-fn a_steer_counted_out_before_a_new_conversation_is_only_offered() {
-    let mut stored = chat::Snapshot::default();
-    let mut adapter = working_adapter();
-    for (text, mode) in [
-        ("Check the docs", PromptMode::Steer),
-        ("Then the tests", PromptMode::Queue),
-    ] {
-        let (sent, _) = hand(&mut adapter, text, mode);
+        let mut adapter = working_adapter();
+        let (sent, _) = hand(&mut adapter, "Check the docs", PromptMode::Steer);
         adapter.receive(answer(&sent, None)).unwrap();
+        before(&mut adapter);
+        let changed = change_conversation(&mut adapter, &queues(&[], &[]));
+        let expected = notice.map(|notice| (Role::System, notice.to_owned()));
+        assert_eq!(shown(&changed), Vec::from_iter(expected), "{case}");
+        assert_eq!(
+            returned_draft(&changed),
+            notice.map(|_| "Check the docs"),
+            "{case}"
+        );
     }
-    observe_queue(&mut adapter, json!({"queuedMessageCount":1}));
-    assert!(adapter.steers[0].counted_out && !adapter.steers[0].doubted);
-    let changed = change_conversation(&mut adapter, &json!({"queuedMessageCount":0}));
-    assert_eq!(
-        shown(&changed),
-        [
-            (Role::System, LEFT_UNREAD.to_owned()),
-            (Role::System, LEFT_UNSURE.to_owned()),
-        ]
-    );
-    assert_eq!(
-        offered(&mut stored, changed).as_deref(),
-        Some("Then the tests\nCheck the docs")
-    );
-    assert_eq!(readers(&stored), Some("Then the tests"));
 }
 
 /// A live steer reaches the model before the conversation shows it.
@@ -9389,14 +9430,13 @@ fn a_message_a_new_conversation_dropped_says_its_files_are_missing() {
     let notes = directory.path().join("notes.txt");
     std::fs::write(&notes, b"notes").unwrap();
     let mut adapter = working_adapter();
-    let sent = adapter
+    adapter
         .command(Command::Prompt {
             text: "Read these".into(),
             attachments: vec![chat::Attachment::file(notes)],
             mode: PromptMode::Queue,
         })
         .unwrap();
-    adapter.receive(answer(&sent.writes[0], None)).unwrap();
     let changed = change_conversation(&mut adapter, &queues(&[], &[]));
     assert_eq!(returned_draft(&changed), Some("Read these"));
     assert!(changed.events.iter().any(|event| matches!(event,
@@ -9404,24 +9444,16 @@ fn a_message_a_new_conversation_dropped_says_its_files_are_missing() {
             if body == "Read these\n\nThe attachments didn't come back. Attach them again.")));
 }
 
-/// A fork keeps its queue, so Oh My Pi reads the message there.
+/// A fork keeps its steering queue, so Oh My Pi reads the steer there.
 #[test]
 fn a_message_that_moves_to_the_next_conversation_is_not_given_back() {
-    for mode in [PromptMode::Steer, PromptMode::Queue] {
-        let mut adapter = working_adapter();
-        let (sent, _) = hand(&mut adapter, "Check the docs", mode);
-        adapter.receive(answer(&sent, None)).unwrap();
-        let listed = &["Check the docs"][..];
-        let carried = if mode == PromptMode::Steer {
-            queues(listed, &[])
-        } else {
-            queues(&[], listed)
-        };
-        let changed = change_conversation(&mut adapter, &carried);
-        assert!(shown(&changed).is_empty(), "{mode:?}");
-        assert_eq!(returned_draft(&changed), None, "{mode:?}");
-        assert_eq!(adapter.steers.len() + adapter.follow_ups.len(), 1);
-    }
+    let mut adapter = working_adapter();
+    let (sent, _) = hand(&mut adapter, "Check the docs", PromptMode::Steer);
+    adapter.receive(answer(&sent, None)).unwrap();
+    let changed = change_conversation(&mut adapter, &queues(&["Check the docs"], &[]));
+    assert!(shown(&changed).is_empty());
+    assert_eq!(returned_draft(&changed), None);
+    assert_eq!(adapter.steers.len(), 1);
 }
 
 /// Oh My Pi 18.2.9 starts again by itself on a steer it hadn't read. Nothing
@@ -9500,34 +9532,35 @@ fn a_stop_gives_back_what_oh_my_pi_had_not_read_where_it_can() {
     assert_eq!(plain.writes[0]["type"], "abort");
 
     let (steer, _) = hand(&mut adapter, "Check the docs", PromptMode::Steer);
-    let (queued, _) = hand(&mut adapter, "Then the tests", PromptMode::Queue);
-    for request in [&steer, &queued] {
-        adapter.receive(answer(request, None)).unwrap();
-    }
+    adapter.receive(answer(&steer, None)).unwrap();
+    adapter
+        .command(Command::Prompt {
+            text: "Then the tests".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
     let stop = adapter.interrupt_by_reader().unwrap();
     assert_eq!(stop.writes.len(), 1);
     assert_eq!(stop.writes[0]["type"], "abort_and_restore_queue");
     adapter.receive(json!({"type":"agent_end"})).unwrap();
     let mut reply = answer(&stop.writes[0], None);
-    reply["data"] = json!({"steering":[{"text":"Check the docs"}],
-        "followUp":[{"text":"Then the tests"}]});
+    reply["data"] = json!({"steering":[{"text":"Check the docs"}],"followUp":[]});
     let stopped = adapter.receive(reply).unwrap();
     assert!(stopped.events.contains(&Event::ReaderStopAccepted));
     assert_eq!(
         shown(&stopped),
         [
             (Role::User, "Check the docs".to_owned()),
-            (Role::User, "Then the tests".to_owned()),
-            (
-                Role::System,
-                "Oh My Pi was stopped before it read these messages. Send them again if you still want them read."
-                    .to_owned()
-            ),
+            (Role::System, NOT_READ.to_owned()),
         ]
     );
-    // It is the person's to send again.
+    // The steer is returned for the person to resend; the buffered queue stays held.
     assert!(stopped.writes.is_empty());
-    assert!(adapter.steers.is_empty() && adapter.follow_ups.is_empty());
+    assert!(adapter.steers.is_empty());
+    assert_eq!(adapter.queued.len(), 1);
+    assert!(adapter.queue_held);
+    assert!(!adapter.queued_turn_pending());
 }
 
 /// What a release that gives its queue back says of it.
@@ -9705,114 +9738,26 @@ fn a_steer_the_state_cannot_settle_is_not_confirmed() {
     }
 }
 
-/// Oh My Pi drops a queued message it was taking in when stopped, too.
-#[test]
-fn a_queued_message_the_stop_overtook_is_not_lost() {
-    // Where it can, the Stop takes it back.
-    let mut adapter = working_adapter();
-    observe_queue(&mut adapter, queues(&[], &[]));
-    let (queued, _) = hand(&mut adapter, "Then the tests", PromptMode::Queue);
-    let stop = adapter.interrupt_by_reader().unwrap();
-    let returned = adapter
-        .receive(restored(&stop.writes[0], &[], &["Then the tests"]))
-        .unwrap();
-    assert_eq!(settled(&returned, &queued), stopped_before_it());
-    assert!(shown(&returned).is_empty());
-    let late = adapter.receive(answer(&queued, None)).unwrap();
-    assert!(settled(&late, &queued).is_none());
-    assert!(adapter.interrupt_interactive_turn().is_ok());
-
-    // Where it can't, the state tells.
-    for (listed, result) in [
-        (&[][..], stopped_before_it()),
-        (&["Then the tests"][..], Some(Ok(()))),
-    ] {
-        let mut adapter = working_adapter();
-        let (queued, _) = hand(&mut adapter, "Then the tests", PromptMode::Queue);
-        let stop = adapter.interrupt_by_reader().unwrap();
-        assert_eq!(stop.writes[0]["type"], "abort");
-        adapter.receive(abort_reply(&stop.writes[0])).unwrap();
-        let both = adapter.receive(answer(&queued, None)).unwrap();
-        assert!(settled(&both, &queued).is_none());
-        let known = state(&mut adapter, &both, &queues(&[], listed));
-        assert_eq!(settled(&known, &queued), result);
-        assert_eq!(adapter.follow_ups.len(), listed.len());
-        // Oh My Pi holds it until the next message.
-        assert!(shown(&known).is_empty());
-    }
-}
-
-/// Read in other words, it can't be told from one Oh My Pi dropped.
-#[test]
-fn a_queued_message_the_stop_overtook_and_read_in_other_words_is_not_confirmed() {
-    for restores in [false, true] {
-        for (attribution, result) in [("user", unconfirmed()), ("agent", stopped_before_it())] {
-            let mut adapter = working_adapter();
-            if restores {
-                observe_queue(&mut adapter, queues(&[], &[]));
-            }
-            let (queued, _) = hand(&mut adapter, "Then the tests", PromptMode::Queue);
-            let stop = adapter.interrupt_by_reader().unwrap();
-            adapter
-                .receive(if restores {
-                    restored(&stop.writes[0], &[], &[])
-                } else {
-                    abort_reply(&stop.writes[0])
-                })
-                .unwrap();
-            adapter.receive(answer(&queued, None)).unwrap();
-            let mut read = reads("Tests, expanded", false);
-            read["message"]["attribution"] = attribution.into();
-            let read = adapter.receive(read).unwrap();
-            assert!(settled(&read, &queued).is_none());
-            let known = state(&mut adapter, &read, &queues(&[], &[]));
-            assert_eq!(settled(&known, &queued), result, "{restores} {attribution}");
-            assert!(adapter.follow_ups.is_empty());
-        }
-    }
-}
-
-/// The first of two quick Stops returns a message the second one also
+/// The first of two quick Stops returns a steer the second one also
 /// overtook. It is given back once.
 #[test]
 fn a_message_two_stops_overtook_comes_back_once() {
-    for mode in [PromptMode::Steer, PromptMode::Queue] {
-        let mut adapter = working_adapter();
-        observe_queue(&mut adapter, queues(&[], &[]));
-        let (sent, _) = hand(&mut adapter, "Check the docs", mode);
-        let first = adapter.interrupt_by_reader().unwrap();
-        let second = adapter.interrupt_by_reader().unwrap();
-        let listed = &["Check the docs"][..];
-        let (steering, follow_ups) = if mode == PromptMode::Steer {
-            (listed, &[][..])
-        } else {
-            (&[][..], listed)
-        };
-        let returned = adapter
-            .receive(restored(&first.writes[0], steering, follow_ups))
-            .unwrap();
-        assert_eq!(settled(&returned, &sent), stopped_before_it(), "{mode:?}");
-        assert!(shown(&returned).is_empty(), "{mode:?}");
-        for frame in [restored(&second.writes[0], &[], &[]), answer(&sent, None)] {
-            let step = adapter.receive(frame).unwrap();
-            assert!(settled(&step, &sent).is_none(), "{mode:?}");
-            assert!(shown(&step).is_empty(), "{mode:?}");
-        }
-        assert!(adapter.steers.is_empty() && adapter.follow_ups.is_empty());
-    }
-}
-
-/// One read under other words leaves the queue with the state that no longer
-/// lists it, so it doesn't keep other agents from stopping the turn.
-#[test]
-fn a_queued_message_read_in_other_words_stops_waiting() {
     let mut adapter = working_adapter();
-    let (queued, _) = hand(&mut adapter, "/review", PromptMode::Queue);
-    adapter.receive(answer(&queued, None)).unwrap();
-    observe_queue(&mut adapter, queues(&[], &["Review it all"]));
-    assert!(adapter.interrupt_interactive_turn().is_err());
     observe_queue(&mut adapter, queues(&[], &[]));
-    assert!(adapter.interrupt_interactive_turn().is_ok());
+    let (sent, _) = hand(&mut adapter, "Check the docs", PromptMode::Steer);
+    let first = adapter.interrupt_by_reader().unwrap();
+    let second = adapter.interrupt_by_reader().unwrap();
+    let returned = adapter
+        .receive(restored(&first.writes[0], &["Check the docs"], &[]))
+        .unwrap();
+    assert_eq!(settled(&returned, &sent), stopped_before_it());
+    assert!(shown(&returned).is_empty());
+    for frame in [restored(&second.writes[0], &[], &[]), answer(&sent, None)] {
+        let step = adapter.receive(frame).unwrap();
+        assert!(settled(&step, &sent).is_none());
+        assert!(shown(&step).is_empty());
+    }
+    assert!(adapter.steers.is_empty());
 }
 
 /// Oh My Pi returns a message in the words it made of it, in order.
@@ -9927,19 +9872,669 @@ fn an_ordinary_message_in_the_same_words_leaves_the_steer_waiting() {
     assert!(adapter.steers.is_empty());
 }
 
-/// 18.2.9 counts queued messages with the steers.
-#[test]
-fn a_stop_counts_out_queued_messages_before_it_speaks_of_a_steer() {
-    let mut adapter = working_adapter();
-    // A hook of the person's own dealt with the steer.
-    let (steer, _) = hand(&mut adapter, "Check the docs", PromptMode::Steer);
-    let (queued, _) = hand(&mut adapter, "Then the tests", PromptMode::Queue);
-    for request in [&steer, &queued] {
-        adapter.receive(answer(request, None)).unwrap();
+fn queue_prompt(adapter: &mut Omp, text: &str) -> Step {
+    adapter
+        .command(Command::Prompt {
+            text: text.into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Queue,
+        })
+        .unwrap()
+}
+
+fn end_failed_turn(adapter: &mut Omp, timestamp: u64, reason: &str) -> Step {
+    let message = json!({
+        "role": "assistant",
+        "timestamp": timestamp,
+        "content": [],
+        "stopReason": "error",
+        "errorMessage": reason
+    });
+    adapter
+        .receive(json!({"type": "message_end", "message": message}))
+        .unwrap();
+    adapter
+        .receive(json!({"type": "agent_end", "isTerminal": true, "messages": [message]}))
+        .unwrap()
+}
+
+fn held_turn_request(step: &Step) -> u64 {
+    match step.held_prompt {
+        Some(HeldPrompt::Turn(request)) => request,
+        other => panic!("expected HeldPrompt::Turn, got {other:?}"),
     }
-    observe_queue(&mut adapter, json!({"queuedMessageCount":1}));
+}
+
+#[test]
+fn omp_auth_failure_holds_buffered_queue_emits_provider_error_and_supports_queue_controls() {
+    for reason in [
+        "authentication_error: invalid credentials",
+        "Refresh token has expired",
+    ] {
+        let mut adapter = working_adapter();
+        let q1 = queue_prompt(&mut adapter, "First follow-up");
+        let q2 = queue_prompt(&mut adapter, "Second follow-up");
+        assert!(q1.writes.is_empty() && q1.prompt_queued);
+        assert!(q2.writes.is_empty() && q2.prompt_queued);
+
+        // External followUp coexists with adapter-buffered prompts, and an
+        // empty followUp state snapshot never wipes buffered prompts.
+        let req = adapter.request("get_state");
+        let mut reply = state_reply(&req, "session");
+        reply["data"]["isStreaming"] = true.into();
+        reply["data"]["queuedMessages"] = json!({"followUp": ["External item"]});
+        let with_external = adapter.receive(reply).unwrap();
+        assert!(with_external.events.iter().any(|event| matches!(
+            event,
+            Event::QueueChanged(messages)
+                if messages.len() == 3
+                    && messages[0].id == "omp-followup-0"
+                    && !messages[0].editable
+                    && messages[0].delivery == chat::QueueDelivery::WithAgent
+                    && messages[1].id.starts_with("omp-queued:")
+                    && messages[1].text == "First follow-up"
+                    && messages[1].editable
+                    && messages[1].delivery == chat::QueueDelivery::NextTurn
+                    && messages[2].id.starts_with("omp-queued:")
+                    && messages[2].text == "Second follow-up"
+                    && messages[2].editable
+                    && messages[2].delivery == chat::QueueDelivery::NextTurn
+        )));
+        assert!(
+            adapter
+                .command(Command::RemoveQueued {
+                    id: "omp-followup-0".into()
+                })
+                .is_err()
+        );
+        assert!(
+            adapter
+                .command(Command::StartQueued {
+                    id: "omp-followup-0".into()
+                })
+                .is_err()
+        );
+        observe_queue(&mut adapter, queues(&[], &[]));
+        assert_eq!(adapter.queued.len(), 2);
+
+        // Auth failure holds the queue and emits a persistent provider-error item.
+        let ended = end_failed_turn(&mut adapter, 1, reason);
+        assert!(adapter.queue_held, "{reason}");
+        assert!(!adapter.queued_turn_pending(), "{reason}");
+        assert!(!adapter.activity.is_busy(), "{reason}");
+        assert!(ended.events.iter().any(|event| matches!(
+            event,
+            Event::Error { message, fatal: false } if message == reason
+        )));
+        assert!(ended.events.iter().any(|event| matches!(
+            event,
+            Event::Item(item)
+                if item.id == "assistant:1:provider-error"
+                    && chat::failure::provider_error_text(crate::agent::Provider::Omp, item)
+                        == Some(reason)
+        )));
+
+        // While idle and held, PromptMode::Queue appends and stays held.
+        let q3 = queue_prompt(&mut adapter, "Third follow-up");
+        assert!(q3.writes.is_empty() && q3.prompt_queued);
+        assert!(adapter.queue_held);
+        assert_eq!(adapter.queued.len(), 3);
+
+        // Slash command while held leaves the buffered queue held.
+        let slash = adapter
+            .command(Command::Prompt {
+                text: "/status".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            })
+            .unwrap();
+        assert_eq!(slash.writes[0]["type"], "prompt");
+        assert_eq!(slash.writes[0]["message"], "/status");
+        assert!(adapter.queue_held);
+        let slash_done = adapter
+            .receive(json!({
+                "type": "response",
+                "command": "prompt",
+                "id": slash.writes[0]["id"],
+                "success": true,
+                "data": {"agentInvoked": false}
+            }))
+            .unwrap();
+        assert!(adapter.queue_held);
+        assert!(!adapter.queued_turn_pending());
+        assert!(
+            slash_done
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Status { busy: false, .. }))
+        );
+
+        // RemoveQueued removes Q3 cleanly.
+        let q3_id = adapter.queued[2].input.preview.id.clone();
+        let removed = adapter
+            .command(Command::RemoveQueued { id: q3_id.clone() })
+            .unwrap();
+        assert!(removed.events.iter().any(|event| matches!(
+            event,
+            Event::QueueRemoval(chat::QueueRemoval { id, removed: true }) if id.as_str() == q3_id
+        )));
+        assert_eq!(adapter.queued.len(), 2);
+
+        // StartQueued on Q2 dispatches Q2 with HeldPrompt custody and never sends twice.
+        let q2_id = adapter.queued[1].input.preview.id.clone();
+        let started = adapter.command(Command::StartQueued { id: q2_id }).unwrap();
+        assert!(!adapter.queue_held);
+        assert_eq!(started.writes.len(), 1);
+        assert_eq!(started.writes[0]["type"], "prompt");
+        assert_eq!(started.writes[0]["message"], "Second follow-up");
+        let seq = held_turn_request(&started);
+        assert!(matches!(
+            started.events.first(),
+            Some(Event::QueueChanged(messages))
+                if messages.len() == 1 && messages[0].text == "First follow-up"
+        ));
+        // Before stdin flush, both staged Q2 and queued Q1 are recoverable.
+        assert_eq!(
+            adapter
+                .recovery_queue()
+                .unwrap()
+                .into_iter()
+                .map(|m| m.text)
+                .collect::<Vec<_>>(),
+            vec!["Second follow-up", "First follow-up"]
+        );
+        // After stdin flush, Q2 is discharged and can never be sent twice.
+        adapter.queued_turn_written(seq);
+        assert_eq!(
+            adapter
+                .recovery_queue()
+                .unwrap()
+                .into_iter()
+                .map(|m| m.text)
+                .collect::<Vec<_>>(),
+            vec!["First follow-up"]
+        );
+    }
+
+    // SendQueuedNow and non-slash PromptMode::Send release a held queue in FIFO order.
+    let mut adapter = working_adapter();
+    queue_prompt(&mut adapter, "Held 1");
+    queue_prompt(&mut adapter, "Held 2");
+    end_failed_turn(&mut adapter, 1, "Refresh token has expired");
+    assert!(adapter.queue_held);
+    let sent_now = adapter.command(Command::SendQueuedNow).unwrap();
+    assert!(!adapter.queue_held);
+    assert_eq!(sent_now.writes[0]["type"], "prompt");
+    assert_eq!(sent_now.writes[0]["message"], "Held 1");
+    let sent_now_id = sent_now.writes[0]["id"].as_str().unwrap().to_owned();
+    adapter.queued_turn_written(held_turn_request(&sent_now));
+    // Re-hold on a second auth failure, then release with a new non-slash Send.
+    adapter
+        .receive(
+            json!({"type": "response", "command": "prompt", "id": sent_now_id, "success": true}),
+        )
+        .unwrap();
+    adapter.receive(json!({"type": "agent_start"})).unwrap();
+    end_failed_turn(&mut adapter, 2, "authentication_error");
+    assert!(adapter.queue_held);
+    let released = adapter
+        .command(Command::Prompt {
+            text: "New after hold".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    assert!(!adapter.queue_held);
+    assert_eq!(released.writes[0]["type"], "prompt");
+    assert_eq!(released.writes[0]["message"], "Held 2");
+    adapter.queued_turn_written(held_turn_request(&released));
+    assert_eq!(adapter.queued.len(), 1);
+    assert_eq!(adapter.queued[0].input.preview.text, "New after hold");
+}
+
+#[test]
+fn omp_usage_limit_holds_buffered_queue_and_emits_provider_error() {
+    for reason in ["API quota exhausted", "rate_limit_error: too many requests"] {
+        let mut adapter = working_adapter();
+        queue_prompt(&mut adapter, "After limit");
+        let ended = end_failed_turn(&mut adapter, 5, reason);
+        assert!(adapter.queue_held, "{reason}");
+        assert!(!adapter.queued_turn_pending(), "{reason}");
+        assert!(!adapter.activity.is_busy(), "{reason}");
+        assert_eq!(adapter.queued.len(), 1, "{reason}");
+        assert!(ended.events.iter().any(|event| matches!(
+            event,
+            Event::Error { message, fatal: false } if message == reason
+        )));
+        assert!(ended.events.iter().any(|event| matches!(
+            event,
+            Event::Item(item)
+                if item.id == "assistant:5:provider-error"
+                    && chat::failure::provider_error_text(crate::agent::Provider::Omp, item)
+                        == Some(reason)
+        )));
+    }
+}
+
+#[test]
+fn omp_ordinary_failure_auto_advances_buffered_queue_keeping_turn_1_provider_error_above_turn_2() {
+    let mut adapter = working_adapter();
+    queue_prompt(&mut adapter, "Second turn prompt");
+    queue_prompt(&mut adapter, "Third turn prompt");
+
+    let mut events = Vec::new();
+    events.extend(
+        adapter
+            .receive(json!({"type":"message_start","message":{"role":"user","timestamp":1,"content":"First turn prompt"}}))
+            .unwrap()
+            .events,
+    );
+    let reason = "Upstream model returned invalid JSON";
+    let ended = end_failed_turn(&mut adapter, 10, reason);
+    assert!(!adapter.queue_held);
+    assert!(adapter.queued_turn_pending());
+    assert!(adapter.activity.is_busy());
+    events.extend(ended.events);
+
+    let turn2 = adapter.prepare_queued_turn().unwrap();
+    assert_eq!(turn2.writes.len(), 1);
+    assert_eq!(turn2.writes[0]["type"], "prompt");
+    assert_eq!(turn2.writes[0]["message"], "Second turn prompt");
+    let turn2_id = turn2.writes[0]["id"].as_str().unwrap().to_owned();
+    assert!(matches!(
+        turn2.events.first(),
+        Some(Event::QueueChanged(messages))
+            if messages.len() == 1 && messages[0].text == "Third turn prompt"
+    ));
+    adapter.queued_turn_written(held_turn_request(&turn2));
+    events.extend(turn2.events);
+
+    for frame in [
+        json!({"type":"response","command":"prompt","id":turn2_id,"success":true}),
+        json!({"type":"agent_start"}),
+        json!({"type":"message_start","message":{"role":"user","timestamp":20,"content":"Second turn prompt"}}),
+        json!({"type":"message_end","message":{"role":"assistant","timestamp":21,"content":[{"type":"text","text":"Recovered."}],"stopReason":"stop"}}),
+        json!({"type":"agent_end","isTerminal":true}),
+    ] {
+        events.extend(adapter.receive(frame).unwrap().events);
+    }
+    assert!(adapter.queued_turn_pending());
+
+    let mut snapshot = chat::Snapshot {
+        ready: true,
+        ..Default::default()
+    };
+    chat::runtime::project_events_for_test(&mut snapshot, events);
+    let error_index = snapshot
+        .items
+        .iter()
+        .position(|item| {
+            item.id == "assistant:10:provider-error"
+                && chat::failure::provider_error_text(crate::agent::Provider::Omp, item)
+                    == Some(reason)
+        })
+        .expect("Turn 1 provider-error item must remain in snapshot");
+    let turn2_user_index = snapshot
+        .items
+        .iter()
+        .position(|item| {
+            matches!(
+                &item.content,
+                ItemContent::Text { text, .. } if text == "Second turn prompt"
+            )
+        })
+        .expect("Turn 2 user message must be present");
+    assert!(
+        error_index < turn2_user_index,
+        "Turn 1 provider error must stay above Turn 2: {:?}",
+        snapshot.items
+    );
+}
+
+#[test]
+fn omp_history_replay_preserves_earlier_turn_errors_above_subsequent_turns() {
+    let mut adapter = Omp::default();
+    let page1_req = adapter.history_page(None);
+    let page1 = adapter
+        .receive(json!({
+            "type": "response",
+            "command": "get_messages_page",
+            "id": page1_req["id"],
+            "success": true,
+            "data": {
+                "messages": [
+                    {"role": "user", "timestamp": 1, "content": "Turn 1"},
+                    {"role": "assistant", "timestamp": 2, "content": [], "stopReason": "error", "errorMessage": "Retried transient error"},
+                    {"role": "assistant", "timestamp": 3, "content": [], "stopReason": "error", "errorMessage": "Turn 1 final failure"}
+                ],
+                "nextCursor": "page-2"
+            }
+        }))
+        .unwrap();
+    let page2 = adapter
+        .receive(json!({
+            "type": "response",
+            "command": "get_messages_page",
+            "id": page1.writes[0]["id"],
+            "success": true,
+            "data": {
+                "messages": [
+                    {"role": "user", "timestamp": 4, "content": "Turn 2"},
+                    {"role": "assistant", "timestamp": 5, "content": [{"type": "text", "text": "Done."}], "stopReason": "stop"}
+                ],
+                "nextCursor": null
+            }
+        }))
+        .unwrap();
+
+    let mut snapshot = chat::Snapshot::default();
+    let mut events = page1.events;
+    events.extend(page2.events);
+    chat::runtime::project_events_for_test(&mut snapshot, events);
+    assert_eq!(snapshot.error, None);
+    let error_items: Vec<_> = snapshot
+        .items
+        .iter()
+        .filter_map(|item| {
+            chat::failure::provider_error_text(crate::agent::Provider::Omp, item)
+                .map(|body| (item.id.as_str(), body))
+        })
+        .collect();
+    assert_eq!(
+        error_items,
+        vec![("assistant:3:provider-error", "Turn 1 final failure")]
+    );
+    let error_pos = snapshot
+        .items
+        .iter()
+        .position(|item| item.id == "assistant:3:provider-error")
+        .unwrap();
+    let turn2_pos = snapshot
+        .items
+        .iter()
+        .position(|item| {
+            matches!(
+                &item.content,
+                ItemContent::Text { text, .. } if text == "Turn 2"
+            )
+        })
+        .unwrap();
+    assert!(error_pos < turn2_pos);
+}
+
+#[test]
+fn omp_crash_recovery_queue_user_stop_and_prompt_refusal_error_item_bounds() {
+    // User Stop holds buffered prompts and crash recovery returns them in FIFO order.
+    let mut adapter = working_adapter();
+    let long_text = "x".repeat(chat::QueuedMessage::PREVIEW_BYTES + 128);
+    queue_prompt(&mut adapter, &long_text);
+    queue_prompt(&mut adapter, "Second queued");
+    assert!(!adapter.queued[0].input.preview.editable);
+    assert!(adapter.queued[1].input.preview.editable);
+
     let stop = adapter.interrupt_by_reader().unwrap();
-    let stopped = adapter.receive(abort_reply(&stop.writes[0])).unwrap();
-    assert!(shown(&stopped).is_empty());
-    assert_eq!(adapter.follow_ups.len(), 1);
+    assert_eq!(stop.writes[0]["type"], "abort");
+    adapter.receive(abort_reply(&stop.writes[0])).unwrap();
+    adapter
+        .receive(json!({"type": "agent_end", "isTerminal": true}))
+        .unwrap();
+    assert!(adapter.queue_held);
+    assert!(!adapter.queued_turn_pending());
+
+    // Crash recovery preserves full text (not truncated preview).
+    let recovered = adapter.recovery_queue().unwrap();
+    assert_eq!(recovered.len(), 2);
+    assert_eq!(recovered[0].text, long_text);
+    assert_eq!(recovered[1].text, "Second queued");
+
+    // Refused unacknowledged prompt (OMP_PROMPT_REFUSED) must NOT emit a
+    // mark_provider_error item, while an acknowledged prompt failure while idle MUST.
+    let mut idle = Omp {
+        ready: true,
+        started: true,
+        session_id: Some("session".into()),
+        ..Omp::default()
+    };
+    let (sent, _) = hand(&mut idle, "Refused prompt", PromptMode::Send);
+    let refused = idle.receive(answer(&sent, Some("Rejected"))).unwrap();
+    assert!(
+        !refused
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Item(_))),
+        "refused prompt returning to composer must not emit a provider-error item"
+    );
+
+    let (ack_sent, _) = hand(&mut idle, "/failing-ext", PromptMode::Send);
+    idle.receive(answer(&ack_sent, None)).unwrap();
+    let failed = idle
+        .receive(json!({
+            "type": "prompt_result",
+            "id": ack_sent["id"],
+            "agentInvoked": false,
+            "status": "error",
+            "error": {"message": "Extension failed"}
+        }))
+        .unwrap();
+    let expected_id = format!("omp-prompt-error:{}:provider-error", text(&ack_sent, "id"));
+    assert!(failed.events.iter().any(|event| matches!(
+        event,
+        Event::Item(item)
+            if item.id == expected_id
+                && chat::failure::provider_error_text(crate::agent::Provider::Omp, item)
+                    == Some("Extension failed")
+    )));
+}
+
+#[test]
+fn omp_yielded_managed_run_failure_deduplicates_provider_error_item() {
+    for (receipt_error, expected_body) in [
+        (json!({"message": "Prompt failed"}), "Prompt failed"),
+        (json!({}), "API quota exhausted"),
+    ] {
+        let mut adapter = Omp {
+            ready: true,
+            started: true,
+            session_id: Some("session".into()),
+            ..Omp::default()
+        };
+        let prompt = adapter
+            .command_for_run(
+                crate::model::RunId::new(),
+                Command::Prompt {
+                    text: "Run yielded task".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let request = prompt.writes[0]["id"].clone();
+        let message = json!({
+            "role": "assistant",
+            "timestamp": 1,
+            "content": [],
+            "stopReason": "error",
+            "errorMessage": "API quota exhausted"
+        });
+        let mut events = prompt.events;
+        for frame in [
+            json!({"type": "response", "command": "prompt", "id": request, "success": true}),
+            json!({"type": "agent_start"}),
+            json!({"type": "message_end", "message": message}),
+            json!({
+                "type": "prompt_result",
+                "id": request,
+                "status": "error",
+                "error": receipt_error
+            }),
+            json!({"type": "agent_end", "isTerminal": false, "yielded": true, "messages": [message]}),
+            json!({"type": "agent_end", "isTerminal": true, "messages": []}),
+        ] {
+            events.extend(adapter.receive(frame).unwrap().events);
+        }
+        let mut snapshot = chat::Snapshot {
+            ready: true,
+            ..Default::default()
+        };
+        chat::runtime::project_events_for_test(&mut snapshot, events);
+        let error_items: Vec<_> = snapshot
+            .items
+            .iter()
+            .filter_map(|item| {
+                chat::failure::provider_error_text(crate::agent::Provider::Omp, item)
+                    .map(|body| (item.id.as_str(), body))
+            })
+            .collect();
+        assert_eq!(
+            error_items,
+            vec![("assistant:1:provider-error", expected_body)],
+            "yielded failure must upsert one provider-error item instead of duplicating: {:?}",
+            snapshot.items
+        );
+    }
+}
+
+#[test]
+fn omp_compaction_defers_and_advances_buffered_queue_cleanly() {
+    // Turn ending while compaction runs must not dispatch mid-compaction,
+    // then auto_compaction_end reserves the buffered prompt.
+    let mut adapter = working_adapter();
+    adapter
+        .receive(json!({"type": "auto_compaction_start"}))
+        .unwrap();
+    queue_prompt(&mut adapter, "After compaction");
+    adapter
+        .receive(json!({"type": "message_end", "message": {"role": "assistant", "timestamp": 1, "content": [], "stopReason": "stop"}}))
+        .unwrap();
+    adapter
+        .receive(json!({"type": "agent_end", "isTerminal": true}))
+        .unwrap();
+    assert!(!adapter.queued_turn_pending());
+    assert!(adapter.activity.is_busy());
+
+    let compacted = adapter
+        .receive(json!({"type": "auto_compaction_end", "result": {"summary": "Compacted"}}))
+        .unwrap();
+    assert!(adapter.queued_turn_pending());
+    assert!(adapter.activity.is_busy());
+    assert!(
+        compacted
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Status { busy: true, .. }))
+    );
+    let dispatched = adapter.prepare_queued_turn().unwrap();
+    assert_eq!(dispatched.writes[0]["type"], "prompt");
+    assert_eq!(dispatched.writes[0]["message"], "After compaction");
+
+    // A prompt queued during idle compaction dispatches once compaction ends.
+    let mut idle_compact = Omp {
+        ready: true,
+        started: true,
+        session_id: Some("session".into()),
+        ..Omp::default()
+    };
+    idle_compact
+        .receive(json!({"type": "auto_compaction_start"}))
+        .unwrap();
+    let queued = queue_prompt(&mut idle_compact, "Queued during idle compact");
+    assert!(queued.writes.is_empty() && queued.prompt_queued);
+    idle_compact
+        .receive(json!({"type": "auto_compaction_end", "result": {"summary": "Compacted"}}))
+        .unwrap();
+    assert!(idle_compact.queued_turn_pending());
+    let next = idle_compact.prepare_queued_turn().unwrap();
+    assert_eq!(next.writes[0]["message"], "Queued during idle compact");
+
+    // Compaction ending while the queue is held leaves the queue held.
+    let mut held = working_adapter();
+    queue_prompt(&mut held, "Stay held");
+    end_failed_turn(&mut held, 2, "API quota exhausted");
+    assert!(held.queue_held);
+    held.receive(json!({"type": "auto_compaction_start"}))
+        .unwrap();
+    held.receive(json!({"type": "auto_compaction_end", "result": {"summary": "Compacted"}}))
+        .unwrap();
+    assert!(held.queue_held);
+    assert!(!held.queued_turn_pending());
+    assert!(!held.activity.is_busy());
+}
+
+#[test]
+fn omp_ordinary_prompt_result_failure_before_agent_start_advances_buffered_queue() {
+    let mut adapter = working_adapter();
+    queue_prompt(&mut adapter, "First queued");
+    queue_prompt(&mut adapter, "Second queued");
+    adapter
+        .receive(json!({"type": "message_end", "message": {"role": "assistant", "timestamp": 1, "content": [], "stopReason": "stop"}}))
+        .unwrap();
+    adapter
+        .receive(json!({"type": "agent_end", "isTerminal": true}))
+        .unwrap();
+    let first = adapter.prepare_queued_turn().unwrap();
+    let first_id = first.writes[0]["id"].clone();
+    adapter.queued_turn_written(held_turn_request(&first));
+
+    // OMP resolves the direct prompt with a non-blocking prompt_result error before agent_start.
+    adapter
+        .receive(json!({
+            "type": "prompt_result",
+            "id": first_id,
+            "agentInvoked": true,
+            "status": "error",
+            "error": {"message": "Transient tool failure"}
+        }))
+        .unwrap();
+    assert!(!adapter.queue_held);
+    assert!(adapter.queued_turn_pending());
+    let second = adapter.prepare_queued_turn().unwrap();
+    assert_eq!(second.writes[0]["type"], "prompt");
+    assert_eq!(second.writes[0]["message"], "Second queued");
+}
+
+#[test]
+fn omp_external_follow_ups_are_marked_with_agent_so_send_now_stays_disabled_when_buffer_empty() {
+    let mut adapter = Omp {
+        ready: true,
+        started: true,
+        ..Omp::default()
+    };
+    let request = adapter.request("get_state");
+    let state = adapter
+        .receive(json!({
+            "type": "response",
+            "command": "get_state",
+            "id": request["id"],
+            "success": true,
+            "data": {
+                "sessionId": "session",
+                "isStreaming": false,
+                "queuedMessages": {"followUp": ["External item"]}
+            }
+        }))
+        .unwrap();
+    let mut snapshot = chat::Snapshot {
+        ready: true,
+        ..Default::default()
+    };
+    chat::runtime::project_events_for_test(&mut snapshot, state.events);
+    assert_eq!(snapshot.queued_messages.len(), 1);
+    assert_eq!(snapshot.queued_messages[0].id, "omp-followup-0");
+    assert!(!snapshot.queued_messages[0].editable);
+    assert_eq!(
+        snapshot.queued_messages[0].delivery,
+        chat::QueueDelivery::WithAgent
+    );
+    assert!(!snapshot.send_now_askable());
+
+    // Once a locally buffered prompt is present while idle & held, Send now becomes askable.
+    adapter.queue_held = true;
+    let buffered = queue_prompt(&mut adapter, "Local buffered");
+    chat::runtime::project_events_for_test(&mut snapshot, buffered.events);
+    assert_eq!(snapshot.queued_messages.len(), 2);
+    assert_eq!(
+        snapshot.queued_messages[1].delivery,
+        chat::QueueDelivery::NextTurn
+    );
+    assert!(snapshot.send_now_askable());
 }

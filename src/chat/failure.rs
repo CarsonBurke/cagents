@@ -646,6 +646,7 @@ impl<'a> Failure<'a> {
                 "usage_limit_reached",
                 "insufficient_quota",
                 "quota exceeded",
+                "quota exhausted",
                 "exceeded your current quota",
             ])
         {
@@ -658,6 +659,12 @@ impl<'a> Failure<'a> {
                 "authentication failed",
                 "please log in again",
                 "please sign in again",
+                "access token could not be refreshed",
+                "refresh token has expired",
+                "refresh token is expired",
+                "refresh token has been revoked",
+                "refresh token has already been used",
+                "oauth token expired",
             ])
         {
             FailureKind::Authentication
@@ -2966,5 +2973,31 @@ mod tests {
             reported_text("Codex: something\nelse"),
             "Codex: something\nelse"
         );
+    }
+
+    #[test]
+    fn omp_quota_and_token_failures_classify_without_claiming_managed_sign_in() {
+        for raw in ["API quota exhausted", "quota exhausted for this project"] {
+            let failure = Failure::parse(Provider::Omp, raw).expect(raw);
+            assert_eq!(failure.kind, FailureKind::AccountLimit, "{raw}");
+            assert_eq!(failure.summary, "Oh My Pi usage limit reached", "{raw}");
+        }
+        for raw in [
+            "Your access token could not be refreshed",
+            "Refresh token has expired",
+            "Refresh token is expired",
+            "Refresh token has been revoked",
+            "Refresh token has already been used",
+            "OAuth token expired",
+        ] {
+            let failure = Failure::parse(Provider::Omp, raw).expect(raw);
+            assert_eq!(failure.kind, FailureKind::Authentication, "{raw}");
+            assert_eq!(failure.summary, "Oh My Pi sign-in needs attention", "{raw}");
+            assert!(!super::super::requires_sign_in(Provider::Omp, raw), "{raw}");
+        }
+        assert!(!super::super::requires_sign_in(
+            Provider::Omp,
+            "Not logged in"
+        ));
     }
 }
