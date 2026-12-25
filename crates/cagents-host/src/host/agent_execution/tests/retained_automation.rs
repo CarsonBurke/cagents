@@ -903,6 +903,18 @@ fn a_finished_run_stays_finished_when_a_window_opens_after_a_restart() {
         None,
         "a run that goes on is no longer a finished one"
     );
+    let late = store
+        .lock()
+        .unwrap()
+        .adopt_authenticated_agent_session(
+            &[
+                HostedSession::Chat(reader.clone()),
+                HostedSession::Chat(source.clone()),
+            ],
+            &HostedSession::Chat(reader.clone()),
+        )
+        .unwrap_err();
+    assert!(late.contains("another session lineage"), "{late}");
     crate::host::finish_chat_shutdown(&host).unwrap();
 }
 

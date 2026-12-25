@@ -2319,6 +2319,9 @@ mod managed_display_tests {
         // The daemon calls the agent of a run somebody opened theirs.
         let run = std::mem::replace(&mut agent.origin, Origin::User);
         assert!(shows(&agent, &reader));
+        let mut theirs = reader.clone();
+        theirs.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        assert!(!shows(&agent, &theirs), "another conversation is not it");
         agent.origin = run;
 
         let mut live = reader.clone();
