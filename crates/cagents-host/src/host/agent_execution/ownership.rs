@@ -99,6 +99,14 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
             false,
         ));
     }
+    // Asking the provider something leaves the agent, and a run of its that
+    // waits for usage, to its owner.
+    let claims = claims
+        && !matches!(
+            &request,
+            ClientRequest::ChatCommand { command, .. } | ClientRequest::ChatDeliver { command, .. }
+                if command.only_asks(agent.spec.provider)
+        );
     // A background run is shown because it asked something, so answering it is
     // what the person was asked for. The conversation stays the automation's,
     // whose next run goes on with it, until they send a message of their own.
@@ -298,6 +306,7 @@ pub(in crate::host) fn claims_deferred_interaction(
     command: &Command,
 ) -> bool {
     chat_command_takes_control(host, command)
+        && !command.only_asks(provider)
         && !answers_sandbox_request(command)
         && !answers_grant(handle, provider, command)
 }

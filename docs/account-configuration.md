@@ -281,7 +281,8 @@ it; a chat whose own provider keeps a wakeup or job stays where it is, since
 the move would cancel it.
 
 Sending a message or closing the chat keeps it from being asked to finish, and
-once it works again Stop stops it as usual. The message goes to an account with
+once it works again Stop stops it as usual. Asking Codex for its goal with
+`/goal` alone doesn't. The message goes to an account with
 usage left, and takes the chat there. With none left it stays in the composer,
 and the chat waits for you to send it. A message you lined up before the account
 ran out comes instead of the stopped turn too, also if you closed its window

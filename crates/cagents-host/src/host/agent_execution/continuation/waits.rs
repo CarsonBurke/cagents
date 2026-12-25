@@ -22,7 +22,7 @@ use super::{
     Stop, Turn, Who,
     account_selection::{self, AccountSelection},
     after, conversation_of, give_up, lineage_of, mailbox, now, owed_modes, resume, runtime, sooner,
-    unfinished, with_registry,
+    still_says_limit, unfinished, with_registry,
 };
 use crate::{
     account::{Account, AccountId},
@@ -439,7 +439,12 @@ impl Continuations {
         {
             return Ok(Look::At(at));
         }
-        let reread = match self.due(host, &wait, followed, original, limit.is_some(), now)? {
+        let lifted = original
+            && limit.is_none()
+            && live.as_ref().is_some_and(|(_, _, _, handle)| {
+                still_says_limit(wait.session.launch.provider, handle)
+            });
+        let reread = match self.due(host, &wait, followed, lifted, now)? {
             Ok(reread) => reread,
             Err(at) => return Ok(Look::At(Some(at))),
         };
@@ -464,14 +469,14 @@ impl Continuations {
     }
 
     /// Whether to see now if `wait` can go on, and then whether to read the
-    /// usage of its accounts again for that. Otherwise when to.
+    /// usage of its accounts again for that. Otherwise when to. `lifted` says
+    /// that the limit its provider named no longer holds.
     fn due(
         &self,
         host: &SharedHost,
         wait: &LimitWait,
         followed: Followed,
-        original: bool,
-        limited: bool,
+        lifted: bool,
         now: u64,
     ) -> Result<Result<bool, u64>, String> {
         if let Some(look) = followed.look.filter(|look| now < *look) {
@@ -495,9 +500,8 @@ impl Continuations {
         }
         // A reading newer than the stop can show room before the reset.
         let here = now >= self.state().not_before(wait.lineage);
-        let lifted = original
+        let lifted = lifted
             && wait.waits_for_usage()
-            && !limited
             && here
             && waits.until_ms.is_none_or(|until| after(now, GRACE) < until);
         if lifted || sooner_than_known(host, wait, here)? {

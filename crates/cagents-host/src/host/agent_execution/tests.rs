@@ -3824,7 +3824,8 @@ fn failed_shutdown_stop_keeps_process_authority_until_the_stop_can_be_saved() {
     );
 }
 
-fn fixture_with_codex_listener() -> (tempfile::TempDir, SharedHost, Submit, std::path::PathBuf) {
+pub(in crate::host) fn fixture_with_codex_listener()
+-> (tempfile::TempDir, SharedHost, Submit, std::path::PathBuf) {
     // Keep the Unix address short even when fixture data lives under a long TMPDIR.
     let socket_root = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))

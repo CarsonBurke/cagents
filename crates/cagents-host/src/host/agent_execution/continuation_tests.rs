@@ -5,8 +5,8 @@ use super::{
         mailbox::Courier,
         process,
         tests::{
-            fixture, fixture_after_a_reboot, install_console, isolated, isolated_with_console_cli,
-            settled as run_ended, when_reopening,
+            fixture, fixture_after_a_reboot, fixture_with_codex_listener, install_console,
+            isolated, isolated_with_console_cli, settled as run_ended, when_reopening,
         },
     },
     *,
@@ -34,6 +34,8 @@ use crate::{
     update::in_flight::ResumePoint,
 };
 use std::{
+    io::Write as _,
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -60,6 +62,8 @@ struct Limited {
     conversation: OnceLock<String>,
     /// Dropped first, so no move outlives its host.
     courier: Option<Courier>,
+    /// Where a Codex server listens, for as long as one can.
+    sockets: Option<tempfile::TempDir>,
 }
 
 /// Whether a limit stopped the turn. The failure is on record before the turn
@@ -71,6 +75,115 @@ fn ran_out(handle: &runtime::Handle) -> bool {
         .is_some_and(|failure| failure.contains("limit"))
         && !handle.turn_accepted()
         && (handle.finished_at().is_some() || !handle.background_subagents().is_empty())
+}
+
+/// A Codex server under `home` that runs out on `USAGE_LIMIT`, answers any
+/// other prompt, and has no goal. It keeps each prompt as [`Limited::prompts`]
+/// reads it.
+fn serve_codex(root: &Path, home: PathBuf) {
+    // Usage is read with another command of the program, which fails here.
+    let program = root.join("bin/codex");
+    let script = r#"#!/bin/sh
+set -eu
+case " $* " in *" --listen "*) ;; *) exit 1 ;; esac
+printf '%s\n' "$@" > "$HOME/../codex-arguments.partial"
+mv "$HOME/../codex-arguments.partial" "$HOME/../codex-arguments"
+exec /bin/sleep 100
+"#;
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = root.to_owned();
+    std::thread::spawn(move || {
+        let socket = loop {
+            let arguments = std::fs::read_to_string(root.join("codex-arguments"));
+            if let Some(socket) = arguments
+                .unwrap_or_default()
+                .lines()
+                .find_map(|argument| argument.strip_prefix("unix://"))
+            {
+                break PathBuf::from(socket);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let listener = crate::descriptor::bind(&socket).unwrap();
+        while let Ok((stream, _)) = crate::descriptor::accept(&listener) {
+            let (root, home) = (root.clone(), home.clone());
+            std::thread::spawn(move || {
+                // Some only look whether anything listens.
+                if let Ok(mut client) = tungstenite::accept(stream) {
+                    while let Ok(message) = client.read() {
+                        for reply in
+                            codex_replies(&root, &home, message.to_text().unwrap_or_default())
+                        {
+                            let reply = tungstenite::Message::Text(reply.to_string().into());
+                            if client.send(reply).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// What that server sends for `request`.
+fn codex_replies(root: &Path, home: &Path, request: &str) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    const THREAD: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let Ok(request) = serde_json::from_str::<serde_json::Value>(request) else {
+        return Vec::new();
+    };
+    let (Some(id), Some(method)) = (request.get("id"), request["method"].as_str()) else {
+        return Vec::new();
+    };
+    let result = match method {
+        "initialize" => {
+            json!({"userAgent": "codex/0.166.0", "codexHome": home})
+        }
+        "thread/start" => json!({
+            "thread": {"id": THREAD, "canAcceptDirectInput": true, "status": {"type": "idle"}},
+            "model": "fixture-model",
+        }),
+        "thread/read" => json!({"thread": {"id": THREAD, "turns": []}}),
+        "config/read" => json!({"config": {}}),
+        "model/list" | "skills/list" => json!({"data": []}),
+        "thread/queue/list"
+        | "thread/backgroundTerminals/list"
+        | "thread/list"
+        | "thread/turns/list" => json!({"data": [], "nextCursor": null}),
+        "thread/goal/get" => json!({"goal": null}),
+        "thread/goal/clear" => json!({"cleared": true}),
+        "thread/goal/set" => json!({"goal": {
+            "objective": request["params"]["objective"], "status": "active",
+        }}),
+        "turn/start" => {
+            let input = request["params"]["input"].to_string();
+            let mut frames = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(root.join("user-frames"))
+                .unwrap();
+            writeln!(frames, "{input}").unwrap();
+            let turn = uuid::Uuid::new_v4().to_string();
+            let ended = if input.contains("USAGE_LIMIT") {
+                json!({"id": turn, "status": "failed", "items": [], "error": {
+                    "message": "You've hit your usage limit",
+                    "codexErrorInfo": "usageLimitExceeded",
+                }})
+            } else {
+                json!({"id": turn, "status": "completed", "items": [
+                    {"id": "answer", "type": "agentMessage", "text": "Done."},
+                ]})
+            };
+            return vec![
+                json!({"id": id, "result": {"turn": {"id": turn}}}),
+                json!({"method": "turn/completed", "params": {"threadId": THREAD, "turn": ended}}),
+            ];
+        }
+        _ => return vec![json!({"id": id, "error": {"code": -32601, "message": "not here"}})],
+    };
+    vec![json!({"id": id, "result": result})]
 }
 
 impl Drop for Limited {
@@ -91,7 +204,13 @@ impl Limited {
         let (host, request, path) = fixture();
         let root = path.parent().unwrap().to_owned();
         std::fs::write(root.join("capture-user-frames"), "").unwrap();
-        let accounts = Accounts::of(Provider::Claude);
+        let accounts = Self::open_for(&host, Provider::Claude);
+        (host, request, root, accounts)
+    }
+
+    /// Registers those accounts of `provider`, and a window.
+    fn open_for(host: &SharedHost, provider: Provider) -> Accounts {
+        let accounts = Accounts::of(provider);
         accounts.edit(|registry| {
             registry.set_label(&accounts.default, Some("Personal".into()));
             registry.set_label(&accounts.other, Some("Work".into()));
@@ -99,7 +218,7 @@ impl Limited {
         accounts.keep(&accounts.default, UsageStatus::Limited, 1.0);
         accounts.keep(&accounts.other, UsageStatus::Ok, 0.1);
         host.lock().unwrap().register_client(WINDOW);
-        (host, request, root, accounts)
+        accounts
     }
 
     fn held(marker: &str, prepare: impl FnOnce(&Accounts, &Path)) -> Self {
@@ -119,23 +238,34 @@ impl Limited {
             unset_environment: Default::default(),
         };
         accounts.default.bind_launch(&mut recipe).unwrap();
+        let session = chat::Session {
+            id: TerminalId::new(),
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+            proof: None,
+            terminal: None,
+            launch: chat::Launch {
+                provider: Provider::Claude,
+                session_id: None,
+                recipe,
+                draft_model: None,
+            },
+        };
+        Self::started(host, root, accounts, session)
+    }
+
+    /// The window starts `session`.
+    fn started(
+        host: SharedHost,
+        root: PathBuf,
+        accounts: Accounts,
+        session: chat::Session,
+    ) -> Self {
         let started = process_request(
             &host,
             WINDOW,
             ClientRequest::ChatStart {
-                session: chat::Session {
-                    id: TerminalId::new(),
-                    owned_codex_listener: None,
-                    native_continuity: Default::default(),
-                    proof: None,
-                    terminal: None,
-                    launch: chat::Launch {
-                        provider: Provider::Claude,
-                        session_id: None,
-                        recipe,
-                        draft_model: None,
-                    },
-                },
+                session,
                 source: None,
                 terminate_source: false,
                 execution_environment: Default::default(),
@@ -153,7 +283,40 @@ impl Limited {
             chat,
             conversation: OnceLock::new(),
             courier,
+            sockets: None,
         }
+    }
+
+    /// As [`Self::waiting`], in Codex.
+    fn waiting_in_codex() -> Self {
+        let (sockets, host, _, path) = fixture_with_codex_listener();
+        let root = path.parent().unwrap().to_owned();
+        let accounts = Self::open_for(&host, Provider::Codex);
+        let deliveries = runtime::Deliveries::in_memory().unwrap();
+        host.services()
+            .set_chat_deliveries(Some(std::sync::Arc::new(deliveries)));
+        serve_codex(&root, accounts.default.resolved_home().unwrap());
+        let mut session = chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.join("project").canonicalize().unwrap(),
+            &accounts.default,
+        )
+        .unwrap();
+        session
+            .launch
+            .recipe
+            .environment
+            .insert(AUTOMATIC_MARKER.into(), "0".into());
+        let mut chat = Self::started(host, root, accounts, session);
+        chat.sockets = Some(sockets);
+        let handle = chat.handle(chat.chat.id);
+        eventually("Codex becoming ready", || handle.is_ready());
+        chat.prompt(chat.chat.id, "USAGE_LIMIT");
+        eventually("the account running out", || ran_out(&handle));
+        chat.settled();
+        assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+        chat
     }
 
     fn command(&self, chat: TerminalId, command: Command) {
@@ -253,8 +416,12 @@ impl Limited {
             .iter()
             .filter(|(_, record)| !record.handle().is_completed())
             .map(|(id, record)| {
-                let recipe = record.current_session().launch.recipe;
-                (*id, recipe.environment["CLAUDE_CONFIG_DIR"].clone())
+                let launch = record.current_session().launch;
+                let home = match launch.provider {
+                    Provider::Codex => "CODEX_HOME",
+                    _ => "CLAUDE_CONFIG_DIR",
+                };
+                (*id, launch.recipe.environment[home].clone())
             })
             .collect()
     }
@@ -399,6 +566,18 @@ impl Limited {
             self.scan();
         }
         assert_eq!(self.prompts().len(), 2, "it is asked once");
+    }
+
+    /// `command` comes instead of the stopped turn.
+    fn assert_ended_by(&self, command: &str) {
+        let command = command.into();
+        self.command(self.chat.id, Command::Slash { command });
+        eventually("the wait ending", || {
+            self.scan();
+            self.wait().is_none()
+        });
+        self.account_is_back();
+        self.assert_rests();
     }
 
     /// Several looks at it later, the conversation was asked nothing.
@@ -1276,6 +1455,70 @@ fn an_interrupt_or_a_message_ends_the_wait() {
     let handle = chat.handle(chat.chat.id);
     eventually("the message's turn ending", || handle.is_idle());
     chat.assert_stays(2);
+}
+
+/// Asking Codex for its goal, or a `/goal` it refuses, begins nothing that
+/// comes instead of the stopped turn.
+#[test]
+fn a_question_leaves_the_wait_as_it_was() {
+    if isolated("host::agent_execution::continuation::tests::a_question_leaves_the_wait_as_it_was")
+        .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting_in_codex();
+    let chat_id = chat.chat.id;
+    let slash = |command: &str| Command::Slash {
+        command: command.into(),
+    };
+    chat.command(chat_id, slash("/goal"));
+    chat.prompt(chat_id, "/GOAL ");
+    // As the composer sends it.
+    process_request(
+        &chat.host,
+        WINDOW,
+        ClientRequest::ChatDeliver {
+            chat_id,
+            command: slash("/goal"),
+            delivery: uuid::Uuid::new_v4(),
+        },
+    )
+    .unwrap();
+    chat.assert_rests();
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+
+    // What it refuses is the last thing that went wrong there, which says
+    // nothing about usage.
+    let edit = ClientRequest::ChatCommand {
+        chat_id,
+        command: slash("/goal edit"),
+    };
+    assert!(process_request(&chat.host, WINDOW, edit).is_err());
+    let handle = chat.handle(chat_id);
+    eventually("the refusal being shown", || !ran_out(&handle));
+    chat.assert_rests();
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+
+    chat.account_is_back();
+    chat.assert_goes_on_where_it_is();
+}
+
+#[test]
+fn clearing_the_goal_ends_the_wait() {
+    if isolated("host::agent_execution::continuation::tests::clearing_the_goal_ends_the_wait")
+        .is_some()
+    {
+        return;
+    }
+    Limited::waiting_in_codex().assert_ended_by("/goal clear");
+}
+
+#[test]
+fn a_new_goal_ends_the_wait() {
+    if isolated("host::agent_execution::continuation::tests::a_new_goal_ends_the_wait").is_some() {
+        return;
+    }
+    Limited::waiting_in_codex().assert_ended_by("/goal Fix the build");
 }
 
 #[test]
@@ -3422,6 +3665,7 @@ impl LimitedAgent {
             chat,
             conversation: OnceLock::new(),
             courier,
+            sockets: None,
         };
         let history = chat.history(&chat.accounts.default);
         std::fs::create_dir_all(history.parent().unwrap()).unwrap();

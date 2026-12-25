@@ -3300,8 +3300,29 @@ pub(super) fn admit_chat_input(
     chat: TerminalId,
     handle: &chat::runtime::Handle,
 ) -> Result<WorkAttempt, Rejection> {
-    let until = Instant::now() + SETTLING;
     let taken_back = continuation::wrote(host, chat);
+    admit(host, chat, handle, taken_back)
+}
+
+/// As [`admit_chat_input`], for a command that [only
+/// asks](chat::Command::only_asks): what the conversation does by itself once
+/// it has usage again stays as it was.
+pub(super) fn admit_chat_question(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+) -> Result<WorkAttempt, Rejection> {
+    admit(host, chat, handle, false)
+}
+
+/// `taken_back` says that a move the daemon began yields to the input.
+fn admit(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+    taken_back: bool,
+) -> Result<WorkAttempt, Rejection> {
+    let until = Instant::now() + SETTLING;
     loop {
         // Where a conversation goes on, it first gets back the settings it
         // had, such as a narrower permission mode than it was launched with.

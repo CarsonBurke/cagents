@@ -346,6 +346,44 @@ fn a_side_question_is_refused_before_it_reaches_a_provider() {
     assert!(!command.queries_file_changes());
 }
 
+/// Only a command that starts nothing and changes nothing is a question to
+/// the provider, however it is typed or sent.
+#[test]
+fn a_command_only_asks_where_nothing_comes_of_it() {
+    use super::PromptMode;
+    use crate::agent::Provider;
+    let slash = |text: &str| Command::Slash {
+        command: text.into(),
+    };
+    let steer = |text: &str| Command::Prompt {
+        text: text.into(),
+        attachments: Vec::new(),
+        mode: PromptMode::Steer,
+    };
+    for text in ["/goal", " /GOAL\n", "/goal edit"] {
+        assert!(slash(text).only_asks(Provider::Codex), "{text:?}");
+        assert!(steer(text).only_asks(Provider::Codex), "{text:?}");
+        for other in [Provider::Claude, Provider::Omp] {
+            assert!(!slash(text).only_asks(other), "{text:?} to {other:?}");
+        }
+    }
+    for text in [
+        "/goal Fix the build",
+        "/goal edit the readme",
+        "/goal clear",
+        "/goal pause",
+        "/goal resume",
+        "/goals",
+        "/clear",
+        "goal",
+        "What is the goal?",
+    ] {
+        assert!(!slash(text).only_asks(Provider::Codex), "{text:?}");
+        assert!(!steer(text).only_asks(Provider::Codex), "{text:?}");
+    }
+    assert!(!Command::Compact.only_asks(Provider::Codex));
+}
+
 /// A message whose outcome only the provider's reply tells is not taken for
 /// refused where that reply never comes.
 #[test]

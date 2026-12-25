@@ -1716,12 +1716,14 @@ impl<'a> Attempt<'a> {
         if accounts.now() < self.begin.not_before && !self.begin.pressed {
             return false;
         }
+        let provider = self.wait.session.launch.provider;
         if self.begin.original
             && let Some(handle) = handle
+            && still_says_limit(provider, handle)
         {
             // What its provider said, and every reading since, is known of
             // the process that was stopped.
-            return super::current_chat_limit(self.wait.session.launch.provider, handle).is_none();
+            return super::current_chat_limit(provider, handle).is_none();
         }
         let reset = self.wait.waits_for.as_ref().is_some_and(|waits| {
             (waits.own || waits.account == current.map(Account::id))
@@ -2848,6 +2850,17 @@ fn change(
             false
         }
     }
+}
+
+/// Whether the last failure of `handle` is still the limit that stopped it,
+/// also once that has passed. One since, such as a command its provider
+/// refused, says nothing about usage.
+fn still_says_limit(provider: Provider, handle: &runtime::Handle) -> bool {
+    use chat::failure::{Failure, FailureKind};
+    handle
+        .failure()
+        .and_then(|failure| Failure::parse(provider, &failure))
+        .is_some_and(|failure| failure.kind == FailureKind::AccountLimit)
 }
 
 /// Whether the provider refused the turn that ended in `failure` before it
