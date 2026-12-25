@@ -200,7 +200,7 @@ fn replace<G>(
     let target = canonical.join(path);
     let lock = super::mutation_lock(target.clone());
     let mut held = None;
-    let changed = || "file changed on the device; reload before saving".to_owned();
+    let changed = || super::FILE_CHANGED.to_owned();
     super::verify_editor_write_root(&root, &canonical).map_err(|error| error.to_string())?;
     // Its revision alone refuses early, before the content is copied; the
     // whole version is compared just before the new one takes its place.
@@ -251,8 +251,12 @@ fn replace<G>(
             }
             super::verify_editor_write_root(&root, &canonical).map_err(|error| error.to_string())
         },
+        // Its version alone, which is compared anyway: reading a large file
+        // again would hold up a shutdown waiting for this admission.
+        |_, _| true,
         crate::fs_safety::sync_directory,
-    )?;
+    )
+    .map_err(super::replace_refusal)?;
     // Rename can change ctime, so this is read after publication, while the
     // lock still orders cagents' saves.
     let revision = FileRevision::of(&published.file).ok();
@@ -519,6 +523,25 @@ mod tests {
         assert_eq!(std::fs::read(device.file()).unwrap(), b"\0old");
         assert_eq!(device.names(&device.root), 1, "no temporary file stays");
         assert_eq!(device.names(&device.store), 0, "a refused upload goes too");
+    }
+
+    #[test]
+    fn a_version_that_arrives_as_the_save_lands_is_refused_and_stays() {
+        let device = Device::holding(b"\0old");
+        let other = device.file();
+        crate::repository::editor_file::fixture_before_exchange(move || {
+            std::fs::write(other, b"\0newer").unwrap();
+        });
+        let refused = device
+            .replace(
+                device.look(),
+                Some(device.stage(b"\0mine")),
+                sha256_hex(b"\0mine"),
+            )
+            .unwrap_err();
+        assert!(refused.contains("file changed on the device"), "{refused}");
+        assert_eq!(std::fs::read(device.file()).unwrap(), b"\0newer");
+        assert_eq!(device.names(&device.root), 1, "nothing is left beside it");
     }
 
     /// Only a file the upload store itself keeps is taken, or removed.

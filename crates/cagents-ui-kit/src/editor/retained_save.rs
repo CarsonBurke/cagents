@@ -1175,10 +1175,8 @@ fn verify_exchanged(
 }
 
 /// Gives the name back after an exchange that displaced something else than the
-/// save was made against, or couldn't verify it. Only the replacement, as it
-/// was written, is ever removed: any other file that comes out of the name is
-/// newer and gets it back. Answers the refusal, or what was kept when
-/// the replacement has the name for good.
+/// save was made against, or couldn't verify it. Answers the refusal, or what
+/// was kept when the replacement has the name for good.
 fn undo_exchange(
     holding: &mut Holding,
     parent: &Root,
@@ -1186,59 +1184,46 @@ fn undo_exchange(
     replacement: &Replacement<'_>,
     refusal: FileIoError,
 ) -> Result<Displaced<'static>, FileIoError> {
-    let name = name.as_os_str();
     let location = holding.location();
     let refused = |outcome: String| Err(FileIoError::Io(format!("{refusal}; {outcome}")));
-    let newer = || {
-        refused(format!(
-            "a newer version has the file's name, and what the save displaced is kept in {location}"
-        ))
-    };
     reached(Step::Refused);
-    let swapped = match replacement.is_at(parent, name) {
-        Ok(true) => {
-            reached(Step::Undo);
-            match fs_safety::exchange_between(parent, name, holding.root(), replacement.name) {
-                Ok(()) => true,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                Err(error) => {
-                    return Ok(Displaced::Kept(format!(
-                        "{refusal}; the save could not be undone ({error}), and what it displaced is kept in {location}"
-                    )));
-                }
+    let undone = fs_safety::undo_exchange(
+        parent,
+        name.as_os_str(),
+        holding.root(),
+        replacement.name,
+        |directory, entry| {
+            let found = replacement.is_at(directory, entry);
+            if std::ptr::eq(directory, parent) && matches!(found, Ok(true)) {
+                reached(Step::Undo);
             }
+            found
+        },
+    );
+    let replacement_left = match undone {
+        fs_safety::UndoneExchange::Restored { replacement_left } => replacement_left,
+        fs_safety::UndoneExchange::Newer => {
+            return refused(format!(
+                "a newer version has the file's name, and what the save displaced is kept in {location}"
+            ));
         }
-        Err(error) if error.is_not_found() => false,
-        Ok(false) | Err(_) => return newer(),
+        fs_safety::UndoneExchange::Published(error) => {
+            return Ok(Displaced::Kept(format!(
+                "{refusal}; the save could not be undone ({error}), and what it displaced is kept in {location}"
+            )));
+        }
+        fs_safety::UndoneExchange::Stuck(error) => {
+            return refused(format!(
+                "another version could not be put back ({error}) and is kept in {location}"
+            ));
+        }
     };
-    if swapped {
-        if !matches!(
-            replacement.is_at(holding.root(), replacement.name),
-            Ok(true)
-        ) {
-            // Another program was faster than the exchange.
-            return match fs_safety::exchange_between(parent, name, holding.root(), replacement.name)
-            {
-                Ok(()) => newer(),
-                Err(error) => refused(format!(
-                    "a newer version could not be put back ({error}) and is kept in {location}"
-                )),
-            };
-        }
-    } else if let Err(error) =
-        // Someone removed the file, and with it the replacement.
-        fs_safety::rename_new_between(holding.root(), replacement.name, parent, name)
-    {
-        return refused(format!(
-            "what the save displaced could not be put back ({error}) and is kept in {location}"
-        ));
-    }
     let mut message = "what the file held has its name again".to_owned();
     // Before the replacement goes, so that a power cut can't leave neither.
     if let Err(error) = fs_safety::sync_directory(parent) {
         message.push_str(&format!("; restoration durability unconfirmed: {error}"));
     }
-    let cleanup = if swapped {
+    let cleanup = if replacement_left {
         fs_safety::unlink_within(holding.root(), replacement.name).map_err(resolve_error)
     } else {
         Ok(())

@@ -2326,6 +2326,7 @@ fn a_device_save_retains_the_folder_selected_for_its_lock() {
         path,
         b"saved".as_slice(),
         || verify_editor_text(&selected, path, "first", Some(revision)),
+        |folder, replaced| verify_editor_text(folder, replaced, "first", None).is_ok(),
         crate::fs_safety::sync_directory,
     )
     .unwrap();
@@ -2337,6 +2338,28 @@ fn a_device_save_retains_the_folder_selected_for_its_lock() {
         std::fs::read_to_string(elsewhere.join(path)).unwrap(),
         "second"
     );
+}
+
+#[test]
+fn a_version_that_arrives_as_a_save_lands_is_refused_and_stays() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("file");
+    std::fs::write(&path, "before").unwrap();
+    let other = path.clone();
+    crate::repository::editor_file::fixture_before_exchange(move || {
+        std::fs::write(other, "newer").unwrap();
+    });
+    let refused = write_with_sync(
+        directory.path(),
+        std::path::Path::new("file"),
+        "before",
+        "after",
+        crate::fs_safety::sync_directory,
+    )
+    .unwrap_err();
+    assert!(refused.contains("file changed on the device"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer");
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
 }
 
 #[test]

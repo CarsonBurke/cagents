@@ -823,6 +823,19 @@ fn verify_editor_write_root(
 }
 
 #[cfg(feature = "host")]
+const FILE_CHANGED: &str = "file changed on the device; reload before saving";
+
+#[cfg(feature = "host")]
+fn replace_refusal(refusal: crate::repository::editor_file::ReplaceRefusal) -> String {
+    use crate::repository::editor_file::ReplaceRefusal;
+
+    match refusal {
+        ReplaceRefusal::Changed => FILE_CHANGED.into(),
+        ReplaceRefusal::Failed(error) => error,
+    }
+}
+
+#[cfg(feature = "host")]
 fn write_editor_text(
     root: &std::path::Path,
     path: &std::path::Path,
@@ -850,8 +863,10 @@ fn write_editor_text(
             verify_file()?;
             verify_root()
         },
+        |folder, replaced| verify_editor_text(folder, replaced, expected, None).is_ok(),
         sync_parent,
-    )?;
+    )
+    .map_err(replace_refusal)?;
     // Rename can change ctime. Report the installed descriptor's revision
     // after publication, while the mutation lock still orders editor saves.
     let revision = revision.and_then(|_| crate::fs_safety::FileRevision::of(&published.file).ok());
@@ -1013,7 +1028,7 @@ fn verify_editor_text(
         None => read(root, path)? == expected,
     };
     if !matches {
-        return Err("file changed on the device; reload before saving".into());
+        return Err(FILE_CHANGED.into());
     }
     Ok(())
 }

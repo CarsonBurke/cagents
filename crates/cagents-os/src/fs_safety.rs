@@ -1640,6 +1640,66 @@ fn exchange_at(
     Ok(())
 }
 
+/// How [`undo_exchange`] left the two names.
+#[derive(Debug)]
+pub enum UndoneExchange {
+    /// The file has what the exchange took from it. The replacement is still
+    /// at its private name, to be removed, unless somebody removed it already.
+    Restored { replacement_left: bool },
+    /// A newer version has the file's name, and what the exchange took from it
+    /// is at the private one, to be kept.
+    Newer,
+    /// Why the file still has the replacement. What the exchange took from it
+    /// is at the private name, to be kept.
+    Published(io::Error),
+    /// Why a version other than the replacement is stuck at the private name,
+    /// where it is to be kept.
+    Stuck(String),
+}
+
+/// Gives `name` back after [`exchange_between`] put a replacement there and
+/// took something from it, to `staged`, that the caller refuses.
+///
+/// `is_replacement` answers whether an entry is the replacement, exactly as
+/// written. Any other entry that comes out of `name` is newer than what the
+/// first exchange took, and gets the name again. Nothing is removed here.
+pub fn undo_exchange(
+    directory: &Root,
+    name: &OsStr,
+    private: &Root,
+    staged: &OsStr,
+    is_replacement: impl Fn(&Root, &OsStr) -> Result<bool, ResolveError>,
+) -> UndoneExchange {
+    let exchanged = match is_replacement(directory, name) {
+        Ok(true) => match exchange_between(directory, name, private, staged) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return UndoneExchange::Published(error),
+        },
+        Err(error) if error.is_not_found() => false,
+        Ok(false) | Err(_) => return UndoneExchange::Newer,
+    };
+    if !exchanged {
+        // Someone removed the file, and with it the replacement.
+        return match rename_new_between(private, staged, directory, name) {
+            Ok(()) => UndoneExchange::Restored {
+                replacement_left: false,
+            },
+            Err(error) => UndoneExchange::Stuck(error.to_string()),
+        };
+    }
+    if matches!(is_replacement(private, staged), Ok(true)) {
+        return UndoneExchange::Restored {
+            replacement_left: true,
+        };
+    }
+    // Another program was faster than the exchange.
+    match exchange_between(directory, name, private, staged) {
+        Ok(()) => UndoneExchange::Newer,
+        Err(error) => UndoneExchange::Stuck(error.to_string()),
+    }
+}
+
 /// Whether `error`, from an exchange, says that the filesystem or the kernel
 /// has none, rather than that this one failed.
 #[must_use]

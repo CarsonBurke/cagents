@@ -152,6 +152,35 @@ fn saves_only_over_the_content_it_expects() {
 }
 
 #[test]
+fn a_version_that_arrives_as_the_save_lands_is_a_conflict_and_stays() {
+    let worktree = tempfile::tempdir().unwrap();
+    let file = worktree.path().join("notes.md");
+    std::fs::write(&file, "before\n").unwrap();
+    let other = file.clone();
+    cagents::repository::editor_file::fixture_before_exchange(move || {
+        std::fs::write(other, "newer\n").unwrap();
+    });
+    let refused = write(
+        &write_request(
+            worktree.path(),
+            "notes.md",
+            SaveExpectation::OneOf(vec![hash(b"before\n")]),
+        ),
+        None,
+        no_sync,
+    )
+    .unwrap();
+    assert_eq!(
+        refused,
+        FileWriteOutcome::Conflict {
+            disk_hash: hash(b"newer\n")
+        }
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "newer\n");
+    assert_eq!(std::fs::read_dir(worktree.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn overwrite_saves_whatever_is_there_and_reports_an_unconfirmed_sync() {
     let worktree = tempfile::tempdir().unwrap();
     std::fs::write(worktree.path().join("notes.md"), "changed elsewhere\n").unwrap();
