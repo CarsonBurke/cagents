@@ -11577,6 +11577,38 @@ mod repository_clone_navigation {
         assert!(app.refresh_ui.source_reload.due().is_some());
     }
 
+    /// New files are watched for beside a diff that lists them, with no panel
+    /// open, and not beside one that doesn't.
+    #[tokio::test]
+    async fn a_diff_of_an_untracked_file_has_new_ones_watched_for() {
+        let fixture = Fixture::new().await;
+        let (mut app, card) = fixture.app(false, false).await;
+        app.workspace.resize_viewport(2400.0);
+        let key = bind_sidebar(&mut app, &fixture, card);
+        std::fs::write(fixture.root.join("other.txt"), "changed\n").unwrap();
+        std::fs::write(fixture.root.join("new.txt"), "untracked\n").unwrap();
+        read_again(&mut app, &fixture, &key, card).await;
+        assert!(!app.workspace_shown());
+        for (path, area, watched) in [
+            ("other.txt", ChangeArea::Unstaged, false),
+            ("new.txt", ChangeArea::Untracked, true),
+        ] {
+            let task = open_change(&mut app, &key, path, area);
+            settle(&mut app, task).await;
+            drop(app.refresh_git_interest());
+            let interest = app
+                .refresh_ui
+                .git
+                .work
+                .get(&(key.project_id, key.worktree_id));
+            assert_eq!(
+                interest == Some(&crate::git_watch::Interest::Inspected),
+                watched,
+                "{path}"
+            );
+        }
+    }
+
     /// Two browsers on the fixture: the first editing current.txt without
     /// saving and focused, the second clean. other.txt is modified and
     /// new.txt untracked on disk, and Source Control shows both.
