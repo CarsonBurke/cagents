@@ -477,17 +477,15 @@ fn open_file(
         .map_err(versioned_refusal)?;
     let file = opened.path.display();
     let at = line.map_or_else(String::new, |line| format!(" at line {line}"));
+    let channel = channel_name(&opened.channel);
     let human = if opened.opened {
-        format!(
-            "Opened {file}{at} in a pane in channel {}.",
-            channel_name(&opened.channel)
-        )
+        format!("Opened {file}{at} in a pane in channel {channel}.")
     } else if let Some(line) = line {
         format!(
-            "{file} was already open there; it goes to line {line} unless the user is typing in it."
+            "{file} was already open in channel {channel}; it goes to line {line} unless the user is typing in it."
         )
     } else {
-        format!("{file} was already open there.")
+        format!("{file} was already open in channel {channel}.")
     };
     Ok(CommandOutput {
         command: "pane.open",
@@ -2094,7 +2092,9 @@ mod tests {
         server.join().unwrap();
         assert_eq!(
             output.human,
-            "src/lib.rs was already open there; it goes to line 120 unless the user is typing in it."
+            format!(
+                "src/lib.rs was already open in channel \"channel\" ({to}); it goes to line 120 unless the user is typing in it."
+            )
         );
 
         let served = model.clone();

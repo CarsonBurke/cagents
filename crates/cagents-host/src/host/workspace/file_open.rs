@@ -5,8 +5,8 @@
 //! line there instead of opening twice.
 //!
 //! An agent whose own pane doesn't say which channel that is needn't name one
-//! where `agent spawn` would find it: the one its lineage last belonged to, or
-//! else the one its working directory belongs to.
+//! where its lineage last belonged to a channel of its project, or else where
+//! the directory its session was started in belongs to one.
 //!
 //! An agent opens files where it could rename the channel: its own, one
 //! showing a pane it controls, or any with Full approvals. The file must
@@ -90,7 +90,7 @@ fn open_once(
     let (channel, beside) = destination(host, &model, mover, request.channel)?;
     authorize_channel(host, mover, &model, channel.id, "OpenFile", |id| {
         format!(
-            "Channel {id} wasn't created by and shows no pane of this session or the terminals and agents it started, so this agent can't open files in it. Open the file in your own channel, or message a session there with `cagents send`"
+            "Channel {id} wasn't created by and shows no pane of this session or the terminals and agents it started, so this agent can't open files in it. Name a channel you created or that shows your pane with `--channel CHANNEL` (`cagents channel list` lists the channels), or message a session there with `cagents send`"
         )
     })?;
     let (file, worktree, relative) = confine(&request.path, &checkouts(channel))?;
@@ -268,10 +268,13 @@ fn destination<'a>(
 }
 
 /// The channel an agent means without naming one, when `showing`, its own
-/// panes, aren't one pane in a channel. It is the one `agent spawn` would
-/// start an agent in: its worktree view's, or else the one its lineage last
-/// belonged to, if that is of the project it works in, or else its working
-/// directory's. A person's shell says nothing of a channel, so it names one.
+/// panes, aren't one pane in a channel: its worktree view's, or else the one
+/// its lineage last belonged to, or else that of the directory its session was
+/// started in. A person's shell says nothing of a channel, so it names one.
+///
+/// `agent spawn` also goes by the view and then the lineage, but keeps an
+/// agent in an earlier channel of another project, whose files `confine`
+/// would refuse here, and makes a new channel rather than go by a directory.
 fn inferred_channel(
     host: &SharedHost,
     model: &WorkspaceModel,

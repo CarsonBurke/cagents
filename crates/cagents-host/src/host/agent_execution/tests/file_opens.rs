@@ -648,6 +648,7 @@ fn an_agent_without_a_pane_opens_files_in_its_directorys_channel() {
     // Knowing the channel allows no more than naming it does.
     let error = open_as(LIMITED, &feature_file).unwrap_err();
     assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+    assert!(error.message.contains("--channel"), "{}", error.message);
 
     // Between two channels of the main checkout the directory can't say
     // which, but the one the agent last belonged to does.
