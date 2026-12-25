@@ -548,8 +548,9 @@ branch that's checked out doesn't have the commit, as after a switch to another 
 or while a rebase waits for a conflict to be resolved. A file opened from
 **Branch** goes on to the branch's new commits. If the change is discarded, the
 pane says **No changes left**. **Not checked** means that Git failed to say where
-the change is now; cagents asks again. A file you come back to opens on the line
-you left it at, even when lines were added or removed above it meanwhile.
+the change is now, so what you see may be out of date. cagents asks again at the
+next commit, or after a minute. A file you come back to opens on the line you left
+it at, even when lines were added or removed above it meanwhile.
 
 An edit you press in a chat opens as a diff once its worktree's changes are read.
 If the file has no uncommitted changes, or reading them takes more than a few
