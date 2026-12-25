@@ -759,10 +759,11 @@ impl Cagents {
         {
             changed |= !std::mem::replace(&mut self.device_ui.disk_notice.seen, true);
         }
-        if changed && self.session.is_some() && !self.settings_write_blocked {
-            return self.save_settings_task(false);
+        if changed {
+            self.save_window_view_task()
+        } else {
+            Task::none()
         }
-        Task::none()
     }
 
     pub(super) fn selected_project_removal_blocker(&self, project: ProjectId) -> Option<String> {

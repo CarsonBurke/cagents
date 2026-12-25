@@ -398,7 +398,7 @@ impl Cagents {
         self.save_window_view_task()
     }
 
-    fn save_window_view_task(&self) -> Task<Message> {
+    pub(super) fn save_window_view_task(&self) -> Task<Message> {
         let Some(save) = self.capture_window_view_save() else {
             return Task::none();
         };

@@ -352,8 +352,8 @@ impl Cagents {
             DiskFill::Room if before.said => {
                 let saved = std::mem::take(before).seen;
                 self.resolve_notice(NoticeKey::DiskNearlyFull);
-                if saved && self.session.is_some() && !self.settings_write_blocked {
-                    self.save_settings_task(false)
+                if saved {
+                    self.save_window_view_task()
                 } else {
                     Task::none()
                 }

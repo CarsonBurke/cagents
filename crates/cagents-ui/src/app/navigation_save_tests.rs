@@ -455,6 +455,50 @@ fn a_setting_is_saved_while_the_windows_store_refuses_its_layout() {
     assert!(app.settings_ui.save_error.is_none());
 }
 
+/// What the person has seen is the window's own to remember, whatever has
+/// become of settings.toml.
+#[tokio::test]
+async fn a_seen_notice_is_remembered_while_the_settings_file_cannot_be_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let (session, _) = SessionRuntime::open(
+        directory.path().join("window.sqlite3"),
+        crate::model::BootId::new("notice-without-settings"),
+    )
+    .unwrap();
+    let store = session.operation_store();
+    let mut app = context_inspector_test_app(false);
+    writable_settings(&mut app, directory.path());
+    app.settings_write_blocked = true;
+    app.session = Some(session);
+    let reading = device_load_ui::tests::reading;
+
+    drop(app.update(Message::DeviceLoad(reading(10, 20, 95))));
+    let entry = app.notices.recent().next().unwrap().id;
+    for (message, seen) in [
+        (Message::DismissNotice(entry), true),
+        // There is room again, so it is news the next time.
+        (Message::DeviceLoad(reading(10, 20, 50)), false),
+    ] {
+        let mut messages =
+            iced::runtime::task::into_stream(app.update(message)).expect("the view is saved");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let iced::runtime::Action::Output(cosmic::Action::App(
+                    Message::WindowViewSaved(result),
+                )) = messages.next().await.expect("the view is saved")
+                {
+                    return result.unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let view: WindowView =
+            serde_json::from_str(&store.load_window_view().unwrap().unwrap()).unwrap();
+        assert_eq!(view.saw_disk_is_full, seen);
+    }
+}
+
 /// Settings that can't be written keep neither an update nor a new window
 /// from having this window's panes on disk.
 #[tokio::test]
