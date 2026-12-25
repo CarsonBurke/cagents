@@ -5982,7 +5982,10 @@ fn an_agents_run_ends_where_its_projects_account_was_removed() {
     agent.chat.scan();
     let ended = run_ended(&agent.chat.host, run);
     assert_eq!(ended.state, RunState::Failed, "{ended:?}");
-    assert_eq!(ended.result.diagnostic.as_deref(), Some(ACCOUNT_ARCHIVED));
+    assert_eq!(
+        ended.result.diagnostic.as_deref(),
+        Some(PROJECT_ACCOUNT_ARCHIVED)
+    );
     assert_eq!(agent.chat.running(), []);
     assert_eq!(agent.chat.starts(&agent.chat.accounts.other), 0);
 }

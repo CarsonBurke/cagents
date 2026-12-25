@@ -80,6 +80,9 @@ pub(in crate::host) use waits::{
 
 /// What a run says that was to go on under an account the person archived.
 const ACCOUNT_ARCHIVED: &str = "Its account was archived, and it couldn't go on under another. Restore the account or choose another one.";
+/// As [`ACCOUNT_ARCHIVED`], where another may have room but its project chose
+/// that one.
+const PROJECT_ACCOUNT_ARCHIVED: &str = "Its account was archived, and its project used only that one. Restore the account, or choose another one for the project.";
 /// As [`ACCOUNT_ARCHIVED`], where nothing is left of the account to restore.
 const ACCOUNT_GONE: &str =
     "Its account was removed, so it can't go on by itself. Choose another account for it.";
@@ -1688,7 +1691,7 @@ impl<'a> Attempt<'a> {
             }
             let removed = !runs && on.as_ref().is_some_and(|on| accounts.is_removed(on));
             if removed && self.wait.project_chose && reach == Reach::Anywhere {
-                return Ok(Go::Ends(ACCOUNT_ARCHIVED));
+                return Ok(Go::Ends(PROJECT_ACCOUNT_ARCHIVED));
             }
             let duplicate = on.as_ref().filter(|_| !self.begin.original);
             let entry = duplicate.and_then(|on| accounts.entry_for(on));

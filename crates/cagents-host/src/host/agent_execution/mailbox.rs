@@ -1135,12 +1135,7 @@ fn leave_as(
             title: session.and_then(title_of).or(stated_title),
             device,
         };
-        let kept = id.map(|id| registry.message(id)).transpose()?.flatten();
-        if let Some(kept) = &kept
-            && (kept.from.lineage != from.lineage || kept.body != outgoing.body)
-        {
-            return Err("Another message already has this ID".into());
-        }
+        let kept = kept_message(&registry, id, &from, &outgoing.body)?;
         let (to, reply_to) = match (&kept, &outgoing.to) {
             // Its recipient may have closed or been renamed since.
             (Some(kept), _) => (kept.to.lineage, kept.reply_to),
@@ -1217,6 +1212,11 @@ fn leave_as(
     };
     let (message, wrote) = {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        // Another send with this ID may have kept its message since.
+        let kept = match kept {
+            Some(kept) => Some(kept),
+            None => kept_message(&registry, id, &from, &outgoing.body)?,
+        };
         let message = match kept {
             Some(kept) => kept,
             None => {
@@ -1270,6 +1270,22 @@ fn leave_as(
         },
         members,
     ))
+}
+
+/// The message already kept under `id`, which has to be this one.
+fn kept_message(
+    registry: &crate::host::model::Registry,
+    id: Option<MessageId>,
+    from: &Party,
+    body: &str,
+) -> Result<Option<Message>, String> {
+    let kept = id.map(|id| registry.message(id)).transpose()?.flatten();
+    match kept {
+        Some(kept) if kept.from.lineage != from.lineage || kept.body != body => {
+            Err("Another message already has this ID".into())
+        }
+        kept => Ok(kept),
+    }
 }
 
 /// Whether no usage limit keeps `recipient` from answering now: none stops it,

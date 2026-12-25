@@ -705,7 +705,7 @@ impl Continuations {
             let Some(wait) = registry.limit_wait(lineage)? else {
                 return Ok(None);
             };
-            Ok(self.forget(registry, &wait, stopped)?.then_some(wait))
+            Ok(self.forget(registry, host, &wait, stopped)?.then_some(wait))
         })?;
         forgotten.map_or(Ok(()), |wait| self.forgot(courier, host, &wait))
     }
@@ -719,7 +719,7 @@ impl Continuations {
         wait: &LimitWait,
         stopped: Option<(TerminalId, Turn)>,
     ) -> Result<bool, String> {
-        let forgotten = with_registry(host, |registry| self.forget(registry, wait, stopped))?;
+        let forgotten = with_registry(host, |registry| self.forget(registry, host, wait, stopped))?;
         if forgotten {
             self.forgot(courier, host, wait)?;
         }
@@ -732,6 +732,7 @@ impl Continuations {
     fn forget(
         &self,
         registry: &mut Registry,
+        host: &SharedHost,
         wait: &LimitWait,
         stopped: Option<(TerminalId, Turn)>,
     ) -> Result<bool, String> {
