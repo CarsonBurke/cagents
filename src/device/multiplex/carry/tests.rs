@@ -190,34 +190,62 @@ fn a_note_that_describes_no_session_is_refused() {
     }
 }
 
+/// A session that has much to send sends it first, so that what goes along
+/// stays within what the other version takes.
+#[test]
+fn a_session_is_handed_on_once_it_has_little_left_to_send() {
+    let (left, handed_on) = mpsc::channel();
+    let mut window = Attended::served(move |mut session, open, _| {
+        while session.outbound.bytes.len() < 2 * OUTBOUND_LIMIT {
+            session.outbound.push(Kind::Data, 9, &[0; MAX_PAYLOAD]);
+        }
+        let session = serve(session, open, || true)?.expect("a session to hand on");
+        left.send(session.outbound.bytes.len()).unwrap();
+        Ok(())
+    });
+    window.say(Kind::Ping, 0, &[0; 8]);
+    while window.frame().is_some() {}
+    assert!(handed_on.recv().unwrap() < OUTBOUND_LIMIT);
+
+    let null = || File::options().read(true).write(true).open("/dev/null");
+    let mut session = Bridged::new(null().unwrap(), null().unwrap());
+    session.outbound.bytes.extend(vec![0; NOTE_LIMIT + 1]);
+    assert!(session.write_down().is_err());
+}
+
 /// A program at the end of a link, as an update repoints it.
-struct Installed {
+struct Updated {
     directory: tempfile::TempDir,
     successor: Successor,
 }
 
-impl Installed {
+impl Updated {
     /// One whose later version runs `script` with the session's descriptor.
     fn whose_later_version(script: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let link = directory.path().join("cagents");
         symlink(directory.path(), &link).unwrap();
-        let successor = Successor::new(link, vec!["-c".into(), script.into()]).unwrap();
+        Self::at(link, directory, script)
+    }
+
+    fn at(link: PathBuf, directory: tempfile::TempDir, script: &str) -> Self {
+        let installed = Arc::new(Installed::new(link));
         Self {
             directory,
-            successor,
+            successor: Successor::new(installed, vec!["-c".into(), script.into()]),
         }
     }
 
-    fn update(&self) {
+    fn update_to(&self, program: &str) {
         let link = self.directory.path().join("next");
-        symlink("/bin/sh", &link).unwrap();
+        symlink(program, &link).unwrap();
         fs::rename(link, self.directory.path().join("cagents")).unwrap();
     }
 
     /// The answer once the later version was tried.
     fn answer(&mut self) -> bool {
         assert!(!self.successor.ready(), "answered without having tried it");
+        assert!(self.successor.rehearsal.is_some(), "tried nothing");
         let deadline = Instant::now() + REHEARSAL;
         while self.successor.rehearsal.is_some() {
             assert!(Instant::now() < deadline);
@@ -232,7 +260,7 @@ impl Installed {
 
 #[test]
 fn only_a_program_that_can_go_on_with_a_session_is_handed_one() {
-    let mut able = Installed::whose_later_version(
+    let mut able = Updated::whose_later_version(
         r#"test "$0 $1" = "--carry 2" && test "$(tail -c +5 <&2 | head -c 1)" = "{""#,
     );
     assert!(!able.successor.ready());
@@ -240,20 +268,32 @@ fn only_a_program_that_can_go_on_with_a_session_is_handed_one() {
         able.successor.rehearsal.is_none(),
         "tried what runs already"
     );
-    able.update();
+    able.update_to("/bin/sh");
     assert!(able.answer());
+    // Another one came while a stream was being opened, and wasn't tried.
+    able.update_to("/bin/cat");
+    let null = || File::options().read(true).write(true).open("/dev/null");
+    let session = Bridged::new(null().unwrap(), null().unwrap());
+    able.successor.become_with(&session);
 
-    // As 0.2.19 answers an argument it doesn't know. It isn't asked again.
-    let mut unable = Installed::whose_later_version("exit 2");
-    unable.update();
-    assert!(!unable.answer());
-    assert!(!unable.successor.ready());
-    assert!(unable.successor.rehearsal.is_none());
+    // As 0.2.19 answers an argument it doesn't know. It is asked again, but
+    // not at once.
+    let mut unable = Updated::whose_later_version("exit 2");
+    unable.update_to("/bin/sh");
+    for _ in 0..2 {
+        assert!(!unable.answer());
+        assert!(!unable.successor.ready());
+        assert!(unable.successor.rehearsal.is_none());
+        assert!(unable.successor.again > Instant::now());
+        unable.successor.again = Instant::now();
+    }
+    assert_eq!(unable.successor.pause, RETRY * 4);
 
-    // Between two versions there may be none.
-    let mut missing = Installed::whose_later_version("exit 0");
-    fs::remove_file(missing.directory.path().join("cagents")).unwrap();
+    // Between two versions there may be none, also when a session begins.
+    let directory = tempfile::tempdir().unwrap();
+    let link = directory.path().join("cagents");
+    let mut missing = Updated::at(link, directory, "exit 0");
     assert!(!missing.successor.ready());
-    missing.update();
+    missing.update_to("/bin/sh");
     assert!(missing.answer());
 }

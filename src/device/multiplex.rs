@@ -723,8 +723,9 @@ fn serve_by(
         if input_done && outbound.bytes.is_empty() {
             return Ok(None);
         }
-        // Whoever goes on can't wait for what a thread of this one opens.
-        if hand_on && greeted && !input_done && opening.is_empty() {
+        // Whoever goes on can't wait for what a thread of this one opens, and
+        // isn't given more to send than a session usually holds.
+        if hand_on && greeted && !input_done && opening.is_empty() && !outbound.full() {
             return Ok(Some(Bridged {
                 input,
                 output,
@@ -859,7 +860,12 @@ fn serve_by(
                         relays.insert(stream, relay);
                         outbound.push(Kind::Opened, stream, &[]);
                     }
-                    Err(refusal) => outbound.push(Kind::Refused, stream, &refusal.encode()),
+                    Err(refusal) => {
+                        outbound.push(Kind::Refused, stream, &refusal.encode());
+                        if refusal == Refusal::Stale {
+                            outbound.push(Kind::GoAway, 0, &[]);
+                        }
+                    }
                 }
             }
         }
