@@ -1304,7 +1304,7 @@ async fn run_instance<P>(
                                         compositor.replace(replacement),
                                     );
                                     recovery.restored(Instant::now());
-                                    log::info!("Graphics restored");
+                                    log::warn!("Graphics restored");
                                 }
                                 Err(error) => {
                                     log::error!(
