@@ -23,7 +23,7 @@ use crate::{
     agent::Provider,
     agent_execution::{
         Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement,
-        ProviderExit, ResultSummary, Run, State, Submit, Update, WAITS_FOR_SLOT,
+        ProviderExit, ResultSummary, Run, STARTED_ON, State, Submit, Update, WAITS_FOR_SLOT,
     },
     model::{
         AgentId, BootId, CardKind, ChannelId, HostIncarnation, HostSessionId, HostSessionProof,
@@ -853,7 +853,11 @@ fn forget_unstarted_launch(
 fn take_back_in(tx: &Transaction<'_>, mut run: Run, carry_on: bool) -> Result<Run, ExecutionError> {
     run.state = State::Accepted;
     run.finished_ms = None;
-    run.result = ResultSummary::default();
+    run.result = ResultSummary {
+        // Which account it starts on was settled for good.
+        diagnostic: started_on(&mut run),
+        ..Default::default()
+    };
     run.revision = run
         .revision
         .checked_add(1)
@@ -881,6 +885,13 @@ fn take_back_in(tx: &Transaction<'_>, mut run: Run, carry_on: bool) -> Result<Ru
         [],
     )?;
     Ok(run)
+}
+
+/// Takes from `run` what says which account its agent started on.
+fn started_on(run: &mut Run) -> Option<String> {
+    run.result
+        .diagnostic
+        .take_if(|said| said.starts_with(STARTED_ON))
 }
 
 /// How a confirmed update gave up `run`'s outcome, if it did.
@@ -3763,6 +3774,22 @@ impl Registry {
     /// created it, or its automation, named one. `None` where neither says.
     pub(crate) fn agent_hold(&self, agent: &Agent) -> Result<Option<Hold>, String> {
         agent_hold(&self.db, agent)
+    }
+
+    /// Whether nothing of `agent` was ever handed to its provider. A launch
+    /// that is under way, or that failed, counts as a start.
+    pub(crate) fn agent_never_started(&self, agent: &Agent) -> Result<bool, String> {
+        if agent.session.is_some() || agent.console.is_some() {
+            return Ok(false);
+        }
+        self.db
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM agent_runs r
+                     JOIN agent_dispatches d ON d.run = r.id WHERE r.agent = ?1)",
+                [agent.id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn latest_agent_run(&self, agent: AgentId) -> Result<Run, String> {
@@ -6697,6 +6724,9 @@ fn apply_run_update(
                 if result.diagnostic.is_none() {
                     result.diagnostic = went_on;
                 }
+            }
+            if state == State::Succeeded && result.diagnostic.is_none() {
+                result.diagnostic = started_on(&mut run);
             }
             if let Some(by) = stopped_by.filter(|_| state != State::Succeeded) {
                 result.diagnostic = Some(match result.diagnostic.take() {

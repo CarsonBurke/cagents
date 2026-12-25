@@ -292,7 +292,10 @@ Accounts pane and the status bar show which account they start on meanwhile. An
 automation goes by the same choice unless you name an account in it. Choose **Automatic** in Settings →
 Accounts to have cagents compare every account for each new chat; clear
 a project choice to inherit the provider's. Existing saved chats retain
-their previous account.
+their previous account. A new agent that still waits for a free slot starts on
+the account its project has by then, unless an account was named for it or
+cagents can't confirm that it keeps its permission mode there. An agent of your
+own that names no mode, with no default set, takes the new account's own.
 
 On **Automatic**, an account that may bill each use comes after every account on a plan
 with room. Before new work starts on such an account, cagents reads every plan whose

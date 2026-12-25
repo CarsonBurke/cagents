@@ -145,6 +145,13 @@ pub(super) fn started_control(child: &Child) -> String {
     format!("chat-started-agent-{}", child.agent)
 }
 
+/// Whether `child` may have ended before anything of it was sent, as one does
+/// whose account or channel is gone once its turn comes. The daemon knows.
+pub(super) fn may_never_have_run(child: &Child) -> bool {
+    use crate::agent_execution::State;
+    child.session.is_none() && matches!(child.run.state, State::Failed | State::Cancelled)
+}
+
 /// `row`, which opens what it names somewhere else than where it is listed,
 /// marked so by an Open arrow at its trailing edge while the pointer is
 /// over it or keyboard focus is on it. The row stays the one control: a
@@ -1121,7 +1128,8 @@ impl Runtime {
     /// The row of an agent the conversation started through cagents: its
     /// state's glyph, its provider's mark, its name and, where it differs,
     /// its model. Pressed, one that `opens` brings its own pane forward,
-    /// reopening it if it was closed; another is listed for what it did.
+    /// reopening it if it was closed, or its prompt if it ended before that
+    /// was sent; another is listed for what it did.
     fn started_agent_row<'a>(&'a self, child: &'a Child, opens: bool) -> Element<'a, Message> {
         let target = self.target;
         let (label, _) = crate::agent_execution::agent_label_parts(
@@ -1168,8 +1176,14 @@ impl Runtime {
             tip.push('\n');
             tip.push_str(said);
         }
+        let shown = if may_never_have_run(child) {
+            "pane, or its prompt in a new chat if that was never sent"
+        } else {
+            "pane"
+        };
         if opens {
-            tip.push_str("\nOpens its pane");
+            tip.push_str("\nOpens its ");
+            tip.push_str(shown);
         }
         let name = self.agent_name(child.provider, label, tip);
         let label = with_model(name, model);
@@ -1180,7 +1194,7 @@ impl Runtime {
                 design::ROW_ICON_SIZE,
             ))
             .name(if opens {
-                format!("{description}, opens its pane")
+                format!("{description}, opens its {shown}")
             } else {
                 description
             })
