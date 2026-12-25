@@ -190,7 +190,7 @@ export const DOC_GROUPS = [
         title: "Worktrees",
         file: "user-guide.md",
         lead: true,
-        sections: ["Worktrees", "Removing a worktree", "Preparing a worktree (.cagents/worktree.toml)"],
+        sections: ["Worktrees", "Making a worktree", "Removing a worktree", "Preparing a worktree (.cagents/worktree.toml)"],
         summary: "Give each task its own copy of the project, and remove it without losing anything.",
         search: {
           title: "Git worktrees for coding agents",

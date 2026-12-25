@@ -57,7 +57,11 @@ cagents work setup prepare .worktrees/my-feature --skip
   override variables cleared, keeping the worktree and completed copies intact
   if a command fails.
 
-If you made a worktree in the app without trusting its setup commands, open a
+`cagents work new BRANCH` makes a worktree and does all of this in one step,
+as the app does. It runs only trusted commands and names those that aren't.
+See [Making a worktree](user-guide.md#making-a-worktree).
+
+If you made a worktree without trusting its setup commands, open a
 terminal in that worktree to run them:
 
 ```sh
