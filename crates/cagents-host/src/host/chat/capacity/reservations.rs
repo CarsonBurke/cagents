@@ -10,8 +10,10 @@ pub(in crate::host) enum Holder {
     /// take the conversation until it ends.
     Owner,
     /// A read-only view of the saved conversation being opened or released. It
-    /// never runs or writes to the conversation, so it fences its own chat ID
-    /// and nothing else.
+    /// never runs or writes to the conversation, so it takes no slot and keeps
+    /// out no chat but one under its own ID. It does read the conversation's
+    /// files, so until it ends an update and the removal of its account or
+    /// worktree are refused, and a plain stop asks for confirmation.
     Reader,
 }
 

@@ -922,7 +922,7 @@ pub(super) fn status_from_state(state: &HostState) -> crate::terminal_ipc::ChatC
             .map(|(&id, record)| crate::terminal_ipc::ChatCapacityResident {
                 chat_id: id,
                 provider: record.session().launch.provider,
-                status: if state.chat_spawning.contains_key(&id) {
+                status: if state.chat_spawning.owner(&id).is_some() {
                     "starting".into()
                 } else if record.handle().is_read_only_history() {
                     "saved history only (no slot)".into()

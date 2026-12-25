@@ -1031,7 +1031,12 @@ fn releasing_a_reader_leaves_its_conversation_free_to_start() {
     host.lock().unwrap().native_chat_capacity = 1;
     let inspection = inspect(&host, source.id).unwrap();
     let release = PendingRelease::reserve(&host, &inspection).unwrap();
-    assert_eq!(usage(&host.lock().unwrap()), 0);
+    {
+        let status = status_from_state(&host.lock().unwrap());
+        assert_eq!((status.used, status.spawning), (0, 0));
+        assert_eq!(status.residents[0].status, "saved history only (no slot)");
+        assert!(status.residents[0].release_blocked.is_some());
+    }
     let starting = under_another_id(&source);
     let reservation = Reservation::new(&host, &starting).unwrap().unwrap();
     drop(release.close_worker(&host).unwrap().finish(&host).unwrap());
