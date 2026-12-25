@@ -1304,6 +1304,17 @@ enum OnRefusal {
     GoOn,
 }
 
+/// Keeps the other writers from going on to more files once one panics.
+struct StopOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Why a file wasn't written, in words.
 enum Unwritten {
     /// No place for its recovery copy, so nothing was touched.
@@ -1339,9 +1350,13 @@ impl Writer {
         }
         let changes: Vec<&FileChange> = self.files.changes.iter().collect();
         let written = self.write_each(&changes, back, OnRefusal::Stop);
+        // What had no room isn't tried again after a refusal, which is then
+        // the reason.
         if let Some(problem) = written
             .iter()
-            .find_map(|(_, result)| result.as_ref().err().map(Unwritten::problem))
+            .filter_map(|(_, result)| result.as_ref().err())
+            .min_by_key(|unwritten| matches!(unwritten, Unwritten::NoRoom(_)))
+            .map(Unwritten::problem)
         {
             // A write may fail after its text is in place.
             let landed = |change: &FileChange| {
@@ -1397,13 +1412,17 @@ impl Writer {
             result
         };
         let work = || {
+            let _stop = StopOnPanic(&refused);
             let mut done = Vec::new();
             while !stopped() {
                 let index = next.fetch_add(1, Ordering::Relaxed);
                 let Some(change) = changes.get(index) else {
                     break;
                 };
-                done.push((index, write(change)));
+                // Its other name may be among the files too. Looked up now, as
+                // links come and go between a change and its undo.
+                let linked = retained_save::hard_linked(&self.files.root, &change.path);
+                done.push((index, (!linked).then(|| write(change))));
             }
             done
         };
@@ -1428,14 +1447,15 @@ impl Writer {
         });
         done.sort_unstable_by_key(|(index, _)| *index);
         done.into_iter()
-            .map(|(index, result)| {
+            .filter_map(|(index, result)| {
                 let change = changes[index];
-                // There may have been no room for it beside the others.
+                // It was left for now, or there may have been no room for it
+                // beside the others.
                 let result = match result {
-                    Err(Unwritten::NoRoom(_)) if !stopped() => write(change),
+                    None | Some(Err(Unwritten::NoRoom(_))) if !stopped() => Some(write(change)),
                     result => result,
                 };
-                (change, result)
+                Some((change, result?))
             })
             .collect()
     }
