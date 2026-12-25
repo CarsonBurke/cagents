@@ -138,6 +138,7 @@ pub(super) fn close_only_method(method: &str) -> bool {
             | "exit_recovery_queue"
             | "recognize_sources"
             | "snapshot"
+            | "newest"
             | "presentation"
             | "presentation_codec"
             | "presentation_binary"

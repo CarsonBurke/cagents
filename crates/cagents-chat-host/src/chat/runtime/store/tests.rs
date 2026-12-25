@@ -1441,6 +1441,80 @@ fn a_reader_away_from_the_end_keeps_their_window_as_the_turn_grows() {
 /// around that message, the window went back to its start and ended
 /// inside it, so newer history was left unloaded below the reader.
 #[test]
+fn the_newest_rows_are_read_while_the_window_stays_with_its_reader() {
+    let shown = |window: &Window| {
+        window
+            .items
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>()
+    };
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    store
+        .apply(Event::History {
+            items: rows(0, 400),
+            has_earlier: true,
+            unfetched: None,
+        })
+        .unwrap();
+    store.window().unwrap();
+    store.seek(100).unwrap();
+    let held = store.window().unwrap();
+    assert!(held.has_later);
+
+    let mut newest = crate::chat::Snapshot::default();
+    store.newest_into(&mut newest).unwrap();
+    assert_eq!(newest.items.len(), WINDOW_ITEMS);
+    assert_eq!(newest.items.last().unwrap().id, "row-399");
+    assert!(newest.has_earlier);
+    assert!(!newest.has_later);
+    assert_eq!(newest.history.before, 400 - WINDOW_ITEMS as u64);
+    assert_eq!(newest.history.after, 0);
+    assert_eq!(
+        newest.text_copy_sources.conversation.len(),
+        newest.items.len()
+    );
+    assert!(!store.dirty, "the reader's window is still current");
+    assert_eq!(shown(&store.window().unwrap()), shown(&held));
+
+    // A message arrives before the reader's window is read again.
+    store
+        .apply(Event::Item(history_item("row-400", "message")))
+        .unwrap();
+    store.newest_into(&mut newest).unwrap();
+    assert_eq!(newest.items.last().unwrap().id, "row-400");
+    assert!(store.dirty, "the reader's window is still to be read");
+    let after = store.window().unwrap();
+    assert_eq!(shown(&after), shown(&held));
+    assert!(after.has_later);
+
+    // The reader pages back from where they are.
+    assert_eq!(store.earlier().unwrap(), PageResult::Cached);
+    store.newest_into(&mut newest).unwrap();
+    assert_eq!(newest.items.last().unwrap().id, "row-400");
+    let earlier = store.window().unwrap();
+    assert!(earlier.history.before < held.history.before);
+    assert!(earlier.items.iter().any(|item| item.id == held.items[0].id));
+
+    // The page a reader waits for still slides their full window once it
+    // comes.
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    store
+        .apply(Event::History {
+            items: rows(100, 100 + WINDOW_ITEMS),
+            has_earlier: true,
+            unfetched: None,
+        })
+        .unwrap();
+    store.window().unwrap();
+    assert_eq!(store.earlier().unwrap(), PageResult::AskProvider);
+    let waiting = (store.pending_earlier, store.pending_pivot);
+    assert!(waiting.0.is_some());
+    store.newest_into(&mut newest).unwrap();
+    assert_eq!((store.pending_earlier, store.pending_pivot), waiting);
+}
+
+#[test]
 fn a_seek_within_a_long_newest_message_holds_the_window_shown() {
     let mut store = Store::at(std::env::temp_dir()).unwrap();
     for n in 0..10 {

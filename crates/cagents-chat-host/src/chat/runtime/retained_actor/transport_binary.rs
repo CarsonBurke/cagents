@@ -210,6 +210,41 @@ impl RemoteActor {
             )
         })
     }
+    /// The conversation with its newest messages; see
+    /// [`Handle::newest`](crate::chat::runtime::Handle::newest).
+    pub(in crate::chat::runtime) fn newest(&self) -> Result<Snapshot, ReadFailure> {
+        let ended = self
+            .0
+            .final_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some();
+        let read = if ended {
+            None
+        } else {
+            self.read_by("newest", Instant::now() + READ_WAIT, |deadline| {
+                Ok(
+                    match self.answer_until::<Snapshot>("newest", json!([]), deadline)? {
+                        Ok(snapshot) => Ok(Some(snapshot)),
+                        Err(refusal) if refusal == UNKNOWN_METHOD => Ok(None),
+                        Err(refusal) => Err(refusal),
+                    },
+                )
+            })?
+        };
+        if let Some(mut snapshot) = read {
+            self.received(&mut snapshot);
+            return Ok(snapshot);
+        }
+        // What a helper that has ended, or predates this read, can give is
+        // the window its readers share, which may end before the newest
+        // messages.
+        self.snapshot(None)
+            .filter(|snapshot| !snapshot.has_later)
+            .ok_or_else(|| {
+                ReadFailure::from("The conversation's newest messages cannot be read".to_owned())
+            })
+    }
     /// Make a read-only request until it is answered or `deadline` passes.
     /// `attempt` keeps the helper's refusal, which is returned at once, apart
     /// from a failed exchange. An exchange the live helper did not finish is

@@ -1682,6 +1682,24 @@ impl LocalHandle {
         }
         Some(snapshot)
     }
+    /// The conversation with its newest messages, wherever its readers have
+    /// moved the window they share. That window and what was last published
+    /// of it stay as they are.
+    pub(crate) fn newest(&self) -> Result<Snapshot, String> {
+        let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
+        let mut snapshot = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Err(error) = store.publish_files(&mut snapshot) {
+            snapshot.error = Some(format!("Cannot read reported edits: {error}"));
+        }
+        store.newest_into(&mut snapshot)?;
+        snapshot.sampled_at = observed_at();
+        Ok(snapshot)
+    }
     /// The last publication is retained for other readers of the same revision.
     /// Readers that missed it receive the authoritative full snapshot instead.
     pub(crate) fn presentation(

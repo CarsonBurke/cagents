@@ -1162,25 +1162,19 @@ impl Server {
                 let (after,) = decode!((Option<u64>,));
                 let reset = self.actor.0.cache_reader.epoch();
                 let mut snapshot = self.actor.snapshot(after);
-                if let Some(snapshot) = &mut snapshot
-                    && let Some(loss) = self
-                        .journal
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .continuity_loss()?
-                {
-                    snapshot.error = Some(loss.reason.clone());
-                    snapshot.ready = false;
-                }
-                if let Some(snapshot) = &snapshot {
-                    self.remember_publication(
-                        snapshot.session_id.as_deref(),
-                        &snapshot.native_continuity,
-                    )?;
+                if let Some(snapshot) = &mut snapshot {
+                    self.prepare_snapshot(snapshot)?;
                 }
                 if let (Some(reads), Some(snapshot)) = (&self.reads, &snapshot) {
                     reads.cache_serial_snapshot(snapshot.clone(), reset);
                 }
+                value!(snapshot)
+            }
+            // Not kept for other readers, as a snapshot is: they are shown
+            // the window they share.
+            "newest" => {
+                let mut snapshot = self.actor.newest()?;
+                self.prepare_snapshot(&mut snapshot)?;
                 value!(snapshot)
             }
             "presentation" => {
@@ -1571,6 +1565,22 @@ impl Server {
             self.actor.stop_observed_detached()?;
         }
         reap_orphans(self.detached, self.actor.detached_cleanup_proved())
+    }
+
+    /// Makes a snapshot of the actor ready to leave this helper: it says that
+    /// continuity was lost, and the alias it names is committed first.
+    fn prepare_snapshot(&self, snapshot: &mut Snapshot) -> Result<(), String> {
+        let loss = self
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .continuity_loss()?;
+        if let Some(loss) = loss {
+            snapshot.error = Some(loss.reason);
+            snapshot.ready = false;
+        }
+        self.remember_publication(snapshot.session_id.as_deref(), &snapshot.native_continuity)?;
+        Ok(())
     }
 
     pub(super) fn publish_exit_queue(

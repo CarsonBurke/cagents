@@ -1794,6 +1794,7 @@ fn public_identity_responses_commit_aliases_before_returning_and_skip_unchanged_
         "inspect",
         "state",
         "snapshot",
+        "newest",
         "presentation",
         "resolve_source",
     ] {
@@ -1817,7 +1818,7 @@ fn public_identity_responses_commit_aliases_before_returning_and_skip_unchanged_
         fault.execute_batch("CREATE TRIGGER refuse_publication BEFORE INSERT ON metadata WHEN NEW.key='published_sources' BEGIN SELECT RAISE(ABORT,'fixture publication refusal'); END;").unwrap();
         let invoke = |server: &mut Server| {
             let args = match method {
-                "inspect" => json!([]),
+                "inspect" | "newest" => json!([]),
                 "state" => json!([0]),
                 "snapshot" => json!([null]),
                 "presentation" => json!([source.id, null]),
@@ -3905,6 +3906,8 @@ struct ServedHelper {
     actor: RemoteActor,
     fixture: Arc<Mutex<Fixture>>,
     requests: Arc<Mutex<Vec<(String, Value)>>>,
+    /// A method the helper predates.
+    lacks: Arc<Mutex<Option<&'static str>>>,
     stop: Arc<AtomicBool>,
     helper: Option<thread::JoinHandle<()>>,
 }
@@ -3918,9 +3921,11 @@ impl ServedHelper {
         let socket = fixture.server.socket.clone();
         let fixture = Arc::new(Mutex::new(fixture));
         let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let lacks = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let helper = {
             let (fixture, requests, stop) = (fixture.clone(), requests.clone(), stop.clone());
+            let lacks = lacks.clone();
             thread::spawn(move || {
                 while !stop.load(Ordering::Acquire) {
                     let mut fixture = fixture.lock().unwrap();
@@ -3940,7 +3945,9 @@ impl ServedHelper {
                         .unwrap()
                         .push((request.method.clone(), request.args.clone()));
                     // This deliberately models a pre-readiness protocol-2 helper.
-                    let response = if request.method == "watch" {
+                    let response = if request.method == "watch"
+                        || *lacks.lock().unwrap() == Some(request.method.as_str())
+                    {
                         Err(UNKNOWN_METHOD.into())
                     } else {
                         fixture.server.invoke(request)
@@ -3954,6 +3961,7 @@ impl ServedHelper {
             actor,
             fixture,
             requests,
+            lacks,
             stop,
             helper: Some(helper),
         }
@@ -3989,6 +3997,61 @@ impl Drop for ServedHelper {
             let _ = helper.join();
         }
     }
+}
+#[test]
+fn the_newest_messages_are_read_from_a_helper_whose_window_is_elsewhere() {
+    let served = ServedHelper::new(|server| {
+        let mut store = server.actor.0.store.lock().unwrap();
+        for n in 0..300 {
+            store
+                .apply(chat::Event::Item(chat::Item {
+                    id: format!("message-{n}"),
+                    role: chat::Role::Assistant,
+                    content: chat::ItemContent::Text {
+                        text: format!("Message {n}"),
+                        thinking: false,
+                        phase: Default::default(),
+                    },
+                    started_at: None,
+                    at: None,
+                }))
+                .unwrap();
+        }
+        store.seek(50).unwrap();
+    });
+    let shown = || {
+        let window = served.actor.snapshot(None).unwrap();
+        assert!(window.has_later);
+        window
+            .items
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>()
+    };
+    let held = shown();
+    let newest = served.actor.newest().unwrap();
+    assert_eq!(newest.items.last().unwrap().id, "message-299");
+    assert!(!newest.has_later);
+    assert_eq!(shown(), held, "the readers' window stays where it is");
+
+    // A helper that predates the read can give only the window its readers
+    // share. That is the newest messages once they are back at the end.
+    *served.lacks.lock().unwrap() = Some("newest");
+    let failure = served.actor.newest().unwrap_err();
+    assert!(!failure.transient, "{failure:?}");
+    served
+        .fixture
+        .lock()
+        .unwrap()
+        .server
+        .actor
+        .0
+        .store
+        .lock()
+        .unwrap()
+        .latest();
+    let newest = served.actor.newest().unwrap();
+    assert_eq!(newest.items.last().unwrap().id, "message-299");
 }
 #[test]
 fn replacement_proxy_reclaims_an_orphaned_unknown_receipt() {

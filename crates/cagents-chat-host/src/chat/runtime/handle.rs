@@ -1008,6 +1008,16 @@ impl Handle {
             Owner::Remote(remote) => remote.snapshot(after),
         }
     }
+    /// The conversation with its newest messages, wherever its readers have
+    /// moved the window [`Self::snapshot`] gives. It fails rather than give
+    /// older messages as the newest, as a helper that predates this read
+    /// would while a reader is elsewhere in the conversation.
+    pub fn newest(&self) -> Result<Snapshot, ReadFailure> {
+        match &self.0 {
+            Owner::Local(local) => Ok(local.newest()?),
+            Owner::Remote(remote) => remote.newest(),
+        }
+    }
     pub fn presentation_wire(
         &self,
         chat_id: crate::model::TerminalId,

@@ -966,21 +966,26 @@ impl RemoteActor {
             None => self.call("snapshot", json!([after])).ok().flatten(),
         };
         if let Some(snapshot) = snapshot.as_mut() {
-            self.0
-                .presented_generation
-                .fetch_max(snapshot.generation, Ordering::AcqRel);
-            if snapshot.exited && !snapshot.provider_parked {
-                let state = self.state();
-                snapshot.provider_parked = state.completed && state.provider_parked;
-            }
-            if let Some(frames) = self.0.frames.get() {
-                frames.recognize_snapshot(snapshot);
-            }
-            if self.shows_internal_prompts_as_users() {
-                crate::agent_execution::mailbox::recognize_internal_prompts(snapshot);
-            }
+            self.received(snapshot);
         }
         snapshot
+    }
+    /// Notes a snapshot the helper gave, and shows the prompts in it that
+    /// cagents or another agent sent as what they are.
+    pub(super) fn received(&self, snapshot: &mut Snapshot) {
+        self.0
+            .presented_generation
+            .fetch_max(snapshot.generation, Ordering::AcqRel);
+        if snapshot.exited && !snapshot.provider_parked {
+            let state = self.state();
+            snapshot.provider_parked = state.completed && state.provider_parked;
+        }
+        if let Some(frames) = self.0.frames.get() {
+            frames.recognize_snapshot(snapshot);
+        }
+        if self.shows_internal_prompts_as_users() {
+            crate::agent_execution::mailbox::recognize_internal_prompts(snapshot);
+        }
     }
     /// The newest generation this daemon has seen, in the published state or
     /// in a snapshot. Text streamed to a chat nobody watches moves the

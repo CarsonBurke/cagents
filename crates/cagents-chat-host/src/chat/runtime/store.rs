@@ -2999,6 +2999,56 @@ impl Store {
     pub(crate) fn items_for_test(&mut self) -> Vec<Arc<Item>> {
         self.window().unwrap().items
     }
+    /// Fills `snapshot` with the newest window of the conversation, as a
+    /// reader at its end is shown, wherever the window readers share was
+    /// moved to. That window, what changed since it was last read and the
+    /// page it waits for stay as they are.
+    pub(super) fn newest_into(
+        &mut self,
+        snapshot: &mut crate::chat::Snapshot,
+    ) -> Result<(), String> {
+        self.flush_append()?;
+        let dirty = self.dirty;
+        let end = self.end.take();
+        let first = self.first.take();
+        let newest = self.newest.take();
+        let reaches_end = std::mem::take(&mut self.reaches_end);
+        let middle = self.middle.take();
+        let forward = self.forward.take();
+        let slide = self.slide.take();
+        let paging = std::mem::take(&mut self.paging);
+        let reading = std::mem::replace(&mut self.reading, Reading::Newest);
+        let cached_earlier = std::mem::take(&mut self.cached_earlier);
+        let room = std::mem::take(&mut self.room);
+        let window_rank = std::mem::take(&mut self.window_rank);
+        let changed = self.changed.take();
+        let copy_projection = std::mem::take(&mut self.copy_projection);
+        let presented_cursors = std::mem::take(&mut self.presented_cursors);
+        let read = self.window_reusing(&mut Vec::new()).map(|window| {
+            self.publish_copy_sources(snapshot);
+            snapshot.items = window.items;
+            snapshot.has_earlier = window.has_earlier;
+            snapshot.has_later = window.has_later;
+            snapshot.history = window.history;
+        });
+        self.dirty = dirty;
+        self.end = end;
+        self.first = first;
+        self.newest = newest;
+        self.reaches_end = reaches_end;
+        self.middle = middle;
+        self.forward = forward;
+        self.slide = slide;
+        self.paging = paging;
+        self.reading = reading;
+        self.cached_earlier = cached_earlier;
+        self.room = room;
+        self.window_rank = window_rank;
+        self.changed = changed;
+        self.copy_projection = copy_projection;
+        self.presented_cursors = presented_cursors;
+        read
+    }
     pub(super) fn window_reusing(
         &mut self,
         previous: &mut Vec<std::sync::Arc<Item>>,
