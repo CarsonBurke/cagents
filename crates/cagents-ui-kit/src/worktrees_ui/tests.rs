@@ -407,6 +407,82 @@ fn the_pull_request_filter_keeps_the_main_checkout_and_the_matching_others() {
     );
 }
 
+/// What the pane's body draws as text, in order.
+fn body_texts(state: &State, projects: &[SidebarProject]) -> Vec<String> {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{
+        Layout, layout,
+        widget::{Operation, Tree},
+    };
+    struct Texts(Vec<String>);
+    impl Operation for Texts {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
+            self.0.push(text.to_owned());
+        }
+    }
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let view = View {
+        state,
+        projects,
+        editors: &[],
+        device: None,
+        current: None,
+        focused: true,
+        modal_open: false,
+        shortcuts: &shortcuts,
+    };
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut element = view.body();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(800.0, 400.0)),
+    );
+    let mut texts = Texts(Vec::new());
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+    texts.0
+}
+
+/// With only the worktrees that have a pull request listed, a query naming
+/// one without doesn't say that nothing mentions it.
+#[test]
+fn nothing_found_names_the_pull_request_filter_that_may_hide_it() {
+    let projects = vec![project(
+        "tools",
+        vec![
+            worktree("/src/tools", "main", 0),
+            worktree("/src/tools-a", "fix-login", 1),
+        ],
+    )];
+    let mut state = State::default();
+    drop(state.update(Action::Filter(SearchEvent::Input("login".into()))));
+    for (filter, detail) in [
+        (PullRequestFilter::Any, None),
+        (
+            PullRequestFilter::With,
+            Some("No project or worktree with a pull request mentions “login”."),
+        ),
+    ] {
+        state.set_pull_request_filter(filter);
+        state.refresh(1, &projects);
+        let drawn = body_texts(&state, &projects);
+        assert_eq!(
+            drawn
+                .iter()
+                .find(|text| text.contains("mentions"))
+                .map(String::as_str),
+            detail,
+            "{drawn:?}"
+        );
+    }
+}
+
 #[test]
 fn the_main_checkout_leads_and_a_query_keeps_what_it_finds() {
     let mut cagents = project(

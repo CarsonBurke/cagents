@@ -997,10 +997,16 @@ impl<'a> View<'a> {
         }
         let entries = &self.state.entries;
         if entries.is_empty() {
+            // The pull request filter may be what hides the one looked for.
+            let searched = match self.state.pull_requests {
+                PullRequestFilter::Any => "No project, branch or pull request",
+                PullRequestFilter::With => "No project or worktree with a pull request",
+                PullRequestFilter::Without => "No project or worktree without a pull request",
+            };
             return placeholder("No worktrees match")
                 .icon(Icon::Search.handle())
                 .detail(format!(
-                    "No project, branch or pull request mentions “{}”.",
+                    "{searched} mentions “{}”.",
                     self.state.filter.query().trim()
                 ))
                 .into();
