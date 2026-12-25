@@ -2,7 +2,9 @@
 use window_clipboard::mime::{AllowedMimeTypes, AsMimeTypes};
 
 use crate::core::clipboard::Kind;
-pub use crate::core::clipboard::{ReadError, ReadResult};
+pub use crate::core::clipboard::{
+    ReadError, ReadResult, WriteError, WriteResult,
+};
 use crate::futures::futures::channel::oneshot;
 use crate::task::{self, Task};
 
@@ -32,6 +34,9 @@ pub enum Action {
         contents: String,
         /// The guard evaluated by the windowing shell before writing.
         is_current: Box<dyn FnOnce() -> bool + Send>,
+        /// The channel to send the outcome, if anyone asked. It is dropped
+        /// when the guard refuses the write.
+        written: Option<oneshot::Sender<WriteResult>>,
     },
 
     /// Write the given contents to the clipboard.
@@ -43,6 +48,9 @@ pub enum Action {
         contents: Box<dyn AsMimeTypes + Send + Sync + 'static>,
         /// The guard evaluated by the windowing shell before writing.
         is_current: Box<dyn FnOnce() -> bool + Send>,
+        /// The channel to send the outcome, if anyone asked. It is dropped
+        /// when the guard refuses the write.
+        written: Option<oneshot::Sender<WriteResult>>,
     },
 
     #[allow(clippy::type_complexity)]
@@ -115,7 +123,23 @@ pub fn write_if<T>(
     task::effect(crate::Action::Clipboard(Action::WriteIf {
         contents,
         is_current: Box::new(is_current),
+        written: None,
     }))
+}
+
+/// Like [`write_if`], and produces the outcome of the write, or nothing when
+/// the guard refuses it.
+pub fn write_if_result(
+    contents: String,
+    is_current: impl FnOnce() -> bool + Send + 'static,
+) -> Task<WriteResult> {
+    task::oneshot(|written| {
+        crate::Action::Clipboard(Action::WriteIf {
+            contents,
+            is_current: Box::new(is_current),
+            written: Some(written),
+        })
+    })
 }
 
 /// Write the given contents to the primary clipboard.
@@ -166,7 +190,23 @@ pub fn write_data_if<Message>(
     task::effect(crate::Action::Clipboard(Action::WriteDataIf {
         contents: Box::new(contents),
         is_current: Box::new(is_current),
+        written: None,
     }))
+}
+
+/// Like [`write_data_if`], and produces the outcome of the write, or nothing
+/// when the guard refuses it.
+pub fn write_data_if_result(
+    contents: impl AsMimeTypes + Send + Sync + 'static,
+    is_current: impl FnOnce() -> bool + Send + 'static,
+) -> Task<WriteResult> {
+    task::oneshot(|written| {
+        crate::Action::Clipboard(Action::WriteDataIf {
+            contents: Box::new(contents),
+            is_current: Box::new(is_current),
+            written: Some(written),
+        })
+    })
 }
 
 /// Read from the primary clipboard
