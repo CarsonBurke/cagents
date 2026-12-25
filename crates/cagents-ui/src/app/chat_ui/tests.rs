@@ -25710,10 +25710,11 @@ fn closable_window(app: &mut Cagents) -> (cosmic::iced::window::Id, tempfile::Te
 fn the_window_closes_while_a_chat_only_reconnects() {
     let (mut app, card, target) = live_app_for(Provider::Claude, Some("reconnecting"));
     let (window, _directory) = closable_window(&mut app);
-    disconnected(app.chat_runtime_mut(target).unwrap());
+    app.chat_runtime_mut(target).unwrap().disconnected = true;
     let session = chat_runtime(&app, card).session.clone();
     drop(app.start_chat(card, session, chat::Intent::Restore, None, false));
-    assert!(app.chat_ui.attempt(card).is_some());
+    let attempt = app.chat_ui.attempt(card).expect("the chat reconnects");
+    assert_eq!(attempt.intent, chat::Intent::Restore);
 
     drop(app.update(Message::WindowCloseRequested(window)));
     assert_eq!(app.window_close_transient_blocker(), None);
