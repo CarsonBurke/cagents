@@ -22,7 +22,7 @@ use cagents_ui_kit::{
     pull_request_review::{self, ReviewSource},
     repository_widget::{
         self, ClosingSave, CompletionTarget, HunkStaging, LspIntent, RepositoryAction,
-        RepositoryRuntime, UnsavedText,
+        RepositoryFile, RepositoryRuntime, UnsavedText,
     },
     sidebar::{
         self, ActiveWorktreeKey, FileCommand, FileSearch, FolderListing, MutationKind,
@@ -326,12 +326,42 @@ impl<E: ProcessExecutor> OpenBatch<E> {
     }
 }
 
-/// Adds a line to the window's notices, keeping the ones not yet read.
+/// Adds a line to the window's notices, keeping the ones not yet read. One
+/// already waiting to be read isn't repeated.
 fn add_notice(notices: &mut Option<String>, added: String) {
     *notices = Some(match notices.take() {
+        Some(previous) if format!("\n{previous}\n").contains(&format!("\n{added}\n")) => previous,
         Some(previous) => format!("{previous}\n{added}"),
         None => added,
     });
+}
+
+/// What can say that its own notice no longer holds. Each has one notice at a
+/// time, which only it replaces or takes back.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum NoticeSource {
+    /// Reading the repository at this worktree.
+    Repository(PathBuf),
+    /// Git actions in this worktree.
+    Git(PathBuf),
+    /// The review alert being opened.
+    RequestedReview,
+    /// The connection review alerts arrive over.
+    ReviewWatch,
+    /// Passing on the review requests this window found.
+    ReviewReport,
+    /// The shortcut being typed in Settings.
+    Shortcut,
+    /// Copying an image: that it worked, or why not.
+    ImageCopy,
+    /// Showing a file in the file manager: that it worked, or why not.
+    FileReveal,
+}
+
+struct SourcedNotice {
+    text: String,
+    /// Kept once dismissed, so a condition that lasts isn't told again.
+    dismissed: bool,
 }
 
 /// A saved tab, reopened at startup.
@@ -468,6 +498,14 @@ struct Tab {
     open_buffer_path: Option<PathBuf>,
     /// Closing waits on the save started for it, and finishes when it lands.
     close_when_saved: bool,
+    /// Back or Forward to this tab's folder waits on the save started for
+    /// it: the step to take, and the selection it was asked for from, which
+    /// any later choice of a file or tab supersedes.
+    leaving_for_folder: Option<(Direction, u64)>,
+    /// The reader chose to discard this tab's edits as the window closes.
+    /// They go once every tab is settled, since cancelling a later question
+    /// keeps the window.
+    discard_on_exit: bool,
     /// The open file was deleted from the sidebar while it held unsaved
     /// edits: saving offers a new file rather than recreating it.
     deleted: bool,
@@ -1178,6 +1216,7 @@ pub struct Editor {
     /// Tells a palette's folder walk from an earlier palette's.
     quick_open_generation: u64,
     notice: Option<String>,
+    sourced_notices: BTreeMap<NoticeSource, SourcedNotice>,
     clipboard_read_failed: bool,
     /// The newest copy to the clipboard, so an image still being encoded
     /// doesn't replace what was copied after it.
@@ -1268,6 +1307,11 @@ struct PreferenceLanes {
     /// How many Reset all actions a successful settings write has carried to
     /// disk.
     resets_written: u64,
+    /// The shortcuts this editor last read or wrote successfully, for the
+    /// same comparison.
+    shortcuts_base: crate::preferences::EditorShortcuts,
+    /// [`Self::resets_written`] for the shortcuts.
+    shortcut_resets_written: u64,
 }
 
 impl PreferenceLanes {
@@ -1303,6 +1347,21 @@ impl PreferenceLanes {
         self.settings_base = settings;
         Ok(())
     }
+
+    /// Writes the shortcuts changed since the last write that succeeded, or
+    /// all of them while a Reset all has yet to reach the file.
+    fn write_shortcuts(
+        &mut self,
+        path: &Path,
+        shortcuts: crate::preferences::EditorShortcuts,
+        resets: u64,
+    ) -> Result<(), String> {
+        let base = (self.shortcut_resets_written >= resets).then_some(&self.shortcuts_base);
+        crate::preferences::save_shortcuts(path, base, &shortcuts)?;
+        self.shortcut_resets_written = resets;
+        self.shortcuts_base = shortcuts;
+        Ok(())
+    }
 }
 
 /// One capture of settings.toml.
@@ -1330,7 +1389,11 @@ enum PreferenceWrite {
         settings: SettingsWrite,
         enabled: bool,
     },
-    Shortcuts(crate::preferences::EditorShortcuts),
+    Shortcuts {
+        shortcuts: crate::preferences::EditorShortcuts,
+        /// As [`SettingsWrite::resets`].
+        resets: u64,
+    },
     Session(crate::preferences::Session),
 }
 
@@ -1339,7 +1402,7 @@ impl PreferenceWrite {
         match self {
             Self::Settings(_) => PreferenceFile::Settings,
             Self::Assistance { .. } => PreferenceFile::Assistance,
-            Self::Shortcuts(_) => PreferenceFile::Shortcuts,
+            Self::Shortcuts { .. } => PreferenceFile::Shortcuts,
             Self::Session(_) => PreferenceFile::Session,
         }
     }
@@ -1374,8 +1437,8 @@ impl PreferenceSave {
                 lanes.write_settings(&self.path, self.generation, settings)?;
                 crate::preferences::save_language_server_assistance(&self.path, enabled)
             }
-            PreferenceWrite::Shortcuts(shortcuts) => {
-                crate::preferences::save_shortcuts(&self.path, &shortcuts)
+            PreferenceWrite::Shortcuts { shortcuts, resets } => {
+                lanes.write_shortcuts(&self.path, shortcuts, resets)
             }
             PreferenceWrite::Session(session) => {
                 crate::preferences::save_session(&self.path, &session)
@@ -1682,6 +1745,7 @@ fn create_new_file(path: &Path, text: &str) -> Result<(), String> {
 fn review_panel<'a>(
     review: &'a pull_request_review::State,
     modal_open: bool,
+    room: cagents_ui_kit::repository_widget::CommentRoom,
     chords: &cagents_ui_kit::shortcut_hints::EditorChords,
 ) -> Element<'a, pull_request_review::Action> {
     if !review.is_open() {
@@ -1692,7 +1756,7 @@ fn review_panel<'a>(
         design::horizontal_rule(),
         review.summary(modal_open),
         review.notice(modal_open),
-        review.file_list(modal_open, chords),
+        review.file_list(modal_open, room, chords),
     ];
     widget::column::with_children(rows)
         .spacing(0)

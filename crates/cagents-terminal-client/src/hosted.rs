@@ -284,6 +284,9 @@ struct HostedPublishedState {
     typing_unanswered: AtomicUsize,
     /// Whether something typed may not have arrived, for the UI to read once.
     typing_lost: AtomicBool,
+    /// Whether a paste was held back after lost typing, for the UI to read
+    /// once.
+    paste_held: AtomicBool,
     scrollback_clear: Mutex<ScrollbackClearUpdates>,
     output_observation: Mutex<OutputObservation>,
     visibility: AtomicU8,
@@ -338,6 +341,7 @@ impl HostedPublishedState {
             input_resumed: AtomicBool::new(false),
             typing_unanswered: AtomicUsize::new(0),
             typing_lost: AtomicBool::new(false),
+            paste_held: AtomicBool::new(false),
             scrollback_clear: Mutex::default(),
             output_observation: Mutex::new(OutputObservation::default()),
             visibility: AtomicU8::new(Self::visibility_code(if visible {
@@ -710,6 +714,12 @@ impl HostedPublishedState {
                 },
             );
         }
+    }
+
+    /// A paste wasn't sent, as it followed lost typing too closely.
+    fn hold_paste(&self) {
+        self.paste_held.store(true, Ordering::Release);
+        self.request_semantic_wake();
     }
 
     /// This handle can't reach the terminal again, so nothing typed that still
@@ -1462,6 +1472,16 @@ impl HostedTerminalHandle {
         self.inner
             .published
             .typing_lost
+            .swap(false, Ordering::AcqRel)
+    }
+
+    /// Whether a paste wasn't sent because it followed lost typing without a
+    /// pause. Someone who types on is told once, by
+    /// [`Self::take_typing_lost`]; a paste is a whole that they expect to see.
+    pub fn take_paste_held(&self) -> bool {
+        self.inner
+            .published
+            .paste_held
             .swap(false, Ordering::AcqRel)
     }
 
@@ -2959,6 +2979,9 @@ fn serve_connection(
                 if !attached || last.elapsed() < TYPING_PAUSE {
                     *last = Instant::now();
                     published.typing_settled(1);
+                    if matches!(command, ClientCommand::Paste(..)) {
+                        published.hold_paste();
+                    }
                     continue;
                 }
                 *typing_held = None;

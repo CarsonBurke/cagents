@@ -686,6 +686,10 @@ pub struct PullRequestConversation {
     pub comments: Vec<PullRequestComment>,
     pub reviews: Vec<PullRequestReview>,
     pub truncated: bool,
+    /// The account it was read as, whose pending comments are in it. A device
+    /// with an older version doesn't say.
+    #[serde(default)]
+    pub viewer: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2304,6 +2308,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 // host's quota, exactly as for a successful request.
                 let headers =
                     &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()];
+                polling::observed(&repository.authority(), headers);
                 match polling::classify(&String::from_utf8_lossy(headers), polling::now()) {
                     Some(limit) => polling::failed(
                         &repository.authority(),
@@ -2353,6 +2358,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             {
                 let headers =
                     &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()];
+                polling::observed(&authority, headers);
                 let headers = String::from_utf8_lossy(headers);
                 // Titles in the data can say anything; only errors and headers
                 // speak of a limit.
@@ -2412,7 +2418,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 _ => "id author{login} body createdAt url viewerDidAuthor",
             };
             let query = format!(
-                "query($owner:String!,$name:String!,$number:Int!,$cursor:String){{repository(owner:$owner,name:$name){{pullRequest(number:$number){{{section}(first:50,after:$cursor){{nodes{{{fields}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
+                "query($owner:String!,$name:String!,$number:Int!,$cursor:String){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{{section}(first:50,after:$cursor){{nodes{{{fields}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
             );
             let mut cursor: Option<String> = None;
             for page in 0..4 {
@@ -2421,6 +2427,15 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     variables.push(("cursor", cursor.as_str().into()));
                 }
                 let data = self.graphql(&key.repository, &query, variables, cancellation)?;
+                if let Some(viewer) = data
+                    .pointer("/viewer/login")
+                    .and_then(serde_json::Value::as_str)
+                    && result.viewer.get_or_insert_with(|| viewer.to_owned()) != viewer
+                {
+                    return Err(GitHubError::Inspection(
+                        "The GitHub account changed while the discussion was read.".into(),
+                    ));
+                }
                 let connection = data
                     .pointer(&format!("/repository/pullRequest/{section}"))
                     .ok_or_else(|| {

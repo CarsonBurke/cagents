@@ -432,12 +432,7 @@ mod steward {
         let mut queue = Queue::new(1);
         queue
             .registry
-            .use_concurrency(crate::agent_execution::concurrency::Setting::fixed(
-                crate::agent_execution::concurrency::Limits {
-                    per_caller: 0,
-                    total: 0,
-                },
-            ));
+            .use_concurrency(crate::agent_execution::concurrency::Setting::fixed(0));
         queue.mark(&["a", "b"], Mode::Soft);
         let claim = queue.take();
         assert!(claim.accepted.is_none() && claim.firing.awaits_start());
@@ -479,6 +474,27 @@ mod steward {
         assert_eq!(queue.waiting(), ["a", "b"], "in its place");
         queue.enabled(true);
         assert!(queue.take().accepted.is_some());
+    }
+
+    #[test]
+    fn an_item_whose_run_stops_after_its_automation_was_off_says_why() {
+        let mut queue = Queue::new(1);
+        queue.mark(&["a", "b"], Mode::Soft);
+        let claim = queue.take();
+        let run = stopped_at_work(&mut queue.registry, &claim);
+        queue.enabled(false);
+        assert_eq!(queue.entry("a").state, State::Running);
+        queue.enabled(true);
+        stopped_by_limit(&mut queue.registry, run);
+        assert!(!queue.registry.agent_run_is_held(run).unwrap());
+        let agent = claim.firing.agent.unwrap();
+        queue.let_go(run, agent);
+        let entry = queue.entry("a");
+        assert_eq!(entry.state, State::Failed);
+        let note = entry.note.unwrap();
+        assert!(note.contains("paused and resumed"), "{note}");
+        assert_eq!(queue.waiting(), ["b"]);
+        assert!(queue.take().accepted.is_some(), "the next one starts");
     }
 
     #[test]
@@ -591,12 +607,7 @@ mod steward {
 
         queue
             .registry
-            .use_concurrency(crate::agent_execution::concurrency::Setting::fixed(
-                crate::agent_execution::concurrency::Limits {
-                    per_caller: 0,
-                    total: 0,
-                },
-            ));
+            .use_concurrency(crate::agent_execution::concurrency::Setting::fixed(0));
         let third = queue.take();
         assert!(third.accepted.is_none());
         queue
