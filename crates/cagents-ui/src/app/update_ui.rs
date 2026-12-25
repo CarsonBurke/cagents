@@ -31,6 +31,8 @@ pub(super) struct State {
     poll_retry: bool,
     listening_for_progress: Option<String>,
     review_deferred: bool,
+    /// Why the update waits for this window, as its notice last said.
+    awaits_window: Option<Cow<'static, str>>,
     /// Whether this window runs from an installation tree, the only place an
     /// install can leave it behind.
     watch_installation: bool,
@@ -894,7 +896,7 @@ impl State {
             .filter(|job| job.phase == UpdatePhase::Failed)
     }
 
-    fn updating(&self) -> bool {
+    pub(super) fn updating(&self) -> bool {
         self.applying || self.active_job().is_some()
     }
 
@@ -1067,6 +1069,16 @@ impl Cagents {
         let terminal_input_waits = interruptions
             .as_ref()
             .is_some_and(|impact| impact.terminal_input_waits);
+        // What this window would refuse the update for comes before why
+        // another one did.
+        let held_back = self
+            .window_update_blocker()
+            .map(|reason| format!("This window isn't ready to update. {reason}"))
+            .or_else(|| {
+                let notice = self.update_ui.job.as_ref()?.review_notice()?;
+                Some(notice.to_owned())
+            });
+        body.extend(held_back.map(notice_warning));
         if let Some(impact) = interruptions {
             body.push(notice_body(interruption_choice_summary(impact)));
         }
@@ -1371,6 +1383,14 @@ impl Cagents {
         None
     }
 
+    /// What keeps this window from the update whose review is asked again.
+    /// The review would cover the very thing the person has to deal with, so
+    /// this window shows it only once that is done.
+    fn renewed_review_awaits_window(&self, job: &UpdateJob) -> Option<Cow<'static, str>> {
+        job.review_notice()
+            .and_then(|_| self.window_update_blocker())
+    }
+
     pub(super) fn has_update_control(&self) -> bool {
         self.update_ui.updating()
             || self.update_ui.superseded.is_some()
@@ -1663,6 +1683,13 @@ impl Cagents {
         .spacing(space::S);
         let summary = waiting_summary(wait.conversations() + wait.terminals(), wait.terminals());
         let mut body = vec![heading.into(), notice_body(summary)];
+        // Said while there is time to deal with it, as the update asks this
+        // window only once the wait is over.
+        body.extend(
+            self.window_update_blocker().map(|reason| {
+                notice_warning(format!("This window isn't ready to update. {reason}"))
+            }),
+        );
         if !remaining.is_empty() {
             let rows: Vec<Element<'_, Message>> = remaining
                 .into_iter()
@@ -2031,11 +2058,73 @@ impl Cagents {
     }
 
     pub(super) fn resume_deferred_update_review(&mut self, task: Task<Message>) -> Task<Message> {
-        if !self.update_ui.review_deferred || self.other_modal_is_open() {
+        if !self.update_ui.review_deferred
+            || self.other_modal_is_open()
+            || self
+                .update_ui
+                .job
+                .as_ref()
+                .is_some_and(|job| self.renewed_review_awaits_window(job).is_some())
+        {
             return task;
         }
         self.update_ui.review_deferred = false;
+        self.say_update_awaits_window(None);
         Task::batch([task, self.update_update_ui(Action::Poll)])
+    }
+
+    /// Says that the update waits for this window because of `reason`, anew
+    /// when that changes, or takes it back.
+    fn say_update_awaits_window(&mut self, reason: Option<Cow<'static, str>>) {
+        if self.update_ui.awaits_window == reason {
+            return;
+        }
+        self.update_ui.awaits_window.clone_from(&reason);
+        match reason {
+            None => self.resolve_notice(NoticeKey::UpdateWaiting),
+            Some(reason) => self.say_update_waits(&reason),
+        }
+    }
+
+    /// Says once that an update waits for this window because of `reason`.
+    /// The update asks again for a while, and was confirmed in what may be
+    /// another window.
+    pub(super) fn say_update_waits(&mut self, reason: &str) {
+        let message = format!("An update is waiting for this window. {reason}");
+        if !self.notices.says(NoticeKey::UpdateWaiting, &message) {
+            self.report_notice(
+                TransientNotice::warning(Raised::Asked, message).with_key(NoticeKey::UpdateWaiting),
+            );
+        }
+    }
+
+    /// Withdraws that an update waits for this window, which it lets go. One
+    /// that couldn't be saved goes on saying why: the review leaves that to it.
+    pub(super) fn end_update_wait(&mut self) {
+        let unsaved = self
+            .notices
+            .recent()
+            .find(|entry| {
+                entry.notice.key == Some(NoticeKey::UpdateWaiting)
+                    && entry.notice.severity == NoticeSeverity::Error
+            })
+            .and_then(|entry| entry.notice.details.clone());
+        self.notices.resolve(NoticeKey::UpdateWaiting);
+        if let Some(error) = unsaved {
+            self.say_not_ready_for_update(&error);
+        }
+    }
+
+    /// Says that an update found this window unable to save itself.
+    pub(super) fn say_not_ready_for_update(&mut self, error: &str) {
+        self.status = Some(
+            TransientNotice::failure(
+                Raised::Background,
+                "This window wasn't ready for the update, so nothing was updated.",
+                error,
+            )
+            .with_key(NoticeKey::UpdatePreparation),
+        );
     }
 
     fn apply_update_action(&mut self, action: Action) -> Task<Message> {
@@ -2519,17 +2608,21 @@ impl Cagents {
                                     != Some(&confirmation.nonce)
                                     && self.update_ui.set_aside.is_none()
                             });
-                        self.update_ui.review_deferred =
-                            confirmation.is_some() && self.other_modal_is_open();
+                        let awaits_window =
+                            confirmation.and_then(|_| self.renewed_review_awaits_window(&job));
+                        self.update_ui.review_deferred = confirmation.is_some()
+                            && (self.other_modal_is_open() || awaits_window.is_some());
                         self.update_ui.confirmation = confirmation
                             .filter(|_| !self.update_ui.review_deferred)
                             .cloned();
+                        self.say_update_awaits_window(awaits_window);
                         let offer = self.offer_update_resume(&job);
                         self.update_ui.job = Some(job);
                         return Task::batch([offer, followup]);
                     }
                     Ok(None) => {
                         self.update_ui.review_deferred = false;
+                        self.say_update_awaits_window(None);
                         self.update_ui.poll_retry = self.update_ui.updating();
                         if !self.update_ui.poll_retry {
                             self.withdraw_update_failure();

@@ -24,6 +24,8 @@ pub(super) struct Dialogs {
     pub(super) dirty_repository_close: Option<DirtyRepositoryClose>,
     pub(super) chat_close_confirm: Option<chat_close::ChatCloseConfirm>,
     pub(super) transient_work_close: Option<window::Id>,
+    /// What that question waits for, when the close was asked for here.
+    pub(super) awaited_close: Option<AwaitedClose>,
     /// Why the window that [`Self::transient_work_close`] asks about couldn't
     /// be saved, once that alone keeps it open.
     pub(super) close_save_error: Option<String>,
@@ -31,6 +33,17 @@ pub(super) struct Dialogs {
     /// The update the question above holds, when it isn't a close: it goes on
     /// once the person lets go of what it loses.
     pub(super) update_losing_changes: Option<update_ui::Action>,
+}
+
+/// What a window close that was asked for waits for. The window closes by
+/// itself, and says so, only while nothing but chats held it.
+pub(super) struct AwaitedClose {
+    pub(super) asked: Instant,
+    /// The chats that held it, whether or not they still do.
+    pub(super) chats: HashSet<CardId>,
+    /// Something else held it, such as a comment being posted, whose end the
+    /// person reads before the window goes.
+    pub(super) other: bool,
 }
 
 /// Asks what to do with `window`, which couldn't be saved for `error`. That
@@ -803,7 +816,9 @@ impl Cagents {
                 );
             }
         }
-        let (title, detail) = if let Some(blocker) = self.window_close_transient_blocker() {
+        let blocker = self.window_close_transient_blocker();
+        let closes_by_itself = blocker.is_some() && self.closes_once_chats_settle();
+        let (title, detail) = if let Some(blocker) = blocker {
             ("Keep unsaved work before closing", Cow::Borrowed(blocker))
         } else if let Some(lost) = self.unsent_changes_lost_by(LeavingBy::Close) {
             controls.push(
@@ -821,14 +836,17 @@ impl Cagents {
                 Cow::Borrowed("The pending work is complete. Cancel this dialog and close again."),
             )
         };
+        let mut body: Vec<Element<'_, Message>> =
+            vec![design::title(title).into(), notice_detail(detail)];
+        if closes_by_itself {
+            body.push(notice_detail(
+                "The window closes by itself after that, unless something goes wrong.",
+            ));
+        }
         Some(dialog_ui::overlay(
             dialog_ui::confirmation_surface(
                 dialog_ui::Question::CloseWithUnsavedWork,
-                widget::column::with_children(vec![
-                    design::title(title).into(),
-                    notice_detail(detail),
-                ])
-                .spacing(space::M),
+                widget::column::with_children(body).spacing(space::M),
                 widget::row::with_children(controls)
                     .spacing(space::S)
                     .wrap(),

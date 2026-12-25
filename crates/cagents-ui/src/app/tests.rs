@@ -168,6 +168,29 @@ fn cancelled_update_unfreezes_the_existing_window() {
     assert!(app.workspace.focused().is_some());
 }
 
+/// A window let go by an update that another window refused has nothing left
+/// to say about it.
+#[test]
+fn a_window_an_update_lets_go_keeps_no_notice_of_it() {
+    let mut app = context_inspector_test_app(false);
+    for (action, stands) in [
+        (instance::UiUpdateAction::Prepare, true),
+        (instance::UiUpdateAction::Cancel, false),
+    ] {
+        let (response, _answer) = std::sync::mpsc::sync_channel(1);
+        drop(app.update(Message::UiUpdate(instance::UiUpdateRequest {
+            action,
+            response,
+        })));
+        assert_eq!(app.notice_stands(NoticeKey::UpdatePreparation), stands);
+    }
+    assert!(
+        !app.notices
+            .recent()
+            .any(|entry| entry.notice.message.contains("pdate"))
+    );
+}
+
 #[test]
 fn update_freeze_drains_diff_basis_resolution_without_accepting_new_choices() {
     let mut app = context_inspector_test_app(true);
@@ -1658,6 +1681,40 @@ fn pending_pull_request_checkout_fences_actual_window_close_and_update_dispatch(
     assert!(app.window_update_blocker().is_none());
 }
 
+/// Its question promises no such close, and the refusal is for the person to
+/// read.
+#[test]
+fn a_window_held_by_a_pull_request_stays_when_that_is_refused() {
+    let mut app = context_inspector_test_app(false);
+    let storage = tempfile::tempdir().unwrap();
+    window_close::attach_writer(&mut app, storage.path());
+    let (card, task) = app.add_pull_requests_card("/fixture".into());
+    drop(task);
+    let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
+        panic!("review card")
+    };
+    let ticket = pane.review.fixture_existing_checkout_pending();
+    let generation = pane.review.selection_generation();
+    let window = window::Id::unique();
+    app.core.set_main_window_id(Some(window));
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
+
+    drop(app.update(Message::PullRequestReview {
+        card,
+        action: pull_request_review::Action::ExistingCheckout(
+            pull_request_review::checkout_ui::Action::Finished {
+                generation,
+                ticket,
+                result: Err("Reconciliation refused; checkout preserved.".into()),
+            },
+        ),
+    }));
+    assert!(app.window_close_transient_blocker().is_none());
+    assert!(app.window_exit.window_close_save.is_none());
+    assert!(app.window_exit.exit.is_none());
+}
+
 #[test]
 fn automation_draft_reopen_keeps_editor_responsive_without_foreground_refresh() {
     let mut app = context_inspector_test_app(false);
@@ -2958,7 +3015,7 @@ fn a_window_view_saves_each_open_inspector_and_reads_one_from_before_them() {
     writable_settings(&mut app, directory.path());
     let card = app.workspace.focused().unwrap();
     app.open_pane_inspector_now(card);
-    let view = app.capture_settings_save().unwrap().view;
+    let view = app.capture_window_view();
     assert_eq!(view.open_inspectors, Some(vec![card]));
     assert!(
         view.context_inspector_open,
@@ -13403,16 +13460,16 @@ fn saved_title_overrides_keep_durable_and_recent_panes_without_orphans() {
     for id in [durable, recent_id, orphan] {
         app.chrome_ui.user_titles.insert(id, "Custom title".into());
     }
-    let saved = app.capture_settings_save().unwrap();
-    assert_eq!(saved.view.user_titles.len(), 2);
-    assert!(saved.view.user_titles.contains_key(&durable));
-    assert!(saved.view.user_titles.contains_key(&recent_id));
+    drop(app.save_settings_task(false));
+    let saved = app.capture_window_view();
+    assert_eq!(saved.user_titles.len(), 2);
+    assert!(saved.user_titles.contains_key(&durable));
+    assert!(saved.user_titles.contains_key(&recent_id));
     assert!(!app.chrome_ui.user_titles.contains_key(&orphan));
     app.recently_closed.clear();
+    drop(app.save_settings_task(false));
     assert!(
-        !app.capture_settings_save()
-            .unwrap()
-            .view
+        !app.capture_window_view()
             .user_titles
             .contains_key(&recent_id)
     );

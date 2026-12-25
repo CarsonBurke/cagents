@@ -169,6 +169,9 @@ pub(super) enum NoticeKey {
     TerminalRelease,
     /// Putting the conversations that lost their connection back on it.
     ChatReattach,
+    /// Saving this window for an update that is about to install, which the
+    /// update letting it go again withdraws, or that it couldn't be.
+    UpdatePreparation,
     /// A window whose first startup could not verify its recovered workspace.
     StartupRecovery,
     /// Saved panes that still need attention after the window opens.
@@ -180,8 +183,9 @@ pub(super) enum NoticeKey {
     /// A slot the workspace has no room for, past Panes side by side.
     SlotLimit,
     WindowCloseSave,
-    /// A confirmed update waiting for this window to be ready. The window
-    /// getting ready, or the update ending, withdraws it.
+    /// An update waiting for this window to be ready, or for its review to be
+    /// answered here once it is. The window getting ready, or the update
+    /// ending, withdraws it.
     UpdateWaiting,
     /// A job whose update could not be verified.
     UpdateVerification(String),

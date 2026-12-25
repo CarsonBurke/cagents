@@ -1041,6 +1041,7 @@ impl Cagents {
                 return Task::none();
             }
             Action::UpgradeCommitted(target, ready, result) => {
+                self.chat_ui.rebinding.remove(&target);
                 match result {
                     Ok(()) => {
                         if let Some(Phase::Starting(attempt)) =
@@ -1074,6 +1075,7 @@ impl Cagents {
                 return self.expire_reopening_chats(deadline);
             }
             Action::ResumeCommitted(target, ready, result) => {
+                self.chat_ui.rebinding.remove(&target);
                 match result {
                     Ok(()) => {
                         if let Some(Phase::Starting(attempt)) =
