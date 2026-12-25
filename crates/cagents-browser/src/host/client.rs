@@ -27,6 +27,8 @@ const SWITCHES: &[(&str, Option<&str>)] = &[
         "enable-features",
         Some("Vulkan,DefaultANGLEVulkan,VulkanFromANGLE"),
     ),
+    // Chromium's own sign-in window has nowhere to open: the host is asked.
+    ("disable-chrome-login-prompt", None),
 ];
 
 /// The store the person's profile keeps its cookie key in, which the pane
@@ -631,6 +633,9 @@ wrap_load_handler! {
             );
             if main {
                 host::committed(self.pane.0);
+                if browser.as_deref().and_then(page_status) != Some(401) {
+                    host::sign_in_taken(self.pane.0);
+                }
                 let arrival = arrival(transition_type);
                 let unverified = !self.pane.1
                     && browser.as_deref().is_some_and(|browser| host::unverified(self.pane.0, browser));
@@ -641,7 +646,54 @@ wrap_load_handler! {
                 }
             }
         }
+
+        fn on_load_end(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            http_status_code: ::std::os::raw::c_int,
+        ) {
+            let (Some(browser), Some(frame)) = (browser, frame) else { return };
+            if !self.pane.1 && frame.is_main() == 1 {
+                let url = CefString::from(&frame.url()).to_string();
+                host::answered(self.pane.0, browser, &url, http_status_code == 401);
+            }
+        }
+
+        // Chromium's own page took the place of the one that failed, with no
+        // start of a load to tell of it. A refusal without a page of its own
+        // is one.
+        fn on_load_error(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            error_code: Errorcode,
+            _error_text: Option<&CefString>,
+            failed_url: Option<&CefString>,
+        ) {
+            let (Some(browser), Some(frame)) = (browser, frame) else { return };
+            if !self.pane.1 && frame.is_main() == 1 {
+                let url = text(failed_url).unwrap_or_default();
+                if error_code != Errorcode::ABORTED {
+                    host::sign_in_question_gone(self.pane.0);
+                }
+                // Any refusal or fault without a page, so the page's own
+                // status tells which.
+                if error_code == Errorcode::HTTP_RESPONSE_CODE_FAILURE
+                    && page_status(browser) == Some(401)
+                {
+                    host::answered(self.pane.0, browser, &url, true);
+                }
+                host::load_failed(self.pane.0, &url);
+            }
+        }
     }
+}
+
+/// The status the server gave the page `browser` shows.
+fn page_status(browser: &Browser) -> Option<::std::os::raw::c_int> {
+    let entry = browser.host()?.visible_navigation_entry()?;
+    Some(entry.http_status_code())
 }
 
 /// How a main frame's new document came, from the navigation's transition.
@@ -764,6 +816,20 @@ wrap_resource_request_handler! {
     }
 }
 
+wrap_task! {
+    struct ChallengedBuilder {
+        pane: PaneId,
+        url: String,
+        callback: AuthCallback,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            host::challenged(self.pane, &self.url, &self.callback);
+        }
+    }
+}
+
 wrap_resource_request_handler! {
     struct RefusedBuilder;
 
@@ -858,6 +924,9 @@ wrap_request_handler! {
                     host::certificate_gone(self.pane.0);
                 }
                 let url = request.map(|request| CefString::from(&request.url()).to_string());
+                if main {
+                    host::sign_in_goes(self.pane.0, url.as_deref());
+                }
                 return url.is_some_and(|url| !host::may_browse(&url, main)).into();
             }
             let main = frame.as_ref().is_none_or(|frame| frame.is_main() == 1);
@@ -929,6 +998,32 @@ wrap_request_handler! {
                 .then(|| MainResponseBuilder::new(self.pdf.clone()))
         }
 
+        // Said on CEF's IO thread of everything the page loads, by its address
+        // alone. A proxy, and the schemes that sign the person in with this
+        // computer's own account, get no answer.
+        fn auth_credentials(
+            &self,
+            _browser: Option<&mut Browser>,
+            origin_url: Option<&CefString>,
+            is_proxy: ::std::os::raw::c_int,
+            _host: Option<&CefString>,
+            _port: ::std::os::raw::c_int,
+            _realm: Option<&CefString>,
+            scheme: Option<&CefString>,
+            callback: Option<&mut AuthCallback>,
+        ) -> ::std::os::raw::c_int {
+            let known = text(scheme).is_some_and(|scheme| {
+                ["basic", "digest"].iter().any(|known| scheme.eq_ignore_ascii_case(known))
+            });
+            let (Some(url), Some(callback)) = (text(origin_url), callback) else { return 0 };
+            if self.pane.1 || is_proxy != 0 || !known {
+                return 0;
+            }
+            let mut task = ChallengedBuilder::new(self.pane.0, url, callback.clone());
+            post_task(ThreadId::UI, Some(&mut task));
+            1
+        }
+
         // Chromium asks only for the page a pane opens, and refuses the
         // certificate of anything else it loads.
         fn on_certificate_error(
@@ -962,6 +1057,7 @@ wrap_request_handler! {
         ) {
             host::dialog_gone(self.pane.0);
             host::drop_gone(self.pane.0);
+            host::forget_sign_in(self.pane.0);
             let detail = text(error_string).unwrap_or_default();
             let reason = format!("the page's process ended ({:?}, code {error_code}) {detail}", status.as_ref());
             host::send(Event::Terminated { pane: self.pane.0, reason: reason.trim_end().to_owned() }, Vec::new());

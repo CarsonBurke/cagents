@@ -176,6 +176,16 @@ struct Pane {
     asked: bool,
     /// They want no more of its dialogs.
     silenced: bool,
+    /// Where servers asked who the person is, and were refused, latest last.
+    /// Anything a page loads can be among them: see [`challenged`].
+    challenges: VecDeque<String>,
+    /// What they sign in with, until the server that asked asks again.
+    signing_in: Option<SignIn>,
+    /// The address that was given an answer, until its page opens.
+    tried: Option<String>,
+    /// The origin they signed in to by HTTP's own means, while its pages
+    /// show: see [`sign_in`].
+    signed_in: Option<String>,
     /// Keeps the observer that hears which DevTools target the pane is,
     /// until it has.
     devtools: Option<Registration>,
@@ -309,6 +319,10 @@ impl Pane {
             dialog: None,
             stands_at: None,
             cut_off: false,
+            challenges: VecDeque::new(),
+            signing_in: None,
+            tried: None,
+            signed_in: None,
             waiting: VecDeque::new(),
             leaving: None,
             asked: false,
@@ -347,6 +361,16 @@ struct Menu {
     frame: String,
 }
 
+/// What the person signs in with, at an address without a fragment.
+struct SignIn {
+    url: String,
+    name: wire::Secret,
+    password: wire::Secret,
+}
+
+/// The most addresses kept in [`Pane::challenges`].
+const MAX_CHALLENGES: usize = 64;
+
 /// A page's JavaScript dialog that waits for the person, whom the UI asks,
 /// or, with nothing shown, for the agent's `Page.handleJavaScriptDialog`.
 /// CEF hears an agent's answer itself and then resets the dialog state,
@@ -368,12 +392,17 @@ enum Reply {
         place: Place,
         certificate: Vec<u8>,
     },
+    /// The page at this address, which the server refused to open to someone
+    /// it doesn't know. Nothing waits: signed in, it is loaded again.
+    SignIn(String),
 }
 
 impl Reply {
     fn give(self, accept: bool, text: Option<&CefString>) {
         match self {
             Self::Script(callback) => callback.cont(accept.into(), text),
+            // Answered by `sign_in`. Refused, the server's page stays.
+            Self::SignIn(_) => {}
             Self::Certificate { callback, .. } if !accept => callback.cancel(),
             Self::Certificate {
                 callback,
@@ -407,7 +436,7 @@ impl Question {
 
     /// The browser asks it, not the page, which can't be told to stop.
     fn browsers(&self) -> bool {
-        self.unload() || self.certificate()
+        self.unload() || self.certificate() || matches!(self.reply, Reply::SignIn(_))
     }
 
     /// A navigation waits on it for its server's certificate.
@@ -757,6 +786,7 @@ pub fn handle(request: Option<Request>) {
         | Request::Paste { pane, .. }
         | Request::ContextMenu { pane, .. }
         | Request::AnswerDialog { pane, .. }
+        | Request::SignIn { pane, .. }
         | Request::SetDriven { pane, .. }
         | Request::SetConnected { pane, .. }
         | Request::FetchPdf { pane, .. }
@@ -975,18 +1005,7 @@ pub fn handle(request: Option<Request>) {
             pane,
             fresh: false,
             past_cache,
-        } => {
-            let cut_off = with_host(|host| Some(host.panes.get(&pane)?.cut_off)) == Some(true);
-            if let Some(browser) = browser(pane) {
-                if cut_off {
-                    load_anew(&browser);
-                } else if past_cache {
-                    browser.reload_ignore_cache();
-                } else {
-                    browser.reload();
-                }
-            }
-        }
+        } => reload(pane, past_cache),
         Request::Reload {
             pane, fresh: true, ..
         } => {
@@ -1234,6 +1253,12 @@ pub fn handle(request: Option<Request>) {
             text,
             silence,
         } => answer_dialog(pane, id, accept, text, silence),
+        Request::SignIn {
+            pane,
+            id,
+            name,
+            password,
+        } => sign_in(pane, id, name, password),
         Request::SetDriven { pane, driven } => {
             let changed = with_host(|host| {
                 let state = host.panes.get_mut(&pane)?;
@@ -1579,6 +1604,9 @@ fn answer_dialog(pane: PaneId, id: u64, accept: bool, text: Option<String>, sile
         Some(dialog)
     });
     if let Some(dialog) = dialog {
+        if !accept && matches!(dialog.question.reply, Reply::SignIn(_)) {
+            forget_sign_in(pane);
+        }
         let Question { reply, kind, .. } = dialog.question;
         // Accepted untouched, a prompt gives back all it offered.
         let text = text.or(match kind {
@@ -1834,6 +1862,223 @@ pub fn certificate_gone(pane: PaneId) {
     }
 }
 
+/// `url` as a server is asked for it.
+fn without_fragment(url: &str) -> &str {
+    url.split_once('#').map_or(url, |(url, _)| url)
+}
+
+/// The server at `url` asks who the person is, of something their `pane`
+/// loads: the page, or anything in it, which CEF doesn't tell apart. So it
+/// gets the answer they gave for that address, or none, and the person is
+/// asked once the page itself comes back refused: see [`answered`].
+pub fn challenged(pane: PaneId, url: &str, callback: &AuthCallback) {
+    let url = without_fragment(url);
+    let answer = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let answer = state.signing_in.take_if(|answer| answer.url == url);
+        if answer.is_some() {
+            state.tried = Some(url.to_owned());
+        } else {
+            state.challenges.retain(|asked| asked != url);
+            if state.challenges.len() == MAX_CHALLENGES {
+                state.challenges.pop_front();
+            }
+            state.challenges.push_back(url.to_owned());
+        }
+        answer
+    });
+    match answer {
+        Some(SignIn { name, password, .. }) => callback.cont(
+            Some(&CefString::from(name.as_str())),
+            Some(&CefString::from(password.as_str())),
+        ),
+        None => callback.cancel(),
+    }
+}
+
+/// The person's `pane` opened the page at `url`, or its server's refusal to
+/// open it to someone it doesn't know. They are asked then, if it asked by
+/// HTTP's own means and loading the page again sends no form twice.
+pub fn answered(pane: PaneId, browser: &Browser, url: &str, refused: bool) {
+    let asked = without_fragment(url);
+    let told = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let tried = state.tried.take_if(|tried| tried == asked).is_some();
+        let before = state.challenges.len();
+        state.challenges.retain(|challenge| challenge != asked);
+        let asks = state.challenges.len() < before
+            && state.profile.is_none()
+            && !state.driven
+            && !state.closing;
+        Some((tried, asks))
+    });
+    let Some((tried, asks)) = told.filter(|_| refused) else {
+        return;
+    };
+    // Whether or not it asks again.
+    if tried {
+        forget_sign_in(pane);
+    }
+    let Some(origin) = page_origin(url).filter(|_| asks) else {
+        return;
+    };
+    let posted = browser
+        .host()
+        .and_then(|host| host.visible_navigation_entry())
+        .is_some_and(|entry| entry.has_post_data() == 1);
+    if posted {
+        return;
+    }
+    ask(
+        pane,
+        Question {
+            reply: Reply::SignIn(asked.to_owned()),
+            kind: wire::DialogKind::SignIn {
+                encrypted: origin.starts_with("https://"),
+                refused: tried,
+            },
+            origin: Some(origin),
+            embedder: None,
+            message: String::new(),
+            again: None,
+        },
+    );
+}
+
+/// The person signs in as the dialog `id` asked: the page loads again, and
+/// its server gets the answer when it asks. Chromium keeps that in memory
+/// from then on, for the origin; [`forget_sign_in`] has it forget.
+fn sign_in(pane: PaneId, id: u64, name: wire::Secret, password: wire::Secret) {
+    let question = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let dialog = state.dialog.take_if(|dialog| {
+            dialog.shown == Some(id) && matches!(dialog.question.reply, Reply::SignIn(_))
+        })?;
+        Some(dialog.question)
+    });
+    let Some(Question {
+        reply: Reply::SignIn(url),
+        origin,
+        ..
+    }) = question
+    else {
+        return;
+    };
+    // First, since it ends what the pane was loading, and with that any
+    // answer it held.
+    reload(pane, false);
+    with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        state.signing_in = Some(SignIn {
+            url,
+            name,
+            password,
+        });
+        state.signed_in = origin;
+        Some(())
+    });
+    next_dialog(pane);
+}
+
+wrap_completion_callback! {
+    struct SignInsForgottenBuilder;
+
+    impl CompletionCallback {
+        fn on_complete(&self) {}
+    }
+}
+
+/// Has Chromium forget everything the person signed in with, which it can only
+/// do at once, so another pane is asked again. CEF takes the callback for
+/// granted.
+fn forget_sign_ins() {
+    if let Some(context) = request_context_get_global_context() {
+        context.clear_http_auth_credentials(Some(&mut SignInsForgottenBuilder::new()));
+    }
+}
+
+/// The page `pane` opened isn't a refusal, so its server took what the person
+/// may have signed in with for it. Stopping the rest of it changes nothing.
+pub fn sign_in_taken(pane: PaneId) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.tried = None;
+        }
+    });
+}
+
+/// `pane`'s main frame goes to `url`. An answer is for the address it was
+/// asked at, and for nothing the page goes to instead.
+pub fn sign_in_goes(pane: PaneId, url: Option<&str>) {
+    let url = url.map(without_fragment);
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state
+                .signing_in
+                .take_if(|answer| Some(answer.url.as_str()) != url);
+        }
+    });
+}
+
+/// `pane`'s main frame opened a page, or failed to. An answer its server
+/// didn't ask for is dropped, and what the person signed in with is forgotten
+/// once another origin shows.
+fn settle_sign_in(pane: PaneId) {
+    let shown = browser(pane)
+        .and_then(|browser| browser.main_frame())
+        .and_then(|main| page_origin(&CefString::from(&main.url()).to_string()));
+    let left = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        state.signing_in = None;
+        Some(state.signed_in.is_some() && state.signed_in != shown)
+    });
+    if left == Some(true) {
+        forget_sign_in(pane);
+    }
+}
+
+/// Drops the question who the person is, when Chromium's page for an address
+/// that failed takes the place of the one that led to it.
+pub fn sign_in_question_gone(pane: PaneId) {
+    let asked = with_host(|host| {
+        let dialog = host.panes.get(&pane)?.dialog.as_ref()?;
+        Some(matches!(dialog.question.reply, Reply::SignIn(_)))
+    });
+    if asked == Some(true) {
+        dialog_gone(pane);
+    }
+}
+
+/// `pane`'s main frame opened no page at `url`: that failed, was stopped or
+/// became a download. Signed in for just that, the person is so no more.
+pub fn load_failed(pane: PaneId, url: &str) {
+    let url = without_fragment(url);
+    let given = with_host(|host| {
+        let state = host.panes.get(&pane)?;
+        let waiting = state.signing_in.as_ref().map(|answer| answer.url.as_str());
+        Some(waiting == Some(url) || state.tried.as_deref() == Some(url))
+    });
+    if given == Some(true) {
+        forget_sign_in(pane);
+    } else {
+        settle_sign_in(pane);
+    }
+}
+
+/// Forgets what the person signed in with in `pane`: they left, cancelled or
+/// closed it, its server refused that, or loading its page failed.
+pub fn forget_sign_in(pane: PaneId) {
+    let signed_in = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        state.signing_in = None;
+        state.tried = None;
+        state.signed_in.take()
+    });
+    if signed_in.is_some() {
+        forget_sign_ins();
+    }
+}
+
 /// Whether the page `browser` has just opened in the person's `pane` is one
 /// whose certificate can't be verified. One that passed without the person
 /// having let it stand there is loaded again, to ask.
@@ -1875,6 +2120,20 @@ pub fn unverified(pane: PaneId, browser: &Browser) -> bool {
     clear_exceptions();
     load_anew(browser);
     true
+}
+
+/// Loads the page `pane` shows again, over new connections if it was cut off.
+fn reload(pane: PaneId, past_cache: bool) {
+    let cut_off = with_host(|host| Some(host.panes.get(&pane)?.cut_off)) == Some(true);
+    if let Some(browser) = browser(pane) {
+        if cut_off {
+            load_anew(&browser);
+        } else if past_cache {
+            browser.reload_ignore_cache();
+        } else {
+            browser.reload();
+        }
+    }
 }
 
 /// Loads the page of the person's `browser` again over new connections, as
@@ -4142,6 +4401,7 @@ pub fn closed(pane: PaneId) {
         closed(pane);
     }
     dialog_gone(pane);
+    forget_sign_in(pane);
     let (last, retired, pending_downloads) = with_host(|host| {
         let (retired, pending_downloads) = match host.panes.remove(&pane) {
             Some(mut state) => {
@@ -5090,6 +5350,7 @@ pub fn committed(pane: PaneId) {
     });
     // As is the document that asked.
     dialog_gone(pane);
+    settle_sign_in(pane);
     report_zoom();
     let first = with_host(|host| {
         host.panes.get_mut(&pane).is_some_and(|state| {

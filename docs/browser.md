@@ -343,6 +343,21 @@ Chromium's subprocesses.
   load from the other's server, and a page isn't told of a server it only loads
   parts from. With names of their own, such as `app.localhost` and
   `api.localhost`, two servers' certificates can stand at once.
+- A server that asks for a name and a password by HTTP's own means (Basic or
+  Digest) is refused at first, whatever asked, as CEF doesn't tell a page from
+  an image at the same address. When the page the person opened is what came
+  back refused (401), the same dialog asks them over it. It names the origin and
+  says when the answer isn't encrypted, and leaves out the server's own words.
+  Signed in, the page loads again and gets the answer; cancelled, the refusal
+  stays. So images, frames, a page's requests, proxies and agents' panes never
+  ask, and neither does a page that a form was sent to, which would be sent
+  again. What they typed is in no log or saved state. Chromium keeps it in
+  memory until the pane shows another origin or closes, its page's process
+  ends, loading the page fails or becomes a download, or a question is
+  cancelled or its answer refused, and gives it to
+  whatever loads from that origin meanwhile, in another pane too, as any
+  browser does. It can forget only everything at once, so another pane signed
+  in the same way is then asked again when it next opens a page.
 - Chromium downloads a file in the person's pane itself, so the page's
   cookies, redirects and form posts apply. The host tells the UI the file's
   suggested name and size, then waits. The UI makes a private directory in

@@ -2144,6 +2144,9 @@ name with a different certificate, the first page says that it can't load more
 and offers **Reload**. Other sites whose certificate can't be verified don't
 open.
 
+A site that asks for a user name and password before it shows anything asks under
+the toolbar too, and forgets them when you leave it.
+
 A page out of view for a while is unloaded to save memory, and loads again,
 scrolled where you left it, when you come back. One you have typed or pasted
 into stays loaded until it goes to another page or reloads, so a half-written

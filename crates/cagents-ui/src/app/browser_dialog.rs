@@ -1,6 +1,7 @@
 //! The dialogs a page's scripts open, `alert`, `confirm` and `prompt`, the
-//! question before leaving a page that would lose what it holds, and whether
-//! to open a server on this computer whose certificate can't be verified.
+//! question before leaving a page that would lose what it holds, whether to
+//! open a server on this computer whose certificate can't be verified, and who
+//! the person is to a server that asks by HTTP's own means.
 //!
 //! The page waits on its dialog, so it is asked under the pane's toolbar,
 //! as the clipboard question is: the page can't draw over it, and the rest
@@ -15,7 +16,7 @@
 //! the person can have the rest dismissed unseen.
 
 use super::{browser_clipboard::shown, *};
-use cagents_browser::protocol::{CertificateProblem, Dialog, DialogKind};
+use cagents_browser::protocol::{CertificateProblem, Dialog, DialogKind, MAX_SECRET, Secret};
 use std::borrow::Cow;
 
 /// How long a dialog waits, with nothing typed at it, before it can be
@@ -34,6 +35,9 @@ pub(super) struct Asked {
     device: Option<(String, u16)>,
     /// What the person typed for a prompt, once they changed what it offers.
     text: Option<String>,
+    /// What they sign in with.
+    name: Secret,
+    password: Secret,
     /// One of its controls has the keyboard.
     focused: bool,
     /// In view, with nothing over it.
@@ -84,7 +88,11 @@ pub enum Answer {
 
 #[derive(Clone, Debug)]
 pub enum Action {
+    /// A prompt's answer.
     Text(String),
+    /// Who they sign in as.
+    Name(Secret),
+    Password(Secret),
     /// Its button was clicked or tapped.
     Press(Answer),
     /// A key gave the answer.
@@ -110,6 +118,18 @@ struct Wording {
     body: Option<Cow<'static, str>>,
     accept: &'static str,
     cancel: Option<&'static str>,
+}
+
+const REFUSED: &str = "That user name or password wasn't accepted.";
+const UNENCRYPTED: &str = "This page uses http, so your password is sent unencrypted.";
+
+/// What there is to know before signing in.
+fn sign_in_text(encrypted: bool, refused: bool) -> Option<Cow<'static, str>> {
+    let said: Vec<_> = [(refused, REFUSED), (!encrypted, UNENCRYPTED)]
+        .into_iter()
+        .filter_map(|(holds, text)| holds.then_some(text))
+        .collect();
+    (!said.is_empty()).then(|| said.join(" ").into())
 }
 
 /// Why the certificate of the server asked about can't be verified.
@@ -155,6 +175,15 @@ fn wording(dialog: &Dialog, device: Option<&(String, u16)>) -> Wording {
             accept: "Open anyway",
             cancel: Some("Cancel"),
         },
+        DialogKind::SignIn { encrypted, refused } => Wording {
+            title: format!(
+                "Sign in to {}",
+                dialog.origin.as_deref().map_or("this server", shown)
+            ),
+            body: sign_in_text(encrypted, refused),
+            accept: "Sign in",
+            cancel: Some("Cancel"),
+        },
         DialogKind::Alert | DialogKind::Confirm | DialogKind::Prompt { .. } => Wording {
             title: match (&dialog.origin, &dialog.embedder) {
                 (Some(origin), Some(embedder)) => {
@@ -198,7 +227,7 @@ fn accept_id(card: CardId) -> widget::Id {
 /// What of the dialog takes the keyboard.
 pub(super) fn focus_id(card: CardId, asked: &Asked) -> widget::Id {
     match asked.dialog.kind {
-        DialogKind::Prompt { .. } => input_id(card),
+        DialogKind::Prompt { .. } | DialogKind::SignIn { .. } => input_id(card),
         _ => accept_id(card),
     }
 }
@@ -265,6 +294,8 @@ impl Cagents {
             dialog,
             device,
             text: None,
+            name: Secret::default(),
+            password: Secret::default(),
             focused: false,
             seen: Since::default(),
             heard: Since::default(),
@@ -330,8 +361,14 @@ impl Cagents {
                 asked.focused = focused;
                 return Task::none();
             }
-            Action::Text(text) => {
-                asked.text = Some(text);
+            Action::Text(_) | Action::Name(_) | Action::Password(_) => {
+                let fits = |secret: &Secret| secret.as_str().len() <= MAX_SECRET;
+                match action {
+                    Action::Text(text) => asked.text = Some(text),
+                    Action::Name(name) if fits(&name) => asked.name = name,
+                    Action::Password(password) if fits(&password) => asked.password = password,
+                    _ => {}
+                }
                 // The end of what they were typing in the page, not yet an
                 // answer. Of one that has been there, it is.
                 if !asked.seen.settled() {
@@ -362,11 +399,20 @@ impl Cagents {
         let id = asked.dialog.id;
         // Left as it was offered, the host gives back the whole of it.
         let text = asked.text.take().filter(|_| accept);
+        let name = std::mem::take(&mut asked.name);
+        let password = std::mem::take(&mut asked.password);
+        let signs_in = accept && matches!(asked.dialog.kind, DialogKind::SignIn { .. });
         self.close_browser_dialog(card);
         browser_command(
             &self.cards,
             card,
-            |handle| handle.answer_dialog(id, accept, text, silence),
+            |handle| {
+                if signs_in {
+                    handle.sign_in(id, name, password)
+                } else {
+                    handle.answer_dialog(id, accept, text, silence)
+                }
+            },
             &mut self.status,
         )
     }
@@ -430,6 +476,23 @@ fn view(card: CardId, asked: &Asked) -> Element<'_, Message> {
                 .width(Length::Fill),
             move |event| answer(event).map(message),
         ));
+    }
+    if matches!(asked.dialog.kind, DialogKind::SignIn { .. }) {
+        let fields = [
+            crate::ui_controls::field::text("User name", asked.name.as_str())
+                .private()
+                .id(input_id(card))
+                .on_input(move |name| message(Action::Name(name.into()))),
+            crate::ui_controls::field::text("Password", asked.password.as_str())
+                .secure(true)
+                .id(card_control_id(card, "browser.dialog-password"))
+                .on_input(move |password| message(Action::Password(password.into()))),
+        ];
+        rows.extend(fields.map(|field| {
+            crate::interaction::focused_key(field.width(Length::Fill), move |event| {
+                answer(event).map(message)
+            })
+        }));
     }
     let button = move |button: crate::ui_controls::button::Button<'static, Message>, id, answer| {
         crate::interaction::focused_key(
@@ -531,6 +594,85 @@ mod tests {
                 since.settles_at = Some(Instant::now());
             }
         }
+    }
+
+    #[test]
+    fn signing_in_sends_what_was_typed_and_says_when_it_isnt_encrypted() {
+        let asks = |encrypted, refused| Dialog {
+            origin: Some("http://intranet.example".into()),
+            message: String::new(),
+            ..dialog(7, DialogKind::SignIn { encrypted, refused })
+        };
+        assert!(wording(&asks(true, false), None).body.is_none());
+        let first = wording(&asks(false, false), None);
+        assert_eq!(first.title, "Sign in to http://intranet.example");
+        assert_eq!(first.body.unwrap(), UNENCRYPTED);
+        let again = wording(&asks(false, true), None).body.unwrap();
+        assert!(again.starts_with(REFUSED) && again.ends_with(UNENCRYPTED));
+
+        let (mut app, card) = super::super::tests::app_showing_a_page();
+        ask(&mut app, card, asks(false, false));
+        wait(&mut app, card);
+        let password = Secret::from(String::from("engine"));
+        assert!(!format!("{:?}", Action::Password(password.clone())).contains("engine"));
+        act(&mut app, card, Action::Name(String::from("ada").into()));
+        act(&mut app, card, Action::Password(password));
+        // A longer one than can be sent whole isn't taken.
+        let long = "x".repeat(MAX_SECRET + 1);
+        act(&mut app, card, Action::Password(long.into()));
+        assert!(!format!("{:?}", asked(&mut app, card).password).contains("engine"));
+        act(&mut app, card, Action::Key(Answer::Accept));
+        assert_eq!(
+            page(&mut app, card).handle.sent_sign_ins(),
+            [(7, "ada".into(), "engine".into())]
+        );
+        // Refused, it sends neither.
+        ask(&mut app, card, asks(false, true));
+        act(&mut app, card, Action::Name(String::from("ada").into()));
+        act(&mut app, card, Action::Press(Answer::Cancel));
+        assert_eq!(
+            page(&mut app, card).handle.sent_dialog_answers(),
+            [(7, false, None, false)]
+        );
+    }
+
+    /// What was typed goes with the dialog, however that goes.
+    #[test]
+    fn a_page_that_goes_takes_what_was_typed_with_it() {
+        let (mut app, card) = super::super::tests::app_showing_a_page();
+        let asks = dialog(
+            7,
+            DialogKind::SignIn {
+                encrypted: true,
+                refused: false,
+            },
+        );
+        ask(&mut app, card, asks.clone());
+        act(
+            &mut app,
+            card,
+            Action::Password(String::from("engine").into()),
+        );
+        drop(app.browser_dialog_changed(card, None));
+        assert!(page(&mut app, card).dialog.is_none());
+        ask(&mut app, card, asks);
+        assert_eq!(asked(&mut app, card).password, Secret::default());
+        act(
+            &mut app,
+            card,
+            Action::Password(String::from("engine").into()),
+        );
+        drop(app.handle_browser_event(
+            card,
+            crate::browser::BrowserEvent::Crashed {
+                reason: "the browser ended".into(),
+                backtrace: None,
+            },
+        ));
+        assert!(!matches!(
+            app.cards.get(&card),
+            Some(CardRuntime::Browser(_))
+        ));
     }
 
     #[test]
