@@ -163,6 +163,11 @@ impl Goals {
         self.is("active") || self.starting
     }
 
+    /// Whether Codex is known to have no goal it would work on by itself.
+    pub(super) fn at_rest(&self) -> bool {
+        self.heard && self.asked.is_none() && !self.goes_on()
+    }
+
     /// Takes the goal Codex reports and returns the row that tells it. Usage
     /// updates change nothing a row says.
     fn observe(&mut self, next: Option<Goal>) -> Option<String> {

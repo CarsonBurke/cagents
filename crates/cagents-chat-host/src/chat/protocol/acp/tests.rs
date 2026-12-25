@@ -7953,10 +7953,19 @@ fn a_child_after_a_resume_is_not_taken_for_a_replayed_subagent() {
 }
 
 /// A subagent whose call failed, or that the reader would not let start,
-/// never ran: it says so at once, is not settled as finished with the
-/// turn, and no child is taken for it.
+/// never ran: it is no agent to list, is not settled as finished with the
+/// turn, and no child is taken for it. The call's own row says why.
 #[test]
-fn a_subagent_that_never_started_ends_as_its_call_did() {
+fn a_subagent_that_never_started_is_not_listed() {
+    let retired = |step: &Step| {
+        step.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::SubagentRetired { id } => Some(id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
     let mut acp = adapter(&[], None);
     let session = ready(&mut acp);
     let turn = prompt(&mut acp, "Have two subagents check it.");
@@ -7969,10 +7978,17 @@ fn a_subagent_that_never_started_ends_as_its_call_did() {
     failed["sessionUpdate"] = json!("tool_call_update");
     failed.as_object_mut().unwrap().remove("name");
     let step = acp.receive(update(&session, failed)).unwrap();
-    assert_eq!(
-        listed(&step),
-        [("tool:call_1", "", Some(ToolStatus::Failed), Some(false))]
-    );
+    assert!(listed(&step).is_empty());
+    assert_eq!(retired(&step), ["tool:call_1"]);
+
+    // One first reported as failed never lists its subagent either.
+    let step = acp
+        .receive(update(
+            &session,
+            invoke("call_0", "Planner", "Plan the change.", "failed"),
+        ))
+        .unwrap();
+    assert!(listed(&step).is_empty());
 
     // A call that reported its subagent started keeps it, whatever a late
     // revision says.
@@ -8000,15 +8016,7 @@ fn a_subagent_that_never_started_ends_as_its_call_did() {
             answers: Vec::new(),
         })
         .unwrap();
-    assert_eq!(
-        listed(&step),
-        [(
-            "tool:call_2",
-            "Tester",
-            Some(ToolStatus::Denied),
-            Some(false)
-        )]
-    );
+    assert!(listed(&step).is_empty() && retired(&step).is_empty());
 
     let step = acp
         .receive(update(
@@ -8024,6 +8032,37 @@ fn a_subagent_that_never_started_ends_as_its_call_did() {
     assert_eq!(
         listed(&step),
         [("tool:call_4", "", Some(ToolStatus::Succeeded), Some(false))]
+    );
+}
+
+/// A call that fails after its child was heard from did start its subagent,
+/// which stays listed, with what it did, as failed.
+#[test]
+fn a_subagent_heard_from_stays_listed_when_its_call_fails() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Have a subagent check it.");
+    acp.receive(update(
+        &session,
+        invoke("call_1", "Checker", "Run make check.", "in_progress"),
+    ))
+    .unwrap();
+    let step = acp
+        .receive(update(
+            &session,
+            child_command(CHILD, "call_2", "make check", "completed"),
+        ))
+        .unwrap();
+    assert_eq!(child_steps(&step)[0].0, "tool:call_1");
+    let step = acp
+        .receive(update(
+            &session,
+            invoke("call_1", "Checker", "Run make check.", "failed"),
+        ))
+        .unwrap();
+    assert_eq!(
+        listed(&step),
+        [("tool:call_1", "", Some(ToolStatus::Failed), Some(false))]
     );
 }
 
@@ -9663,20 +9702,50 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     assert_eq!(follows(&switched, false), (true, None));
 }
 
+/// An Antigravity chat that asks, and the directories it keeps records in.
+fn restartable() -> ([tempfile::TempDir; 2], Acp) {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let launch = antigravity_launch(home.path(), &["--mode", "default"]);
+    let records = antigravity_records(data.path(), home.path());
+    let startup =
+        antigravity::startup_following_choice(&launch, Some(&records), false, false).unwrap();
+    let (_, acp) = prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+    ([data, home], acp)
+}
+
+/// A prompt the agent leaves unanswered after a stop holds back neither a
+/// mode that needs a new process nor putting the idle chat away.
+#[test]
+fn a_prompt_left_unanswered_by_a_stop_does_not_hold_a_restart() {
+    let (_directories, mut acp) = restartable();
+    ready(&mut acp);
+    let first = prompt(&mut acp, "hold");
+    steer(&mut acp, "more");
+    assert!(acp.control_pending());
+    acp.command(Command::Interrupt).unwrap();
+    let ended = acp
+        .receive(reply(&first, json!({"stopReason": "cancelled"})))
+        .unwrap();
+    assert_eq!(finished(&ended), Some(Kind::Cancelled));
+    assert!(!acp.control_pending());
+
+    let step = acp
+        .command(Command::SetPermissionMode {
+            mode: BYPASS.into(),
+        })
+        .unwrap();
+    assert!(statuses(&step).is_empty(), "nothing is waited for");
+    assert!(acp.take_restart().unwrap().is_ok());
+}
+
 /// The process a permission mode needs starts what was queued behind the turn
 /// the change waited on, but not what a stop left to the reader, who may have
 /// chosen the mode that approves everything.
 #[test]
 fn a_restart_for_a_mode_leaves_a_held_queue_to_the_reader() {
     for stop in [false, true] {
-        let data = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let launch = antigravity_launch(home.path(), &["--mode", "default"]);
-        let records = antigravity_records(data.path(), home.path());
-        let startup =
-            antigravity::startup_following_choice(&launch, Some(&records), false, false).unwrap();
-        let (_, mut acp) =
-            prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+        let (_directories, mut acp) = restartable();
         let session = ready(&mut acp);
         let running = prompt(&mut acp, "Keep going");
         acp.command(send("Then clean up", PromptMode::Queue))

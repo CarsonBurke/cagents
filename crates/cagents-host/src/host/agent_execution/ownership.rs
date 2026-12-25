@@ -3,7 +3,7 @@
 //! whose approvals are limited relies on a person to give that answer.
 use super::*;
 use crate::chat::failure::delivery;
-use crate::host::state::DeliberateClose;
+use crate::host::{chat::Availability, state::DeliberateClose};
 use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
 use crate::upgrade::handoff::CloseReason;
 
@@ -480,6 +480,20 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             #[cfg(target_os = "linux")]
             if deferred_interactive_record(&state, source.id).is_some() {
                 return Ok(Reconciliation::Busy);
+            }
+            // The next run opens a chat to go on in again, so one whose
+            // provider ended by itself, or isn't in reach now, is kept as it
+            // is, unless it may have ended under this run's prompt.
+            let cut_off = expected.state == State::Failed && expected.started_ms.is_some();
+            if release == AutomationRelease::Reuse
+                && !cut_off
+                && (state.chat_availability(source.id) != Availability::Running
+                    || state
+                        .chats
+                        .get(&source.id)
+                        .is_some_and(|record| record.handle().lost_helper()))
+            {
+                return Ok(Reconciliation::Idle);
             }
             let record = state.chats.get(&source.id).filter(|record| {
                 HostedSession::Chat(source.clone())

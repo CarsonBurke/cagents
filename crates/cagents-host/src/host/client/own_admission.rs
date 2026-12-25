@@ -3,41 +3,20 @@
 
 use super::*;
 
-/// The GitHub read must not monopolize the exclusive admission fence. All
-/// authorizing local state is checked again only after that fence is held.
-pub(super) fn remove_merged_worktree(
+/// An older window may still ask for a merged worktree to be removed by
+/// itself. It is admitted like any request, and the worktree stays.
+pub(super) fn keep_merged_worktree(
     host: &SharedHost,
     client_id: ClientId,
     gate: &ControlGate,
     request: &ClientRequest,
-    removal_request: &crate::worktree_cleanup::RemovalRequest,
 ) -> Result<RequestOutcome<Answer>, WireFailure> {
-    let prepared = {
-        let _shared = gate.shared();
-        ensure_control_open(host)?;
-        crate::host::agent_execution::terminals::admit(host, client_id, request)?;
-        crate::worktree_cleanup::PreparedRemoval::prepare(removal_request.clone())
-    };
-    let removed = match prepared {
-        Ok(prepared) => {
-            let _exclusive = gate
-                .exclusive_when_free_until(Instant::now() + MERGED_WORKTREE_REMOVAL_PATIENCE)
-                .ok_or_else(control_gate::busy)?;
-            ensure_control_open(host)?;
-            crate::host::account_lifecycle::ensure_idle(host)?;
-            prepared
-                .remove(|windows| {
-                    host.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .allow_automatic_worktree_cleanup(client_id, windows)
-                })
-                .ok()
-        }
-        Err(_) => None,
-    };
+    let _shared = gate.shared();
+    ensure_control_open(host)?;
+    crate::host::agent_execution::terminals::admit(host, client_id, request)?;
     Ok((
         ServerResponse::DeviceOperation {
-            reply: crate::device_service::Reply::MergedWorktreeRemoved(removed),
+            reply: crate::device_service::Reply::MergedWorktreeRemoved(None),
         }
         .into(),
         Vec::new(),

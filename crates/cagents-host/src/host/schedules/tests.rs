@@ -382,7 +382,7 @@ mod service {
         },
         host::chat::tests::{attached_command, completion_wake_host, completion_wake_record},
         model::LaunchRecipe,
-        terminal_ipc::ServerResponse,
+        terminal_ipc::{ClientRequest, ServerResponse},
     };
     use serde_json::{Value, json};
     use std::{
@@ -1772,6 +1772,31 @@ mod service {
         assert!(fixture.schedule(&chat).is_empty());
         let reopened = store::Store::open(&fixture.directory.path().join(FILE_NAME)).unwrap();
         assert!(reopened.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_conversation_closed_to_be_resumed_keeps_its_schedule() {
+        let close = |reopens: bool| {
+            let fixture = Fixture::new();
+            let chat = fixture.chat(true, false);
+            let authority = fixture.authority(&chat);
+            request(&fixture.host, &authority, create("check")).unwrap();
+            let client = 17;
+            attached_command(&fixture.host, client, chat.id, Command::Refresh).unwrap();
+            if reopens {
+                fixture.host.client_standing().reopens(client, chat.id);
+            }
+            crate::host::chat::process(
+                &fixture.host,
+                client,
+                ClientRequest::ChatClose { chat_id: chat.id },
+            )
+            .unwrap();
+            fixture.tick();
+            fixture.schedule(&chat).jobs.len()
+        };
+        assert_eq!(close(true), 1, "the person can resume it after an update");
+        assert_eq!(close(false), 0, "a reader closed it for good");
     }
 
     #[test]

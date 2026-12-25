@@ -24,6 +24,7 @@ use crate::{
     automations::{Automation, Firing, FiringState, SessionMode, StartProblem, Trigger},
     host::{
         agent_execution::{self, continuation::Routed},
+        chat::Availability,
         model::{AccountRoute, AutomationsChanged, Claimed, Registry, SlotRetry},
         state::{HostLock, SharedHost},
     },
@@ -1416,11 +1417,13 @@ impl Handle {
         if let Err((error, problem)) =
             service::target_to_start(host, &automation.definition, &identity)
         {
+            // As in `launch`, one answering prompts stays on.
+            let pause = (!automation.definition.when.answers_prompts()).then_some(problem);
             self.0
                 .registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .fail_automation_start(firing.id, error, now, Some(problem))?;
+                .fail_automation_start(firing.id, error, now, pause)?;
             return Ok(None);
         }
         let mut accepted = unsent.accepted;
@@ -1561,9 +1564,20 @@ impl Handle {
             tracing::warn!(run = %run.id, %error, "cannot show the automation's conversation yet");
             return Ok(false);
         }
+        // A run given up with nothing sent, whose chat still isn't open, shows
+        // that the chat can't be opened again: the next run starts a new one.
+        let unopened = run.state == crate::agent_execution::State::Failed
+            && run.started_ms.is_none()
+            && agent.session.as_ref().is_some_and(|session| {
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                matches!(
+                    state.chat_availability(session.id()),
+                    Availability::Parked | Availability::Exited
+                )
+            });
         let release = match detail.definition.session_mode {
-            SessionMode::Reuse => AutomationRelease::Reuse,
-            SessionMode::Fresh => AutomationRelease::Fresh,
+            SessionMode::Reuse if !unopened => AutomationRelease::Reuse,
+            SessionMode::Reuse | SessionMode::Fresh => AutomationRelease::Fresh,
         };
         // One answering prompts only reads, so a run of it that lost its
         // provider leaves nothing to look into. Its agent is closed, and the
@@ -1573,7 +1587,7 @@ impl Handle {
         let replaces = match run.state {
             crate::agent_execution::State::Interrupted => when.outlives_interruption(),
             crate::agent_execution::State::Failed => {
-                when.answers_prompts() && release == AutomationRelease::Reuse
+                when.answers_prompts() && detail.definition.session_mode == SessionMode::Reuse
             }
             _ => false,
         };
