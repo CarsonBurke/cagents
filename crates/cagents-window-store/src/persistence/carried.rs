@@ -184,7 +184,7 @@ impl CarriedState {
     /// What `database`'s window carries, read beside a window that has it
     /// open. Changes nothing.
     pub fn read(database: &Path) -> Result<Self> {
-        let path = carried_path(database);
+        let path = Carried::path_beside(database);
         if !path.try_exists()? {
             return Ok(Self::default());
         }
@@ -383,11 +383,41 @@ impl std::fmt::Debug for Carried {
     }
 }
 
-fn carried_path(database: &Path) -> PathBuf {
-    database.with_file_name(FILE)
-}
-
 impl Carried {
+    /// Where the window whose store is `database` keeps what it carries.
+    pub fn path_beside(database: &Path) -> PathBuf {
+        database.with_file_name(FILE)
+    }
+
+    /// Opens a copy of such a file, which nothing else has open, as a window
+    /// does, and reads all of it.
+    pub fn try_out(path: &Path) -> Result<()> {
+        CarriedState::default().load(&open(path)?, &[], None)?;
+        Ok(())
+    }
+
+    /// Writes to a copy of such a file what a window writes.
+    pub fn try_writing(path: &Path) -> Result<()> {
+        let mut connection = open(path)?;
+        let saved = Saved {
+            generation: 0,
+            mark: None,
+        };
+        let mut found = CarriedState::default();
+        let (mut change, _) = take_over(&mut connection, &[], &saved, &mut found)?;
+        let names = [CarriedKey::Window, CarriedKey::Card(CardId::new())].map(|key| (key, FILE));
+        for json in [Some("0"), Some("1"), None] {
+            change += 1;
+            let json: Option<Arc<str>> = json.map(Into::into);
+            let changes = names.map(|name| {
+                let json = json.clone();
+                (name, Value { json, change })
+            });
+            write(&mut connection, &changes, change)?;
+        }
+        Ok(())
+    }
+
     /// Opens what the window that saves `workspace` in `store` carries, which
     /// only that window may do. `facets` are all that this version keeps up
     /// to date.
@@ -410,7 +440,7 @@ impl Carried {
         facets: &[&'static str],
         found: &mut CarriedState,
     ) -> Result<Self> {
-        let path = carried_path(&store.path);
+        let path = Self::path_beside(&store.path);
         let (generation, mark) = store.carried_mark(workspace)?;
         let saved = Saved { generation, mark };
         let mut connection = match open_or_replace(&path) {
@@ -1028,7 +1058,7 @@ mod tests {
         }
 
         fn path(&self) -> PathBuf {
-            carried_path(&self.store.path)
+            Carried::path_beside(&self.store.path)
         }
 
         /// Saves the window as one that carried `changes` does, or as one that

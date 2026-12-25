@@ -524,11 +524,21 @@ fn a_command_turned_away_goes_again() {
 /// only if the chat isn't in time.
 #[test]
 fn a_first_message_goes_again_before_its_draft_is_back() {
+    let nobody_there = |chat: &mut Chat| {
+        let target = attempt(&chat.app, chat.card).expect("an attempt is out");
+        let refusal = chat::StartFailure {
+            message: "fixture: nobody there".into(),
+            recovery: chat::Recovery::Unreached,
+        };
+        answer_start(&mut chat.app, target, Err(refusal));
+    };
     for comes_back in [true, false] {
         let mut chat = Chat::starting(RETAINED);
         let sent = chat.going();
         assert_eq!(sent.len(), 1);
         chat.service_goes(Fate::NotTaken, true);
+        make_attempt(&mut chat.app, chat.card);
+        nobody_there(&mut chat);
         assert!(chat.runtime().queued.is_some());
         chat.says_nothing();
         if comes_back {
@@ -540,14 +550,8 @@ fn a_first_message_goes_again_before_its_draft_is_back() {
         } else {
             // An attempt that is out decides whether there is a chat.
             end_the_wait(&mut chat.app);
-            assert!(attempt(&chat.app, chat.card).is_some());
             assert!(chat.runtime().queued.is_some());
-            let target = attempt(&chat.app, chat.card).unwrap();
-            let refusal = chat::StartFailure {
-                message: "fixture: nobody there".into(),
-                recovery: chat::Recovery::Unreached,
-            };
-            answer_start(&mut chat.app, target, Err(refusal));
+            nobody_there(&mut chat);
             let runtime = chat.runtime();
             assert!(runtime.queued.is_none());
             assert_eq!(runtime.composer.text().trim(), "hello");

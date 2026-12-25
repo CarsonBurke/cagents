@@ -31,8 +31,11 @@ use unicode_segmentation::UnicodeSegmentation;
 
 pub mod document;
 pub mod links;
+mod structure;
 
 use links::{LinkStop, StopFocus};
+#[cfg(test)]
+pub(crate) use structure::copied_whole;
 
 /// The shaped text a selection is hit-tested and painted against.
 pub type Paragraph = <Renderer as iced::advanced::text::Renderer>::Paragraph;
@@ -70,6 +73,7 @@ pub struct Rich<'a, Link, Message> {
         document::Side,
         usize,
     )>,
+    markdown: bool,
 }
 
 /// Find matches a [`rich`] text paints over its spans, as sorted,
@@ -115,6 +119,7 @@ where
         marks: None,
         line_height: LineHeight::default(),
         row: None,
+        markdown: false,
     }
 }
 
@@ -151,6 +156,13 @@ impl<'a, Link, Message> Rich<'a, Link, Message> {
         self
     }
 
+    /// Copies this as a block of a Markdown document, which a blank line
+    /// parts from the next.
+    pub fn markdown(mut self) -> Self {
+        self.markdown = true;
+        self
+    }
+
     /// Paints `marks` as find matches. Ranges outside the text are ignored.
     pub fn marks(mut self, marks: Option<Marks<'a>>) -> Self {
         self.marks = marks;
@@ -178,6 +190,9 @@ pub struct Selectable {
     edited: bool,
     /// Which row of a [`document`](document::Document) this is, if any.
     row: Option<(document::Side, usize)>,
+    /// Whether this is a block of a Markdown document, which a blank line
+    /// parts from the next.
+    markdown: bool,
 }
 
 impl Selectable {
@@ -329,6 +344,7 @@ where
         let wrapping = self.wrapping;
         let line_height = self.line_height;
         state.text.row = self.row.as_ref().map(|(_, side, row)| (*side, *row));
+        state.text.markdown = self.markdown;
         let node = layout::sized(limits, Length::Shrink, Length::Shrink, |limits| {
             let bounds = limits.max();
             if state.spans.as_slice() != spans {
@@ -782,8 +798,9 @@ fn text<Content>(
 /// blocks; a double press selects a word and a triple press a line, and
 /// dragging on extends by those. Shift with a press extends the selection.
 /// Once a press has landed inside, Ctrl+A selects all of it and Ctrl+C
-/// copies the selection, a line between blocks. A press elsewhere clears
-/// it. Links still open on a click, or by key from Tab.
+/// copies the selection, a line between blocks, or as it reads where they
+/// are Markdown drawn with [`markdown_blocks`]. A press elsewhere clears it.
+/// Links still open on a click, or by key from Tab.
 pub fn scope<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     Element::new(Scope {
         content: content.into(),
@@ -1021,7 +1038,7 @@ impl<'a, Message: 'a> Scope<'a, Message> {
         apply.changed
     }
 
-    /// The selected text, a line between blocks.
+    /// The selected text, as [`Copied`](structure::Copied) writes it.
     fn copy(
         &mut self,
         tree: &mut Tree,
@@ -1029,28 +1046,11 @@ impl<'a, Message: 'a> Scope<'a, Message> {
         renderer: &Renderer,
         range: (Endpoint, Endpoint),
     ) -> String {
-        let mut parts = Vec::new();
-        let mut copy = Visit {
-            block: 0,
-            visit: |block: usize, text: &mut Selectable| {
-                if (range.0.block..=range.1.block).contains(&block) {
-                    let bytes = bytes(range, block, text.plain.len());
-                    // A selection that starts at the very end of a block
-                    // copies none of it, rather than a leading blank line.
-                    if let Some(part) = text.plain.get(bytes)
-                        && !(part.is_empty() && block == range.0.block)
-                    {
-                        parts.push(part.to_owned());
-                    }
-                }
-                false
-            },
-            changed: false,
-        };
+        let mut copied = structure::Copied::new(range);
         self.content
             .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, &mut copy);
-        parts.join("\n")
+            .operate(&mut tree.children[0], layout, renderer, &mut copied);
+        copied.text()
     }
 }
 
@@ -1909,6 +1909,7 @@ pub mod markdown_blocks {
         rich(text.spans(settings.style))
             .size(settings.text_size)
             .marks(marks)
+            .markdown()
             .on_link_click(on_link_click)
             .into()
     }
@@ -1935,6 +1936,7 @@ pub mod markdown_blocks {
             rich(text.spans(settings.style))
                 .size(size)
                 .marks(marks)
+                .markdown()
                 .on_link_click(on_link_click),
         )
         .padding(iced::Padding::ZERO.top(if index > 0 {
@@ -1952,10 +1954,14 @@ pub mod markdown_blocks {
         alt: &markdown::Text,
         on_link_click: impl Fn(markdown::Uri) -> Message + 'a,
     ) -> Element<'a, Message> {
-        cosmic::widget::container(rich(alt.spans(settings.style)).on_link_click(on_link_click))
-            .padding(settings.spacing.0)
-            .class(<Theme as markdown::Catalog>::code_block())
-            .into()
+        cosmic::widget::container(
+            rich(alt.spans(settings.style))
+                .markdown()
+                .on_link_click(on_link_click),
+        )
+        .padding(settings.spacing.0)
+        .class(<Theme as markdown::Catalog>::code_block())
+        .into()
     }
 
     /// The box of a task that is done or not, set in the text's own scale.
@@ -1969,6 +1975,30 @@ pub mod markdown_blocks {
             .name("Task")
             .size(f32::from(crate::design::ROW_ICON_SIZE) * scale)
             .into()
+    }
+
+    /// The contents of `bullet`, copied after its marker: its `number` if
+    /// its list is ordered. For `Viewer::list_item`.
+    pub fn list_item<'a, Message: 'a>(
+        number: Option<u64>,
+        bullet: &markdown::Bullet,
+        contents: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        structure::list_item(number, bullet, contents)
+    }
+
+    /// A table as `Viewer::table` draws it, copied row by row. Each of its
+    /// cells is a [`table_cell`].
+    pub fn table<'a, Message: 'a>(contents: Element<'a, Message>) -> Element<'a, Message> {
+        structure::table(contents)
+    }
+
+    /// The contents of a [`table`]'s cell in `column`, the first being 0.
+    pub fn table_cell<'a, Message: 'a>(
+        column: usize,
+        contents: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        structure::table_cell(column, contents)
     }
 }
 

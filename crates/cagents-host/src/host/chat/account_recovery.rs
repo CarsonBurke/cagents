@@ -429,6 +429,11 @@ fn require_movable(
     chosen: bool,
 ) -> Result<(), ProtocolError> {
     require_recoverable(host, source, replacement, true)?;
+    crate::host::agent_execution::holds::admit(
+        host,
+        [source.id],
+        source.launch.session_id.as_deref(),
+    )?;
     crate::host::account_lifecycle::ensure_idle(host)?;
     crate::host::worktree_removal::ensure_outside(host, &source.launch.recipe.working_directory)?;
     // An account the registry no longer lists is the replacement's, not the

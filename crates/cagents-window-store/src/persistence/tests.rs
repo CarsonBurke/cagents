@@ -6632,6 +6632,193 @@ fn a_retained_claude_handoff_saves_after_its_terminal_exit() {
     );
 }
 
+/// What an agent's pane shows: its chat, the console the daemon opened for
+/// that chat, under the same ID, or the provider's own CLI.
+#[derive(Clone, Copy, Debug)]
+enum AgentPane {
+    Chat(TerminalId),
+    Console(TerminalId),
+    Cli(TerminalId),
+}
+
+/// A window with one agent's pane, a proof of the host that runs the agent,
+/// and what the pane's card holds for each thing the pane can show.
+fn agent_pane() -> (
+    WorkspaceState,
+    HostSessionProof,
+    impl Fn(AgentPane) -> CardKind,
+) {
+    let (workspace, mut chat) = agent_workspace(crate::agent::Provider::Claude);
+    let agent = crate::model::AgentId::from_uuid(workspace.cards[0].id.as_uuid());
+    let cli = *chat.terminal.take().unwrap();
+    let proof = cli.continuity.live_proof().unwrap();
+    chat.proof = Some(proof.clone());
+    chat.native_continuity = crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    let mut console = cli.clone();
+    console.resume_hint = None;
+    console.launch.program = "/fixture/bin/cagents".into();
+    console.launch.arguments = vec!["agent".into(), "console".into(), agent.to_string()];
+    let terminal = |id: TerminalId, terminal: &TerminalSession| {
+        CardKind::Terminal(TerminalSession {
+            id,
+            transcript_path: Some(format!("/transcripts/{id}.log").into()),
+            ..terminal.clone()
+        })
+    };
+    let shown = move |pane: AgentPane| match pane {
+        AgentPane::Chat(id) => CardKind::Chat(crate::chat::Session { id, ..chat.clone() }),
+        AgentPane::Console(id) => terminal(id, &console),
+        AgentPane::Cli(id) => terminal(id, &cli),
+    };
+    (workspace, proof, shown)
+}
+
+/// An agent's pane follows the agent: the daemon puts an ended console away
+/// and opens another, and the chat gets another ID whenever the agent goes on
+/// in a new process. Refusing any of it left the pane unsaved for good, and
+/// its window could then not be closed. A card that is not that agent's own
+/// follows nothing.
+#[test]
+fn an_agents_pane_saves_the_console_and_the_chat_its_agent_went_on_in() {
+    use AgentPane::{Chat, Cli, Console};
+
+    let [first, next] = [TerminalId::new(), TerminalId::new()];
+    let mut wrong = Vec::new();
+    for own in [true, false] {
+        for (before, after) in [
+            (Console(first), Chat(first)),
+            (Console(first), Chat(next)),
+            (Chat(first), Console(first)),
+            (Chat(first), Console(next)),
+            (Console(first), Console(next)),
+            (Cli(first), Console(next)),
+        ] {
+            let directory = tempdir().unwrap();
+            let store = StateStore::open(directory.path().join("agent.sqlite3"), boot("chat-boot"))
+                .unwrap();
+            let (mut workspace, proof, shown) = agent_pane();
+            if !own {
+                let another = CardId::new();
+                workspace.cards[0].id = another;
+                workspace.focused = Some(another);
+            }
+            let card = workspace.cards[0].id;
+            let mut lane = SaveLane::default();
+            workspace.cards[0].kind = shown(before);
+            assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+            workspace.cards[0].kind = shown(after);
+            let refused = lane.save(&store, &workspace).unwrap().refused;
+            let stored = store.load_card(card, Some(&proof)).unwrap().unwrap().kind;
+            if refused.is_empty() != own || stored != shown(if own { after } else { before }) {
+                wrong.push(format!("own {own}, {before:?} to {after:?}: {refused:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// However often the agent goes on, its pane holds one terminal, and what each
+/// of its consoles wrote stays claimed.
+#[test]
+fn an_agents_pane_keeps_the_output_of_every_console_it_went_through() {
+    use AgentPane::{Chat, Console};
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("agent.sqlite3");
+    let store = StateStore::open(&path, boot("chat-boot")).unwrap();
+    let (mut workspace, proof, shown) = agent_pane();
+    let card = workspace.cards[0].id;
+    let mut lane = SaveLane::default();
+    let [first, second, third, fourth]: [TerminalId; 4] =
+        std::array::from_fn(|_| TerminalId::new());
+    let mut showed = first;
+    for pane in [
+        Console(first),
+        // The window can follow the chat to another ID before it has saved
+        // that the console ended.
+        Chat(second),
+        Chat(third),
+        Console(third),
+        Console(fourth),
+        Chat(fourth),
+        Console(fourth),
+    ] {
+        let kind = shown(pane);
+        // A window that follows a chat to another ID says so first.
+        if let CardKind::Chat(chat) = &kind {
+            store.adopt_chat_identity(card, showed, chat).unwrap();
+        }
+        workspace.cards[0].kind = kind.clone();
+        let commit = lane.save(&store, &workspace).unwrap();
+        assert!(commit.refused.is_empty(), "{pane:?}: {:?}", commit.refused);
+        assert_eq!(
+            store.load_card(card, Some(&proof)).unwrap().unwrap().kind,
+            kind
+        );
+        let (Chat(id) | Console(id) | AgentPane::Cli(id)) = pane;
+        showed = id;
+    }
+
+    let claimed = store.claimed_transcript_names().unwrap();
+    assert!(claimed.complete);
+    for console in [first, third, fourth] {
+        assert!(
+            claimed.names.contains(&console.to_string()),
+            "{console}: {claimed:?}"
+        );
+    }
+    drop(store);
+    assert_eq!(read_navigable_session_ids(&path).unwrap(), [fourth]);
+}
+
+/// A chat keeps the row of the terminal it came from, also once it was resumed
+/// under another ID, and that row must not keep it from returning to a
+/// terminal.
+#[test]
+fn a_claude_chat_resumed_under_another_id_returns_to_a_terminal() {
+    let directory = tempdir().unwrap();
+    let store = StateStore::open(directory.path().join("chat.sqlite3"), boot("chat-boot")).unwrap();
+    let (mut workspace, mut chat) = agent_workspace(crate::agent::Provider::Claude);
+    let card = workspace.cards[0].id;
+    let source = *chat.terminal.take().unwrap();
+    let proof = source.continuity.live_proof().unwrap();
+    chat.proof = Some(proof.clone());
+    chat.native_continuity = crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    let mut lane = SaveLane::default();
+    assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+    workspace.cards[0].kind = CardKind::Chat(chat.clone());
+    assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+
+    let resumed = crate::chat::Session {
+        id: TerminalId::new(),
+        ..chat.clone()
+    };
+    store.rebind_chat_resume(card, &chat, &resumed).unwrap();
+    let launch = resumed.launch.terminal_recipe().unwrap();
+    let terminal = TerminalSession {
+        id: TerminalId::new(),
+        launch: launch.clone(),
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe: launch,
+            last_exit: None,
+        },
+        transcript_path: None,
+        ..source.clone()
+    };
+    workspace.cards[0].kind = CardKind::Terminal(terminal.clone());
+    let commit = lane.save(&store, &workspace).unwrap();
+
+    assert!(commit.refused.is_empty(), "{:?}", commit.refused);
+    assert_eq!(
+        store.load_card(card, Some(&proof)).unwrap().unwrap().kind,
+        CardKind::Terminal(terminal.clone())
+    );
+    let claimed = store.claimed_transcript_names().unwrap();
+    for terminal in [source.id, terminal.id] {
+        assert!(claimed.names.contains(&terminal.to_string()));
+    }
+}
+
 /// The daemon resumes a Claude chat's terminal under the mode the provider
 /// last confirmed. Refusing that recipe left the window on a terminal
 /// while storage kept the retired chat, for every mode Claude can report.

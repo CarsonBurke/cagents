@@ -28,7 +28,9 @@ use cosmic::{
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+mod shown;
 mod unsent;
+pub use shown::{Returning, Shown};
 
 /// From this width the list sits beside the open command.
 const SIDE_BY_SIDE_WIDTH: f32 = 700.0;
@@ -450,6 +452,8 @@ impl Draft {
 pub struct State {
     /// What was written when the window last went, until its form opens.
     unsent: Vec<crate::commands::UnsentCommand>,
+    /// What it showed in the window's last process, until it shows that.
+    returning: Option<Returning>,
     rows: Vec<Summary>,
     catalog: Catalog,
     proposals: Vec<ProposalSummary>,
@@ -581,16 +585,23 @@ impl State {
         Some(Some(Effect::Focus(keep_editing_id())))
     }
 
+    /// Why even a window that comes back can't go yet: a form is being saved,
+    /// and would come back as if it weren't. What is written in one and not
+    /// saved is kept with the window ([`Self::unsent`]).
+    pub fn save_blocker(&self) -> Option<&'static str> {
+        (self.draft.is_some() && matches!(self.pending, Some((_, Pending::Save))))
+            .then_some("Wait for the command save to finish.")
+    }
+
     /// Whether the window's close waits for this pane: a save in flight, or
     /// a changed draft to save or discard.
     pub fn draft_close_blocker(&self) -> Option<&'static str> {
-        if self.draft.is_some() && matches!(self.pending, Some((_, Pending::Save))) {
-            Some("Wait for the command save to finish.")
-        } else if self.draft.as_ref().is_some_and(Draft::dirty) {
-            Some("The command has unsaved changes. Save your changes or discard them.")
-        } else {
-            None
-        }
+        self.save_blocker().or_else(|| {
+            self.draft
+                .as_ref()
+                .is_some_and(Draft::dirty)
+                .then_some("The command has unsaved changes. Save your changes or discard them.")
+        })
     }
 
     /// Whether the draft can be dropped now: it isn't being saved.
@@ -641,6 +652,7 @@ impl State {
 
     pub fn update(&mut self, action: Action) -> Option<Effect> {
         if !action.background() {
+            self.returning = None;
             self.notice = None;
             if !matches!(action, Action::Field(..) | Action::Prompt(_)) {
                 self.error = None;
