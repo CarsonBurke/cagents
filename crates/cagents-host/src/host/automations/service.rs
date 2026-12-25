@@ -180,8 +180,7 @@ fn process_user(
         }
         Request::Show { id } => {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let mut automation = registry.automation(id)?;
-            registry.explain_pause(&mut automation);
+            let automation = registry.shown_automation(id)?;
             return Ok(Response::Automation(Box::new(automation)));
         }
         Request::History { id, before, limit } => {
@@ -385,9 +384,8 @@ fn process_hosted(
             .project_automations(&repository, after, limit).map(Response::Listed).map_err(Into::into),
         Request::Show { id } => {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let mut automation = registry.automation(id)?;
+            let automation = registry.shown_automation(id)?;
             require_scope(&automation.definition.agent.target.repository)?;
-            registry.explain_pause(&mut automation);
             Ok(Response::Automation(Box::new(automation)))
         }
         Request::History { id: Some(id), before, limit } => registry.lock().unwrap_or_else(|p| p.into_inner())
@@ -766,8 +764,10 @@ pub(super) fn next_after(
 /// Why an agent can't ask for an automation an event starts, such as one
 /// that answers permission prompts for the person, or for a built-in: the
 /// person sets them up.
-const COMMAND_IS_PERSONS: &str = "Only you can have an automation run a saved command. Put the instructions in the request itself";
 const ANSWERING_IS_PERSONS: &str = "Only you can set up an automation that answers permission prompts or runs when a pull request merges, or a built-in one";
+/// Why an agent can't ask for an automation that runs a saved command: the
+/// request would show what it says now, not what it may say later.
+const COMMAND_IS_PERSONS: &str = "Only the person can have an automation run a saved command. Put the instructions in the request itself";
 
 fn prepare(
     host: &SharedHost,

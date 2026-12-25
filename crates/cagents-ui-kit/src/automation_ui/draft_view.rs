@@ -267,7 +267,7 @@ impl Draft {
             ));
         }
         part.push(crate::design::caption(
-            "Each run follows the command's instructions as they are then. Its agent, account and permissions are the ones chosen here, not the command's.",
+            "Each run follows the command's instructions as they are when it starts. Its agent, account and permissions are the ones chosen here, not the command's.",
         ))
         .into()
     }

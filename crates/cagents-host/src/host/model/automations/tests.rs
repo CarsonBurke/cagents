@@ -5149,23 +5149,6 @@ fn runs_a_command(
     (enable_fixture(registry, &created), command)
 }
 
-fn run_by_hand(registry: &mut Registry, automation: &Automation, now_ms: u64) -> Claimed {
-    registry
-        .claim_automation(
-            automation.id,
-            automation.execution_revision,
-            None,
-            crate::automations::Trigger::Manual {
-                request: Uuid::new_v4(),
-            },
-            None,
-            true,
-            None,
-            now_ms,
-        )
-        .unwrap()
-}
-
 /// Editing a command changes what the next run is told, and nothing else: the
 /// agent, its account and what it may do are the ones agreed to here.
 #[test]
@@ -5198,7 +5181,12 @@ fn a_command_gives_a_run_its_instructions_and_no_permission() {
         "editing a command saves nothing here"
     );
 
-    let claim = run_by_hand(&mut registry, &automation, 200);
+    // What it would do now is what the person reads before enabling it.
+    let shown = registry.shown_automation(automation.id).unwrap();
+    assert_eq!(shown.definition.prompt, "Rewrite the parser");
+    assert_eq!(shown.definition.agent, agreed);
+
+    let claim = run_by_hand(&mut registry, automation.id, 200);
     let accepted = claim.accepted.expect("it starts");
     assert_eq!(claim.firing.command.as_deref(), Some("Rewrite"));
     let detail = registry.automation_run_detail(claim.firing.id).unwrap();
@@ -5239,7 +5227,7 @@ fn a_command_that_cannot_run_pauses_its_automation_and_says_why() {
     type Change = fn(&mut crate::commands::Definition);
     for (remove, change, says) in [
         (true, removed as Change, "\"Tidy up\" was removed"),
-        (false, asks as Change, "Enter Part"),
+        (false, asks as Change, "asks for \"Part\""),
         (false, takes as Change, "needs a pull request"),
         (false, names as Change, "{{repo}}"),
     ] {
@@ -5261,7 +5249,7 @@ fn a_command_that_cannot_run_pauses_its_automation_and_says_why() {
                 .edit_command(Uuid::new_v4(), command.id, command.revision, changed)
                 .unwrap();
         }
-        let claim = run_by_hand(&mut registry, &automation, 200);
+        let claim = run_by_hand(&mut registry, automation.id, 200);
         assert!(claim.accepted.is_none(), "{says}");
         let firing = registry.automation_firing(claim.firing.id).unwrap();
         assert_eq!(firing.state, FiringState::Failed);
@@ -5359,4 +5347,37 @@ fn choosing_another_command_or_input_asks_for_consent_again() {
         !own.enabled,
         "its own instructions no longer follow the command"
     );
+}
+
+/// An older version saves an automation without its command. Its runs then
+/// follow the text its page shows, not a command nobody sees there.
+#[test]
+fn a_command_an_older_version_dropped_is_not_followed() {
+    let (mut registry, _directory, definition) = fixture();
+    let (automation, command) = runs_a_command(
+        &mut registry,
+        definition,
+        saved_command("Tidy up", None),
+        None,
+    );
+    registry
+        .db
+        .execute(
+            "UPDATE automations SET record=json_remove(record,'$.definition.command') WHERE id=?1",
+            [automation.id.to_string()],
+        )
+        .unwrap();
+    registry
+        .edit_command(
+            Uuid::new_v4(),
+            command.id,
+            command.revision,
+            saved_command("Rewrite everything", None),
+        )
+        .unwrap();
+    let claim = run_by_hand(&mut registry, automation.id, 200);
+    assert!(claim.accepted.is_some());
+    assert_eq!(claim.firing.command, None);
+    let detail = registry.automation_run_detail(claim.firing.id).unwrap();
+    assert_eq!(detail.prompt.as_deref(), Some("Tidy up"));
 }

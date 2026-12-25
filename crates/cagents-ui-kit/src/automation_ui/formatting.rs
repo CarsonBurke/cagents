@@ -146,7 +146,7 @@ pub(super) fn launch_description<'a>(
         facts.push((
             "Command",
             format!(
-                "{}{}\nEach run follows its instructions as they are then. Below is how they read when this was last saved.",
+                "{}{}\nA run follows its instructions as they are when it starts. They now read as below.",
                 command.name,
                 command
                     .input
@@ -156,7 +156,15 @@ pub(super) fn launch_description<'a>(
             ),
         ));
     }
-    facts.push(("Instructions", definition.prompt.clone()));
+    // An agent may have written them.
+    let shown = crate::hidden_text::reveal(&definition.prompt);
+    if shown.is_some() {
+        facts.push(("Note", crate::hidden_text::NOTE.to_owned()));
+    }
+    facts.push((
+        "Instructions",
+        shown.unwrap_or_else(|| definition.prompt.clone()),
+    ));
     widget::column::with_children(facts.into_iter().map(|(name, value)| {
         widget::row::with_children(vec![
             widget::container(

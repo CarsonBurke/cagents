@@ -2066,15 +2066,6 @@ impl State {
         self.commands = commands.to_vec();
     }
 
-    /// What the automations that run the saved command `id` are called.
-    pub fn running_command(&self, id: Uuid) -> Vec<&str> {
-        self.rows
-            .iter()
-            .filter(|automation| automation.command == Some(id))
-            .map(|automation| automation.name.as_str())
-            .collect()
-    }
-
     /// Whether `action` opens a draft, which copies the targets, accounts and
     /// models of the last [`State::set_choices`]: they must be current then,
     /// and only then.
@@ -2305,7 +2296,10 @@ impl State {
             (Ok(Response::Automation(current)), Some((id, revision))) if current.id == *id => {
                 let changed = current.revision != *revision;
                 *revision = current.revision;
-                let edited = draft.saved.as_deref() != Some(&current.definition)
+                let edited = !draft
+                    .saved
+                    .as_ref()
+                    .is_some_and(|saved| saved.saved_as(&current.definition))
                     && !draft
                         .sent
                         .iter()

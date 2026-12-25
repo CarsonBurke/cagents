@@ -183,13 +183,23 @@ impl Definition {
     }
 
     /// The instructions for a run nobody is there to start, in `project` and
-    /// on nothing but `input`.
+    /// on nothing but `input`, which a command that no longer asks for any
+    /// goes without.
     pub fn render_unattended(&self, project: &Path, input: Option<&str>) -> Result<String, String> {
         if self.uses_repository() {
             return Err(
                 "its instructions name {{repo}}, which only a run you start yourself can fill in"
                     .into(),
             );
+        }
+        let asks = self.input_label.as_deref();
+        let input = input.filter(|_| asks.is_some());
+        if let Some(label) = asks
+            && input.is_none()
+        {
+            return Err(format!(
+                "it asks for \"{label}\", and the automation has nothing for that"
+            ));
         }
         self.render_prompt(None, None, project, input, None)
     }

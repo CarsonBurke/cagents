@@ -1689,12 +1689,25 @@ impl Cagents {
                         .map(|(before, after)| prompt_changes(before, after)),
                     Proposal::Automation(_) => None,
                 };
+                let changes_command = matches!(
+                    &proposal,
+                    Proposal::Command(command)
+                        if matches!(command.change, crate::commands::Change::Edit { .. })
+                );
                 self.automation_approval.proposal = Some(proposal);
                 self.automation_approval.focus = 0;
                 self.automation_approval.error = None;
                 self.automation_approval.restore_keyboard_nav = Some(self.core.keyboard_nav());
                 self.core.set_keyboard_nav(false);
-                approval_focus(self.automation_approval.generation, 0)
+                Task::batch([
+                    approval_focus(self.automation_approval.generation, 0),
+                    // Which automations would follow a changed command.
+                    if changes_command {
+                        self.read_command_users()
+                    } else {
+                        Task::none()
+                    },
+                ])
             }
             Action::Dismiss {
                 id,
@@ -1970,6 +1983,16 @@ impl Cagents {
                 ) {
                     rows.push(
                         design::caption(warning)
+                            .class(cosmic::theme::Text::Custom(design::warning_text))
+                            .into(),
+                    );
+                }
+                if let crate::commands::Change::Edit { command, .. } = command.change
+                    && let Some(warning) =
+                        crate::command_ui::unattended_warning(self.commands.users(command))
+                {
+                    rows.push(
+                        design::caption(shown.line(warning))
                             .class(cosmic::theme::Text::Custom(design::warning_text))
                             .into(),
                     );

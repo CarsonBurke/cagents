@@ -188,6 +188,7 @@ fn same_default(default: &Definition, definition: &Definition) -> bool {
     agent.account = default.agent.account.clone();
     definition.name == default.name
         && definition.prompt == default.prompt
+        && definition.command.is_none()
         && agent == default.agent
         && definition.when == default.when
         && definition.session_mode == default.session_mode

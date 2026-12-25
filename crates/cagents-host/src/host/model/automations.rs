@@ -2072,6 +2072,24 @@ impl Registry {
         read_automation(&self.db, id)
     }
 
+    /// The automation as a reply shows it: with what a saved command it runs
+    /// says now, as its next run would follow it, and why the system paused it.
+    pub(crate) fn shown_automation(&self, id: Uuid) -> Result<Automation, String> {
+        let mut automation = self.automation(id)?;
+        if let Some(choice) = &mut automation.definition.command
+            && let Ok((name, instructions)) = command_instructions(
+                &self.db,
+                choice,
+                &automation.definition.agent.target.directory,
+            )?
+        {
+            choice.name = name;
+            automation.definition.prompt = instructions;
+        }
+        self.explain_pause(&mut automation);
+        Ok(automation)
+    }
+
     /// Adds to `automation`, read for a reply, why the system paused it.
     pub(crate) fn explain_pause(&self, automation: &mut Automation) {
         automation.paused_because = if automation.enabled {
@@ -2653,10 +2671,8 @@ pub(super) fn set_enabled_in(
         if automation.blocked.is_some() {
             return Err("Resolve the interrupted run before enabling this automation".into());
         }
-        if let Some(choice) = &automation.definition.command {
-            let directory = &automation.definition.agent.target.directory;
-            command_instructions(tx, choice, directory)??;
-        }
+        // What the person was shown, and what an older version would run.
+        fill_in_command(tx, &mut automation.definition, None)?;
     }
     // A start claimed while it was last enabled is void. A run started by hand
     // meanwhile isn't: what it may do is what is being enabled.
@@ -3849,7 +3865,16 @@ fn accept_firing(
     }
     // A saved command is read as it is now, in the transaction that accepts
     // the run, whose request then keeps what it said.
-    let instructions = match &definition.command {
+    //
+    // An older version saves an automation without its command, which only
+    // the revision claimed under then still has. What its page shows runs.
+    let followed = definition.command.as_ref().filter(|choice| {
+        let current = &automation.definition.command;
+        current
+            .as_ref()
+            .is_some_and(|current| current.same_run_as(choice))
+    });
+    let instructions = match followed {
         Some(choice) => match command_instructions(tx, choice, &launch.target.directory)? {
             Ok((name, instructions)) => {
                 firing.command = Some(name);
@@ -4016,7 +4041,7 @@ fn command_instructions(
         Ok(record) => record.command.definition,
         Err(RunError::CommandUnavailable { .. }) => {
             return Ok(Err(format!(
-                "The saved command \"{}\" was removed. Choose another under Edit.",
+                "The saved command \"{}\" was removed. Choose another for this automation.",
                 choice.name
             )));
         }

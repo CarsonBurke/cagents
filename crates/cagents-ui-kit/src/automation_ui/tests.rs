@@ -37,7 +37,7 @@ fn an_automation_a_merge_starts_edits_and_saves_as_one() {
         let draft = state.draft.as_ref().unwrap();
         assert!(draft.runs_on_merges());
         assert!(!draft.answers_prompts());
-        let saved = draft.definition(&state.models).unwrap();
+        let saved = draft.definition(&state.models, &[]).unwrap();
         assert_eq!(saved.when, When::PullRequestMerged { scope });
 
         // Saved and edited again, it still starts on merges.
@@ -46,7 +46,7 @@ fn an_automation_a_merge_starts_edits_and_saves_as_one() {
         state.update(Action::Edit);
         let draft = state.draft.as_ref().unwrap();
         assert!(draft.runs_on_merges());
-        assert_eq!(draft.definition(&state.models).unwrap(), saved);
+        assert_eq!(draft.definition(&state.models, &[]).unwrap(), saved);
     }
 }
 
@@ -60,7 +60,7 @@ fn an_automation_on_the_steward_queue_edits_and_saves_as_one() {
         state.update(Action::Trigger(STEWARD_QUEUE));
         state.update(Action::Scope(index));
         let draft = state.draft.as_ref().unwrap();
-        let first = draft.definition(&state.models).unwrap();
+        let first = draft.definition(&state.models, &[]).unwrap();
         assert_eq!(first.when, When::StewardQueue { scope, at_once: 1 });
         assert_eq!(first.session_mode, SessionMode::Fresh);
         assert_eq!(first.precheck, None);
@@ -69,7 +69,7 @@ fn an_automation_on_the_steward_queue_edits_and_saves_as_one() {
         // More than there may be is no choice.
         state.update(Action::AtOnce(MAX_AT_ONCE as usize));
         let draft = state.draft.as_ref().unwrap();
-        let saved = draft.definition(&state.models).unwrap();
+        let saved = draft.definition(&state.models, &[]).unwrap();
         assert_eq!(saved.when, When::StewardQueue { scope, at_once: 3 });
 
         // Read back from what was saved.
@@ -78,7 +78,7 @@ fn an_automation_on_the_steward_queue_edits_and_saves_as_one() {
         state.update(Action::Edit);
         let draft = state.draft.as_ref().unwrap();
         assert!(draft.stewards());
-        assert_eq!(draft.definition(&state.models).unwrap(), saved);
+        assert_eq!(draft.definition(&state.models, &[]).unwrap(), saved);
     }
 }
 
@@ -396,7 +396,7 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
         state.set_choices(Vec::new(), Vec::new(), Models::default());
         let draft = state.draft.as_ref().unwrap();
         assert_eq!(
-            draft.definition(&Models::default()).unwrap(),
+            draft.definition(&Models::default(), &[]).unwrap(),
             existing.definition
         );
         assert_eq!(draft.accounts[0].label, "Original account");
@@ -409,7 +409,7 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
             .draft
             .as_ref()
             .unwrap()
-            .definition(&Models::default())
+            .definition(&Models::default(), &[])
             .unwrap();
         assert_eq!(renamed.name, "Renamed review");
         assert_eq!(renamed.agent, existing.definition.agent);
@@ -3419,7 +3419,7 @@ fn the_models_offered_are_the_accounts_own() {
 fn saved_effort(state: &State) -> Result<Option<String>, String> {
     let draft = state.draft.as_ref().unwrap();
     draft
-        .definition(&state.models)
+        .definition(&state.models, &[])
         .map(|definition| definition.agent.reasoning_effort)
 }
 
@@ -3542,7 +3542,7 @@ fn a_new_automation_is_named_from_its_instructions_unless_one_is_typed() {
     state.update(Action::Field(Field::Timezone, "UTC".into()));
     let save = |state: &State| {
         let draft = state.draft.as_ref().unwrap();
-        draft.definition(&state.models).map(|saved| saved.name)
+        draft.definition(&state.models, &[]).map(|saved| saved.name)
     };
     assert_eq!(save(&state), Err("Say what the agent should do".into()));
     state.update(Action::Prompt(text_editor::Action::Edit(
@@ -3779,7 +3779,7 @@ fn restoring_a_built_in_leaves_another_providers_account() {
             .draft
             .take()
             .unwrap()
-            .definition(&state.models)
+            .definition(&state.models, &[])
             .unwrap();
         assert_eq!(restored.agent.provider, default);
         assert_eq!(
@@ -3811,7 +3811,7 @@ fn restoring_a_built_in_keeps_only_a_reuse_time_the_person_chose() {
             .draft
             .take()
             .unwrap()
-            .definition(&state.models)
+            .definition(&state.models, &[])
             .unwrap();
         assert_eq!(definition.name, "Permission reviewer");
         definition.reuse_minutes
@@ -3878,7 +3878,10 @@ fn a_reuse_time_is_offered_with_a_saved_one_and_saves_only_while_reusing() {
     // A fresh agent each run has no reuse time to save.
     state.update(Action::Reuse(false));
     let draft = state.draft.as_ref().unwrap();
-    assert_eq!(draft.definition(&state.models).unwrap().reuse_minutes, None);
+    assert_eq!(
+        draft.definition(&state.models, &[]).unwrap().reuse_minutes,
+        None
+    );
     state.update(Action::Reuse(true));
     let Some(Effect::Request {
         request: Request::Edit { definition, .. },
@@ -3897,7 +3900,7 @@ fn a_saved_reasoning_effort_reopens_and_saves_unchanged() {
     let draft = state.draft.as_ref().unwrap();
     assert_eq!(draft.efforts(&state.models), ["low", "medium", "high"]);
     assert_eq!(
-        draft.definition(&state.models).unwrap(),
+        draft.definition(&state.models, &[]).unwrap(),
         existing.definition
     );
 }
@@ -3998,7 +4001,7 @@ fn a_new_automation_leaves_its_account_to_each_run() {
     )));
     let saved = |state: &State| {
         let draft = state.draft.as_ref().unwrap();
-        draft.definition(&state.models).unwrap().agent.account
+        draft.definition(&state.models, &[]).unwrap().agent.account
     };
     assert_eq!(selected_account(&state), AUTO);
     assert_eq!(saved(&state), None);
@@ -4052,14 +4055,14 @@ fn an_unknown_timezone_is_refused_before_the_daemon_sees_it() {
     let (mut state, existing) = editing(None, None);
     state.update(Action::Field(Field::Timezone, "Vancouver".into()));
     let draft = state.draft.as_ref().unwrap();
-    let error = draft.definition(&state.models).unwrap_err();
+    let error = draft.definition(&state.models, &[]).unwrap_err();
     assert!(error.contains("\"Vancouver\""), "{error}");
     state.update(Action::Field(Field::Timezone, "america/vancouver".into()));
     let saved = state
         .draft
         .as_ref()
         .unwrap()
-        .definition(&state.models)
+        .definition(&state.models, &[])
         .unwrap();
     assert_eq!(saved.when.schedule().unwrap().timezone, "America/Vancouver");
     assert_eq!(saved.agent, existing.definition.agent);
@@ -4112,7 +4115,7 @@ fn absent_saved_account_cannot_silently_switch_to_auto() {
     let draft = Draft::new(&[], &[claude], Some(&selected));
     assert!(
         draft
-            .definition(&Models::default())
+            .definition(&Models::default(), &[])
             .unwrap_err()
             .contains("Choose Auto or another account")
     );
@@ -4136,7 +4139,7 @@ fn archived_accounts_remain_editable_only_for_their_existing_automation() {
             .draft
             .as_ref()
             .unwrap()
-            .definition(&state.models)
+            .definition(&state.models, &[])
             .unwrap()
             .agent
             .account,
@@ -4186,7 +4189,7 @@ fn an_older_automation_may_leave_its_account_until_one_is_picked() {
     };
     let chosen = |state: &State| {
         let draft = state.draft.as_ref().unwrap();
-        draft.definition(&state.models).unwrap().account_chosen
+        draft.definition(&state.models, &[]).unwrap().account_chosen
     };
     const MOVES: &str = "Runs may move to another account";
     const STAYS: &str = "Every run stays on this account";
@@ -7620,7 +7623,12 @@ fn a_save_whose_reply_was_lost_is_found_saved() {
         let mut now = existing.clone();
         state.update(Action::Field(Field::Name, "Renamed".into()));
         now.revision += 1;
-        now.definition = state.draft.as_ref().unwrap().definition(&models()).unwrap();
+        now.definition = state
+            .draft
+            .as_ref()
+            .unwrap()
+            .definition(&models(), &[])
+            .unwrap();
         now.definition.settle_account(Some(&existing.definition));
         if read_failed_first {
             let lost = Err("Connection lost".to_owned());
@@ -7641,7 +7649,12 @@ fn an_edit_is_saved_over_its_own_save_whose_reply_was_lost() {
     let (mut state, mut now) = editing(None, None);
     state.update(Action::Field(Field::Name, "Renamed".into()));
     now.revision += 1;
-    now.definition = state.draft.as_ref().unwrap().definition(&models()).unwrap();
+    now.definition = state
+        .draft
+        .as_ref()
+        .unwrap()
+        .definition(&models(), &[])
+        .unwrap();
     let lost = Err("Connection lost".to_owned());
     assert!(refuse_save(&mut state, "Connection lost", lost).is_none());
     state.update(Action::Field(Field::Name, "Renamed again".into()));
@@ -7809,7 +7822,7 @@ fn permissions_are_chosen_from_those_the_agent_has() {
     let saved = |state: &State| {
         let draft = state.draft.as_ref().unwrap();
         draft
-            .definition(&state.models)
+            .definition(&state.models, &[])
             .unwrap()
             .agent
             .permission_mode

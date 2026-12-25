@@ -489,7 +489,7 @@ fn names(state: &State) -> Vec<String> {
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
 
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut element = state.view(&[]);
+    let mut element = state.view(Some(&[]));
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
         &mut tree,
@@ -644,7 +644,7 @@ fn texts(state: &State, width: f32) -> Vec<String> {
     }
 
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut element = state.view(&[]);
+    let mut element = state.view(Some(&[]));
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
         &mut tree,
@@ -706,4 +706,32 @@ fn the_instructions_hint_says_what_the_agent_is_given() {
         draft.placeholders(),
         "The pull request's link, title, description and branch are added for the agent, and so is what you type at run time. You can also write {{pr.url}}, {{pr.number}}, {{repo}}, {{project}} and {{input}} where you want them."
     );
+}
+
+/// Removing or changing a command says which automations that reaches, and
+/// where they aren't known, that there may be some.
+#[test]
+fn a_command_says_which_automations_run_it() {
+    let names = |names: &[&str]| {
+        names
+            .iter()
+            .map(|&name| name.to_owned())
+            .collect::<Vec<_>>()
+    };
+    let none = names(&[]);
+    assert_eq!(Users::of(Some(&none)).stop(), None);
+    assert_eq!(unattended_warning(Some(&none)), None);
+    let one = names(&["Nightly"]);
+    assert_eq!(
+        Users::of(Some(&one)).stop().as_deref(),
+        Some("The automation “Nightly” can't run without it.")
+    );
+    let four = names(&["Nightly", "Weekly", "Hourly", "Daily"]);
+    let warning = unattended_warning(Some(&four)).unwrap();
+    assert!(
+        warning.contains("“Nightly”, “Weekly” and 2 more will follow"),
+        "{warning}"
+    );
+    assert!(unattended_warning(None).is_some());
+    assert!(Users::of(None).stop().is_some());
 }

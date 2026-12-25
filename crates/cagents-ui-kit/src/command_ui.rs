@@ -25,7 +25,7 @@ use cosmic::{
     iced::{Alignment, Length, widget::text_editor},
     widget,
 };
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 use uuid::Uuid;
 
 /// From this width the list sits beside the open command.
@@ -1084,43 +1084,76 @@ fn error_text<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a
         .into()
 }
 
-/// The automations that run a command, in words.
-struct Users {
-    names: String,
-    one: bool,
+/// The automations that run a command, as far as the window knows.
+enum Users {
+    /// They couldn't be read, or not yet.
+    Unknown,
+    None,
+    /// What they are called, and whether there is only one.
+    Some(String, bool),
 }
 
 impl Users {
-    /// What saving an edit of the command's instructions does to them.
-    fn follow(&self) -> String {
-        format!(
-            "{} {} these instructions from the next run on.",
-            self.names,
-            if self.one { "follows" } else { "follow" }
-        )
+    fn of(automations: Option<&[String]>) -> Self {
+        let Some(automations) = automations else {
+            return Self::Unknown;
+        };
+        let names = match automations {
+            [] => return Self::None,
+            [one] => format!("“{one}”"),
+            [one, other] => format!("“{one}” and “{other}”"),
+            [one, other, rest @ ..] => format!("“{one}”, “{other}” and {} more", rest.len()),
+        };
+        Self::Some(names, automations.len() == 1)
+    }
+
+    /// What saving other instructions does to them.
+    fn follow(&self) -> Option<String> {
+        match self {
+            Self::Unknown | Self::None => None,
+            Self::Some(names, one) => Some(format!(
+                "{} {names} will follow these instructions from the next run on.",
+                if *one {
+                    "The automation"
+                } else {
+                    "The automations"
+                },
+            )),
+        }
     }
 
     /// What removing the command does to them.
-    fn stop(&self) -> String {
-        format!(
-            " {} {} it and will pause at the next run.",
-            self.names,
-            if self.one { "runs" } else { "run" }
-        )
+    fn stop(&self) -> Option<String> {
+        match self {
+            Self::Unknown => Some("An automation that runs it will stop.".into()),
+            Self::None => None,
+            Self::Some(names, one) => Some(format!(
+                "{} {names} can't run without it.",
+                if *one {
+                    "The automation"
+                } else {
+                    "The automations"
+                },
+            )),
+        }
     }
 }
 
-fn users(automations: &[&str]) -> Option<Users> {
-    let names = match automations {
-        [] => return None,
-        [one] => (*one).to_owned(),
-        [one, other] => format!("{one} and {other}"),
-        [one, other, rest @ ..] => format!("{one}, {other} and {} more", rest.len()),
-    };
-    Some(Users {
-        names,
-        one: automations.len() == 1,
-    })
+/// Warns, where a person approves an agent's change to a command, of the
+/// `automations` that will follow it with nobody there; `None` while they
+/// aren't known.
+pub fn unattended_warning(automations: Option<&[String]>) -> Option<String> {
+    match Users::of(automations) {
+        Users::Unknown => Some(
+            "Any automation that runs this command will follow these instructions unattended, with the permissions the automation has."
+                .into(),
+        ),
+        Users::None => None,
+        Users::Some(names, one) => Some(format!(
+            "{} {names} will follow these instructions unattended, with the permissions the automation has.",
+            if one { "The automation" } else { "The automations" },
+        )),
+    }
 }
 
 fn fact<'a>(label: &'static str, value: Element<'a, Action>) -> Element<'a, Action> {
@@ -1154,10 +1187,11 @@ fn row_button<'a>(
 }
 
 impl State {
-    /// The pane. `automations` are called what runs the open command.
-    pub fn view(&self, automations: &[&str]) -> Element<'_, Action> {
-        let users = users(automations);
-        crate::ui_controls::responsive(move |size| self.view_layout(size, users.as_ref())).into()
+    /// The pane. `automations` names those that run the open command, once
+    /// they are known.
+    pub fn view(&self, automations: Option<&[String]>) -> Element<'_, Action> {
+        let users = Users::of(automations);
+        crate::ui_controls::responsive(move |size| self.view_layout(size, &users)).into()
     }
 
     /// The pane's view switcher, with Commands selected. Leaving for another
@@ -1212,7 +1246,7 @@ impl State {
             .into()
     }
 
-    fn view_layout(&self, size: cosmic::iced::Size, users: Option<&Users>) -> Element<'_, Action> {
+    fn view_layout(&self, size: cosmic::iced::Size, users: &Users) -> Element<'_, Action> {
         let side_by_side = size.width >= SIDE_BY_SIDE_WIDTH;
         let body: Element<'_, Action> = if self.draft.is_some() {
             // The editor takes the whole pane: it has two columns of its own.
@@ -1365,7 +1399,7 @@ impl State {
     }
 
     /// The page of what is open, `beside` the list or in its place.
-    fn detail(&self, width: f32, beside: bool, users: Option<&Users>) -> Element<'_, Action> {
+    fn detail(&self, width: f32, beside: bool, users: &Users) -> Element<'_, Action> {
         let column = widget::column::with_capacity(2)
             .spacing(space::L)
             .push_maybe(self.told());
@@ -1479,7 +1513,7 @@ impl State {
         &'a self,
         command: &'a Command,
         width: f32,
-        users: Option<&Users>,
+        users: &Users,
     ) -> Element<'a, Action> {
         let busy = self.busy();
         let definition = &command.definition;
@@ -1501,7 +1535,7 @@ impl State {
                         crate::design::body(format!(
                             "Remove {}? Runs already started keep going, and their history stays.{}",
                             definition.name,
-                            users.map(Users::stop).unwrap_or_default()
+                            users.stop().map(|stop| format!(" {stop}")).unwrap_or_default()
                         ))
                         .into(),
                         widget::row::with_children(vec![
@@ -1545,9 +1579,13 @@ impl State {
         }
         let facts = widget::column::with_capacity(2)
             .push(self.definition_facts(definition))
-            .push_maybe(
-                users.map(|users| fact("Used by", crate::design::body(users.names.clone()).into())),
-            )
+            .push_maybe(match users {
+                Users::Some(names, _) => Some(fact(
+                    "Used by automations",
+                    crate::design::body(names.clone()).into(),
+                )),
+                Users::Unknown | Users::None => None,
+            })
             .spacing(space::M);
         let history = self.history_view();
         column = if width >= 820.0 {
@@ -1626,7 +1664,7 @@ impl State {
         &'a self,
         draft: &'a Draft,
         width: f32,
-        users: Option<&Users>,
+        users: &Users,
     ) -> Element<'a, Action> {
         use crate::launch_form::section;
         let busy = self.busy();
@@ -1661,6 +1699,7 @@ impl State {
                 None,
             ));
         }
+        let hidden = crate::hidden_text::reveal(&draft.prompt.text()).is_some();
         command = command
             .push(crate::design::caption("Instructions"))
             .push(
@@ -1669,10 +1708,17 @@ impl State {
                     .height(200),
             )
             .push(crate::design::caption(draft.placeholders()))
+            .push_maybe(hidden.then(|| {
+                crate::design::caption(
+                    "These instructions contain characters that don't show. The command's page writes them out once it is saved.",
+                )
+                .class(cosmic::theme::Text::Custom(crate::design::warning_text))
+            }))
             .push_maybe(
-                users
-                    .filter(|_| draft.base.is_some())
-                    .map(|users| crate::design::caption(users.follow())),
+                draft
+                    .base
+                    .and_then(|_| users.follow())
+                    .map(crate::design::caption),
             );
 
         let offered = |current: usize| {
@@ -1940,14 +1986,25 @@ impl State {
 }
 
 fn instructions(prompt: &str) -> Element<'_, Action> {
-    widget::container(crate::design::body(prompt).font(cosmic::iced::Font::MONOSPACE))
+    // An agent may have written them.
+    let shown = crate::hidden_text::reveal(prompt);
+    let note = shown.is_some().then(|| {
+        crate::design::caption(crate::hidden_text::NOTE)
+            .class(cosmic::theme::Text::Custom(crate::design::warning_text))
+    });
+    let prompt = shown.map_or(Cow::Borrowed(prompt), Cow::Owned);
+    let prompt = widget::container(crate::design::body(prompt).font(cosmic::iced::Font::MONOSPACE))
         .padding(space::M)
         .width(Length::Fill)
         .class(crate::design::surface(
             Some(crate::design::raised),
             [crate::design::RADIUS_M; 4],
             false,
-        ))
+        ));
+    widget::column::with_capacity(2)
+        .push_maybe(note)
+        .push(prompt)
+        .spacing(space::S)
         .into()
 }
 
