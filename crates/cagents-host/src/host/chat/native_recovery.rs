@@ -463,7 +463,9 @@ fn restore_reserved(
                 chat::update_restart_stopped(&reason),
                 true,
             ))
-        } else if source.proof.as_ref() != Some(proof) && lost_daemon_chat(host, source, proof) {
+        } else if source.proof.as_ref() != Some(proof)
+            && lost_daemon_chat(host, source, proof).is_some()
+        {
             // Older attach-only windows retry this refusal. Updated ones
             // can offer an explicit reopen of this verified saved chat.
             SetupError::Refused(ProtocolError::new(
@@ -561,14 +563,16 @@ fn restore_reserved(
     result
 }
 
-/// The exact bound chat belongs to an earlier daemon and has no other kind of
-/// owner that can be reattached. An explicit start may name the same chat with
-/// the current daemon's proof, as ordinary saved-conversation restore does.
+/// The chat as its agent holds it from an earlier daemon, where `source` is that
+/// chat and has no other kind of owner that can be reattached. An explicit start
+/// may name it with the current daemon's proof, as ordinary saved-conversation
+/// restore does. Its window may have saved what its provider called the
+/// conversation where the agent's record has no name for it.
 pub(super) fn lost_daemon_chat(
     host: &SharedHost,
     source: &Session,
     proof: &HostSessionProof,
-) -> bool {
+) -> Option<Session> {
     if !matches!(
         source.launch.provider,
         Provider::Antigravity | Provider::Muse | Provider::Omp
@@ -581,33 +585,34 @@ pub(super) fn lost_daemon_chat(
             .as_deref()
             .is_none_or(str::is_empty)
     {
-        return false;
+        return None;
     }
-    let Ok(registry) = super::super::agent_execution::registry(host) else {
-        return false;
-    };
+    let registry = super::super::agent_execution::registry(host).ok()?;
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    let Ok(Some(agent)) = registry.agent_for_session(source.id) else {
-        return false;
+    let agent = registry.agent_for_session(source.id).ok()??;
+    let Some(crate::agent_execution::HostedSession::Chat(held)) = agent.session else {
+        return None;
     };
-    let Some(crate::agent_execution::HostedSession::Chat(mut bound)) = agent.session else {
-        return false;
-    };
-    if !bound
+    if !held
         .proof
         .as_ref()
         .is_some_and(|saved| saved.is_complete() && saved != proof)
     {
-        return false;
+        return None;
     }
+    let mut expected = held.clone();
     if source.proof.as_ref() == Some(proof) {
-        bound.proof = source.proof.clone();
+        expected.proof = source.proof.clone();
     }
-    agent.console.is_none()
-        && bound == *source
+    if expected.launch.session_id.is_none() {
+        expected.launch.session_id = source.launch.session_id.clone();
+    }
+    (agent.console.is_none()
+        && expected == *source
         && registry
             .pending_agent_launch(agent.id)
-            .is_ok_and(|pending| pending.is_none())
+            .is_ok_and(|pending| pending.is_none()))
+    .then_some(held)
 }
 
 fn restore_authenticated(
