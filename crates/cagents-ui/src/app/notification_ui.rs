@@ -286,9 +286,12 @@ pub(super) struct State {
     visible_notices: BTreeSet<uuid::Uuid>,
     visible_acknowledged: bool,
     acknowledged: BTreeSet<uuid::Uuid>,
-    /// The notices read here, and those read elsewhere that already took the
-    /// mark off their card. Each does so once: it says nothing of later news.
+    /// The notices read here, those read elsewhere that already took the mark
+    /// off their card, and those read before this window heard the journal.
+    /// Each does so once at most: it says nothing of later news.
     applied_reads: BTreeSet<uuid::Uuid>,
+    /// Whether this window heard what the journal holds.
+    heard_journal: bool,
     /// See [`AttentionUpdates::background_failures`].
     background_failures: BTreeMap<uuid::Uuid, RunId>,
     shown_merged_worktrees: BTreeSet<uuid::Uuid>,
@@ -344,6 +347,7 @@ impl Default for State {
             visible_acknowledged: false,
             acknowledged: BTreeSet::new(),
             applied_reads: BTreeSet::new(),
+            heard_journal: false,
             background_failures: BTreeMap::new(),
             shown_merged_worktrees: BTreeSet::new(),
             testing: false,
@@ -1534,11 +1538,25 @@ impl Cagents {
                         .iter()
                         .any(|notice| notice.id == *id && !notice.acknowledged)
                 });
-                let noticed: BTreeSet<_> =
-                    snapshot.notices.iter().map(|notice| notice.id).collect();
-                self.notification_ui
-                    .applied_reads
-                    .retain(|id| noticed.contains(id));
+                // A daemon that has yet to open its journal says it is empty.
+                if !snapshot.notices.is_empty() {
+                    let noticed: BTreeSet<_> =
+                        snapshot.notices.iter().map(|notice| notice.id).collect();
+                    let state = &mut self.notification_ui;
+                    state.applied_reads.retain(|id| noticed.contains(id));
+                    if !std::mem::replace(&mut state.heard_journal, true) {
+                        // Whether these were read before or after the marks
+                        // this window restored is unknown, and a mark may be
+                        // of news without a notice, as a terminal bell is.
+                        state.applied_reads.extend(
+                            snapshot
+                                .notices
+                                .iter()
+                                .filter(|notice| notice.acknowledged)
+                                .map(|notice| notice.id),
+                        );
+                    }
+                }
                 self.notification_ui.snapshot = snapshot;
                 self.sync_read_run_attention();
                 self.sync_merged_worktree_notices();

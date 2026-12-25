@@ -71,12 +71,21 @@ fn a_read_takes_no_later_news_with_it() {
     let notice = news(session, Kind::Succeeded);
     tell(&mut app, std::slice::from_ref(&notice));
     tell(&mut app, &[read(&notice)]);
+    assert!(!app.sidebar_state.has_card_update(card));
     app.sidebar_state.observe_card_update(card);
     tell(&mut app, &[read(&notice)]);
     app.reproject_notification_unread();
     assert!(app.sidebar_state.has_card_update(card));
+}
 
-    // News in its place is unread, whatever became of what it replaced.
+/// News in place of what was read is unread.
+#[test]
+fn news_in_place_of_a_read_marks_the_card() {
+    let (mut app, card, session) = window();
+    let notice = news(session, Kind::Succeeded);
+    tell(&mut app, std::slice::from_ref(&notice));
+    tell(&mut app, &[read(&notice)]);
+    assert!(!app.sidebar_state.has_card_update(card));
     tell(&mut app, &[news(session, Kind::Succeeded)]);
     assert!(app.sidebar_state.has_card_update(card));
 }
@@ -93,14 +102,32 @@ fn the_echo_of_a_read_here_takes_no_later_news_with_it() {
     assert!(app.sidebar_state.has_card_update(card));
 }
 
-/// The mark a window kept over a restart goes when the first it hears is
-/// that the news was read meanwhile.
+/// Which news a restored mark stands for is not saved, and the journal keeps
+/// reads long after they were made.
 #[test]
-fn news_read_while_the_window_was_closed_is_read_when_it_opens() {
+fn a_restored_mark_outlasts_reads_from_before_the_window_opened() {
     let (mut app, card, session) = window();
     app.sidebar_state
         .restore_unread_updates(BTreeMap::from([(card, None)]));
-    assert!(app.sidebar_state.has_card_update(card));
+    let old = read(&news(session, Kind::Succeeded));
+    // The daemon says nothing until it has its journal, at a start of its own
+    // as well as of the window.
+    for _ in 0..2 {
+        tell(&mut app, &[]);
+        assert!(app.sidebar_state.has_card_update(card));
+        tell(&mut app, std::slice::from_ref(&old));
+        assert!(app.sidebar_state.has_card_update(card));
+    }
+    says_nothing_back(&app);
+}
+
+/// A window in front reads the news as it comes, so another may first hear
+/// of the notice once it is read.
+#[test]
+fn news_first_heard_of_as_read_is_read_here() {
+    let (mut app, card, session) = window();
+    tell(&mut app, &[read(&news(session, Kind::Succeeded))]);
+    app.sidebar_state.observe_card_update(card);
     tell(&mut app, &[read(&news(session, Kind::Succeeded))]);
     assert!(!app.sidebar_state.has_card_update(card));
     says_nothing_back(&app);
