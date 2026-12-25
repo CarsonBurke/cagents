@@ -11,7 +11,7 @@ use std::{
     os::unix::process::ExitStatusExt,
     path::Path,
     process::{Child, ChildStderr, Command, ExitStatus, Stdio},
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -33,6 +33,8 @@ const PATIENCE: Duration = Duration::from_secs(45);
 /// For one answer within that.
 const ANSWER: Duration = Duration::from_secs(5);
 const PAUSE: Duration = Duration::from_millis(25);
+/// For repeating what a service that ended said last.
+const LAST_WORDS: Duration = Duration::from_secs(1);
 
 /// How to start a service, and what to ask it once it serves.
 pub(super) struct Start<'a> {
@@ -97,11 +99,9 @@ impl Start<'_> {
                     .stderr(Stdio::piped())
                     .spawn()
             })
-            .map(|mut service| {
-                if let Some(errors) = service.stderr.take() {
-                    pass_on(errors);
-                }
-                Service(service)
+            .map(|mut process| {
+                let errors = process.stderr.take().and_then(pass_on);
+                Service { process, errors }
             })
             .map_err(|error| {
                 Refusal::passing(format!(
@@ -110,7 +110,7 @@ impl Start<'_> {
             })?;
         let until = Instant::now() + self.patience;
         loop {
-            if let Ok(Some(status)) = service.0.try_wait() {
+            if let Ok(Some(status)) = service.process.try_wait() {
                 return Err(ended(status, directory));
             }
             let now = Instant::now();
@@ -134,7 +134,7 @@ impl Start<'_> {
         (self.window)(socket).map_err(|error| {
             // A service that ended under the question tells more than the
             // connection that it took along.
-            match service.0.try_wait() {
+            match service.process.try_wait() {
                 Ok(Some(status)) => ended(status, directory),
                 _ => {
                     let slow = takes_time(&error);
@@ -153,20 +153,30 @@ impl Start<'_> {
 }
 
 /// A service on the copies, for as long as this is kept.
-struct Service(Child);
+struct Service {
+    process: Child,
+    /// Repeats what it says until it has ended.
+    errors: Option<JoinHandle<()>>,
+}
 
 impl Drop for Service {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        // Why it ended by itself is the last that it said, and this process may
+        // end right after it.
+        let until = Instant::now() + LAST_WORDS;
+        while self.errors.as_ref().is_some_and(|it| !it.is_finished()) && Instant::now() < until {
+            thread::sleep(PAUSE);
+        }
     }
 }
 
 /// Repeats what a service says on its way, for whoever keeps this process's
 /// errors, without what it quotes from the copies.
-fn pass_on(errors: ChildStderr) {
+fn pass_on(errors: ChildStderr) -> Option<JoinHandle<()>> {
     // Read to its end, or the service would stop at a full pipe.
-    let reading = thread::Builder::new()
+    thread::Builder::new()
         .name("cagents-try-errors".into())
         .spawn(move || {
             for line in io::BufReader::new(errors)
@@ -175,10 +185,11 @@ fn pass_on(errors: ChildStderr) {
             {
                 eprintln!("{}", unquoted(&String::from_utf8_lossy(&line)));
             }
-        });
-    if let Err(error) = reading {
-        tracing::warn!(%error, "what a service on the copies says is lost");
-    }
+        })
+        .inspect_err(|error| {
+            tracing::warn!(%error, "what a service on the copies says is lost");
+        })
+        .ok()
 }
 
 /// The service on the copies in `directory` ended with `status` by itself.
