@@ -679,6 +679,12 @@ class Windows(threading.Thread):
         return round(longest * 1000.0)
 
 
+def given_up(text):
+    """What a window says of a chat it no longer tries to reconnect, read from its picture."""
+    found = re.search(r"Could not reconnect[^\n\"]*", text)
+    return found and found[0]
+
+
 def turns_in_hand(events, tokens, at=None):
     """The held prompts that had started and not finished, by the provider's own record, now or `at` a time."""
     events = [e for e in events if at is None or e["at"] <= at]
@@ -1521,6 +1527,11 @@ class InstalledProof(Proof):
             self.rehearse("desktop", "start", "--limit", "1200", timeout=1500.0)
             self.windows = Windows(self.root)
         super().seed_workload()
+        if self.windows:
+            # The window has only heard of the agents so far. Now it shows one, as whoever started it would.
+            self.rehearse("drive", "click", "Initial check for chat-1")
+            self.windows.wait_for(lambda titles: any("Initial check" in title for title in titles),
+                                  "chat in the window")
 
     def before_chats(self):
         """Open a window, so that it is there when agents are started from the command line."""
@@ -1585,6 +1596,9 @@ class InstalledProof(Proof):
             self.record_failure("window_differs", "windows", f"showed {shown!r}, now {shows}", kill_index=kill_index)
         if (runs := self.window_versions()) != [self.version]:
             self.record_failure("window_stayed", "windows", f"the service is {self.version}, the window runs {runs}",
+                                kill_index=kill_index)
+        if given_up(text := self.rehearse("drive", "observe")):
+            self.record_failure("chat_not_reconnected", "windows", f"the window says {given_up(text)!r}",
                                 kill_index=kill_index)
         leg["looked_at_windows_ms"] = (time.monotonic() - began) * 1000.0
 

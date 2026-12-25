@@ -735,6 +735,11 @@ class Installed(unittest.TestCase):
         windows.seen.append((9.1, []))
         self.assertEqual(windows.longest_without_ms(), 6000)
 
+    def test_a_chat_the_window_gave_up_on_is_read_from_its_picture(self):
+        seen = '12 text 640,410 "Could not reconnect this chat. Retry to"\n13 text 640,430 "reconnect."\n'
+        self.assertEqual(proof.given_up(seen), "Could not reconnect this chat. Retry to")
+        self.assertIsNone(proof.given_up('12 text 640,410 "Reconnecting"\n'))
+
     def test_a_window_is_back_once_it_shows_what_it_showed(self):
         windows = self.windows()
         windows.seen = [(0.0, ["a"]), (1.0, []), (2.0, ["cagents"]), (4.0, ["a"]), (4.1, ["a"])]
