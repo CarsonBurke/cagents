@@ -331,11 +331,12 @@ fn what_changed_is_read_whole_or_asked_for_again() {
     assert_eq!(more.changes, known.changes);
 
     // Nor is a word beside the messages a reason to ask for all of them.
-    let mut doing = change.clone();
-    doing["chat_update"]["update"]["metadata"]["activity"] = json!("Dreaming");
-    let doing = read(&doing).unwrap();
-    assert_eq!(doing.metadata.activity, ActivityState::Unknown);
-    assert_eq!(doing.changes, known.changes);
+    assert!(known.metadata.selected_model.is_some());
+    let mut chosen = change.clone();
+    chosen["chat_update"]["update"]["metadata"]["selected_model"] = json!({"family": "later"});
+    let chosen = read(&chosen).unwrap();
+    assert_eq!(chosen.metadata.selected_model, None);
+    assert_eq!(chosen.changes, known.changes);
     let mut whose = change.clone();
     whose["chat_update"]["update"]["metadata"]["native_continuity"] = json!("Telepathic");
     assert!(read(&whose).is_none());
