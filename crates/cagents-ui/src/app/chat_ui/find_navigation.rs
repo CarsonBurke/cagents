@@ -55,6 +55,12 @@ pub(super) struct State {
     raw: RawState,
     marked: Arc<Marked>,
     pub(super) whole: whole::Whole,
+    /// Which match of its row the reader is at or goes to.
+    within: Within,
+    /// Whether the row gone to next is come to from the one after it.
+    enters_last: bool,
+    /// Whether this search came to a row that holds several matches.
+    pub(super) several: bool,
     /// Where the reader was before the search first moved them.
     left: Option<scroll::Reading>,
     /// What was searched for when Find was last closed.
@@ -204,6 +210,10 @@ impl State {
     pub(super) fn settling(&self) -> bool {
         self.settling.is_some()
     }
+    /// The reader goes to a row, to its `last` match or to what it quotes.
+    fn enter_row(&mut self, last: bool) {
+        self.within = if last { Within::Last } else { Within::Quoted };
+    }
     /// Has the match the reader is at painted apart from the others.
     fn mark(&self) {
         let current = self.whole.current().map_or(0, |hit| owner(&hit.item));
@@ -327,44 +337,120 @@ struct Pending {
     realized_pending: Option<(flow_layout::PendingGeometry, Hit)>,
     _deadline: iced::task::Handle,
 }
+/// Which of the matches in one row the reader is at or goes to.
+#[derive(Clone, Default)]
+enum Within {
+    /// What the row quotes in the list of matches.
+    #[default]
+    Quoted,
+    /// The last one, for a reader who comes back from the row after it.
+    Last,
+    At(Spot),
+}
+/// A match the reader came to, among those of its row.
+#[derive(Clone)]
+struct Spot {
+    identity: u64,
+    byte: usize,
+    /// Its number in the row, from zero, and that of the one they go to from
+    /// it, which is the same until they step.
+    index: usize,
+    to: usize,
+    /// How many were found in the row, and whether it can hold more: text it
+    /// has gained since, or matches past those looked for.
+    of: usize,
+    more: bool,
+    /// The end of the text they were found in. What is added replaces it.
+    source: Weak<chat::Item>,
+}
 #[derive(Clone, PartialEq, Eq)]
 pub struct Hit {
     item: String,
     identity: u64,
     byte: usize,
-    /// All that the match's row quotes, the first of which is at `byte`.
+    /// What is marked as the match, the first of which is at `byte`: all the
+    /// row quotes, where several words are looked for and the reader has just
+    /// come to it.
     words: Words,
+    /// Its number in the row, from zero, of how many; see [`Spot`].
+    index: usize,
+    of: usize,
+    more: bool,
+    /// Whether the reader stepped past it, and the row holds no other.
+    short: bool,
 }
-/// Where a match's row leads: to the `passage` it quotes, in the `blocks` its
-/// item is drawn in. Where the row quotes nothing, or nothing that is drawn,
-/// that is what it would quote of the blocks. `None` when no longer wanted.
+/// Where the reader goes in a row, in the `blocks` its item is drawn in: to
+/// the `passage` it quotes, or to the match `within` names. Where the row
+/// quotes nothing, or nothing that is drawn, the first is what it would quote
+/// of the blocks. `None` when no longer wanted.
 fn quoted_hit<'a>(
     query: &find::Query,
     passage: Option<&find::Passage>,
+    within: &Within,
     blocks: impl Iterator<Item = (&'a str, u64, &'a str)>,
     current: &impl Fn() -> bool,
 ) -> Option<Option<Hit>> {
     let mut sources = Vec::new();
     let mut texts = Vec::new();
+    let mut more = false;
     for (item, identity, text) in blocks {
         let found = query.highlights(text, find::HIGHLIGHT_LIMIT, current)?;
+        more |= found.truncated;
         sources.push((item, identity));
         texts.push((text, found.ranges));
     }
-    let mut places = match passage {
-        Some(passage) => passage.places(&texts, current)?,
-        None => Vec::new(),
+    // How many matches come before the block `end`.
+    let before = |end: usize| -> usize { texts[..end].iter().map(|(_, found)| found.len()).sum() };
+    let of = before(texts.len());
+    let last = of.saturating_sub(1);
+    let (stepped, short) = match within {
+        Within::Quoted => (None, false),
+        Within::Last => (Some(last), false),
+        Within::At(spot) => {
+            // Text can have come before the match since.
+            let now = (sources.iter())
+                .position(|(_, identity)| *identity == spot.identity)
+                .and_then(|block| {
+                    let found = &texts[block].1;
+                    let at = found.binary_search_by_key(&spot.byte, |place| place.start);
+                    Some(before(block) + at.ok()?)
+                })
+                .unwrap_or(spot.index);
+            let to = (now + spot.to).saturating_sub(spot.index);
+            (Some(to.min(last)), spot.to > spot.index && to > last)
+        }
     };
-    if places.is_empty() {
-        let mut excerpt = find::Excerpt::new(query);
-        for (text, _) in &texts {
-            let (written, author) = (find::Reading::Written, find::Author::Agent);
-            excerpt.read(text, written, author, (false, false), current)?;
+    let (places, index) = if let Some(index) = stepped {
+        let place = (texts.iter().enumerate())
+            .flat_map(|(block, (_, found))| found.iter().map(move |place| (block, place)))
+            .nth(index);
+        let place = place.map(|(block, place)| (block, place.clone()));
+        (place.into_iter().collect(), index)
+    } else {
+        let mut places = match passage {
+            Some(passage) => passage.places(&texts, current)?,
+            None => Vec::new(),
+        };
+        if places.is_empty() {
+            let mut excerpt = find::Excerpt::new(query);
+            for (text, _) in &texts {
+                let (written, author) = (find::Reading::Written, find::Author::Agent);
+                excerpt.read(text, written, author, (false, false), current)?;
+            }
+            if let Some((_, passage)) = excerpt.found() {
+                places = passage.places(&texts, current)?;
+            }
         }
-        if let Some((_, passage)) = excerpt.found() {
-            places = passage.places(&texts, current)?;
+        if query.everything().count_ones() == 1 {
+            // A passage that holds the text again holds another match.
+            places.truncate(1);
         }
-    }
+        let index = places.first().map_or(0, |(block, first)| {
+            let found = &texts[*block].1;
+            before(*block) + found.partition_point(|place| place.start < first.start)
+        });
+        (places, index)
+    };
     Some(places.first().map(|(block, place)| {
         let (item, identity) = sources[*block];
         Hit {
@@ -374,6 +460,10 @@ fn quoted_hit<'a>(
             words: (places.iter())
                 .map(|(block, place)| (sources[*block].1, place.clone()))
                 .collect(),
+            index,
+            of,
+            more,
+            short,
         }
     }))
 }
@@ -681,6 +771,11 @@ impl Cagents {
             let row = (runtime.find_navigation.whole.current())
                 .filter(|hit| hit.item == pending.item)
                 .map(|hit| hit.row.clone());
+            let within = if row.is_some() {
+                runtime.find_navigation.within.clone()
+            } else {
+                Within::default()
+            };
             let work = Work::new(Input::Catalog { catalog, ids }, permit);
             let attempt = work.alive();
             pending.worker_alive = Some(attempt.clone());
@@ -703,6 +798,7 @@ impl Cagents {
                         quoted_hit(
                             &plan.query,
                             passage,
+                            &within,
                             catalog.search_blocks_for(ids),
                             &|| proof.document_current(epoch),
                         )
@@ -808,13 +904,26 @@ impl Cagents {
         runtime.search_for(query);
         self.find_wanted(target)
     }
-    /// Goes to the next newer match, or the next older one, as the list shows
-    /// them where it is open.
-    pub(super) fn find_step(&mut self, target: Target, forward: bool) -> Task<Message> {
+    /// Goes on to the next match, down through those of the row the reader is
+    /// at and then to the next older row, or, `back`, the other way.
+    pub(super) fn find_step(&mut self, target: Target, back: bool) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
         runtime.refresh_find();
+        if runtime.find_step_within(back) {
+            return self.find_wanted(target);
+        }
+        let last = back && runtime.find_navigation.whole.current().is_some();
+        self.find_step_row(target, back, last)
+    }
+    /// Goes to the next newer row, or the next older one, as the list shows
+    /// them where it is open: to the `last` match in it, or to what it quotes.
+    fn find_step_row(&mut self, target: Target, forward: bool, last: bool) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.find_navigation.enters_last = last;
         // Where no list offers matches in commands and output, going on is
         // the only way to them.
         let whole = &runtime.find_navigation.whole;
@@ -825,17 +934,19 @@ impl Cagents {
         }
         self.find_wanted(target)
     }
-    /// Moves through the list, which an arrow key opens again.
+    /// Moves through the list a row at a time. An arrow key opens it again.
     pub(super) fn find_arrow(&mut self, target: Target, forward: bool) -> Task<Message> {
-        if let Some(runtime) = self.chat_runtime_mut(target)
-            && runtime.find_navigation.list == List::Taken
-        {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        if runtime.find_navigation.list == List::Taken {
             runtime.find_navigation.list = List::Open;
         }
-        self.find_step(target, forward)
+        runtime.refresh_find();
+        self.find_step_row(target, forward, false)
     }
     /// Takes the match the reader is at, or the first one when it is found, and
-    /// closes the list. Goes on to the next older match where it is closed.
+    /// closes the list. Goes on to the next match where it is closed.
     pub(super) fn find_enter(&mut self, target: Target) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
@@ -861,6 +972,7 @@ impl Cagents {
         runtime.refresh_find();
         runtime.find_navigation.list = List::Taken;
         runtime.find_navigation.whole.choose(item);
+        runtime.find_navigation.enter_row(false);
         self.find_wanted(target)
     }
     /// Lists matches in commands and their output as well.
@@ -1121,8 +1233,14 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
-        let whole = &mut runtime.find_navigation.whole;
-        let Some(at) = whole.go().or_else(|| whole.arriving()) else {
+        let navigation = &mut runtime.find_navigation;
+        let row = navigation.whole.go();
+        if row.is_some() {
+            let last = std::mem::take(&mut navigation.enters_last);
+            navigation.enter_row(last);
+        }
+        let whole = &mut navigation.whole;
+        let Some(at) = row.or_else(|| whole.arriving()) else {
             return Task::none();
         };
         let Some(item) = whole.hit(at).map(|hit| hit.item.clone()) else {
@@ -1216,16 +1334,40 @@ impl Cagents {
             return Task::none();
         }
         let now = document_epoch(runtime);
+        let row = (runtime.find_navigation.whole.current()).map(|hit| hit.item.clone());
         let Some(pending) = runtime.find_navigation.pending.as_mut() else {
             return Task::none();
         };
         pending.in_flight = false;
         pending.worker_alive = None;
+        // They may have gone on to a row that is still to be loaded.
+        let at_row = row.is_some_and(|row| row == pending.item);
         if epoch == now && intent.current() {
             match hit.and_then(Ready::take).unwrap_or(Err(RawFailure::Worker)) {
+                Ok(Some(Hit { short: true, .. })) if at_row => {
+                    // What was added since they came here holds no other.
+                    if let Within::At(spot) = &mut runtime.find_navigation.within {
+                        spot.to = spot.index;
+                    }
+                    runtime.find_navigation.cancel_navigation();
+                    return self.find_step_row(target, false, false);
+                }
                 Ok(hit) => {
                     if let Some(hit) = &hit {
                         runtime.find_navigation.marked.land(&hit.words);
+                        if at_row {
+                            let source = pending.sources.last();
+                            runtime.find_navigation.several |= hit.of > 1;
+                            runtime.find_navigation.within = Within::At(Spot {
+                                identity: hit.identity,
+                                byte: hit.byte,
+                                index: hit.index,
+                                to: hit.index,
+                                of: hit.of,
+                                more: hit.more,
+                                source: source.map(|(_, item)| item.clone()).unwrap_or_default(),
+                            });
+                        }
                     }
                     pending.hit = hit;
                 }
@@ -1301,7 +1443,11 @@ impl Cagents {
             && pending
                 .realized_pending
                 .as_ref()
-                .is_some_and(|(owner, hit)| *owner == geometry && Some(hit) == pending.hit.as_ref())
+                .is_some_and(|(owner, hit)| {
+                    // What is added can hold further matches.
+                    let place = |hit: &Hit| (hit.identity, hit.byte);
+                    *owner == geometry && Some(place(hit)) == pending.hit.as_ref().map(place)
+                })
         {
             pending.wait_for_shape = true;
             runtime.find_navigation.pending = Some(pending);
@@ -1807,6 +1953,7 @@ impl Runtime {
         if self.find_navigation.raw.stamp.as_ref() == Some(&stamp) {
             return;
         }
+        self.note_find_growth();
         let same_scope = self.find_navigation.raw.stamp.as_ref().is_some_and(|old| {
             old.context == stamp.context
                 && old.provider == stamp.provider
@@ -1918,10 +2065,67 @@ impl Runtime {
         }
         self.find = Some(query);
         self.find_navigation.whole.begin();
+        self.find_navigation.enter_row(false);
+        self.find_navigation.enters_last = false;
+        self.find_navigation.several = false;
         self.find_navigation.wheel = 0.0;
         self.find_navigation.mark();
         self.refresh_find();
         self.mark_ticks();
+    }
+    /// Whether the reader goes to another match in the row they are at: to the
+    /// one after theirs, or, `back`, the one before.
+    fn find_step_within(&mut self, back: bool) -> bool {
+        let Within::At(spot) = &self.find_navigation.within else {
+            return false;
+        };
+        let to = if back {
+            spot.to.checked_sub(1)
+        } else {
+            let next = spot.to + 1;
+            // Only a search of the row tells whether text that was added to
+            // it holds another.
+            (next < spot.of || spot.more).then_some(next)
+        };
+        let Some(to) = to.filter(|_| self.find_navigation.whole.step_within()) else {
+            return false;
+        };
+        if let Within::At(spot) = &mut self.find_navigation.within {
+            spot.to = to;
+        }
+        true
+    }
+    /// Notes that the row the reader is at has text it was not searched with.
+    fn note_find_growth(&mut self) {
+        let Within::At(spot) = &self.find_navigation.within else {
+            return;
+        };
+        if spot.more {
+            return;
+        }
+        let items = raw_items(self);
+        let end = (items.iter()).rposition(|item| Arc::as_ptr(item) == spot.source.as_ptr());
+        let grown = end.is_none_or(|end| {
+            // A message that grew long goes on in another part.
+            let next = items.get(end + 1);
+            next.is_some_and(|next| canonical(&next.id) == canonical(&items[end].id))
+        });
+        if let Within::At(spot) = &mut self.find_navigation.within {
+            spot.more = grown;
+        }
+    }
+    /// Which match the reader is at, of those in the message or step it is
+    /// in, where that holds several.
+    pub(super) fn find_here(&self) -> Option<String> {
+        let Within::At(spot) = &self.find_navigation.within else {
+            return None;
+        };
+        self.find_navigation.whole.current()?;
+        (spot.of > 1).then(|| {
+            let more = if spot.more { "+" } else { "" };
+            let at = (spot.to + 1).min(spot.of);
+            format!("{at} of {}{more} here", spot.of)
+        })
     }
     /// Has the scrollbar show where the listed matches are.
     fn mark_ticks(&self) {

@@ -368,6 +368,22 @@ impl Whole {
         self.show_from(start);
         self.return_to_match();
     }
+    /// Has the reader stay at their row, to go to another match in it. Whether
+    /// they are at one.
+    pub(super) fn step_within(&mut self) -> bool {
+        let known = |at: &u64| self.again.is_none() && self.hits.contains_key(at);
+        let Some(at) = self.current.filter(known) else {
+            return false;
+        };
+        let start = self.shown().start;
+        self.into_steps = false;
+        self.want = None;
+        self.unreached = false;
+        self.origin = Some(Some((at, at)));
+        self.show_from(start);
+        self.return_to_match();
+        true
+    }
     /// Takes the match the reader is at, which they may have scrolled away
     /// from, or the first one where they are at none, once it is known.
     pub(super) fn take(&mut self) {

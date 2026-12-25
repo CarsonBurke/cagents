@@ -2502,9 +2502,12 @@ path.
   commands and tool input and output, changes, reasoning and agents' reports.
   The count is of messages and steps that contain the text. The title a pull
   request or issue link shows, and formatted text inside steps that start or
-  message agents, count once that part is loaded. Matches run from the newest:
-  Enter goes to the next older one, Shift+Enter to the next newer one, and
-  Escape closes find. The match you are at opens if it is folded, and folds
+  message agents, count once that part is loaded. Enter goes down through the
+  matches in a message, then to the next older message that has one;
+  Shift+Enter goes back the same way, and Escape closes find. Where a message
+  holds several, the count also says which of them you are at, such as
+  `2 of 5 here`; a `+` means it may hold more, as when it is still being
+  written. The match you are at opens if it is folded, and folds
   again when you move on. A line below the text says when part of the chat isn't
   searched.
 - Right-click the text of a chat to **Copy** it or to **Quote in your message**,

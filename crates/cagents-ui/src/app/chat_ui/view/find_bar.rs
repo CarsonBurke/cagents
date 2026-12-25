@@ -1,12 +1,17 @@
-//! Find's bar above the transcript: the text, which match the reader is at
-//! of how many, and, where a search leaves something out, a line saying so.
+//! Find's bar above the transcript: the text, which match the reader is at in
+//! a message and which message that is, of how many, and, where a search
+//! leaves something out, a line saying so.
 //! The matches are listed under it, newest first, so that down is always to
 //! an older one.
 use super::*;
 use find_navigation::whole::{Held, Missing};
 
+/// Below this width of the pane the bar leaves out which match in a message
+/// the reader is at.
+const ROOMY: f32 = 460.0;
+
 impl Runtime {
-    pub(super) fn find_bar(&self) -> Option<Element<'_, Message>> {
+    pub(super) fn find_bar(&self, width: f32) -> Option<Element<'_, Message>> {
         let query = self.find.as_ref()?;
         let target = self.target;
         // Enter and Escape are answered by the field that holds the keyboard,
@@ -40,22 +45,36 @@ impl Runtime {
                 _ => return None,
             }))
         });
-        let count = self.find_count();
-        // Wide enough for most counts, so the buttons stay put as it changes.
-        let width = design::caption_width_bound("000 of 000").max(if count.is_empty() {
-            0.0
+        let mut count = self.find_count();
+        let roomy = width >= ROOMY;
+        let here = self.find_here().filter(|_| roomy && !count.is_empty());
+        if let Some(here) = &here {
+            count = format!("{here} · {count}");
+        }
+        // Wide enough for most counts, so the field stays as wide as it is
+        // while they change and from one match to the next.
+        let usual = if roomy && self.find_navigation.several {
+            "00 of 00 here · 000 of 000"
         } else {
-            design::caption_width_bound(&count)
-        });
+            "000 of 000"
+        };
+        let width = design::caption_width_bound(usual).max(design::caption_width_bound(&count));
         let count = crate::interaction::tooltip(
             design::caption(count)
                 .width(Length::Fixed(width))
                 .align_x(Alignment::End),
-            match self.find_navigation.whole.apart() {
-                (_, 0) => "Messages that contain this text".to_owned(),
-                (said, steps) => {
+            match (self.find_navigation.whole.apart(), here.is_some()) {
+                ((_, 0), false) => "Messages that contain this text".to_owned(),
+                ((_, 0), true) => {
+                    "Matches in this message, then messages that contain this text".to_owned()
+                }
+                ((said, steps), false) => {
                     format!("{said} in messages, {steps} in commands and their output")
                 }
+                ((said, steps), true) => format!(
+                    "Matches in this message or step, then {said} in messages, \
+                     {steps} in commands and their output"
+                ),
             },
         );
         let bar = widget::row::with_children(vec![
@@ -63,12 +82,12 @@ impl Runtime {
             count,
             small_icon(
                 Icon::ChevronUp,
-                crate::interaction::find_tips::newer(),
+                crate::interaction::find_tips::previous(),
                 Action::FindNext(target, true),
             ),
             small_icon(
                 Icon::ChevronDown,
-                crate::interaction::find_tips::older(),
+                crate::interaction::find_tips::next(),
                 Action::FindNext(target, false),
             ),
             small_icon(
@@ -98,7 +117,8 @@ impl Runtime {
         )
     }
 
-    /// Which match the reader is at, of how many in the whole conversation.
+    /// Which message or step with a match the reader is at, of how many in the
+    /// whole conversation.
     pub(in crate::app::chat_ui) fn find_count(&self) -> String {
         let whole = &self.find_navigation.whole;
         if self.find.as_ref().is_none_or(|query| query.is_empty()) || self.find_error().is_some() {
