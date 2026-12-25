@@ -1039,6 +1039,13 @@ impl ControlClient {
         Ok(cancel.hang_up(connection))
     }
 
+    /// Takes back [`Self::hang_up_on`], for a connection that goes on to
+    /// answer others.
+    #[cfg(feature = "ui")]
+    pub(crate) fn wanted_again(&mut self) {
+        self.given_up = None;
+    }
+
     /// Whether this connection may have died while nothing was asked on it.
     /// Finding it dead then says nothing about the daemon's health: the
     /// caller asks again on a new one, and that says it.

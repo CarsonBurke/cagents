@@ -626,6 +626,61 @@ fn what_was_kept_ends_with_its_bridge_or_link() {
     assert_eq!(kept.held(), 0);
 }
 
+/// What nobody asked for yet leaves a connection for the person's next read,
+/// and is read only while the link is known to stand.
+#[test]
+fn a_read_ahead_leaves_a_connection_for_the_person() {
+    let device = Device::new(|_, _| Does::Answer);
+    let kept = Arc::<Kept>::default();
+    let ahead = |path: &str| {
+        let operation = list(path);
+        let read = Read::of(&operation).unwrap();
+        ahead(&kept, read, &CancellationToken::new(), |carries| {
+            device.connect(carries)
+        })
+    };
+    assert_eq!(ahead("/early"), None);
+    assert_eq!(device.connections(), 0);
+
+    device.read(&kept, "/one").unwrap();
+    assert_eq!(ahead("/two"), Some(answer("/two".as_ref())));
+    assert_eq!(device.went_on(), [0, 1], "the first was the person's");
+    assert_eq!(kept.held(), 2);
+    device.read(&kept, "/two").unwrap();
+    assert!(ahead("/three").is_some());
+    assert_eq!(device.connections(), 2);
+    assert_eq!(kept.held(), 2);
+
+    kept.renew();
+    assert_eq!(ahead("/after"), None);
+    assert_eq!(device.connections(), 2);
+}
+
+#[test]
+fn a_read_ahead_that_is_given_up_closes_only_its_own_connection() {
+    let device = Device::new(|connection, _| match connection {
+        1 => Does::Nothing,
+        _ => Does::Answer,
+    });
+    let kept = Arc::<Kept>::default();
+    device.read(&kept, "/one").unwrap();
+    let cancel = CancellationToken::new();
+    thread::scope(|scope| {
+        let reading = scope.spawn(|| {
+            let operation = list("/two");
+            let read = Read::of(&operation).unwrap();
+            ahead(&kept, read, &cancel, |carries| device.connect(carries))
+        });
+        assert!(eventually(|| device.went_on() == [0, 1]));
+        cancel.cancel();
+        assert_eq!(reading.join().unwrap(), None);
+    });
+    assert!(eventually(|| device.seen.lock().unwrap().open == 1));
+    device.read(&kept, "/two").unwrap();
+    assert_eq!(device.went_on(), [0, 1, 0]);
+    kept.close();
+}
+
 #[test]
 fn a_connection_kept_through_a_sleep_is_not_used() {
     let now = Answered::now().unwrap();

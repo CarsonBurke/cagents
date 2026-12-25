@@ -35,6 +35,7 @@ pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
 pub use diff_selection::LinesRef;
 pub use file_host::{DeviceFiles, FileHost};
 pub use match_target::{MatchMiss, MatchTarget};
+pub use read_ahead::NextComparison;
 pub use runtime::ClosingSave;
 pub use trail::Travel;
 pub use typing::LineEdit;
@@ -68,6 +69,7 @@ use file_history::{DiskRevision, FileHistories, FileHistory};
 mod indentation_tests;
 mod preview;
 mod preview_find;
+mod read_ahead;
 #[cfg(test)]
 pub(crate) mod retained_save_tests;
 /// Fixtures the application's tests share with this module's.
@@ -873,6 +875,16 @@ pub enum RepositoryAction {
         request: u64,
         content: Option<Box<RenderedDiff>>,
     },
+    /// The comparison on screen has been there for a moment. The application,
+    /// which knows what the next step opens, answers with
+    /// [`RepositoryRuntime::read_ahead`].
+    ReadAheadDue {
+        identity: AsyncIdentity,
+    },
+    ReadAheadLoaded {
+        identity: AsyncIdentity,
+        content: Option<Box<DiffContent>>,
+    },
     WorkingDiffDue {
         card: CardId,
         ticket: u64,
@@ -1428,6 +1440,8 @@ impl RepositoryAction {
             | Self::DiagramsRendered { identity, .. }
             | Self::DiffLoaded { identity, .. }
             | Self::DiffColored { identity, .. }
+            | Self::ReadAheadDue { identity }
+            | Self::ReadAheadLoaded { identity, .. }
             | Self::WorkingDiffLoaded { identity, .. }
             | Self::DiskComparisonLoaded { identity, .. }
             | Self::DiffBasisResolved { identity, .. }
@@ -1462,6 +1476,7 @@ impl RepositoryAction {
                 | Self::DocumentReloaded { .. }
                 | Self::DiffLoaded { .. }
                 | Self::DiffColored { .. }
+                | Self::ReadAheadLoaded { .. }
                 | Self::DiffBasisResolved { .. }
                 | Self::DiffBasisRefreshed { .. }
                 | Self::SaveFinished { .. }
@@ -3632,6 +3647,7 @@ pub struct RepositoryRuntime {
     pending_editor_focus: Option<AsyncIdentity>,
     next_save_ticket: u64,
     next_diff_request: u64,
+    read_ahead: Option<read_ahead::ReadAhead>,
     /// Identity the application gave the open buffer at the LSP boundary, or
     /// `None` while nothing is open there. Stored rather than derived: only
     /// the application, which owns the manager, can mint one.
@@ -3925,6 +3941,7 @@ fn diff_task(
     font: Font,
     ignore_whitespace: bool,
     plain_first: bool,
+    held: Option<DiffContent>,
     cancellation: CancellationToken,
 ) -> Task<RepositoryAction> {
     use cosmic::iced::futures::{SinkExt, channel::mpsc};
@@ -3936,14 +3953,18 @@ fn diff_task(
             let path = pathspec.clone();
             let replaced = cancellation.clone();
             let plain = tokio::task::spawn_blocking(move || {
-                match host.diff(
-                    git.as_ref(),
-                    &worktree,
-                    &pathspec,
-                    &requested,
-                    old_path.as_deref(),
-                    &cancellation,
-                ) {
+                let content = match held {
+                    Some(content) => Ok(content),
+                    None => host.diff(
+                        git.as_ref(),
+                        &worktree,
+                        &pathspec,
+                        &requested,
+                        old_path.as_deref(),
+                        &cancellation,
+                    ),
+                };
+                match content {
                     Ok(content) => RenderedDiff::plain(
                         content,
                         syntax_theme,

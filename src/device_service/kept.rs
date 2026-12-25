@@ -14,7 +14,7 @@
 use super::{GitOperation, Operation, Reply, editor};
 use crate::agent_execution::Authority;
 use crate::control::{ControlClient, ControlError, DEVICE_OPERATION_DEADLINE};
-use crate::process::clock::since_boot;
+use crate::process::{CancellationToken, clock::since_boot};
 use crate::repository::RepositoryRequest;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -29,6 +29,9 @@ const IDLE: Duration = Duration::from_secs(60);
 
 /// How many wait at once: what a pane asks for together as it refreshes.
 const MOST: usize = 3;
+
+/// How long an answer nobody waits for yet may take.
+const AHEAD_WITHIN: Duration = Duration::from_secs(30);
 
 /// A sleep this long may have ended the connection without a word.
 const SLEPT: Duration = Duration::from_secs(1);
@@ -201,6 +204,14 @@ struct Idle {
     answered: Answered,
 }
 
+impl Idle {
+    /// Whether it may still be used. A daemon that stopped or was replaced
+    /// has closed it.
+    fn stands(&self, idle: Duration) -> bool {
+        self.answered.left(idle).is_some() && self.client.is_quiet()
+    }
+}
+
 #[derive(Default)]
 struct State {
     idle: Vec<Idle>,
@@ -288,8 +299,7 @@ impl Kept {
             let mut state = self.state();
             let mut lent = None;
             while let Some(kept) = state.idle.pop() {
-                // A daemon that stopped or was replaced has closed it.
-                if kept.answered.left(self.idle).is_some() && kept.client.is_quiet() {
+                if kept.stands(self.idle) {
                     lent = Some(kept);
                     break;
                 }
@@ -305,6 +315,29 @@ impl Kept {
             answered,
         };
         (place, client)
+    }
+
+    /// A place for a read nobody waits for yet, with a connection if one can
+    /// be spared: the one used last stays for the person's next read. `None`
+    /// when none is kept, as when the link is down or all are in use.
+    fn spare(self: &Arc<Self>) -> Option<(Place, Option<ControlClient>)> {
+        let (link, stands, lent, unfit) = {
+            let mut state = self.state();
+            let (mut fit, unfit): (Vec<_>, Vec<_>) = std::mem::take(&mut state.idle)
+                .into_iter()
+                .partition(|kept| kept.stands(self.idle));
+            let stands = !fit.is_empty();
+            let lent = (fit.len() > 1).then(|| fit.remove(0));
+            state.idle = fit;
+            (state.link, stands, lent, unfit)
+        };
+        drop(unfit);
+        let place = Place {
+            kept: self.clone(),
+            link,
+            answered: None,
+        };
+        stands.then(|| (place, lent.map(|lent| lent.client)))
     }
 
     /// Closes each connection as its time runs out, and ends with the last.
@@ -529,6 +562,35 @@ impl Drop for Reader {
             place.keep(client);
         }
     }
+}
+
+/// The answer to a read made before the person asks for it, or `None` for
+/// whatever reason there isn't one: it isn't asked again, and one that is lost
+/// says nothing about the device's health. The person's own reads come first:
+/// this never uses the last kept connection, and `cancel` ends it by closing
+/// its own.
+pub(super) fn ahead<E>(
+    kept: &Arc<Kept>,
+    Read(read): Read<'_>,
+    cancel: &CancellationToken,
+    connect: impl FnOnce(Carries) -> Result<ControlClient, E>,
+) -> Option<Reply> {
+    let (place, lent) = kept.spare()?;
+    let mut client = match lent {
+        Some(client) => client,
+        None => connect(Carries::Reads).ok()?,
+    };
+    client.expect_loss(true);
+    let result = {
+        let _hang_up = client.hang_up_on(cancel).ok()?;
+        client.device_read_until(read.clone(), Instant::now() + AHEAD_WITHIN)
+    };
+    if answered(&result) && !cancel.is_cancelled() {
+        client.wanted_again();
+        client.expect_loss(false);
+        place.answered_now().keep(client);
+    }
+    result.ok()
 }
 
 /// Whether the connection had ended, or its daemon was stopping, before the

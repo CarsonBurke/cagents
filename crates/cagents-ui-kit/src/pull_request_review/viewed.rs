@@ -1409,8 +1409,13 @@ mod tests {
         push(&mut state, &files, &["b.rs"], &[]);
         let _ = state.apply_action(card, Action::SelectFile(path("a.rs")), &mut runtime);
         finish_comparison(&mut runtime, "old\n", "new\n");
+        let next = state.next_comparison(&runtime).unwrap();
         let _ = state.apply_action(card, Action::NextChange, &mut runtime);
         assert_eq!(runtime.selected_path(), Some(Path::new("b.rs")));
+        assert_eq!(next.path, Path::new("b.rs"));
+        assert_eq!(next.old_path, runtime.comparison_old_path());
+        assert_eq!(next.basis, *runtime.selected_diff_basis());
+        assert_eq!(state.next_comparison(&runtime), None, "the list's end");
         assert_eq!(
             *runtime.selected_diff_basis(),
             DiffBasis::PullRequestSince {

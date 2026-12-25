@@ -3526,31 +3526,61 @@ impl State {
     fn emit_open(&mut self, index: usize) {
         self.opening_waits = false;
         self.mark_wait.end();
-        let Some(range) = &self.range else {
+        let Some((path, old_path, basis)) = self.comparison_of(index) else {
             return;
         };
+        self.effects.push(Effect::OpenFile {
+            path,
+            old_path,
+            basis,
+        });
+    }
+
+    /// What opening the file at `index` compares: its path, the name it had,
+    /// and the commits.
+    fn comparison_of(&self, index: usize) -> Option<(RepoPath, Option<RepoPath>, DiffBasis)> {
+        let range = self.range.as_ref()?;
         let file = &self.files[index];
         let path = file.entry.path.clone();
         let since = self
             .viewed_head(file)
             .filter(|_| !self.show_whole.contains(&path));
-        self.effects.push(match since {
-            Some(viewed) => Effect::OpenFile {
+        Some(match since {
+            Some(viewed) => (
                 path,
                 // It had this name when it was viewed.
-                old_path: None,
-                basis: DiffBasis::PullRequestSince {
+                None,
+                DiffBasis::PullRequestSince {
                     number: range.number,
                     head: range.head.clone(),
                     viewed: viewed.clone(),
                 },
-            },
-            None => Effect::OpenFile {
-                path,
-                old_path: file.entry.old_path.clone(),
-                basis: range.basis(),
-            },
-        });
+            ),
+            None => (path, file.entry.old_path.clone(), range.basis()),
+        })
+    }
+
+    /// What the next step from the file `runtime` shows opens, to be read
+    /// ahead. `None` at the end of the list, and while the selected file isn't
+    /// the one shown.
+    pub fn next_comparison(
+        &self,
+        runtime: &crate::repository_widget::RepositoryRuntime,
+    ) -> Option<crate::repository_widget::NextComparison> {
+        let shown = self.selected.as_ref()?;
+        if self.opening_waits
+            || !runtime.reviews_pull_request()
+            || runtime.selected_path() != Some(shown.as_path())
+        {
+            return None;
+        }
+        let next = self.file_beside(Some(self.file_index(shown)?), true)?;
+        let (path, old_path, basis) = self.comparison_of(next)?;
+        Some(crate::repository_widget::NextComparison {
+            path: path.as_path().to_owned(),
+            old_path: old_path.map(|path| path.as_path().to_owned()),
+            basis,
+        })
     }
 
     fn reveal_selected_file(&mut self) {

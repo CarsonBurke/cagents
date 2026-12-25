@@ -48,6 +48,19 @@ impl DeviceFolders {
     }
 }
 
+/// The device's answer to a read made before the person asks for it, if it has
+/// one by the time `cancel` ends it.
+pub fn repository_ahead(
+    request: &RepositoryRequest,
+    cancel: &crate::repository::CancellationToken,
+) -> Option<RepositoryReply> {
+    let request = serde_json::to_string(request).ok()?;
+    match crate::device_service::read_ahead(&Operation::Repository(request), cancel)? {
+        Reply::Repository(encoded) => serde_json::from_str(&encoded).ok(),
+        _ => None,
+    }
+}
+
 /// One connection to a device window's device, which a read asks all it
 /// needs of: the folders it lists and the source-control requests it makes.
 pub trait DeviceSession {

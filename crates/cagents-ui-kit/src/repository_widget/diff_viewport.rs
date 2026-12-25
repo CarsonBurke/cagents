@@ -390,6 +390,8 @@ impl RepositoryRuntime {
         let pathspec = self
             .diff_pathspec()
             .unwrap_or_else(|| identity.path.clone());
+        let held =
+            self.take_read_ahead(identity.generation, &pathspec, old_path.as_deref(), &basis);
         self.set_diff_state(
             basis.clone(),
             DiffState::Loading {
@@ -414,6 +416,7 @@ impl RepositoryRuntime {
             self.editor_font,
             self.diff_ignore_whitespace,
             plain_first,
+            held,
             cancellation,
         )
     }
@@ -741,6 +744,7 @@ impl RepositoryRuntime {
         self.document = DocumentState::Loading { predecessor };
         self.disk_comparison = None;
         self.diffs.clear();
+        self.read_ahead = None;
         self.expect_git_comparison();
         self.basis_resolution = None;
         self.apply_diff_viewport(
@@ -829,6 +833,7 @@ impl RepositoryRuntime {
             message,
         };
         self.diffs.clear();
+        self.read_ahead = None;
         self.stale_diff = None;
         self.basis_resolution = None;
         self.source_surface = SourceSurface::Editor;

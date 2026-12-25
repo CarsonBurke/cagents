@@ -178,6 +178,29 @@ impl FileHost {
         }
     }
 
+    /// [`Self::diff`], before the person asks for it: `None` for whatever
+    /// reason there is none. This computer's Git needs no head start.
+    pub(super) fn diff_ahead(
+        &self,
+        worktree: &Path,
+        pathspec: &Path,
+        basis: &DiffBasis,
+        old_path: Option<&Path>,
+        cancellation: &CancellationToken,
+    ) -> Option<DiffContent> {
+        match self {
+            Self::Local => None,
+            Self::Device(device) => device_host::diff_ahead(
+                device.as_ref(),
+                worktree,
+                pathspec,
+                basis,
+                old_path,
+                cancellation,
+            ),
+        }
+    }
+
     /// Names the comparison a committed choice stands for.
     pub(super) fn resolve_basis(
         &self,

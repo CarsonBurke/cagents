@@ -235,6 +235,15 @@ connection for each request whatever it says of itself. A change still says so
 first: a service about to stop holds the first request it gets, and a window
 that gives up while that one is held has not sent the change.
 
+In a pull request, a branch or a commit, the window also reads the next file's
+diff once the one on screen has been there for half a second, one at a time and
+only in the pane in use. It leaves a kept connection free for what the person
+does next, and reads nothing ahead when none is kept. A step made before the
+diff is here ends that read and asks for the file itself. One diff of up to
+4 MB is held for each pane until the person goes to another file or closes the
+pane. Uncommitted changes aren't read ahead, since they can change before they
+are shown.
+
 A device whose cagents predates multiplexed sessions gets a stream per
 connection instead. The streams of one window or command share authenticated
 SSH transports through OpenSSH connection multiplexing, so only the first pays

@@ -37,6 +37,7 @@ impl RepositoryRuntime {
     /// this is for a test's fixture device.
     pub fn set_file_host(&mut self, host: FileHost) {
         self.host = host;
+        self.read_ahead = None;
     }
 
     /// Whether this pane's files are on another computer, a device window's
@@ -135,6 +136,7 @@ impl RepositoryRuntime {
             diffs: Vec::new(),
             working_diff: WorkingDiffRefresh::default(),
             next_diff_request: 0,
+            read_ahead: None,
             source_surface: SourceSurface::Editor,
             markdown_mode: MarkdownMode::Edit,
             pending_fragment: None,

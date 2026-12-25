@@ -2811,6 +2811,20 @@ pub fn request_read(operation: Operation) -> Result<Reply, ReadFailure> {
     request_selected(operation, read_failure)
 }
 
+/// The device's answer to a read made before the person asks for it, if it has
+/// one by the time `cancel` ends it. A window that keeps no connections reads
+/// nothing ahead.
+#[cfg(feature = "ui")]
+pub fn read_ahead(
+    operation: &Operation,
+    cancel: &crate::process::CancellationToken,
+) -> Option<Reply> {
+    let read = kept::Read::of(operation)?;
+    kept::ahead(&kept_connections()?, read, cancel, |carries| {
+        connect_selected(carries, read_failure)
+    })
+}
+
 /// A connection that sends several reads in turn, as a listing read page by
 /// page does, to a daemon that answers operations appended at protocol
 /// `since`. An older daemon is refused before anything is sent, in the
