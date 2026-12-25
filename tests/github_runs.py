@@ -985,6 +985,27 @@ not ok 4 - a title
                                         "schedule": r"(?m)^  schedule:\n    - cron: ",
                                         "workflow_dispatch": r"(?m)^  workflow_dispatch:$"}[event])
 
+    def test_a_step_runs_out_of_time_before_its_job_does(self):
+        # GitHub ends a job at its limit as cancelled, which says nothing here. tests/rust_ci.py has the Rust workflows.
+        suites = {"contracts": {"Run this job's suites"}}
+        limited = {
+            SCRIPTS: suites, ".github/workflows/script-contracts-more.yml": suites,
+            ".github/workflows/mobile.yml": {"test": {"Test the shared protocol client and the app", "Build the minified preview"}},
+            WEBSITE: {"build": {"Install dependencies", "Test and build website", "List the pages this deployment changes"},
+                      "deploy": {"Deploy to GitHub Pages"}},
+            MAC: {"behavior": {"Files, folders, ports and tools", "Processes", "The interface and the Trash", "Open the app"}}}
+        self.assertEqual(set(limited), set(github_runs.WORKFLOWS) - set(github_runs.LANE_JOBS))
+        for path, expected in limited.items():
+            found = {}
+            for job in re.split(r"(?m)^  (?=[\w-]+:$)", (ROOT / path).read_text().partition("\njobs:\n")[2])[1:]:
+                limits = {step.partition("\n")[0]: int(limit[1]) for step in re.split(r"(?m)^      - name: ", job)[1:]
+                          if (limit := re.search(r"(?m)^        timeout-minutes: (\d+)$", step))}
+                if limits:
+                    found[job.partition(":")[0]] = set(limits)
+                    [total] = re.findall(r"(?m)^    timeout-minutes: (\d+)$", job)
+                    self.assertLessEqual(sum(limits.values()) + 5, int(total), f"{path}: {job.partition(':')[0]}")
+            self.assertEqual(found, expected, path)
+
 
 if __name__ == "__main__":
     unittest.main()
