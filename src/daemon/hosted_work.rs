@@ -20,9 +20,15 @@ use std::{
 #[derive(Debug, Default)]
 pub struct HostedWork {
     daemon: Daemon,
+    /// Each session's holder, or its first process once that has died.
     holders: Vec<Process>,
+    /// The sessions of holders that died, each with its first process, which
+    /// keeps the session's number from being another's while it runs.
+    orphaned: Vec<(Process, i32)>,
     /// Some record could not be read, so a holder can be missing above.
     unlisted: bool,
+    /// The first process of the session being ended: see [`Self::besides`].
+    own: Option<Process>,
 }
 
 /// Why a process is not the work of the session being ended.
@@ -74,24 +80,52 @@ impl HostedWork {
 
     fn read_at(paths: &RuntimePaths) -> Self {
         let daemon = daemon(paths);
-        let registered =
+        let mut registered =
             holder_registry::holders(&paths.directory).unwrap_or_else(|_| Registered {
                 unread: true,
                 ..Registered::default()
             });
+        registered
+            .holders
+            .extend(registered.orphaned.iter().map(|record| record.root.clone()));
         Self {
             daemon,
-            holders: registered.processes,
+            holders: registered.holders,
+            orphaned: registered
+                .orphaned
+                .into_iter()
+                .filter_map(|record| {
+                    let session = session(record.root.pid)?;
+                    // A terminal's root leads its session, and a chat's
+                    // provider is in its holder's.
+                    let own = [record.root.pid, record.holder.pid].contains(&session);
+                    (own && record.root.is_current()).then_some((record.root, session))
+                })
+                .collect(),
             unlisted: registered.unread,
+            own: None,
         }
     }
 
-    /// Why `process` has to be left: it is the daemon or holds a session.
-    /// Where the lease or the registry can't say, the process itself has to
-    /// show that it is neither.
+    /// The same for whoever ends the session whose first process is `own`:
+    /// that is never spared, and neither is its session once its own holder
+    /// has died.
+    pub fn besides(mut self, own: Process) -> Self {
+        self.orphaned.retain(|(root, _)| *root != own);
+        self.own = Some(own);
+        self
+    }
+
+    /// Why `process` has to be left: it is the daemon, holds a session, or
+    /// runs in one whose holder died. Where the lease or the registry can't
+    /// say, the process itself has to show that it is neither of the first two.
     pub fn spares(&self, process: &Process) -> Option<Spared> {
+        if self.own.as_ref() == Some(process) {
+            return None;
+        }
         if matches!(&self.daemon, Daemon::Named(daemon) if daemon == process)
             || self.holders.contains(process)
+            || self.in_orphaned_session(process)
         {
             return Some(Spared::Known);
         }
@@ -101,6 +135,15 @@ impl HostedWork {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(_) => Some(Spared::Suspected("it could not be inspected")),
         }
+    }
+
+    fn in_orphaned_session(&self, process: &Process) -> bool {
+        !self.orphaned.is_empty()
+            && session(process.pid).is_some_and(|session| {
+                self.orphaned
+                    .iter()
+                    .any(|(root, orphaned)| *orphaned == session && root.is_current())
+            })
     }
 
     fn suspicion(&self, process: &Process) -> io::Result<Option<&'static str>> {
@@ -177,11 +220,20 @@ impl HostedWork {
 /// with the root of each that has died. Another instance keeps its own
 /// runtime directory, so none of its are here.
 pub fn holders() -> io::Result<Vec<Process>> {
-    match RuntimePaths::discover() {
-        Ok(paths) => Ok(holder_registry::holders(&paths.directory)?.processes),
-        Err(PlatformError::MissingRuntimeDirectory) => Ok(Vec::new()),
-        Err(error) => Err(io::Error::other(error)),
-    }
+    let registered = match RuntimePaths::discover() {
+        Ok(paths) => holder_registry::holders(&paths.directory)?,
+        Err(PlatformError::MissingRuntimeDirectory) => return Ok(Vec::new()),
+        Err(error) => return Err(io::Error::other(error)),
+    };
+    let orphaned = registered.orphaned.into_iter().map(|record| record.root);
+    Ok(registered.holders.into_iter().chain(orphaned).collect())
+}
+
+/// The session `pid` is in, while it can be read.
+fn session(pid: i32) -> Option<i32> {
+    // SAFETY: getsid takes a scalar pid and no pointers.
+    let session = unsafe { libc::getsid(pid) };
+    (session > 0).then_some(session)
 }
 
 /// Keeps a trace of a process that a finished stop left on suspicion alone.
@@ -466,8 +518,12 @@ mod tests {
     mod stopping {
         use super::*;
         use std::{
-            os::unix::{fs::PermissionsExt, process::ExitStatusExt},
-            process::{Child, Command},
+            io::BufRead,
+            os::unix::{
+                fs::PermissionsExt,
+                process::{CommandExt, ExitStatusExt},
+            },
+            process::{Child, Command, Stdio},
         };
 
         fn runtime() -> tempfile::TempDir {
@@ -550,17 +606,64 @@ mod tests {
         }
 
         #[test]
-        fn the_root_of_a_dead_holder_is_spared_as_the_holder_was() {
+        fn the_session_of_a_dead_holder_is_spared_as_the_holder_was() {
             if crate::retained_fixture::run_isolated() {
                 return;
             }
             let _root = runtime();
             let [daemon, holder] = test_support::daemon_and_holder();
-            let root = work();
-            let paths = RuntimePaths::discover().unwrap();
+            // SAFETY: a scalar process attribute of this isolated process.
+            assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
+            // Its first process, and a job whose own parent has exited.
+            let mut command = Command::new("/bin/sh");
+            command
+                .args([
+                    "-c",
+                    "(/bin/sleep 608 & echo $!); echo; exec /bin/sleep 609",
+                ])
+                .stdout(Stdio::piped());
+            // SAFETY: the child only makes one async-signal-safe call.
+            unsafe {
+                command.pre_exec(|| match libc::setsid() {
+                    -1 => Err(io::Error::last_os_error()),
+                    _ => Ok(()),
+                });
+            }
+            let mut root = command.spawn().unwrap();
+            let lines: Vec<_> = io::BufReader::new(root.stdout.take().unwrap())
+                .lines()
+                .take(2)
+                .map(Result::unwrap)
+                .collect();
+            let job = Process::read(lines[0].parse().unwrap()).unwrap();
             let process = Process::read(root.id() as i32).unwrap();
-            test_support::register(&paths.directory, exited(), process);
-            assert_only_work_ends(work(), [daemon, holder, root], [true; 3]);
+            let paths = RuntimePaths::discover().unwrap();
+            test_support::register(&paths.directory, exited(), process.clone());
+            // Whoever ends that very session still ends its job.
+            let own = HostedWork::read().besides(process.clone());
+            assert_eq!([own.spares(&process), own.spares(&job)], [None, None]);
+
+            let mut work = work();
+            let left = kill_other_children().unwrap();
+            assert_eq!(work.wait().unwrap().signal(), Some(libc::SIGKILL));
+            assert!(only_children_left(&left).unwrap(), "the stop is finished");
+            let hosted = [daemon.id(), holder.id(), root.id()].map(|pid| pid as i32);
+            assert_eq!(
+                left,
+                hosted
+                    .into_iter()
+                    .chain([job.pid])
+                    .map(|pid| (pid, Spared::Known))
+                    .collect::<BTreeMap<_, _>>()
+            );
+            assert!(!job.exited(), "it was killed");
+            // SAFETY: a scalar signal to a child only this process reaps.
+            unsafe { libc::kill(job.pid, libc::SIGKILL) };
+            for mut process in [daemon, holder, root] {
+                assert!(process.try_wait().unwrap().is_none(), "it was killed");
+                process.kill().unwrap();
+                process.wait().unwrap();
+            }
         }
     }
 }

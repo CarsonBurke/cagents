@@ -930,12 +930,13 @@ fn observe_records(
     Ok(records)
 }
 
-/// The holders this boot's records name, and the root of each that has died,
-/// which its daemon's successor still has to account for.
+/// What this boot's records name.
 #[cfg(feature = "host")]
 #[derive(Debug, Default)]
 pub(super) struct Registered {
-    pub processes: Vec<Process>,
+    pub holders: Vec<Process>,
+    /// Those whose holder has died. Its session can run on.
+    pub orphaned: Vec<Record>,
     /// A record could not be read. No daemon can adopt a session by it, but
     /// its holder can still run.
     pub unread: bool,
@@ -954,9 +955,10 @@ pub(super) fn holders(runtime: &Path) -> io::Result<Registered> {
             match read(&path?) {
                 Ok(record) if record.boot == boot => {
                     if record.holder.exited() {
-                        registered.processes.push(record.root);
+                        registered.orphaned.push(record);
+                    } else {
+                        registered.holders.push(record.holder);
                     }
-                    registered.processes.push(record.holder);
                 }
                 Ok(_) => {}
                 // Its holder removed it meanwhile.
