@@ -472,7 +472,10 @@ pub(crate) fn data_disk_is_full() -> bool {
     project_dirs()
         .and_then(|dirs| std::ffi::CString::new(dirs.data_dir().as_os_str().as_bytes()).ok())
         .and_then(|path| crate::device_stats::block_counts(&path))
-        .is_some_and(|(unit, _, _, available)| available.saturating_mul(unit) < NEEDED_BYTES)
+        // Some file systems give no sizes at all.
+        .is_some_and(|(unit, blocks, _, available)| {
+            blocks > 0 && available.saturating_mul(unit) < NEEDED_BYTES
+        })
 }
 
 fn caused_by<T: std::error::Error + 'static>(error: &(dyn std::error::Error + 'static)) -> bool {
