@@ -231,7 +231,7 @@ pub enum Message {
         open_cards: bool,
         project_id: ProjectId,
         generation: u64,
-        result: Result<Box<LoadedRepository>, String>,
+        result: Result<Box<LoadedRepository>, repository_load::RepositoryLoadError>,
     },
     PassiveWorktreeOwners(Box<worktree_ui::PassiveWorktreeOwners>),
     InitialWorktreeProtection {

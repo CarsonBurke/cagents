@@ -2298,6 +2298,8 @@ fn unreachable_project<'a>(
 ) -> Element<'static, SidebarAction> {
     let chrome = &project.chrome;
     let waiting = matches!(stand_in, StandIn::Waiting(_));
+    let show_close_panes = !waiting && nav.project_has_open_panes(project);
+    let detail = (!waiting).then(|| project.read_failure_detail()).flatten();
     stand_in_row(
         StandInRow {
             name: &project.name,
@@ -2310,7 +2312,16 @@ fn unreachable_project<'a>(
             stand_in,
             reloading: project.reloading,
             retry: project_heading_action(project, nav.listed_under(project)),
+            show_close_panes,
+            close_panes: show_close_panes.then(|| SidebarAction::CloseProjectPanes {
+                project_id: project.id,
+            }),
+            close_panes_id: Some(chrome.close_panes_id.clone()),
             remove: (!waiting).then(|| remove_project(project)),
+            detail,
+            details_open: nav.project_error_details_open(project.id),
+            toggle_details: detail.map(|_| SidebarAction::ToggleProjectErrorDetails(project.id)),
+            details_id: Some(chrome.error_details_id.clone()),
             open_id: Some(chrome.open_id.clone()),
             retry_id: Some(chrome.retry_id.clone()),
             selection: Some(SelectionRow::Project(project.id)),
@@ -2345,6 +2356,7 @@ fn unavailable_project(
     modal_open: bool,
     sticky_viewport: row_interaction::StickyViewport,
 ) -> Element<'static, SidebarAction> {
+    let detail = project.detail.as_deref().filter(|text| !text.is_empty());
     stand_in_row(
         StandInRow {
             name: &project.name,
@@ -2354,9 +2366,17 @@ fn unavailable_project(
             reloading: project.reloading,
             retry: (!project.reloading)
                 .then(|| SidebarAction::RetryUnavailableProject(project.repository.clone())),
+            show_close_panes: false,
+            close_panes: None,
+            close_panes_id: None,
             remove: Some(SidebarAction::RemoveUnavailableProject(
                 project.repository.clone(),
             )),
+            detail,
+            details_open: nav.unavailable_error_details_open(&project.repository),
+            toggle_details: detail
+                .map(|_| SidebarAction::ToggleUnavailableErrorDetails(project.repository.clone())),
+            details_id: None,
             open_id: None,
             retry_id: None,
             selection: None,
@@ -2381,7 +2401,14 @@ struct StandInRow<'a> {
     reloading: bool,
     /// What reading the project again presses, while that is possible.
     retry: Option<SidebarAction>,
+    show_close_panes: bool,
+    close_panes: Option<SidebarAction>,
+    close_panes_id: Option<Id>,
     remove: Option<SidebarAction>,
+    detail: Option<&'a str>,
+    details_open: bool,
+    toggle_details: Option<SidebarAction>,
+    details_id: Option<Id>,
     open_id: Option<Id>,
     retry_id: Option<Id>,
     selection: Option<SelectionRow>,
@@ -2404,7 +2431,11 @@ fn stand_in_row(
     let grid = RowGrid::project(compact);
     let waiting = matches!(row.stand_in, StandIn::Waiting(_));
     let retry = row.retry.and_then(|action| gated(action, modal_open));
+    let close_panes = row.close_panes.and_then(|action| gated(action, modal_open));
     let remove = row.remove.and_then(|action| gated(action, modal_open));
+    let toggle_details = row
+        .toggle_details
+        .and_then(|action| gated(action, modal_open));
     let (description, caption) = match row.stand_in {
         StandIn::Unreadable(reason) => (
             unreadable_description(row.name, reason, row.reloading),
@@ -2444,7 +2475,7 @@ fn stand_in_row(
         control = control.id(id);
     }
     let control = grid.mount(crate::interaction::tooltip(control, description.clone()));
-    let control = stand_in_menu(control, retry.clone(), remove.clone());
+    let control = stand_in_menu(control, retry.clone(), close_panes.clone(), remove.clone());
     let header = match row.selection {
         Some(selection) => RowInteraction::selectable(control, selection, nav, !modal_open),
         None => control,
@@ -2468,13 +2499,23 @@ fn stand_in_row(
             description,
             row.reloading,
             retry,
+            row.show_close_panes,
+            close_panes,
+            row.close_panes_id,
             remove,
             row.retry_id,
         )
     });
+    let error_detail = row.detail.map(|text| ErrorDetail {
+        project_name: row.name,
+        text,
+        open: row.details_open,
+        toggle: toggle_details,
+        id: row.details_id,
+    });
     let mut details = widget::column::with_capacity(row.operations.len() + 1)
         .spacing(space::XS)
-        .push(reason_block(caption, actions));
+        .push(reason_block(caption, actions, error_detail));
     for operation in row.operations {
         details = details.push(operation);
     }
@@ -2508,37 +2549,81 @@ fn unreadable_description(name: &str, reason: &str, reloading: bool) -> String {
     )
 }
 
+struct ErrorDetail<'a> {
+    project_name: &'a str,
+    text: &'a str,
+    open: bool,
+    toggle: Option<SidebarAction>,
+    id: Option<Id>,
+}
+
 /// Why a project's row lists nothing, or nothing new, and the ways out of it,
 /// starting where the project's name does.
 fn reason_block(
     caption: String,
     actions: Option<Element<'static, SidebarAction>>,
+    detail: Option<ErrorDetail<'_>>,
 ) -> Element<'static, SidebarAction> {
-    widget::container(
-        widget::column::with_capacity(2)
-            .spacing(space::XS)
-            .width(Length::Fill)
-            .push(
-                design::caption(caption)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph),
+    let mut column = widget::column::with_capacity(4)
+        .spacing(space::XS)
+        .width(Length::Fill)
+        .push(design::caption(caption).wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph))
+        .push_maybe(actions);
+    if let Some(detail) = detail {
+        let mut disclosure =
+            crate::ui_controls::button::disclosure("Details", "Hide details", detail.open)
+                .compact()
+                .name(if detail.open {
+                    format!("Hide technical details for {}", detail.project_name)
+                } else {
+                    format!("Show technical details for {}", detail.project_name)
+                })
+                .on_press_maybe(detail.toggle);
+        if let Some(id) = detail.id {
+            disclosure = disclosure.id(id);
+        }
+        column = column.push(disclosure).push(slot(detail.open.then(|| {
+            widget::container(
+                widget::selectable_text(detail.text.to_owned())
+                    .size(design::TEXT_CAPTION)
+                    .font(cosmic::iced::Font::MONOSPACE)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill),
             )
-            .push_maybe(actions),
-    )
-    .padding(Padding {
-        left: ROW_GUTTER + design::list::TEXT_INDENT,
-        ..Padding::ZERO
-    })
-    .into()
+            .padding(space::XS)
+            .width(Length::Fill)
+            .class(theme::Container::custom(|theme| {
+                cosmic::iced::widget::container::Style {
+                    background: Some(cosmic::iced::Background::Color(design::raised(theme))),
+                    border: cosmic::iced::Border {
+                        radius: design::RADIUS_S.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }))
+            .into()
+        })));
+    }
+    widget::container(column)
+        .padding(Padding {
+            left: ROW_GUTTER + design::list::TEXT_INDENT,
+            ..Padding::ZERO
+        })
+        .into()
 }
 
-/// An unreadable project's Try again and Remove…. A dialog disables both
-/// rather than hiding either, so the row keeps its shape while the dialog
-/// covers it.
+/// An unreadable project's Try again, optional Close panes, and Remove…. A
+/// dialog disables them rather than hiding them, so the row keeps its shape
+/// while the dialog covers it.
 fn recovery_actions(
     name: &str,
     description: String,
     reloading: bool,
     retry: Option<SidebarAction>,
+    show_close_panes: bool,
+    close_panes: Option<SidebarAction>,
+    close_panes_id: Option<Id>,
     remove: Option<SidebarAction>,
     retry_id: Option<Id>,
 ) -> Element<'static, SidebarAction> {
@@ -2552,15 +2637,28 @@ fn recovery_actions(
     if let Some(id) = retry_id {
         try_again = try_again.id(id);
     }
-    widget::row::with_capacity(2)
+    let mut actions: Vec<Element<'static, SidebarAction>> = Vec::with_capacity(3);
+    actions.push(try_again.into());
+    if show_close_panes {
+        let mut close = crate::ui_controls::button::quiet("Close panes")
+            .name(format!("Close open panes in project {name}"))
+            .on_press_maybe(close_panes);
+        if let Some(id) = close_panes_id {
+            close = close.id(id);
+        }
+        actions.push(close.into());
+    }
+    actions.push(
+        crate::ui_controls::button::quiet("Remove…")
+            .name(format!("Remove project {name}"))
+            .on_press_maybe(remove)
+            .into(),
+    );
+    widget::row::with_children(actions)
         .spacing(space::XS)
         .align_y(Alignment::Center)
-        .push(try_again)
-        .push(
-            crate::ui_controls::button::quiet("Remove…")
-                .name(format!("Remove project {name}"))
-                .on_press_maybe(remove),
-        )
+        .wrap()
+        .vertical_spacing(space::XS)
         .into()
 }
 
@@ -2582,23 +2680,31 @@ fn remove_project(project: &SidebarProject) -> SidebarAction {
     }
 }
 
-/// The header's context menu: Try again, while it can run, and Remove.
+/// The header's context menu: Try again, optional Close panes, and Remove.
 fn stand_in_menu(
     content: Element<'static, SidebarAction>,
     retry: Option<SidebarAction>,
+    close_panes: Option<SidebarAction>,
     remove: Option<SidebarAction>,
 ) -> Element<'static, SidebarAction> {
     use widget::menu::{Item, items};
-    if retry.is_none() && remove.is_none() {
+    if retry.is_none() && close_panes.is_none() && remove.is_none() {
         return content;
     }
     crate::interaction::context_menu_lazy(content, move || {
-        let mut entries = Vec::with_capacity(2);
+        let mut entries = Vec::with_capacity(3);
         if let Some(retry) = &retry {
             entries.push(Item::Button(
                 "Try again".to_owned(),
                 Some(Icon::Refresh.handle()),
                 RunAction(retry),
+            ));
+        }
+        if let Some(close_panes) = &close_panes {
+            entries.push(Item::Button(
+                "Close panes".to_owned(),
+                Some(Icon::Close.handle()),
+                RunAction(close_panes),
             ));
         }
         if let Some(remove) = &remove {
@@ -3028,17 +3134,40 @@ pub(super) fn project_view<'a>(
     if let Some(reason) = failure {
         // Folded or not, because folding puts away the project's rows, and
         // this is the state of the project itself.
+        let show_close_panes = nav.project_has_open_panes(entity);
+        let close_panes = show_close_panes
+            .then(|| SidebarAction::CloseProjectPanes {
+                project_id: entity.id,
+            })
+            .and_then(|action| gated(action, modal_open));
         let recovery = recovery_actions(
             &entity.name,
             unreadable_description(&entity.name, reason, entity.reloading),
             entity.reloading,
             retry_project(entity).and_then(|action| gated(action, modal_open)),
+            show_close_panes,
+            close_panes,
+            Some(chrome.close_panes_id.clone()),
             gated(remove_project(entity), modal_open),
             Some(chrome.retry_id.clone()),
         );
+        let detail = entity.read_failure_detail().map(|text| ErrorDetail {
+            project_name: &entity.name,
+            text,
+            open: nav.project_error_details_open(entity.id),
+            toggle: gated(
+                SidebarAction::ToggleProjectErrorDetails(entity.id),
+                modal_open,
+            ),
+            id: Some(chrome.error_details_id.clone()),
+        });
         column = column.push(
-            widget::container(reason_block(unreadable_caption(reason), Some(recovery)))
-                .padding(Padding::ZERO.bottom(space::XS)),
+            widget::container(reason_block(
+                unreadable_caption(reason),
+                Some(recovery),
+                detail,
+            ))
+            .padding(Padding::ZERO.bottom(space::XS)),
         );
     }
     let requests = request_rows(nav.project_requests(project_id), false, modal_open);
@@ -3139,9 +3268,16 @@ fn project_menu(
 ) -> Element<'static, SidebarAction> {
     let (entity, nav) = (project.project, project.nav);
     if entity.read_failure().is_some() {
+        let close_panes = nav
+            .project_has_open_panes(entity)
+            .then(|| SidebarAction::CloseProjectPanes {
+                project_id: entity.id,
+            })
+            .and_then(|action| gated(action, modal_open));
         return stand_in_menu(
             header,
             retry_project(entity).and_then(|action| gated(action, modal_open)),
+            close_panes,
             gated(remove_project(entity), modal_open),
         );
     }

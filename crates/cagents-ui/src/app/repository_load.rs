@@ -91,14 +91,16 @@ pub(super) fn saved_primary<'a>(
 pub(super) fn finish_repository_load_failure(
     model: &mut SidebarModel,
     project_id: ProjectId,
-    error: String,
+    error: impl Into<RepositoryLoadError>,
 ) {
+    let error = error.into();
     if let Some(project) = model
         .projects
         .iter_mut()
         .find(|project| project.id == project_id)
     {
-        project.unreachable = Some(error);
+        project.unreachable = Some(error.summary);
+        project.unreachable_detail = error.cause;
         project.reloading = false;
         model.data_state = SidebarDataState::Ready;
         return;
@@ -108,7 +110,7 @@ pub(super) fn finish_repository_load_failure(
     // read was in flight. Either way there is nothing to mark, and the status
     // notice already carries the reason.
     model.data_state = if !model.has_project_rows() {
-        SidebarDataState::Error(error)
+        SidebarDataState::Error(error.summary)
     } else {
         SidebarDataState::Ready
     };
@@ -121,13 +123,13 @@ pub(super) fn load_project(
     read_github: bool,
     known_kind: Option<ProjectKind>,
     kind_at: impl FnOnce(&Path) -> Option<ProjectKind>,
-) -> Result<LoadedRepository, String> {
+) -> Result<LoadedRepository, RepositoryLoadError> {
     if crate::device::is_remote() {
         return Err("Use Device files for remote browsing and Git operations".into());
     }
     let directory = path
         .canonicalize()
-        .map_err(|error| project_path_error(path, known_kind, error))?;
+        .map_err(|error| project_path_load_error(path, known_kind, error))?;
     let folder = match known_kind.or_else(|| kind_at(&directory)) {
         Some(ProjectKind::Folder) => true,
         Some(ProjectKind::Git) => false,
@@ -135,7 +137,7 @@ pub(super) fn load_project(
             let location =
                 crate::project_location::discover_checkout(&directory).map_err(|error| {
                     tracing::debug!(path = %directory.display(), %error, "Project discovery failed");
-                    discover_checkout_error(&directory, error).summary
+                    discover_checkout_error(&directory, error)
                 })?;
             location.kind == ProjectKind::Folder
         }
@@ -148,7 +150,7 @@ pub(super) fn load_project(
         };
     }
     std::fs::read_dir(&directory)
-        .map_err(|error| project_path_error(&directory, Some(ProjectKind::Folder), error))?;
+        .map_err(|error| project_path_load_error(&directory, Some(ProjectKind::Folder), error))?;
     let canonical_paths = HashMap::from([(directory.clone(), Some(directory.clone()))]);
     Ok(LoadedRepository {
         project: ProjectState {
@@ -207,6 +209,12 @@ impl RepositoryLoadError {
 
 impl From<&str> for RepositoryLoadError {
     fn from(summary: &str) -> Self {
+        Self::plain(summary)
+    }
+}
+
+impl From<String> for RepositoryLoadError {
+    fn from(summary: String) -> Self {
         Self::plain(summary)
     }
 }
@@ -342,11 +350,20 @@ pub(super) fn project_path_error(
     }
 }
 
+pub(super) fn project_path_load_error(
+    path: &Path,
+    kind: Option<ProjectKind>,
+    error: std::io::Error,
+) -> RepositoryLoadError {
+    let cause = format!("{}: {error}", path.display());
+    RepositoryLoadError::with_cause(project_path_error(path, kind, error), cause)
+}
+
 pub(super) fn load_repository(
     path: &Path,
     project_id: Option<ProjectId>,
     cancellation: CancellationToken,
-) -> Result<LoadedRepository, String> {
+) -> Result<LoadedRepository, RepositoryLoadError> {
     let mut loaded = load_repository_checkout(path, project_id, &cancellation)?;
     let repository = loaded.repository.as_ref().expect("a Git project");
     (loaded.github, loaded.review_binding) = load_repository_github(
@@ -362,7 +379,7 @@ pub(super) fn load_repository_checkout(
     path: &Path,
     project_id: Option<ProjectId>,
     cancellation: &CancellationToken,
-) -> Result<LoadedRepository, String> {
+) -> Result<LoadedRepository, RepositoryLoadError> {
     if crate::device::is_remote() {
         return Err("Use Device files for remote browsing and Git operations".into());
     }
@@ -371,20 +388,26 @@ pub(super) fn load_repository_checkout(
     // not a spelling introduced by a picker symlink or a relative launch path.
     let directory = path
         .canonicalize()
-        .map_err(|error| project_path_error(path, Some(ProjectKind::Git), error))?;
+        .map_err(|error| project_path_load_error(path, Some(ProjectKind::Git), error))?;
     let (location, _) = project_read_location(&directory, Some(ProjectKind::Git));
     let shown = display_path(location);
     let repository = service
         .discover(&directory, cancellation)
         .map_err(|error| {
             tracing::debug!(path = %directory.display(), %error, "Git discovery failed");
-            unread_repository(&shown)
+            RepositoryLoadError::with_cause(
+                unread_repository(&shown),
+                format!("{}: {error}", directory.display()),
+            )
         })?;
     let mut records = service
         .list_worktrees(&repository.common_dir, cancellation)
         .map_err(|error| {
             tracing::debug!(path = %directory.display(), %error, "Worktree listing failed");
-            format!("Could not list worktrees for the checkout at {shown}")
+            RepositoryLoadError::with_cause(
+                format!("Could not list worktrees for the checkout at {shown}"),
+                format!("{}: {error}", repository.common_dir.display()),
+            )
         })?;
     let primary = crate::project_location::resolve_primary_row(
         &mut records,

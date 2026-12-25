@@ -490,6 +490,8 @@ pub(super) enum DirtyCloseIntent {
     Channel(crate::model::ChannelId),
     /// The same for the channels selected together in the sidebar.
     SelectedChannels,
+    /// Closing every open pane belonging to a missing/unreadable project.
+    ProjectPanes(ProjectId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

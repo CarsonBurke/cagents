@@ -12008,6 +12008,7 @@ fn a_first_move_keeps_an_unavailable_project_where_it_is_drawn() {
             name: "beta".into(),
             repository: order_of(&["beta"]).remove(0),
             reason: "No folder found".into(),
+            detail: None,
             reloading: false,
         });
     let drawn = app.sidebar_model.listed_repositories();

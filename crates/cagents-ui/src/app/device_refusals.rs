@@ -168,6 +168,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         } => Reach::Channel(*channel),
         A::OpenFirstSearchResult
         | A::FocusFirstSearchResult
+        | A::CloseProjectPanes { .. }
         | A::ScrollProjects(_)
         | A::ToggleProjects
         | A::SetProjectsCollapsed(_)
@@ -186,6 +187,8 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::RetryWorktreeOperation(_)
         | A::RetryUnavailableProject(_)
         | A::RemoveUnavailableProject(_)
+        | A::ToggleProjectErrorDetails(_)
+        | A::ToggleUnavailableErrorDetails(_)
         | A::SearchChanged(_)
         | A::SetFilter(_)
         | A::HideReadAttention

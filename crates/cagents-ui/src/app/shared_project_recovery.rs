@@ -34,18 +34,20 @@ struct Checkout {
 #[derive(Debug)]
 struct Retry {
     reason: String,
+    detail: Option<String>,
     delay: Duration,
     due: Instant,
 }
 
 impl Checkout {
-    fn fail(&mut self, reason: String, now: Instant) {
+    fn fail(&mut self, reason: String, detail: Option<String>, now: Instant) {
         let delay = self
             .retry
             .as_ref()
             .map_or(INITIAL_RETRY, |retry| (retry.delay * 2).min(MAX_RETRY));
         self.retry = Some(Retry {
             reason,
+            detail,
             delay,
             due: now + delay,
         });
@@ -330,7 +332,7 @@ impl Cagents {
     pub(super) fn finish_shared_checkout(
         &mut self,
         id: ProjectId,
-        result: &Result<Box<LoadedRepository>, String>,
+        result: &Result<Box<LoadedRepository>, repository_load::RepositoryLoadError>,
     ) -> Result<Option<PathBuf>, ()> {
         let state = &mut self.shared_project_recovery;
         let Some(repository) = state.loads.remove(&id) else {
@@ -345,8 +347,8 @@ impl Cagents {
             || result
                 .as_ref()
                 .is_ok_and(|loaded| self.project_ui.closed.contains(&loaded.project.repository));
-        if !closed && let Err(reason) = result {
-            checkout.fail(reason.clone(), Instant::now());
+        if !closed && let Err(error) = result {
+            checkout.fail(error.summary.clone(), error.cause.clone(), Instant::now());
         } else {
             checkout.retry = None;
             checkout.reap_workers();
@@ -381,6 +383,7 @@ impl Cagents {
                     ),
                     repository: repository.to_path_buf(),
                     reason: retry.reason.clone(),
+                    detail: retry.detail.clone(),
                     reloading: checkout.loading.is_some(),
                 })
             });
@@ -433,25 +436,25 @@ struct StalledRead {
 }
 
 impl CheckoutRead {
-    pub(super) async fn run<T: Send + 'static>(
+    pub(super) async fn run<T: Send + 'static, E: From<String> + Send + 'static>(
         self,
         path: PathBuf,
         kind: Option<ProjectKind>,
         cancellation: CancellationToken,
-        read: impl FnOnce() -> Result<T, String> + Send + 'static,
-    ) -> Result<T, String> {
+        read: impl FnOnce() -> Result<T, E> + Send + 'static,
+    ) -> Result<T, E> {
         self.run_with_admission(&ACTIVE_READS, path, kind, cancellation, read)
             .await
     }
 
-    async fn run_with_admission<T: Send + 'static>(
+    async fn run_with_admission<T: Send + 'static, E: From<String> + Send + 'static>(
         self,
         admission: &tokio::sync::Semaphore,
         path: PathBuf,
         kind: Option<ProjectKind>,
         cancellation: CancellationToken,
-        read: impl FnOnce() -> Result<T, String> + Send + 'static,
-    ) -> Result<T, String> {
+        read: impl FnOnce() -> Result<T, E> + Send + 'static,
+    ) -> Result<T, E> {
         let Self {
             worker,
             deadline,
@@ -467,12 +470,12 @@ impl CheckoutRead {
             () = &mut deadline => {
                 cancellation.cancel();
                 let (location, subject) = project_read_location(&path, kind);
-                return Err(format!("Could not start reading the {subject} at {} in time", location.display()));
+                return Err(format!("Could not start reading the {subject} at {} in time", location.display()).into());
             }
             permit = admission.acquire() => permit.expect("checkout admission is never closed"),
         };
         if cancellation.is_cancelled() {
-            return Err("The project read was cancelled".into());
+            return Err("The project read was cancelled".to_owned().into());
         }
         // A stuck filesystem syscall can't be cancelled in-process. Keep it off
         // Tokio's blocking pool and retain its slot until the thread really exits.
@@ -497,18 +500,18 @@ impl CheckoutRead {
             .map_err(|error| {
                 tracing::debug!(%error, "Project reader could not start");
                 let (location, subject) = project_read_location(&path, kind);
-                format!(
+                E::from(format!(
                     "Could not start reading the {subject} at {}",
                     location.display()
-                )
+                ))
             })?;
         tokio::select! {
             biased;
             () = &mut deadline => {
                 cancellation.cancel();
-                Err(checkout_timeout(&path, kind))
+                Err(checkout_timeout(&path, kind).into())
             }
-            result = receive => result.map_err(|_| "The project reader stopped unexpectedly".to_owned())?,
+            result = receive => result.map_err(|_| E::from("The project reader stopped unexpectedly".to_owned()))?,
         }
     }
 }
@@ -593,7 +596,7 @@ mod tests {
             panic!("the shared checkout read should time out");
         };
         assert_eq!(
-            reason,
+            &reason.summary,
             &format!("Timed out reading the folder at {}", path.display())
         );
         assert!(app.refresh_ui.projects[&project_id].is_cancelled());
@@ -694,7 +697,7 @@ mod tests {
         let cancellation = CancellationToken::default();
         tokio::time::advance(Duration::from_secs(10)).await;
         let result = request
-            .run_with_admission::<()>(
+            .run_with_admission::<(), String>(
                 &admission,
                 "/mnt/checkout/.git".into(),
                 Some(ProjectKind::Git),
@@ -770,16 +773,16 @@ mod tests {
         let now = Instant::now();
         let mut first = Checkout::default();
         let mut second = Checkout::default();
-        first.fail("first".into(), now);
+        first.fail("first".into(), None, now);
         let retry = first.retry.as_ref().unwrap();
         assert_eq!(retry.due, now + INITIAL_RETRY);
         let due = retry.due;
-        first.fail("still first".into(), due);
+        first.fail("still first".into(), None, due);
         assert_eq!(first.retry.as_ref().unwrap().due, due + INITIAL_RETRY * 2);
-        second.fail("second".into(), due);
+        second.fail("second".into(), None, due);
         assert_eq!(second.retry.unwrap().due, due + INITIAL_RETRY);
         for _ in 0..16 {
-            first.fail("still first".into(), now);
+            first.fail("still first".into(), None, now);
         }
         assert_eq!(first.retry.unwrap().due, now + MAX_RETRY);
     }

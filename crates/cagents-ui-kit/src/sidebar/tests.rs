@@ -16806,6 +16806,7 @@ fn an_unavailable_shared_project_recovers_as_an_unreadable_project_does() {
         name: "Shared tools".into(),
         repository: "/mnt/tools".into(),
         reason: "No folder found at /mnt/tools".into(),
+        detail: None,
         reloading: false,
     });
     assert_ne!(sidebar_props(&model, &state), empty);
@@ -16859,6 +16860,7 @@ fn an_unavailable_rows_reason_is_aligned_with_its_name() {
         name: "Shared tools".into(),
         repository: "/mnt/tools".into(),
         reason: "No folder found at /mnt/tools".into(),
+        detail: None,
         reloading: false,
     });
     let texts = drawn_texts(
@@ -16907,6 +16909,7 @@ fn an_unavailable_row_keeps_both_actions_drawn_under_a_dialog() {
         name: "Shared tools".into(),
         repository: "/mnt/tools".into(),
         reason: "No folder found at /mnt/tools".into(),
+        detail: None,
         reloading: false,
     });
     let state = SidebarState::default();
@@ -16952,6 +16955,7 @@ fn an_unavailable_project_stands_where_it_will_sort_once_it_loads() {
         name: "docs".into(),
         repository: "/work/docs".into(),
         reason: "No folder found at /work/docs".into(),
+        detail: None,
         reloading: false,
     });
     // Each project's row, top to bottom, by the label it draws: its name, or
@@ -17038,6 +17042,7 @@ fn a_new_order_that_moves_only_an_unavailable_project_redraws_the_list() {
         name: "docs".into(),
         repository: "/work/docs".into(),
         reason: "No folder found at /work/docs".into(),
+        detail: None,
         reloading: false,
     });
     let state = SidebarState::default();
@@ -23511,4 +23516,122 @@ fn paths_told_apart_by_their_ends_compare_as_paths_do() {
             assert_eq!(is_path(other), other == path, "{other:?} and {path:?}");
         }
     }
+}
+
+/// Technical error details on an unreadable or unavailable project start
+/// collapsed behind a Details toggle and expand/collapse cleanly (#1114).
+#[test]
+fn unreadable_project_error_details_start_collapsed_and_toggle_open_and_closed() {
+    let mut unreadable = project();
+    let project_id = unreadable.id;
+    unreadable.unreachable = Some("/work/cagents isn't there.".into());
+    unreadable.unreachable_detail =
+        Some("/work/cagents: No such file or directory (os error 2)".into());
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![unreadable]);
+    model.unavailable_projects.push(UnavailableProject {
+        name: "Shared tools".into(),
+        repository: "/mnt/tools".into(),
+        reason: "/mnt/tools isn't there.".into(),
+        detail: Some("/mnt/tools: No such file or directory (os error 2)".into()),
+        reloading: false,
+    });
+    let mut state = SidebarState::default();
+
+    let texts_in = |state: &SidebarState| -> Vec<String> {
+        drawn_texts(project_list(&model, state, false, false), 320.0)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect()
+    };
+
+    let collapsed = texts_in(&state);
+    assert!(
+        collapsed.iter().any(|text| text == "Details"),
+        "{collapsed:?}"
+    );
+    assert!(
+        !collapsed.iter().any(|text| text.contains("os error 2")),
+        "raw errno must stay hidden until expanded: {collapsed:?}"
+    );
+
+    let before = sidebar_props(&model, &state);
+    state.apply(&SidebarAction::ToggleProjectErrorDetails(project_id));
+    assert_ne!(sidebar_props(&model, &state), before);
+    let expanded = texts_in(&state);
+    assert!(
+        expanded.iter().any(|text| text == "Hide details"),
+        "{expanded:?}"
+    );
+    assert!(
+        expanded
+            .iter()
+            .any(|text| text.contains("/work/cagents: No such file or directory (os error 2)")),
+        "{expanded:?}"
+    );
+    assert!(
+        !expanded
+            .iter()
+            .any(|text| text.contains("/mnt/tools: No such file")),
+        "unavailable row stays collapsed: {expanded:?}"
+    );
+
+    state.apply(&SidebarAction::ToggleUnavailableErrorDetails(
+        "/mnt/tools".into(),
+    ));
+    let both = texts_in(&state);
+    assert!(
+        both.iter()
+            .any(|text| text.contains("/mnt/tools: No such file or directory (os error 2)")),
+        "{both:?}"
+    );
+
+    state.clear_project_error_details(project_id);
+    state.apply(&SidebarAction::ToggleUnavailableErrorDetails(
+        "/mnt/tools".into(),
+    ));
+    let closed_again = texts_in(&state);
+    assert!(
+        !closed_again.iter().any(|text| text.contains("os error 2")),
+        "{closed_again:?}"
+    );
+}
+
+/// An unreadable project offers Close panes only while it holds open panes,
+/// and keeps the button drawn (disabled) while a modal is open (#1114).
+#[test]
+fn unreadable_project_offers_close_panes_only_when_it_has_open_panes() {
+    let mut unreadable = project();
+    let project_id = unreadable.id;
+    let worktree_id = unreadable.worktrees[0].id;
+    unreadable.unreachable = Some("/work/cagents isn't there.".into());
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![unreadable]);
+    let mut state = SidebarState::default();
+
+    let has_close_panes = |model: &SidebarModel, state: &SidebarState, modal_open: bool| {
+        drawn_texts(project_list(model, state, false, modal_open), 320.0)
+            .into_iter()
+            .any(|(text, _)| text == "Close panes")
+    };
+
+    assert!(!has_close_panes(&model, &state, false));
+
+    // A worktree holding an open pane surfaces Close panes.
+    state.set_worktrees_with_panes([(project_id, worktree_id)].into_iter().collect());
+    assert!(has_close_panes(&model, &state, false));
+    assert!(
+        has_close_panes(&model, &state, true),
+        "Close panes stays drawn (disabled) under a modal"
+    );
+
+    // Clearing open panes hides Close panes again.
+    state.set_worktrees_with_panes(BTreeSet::new());
+    assert!(!has_close_panes(&model, &state, false));
+
+    // After a restart when a missing project's worktrees never loaded, a
+    // project-level open-pane projection still surfaces Close panes.
+    model.projects[0].worktrees.clear();
+    state.set_projects_with_panes([project_id].into_iter().collect());
+    assert!(has_close_panes(&model, &state, false));
+    state.set_projects_with_panes(BTreeSet::new());
+    assert!(!has_close_panes(&model, &state, false));
 }

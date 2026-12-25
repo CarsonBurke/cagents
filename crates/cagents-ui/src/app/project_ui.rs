@@ -1271,6 +1271,76 @@ impl Cagents {
             .unwrap_or_else(|| card_in_scope(card, self.durable.card_scopes.get(&card.id), scope))
     }
 
+    /// Open non-utility panes belonging to `project_id`, across every channel
+    /// and checkout strip, in durable card order.
+    pub(super) fn project_open_panes(&self, project_id: ProjectId) -> Vec<CardId> {
+        let Some(row) = self.sidebar_model.project(project_id) else {
+            return Vec::new();
+        };
+        let repository = row.repository.clone();
+        let scope = OnceCell::new();
+        self.durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open() && !card.kind.is_utility())
+            .filter(|card| {
+                self.project_owns_card_lazily(project_id, card, &scope)
+                    || matches!(&card.kind, CardKind::PullRequests(view) if view.repository == repository)
+            })
+            .map(|card| card.id)
+            .collect()
+    }
+
+    pub(super) fn project_has_open_panes(&self, project_id: ProjectId) -> bool {
+        let Some(row) = self.sidebar_model.project(project_id) else {
+            return false;
+        };
+        let repository = &row.repository;
+        let scope = OnceCell::new();
+        self.durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open() && !card.kind.is_utility())
+            .any(|card| {
+                self.project_owns_card_lazily(project_id, card, &scope)
+                    || matches!(&card.kind, CardKind::PullRequests(view) if view.repository == *repository)
+            })
+    }
+
+    /// Closes every open pane belonging to `project_id` without removing the
+    /// project from the sidebar or persistence. Dirty editors are prompted
+    /// first, and busy agents or terminals go through their normal close
+    /// confirmations one by one.
+    pub(super) fn close_project_panes(&mut self, project_id: ProjectId) -> Task<Message> {
+        let cards = self.project_open_panes(project_id);
+        if cards.is_empty() {
+            return Task::none();
+        }
+        let dirty: VecDeque<CardId> = cards
+            .into_iter()
+            .filter(|card| {
+                self.cards
+                    .get(card)
+                    .is_some_and(CardRuntime::blocks_navigation)
+            })
+            .collect();
+        self.begin_dirty_close(DirtyCloseIntent::ProjectPanes(project_id), dirty)
+    }
+
+    /// Continues closing a project's open panes after any dirty-editor prompts
+    /// have settled.
+    pub(super) fn finish_close_project_panes(&mut self, project_id: ProjectId) -> Task<Message> {
+        let cards = self.project_open_panes(project_id);
+        if cards.is_empty() {
+            return Task::none();
+        }
+        let mut tasks = Vec::with_capacity(cards.len());
+        for card in cards {
+            tasks.push(self.close_card_in_turn(card));
+        }
+        Task::batch(tasks)
+    }
+
     /// Whether `project` owns `card` by a record that names its project: the
     /// channel holding it, or the repository it views. `None` leaves the
     /// answer to the card's directory.

@@ -1292,7 +1292,12 @@ impl Cagents {
                         Some(TransientNotice::warning(Raised::Background, reason.clone()))
                     }
                 };
+                let unreachable_detail = match &failure {
+                    ReadFailure::Disconnected { detail, .. } => Some(detail.clone()),
+                    ReadFailure::Failed(_) => None,
+                };
                 project.unreachable = Some(reason);
+                project.unreachable_detail = unreachable_detail;
                 project.reloading = false;
                 self.refresh_ui.finished(project_id, false);
                 if notice.is_some() {
@@ -1383,6 +1388,8 @@ impl Cagents {
             })
             .collect();
         project.unreachable = None;
+        project.unreachable_detail = None;
+        self.sidebar_state.clear_project_error_details(project_id);
         let asked = std::mem::take(&mut project.reloading);
         if let Some(name) = name {
             project.set_name(name);

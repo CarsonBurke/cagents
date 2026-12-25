@@ -876,6 +876,11 @@ fn a_moved_project_says_so_on_its_row_and_is_read_no_more() {
     let row = app.sidebar_model.project(project.id).unwrap();
     let reason = row.unreachable.as_deref().unwrap();
     assert!(reason.contains(" isn't there. "), "{reason}");
+    let detail = row.unreachable_detail.as_deref().unwrap();
+    assert!(
+        detail.contains(&root.display().to_string()),
+        "raw path stays in details: {detail}"
+    );
     assert_eq!(row.worktrees.len(), 1, "its checkouts are not forgotten");
     assert!(app.status.is_none(), "a notice repeats the row");
     assert!(app.refresh_ui.gone.contains_key(&project.id));
@@ -928,7 +933,7 @@ fn a_gone_projects_filed_git_notices_are_withdrawn() {
     drop(app.update(Message::GitUi(Action::Gone {
         project: gone.id,
         generation: 1,
-        reason: "No folder found at /gone".into(),
+        error: "No folder found at /gone".into(),
     })));
     assert_eq!(filed(&app), [false, false, true, true]);
     assert!(app.status.is_none(), "{:?}", app.status);
@@ -971,7 +976,7 @@ fn a_stale_report_of_a_gone_folder_is_ignored() {
     drop(app.update_git(Action::Gone {
         project: project.id,
         generation: 1,
-        reason: "No folder found at /repo".into(),
+        error: "No folder found at /repo".into(),
     }));
     let row = app.sidebar_model.project(project.id).unwrap();
     assert_eq!(row.unreachable, None);

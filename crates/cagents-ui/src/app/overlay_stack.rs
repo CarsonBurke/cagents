@@ -981,6 +981,8 @@ impl Cagents {
                 "This editor has unsaved changes. Save them before the channel is deleted, discard them, or cancel to keep the channel."
             } else if close.intent == DirtyCloseIntent::SelectedChannels {
                 "This editor has unsaved changes. Save them before the channels are deleted, discard them, or cancel to keep the channels."
+            } else if matches!(close.intent, DirtyCloseIntent::ProjectPanes(_)) {
+                "This editor has unsaved changes. Save them before closing the project's panes, discard them, or cancel to keep them open."
             } else {
                 "This editor has unsaved changes. Save them before closing, discard them, or keep the repository open."
             })

@@ -2233,7 +2233,16 @@ impl Cagents {
                 (id, owner)
             })
             .collect::<Vec<_>>();
+        let projects_with_panes = self
+            .sidebar_model
+            .projects
+            .iter()
+            .filter(|project| self.project_has_open_panes(project.id))
+            .map(|project| project.id)
+            .collect();
         self.sidebar_state.set_worktrees_with_panes(worktrees);
+        self.sidebar_state
+            .set_projects_with_panes(projects_with_panes);
         self.sidebar_state.set_pane_checkouts(pane_checkouts);
         for (id, owner) in attention {
             self.sidebar_state.reattribute_card_attention(id, owner);

@@ -789,6 +789,8 @@ pub struct UnavailableProject {
     pub name: String,
     pub repository: PathBuf,
     pub reason: String,
+    /// Optional raw technical cause shown behind a collapsed Details disclosure.
+    pub detail: Option<String>,
     /// Whether a read of the checkout is in flight.
     pub reloading: bool,
 }
@@ -890,6 +892,9 @@ pub struct SidebarProject {
     /// than an unreadable pane, so the reason travels on the project's own row
     /// and every other project stays listed beside it.
     pub unreachable: Option<String>,
+    /// Optional raw technical cause behind `unreachable`, shown only when the
+    /// user expands the row's Details disclosure.
+    pub unreachable_detail: Option<String>,
     /// What this project's read waits for, by the name the window's banner
     /// gives it, while that banner says it cannot be reached. Set by the
     /// application only for a read that lost its connection during such an
@@ -932,6 +937,7 @@ impl SidebarProject {
             operations,
             avatar,
             unreachable,
+            unreachable_detail,
             awaiting,
             reloading,
             chrome,
@@ -953,6 +959,7 @@ impl SidebarProject {
             && *github_refusal == other.github_refusal
             && *reloading == other.reloading
             && *unreachable == other.unreachable
+            && *unreachable_detail == other.unreachable_detail
             && *awaiting == other.awaiting
             && *avatar == other.avatar
             && *operations == other.operations
@@ -1529,12 +1536,20 @@ impl SidebarProject {
             operations: Vec::new(),
             avatar: None,
             unreachable: None,
+            unreachable_detail: None,
             awaiting: None,
             reloading: false,
             pull_requests_revision: Revision::next(),
             pull_request_holds: crate::ui_controls::Holds::default(),
             chrome,
         }
+    }
+
+    /// Raw technical cause of [`Self::read_failure`], when one was captured.
+    pub fn read_failure_detail(&self) -> Option<&str> {
+        self.unreachable_detail
+            .as_deref()
+            .filter(|detail| !detail.is_empty() && self.read_failure().is_some())
     }
 
     pub fn with_kind(mut self, kind: ProjectKind) -> Self {
@@ -1973,6 +1988,8 @@ struct ProjectChrome {
     new_worktree_id: Id,
     new_channel_id: Id,
     retry_id: Id,
+    close_panes_id: Id,
+    error_details_id: Id,
     /// What its heading is called. Pressing it folds, opens or reads the
     /// project again, whichever its rows call for, so the name promises none
     /// of them.
@@ -1993,6 +2010,8 @@ impl ProjectChrome {
             new_worktree_id: entity_id("project.new_worktree", id),
             new_channel_id: entity_id("project.new_channel", id),
             retry_id: entity_id("project.retry", id),
+            close_panes_id: entity_id("project.close_panes", id),
+            error_details_id: entity_id("project.error_details", id),
             heading_name: format!("Project {name}").into_boxed_str(),
             collapse_name: format!("Collapse {name} project").into_boxed_str(),
             expand_name: format!("Expand {name} project").into_boxed_str(),
@@ -3775,9 +3794,34 @@ struct NavigationListState {
     /// after its updates, never while drawing, so each row's read is one
     /// lookup however many cards are open.
     worktrees_with_panes: BTreeSet<(ProjectId, WorktreeId)>,
+    /// Projects that hold at least one open pane, including missing projects
+    /// whose worktree list did not load after a restart and projects with only
+    /// pull-request panes open.
+    projects_with_panes: BTreeSet<ProjectId>,
+    /// Unreadable projects whose raw technical-error details disclosure is open.
+    expanded_error_details: BTreeSet<ProjectId>,
+    /// Unavailable shared projects whose technical-error details disclosure is open.
+    expanded_unavailable_details: BTreeSet<PathBuf>,
 }
 
 impl NavigationListState {
+    fn project_error_details_open(&self, project: ProjectId) -> bool {
+        self.expanded_error_details.contains(&project)
+    }
+
+    fn unavailable_error_details_open(&self, repository: &Path) -> bool {
+        self.expanded_unavailable_details.contains(repository)
+    }
+
+    fn project_has_open_panes(&self, project: &SidebarProject) -> bool {
+        self.projects_with_panes.contains(&project.id)
+            || !project.panes.is_empty()
+            || project.channels.iter().any(|channel| channel.has_panes)
+            || self
+                .worktrees_with_panes
+                .iter()
+                .any(|(project_id, _)| *project_id == project.id)
+    }
     /// Whether a channel's long title takes a second line in the list as it
     /// is drawn. The Attention list keeps to one.
     fn channel_titles_wrap(&self) -> bool {
@@ -4608,6 +4652,15 @@ pub enum SidebarAction {
     /// Asks to remove an unavailable project from cagents, as a listed
     /// project's Remove does.
     RemoveUnavailableProject(PathBuf),
+    /// Closes every open pane belonging to an unreadable or missing project
+    /// without removing the project itself.
+    CloseProjectPanes {
+        project_id: ProjectId,
+    },
+    /// Shows or hides technical error details on an unreadable project row.
+    ToggleProjectErrorDetails(ProjectId),
+    /// Shows or hides technical error details on an unavailable shared project row.
+    ToggleUnavailableErrorDetails(PathBuf),
     CreatePullRequest {
         project_id: ProjectId,
         worktree: Option<PathBuf>,

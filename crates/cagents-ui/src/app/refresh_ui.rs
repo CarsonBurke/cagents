@@ -1545,7 +1545,10 @@ impl Cagents {
                     .await
                     .map_err(|error| {
                         tracing::warn!(%error, "repository loader join failed");
-                        "The project reader stopped unexpectedly".to_owned()
+                        repository_load::RepositoryLoadError::with_cause(
+                            "The project reader stopped unexpectedly",
+                            error.to_string(),
+                        )
                     })
                     .and_then(|result| result)
             };

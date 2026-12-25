@@ -501,7 +501,7 @@ impl Cagents {
             return None;
         }
         self.log_closed_pane(closed, destination);
-        Some(retired)
+        Some(Task::batch([retired, self.next_queued_card_close()]))
     }
 
     /// Whether something is still working towards removing `card` once its
@@ -1585,6 +1585,25 @@ impl Cagents {
                 .is_some_and(|pending| pending.unmounting != card)
         {
             return Task::none();
+        }
+        // A pane in another channel or worktree strip is not mounted in the
+        // workspace strip, so retire it directly rather than asking the strip
+        // for a focus-handoff reservation. Unknown cards fall through to the
+        // strip so they still report the error and advance any queued closes.
+        if self.card_state(card).is_some() && !self.workspace.order().any(|id| id == card) {
+            if self
+                .card_state(card)
+                .is_some_and(|state| matches!(state.kind, CardKind::Chat(_)))
+                || self.chat_has_parked_runtime(card)
+            {
+                return self.begin_chat_close(card);
+            }
+            self.terminal_close_state.closed_cards.remove(&card);
+            self.terminal_close_state.proven_gone_cards.remove(&card);
+            self.terminal_close_state.hidden.remove(&card);
+            let release = self.commit_terminal_release(card);
+            let retired = self.retire_offstrip_card(card);
+            return Task::batch([release, retired, self.next_queued_card_close()]);
         }
         let reservation = match self.workspace.pending_close() {
             Some(handoff) if handoff.unmounting == card => Ok(handoff),

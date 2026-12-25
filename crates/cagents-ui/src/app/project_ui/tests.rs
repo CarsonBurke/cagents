@@ -545,6 +545,7 @@ fn an_unavailable_shared_project_is_removed_through_the_same_confirmation() {
             name: "docs".into(),
             repository: repository.clone(),
             reason: "No folder found at /mnt/docs".into(),
+            detail: None,
             reloading: false,
         });
 
@@ -5882,4 +5883,117 @@ fn a_deletion_says_which_agents_it_stops() {
         )
     );
     assert!(!sessions.terminals, "no terminal's program stops with them");
+}
+
+#[test]
+fn close_project_panes_closes_onstrip_and_offstrip_panes_without_removing_project() {
+    use crate::model::{CardState, Existence, RepositoryView};
+
+    let (mut app, _directory, project, [first, second]) = two_worktrees();
+    let repository = app.sidebar_model.projects[0].repository.clone();
+    app.sidebar_model.projects[0].unreachable = Some("/repo isn't there.".into());
+
+    let mounted = CardId::new();
+    let offstrip = CardId::new();
+    let make_repo_card = |id: CardId, worktree: PathBuf| CardState {
+        id,
+        generation: 0,
+        title: "Editor".into(),
+        width_fraction: 0.5,
+        existence: Existence::Open,
+        kind: CardKind::Repository(RepositoryView {
+            project,
+            repository: repository.clone(),
+            worktree,
+            selected_file: None,
+            reveal: None,
+        }),
+    };
+    Arc::make_mut(&mut app.durable)
+        .cards
+        .push(make_repo_card(mounted, first.path.clone()));
+    Arc::make_mut(&mut app.durable)
+        .cards
+        .push(make_repo_card(offstrip, second.path.clone()));
+    let index = app.workspace.order().count();
+    let _ = app.workspace.add_card(
+        WorkspaceCard::new(mounted, "Editor".into(), CardWidth::Fraction(0.5)).unwrap(),
+        index,
+        false,
+    );
+    assert_eq!(app.project_open_panes(project).len(), 2);
+    assert!(app.project_has_open_panes(project));
+
+    drop(
+        app.update(Message::Sidebar(SidebarAction::CloseProjectPanes {
+            project_id: project,
+        })),
+    );
+    // The mounted pane reserves a strip handoff before committing; committing
+    // it also drains the queued off-strip pane.
+    drop(app.update(Message::CommitClose(mounted)));
+    assert!(
+        app.project_open_panes(project).is_empty(),
+        "both mounted and off-strip panes close"
+    );
+    assert!(!app.project_has_open_panes(project));
+    assert!(
+        app.sidebar_model.project(project).is_some(),
+        "Close panes keeps the missing project row in the sidebar"
+    );
+}
+
+#[test]
+fn close_project_panes_prompts_for_dirty_editors_and_leaves_panes_open_on_cancel() {
+    use crate::model::{CardState, Existence, RepositoryView};
+    use crate::repository_widget::RepositoryRuntime;
+
+    let (mut app, _directory, project, [first, _]) = two_worktrees();
+    let repository = app.sidebar_model.projects[0].repository.clone();
+    app.sidebar_model.projects[0].unreachable = Some("/repo isn't there.".into());
+
+    let dirty_card = CardId::new();
+    Arc::make_mut(&mut app.durable).cards.push(CardState {
+        id: dirty_card,
+        generation: 0,
+        title: "notes.txt".into(),
+        width_fraction: 0.5,
+        existence: Existence::Open,
+        kind: CardKind::Repository(RepositoryView {
+            project,
+            repository,
+            worktree: first.path,
+            selected_file: None,
+            reveal: None,
+        }),
+    });
+    app.cards.insert(
+        dirty_card,
+        CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(dirty_card))),
+    );
+    let index = app.workspace.order().count();
+    let _ = app.workspace.add_card(
+        WorkspaceCard::new(dirty_card, "notes.txt".into(), CardWidth::Fraction(0.5)).unwrap(),
+        index,
+        false,
+    );
+
+    drop(
+        app.update(Message::Sidebar(SidebarAction::CloseProjectPanes {
+            project_id: project,
+        })),
+    );
+    let prompt = app
+        .dialogs
+        .dirty_repository_close
+        .as_ref()
+        .expect("dirty editor asks before closing project panes");
+    assert_eq!(prompt.card, dirty_card);
+    assert_eq!(prompt.intent, DirtyCloseIntent::ProjectPanes(project));
+    assert_eq!(app.project_open_panes(project), vec![dirty_card]);
+
+    drop(app.update(Message::CancelRepositoryClose));
+    assert!(app.dialogs.dirty_repository_close.is_none());
+    assert_eq!(app.project_open_panes(project), vec![dirty_card]);
+    assert!(app.sidebar_model.project(project).is_some());
 }
