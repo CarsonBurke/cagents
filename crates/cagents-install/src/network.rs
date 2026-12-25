@@ -18,10 +18,8 @@
 //! field is only ever added. `tests` holds what each release says.
 
 mod answer;
-mod plan;
 
 pub use answer::{Here, Running, Service, answer_to, serve};
-pub use plan::{Computer, Own, Step, Target, follows, own, stands};
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
