@@ -2261,10 +2261,11 @@ impl Runtime {
                     .into(),
             );
         }
+        let mut below = None;
         if current_limit && let Some(offer) = &self.limit_ways.borrow().offer {
-            controls.push(offer.button(self.target));
+            controls.push(offer.button(self.target, true, true));
             controls.extend(offer.cancel(self.target));
-            body.extend(offer.list(self.target));
+            below = offer.list(self.target, true);
         }
         if incident.kind == Some(FailureKind::AccountLimit)
             && let Some(controls) = reset_controls
@@ -2281,7 +2282,14 @@ impl Runtime {
         let detailed = !incident.explained
             && (failed_reply.is_none() || self.notice_has_details(incident, &incident.summary));
         (
-            self.failure_card(mark, heading, body, controls, detailed.then_some(incident)),
+            self.failure_card_below(
+                mark,
+                heading,
+                body,
+                controls,
+                below,
+                detailed.then_some(incident),
+            ),
             true,
         )
     }
@@ -2295,7 +2303,23 @@ impl Runtime {
         mark: Element<'static, Message>,
         heading: String,
         body: Vec<Element<'static, Message>>,
+        controls: Vec<Element<'static, Message>>,
+        incident: Option<&Incident>,
+    ) -> Element<'static, Message> {
+        self.failure_card_below(mark, heading, body, controls, None, incident)
+    }
+
+    /// As [`Self::failure_card`], placing an expanded disclosure (such as the
+    /// `"Choose another account"` list) directly beneath the `controls` row so
+    /// opening it expands downward instead of shifting the button under the
+    /// pointer.
+    pub(super) fn failure_card_below(
+        &self,
+        mark: Element<'static, Message>,
+        heading: String,
+        body: Vec<Element<'static, Message>>,
         mut controls: Vec<Element<'static, Message>>,
+        below: Option<Element<'static, Message>>,
         incident: Option<&Incident>,
     ) -> Element<'static, Message> {
         let mut rows = vec![
@@ -2321,6 +2345,7 @@ impl Runtime {
                 None => controls,
             });
         }
+        rows.extend(below);
         rows.extend(
             incident.and_then(|incident| self.opened_diagnostics(incident, design::sunken)),
         );

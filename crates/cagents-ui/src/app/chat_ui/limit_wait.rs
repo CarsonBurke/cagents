@@ -241,7 +241,7 @@ fn said(
                 format!(
                     "{resets}This chat won’t continue by itself, but a message from another agent can start it."
                 ),
-                vec![("Continue by itself again", LimitWaitChange::Again)],
+                vec![("Resume when back", LimitWaitChange::Again)],
             )
         }
         LimitWaitState::Overdue => (
@@ -559,7 +559,7 @@ impl Runtime {
         let offer = ways.offer.as_ref();
         // An account with room answers it now, so it comes first.
         let mut buttons: Vec<Element<'static, Message>> = offer
-            .map(|offer| offer.button(self.target))
+            .map(|offer| offer.button(self.target, true, enabled))
             .into_iter()
             .collect();
         // The line's own way to stop it does the same.
@@ -624,7 +624,7 @@ impl Runtime {
                 .row_spacing(step::GAP_XS as u16)
                 .into(),
         ];
-        rows.extend(offer.and_then(|offer| offer.list(self.target)));
+        rows.extend(offer.and_then(|offer| offer.list(self.target, enabled)));
         if let Some(incident) = incident {
             rows.extend(resets.and_then(|resets| self.limit_resets_view(incident, resets)));
             rows.extend(self.opened_diagnostics(incident, design::sunken));
