@@ -883,7 +883,8 @@ pub(super) fn source() -> HostedSession {
 fn removed_completed_previous_boot_execution_archives_without_borrowing_cleanup_authority() {
     use crate::daemon::holder_registry::{Kind, Process, Record};
     use crate::workspace_model::views::{Pane, Scope};
-    for case in 0..13 {
+    for case in 0..14 {
+        let archives = matches!(case, 0 | 8 | 11 | 13);
         let (mut registry, directory, request) = fixture();
         let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
         let emptied = super::super::views::EmptiedView::plant(&mut registry);
@@ -949,7 +950,7 @@ fn removed_completed_previous_boot_execution_archives_without_borrowing_cleanup_
             root: Process { pid: 43, start: 2 },
         };
         let mut pending = current.clone();
-        if case >= 11 {
+        if matches!(case, 11 | 12) {
             pending.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
         }
         registry
@@ -1002,7 +1003,7 @@ fn removed_completed_previous_boot_execution_archives_without_borrowing_cleanup_
                 )
                 .unwrap();
         }
-        if case == 8 || case >= 11 {
+        if matches!(case, 8 | 11 | 12) {
             registry
                 .fresh_agent_authority(&HostedSession::Chat(pending.clone()))
                 .unwrap();
@@ -1026,6 +1027,30 @@ fn removed_completed_previous_boot_execution_archives_without_borrowing_cleanup_
                 .execute(
                     "UPDATE native_actor_ownerships SET actor=?1 WHERE actor=?2",
                     params![uuid::Uuid::new_v4().to_string(), other_actor.to_string()],
+                )
+                .unwrap();
+        }
+        if case == 13 {
+            let mut later = owner.clone();
+            later.terminal = crate::model::TerminalId::new();
+            let mut later_source = current.clone();
+            later_source.id = later.terminal;
+            let later_actor = uuid::Uuid::new_v4();
+            registry
+                .register_pending_native_actor_ownership(
+                    later_actor,
+                    &later,
+                    &later_source,
+                    Err("unit fixture has no account authority"),
+                )
+                .unwrap();
+            registry
+                .db
+                .execute(
+                    r#"UPDATE native_actor_ownerships
+                       SET ownership=replace(ownership,'"provider":"Claude"','"provider":"Later"')
+                       WHERE actor=?1"#,
+                    [later_actor.to_string()],
                 )
                 .unwrap();
         }
@@ -1065,12 +1090,12 @@ fn removed_completed_previous_boot_execution_archives_without_borrowing_cleanup_
             ),
             _ => assert_eq!(
                 result.unwrap_or_else(|error| panic!("case {case}: {error}")),
-                case == 0 || case == 8 || case == 11,
+                archives,
                 "case {case}"
             ),
         }
         let mut expected = before.clone();
-        expected.closed = case == 0 || case == 8 || case == 11;
+        expected.closed = archives;
         assert_eq!(
             registry.agent(accepted.agent.id).unwrap(),
             expected,
@@ -1081,7 +1106,11 @@ fn removed_completed_previous_boot_execution_archives_without_borrowing_cleanup_
             registry
                 .retained_agent_authority_source(current.id)
                 .unwrap(),
-            if case == 0 { None } else { authority }
+            if matches!(case, 0 | 13) {
+                None
+            } else {
+                authority
+            }
         );
         assert_eq!(
             registry.native_actor_ownership(actor).unwrap().as_ref(),
@@ -2292,6 +2321,171 @@ fn a_free_slot_goes_to_the_person_and_then_to_the_least_busy_caller() {
         .map(|run| run.id)
         .collect();
     assert_eq!(waiting, [&person[..], &[others], &agents].concat());
+}
+
+/// A later release can save an agent, a run or a run's state that this one has
+/// no word for. What it can't read stays queued, with what the same agent has
+/// behind it, and hides no other agent.
+#[test]
+fn what_cannot_be_read_keeps_its_queue_and_hides_no_other_agent() {
+    let (mut registry, _directory, request) = fixture();
+    let [readable, agent, run, state] = ["readable", "agent", "run", "state"].map(|key| {
+        let request = Submit {
+            idempotency_key: key.into(),
+            ..request.clone()
+        };
+        registry.submit_agent(&Origin::User, &request, 1).unwrap()
+    });
+    let held = [&agent, &run, &state].map(|first| {
+        let next = follow_up(first.agent.id, &format!("behind {}", first.run.id));
+        let next = registry.submit_agent(&Origin::User, &next, 2).unwrap();
+        (first.run.id, next.run.id)
+    });
+    for (change, id) in [
+        (
+            "UPDATE agents SET record = json_set(record, '$.spec.provider', 'Later') WHERE id = ?1",
+            agent.agent.id.to_string(),
+        ),
+        (
+            "UPDATE agent_runs SET record = json_set(record, '$.state', 'Later') WHERE id = ?1",
+            run.run.id.to_string(),
+        ),
+        (
+            "UPDATE agent_runs SET state = 'later', record = json_set(record, '$.state', 'Later')
+             WHERE id = ?1",
+            state.run.id.to_string(),
+        ),
+    ] {
+        assert_eq!(registry.db.execute(change, [id]).unwrap(), 1);
+    }
+
+    let listed: Vec<_> = registry
+        .agents(None)
+        .unwrap()
+        .into_iter()
+        .map(|agent| agent.id)
+        .collect();
+    assert_eq!(listed, [state.agent.id, run.agent.id, readable.agent.id]);
+    let queued: Vec<_> = registry
+        .queued_agent_runs()
+        .unwrap()
+        .into_iter()
+        .map(|queued| queued.run.id)
+        .collect();
+    assert_eq!(queued, [readable.run.id]);
+    for (first, behind) in held {
+        assert_eq!(registry.run_ahead_of(behind).unwrap(), Some(first));
+        assert!(registry.agent_run_is_queued(behind).unwrap());
+    }
+}
+
+/// Work in a state only a later release has a word for counts as under way until
+/// it is over, so that nobody closes its chat without being asked.
+#[test]
+fn a_run_in_an_unknown_state_is_under_way_until_it_is_over() {
+    let (mut registry, _directory, request) = fixture();
+    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    let (agent, run) = (accepted.agent.id, accepted.run.id);
+    for (finished, told) in [("null", Some((run, State::Running))), ("5", None)] {
+        let change = format!(
+            "UPDATE agent_runs SET state = 'later',
+                 record = json_set(record, '$.state', 'Later', '$.finished_ms', {finished})
+             WHERE id = ?1"
+        );
+        let changed = registry.db.execute(&change, [run.to_string()]).unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(registry.latest_agent_run_state(agent).unwrap(), told);
+        assert_eq!(registry.standing_agent_run_state(agent).unwrap(), told);
+    }
+}
+
+/// What an agent was sent and this version can't read doesn't keep its process
+/// from being told of as gone. The run is left for the release that reads it.
+#[test]
+fn a_process_ends_with_a_run_that_cannot_be_read() {
+    let (mut registry, _directory, request) = fixture();
+    let (accepted, source) = agent_in_a_turn(&mut registry, &request);
+    let behind = follow_up(accepted.agent.id, "behind");
+    let behind = registry.submit_agent(&Origin::User, &behind, 3).unwrap();
+    let change = "UPDATE agent_runs SET record = json_set(record, '$.state', 'Later')
+                  WHERE id = ?1";
+    let run = accepted.run.id.to_string();
+    assert_eq!(registry.db.execute(change, [&run]).unwrap(), 1);
+    registry.settle_lost_agent_runs(&source, 4).unwrap();
+    assert!(registry.stop_agent_process(&source, 5).unwrap());
+    assert!(registry.agent_process_ended(accepted.agent.id).unwrap());
+    let state: String = registry
+        .db
+        .query_row(
+            "SELECT state FROM agent_runs WHERE id = ?1",
+            [&run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "running");
+    assert!(registry.agent_run_is_queued(behind.run.id).unwrap());
+    assert_eq!(
+        registry.run_ahead_of(behind.run.id).unwrap(),
+        Some(accepted.run.id)
+    );
+}
+
+/// Where an agent runs is recognised by what this version knows of it. A later
+/// release may have saved more, and another run of the daemon is still another
+/// place.
+#[test]
+fn a_place_a_later_release_saved_is_given_up_like_any_other() {
+    let (mut registry, _directory, request) = fixture();
+    let (accepted, source) = agent_in_a_turn(&mut registry, &request);
+    let agent = accepted.agent.id;
+    registry
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO agent_launches(agent, session_id, source) VALUES (?1, ?2, ?3)",
+            params![
+                agent.to_string(),
+                source.id().to_string(),
+                encode(&source).unwrap()
+            ],
+        )
+        .unwrap();
+    for table in ["agent_launches", "agent_authorities"] {
+        let changed = registry
+            .db
+            .execute(
+                &format!("UPDATE {table} SET source = json_set(source, '$.Chat.later', 1)"),
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+    let kept = |registry: &Registry| {
+        ["agent_launches", "agent_authorities"].map(|table| {
+            registry
+                .db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        })
+    };
+
+    let mut elsewhere = source.clone();
+    if let HostedSession::Chat(chat) = &mut elsewhere {
+        chat.proof.as_mut().unwrap().host_incarnation =
+            crate::model::HostIncarnation::new("another");
+    }
+    registry
+        .clear_quiescent_agent_launch(agent, &elsewhere)
+        .unwrap();
+    registry.retire_agent_authority(&elsewhere).unwrap();
+    assert_eq!(kept(&registry), [1, 1]);
+
+    registry
+        .clear_quiescent_agent_launch(agent, &source)
+        .unwrap();
+    registry.retire_agent_authority(&source).unwrap();
+    assert_eq!(kept(&registry), [0, 0]);
 }
 
 #[test]

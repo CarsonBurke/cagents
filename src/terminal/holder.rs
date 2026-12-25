@@ -47,7 +47,7 @@ impl Recovery {
         if self.archived_history.is_none() && self.previous_sources.len() > 1 {
             let store = crate::upgrade::handoff::Store::discover()?;
             let archived =
-                store.archive_terminal_history(&self.previous_sources, &self.relaunches)?;
+                store.archive_holder_history(&self.previous_sources, &self.relaunches)?;
             let immediate = self.previous_sources.pop().expect("checked history length");
             self.previous_sources.clear();
             self.previous_sources.push(immediate);
@@ -100,7 +100,8 @@ impl Recovery {
                 .previous_sources
                 .last()
                 .ok_or("The terminal holder lineage is missing its immediate source")?;
-            return store.verifies_holder_edge(reference, prior, immediate);
+            return Ok(immediate.same_ownership(&current.source)
+                && store.verifies_holder_edge(reference, prior, immediate)?);
         }
 
         // One migration from a legacy inline holder or an old rollback

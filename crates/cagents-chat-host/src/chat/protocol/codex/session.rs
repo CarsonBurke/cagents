@@ -1178,7 +1178,7 @@ impl Codex {
         if self
             .pending
             .values()
-            .any(|pending| matches!(pending, Pending::QueueList))
+            .any(|pending| matches!(pending, Pending::QueueList(_)))
         {
             self.queue_stale = true;
             return Ok(());
@@ -1192,7 +1192,7 @@ impl Codex {
             step,
             "thread/queue/list",
             json!({"threadId":self.thread, "limit":64}),
-            Pending::QueueList,
+            Pending::QueueList(std::time::Instant::now()),
         )
     }
 
@@ -1205,7 +1205,7 @@ impl Codex {
             && !self.pending.values().any(|pending| {
                 matches!(
                     pending,
-                    Pending::QueueAdd | Pending::QueueStart | Pending::QueueList
+                    Pending::QueueAdd(_) | Pending::QueueStart(_) | Pending::QueueList(_)
                 )
             })
     }
@@ -1267,8 +1267,8 @@ impl Codex {
             || self.pending.values().any(|pending| {
                 matches!(
                     pending,
-                    Pending::QueueStart
-                        | Pending::QueueDelete(_)
+                    Pending::QueueStart(_)
+                        | Pending::QueueDelete { .. }
                         | Pending::GoalStop { until: Some(_), .. }
                 )
             })
@@ -1280,7 +1280,7 @@ impl Codex {
             step,
             "thread/queue/start",
             json!({"threadId":self.thread,"queuedSubmissionId":id}),
-            Pending::QueueStart,
+            Pending::QueueStart(std::time::Instant::now()),
         )
     }
 
@@ -1413,7 +1413,7 @@ impl Codex {
                 step,
                 "thread/queue/list",
                 json!({"threadId":self.thread, "limit":64, "cursor":cursor}),
-                Pending::QueueList,
+                Pending::QueueList(std::time::Instant::now()),
             )?;
         } else if self.queue_stale {
             self.read_queue(step)?;

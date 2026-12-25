@@ -71,6 +71,7 @@ use cagents::{
     model::{
         ChannelId, HostSessionProof, LaunchRecipe, TerminalContinuity, TerminalId, TerminalSession,
     },
+    serving_version,
     terminal::{
         self, TerminalSpawnOptions,
         ipc::{
@@ -132,6 +133,17 @@ fn invalid_definition(kind: &'static str, entity: &str, error: impl std::fmt::Di
             format::program()
         ),
     )
+}
+
+/// `error`, about the definition file at `path`, which it names first.
+fn in_definition(path: &Path, mut error: AppError) -> AppError {
+    let file = if standard_input(path) {
+        "Standard input".to_owned()
+    } else {
+        format::plain(&path.to_string_lossy())
+    };
+    error.message = format!("{file}: {}", error.message);
+    error
 }
 
 /// A definition, whose agents may name their provider and surface as commands
@@ -608,6 +620,16 @@ where
         .as_deref()
         .is_none_or(|name| name == "local")
         && !cagents::device::is_remote();
+    // The service may have been replaced by a version that no longer reads this
+    // one's messages, while what started this command goes on. The serving
+    // version's CLI then does all of it: what this one would refuse, read or
+    // ask from here on, it can no longer do.
+    if local
+        && asks_the_service(&cli.command)
+        && let Some(serving) = serving_version::cli(serving_version::WAIT)
+    {
+        serving_version::become_cli(&serving, &arguments[1..]);
+    }
     if hosted
         && let Some(error) = match &cli.command {
             TopCommand::Account { command } => accounts::hosted_refusal(command),
@@ -754,6 +776,7 @@ where
                 | TopCommand::SelectInstall { .. }
                 | TopCommand::SettleEditorInstall { .. }
                 | TopCommand::RestartWindows { .. }
+                | TopCommand::Network
         )
     {
         emit_error(
@@ -764,6 +787,18 @@ where
             ),
         );
         return ExitCode::FAILURE;
+    }
+
+    // Answers from what is installed here, also while the service is off, being
+    // replaced or of another version, so it starts and selects none.
+    if matches!(cli.command, TopCommand::Network) {
+        return match cagents::device::serve_network() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("cagents network: {error}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     // Page removal shares the artifact store's lock and needs no daemon.
@@ -1232,6 +1267,29 @@ where
     }
 }
 
+/// Whether `command` is one the running service answers, rather than one that
+/// starts, ends or replaces it, or that needs none.
+fn asks_the_service(command: &TopCommand) -> bool {
+    match command {
+        TopCommand::Daemon { .. }
+        | TopCommand::Ui { .. }
+        | TopCommand::Provider {
+            command: ProviderCommand::Storage { .. },
+        }
+        | TopCommand::Artifact {
+            command: ArtifactCommand::Remove { .. },
+        }
+        | TopCommand::Chat {
+            command: ChatCommand::ImageAssets { .. },
+        }
+        | TopCommand::Account {
+            command: AccountCommand::LoginHistory { .. } | AccountCommand::Forecasts,
+        } => false,
+        TopCommand::Linear(_) => true,
+        command => staged_command_requires_daemon(command),
+    }
+}
+
 fn staged_command_requires_daemon(command: &TopCommand) -> bool {
     match command {
         TopCommand::Mobile { command } => command.uses_daemon(),
@@ -1340,6 +1398,7 @@ fn execute_with_model_context(
 ) -> Result<CommandOutput, AppError> {
     match command {
         TopCommand::Completions { shell } => Ok(completions::execute(shell)),
+        TopCommand::Network => unreachable!("answered before a service is looked for"),
         TopCommand::Diagnostics => {
             let report = cagents::diagnostics::inspect().map_err(|_| {
                 AppError::new(

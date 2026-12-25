@@ -194,6 +194,11 @@ pub(super) fn return_terminal(
             "A shared Codex source must be reattached, not replaced",
         ));
     }
+    crate::host::agent_execution::holds::admit(
+        host,
+        [session.id],
+        session.launch.session_id.as_deref(),
+    )?;
     // Keep the admitted directory through teardown and pass it to
     // the terminal holder that will start the replacement provider.
     let registry = crate::host::agent_execution::registry(host).ok();
