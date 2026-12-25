@@ -3733,13 +3733,13 @@ impl Cagents {
     /// file link names that pane's computer's file.
     pub(super) fn open_chat_url(&mut self, source: Option<CardId>, raw: &str) -> Task<Message> {
         match Url::parse(raw) {
-            Ok(url) if matches!(url.scheme(), "https" | "http" | "file") => {
+            Ok(url) if matches!(url.scheme(), "https" | "http" | "file" | "mailto") => {
                 self.open_clicked_link_from(source, url)
             }
             _ => {
                 self.status = Some(TransientNotice::error(
                     Raised::Asked,
-                    "Chat can only open web links and files.",
+                    "Chat can only open web links, mail addresses and files.",
                 ));
                 Task::none()
             }

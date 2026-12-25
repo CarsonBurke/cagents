@@ -195,8 +195,9 @@ impl Source {
         self.literal_tail = body.get(self.consumed..).is_some_and(|raw| {
             raw == self.tail
                 && !raw.contains('\n')
-                // A backslash may yet open math in TeX's delimiters.
-                && !raw.ends_with('\\')
+                // A backslash may yet open math in TeX's delimiters, and what
+                // follows a dollar sign says whether it closes any.
+                && !raw.ends_with(['\\', '$'])
                 && raw.chars().next().is_some_and(char::is_alphabetic)
         });
         match step {
@@ -297,6 +298,10 @@ struct Fence {
     /// zero outside one. A line that starts short of it has left the item,
     /// and the fence with it.
     item: usize,
+    /// The column the text of the list item around those quotes starts at,
+    /// or zero outside one. A line whose own quote marker is short of it has
+    /// left the item, and opens a quote of its own.
+    outer: usize,
 }
 
 /// The block structure a line is read against: only as much of Markdown's as
@@ -327,9 +332,8 @@ struct Blocks {
     span: usize,
     /// Display math the paragraph's last line opened and left open.
     display: Option<Display>,
-    /// Whether the paragraph so far has a dollar sign that math written in
-    /// TeX's delimiters, handed over in dollar signs, could pair with.
-    dollars: bool,
+    /// What the paragraph's dollar signs so far leave the next one to be.
+    dollars: Dollars,
     /// Whether the paragraph is a table, of which its header was read.
     table: bool,
 }
@@ -343,6 +347,36 @@ struct Display {
     /// Whether its end has arrived, so that it is math, handed over on one
     /// line. Until then its lines are handed over as text.
     closed: bool,
+}
+
+/// What a paragraph's dollar signs so far leave the next one to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dollars {
+    /// Nothing: none of them waits for it.
+    Paired,
+    /// Not known to be the end of anything, but there is one that math written
+    /// in TeX's delimiters, handed over in dollar signs, could pair with.
+    Lone,
+    /// The end of a formula an earlier line opened.
+    Formula,
+    /// The dollar sign the parser would have paired with a price on an
+    /// earlier line.
+    Price,
+}
+
+impl Dollars {
+    /// Whether the next one, whatever it is, would pair with one before it.
+    fn would_pair(self) -> bool {
+        matches!(self, Self::Lone | Self::Formula)
+    }
+
+    /// After one more that is not the start of a pair.
+    fn next(self) -> Self {
+        match self {
+            Self::Paired => Self::Lone,
+            Self::Lone | Self::Formula | Self::Price => Self::Paired,
+        }
+    }
 }
 
 /// What closes math.
@@ -367,7 +401,7 @@ impl Default for Blocks {
             quote: 0,
             span: 0,
             display: None,
-            dollars: false,
+            dollars: Dollars::Paired,
             table: false,
         }
     }
@@ -390,7 +424,10 @@ impl Blocks {
             let (quote, quoted) = quote_prefix(text, fence.quote);
             let inner = &text[quoted..];
             let indent = indentation(inner);
-            if quote == fence.quote && (inner.trim().is_empty() || indent >= fence.item) {
+            if quote == fence.quote
+                && indentation(text) >= fence.outer
+                && (inner.trim().is_empty() || indent >= fence.item)
+            {
                 if complete && fence.closed_by(inner) {
                     self.fence = None;
                     self.blank = false;
@@ -429,7 +466,7 @@ impl Blocks {
             }
             self.blank = true;
             self.span = 0;
-            self.dollars = false;
+            self.dollars = Dollars::Paired;
             return Read::Final;
         }
         let indent = indentation(text);
@@ -458,24 +495,51 @@ impl Blocks {
         }
         let (item, content) = list_prefix(&text[quoted..]);
         let content = quoted + content;
-        let content_indent = indentation(&text[content..]);
-        let column = content - quoted + content_indent;
-        let trimmed = text[content..].trim_start();
-        let opener = fence_opener(trimmed);
+        let opens_fence = |content: usize| fence_opener(text[content..].trim_start());
         // The list items of a quote are not followed: their columns are
         // counted from the quote's marker, and the quote ends with them.
         if quote == 0 {
             if item {
                 self.items.retain(|column| *column <= indent);
                 self.items.push(content);
-            } else if self.blank || opener.is_some() || text.starts_with('#') || rule(text) {
+            } else if self.blank
+                || opens_fence(content).is_some()
+                || text.starts_with('#')
+                || rule(text)
+            {
                 // Only a line that cannot continue an item ends it: one after
                 // a blank line, a fence, a heading or a rule, starting short
                 // of the item's text.
                 self.items.retain(|column| *column <= indent);
             }
         }
-        if let Some((marker, length)) = opener
+        // An item's text may start with a quote, whose lines after this one
+        // start with its markers alone: `- > a` goes on as `  > b`.
+        let opens_item = item;
+        let around = if quote == 0 && item {
+            content
+        } else {
+            let holds = |column: &usize| *column <= indent;
+            self.items.iter().copied().rfind(holds).unwrap_or(0)
+        };
+        let (mut quote, mut quoted, mut item, mut content) = (quote, quoted, item, content);
+        let mut quote_in_item = false;
+        while item {
+            let (depth, start) = quote_prefix(&text[content..], usize::MAX);
+            if depth == 0 {
+                break;
+            }
+            quote_in_item = true;
+            quote += depth;
+            quoted = content + start;
+            let nested = list_prefix(&text[quoted..]);
+            (item, content) = (nested.0, quoted + nested.1);
+        }
+        self.quote = quote;
+        let content_indent = indentation(&text[content..]);
+        let column = content - quoted + content_indent;
+        let trimmed = text[content..].trim_start();
+        if let Some((marker, length)) = opens_fence(content)
             && (quote > 0 || indent < 4 || !self.items.is_empty())
         {
             self.fence = Some(Fence {
@@ -488,6 +552,7 @@ impl Blocks {
                     _ if item => content - quoted,
                     _ => 0,
                 },
+                outer: if quote == 0 { 0 } else { around },
             });
             self.blank = false;
             self.ended_block = None;
@@ -498,7 +563,7 @@ impl Blocks {
         }
         if !continues(text) {
             self.span = 0;
-            self.dollars = false;
+            self.dollars = Dollars::Paired;
         }
         let trailing_indent = if quoted > 0 && text.as_bytes().get(content) == Some(&b'\t') {
             // A quote marker can consume the first column of a tab, with
@@ -517,7 +582,7 @@ impl Blocks {
         };
         let previous = self
             .ended_block
-            .filter(|&column| !item && quote == previous_quote && column <= trailing_indent)
+            .filter(|&column| !opens_item && quote == previous_quote && column <= trailing_indent)
             .unwrap_or(0);
         let item_indent = tracked.max(previous);
         let can_open_block = trailing_indent.saturating_sub(item_indent) < 4;
@@ -526,6 +591,7 @@ impl Blocks {
         // The line under it says whether a line is a table's header. Until
         // that has arrived, the line is prose, as the parser reads it too.
         let (table, sure) = if in_table
+            && !quote_in_item
             && quote == previous_quote
             && (inner.trim_start().starts_with('|') || continues(inner) || table_rule(inner))
         {
@@ -540,7 +606,10 @@ impl Blocks {
             complete,
             open: beyond.open,
             block_start: if can_open_block
-                && (self.blank || self.ended_block.is_some() || item || quote > previous_quote)
+                && (self.blank
+                    || self.ended_block.is_some()
+                    || opens_item
+                    || quote > previous_quote)
             {
                 leading_angle(trimmed, item).map(|content| text.len() - content.len())
             } else {
@@ -646,9 +715,16 @@ impl Blocks {
             if let Some(at) = block_marker(inner) {
                 out.push_str(&inner[..at]);
                 out.push('\\');
-                inline(&inner[at..], &mut 0, &mut true, &mut None, prose, out);
+                inline(
+                    &inner[at..],
+                    &mut 0,
+                    &mut Dollars::Lone,
+                    &mut None,
+                    prose,
+                    out,
+                );
             } else {
-                inline(inner, &mut 0, &mut true, &mut None, prose, out);
+                inline(inner, &mut 0, &mut Dollars::Lone, &mut None, prose, out);
             }
             self.display = Some(display);
             out.push_str(ending);
@@ -964,13 +1040,15 @@ struct Prose<'a> {
 fn inline(
     text: &str,
     span: &mut usize,
-    dollars: &mut bool,
+    dollars: &mut Dollars,
     display: &mut Option<Display>,
     prose: Prose<'_>,
     out: &mut String,
 ) -> Read {
     let bytes = text.as_bytes();
     let (mut at, mut copied) = (0, 0);
+    // Where the formula and the price last opened on this line end.
+    let (mut formula, mut price): (Option<usize>, Option<usize>) = (None, None);
     if *span > 0 {
         match closing_run(bytes, 0, *span) {
             Some(end) => {
@@ -992,7 +1070,7 @@ fn inline(
                 } else {
                     Closer::Bracket
                 };
-                match math(text, at, closer, prose, *dollars) {
+                match math(text, at, closer, prose, dollars.would_pair()) {
                     Math::Inline(end) => {
                         // `$\(…\)$` or `$$\[…\]$$`: math, which the parser
                         // knows was written in TeX's delimiters.
@@ -1036,7 +1114,7 @@ fn inline(
                 && bytes.get(at + 1) == Some(&b'$')
                 && bytes.get(at + 2) != Some(&b'$') =>
             {
-                match math(text, at, Closer::Dollars, prose, *dollars) {
+                match math(text, at, Closer::Dollars, prose, dollars.would_pair()) {
                     Math::Lines => {
                         out.push_str(&text[copied..]);
                         *display = Some(Display {
@@ -1060,8 +1138,48 @@ fn inline(
             }
             b'\\' if bytes.get(at + 1).is_some_and(u8::is_ascii_punctuation) => at += 2,
             b'$' => {
-                *dollars = !*dollars;
+                let dollar = at;
                 at += 1;
+                if *dollars == Dollars::Formula || Some(dollar) <= formula {
+                    *dollars = dollars.next();
+                    continue;
+                }
+                if bytes.get(at) == Some(&b'$') {
+                    // Display math's, which pairs only with another of these.
+                    at += 1;
+                    continue;
+                }
+                let ends_price = *dollars == Dollars::Price || price == Some(dollar);
+                if *dollars == Dollars::Price {
+                    *dollars = Dollars::Paired;
+                }
+                let found = pair(text, at, prose);
+                if found == Pair::Unknown {
+                    read = Read::Open;
+                }
+                match found {
+                    Pair::Formula(end) => {
+                        *dollars = end.map_or(Dollars::Formula, |_| dollars.next());
+                        formula = end;
+                        continue;
+                    }
+                    Pair::Price(end) => {
+                        if end.is_none() {
+                            *dollars = Dollars::Price;
+                        }
+                        price = end;
+                    }
+                    Pair::Nothing | Pair::Unknown if ends_price => {}
+                    Pair::Nothing | Pair::Unknown => {
+                        *dollars = dollars.next();
+                        continue;
+                    }
+                }
+                // The parser would take everything up to the next dollar sign
+                // for TeX, and the bold, links and code in it with it.
+                out.push_str(&text[copied..dollar]);
+                out.push('\\');
+                copied = dollar;
             }
             b'`' => {
                 let run = run_length(&bytes[at..], b'`');
@@ -1128,6 +1246,115 @@ fn inline(
     }
     out.push_str(&text[copied..]);
     read
+}
+
+/// What the parser would pair a dollar sign with: the next one at its brace
+/// depth, if that one follows something other than white space. The end is
+/// where that is, when it is in the same line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pair {
+    /// TeX between dollar signs.
+    Formula(Option<usize>),
+    /// Two prices, as in `**$20** to **$100**`, or shell variables: the second
+    /// dollar sign starts a word, where math ends one.
+    Price(Option<usize>),
+    Nothing,
+    /// The lines that would say have not all arrived.
+    Unknown,
+}
+
+/// What the dollar sign before `start` in `text` pairs with.
+fn pair(text: &str, start: usize, prose: Prose<'_>) -> Pair {
+    // Read no further than the longest formula typeset.
+    const LIMIT: usize = 4096;
+    let paired = |line: &str, dollar: usize, end| {
+        if line[dollar + 1..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric)
+        {
+            Pair::Price(end)
+        } else {
+            Pair::Formula(end)
+        }
+    };
+    let rest = &text[start..];
+    if rest.is_empty() || rest.starts_with(|ch: char| ch.is_ascii_whitespace()) {
+        return Pair::Nothing;
+    }
+    let mut depth = 0;
+    match next_dollar(
+        &rest.as_bytes()[..rest.len().min(LIMIT)],
+        &mut depth,
+        prose.table,
+    ) {
+        NextDollar::Closes(at) => return paired(rest, at, Some(start + at)),
+        NextDollar::Not => return Pair::Nothing,
+        NextDollar::Beyond => {}
+    }
+    let Some(following) = prose.following.filter(|_| prose.complete) else {
+        return Pair::Nothing;
+    };
+    let mut read = rest.len();
+    for line in following.split_inclusive('\n') {
+        let text = match line.strip_suffix('\n') {
+            Some(text) => text.strip_suffix('\r').unwrap_or(text),
+            // An unfinished line may yet become one that ends the paragraph.
+            None if prose.open => return Pair::Unknown,
+            None => line,
+        };
+        read += line.len();
+        if read > LIMIT || !continues(text) {
+            return Pair::Nothing;
+        }
+        match next_dollar(text.as_bytes(), &mut depth, false) {
+            NextDollar::Closes(at) => return paired(text, at, None),
+            NextDollar::Not => return Pair::Nothing,
+            NextDollar::Beyond => {}
+        }
+    }
+    if prose.open && read <= LIMIT {
+        Pair::Unknown
+    } else {
+        Pair::Nothing
+    }
+}
+
+/// The next dollar sign after one, as far as a line says.
+enum NextDollar {
+    /// It is at this byte and can close what that one opened.
+    Closes(usize),
+    /// Nothing closes it.
+    Not,
+    /// It is not in this line.
+    Beyond,
+}
+
+/// Looks through `line` for a dollar sign no deeper in braces than the one
+/// `depth` is counted from. A table's cell ends at a `|`.
+fn next_dollar(line: &[u8], depth: &mut usize, table: bool) -> NextDollar {
+    let mut at = 0;
+    while at < line.len() {
+        match line[at] {
+            b'\\' if line.get(at + 1).is_some_and(u8::is_ascii_punctuation) => at += 1,
+            b'$' if *depth == 0 => {
+                return if at > 0 && !line[at - 1].is_ascii_whitespace() {
+                    NextDollar::Closes(at)
+                } else {
+                    NextDollar::Not
+                };
+            }
+            b'|' if table => return NextDollar::Not,
+            b'{' => *depth += 1,
+            b'}' => match depth.checked_sub(1) {
+                Some(outer) => *depth = outer,
+                None => return NextDollar::Not,
+            },
+            _ => {}
+        }
+        at += 1;
+    }
+    NextDollar::Beyond
 }
 
 /// What a math delimiter in a line of prose opens.

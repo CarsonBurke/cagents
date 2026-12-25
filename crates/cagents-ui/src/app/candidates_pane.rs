@@ -809,7 +809,9 @@ impl Cagents {
             PageEffect::RevealTurn { session, item } => self.open_filed_turn(session, item),
             PageEffect::CreatePullRequest(candidate) => self.candidate_pull_request(*candidate),
             PageEffect::OpenUrl(url) => match Url::parse(&url) {
-                Ok(url) if matches!(url.scheme(), "https" | "http") => self.open_clicked_link(url),
+                Ok(url) if matches!(url.scheme(), "https" | "http" | "mailto") => {
+                    self.open_clicked_link(url)
+                }
                 _ => Task::none(),
             },
         }

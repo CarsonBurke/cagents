@@ -238,6 +238,18 @@ fn a_fence_ends_where_its_container_does() {
             "1. Step\n\n   ```\n   <a>\n\n  \\<b>\n",
         ),
         ("> - ```\n>   <a>\n> <b>\n", "> - ```\n>   <a>\n> \\<b>\n"),
+        // A quote may open in the item's own text, and a fence in that.
+        (
+            "- > ```\n  > <a>\n  > ```\n  > <b>\n",
+            "- > ```\n  > <a>\n  > ```\n  > \\<b>\n",
+        ),
+        // A quote at the margin is another one, which that fence is not in.
+        ("- > ```\n  > <a>\n> <b>\n", "- > ```\n  > <a>\n> \\<b>\n"),
+        (
+            "- a\n\n  > ```\n  > <a>\n> <b>\n",
+            "- a\n\n  > ```\n  > <a>\n> \\<b>\n",
+        ),
+        ("- > ```\n  > <a>\n\n<b>\n", "- > ```\n  > <a>\n\n\\<b>\n"),
         // So a fence at the margin does not close the item's: it opens
         // one of its own.
         (
@@ -315,6 +327,8 @@ const CORPUS: &[&str] = &[
     "Then\n\\[\n\\begin{cases}\n- x & x < 0 \\\\\n+ x & x \\ge 0\n\\end{cases}\n\\]\nafter <b>\r\n",
     "> Quoted\n> \\[\n> a = \\frac{1}{2}\n> \\]\n\n$$\n1. x\n# y\n$$ done\n\n\\[\nnever\n\nclosed \\]\n",
     "Inline \\[ \\sum_i i \\] mid, \\[1\\] cites, \\[x\\] boxes, and \\[\\frac{a}{b\\]x.\n",
+    "**$20** to\n**$100**, then \\(x\\)\n\n$5-$10 or $a +\nb$ and $c$d\n",
+    "- > | \\(a|b\\) |\n  > |---|---|\n- > ```\n  > <a>\n  > ```\n  > <b>\n",
 ];
 
 /// The whole of `body`, an answer that may still grow, as the parser is
@@ -538,6 +552,55 @@ fn tex_delimiters_are_handed_over_as_math() {
     }
 }
 
+/// The parser pairs a price's dollar sign with the next price's, and would
+/// show all that is between them as it is written.
+#[test]
+fn prices_are_not_paired_as_math() {
+    for (body, expected) in [
+        (
+            "**$20** to **$100** a month",
+            "**\\$20** to **\\$100** a month",
+        ),
+        ("**$HOME** or **$PATH**", "**\\$HOME** or **\\$PATH**"),
+        (
+            "**$5** ([plan](https://example.com), `a`) to **$9**",
+            "**\\$5** ([plan](https://example.com), `a`) to **\\$9**",
+        ),
+        (
+            "Now **$20** to\n**$100** a month\n",
+            "Now **\\$20** to\n**\\$100** a month\n",
+        ),
+        ("From $5-$10.", "From \\$5-\\$10."),
+        // A formula after a price is one still, in either spelling.
+        ("**$20** for **$n$** units", "**\\$20** for **$n$** units"),
+        (
+            "**$5**, \\(x\\), **$6** and \\(y\\)",
+            "**\\$5**, $\\(x\\)$, **\\$6** and $\\(y\\)$",
+        ),
+    ] {
+        assert_eq!(rewrite(body), expected, "{body:?}");
+    }
+    for body in [
+        "$5 and $10",
+        "**$20** and $x$.",
+        "So $x$, **$y$** and $$z$$ hold.",
+        "$a +\nb$ and **$x$**\n",
+        "$\\text{if $x$ holds}$",
+        "`$20`, **$x$** and `$30`",
+        "| **$20** | **$100** |\n|---|---|\n",
+        "**$20**\n\n**$100**\n",
+    ] {
+        assert_eq!(rewrite(body), body, "{body:?}");
+    }
+    // The byte after the second dollar sign says that it is a price.
+    let mut source = Source::default();
+    let mut given = String::new();
+    take(source.advance_append("From $5-$", true), &mut given);
+    assert_eq!(given, "From $5-$");
+    take(source.advance_append("From $5-$1", true), &mut given);
+    assert_eq!(given, "From \\$5-\\$1");
+}
+
 /// A `|` splits the cells of a table before math is read, and is part of the
 /// math anywhere else.
 #[test]
@@ -569,6 +632,7 @@ fn math_holds_a_bar_outside_a_table() {
         "\\(a|b\\)\n:-- | --:\n\\(|x|\\) | d\n",
         "> | \\(a|b\\) |\n> |---|---|\n> | \\(|x|\\) |\n",
         "- | \\(a|b\\) |\n  |---|---|\n  | \\(|x|\\) |\n",
+        "- > | \\(a|b\\) |\n  > |---|---|\n  > | \\(|x|\\) |\n",
     ] {
         assert_eq!(rewrite(body), body, "{body:?}");
     }
