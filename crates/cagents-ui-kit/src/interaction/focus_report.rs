@@ -18,6 +18,7 @@ use crate::text_selection::{document::FocusedSelection, links::FocusedLink};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FocusedControl {
     id: Option<Id>,
+    control: bool,
     link: bool,
     stop: bool,
     selection: bool,
@@ -33,10 +34,10 @@ impl FocusedControl {
         self.link
     }
 
-    /// Whether it is text pressed to select it, which registers without an id
-    /// and is no control that a key presses.
+    /// Whether it is text pressed to select it, which is no control that a key
+    /// presses.
     pub fn is_text(&self) -> bool {
-        self.id.is_none()
+        !self.control
     }
 
     /// Whether Tab stops on it. It passes by what no key presses, such as a
@@ -110,6 +111,7 @@ impl Operation for FindFocused {
         if state.is_focused() {
             self.0 = Some(FocusedControl {
                 id: id.cloned(),
+                control: id.is_some() && state.is_control(),
                 link: false,
                 stop: state.is_focus_stop(),
                 selection: false,
@@ -377,6 +379,7 @@ mod tests {
         let id = Id::new("inside");
         let inside = FocusedControl {
             id: Some(id.clone()),
+            control: true,
             link: false,
             stop: true,
             selection: false,
@@ -447,6 +450,22 @@ mod tests {
         assert!(control.is(&id) && !control.is_link() && !control.is_text());
         let text = find(None, false);
         assert!(text.is_text() && !text.is_link());
+
+        /// Selectable text, which has an id too.
+        struct Selectable;
+        impl operation::Focusable for Selectable {
+            fn is_focused(&self) -> bool {
+                true
+            }
+            fn focus(&mut self) {}
+            fn unfocus(&mut self) {}
+            fn is_control(&self) -> bool {
+                false
+            }
+        }
+        let mut found = FindFocused::default();
+        found.focusable(Some(&id), bounds, &mut Selectable);
+        assert!(found.0.is_some_and(|text| text.is_text()));
     }
 
     /// Counts the times an operation comes to it.

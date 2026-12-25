@@ -127,7 +127,7 @@ impl Operation for FindReach {
         _bounds: Rectangle,
         state: &mut dyn operation::Focusable,
     ) {
-        // Text to select registers without an id.
+        // A selection in chat text registers without an id.
         self.control |= id.is_some() && state.is_focus_stop();
     }
 }
@@ -214,9 +214,9 @@ impl Operation for FindInside {
         _bounds: Rectangle,
         state: &mut dyn operation::Focusable,
     ) {
-        // Text pressed to select it registers without an id. The document has
-        // the keyboard with it.
-        self.last = id.is_some() && state.is_focused();
+        // Text pressed to select it is no control. The document has the
+        // keyboard with it.
+        self.last = id.is_some() && state.is_control() && state.is_focused();
         if self.last {
             self.inside = Inside::Control;
         }
