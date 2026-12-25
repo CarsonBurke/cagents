@@ -167,6 +167,22 @@ const UNSAVED_EDITS: &str =
 /// The same while they are being saved.
 const EDITS_SAVING: &str =
     "The open file’s edits are still being saved. Try again once that’s done.";
+/// The same while the disk hasn't confirmed the last save, which discarding
+/// the edits doesn't settle.
+const SAVE_UNCONFIRMED: &str = "The open file’s last save isn’t confirmed. Choose Retry save or Reload in the file, then try again.";
+
+/// Why nothing opens over the file `runtime` shows, while something keeps it.
+fn kept_open(runtime: &crate::repository_widget::RepositoryRuntime) -> Option<&'static str> {
+    if !runtime.blocks_navigation() {
+        None
+    } else if runtime.is_saving() {
+        Some(EDITS_SAVING)
+    } else if runtime.has_durability_warning() {
+        Some(SAVE_UNCONFIRMED)
+    } else {
+        Some(UNSAVED_EDITS)
+    }
+}
 
 /// Why the pull request can't be checked out while it is read.
 const CHECKOUT_WAITS: &str = "The pull request is still being read. Check it out once that’s done.";
@@ -1115,7 +1131,11 @@ impl State {
         {
             return;
         }
+        let restores = !self.discussion.has_local_work();
         self.restore_drafts(snapshot.drafts.clone(), snapshot.drafts_version.clone());
+        if restores {
+            self.claim_drafts(&snapshot.viewer);
+        }
         self.restore_selection = snapshot.selected.clone();
         self.seen = viewed::Seen::restored(&snapshot.viewer, &snapshot.viewed_at);
         // The row the review was opened from may have come without it.
@@ -1236,6 +1256,7 @@ impl State {
         };
         let write_order = cache::WriteOrder::capture();
         self.forget_discarded_draft();
+        self.discussion.save_claimed();
         let draft_version = self
             .drafts_need_save()
             .then(|| uuid::Uuid::new_v4().to_string());
@@ -1890,14 +1911,9 @@ impl State {
                 self.update(action)
             };
         if pressed
-            && runtime.blocks_navigation()
+            && let Some(why) = kept_open(runtime)
             && self.effects.iter().any(|it| it.opens() || it.scrolls())
         {
-            let why = if runtime.is_saving() {
-                EDITS_SAVING
-            } else {
-                UNSAVED_EDITS
-            };
             self.notice = Some(why.into());
         }
         let mut applied = self.apply_repository_effects(card, runtime);
@@ -2291,6 +2307,7 @@ impl State {
                             && self.loaded_snapshot.as_ref().is_some_and(|previous| {
                                 loaded.discussion_stamp.is_some()
                                     && loaded.discussion_stamp == previous.discussion_stamp
+                                    && self.discussion.is_read_as(&loaded.context.viewer)
                                     && same_diff_authority(&loaded.context, &previous.context)
                             });
                         self.loaded_snapshot = Some(loaded.clone());
@@ -3443,6 +3460,7 @@ impl State {
             self.authority_revision = self.authority_revision.wrapping_add(1);
         }
         self.context = Some(loaded.context.clone());
+        self.claim_drafts(&loaded.context.viewer);
         self.range = Some(loaded.range.clone());
         self.invalidate_stale_existing_checkout();
         self.load = LoadState::Ready;
@@ -3574,7 +3592,12 @@ impl State {
         if matches!(
             self.notice.as_deref(),
             Some(
-                NOT_UNDER_REVIEW | NO_FILE_OPEN | UNSAVED_EDITS | EDITS_SAVING | viewed::STILL_READ
+                NOT_UNDER_REVIEW
+                    | NO_FILE_OPEN
+                    | UNSAVED_EDITS
+                    | EDITS_SAVING
+                    | SAVE_UNCONFIRMED
+                    | viewed::STILL_READ
             )
         ) {
             self.notice = None;

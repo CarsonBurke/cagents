@@ -392,14 +392,18 @@ impl RepositoryRuntime {
                     && !matches!(self.document, DocumentState::Loading { .. });
                 // The link went down under the read, which says nothing of
                 // the file. The watch reads it once the device answers again.
+                let mut line = None;
                 if let Some(watch) = &self.document_watch {
                     match &result {
                         Ok(_) => watch.arrived(),
-                        Err(FileIoError::DeviceLost(_))
-                            if background && watch.error().is_none() =>
-                        {
+                        Err(FileIoError::DeviceLost(_)) if watch.error().is_none() => {
                             watch.missed();
-                            return Task::none();
+                            if background {
+                                return Task::none();
+                            }
+                            // An open has nothing to show meanwhile and says
+                            // so. Its line waits for the read that follows.
+                            line = self.pending_line.clone();
                         }
                         Err(_) => {}
                     }
@@ -648,6 +652,9 @@ impl RepositoryRuntime {
                     if matches!(&result, Ok(LoadedFile { source, content: FileContent::Editable { .. } })
                         if *source == document.source));
                 let task = self.update_inner(RepositoryAction::FileLoaded { identity, result });
+                if matches!(self.document, DocumentState::Failed { .. }) {
+                    self.pending_line = line;
+                }
                 self.original_read_attested = attested;
                 if attested && let DocumentState::Editable(document) = &mut self.document {
                     document.device_revision = device_revision;
