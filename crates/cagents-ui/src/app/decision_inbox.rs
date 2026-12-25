@@ -465,7 +465,7 @@ pub(super) fn none_waiting_notice() -> TransientNotice {
 pub(super) fn none_to_look_at_notice() -> TransientNotice {
     TransientNotice::success(
         Raised::Asked,
-        "No agent is waiting, failed, out of usage or unread",
+        "No agent is waiting, failed or out of usage, has an unknown outcome or is unread",
     )
 }
 
@@ -2024,7 +2024,8 @@ mod tests {
         assert_eq!(app.workspace.focused(), Some(idle));
         assert_eq!(app.decision_inbox.titled, 0, "the title drops the count");
         assert!(app.notices.recent().any(|logged| {
-            logged.notice.message == "No agent is waiting, failed, out of usage or unread"
+            logged.notice.message
+                == "No agent is waiting, failed or out of usage, has an unknown outcome or is unread"
         }));
     }
 
@@ -2692,6 +2693,13 @@ mod tests {
         assert_eq!(walk(&mut app, Way::Next), outcome_unknown);
         assert!(!app.sidebar_state.has_card_update(outcome_unknown));
         assert_eq!(walk(&mut app, Way::Next), routine_unread);
+        assert!(!app.sidebar_state.has_card_update(routine_unread));
+        assert!(app.notices.is_empty());
+        assert_eq!(walk(&mut app, Way::Next), routine_unread);
+        assert!(app.notices.recent().any(|logged| {
+            logged.notice.message
+                == "No agent is waiting, failed or out of usage, has an unknown outcome or is unread"
+        }));
 
         // An unconfirmed stop with no unread entry is still visited.
         let unconfirmed_only = CardId::new();

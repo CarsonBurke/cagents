@@ -2016,14 +2016,16 @@ approve or decline them.
 
 ## What agents used
 
-`cagents usage` shows what agents used in the last seven days, by project.
-Every chat on this computer counts, open or closed, with its helpers, whether
-it ran in a chat, in a terminal or outside cagents.
+`cagents usage` shows what agents used in the last seven days, by project, along
+with the top chats. Every chat on this computer counts, open or closed, with its
+helpers, whether it ran in a chat, in a terminal or outside cagents.
 
 - `--by model` breaks the total down by model instead of project.
 - `--days N` counts N days, today among them.
 - `--account ACCOUNT` counts one account, and `--cagents-only` counts only
   cagents chats, not terminals or what ran outside cagents.
+- `--limit N` shows at most N groups and top chats, or `0` for all of them
+  (text shows up to 20 groups and 5 top chats by default).
 - `--json` gives scripts the same figures, with the use of every day and each
   account.
 
