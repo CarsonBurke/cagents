@@ -281,10 +281,11 @@ fn a_loop_stopped_mid_turn_is_not_scheduled_again_by_that_turn() {
 }
 
 #[test]
-fn a_schedule_that_cannot_be_saved_is_still_kept() {
+fn a_schedule_that_cannot_be_saved_is_kept_and_saved_later() {
     let mut work = Work {
         store: Store::in_memory(),
         schedules: BTreeMap::new(),
+        unsaved: BTreeSet::new(),
         shown: HashMap::new(),
         run_refused: HashMap::new(),
         show_refused: HashMap::new(),
@@ -292,17 +293,32 @@ fn a_schedule_that_cannot_be_saved_is_still_kept() {
         firing: HashMap::new(),
         held: HashMap::new(),
         exited: HashMap::new(),
+        had_network: false,
     };
-    work.store.break_for_test();
     let lineage = Lineage(TerminalId::new());
+    let stopped = Lineage(TerminalId::new());
     let mut schedule = Schedule::default();
     create(&mut schedule, "* * * * *", true);
+    work.save(stopped, schedule.clone());
+    work.store.break_for_test();
+    work.save(stopped, Schedule::default());
     work.save(lineage, schedule.clone());
     let kept = Schedule {
         kept: true,
         ..schedule
     };
     assert_eq!(work.schedules.get(&lineage), Some(&kept));
+    work.save_again();
+    assert_eq!(work.unsaved, BTreeSet::from([lineage, stopped]));
+
+    // What was stopped meanwhile doesn't come back with a restart.
+    work.store.mend_for_test();
+    work.save_again();
+    assert!(work.unsaved.is_empty());
+    assert_eq!(
+        work.store.load().unwrap(),
+        BTreeMap::from([(lineage, kept)])
+    );
     work.save(lineage, Schedule::default());
     assert!(work.schedules.is_empty());
 }
@@ -851,6 +867,38 @@ mod service {
         // The conversation is shown it as cagents', which waits for it.
         fixture.tick();
         assert!(chat.handle.schedule_outline().kept);
+    }
+
+    /// A loop's wakeup is its only one: spent on a turn that can't reach the
+    /// provider, it would end the loop.
+    #[test]
+    fn what_is_due_waits_while_the_network_is_lost() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        let look = |may_connect| fixture.service.look(&fixture.host, may_connect).unwrap();
+        look(true);
+        fixture.due_wakeup(&chat, "/loop check CI");
+        assert_eq!(look(false), WAITING_RECHECK);
+        assert!(chat.provided.runs().is_empty());
+        assert!(fixture.service.work().firing.is_empty());
+        assert!(!fixture.schedule(&chat).wakeup.unwrap().missed);
+
+        look(true);
+        until("the run's turn never started", || !chat.handle.is_idle());
+        assert_eq!(chat.provided.runs(), ["/loop check CI"]);
+        assert!(fixture.schedule(&chat).wakeup.is_none());
+    }
+
+    /// A computer that never had a network may run its agents on a model of
+    /// its own.
+    #[test]
+    fn what_is_due_runs_where_there_never_was_a_network() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        fixture.due_wakeup(&chat, "/loop check CI");
+        fixture.service.look(&fixture.host, false).unwrap();
+        until("the run's turn never started", || !chat.handle.is_idle());
+        assert_eq!(chat.provided.runs(), ["/loop check CI"]);
     }
 
     /// While cagents restarts an agent, as the daemon does on an update, the
@@ -1750,6 +1798,28 @@ mod service {
         fixture.tick();
         assert!(chat.handle.schedule_outline().is_empty());
         assert!(chat.provided.runs().is_empty());
+    }
+
+    #[test]
+    fn schedules_that_cannot_be_opened_are_opened_later() {
+        let fixture = Fixture::new();
+        let path = fixture.directory.path().join("later.sqlite3");
+        fixture.host.services().set_schedules(None);
+        std::fs::create_dir(&path).unwrap();
+        let scheduler = start_at(&fixture.host, &path).unwrap();
+        let (service, error) = fixture.host.services().schedules_state();
+        assert!(service.is_none() && error.is_some());
+
+        std::fs::remove_dir(&path).unwrap();
+        until("the schedules were never opened", || {
+            scheduler.wake.notify();
+            fixture.host.services().schedules().is_some()
+        });
+        until("the failure is still told", || {
+            fixture.host.services().schedules_state().1.is_none()
+        });
+        drop(scheduler);
+        assert!(fixture.host.services().schedules().is_none());
     }
 
     #[test]

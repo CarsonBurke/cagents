@@ -738,6 +738,19 @@ pub(super) fn card_restore_notice(
     .with_key(NoticeKey::CardRestore(warning.card))
 }
 
+/// This window's saved data was damaged, and a new file has what could still
+/// be read of it. The damaged one is `kept`.
+pub(super) fn damaged_window_notice(kept: &std::path::Path) -> TransientNotice {
+    TransientNotice::warning(
+        Raised::Background,
+        "This window's saved data was damaged. What could still be read is back.",
+    )
+    .with_details(format!(
+        "Your chats and terminals are not affected, but panes, or messages you hadn't sent, can be missing. The damaged file is kept at {}.",
+        kept.display()
+    ))
+}
+
 /// Says that panes this window showed of other devices are missing from it,
 /// if `unread` layouts of theirs could not be restored. Not a count of
 /// devices: a damaged value may have held any number of them.

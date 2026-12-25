@@ -17,8 +17,8 @@ use crate::{
     worktree_content::{Blocker, Inspection, Snapshot, Verdict},
 };
 
-/// How long the client waits for either request. Reading or deleting a large
-/// tree of build output can take minutes, and the daemon bounds each step.
+/// How long the client waits for either request. Reading a large tree of
+/// build output can take minutes, and the daemon bounds each step.
 pub(crate) const DEADLINE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

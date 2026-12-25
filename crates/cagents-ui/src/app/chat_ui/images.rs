@@ -69,7 +69,12 @@ pub(in crate::app) enum External {
 }
 
 impl Cagents {
-    pub(in crate::app) fn open_image_externally(&mut self, external: External) -> Task<Message> {
+    /// Opens `external`, shown in the pane `asker`, in another app.
+    pub(in crate::app) fn open_image_externally(
+        &mut self,
+        external: External,
+        asker: Option<CardId>,
+    ) -> Task<Message> {
         match external {
             External::Url(url) => {
                 let path = (url.scheme() == "file")
@@ -91,7 +96,7 @@ impl Cagents {
                     }
                 })
             }
-            External::Device(path) => self.open_device_file_in_system(path),
+            External::Device(path) => self.open_device_file_in_system(path, asker),
             External::Stored { reference, remote } => {
                 self.open_stored_image_in_system(reference, remote)
             }
@@ -2442,6 +2447,16 @@ pub enum ViewerHost {
     Dialog,
 }
 
+impl ViewerHost {
+    /// The pane the viewer is open in.
+    pub(super) fn card(self) -> Option<CardId> {
+        match self {
+            Self::Pane(target) => Some(target.card),
+            Self::Dialog => None,
+        }
+    }
+}
+
 /// What in a pane's image viewer has the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewerFocus {
@@ -2602,7 +2617,16 @@ impl Cagents {
                             .filter(|gallery| gallery.keyboard.is_some())
                             .and_then(|gallery| gallery.opener.clone())
                             .filter(|_| !crate::interaction::pointer_pressed_last());
+                        // The key that closed it, pressed twice, is no
+                        // message to send from the composer below.
+                        let on_viewer = runtime
+                            .image_viewer
+                            .as_ref()
+                            .is_some_and(|gallery| gallery.keyboard.is_some());
                         runtime.dismiss_image_viewer();
+                        if on_viewer {
+                            runtime.rest_composer_keys();
+                        }
                         // Its controls go with it, so the keyboard returns
                         // to what a key opened it from, or to the pane's own
                         // control: the composer, usually.
@@ -2710,7 +2734,7 @@ impl Cagents {
             // externally.
             Action::ImageExternal(host) => {
                 Some(match self.image_viewer(host).and_then(Gallery::external) {
-                    Some(external) => self.open_image_externally(external),
+                    Some(external) => self.open_image_externally(external, host.card()),
                     None => Task::none(),
                 })
             }

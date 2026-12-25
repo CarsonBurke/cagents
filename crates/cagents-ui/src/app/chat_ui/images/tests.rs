@@ -353,7 +353,10 @@ fn an_image_in_a_worktree_being_deleted_opens_in_no_other_app() {
     app.project_ui.begin_deleting(worktree.clone());
 
     let file = Url::from_file_path(worktree.join("chart.png")).unwrap();
-    assert_eq!(app.open_image_externally(External::Url(file)).units(), 0);
+    assert_eq!(
+        app.open_image_externally(External::Url(file), None).units(),
+        0
+    );
     assert_eq!(
         app.status.take().map(|notice| notice.message).as_deref(),
         Some("That worktree is being deleted.")
@@ -363,7 +366,10 @@ fn an_image_in_a_worktree_being_deleted_opens_in_no_other_app() {
     let beside = Url::from_file_path("/repo/other/chart.png").unwrap();
     let web = Url::parse("https://example.com/chart.png").unwrap();
     for url in [beside, web] {
-        assert_ne!(app.open_image_externally(External::Url(url)).units(), 0);
+        assert_ne!(
+            app.open_image_externally(External::Url(url), None).units(),
+            0
+        );
         assert!(app.status.is_none());
     }
 }
