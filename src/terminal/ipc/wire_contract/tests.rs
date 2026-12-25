@@ -4,6 +4,8 @@ use crate::terminal_ipc::{
     ServerMessage, ServerResponse, decoding_from, encoding_for,
 };
 
+mod operations;
+
 const RECORD: &str = "CAGENTS_RECORD_WIRE_FORMAT";
 
 fn traced() -> Shapes {

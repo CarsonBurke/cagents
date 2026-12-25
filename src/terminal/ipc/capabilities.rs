@@ -119,7 +119,7 @@ pub enum Capability {
 }
 
 impl Capability {
-    const ALL: &[Self] = &[
+    pub(super) const ALL: &[Self] = &[
         Self::WorkspaceSequence,
         Self::WorkspaceSequenceNamed,
         Self::ChatOpenHistory,
