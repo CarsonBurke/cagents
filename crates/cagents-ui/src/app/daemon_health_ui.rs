@@ -695,8 +695,14 @@ fn health_detail_in(
             moment(*since),
             reply_wait(*timeout),
         ),
-        (daemon_health::State::Incompatible { .. }, _) => {
-            "This window and the background service are different versions of Cagents, so they can't connect. Close every Cagents window and open it again, or restart the background service.".into()
+        (daemon_health::State::Incompatible { .. }, device) => {
+            let what = match device {
+                Some(device) => format!("the background service on {device}"),
+                None => "the background service".into(),
+            };
+            format!(
+                "This window and {what} are different versions of Cagents, so they can't connect. Close every Cagents window and open it again, or restart the background service."
+            )
         }
         (daemon_health::State::Stopping { since, blocked }, device) => {
             let what = match device {
@@ -993,6 +999,16 @@ mod tests {
             )
             .unwrap(),
             "nvidia-desktop hasn't answered since 13:15. Reconnecting once it does."
+        );
+        assert!(
+            health_detail_in(
+                &daemon_health::State::Incompatible { since, actual: 1 },
+                Some("nvidia-desktop"),
+                now,
+                &zone,
+            )
+            .unwrap()
+            .starts_with("This window and the background service on nvidia-desktop are different")
         );
     }
 
