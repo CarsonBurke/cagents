@@ -11722,6 +11722,32 @@ mod repository_clone_navigation {
         assert!(!app.card_state(diff).unwrap().existence.is_open());
         assert_eq!(app.workspace.focused(), Some(chat));
         assert!(app.input_focus.reviewed.is_none(), "its card was gone to");
+
+        // One who has carried on in the chat stays where they are.
+        type Goes = fn(&mut Cagents, chat_ui::Target);
+        let went: [(&str, Goes); 2] = [
+            ("scrolled", crate::app::chat_ui::tests::scroll_up),
+            ("pressed Send", |app, target| {
+                let mode = crate::chat::PromptMode::Send;
+                drop(app.update(Message::ChatUi(chat_ui::Action::Submit(target, mode))));
+            }),
+        ];
+        for (name, goes) in went {
+            let task = open(&mut app);
+            settle(&mut app, task).await;
+            let diff = app.workspace.focused().unwrap();
+            assert_ne!(diff, chat);
+            assert_eq!(app.edit_to_close_to(diff), Some(chat));
+            goes(&mut app, target);
+            drop(app.update(Message::CloseCard(diff)));
+            drop(app.update(Message::CommitClose(diff)));
+            assert!(!app.card_state(diff).unwrap().existence.is_open());
+            assert_eq!(app.workspace.focused(), Some(chat));
+            assert!(
+                app.input_focus.reviewed.is_some(),
+                "{name}: the chat wasn't brought back to the edit"
+            );
+        }
     }
 
     /// Lines of a comparison opened from a chat's Changes panel go to whoever

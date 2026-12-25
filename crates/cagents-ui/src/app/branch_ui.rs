@@ -723,11 +723,28 @@ impl Cagents {
     }
 
     /// The chat with the edit card that the comparison `card` shows was opened
-    /// from, or stepped to from.
-    pub(super) fn edit_opener(&self, card: CardId) -> Option<CardId> {
+    /// from, or stepped to from, while it shows the transcript with that edit.
+    fn edit_opener(&self, card: CardId) -> Option<CardId> {
+        self.edit_opener_if(card, chat_ui::Runtime::shows_transcript_of)
+    }
+
+    /// The chat that closing the comparison `card` brings back to the edit
+    /// card it was opened from. Nobody asks for the edit by closing, so a
+    /// reader who has carried on in the chat since stays where they are;
+    /// Escape and Back do ask for it.
+    pub(super) fn edit_to_close_to(&self, card: CardId) -> Option<CardId> {
+        self.edit_opener_if(card, chat_ui::Runtime::is_still_at)
+    }
+
+    fn edit_opener_if(
+        &self,
+        card: CardId,
+        holds: fn(&chat_ui::Runtime, &chat_ui::OpenedEdit) -> bool,
+    ) -> Option<CardId> {
         let chat = self.review_opener(card)?;
-        self.input_focus.reviewed.as_ref()?.edit.as_ref()?;
-        matches!(self.cards.get(&chat), Some(CardRuntime::Chat(_))).then_some(chat)
+        let (_, edit) = self.input_focus.reviewed.as_ref()?.edit.as_ref()?;
+        matches!(self.cards.get(&chat), Some(CardRuntime::Chat(runtime)) if holds(runtime, edit))
+            .then_some(chat)
     }
 
     /// Whether `card` shows the very comparison an edit card opened, which
@@ -780,16 +797,20 @@ impl Cagents {
     }
 
     /// Gives the keyboard back to what the focused comparison was opened from:
-    /// an edit card in a chat, or the row of the file it shows now, which stepping through the
-    /// list may have changed, under **Staged** once it compares what was
-    /// staged. Until the pane has read that a file left its list, the row
-    /// that took its place there. `None` where there is no such row.
+    /// an edit card in a chat, or the row of the file it shows now, which
+    /// stepping through the list may have changed, under **Staged** once it
+    /// compares what was staged. Until the pane has read that a file left its
+    /// list, the row that took its place there. `None` where there is no such
+    /// row, or the chat shows another transcript than the one with the edit.
     pub(super) fn return_to_review_row(&mut self) -> Option<Task<Message>> {
         let card = self.workspace.focused()?;
         if self.edit_opener(card).is_some() {
             return self.return_to_edit_card();
         }
         let opener = self.review_opener(card)?;
+        if self.input_focus.reviewed.as_ref()?.edit.is_some() {
+            return None;
+        }
         // The list may have stepped aside for the comparison; see
         // `reveal_repository_pane`. One the person closed stays closed.
         let aside =

@@ -1258,17 +1258,48 @@ impl Runtime {
 pub(in crate::app) struct OpenedEdit {
     /// The card's control in its chat's pane.
     control: String,
+    /// The conversation the chat held, and the subagent whose transcript it
+    /// showed.
+    session: TerminalId,
+    subagent: Option<String>,
     /// `None` where the transcript hasn't been drawn.
     place: Option<scroll::Reading>,
+    /// The runtime of the chat, and how often its reader had moved there.
+    moves: (Target, u64),
 }
 
 impl Runtime {
+    /// The edit card with `control`, whose comparison is being opened.
+    fn opened_edit(&self, control: String) -> OpenedEdit {
+        OpenedEdit {
+            control,
+            session: self.session.id,
+            subagent: self.selected_subagent.clone(),
+            place: self.reading_place(),
+            moves: (self.target, self.find_navigation.moves_in_chat()),
+        }
+    }
+
+    /// Whether the transcript with `edit` is the one shown.
+    pub(in crate::app) fn shows_transcript_of(&self, edit: &OpenedEdit) -> bool {
+        self.session.id == edit.session && self.selected_subagent == edit.subagent
+    }
+
+    /// Whether the reader has done nothing in the chat since opening `edit`:
+    /// they haven't scrolled, written, answered or sent anything there. The
+    /// comparison may have hidden the chat meanwhile.
+    pub(in crate::app) fn is_still_at(&self, edit: &OpenedEdit) -> bool {
+        self.shows_transcript_of(edit)
+            && edit.moves == (self.target, self.find_navigation.moves_in_chat())
+    }
+
     /// Where the reader is, for [`Cagents::return_to_edit`] to bring them back
     /// to once the agent has gone on.
     fn reading_place(&self) -> Option<scroll::Reading> {
         let context = self.selected_subagent.as_deref();
         let mut place = self.scroll_memory.reading(context)?;
         if context.is_none() {
+            let known = find_navigation::first_place(self);
             let item = place.rows().find_map(|(row, at)| {
                 let id = find_navigation::canonical(row);
                 let (index, _) = self.loaded_place(id)?;
@@ -1276,7 +1307,7 @@ impl Runtime {
                     id: id.to_owned(),
                     index,
                     at,
-                    known: None,
+                    known: known.clone(),
                 })
             });
             place.item = item;
@@ -1288,7 +1319,8 @@ impl Runtime {
 impl Cagents {
     /// Brings the reader of the chat `card` back to where they opened `edit`,
     /// and hands its card the keyboard from the pane's own control, which
-    /// keeps it where the card is no longer drawn.
+    /// keeps it where the card is no longer drawn. A chat that shows another
+    /// transcript stays where it is.
     pub(in crate::app) fn return_to_edit(
         &mut self,
         card: CardId,
@@ -1298,19 +1330,22 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
+        if !runtime.shows_transcript_of(&edit) {
+            return Task::none();
+        }
         let target = runtime.target;
         let mut away = None;
-        if let Some(place) = edit
-            .place
-            .filter(|place| place.subagent() == runtime.selected_subagent.as_deref())
-        {
+        if let Some(place) = edit.place {
             runtime.find_navigation.cancel();
-            away = place
+            let loaded = place
                 .item
                 .as_ref()
-                .filter(|item| runtime.loaded_place(&item.id).is_none())
-                .map(|item| (item.index, item.at));
+                .is_none_or(|item| runtime.loaded_place(&item.id).is_some());
             runtime.scroll_memory.go_back(place);
+            if !loaded {
+                // Earlier messages may have arrived before it since.
+                away = runtime.find_return();
+            }
             // They read on from there while a turn goes on below them.
             if away.is_none()
                 && runtime.selected_subagent.is_none()
@@ -1354,10 +1389,7 @@ impl Cagents {
                 return Task::none();
             };
             runtime.close_footer_menus();
-            let edit = OpenedEdit {
-                control,
-                place: runtime.reading_place(),
-            };
+            let edit = runtime.opened_edit(control);
             let resolved = runtime
                 .changes
                 .list
@@ -2974,10 +3006,7 @@ mod tests {
             runtime
                 .scroll_memory
                 .save_window(None, &["step-30", "step-31"]);
-            let edit = OpenedEdit {
-                control: "edit-card.t1.step-30.0".into(),
-                place: runtime.reading_place(),
-            };
+            let edit = runtime.opened_edit("edit-card.t1.step-30.0".into());
             // The agent goes on, and the reader who follows it goes along.
             publish(&mut app, target, &handle, window(moved));
             chat_runtime(&app, card)
@@ -2993,6 +3022,87 @@ mod tests {
                 "only a place no longer loaded is asked for"
             );
         }
+    }
+
+    /// Earlier messages that arrive move the edit along, and it is looked for
+    /// where it is now.
+    #[test]
+    fn going_back_to_an_edit_card_counts_what_arrived_before_it() {
+        use super::super::tests::{
+            chat_runtime, chat_runtime_mut, history_app_for, presentation_text, publish,
+        };
+        let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+        let window = |before: u64, steps: std::ops::Range<u64>| {
+            move |snapshot: &mut Snapshot| {
+                snapshot.has_earlier = true;
+                snapshot.has_later = before > 200;
+                snapshot.history.before = before;
+                snapshot.items = steps
+                    .map(|index| presentation_text(&format!("step-{index}"), "Edited"))
+                    .collect();
+            }
+        };
+        publish(&mut app, target, &handle, window(200, 0..128));
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime
+            .scroll_memory
+            .save_window(None, &["step-30", "step-31"]);
+        let edit = runtime.opened_edit("edit-card.t1.step-30.0".into());
+        // Fifty arrive before it, and the window goes to them.
+        publish(&mut app, target, &handle, window(250, 0..20));
+
+        drop(app.return_to_edit(card, edit));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.scroll_memory.returning(), Some((280, 0.0)));
+        assert!(runtime.commands.repeats(&Command::Seek { index: 280 }));
+    }
+
+    /// Hiding the chat isn't leaving the edit, unlike anything done in the
+    /// chat; and only its own transcript can be brought back to it.
+    #[test]
+    fn a_reader_who_carries_on_in_the_chat_has_left_the_edit() {
+        use super::super::tests::{chat_runtime, chat_runtime_mut, history_app_for, scroll_up};
+        type Goes = fn(&mut Cagents, Target);
+        let went: [(&str, Goes); 5] = [
+            ("scrolled", scroll_up),
+            ("turned the wheel", |app, target| {
+                let runtime = app.chat_runtime(target).unwrap();
+                runtime.find_navigation.guard().cancel();
+            }),
+            ("went to the end", |app, target| {
+                drop(app.handle_chat_ui(Action::Latest(target)));
+            }),
+            ("answered", |app, target| {
+                let [request, field, value] = ["request", "field", "value"].map(String::from);
+                drop(app.handle_chat_ui(Action::Field(target, request, field, value)));
+            }),
+            ("sent", |app, target| {
+                drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+            }),
+        ];
+        for (name, goes) in went {
+            let (mut app, card, target, _handle) = history_app_for(Provider::Codex);
+            let runtime = chat_runtime_mut(&mut app, card);
+            let edit = runtime.opened_edit("edit-card.t1.e1.0".into());
+            assert!(runtime.is_visible());
+            runtime.set_visible(false).unwrap();
+            runtime.set_visible(true).unwrap();
+            assert!(runtime.is_still_at(&edit), "hidden, not {name}");
+            goes(&mut app, target);
+            let runtime = chat_runtime(&app, card);
+            assert!(!runtime.is_still_at(&edit), "{name}");
+            assert!(runtime.shows_transcript_of(&edit), "{name}");
+        }
+
+        let (mut app, card, ..) = history_app_for(Provider::Codex);
+        let runtime = chat_runtime_mut(&mut app, card);
+        let edit = runtime.opened_edit("edit-card.t1.e1.0".into());
+        runtime.select_subagent(Some("scout".into()));
+        assert!(!runtime.shows_transcript_of(&edit));
+        runtime.select_subagent(None);
+        assert!(runtime.shows_transcript_of(&edit));
+        runtime.session.id = TerminalId::new();
+        assert!(!runtime.shows_transcript_of(&edit), "another conversation");
     }
 
     #[test]

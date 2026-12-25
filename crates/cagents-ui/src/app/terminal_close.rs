@@ -1655,7 +1655,7 @@ impl Cagents {
         // Read before the close prunes the chat from its channels.
         let home = replacing.then(|| self.slots_home(id)).flatten();
         // Read while the pane still shows what was opened there.
-        let edit_opener = self.edit_opener(id);
+        let edit_opener = self.edit_to_close_to(id);
         let update = match self.workspace.commit_close(id) {
             Ok(update) => {
                 self.terminal_close_state.hidden.remove(&id);
@@ -1790,7 +1790,8 @@ impl Cagents {
         };
         let focus = handed_to.map_or_else(Task::none, |target| {
             let focus = self.focus_pane_keyboard_after_close(target);
-            // A comparison opened from an edit card closes back to the card.
+            // A comparison opened from an edit card closes back to the card,
+            // unless its reader has carried on in the chat.
             match edit_opener {
                 Some(chat) if self.workspace.focused() == Some(chat) => {
                     focus.chain(self.show_opened_edit(chat))
