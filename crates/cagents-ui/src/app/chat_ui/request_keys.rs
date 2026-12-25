@@ -113,7 +113,7 @@ impl Runtime {
     /// may take, after a message was sent or the queue was. Escape and a
     /// message typed meanwhile are taken as ever, and it holds however the
     /// message was sent.
-    pub(super) fn rest_queue_key(&self) {
+    pub(in crate::app) fn rest_queue_key(&self) {
         self.queue_key_rests
             .set(Some(Instant::now() + SECOND_PRESS));
     }
@@ -1159,6 +1159,19 @@ mod tests {
         chat.runtime_mut().finish_history_walk_after_send(&[]);
         assert!(chat.runtime().composer.is_empty());
         assert_eq!(enter_asks(&chat), ["Submit"]);
+        chat.runtime().queue_key_rests.set(Some(Instant::now()));
+        chat.does(Action::RequestsSettled(chat.target));
+        assert_eq!(enter_asks(&chat), ["SendQueueByKey"]);
+    }
+
+    /// The Enter that chose this chat in the palette, pressed twice.
+    #[test]
+    fn a_key_that_brings_the_keyboard_to_the_chat_leaves_its_queue_alone() {
+        let mut chat = queued();
+        assert_eq!(enter_asks(&chat), ["SendQueueByKey"]);
+        drop(chat.app.focus_pane_keyboard(chat.card));
+        assert!(!enter_asks(&chat).contains(&"SendQueueByKey"));
+        assert!(!chat.runtime().composer_keys_rest(), "a draft still goes");
         chat.runtime().queue_key_rests.set(Some(Instant::now()));
         chat.does(Action::RequestsSettled(chat.target));
         assert_eq!(enter_asks(&chat), ["SendQueueByKey"]);

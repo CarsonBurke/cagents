@@ -642,6 +642,7 @@ impl Cagents {
             return Task::batch([self.focus_pane_keyboard_on_activation(), paused]);
         }
         self.input_focus.landing = None;
+        self.rest_queue_key_of(card);
         let claim = self.claim_automation_pane(card);
         self.type_in_page(card);
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
@@ -965,6 +966,17 @@ impl Cagents {
     pub(super) fn rest_composer_of(&self, card: CardId) {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) {
             runtime.rest_composer_keys();
+        }
+    }
+
+    /// Has the send key leave the queue of `card` alone for as long as a second
+    /// press may take of a key that brought the keyboard to its pane, such as
+    /// the Enter that chose it in the palette.
+    fn rest_queue_key_of(&self, card: CardId) {
+        if !crate::interaction::pointer_pressed_last()
+            && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
+        {
+            runtime.rest_queue_key();
         }
     }
 
