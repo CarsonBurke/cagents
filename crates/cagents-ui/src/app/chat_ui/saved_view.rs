@@ -631,6 +631,7 @@ impl Cagents {
             self.settings.syntax_theme(),
         );
         runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
+        runtime.update_wait = self.chat_ui.update_recovery.wait;
         self.restore_saved_draft(target.card, &mut runtime);
         self.resolve_notice(NoticeKey::ChatAttach(target.card));
         self.cards
@@ -717,14 +718,19 @@ impl Cagents {
             }
             Some(Err(failure)) => {
                 tracing::debug!(card = %view.card, error = %failure.message, "could not read an unconnected chat's saved chat");
-                runtime.saved_view = Some(SavedView::Unavailable);
                 // After a reboot the service itself is still coming up, for
                 // this chat's agent among others, and can read it then.
-                if matches!(
+                let comes_up = matches!(
                     failure.recovery,
                     chat::Recovery::Unreached | chat::Recovery::DaemonStopped
-                ) && self.chat_opens_to_page(view.card)
-                {
+                );
+                if comes_up && !runtime.is_visible() {
+                    // `open_saved_views` asks again once it is shown.
+                    runtime.saved_view = None;
+                    return Task::none();
+                }
+                runtime.saved_view = Some(SavedView::Unavailable);
+                if comes_up && self.chat_opens_to_page(view.card) {
                     return self.open_saved_view(view.card, QUIET);
                 }
                 Task::none()
@@ -1767,6 +1773,11 @@ mod tests {
         let line = "Claude Code isn't connected. Send a message to continue.";
         assert_eq!(said.matches(line).count(), 1, "{said}");
         assert!(!said.contains("didn't connect"), "{said}");
+        // Sending isn't the only way on.
+        assert!(matches!(
+            chat_runtime(&app, card).stopped(false, false).primary,
+            Some(("Reconnect", stopped::Press::Reconnect, true))
+        ));
         assert_eq!(
             chat_runtime(&app, card).composer.text().trim_end(),
             "Kept words"
@@ -1799,14 +1810,103 @@ mod tests {
         }
     }
 
+    fn unreached() -> chat::StartFailure {
+        chat::StartFailure {
+            message: "fixture: nothing listens yet".into(),
+            recovery: chat::Recovery::Unreached,
+        }
+    }
+
+    /// The service, or the device it runs on, answering again brings back the
+    /// chats that lost their connection. This one never had any: its own start
+    /// goes on, and so do reading and writing on its page.
+    #[test]
+    fn a_reopened_page_stays_open_when_the_service_comes_up() {
+        use crate::daemon_health::State as Health;
+        use std::time::{Instant, SystemTime};
+        let returns: [fn(&mut Cagents, CardId); 3] = [
+            |app, card| {
+                drop(app.update(Message::DaemonHealth(Health::Unreachable {
+                    since: SystemTime::now(),
+                })));
+                assert!(!app.chat_out_of_reach(card), "it is still starting");
+                drop(app.update(Message::DaemonHealth(Health::Responsive)));
+            },
+            |app, _| drop(app.chat_computer_woke(Instant::now())),
+            |app, card| {
+                let device = crate::device::registry().canonical(app.card_device(card));
+                drop(app.chat_device_reachable_again(device, Instant::now()));
+            },
+        ];
+        for returned in returns {
+            let (mut app, card, attempt) = reopened(Provider::Claude);
+            returned(&mut app, card);
+            assert!(!app.chat_ui.reattach.tracks(card));
+            assert!(app.chat_opens_to_page(card));
+            assert!(!app.chat_composer_read_only(card));
+
+            write(&mut app, card, " and more");
+            waited(&mut app, attempt);
+            opening(&app, card);
+            let target = chat_runtime(&app, card).target;
+            drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+            let waiting = queued(&app, card);
+            assert_eq!(waiting.len(), 1, "{waiting:?}");
+            assert!(waiting[0].contains("and more"), "{waiting:?}");
+            assert_eq!(chat_runtime_attempt(&app, card), attempt, "no second start");
+        }
+    }
+
+    /// A service still reopening chats after an update refuses the start. The
+    /// window goes back to the chat once that is done, as it did at first, and
+    /// not as if someone had pressed Reconnect.
+    #[test]
+    fn a_reopened_page_the_update_held_up_is_restored_after_it() {
+        use crate::terminal::ipc::StartupState;
+        let (mut app, card, attempt) = reopened(Provider::Claude);
+        answer_start(
+            &mut app,
+            attempt,
+            Err(chat::StartFailure {
+                message: format!("{}: fixture", chat::STARTUP_RECOVERY_REFUSAL),
+                recovery: chat::Recovery::UpdateRecovery,
+            }),
+        );
+        assert!(app.chat_retry_blocked(card));
+        drop(app.update_recovery_answered(Ok(StartupState::Ready)));
+        drop(app.update(Message::ChatUi(Action::UpdateRecoveryReady)));
+
+        let again = app.chat_ui.attempt(card).expect("it is opened again");
+        assert_ne!(again.target, attempt);
+        assert_eq!(again.intent, chat::Intent::Restore);
+        assert!(app.chat_opens_to_page(card));
+        assert!(!app.chat_ui.blocked_starts.contains_key(&card));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.connect, Connect::Restoring);
+        assert_eq!(runtime.composer.text().trim_end(), "Kept words");
+    }
+
+    /// Nobody waits for a page off screen, so nothing asks for it there. Shown
+    /// again, it is asked for again.
+    #[test]
+    fn a_page_hidden_while_the_service_starts_is_asked_for_when_shown() {
+        let (mut app, card, attempt) = reopened(Provider::Claude);
+        waited(&mut app, attempt);
+        let view = opening(&app, card);
+        chat_runtime_mut(&mut app, card).show(false);
+        let refused = Ready(Arc::new(Mutex::new(Some(Err(unreached())))));
+        drop(app.saved_view_opened(view, &refused));
+        assert!(chat_runtime(&app, card).saved_view.is_none());
+
+        chat_runtime_mut(&mut app, card).show(true);
+        drop(app.open_saved_views());
+        assert_ne!(opening(&app, card), view);
+    }
+
     /// After a reboot the service that reads the page is still starting too.
     /// It is asked again for as long as the chat's own start goes on.
     #[test]
     fn a_page_is_asked_for_again_while_the_service_starts() {
-        let unreached = || chat::StartFailure {
-            message: "fixture: nothing listens yet".into(),
-            recovery: chat::Recovery::Unreached,
-        };
         let (mut app, card, attempt) = reopened(Provider::Claude);
         waited(&mut app, attempt);
         let view = opening(&app, card);
