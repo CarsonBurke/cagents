@@ -2899,6 +2899,12 @@ fn holder_exits_with_cleanup_proved_only_after_recording_release() {
         let receipts = registry::directory(Kind::Native).unwrap();
         std::fs::remove_dir_all(&receipts).unwrap();
         std::fs::write(&receipts, b"").unwrap();
+        holder
+            .control
+            .as_ref()
+            .unwrap()
+            .shutdown(std::net::Shutdown::Both)
+            .unwrap();
         holder.release_on_drop = false;
         drop(holder);
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -2915,10 +2921,16 @@ fn holder_exits_with_cleanup_proved_only_after_recording_release() {
         }
         assert!(record.root.reaped());
         std::thread::sleep(Duration::from_millis(100));
+        std::fs::remove_file(&receipts).unwrap();
+        assert_eq!(
+            context.reconcile_cleanup().unwrap(),
+            LaunchOutcome::Uncertain,
+            "failed receipt publication must not exit with CLEANUP_PROVED"
+        );
         assert_eq!(
             context.outcome(),
             LaunchOutcome::Uncertain,
-            "failed receipt publication must not exit with CLEANUP_PROVED"
+            "failed receipt publication must keep execution outcome Uncertain"
         );
         return;
     }
@@ -2945,6 +2957,7 @@ fn holder_exits_with_cleanup_proved_only_after_recording_release() {
 
     let mut holder = spawn(spec, source).unwrap();
     let record = holder.identity.record.clone();
+    let detached = holder.identity.clone();
     let db_path = directory.join("close-receipts.sqlite");
     let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
     let locker = std::thread::spawn(move || {
@@ -2957,6 +2970,12 @@ fn holder_exits_with_cleanup_proved_only_after_recording_release() {
         tx.commit().unwrap();
     });
     locked_rx.recv_timeout(TIMEOUT).unwrap();
+    holder
+        .control
+        .as_ref()
+        .unwrap()
+        .shutdown(std::net::Shutdown::Both)
+        .unwrap();
     holder.release_on_drop = false;
     drop(holder);
     locker.join().unwrap();
@@ -2976,9 +2995,14 @@ fn holder_exits_with_cleanup_proved_only_after_recording_release() {
             .is_none(),
         "discovery record must be retired after busy-lock retry succeeds"
     );
+    assert!(
+        detached.consume_receipt().unwrap(),
+        "busy-lock retry must publish a consumable close receipt"
+    );
     crate::test_timing::eventually("proved cleanup after busy-lock retry", || {
-        context.outcome() == LaunchOutcome::TeardownProved
+        context.reconcile_cleanup().unwrap() == LaunchOutcome::TeardownProved
     });
+    assert_eq!(context.outcome(), LaunchOutcome::TeardownProved);
 }
 
 #[cfg(target_os = "linux")]

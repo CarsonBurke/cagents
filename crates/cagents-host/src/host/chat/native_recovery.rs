@@ -1556,6 +1556,16 @@ pub(super) fn release_exited_codex_owner_for_start(
     if source.launch.provider != Provider::Codex {
         return Ok(());
     }
+    let directory = registry::directory(Kind::Native).map_err(SetupError::Unavailable)?;
+    let socket = registry::socket(&directory, source.id);
+    let Some(record) =
+        registry::recovery_candidate(&socket, Kind::Native).map_err(SetupError::Unavailable)?
+    else {
+        return Ok(());
+    };
+    if Handle::is_remote_record(&record) {
+        return Ok(());
+    }
     let (proof, mut guard) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down()
@@ -1577,14 +1587,11 @@ pub(super) fn release_exited_codex_owner_for_start(
             },
         )
     };
-    let directory = registry::directory(Kind::Native).map_err(SetupError::Unavailable)?;
-    let socket = registry::socket(&directory, source.id);
-    let Some(record) =
-        registry::recovery_candidate(&socket, Kind::Native).map_err(SetupError::Unavailable)?
-    else {
-        return Ok(());
-    };
-    if Handle::is_remote_record(&record) {
+    if registry::recovery_candidate(&socket, Kind::Native)
+        .map_err(SetupError::Unavailable)?
+        .as_ref()
+        != Some(&record)
+    {
         return Ok(());
     }
     let Ok((recovery, exited)) =
@@ -2456,7 +2463,12 @@ mod tests {
                 environment: Default::default(),
                 unset_environment: Default::default(),
             };
-            let mut holder = chat::native_holder::spawn(spec, source.clone()).unwrap();
+            let mut holder = chat::native_holder::spawn(
+                spec,
+                source.clone(),
+                chat::native_holder::ProjectLimits::Nothing,
+            )
+            .unwrap();
             context.installed();
             let record = registry::evidence(
                 &registry::socket(&registry::directory(Kind::Native).unwrap(), id),

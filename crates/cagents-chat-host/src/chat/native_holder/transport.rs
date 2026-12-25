@@ -1395,6 +1395,9 @@ struct Residence {
     release_started: bool,
     /// Whether a release has stopped the provider, recorded or not.
     provider_stopped: bool,
+    /// Whether `finish_release` has already run its bounded final retry loop,
+    /// so `Drop` does not repeat a failed final release after `serve_if_requested`.
+    final_release_attempted: bool,
     _working_directory: Option<std::fs::File>,
     provider_pidfd: crate::pinned_process::PinnedProcess,
     owner_application: String,
@@ -1522,6 +1525,7 @@ impl Residence {
             released: None,
             release_started: false,
             provider_stopped: false,
+            final_release_attempted: false,
             #[cfg(target_os = "macos")]
             update_server: None,
             #[cfg(target_os = "macos")]
@@ -1624,9 +1628,10 @@ impl Residence {
     }
 
     fn finish_release(&mut self) -> bool {
-        if self.released.is_some() {
-            return true;
+        if self.released.is_some() || self.final_release_attempted {
+            return self.released.is_some();
         }
+        self.final_release_attempted = true;
         // No completion receipt or discovery retirement until every owned
         // descendant is reaped. A stuck child leaves this small owner alive.
         #[cfg(target_os = "linux")]
@@ -1658,9 +1663,7 @@ impl Residence {
         let deadline = Instant::now() + FINAL_RELEASE_TIMEOUT;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let busy_timeout = remaining
-                .min(FINAL_RELEASE_BUSY_SLICE)
-                .max(Duration::from_millis(1));
+            let busy_timeout = remaining.clamp(Duration::from_millis(1), FINAL_RELEASE_BUSY_SLICE);
             match self.release_with_busy_timeout(Some(busy_timeout)) {
                 Ok(_) => return true,
                 Err(error) => {

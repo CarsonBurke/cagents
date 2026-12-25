@@ -516,7 +516,9 @@ fn consume(
     // If the authenticated holder died after publishing and before retiring
     // discovery (including a cross-role holder verified by `matches`), safely
     // retire its stopped discovery while this caller holds the daemon lease.
-    if registry::retirement_pending(&receipt.record).map_err(|error| error.to_string())? {
+    if registry::retirement_pending_in(&directory, &receipt.record)
+        .map_err(|error| error.to_string())?
+    {
         let retired = retire_dead
             .filter(|proof| require_lease(proof).is_ok())
             .map(|_| {
