@@ -922,6 +922,7 @@ mod tests {
 
     #[test]
     fn a_window_and_its_dialog_both_present_unchanged_layers_again() {
+        let _gpu = crate::gpu_test();
         let Some([mut window, mut dialog]) =
             window_and_dialog(wgpu::Limits::default())
         else {
@@ -960,6 +961,7 @@ mod tests {
 
     #[test]
     fn a_frame_whose_text_did_not_fit_is_prepared_again() {
+        let _gpu = crate::gpu_test();
         // The atlas grows no further than a texture may.
         let Some([mut window, mut dialog]) = window_and_dialog(wgpu::Limits {
             max_texture_dimension_2d: 2048,
