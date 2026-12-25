@@ -407,6 +407,15 @@ fn only_the_daemons_busy_refusal_is_typed_busy() {
     );
 }
 
+/// A daemon that commits to stopping after a start's connection was made
+/// refuses the start itself. That stays as retryable as the refused
+/// connection it used to be.
+#[test]
+fn a_start_refused_by_a_stopping_daemon_can_be_retried() {
+    let failure = start_failure(ipc::ProtocolError::daemon_shutdown_committed());
+    assert_eq!(failure.recovery, super::super::Recovery::Retry);
+}
+
 /// A request the daemon's startup recovery does not admit is refused with
 /// the daemon's own sentence, as `host::client` words it, and only that
 /// unavailable, non-retryable refusal reads as waiting on update recovery.

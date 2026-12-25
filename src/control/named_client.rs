@@ -763,7 +763,13 @@ impl ControlClient {
         request: R,
         sign: Signer,
     ) -> Result<Option<R::Reply>, ControlError> {
-        self.request_named_at(request, sign, None)
+        // One this daemon doesn't know is never sent, and leaves the first
+        // request's allowance to what is asked in its place.
+        let opening = self.supports(R::CAPABILITY).then(|| self.take_opening());
+        let Some(until) = opening.flatten() else {
+            return self.request_named_at(request, sign, None);
+        };
+        self.request_named_within(request, sign, until)
     }
 
     pub(crate) fn request_named_until<R: Operation>(
@@ -771,9 +777,18 @@ impl ControlClient {
         request: R,
         deadline: Instant,
     ) -> Result<Option<R::Reply>, ControlError> {
+        self.request_named_within(request, sign_here, deadline)
+    }
+
+    fn request_named_within<R: Operation>(
+        &mut self,
+        request: R,
+        sign: Signer,
+        deadline: Instant,
+    ) -> Result<Option<R::Reply>, ControlError> {
         let result = self.request_named_at(
             request,
-            sign_here,
+            sign,
             Some(RequestBudget {
                 max_write_time: None,
                 reply: deadline,
@@ -812,6 +827,7 @@ impl ControlClient {
         if !self.supports(capability) {
             return Ok(None);
         }
+        self.opening = None;
         let deadline = budget.as_ref().map(|budget| budget.reply);
         self.renew_device_peer(sign, deadline)?;
         let request_id = self.take_request_id();

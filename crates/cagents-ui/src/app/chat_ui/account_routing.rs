@@ -1688,8 +1688,16 @@ impl Cagents {
                 if !cancel.attach(clone) {
                     return CapacityRouteOutcome::Fallback;
                 }
-                let result = crate::control::ControlClient::from_stream(stream)
-                    .and_then(|mut client| client.chat_account_route(request));
+                // The daemon turns a route away rather than let it wait behind
+                // a stop or update, having chosen nothing. One that soon has
+                // room still chooses the account.
+                let busy_until = std::time::Instant::now() + crate::control::io_timeout();
+                let result =
+                    crate::control::ControlClient::from_stream(stream).and_then(|mut client| {
+                        crate::control::while_busy(busy_until, || {
+                            client.chat_account_route(request.clone())
+                        })
+                    });
                 match result {
                     Ok(Some(reply)) => CapacityRouteOutcome::Routed(reply),
                     Ok(None) => CapacityRouteOutcome::Fallback,
