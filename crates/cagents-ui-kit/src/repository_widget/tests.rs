@@ -5881,6 +5881,11 @@ fn review_line_anchor_clears_after_cancel_post_and_refusal() {
     let _ = review.apply_action(card, cancel, &mut runtime);
     let file_comment = review.review_action(discussion_ui::Action::BeginFile("file.rs".into()));
     let _ = review.apply_action(card, file_comment, &mut runtime);
+    // Unwritten, it would make way.
+    let typed = review.review_action(discussion_ui::Action::Composer(
+        iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Insert('x')),
+    ));
+    let _ = review.apply_action(card, typed, &mut runtime);
     assert!(review.line_composer_anchor().is_none());
 
     let refused = dispatch_line(&mut runtime, &mut review, 10, 10, false);
