@@ -1180,6 +1180,20 @@ pub(crate) fn has_staged_owner_marker(version_root: &Path) -> bool {
     !matches!(read_staged_owner(version_root), Ok(None))
 }
 
+/// Whether the version in `version_root` was staged while windows of another
+/// one were open that it can't share a daemon with. Those start their own
+/// until they close. A marker that can't be read counts as one that says so.
+pub(crate) fn waits_for_older_windows(version_root: &Path) -> bool {
+    !matches!(
+        read_staged_owner(version_root),
+        Ok(None
+            | Some(StagedOwner {
+                daemon_compatible: true,
+                ..
+            }))
+    )
+}
+
 fn read_staged_owner(version_root: &Path) -> io::Result<Option<StagedOwner>> {
     use std::os::unix::fs::OpenOptionsExt;
     let marker = version_root.join(STAGED_OWNER);

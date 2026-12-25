@@ -4387,7 +4387,7 @@ fn requests_lines_includes_choice_descriptions_and_separates_field_label_and_des
              \n    300s  Allow cold caches.\
              \n  --field store=… (one of pg, sqlite)\
              \n    pg  PostgreSQL: Production default.\
-             \n    sqlite  SQLite\
+             \n    sqlite\
              \n  --field denial_note=…  Note to Claude: Sent only if you deny: why, or what to do instead.\
              \n  --field 'Use mode=fast?=…'  Mode\
              \n  --field 'Use mode=safe?=…'  Mode\n"
