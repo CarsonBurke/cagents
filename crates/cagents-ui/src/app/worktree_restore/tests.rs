@@ -24,6 +24,16 @@ fn deleted(label: &str) -> Deleted {
     }
 }
 
+/// One whose snapshot holds only commits it had moved away from.
+fn nothing_unsaved(label: &str) -> Deleted {
+    let worktree_deletion::Answer::Reviewed(clean) = worktree_deletion::Answer::clean() else {
+        unreachable!()
+    };
+    let mut deleted = deleted(label);
+    deleted.saved = Saved::from_review(&clean, deleted.saved.refname.take()).unwrap();
+    deleted
+}
+
 fn refused() -> Unrestored {
     Unrestored::Refused("something is there".into())
 }
@@ -49,8 +59,17 @@ fn offered(app: &Cagents) -> Vec<String> {
 }
 
 fn offer(app: &mut Cagents, deleted: Vec<Deleted>) -> Option<uuid::Uuid> {
-    let notice =
-        worktree_deletion::report(&saved(&deleted), &worktree_deletion::BranchOutcome::Kept);
+    let gone: Vec<_> = deleted
+        .iter()
+        .map(|deleted| worktree_deletion::Gone {
+            project: deleted.project,
+            label: deleted.label.clone(),
+            branch: worktree_deletion::BranchOutcome::Kept,
+            snapshot: deleted.saved.refname.clone(),
+        })
+        .collect();
+    let (latest, earlier) = gone.split_last().unwrap();
+    let notice = worktree_deletion::report(earlier, latest, &saved(&deleted));
     let notice = app.offer_worktree_restore(notice, deleted);
     let key = notice.key.clone();
     app.report_notice(notice);
@@ -203,4 +222,103 @@ fn the_report_says_what_came_back_and_what_did_not() {
 
     let moved = report(&[(deleted("a"), Ok(restored(Some("a has moved on"))))]);
     assert_eq!(moved.details.as_deref(), Some("a: a has moved on."));
+
+    let back = report(&[(nothing_unsaved("a"), Ok(restored(None)))]);
+    assert_eq!(back.message.to_string(), "Restored a.");
+}
+
+/// Ignored files are in no snapshot, so the result names those that didn't
+/// come back, and stays until it is read.
+#[test]
+fn a_restored_worktree_says_which_ignored_files_are_still_gone() {
+    let without = |label: &str, ignored: &str| {
+        let mut deleted = deleted(label);
+        deleted.saved.ignored = Some(ignored.into());
+        deleted
+    };
+    let one = report(&[(without("a", ".env and node_modules/"), Ok(restored(None)))]);
+    assert_eq!(
+        one.message,
+        "Restored a with the unsaved work, but not its ignored files: .env and node_modules/."
+    );
+    assert_eq!(one.details, None);
+    assert!(one.kept);
+
+    let two = report(&[
+        (without("a", ".env"), Ok(restored(None))),
+        (deleted("b"), Ok(restored(None))),
+    ]);
+    assert_eq!(
+        two.message,
+        "Restored 2 worktrees with the unsaved work, but not their ignored files."
+    );
+    assert_eq!(
+        two.details.as_deref(),
+        Some("a: its ignored files didn't come back: .env.")
+    );
+
+    // Nothing was left out, so nothing is said of it.
+    let whole = report(&[(deleted("a"), Ok(restored(None)))]);
+    assert_eq!(whole.message, "Restored a with the unsaved work.");
+    assert!(!whole.kept);
+}
+
+/// The ignored files are named even if there was no unsaved work to bring back.
+#[test]
+fn a_restore_without_unsaved_work_still_names_the_ignored_files() {
+    let without = |mut deleted: Deleted| {
+        deleted.saved.ignored = Some(".env".into());
+        (deleted, Ok(restored(None)))
+    };
+    let one = report(&[without(nothing_unsaved("a"))]);
+    assert_eq!(one.message, "Restored a, but not its ignored files: .env.");
+    assert!(one.kept);
+
+    let neither = report(&[
+        without(nothing_unsaved("a")),
+        (nothing_unsaved("b"), Ok(restored(None))),
+    ]);
+    assert_eq!(
+        neither.message,
+        "Restored 2 worktrees, but not their ignored files."
+    );
+    let mixed = report(&[
+        without(nothing_unsaved("a")),
+        (deleted("b"), Ok(restored(None))),
+    ]);
+    assert_eq!(
+        mixed.message,
+        "Restored 2 worktrees with the unsaved work, but not their ignored files."
+    );
+    assert_eq!(
+        mixed.details.as_deref(),
+        Some("a: its ignored files didn't come back: .env.")
+    );
+}
+
+/// A worktree made again and deleted again has the same name, so restoring one
+/// leaves the other among those the next report names.
+#[test]
+fn restoring_one_of_two_namesakes_leaves_the_other_deleted() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let first = deleted("feature");
+    let mut second = first.clone();
+    second.saved.refname = Some("refs/cagents/snapshots/feature-2".into());
+    app.project_ui.deleted = [&first, &second]
+        .map(|deleted| worktree_deletion::Gone {
+            project: deleted.project,
+            label: deleted.label.clone(),
+            branch: worktree_deletion::BranchOutcome::Kept,
+            snapshot: deleted.saved.refname.clone(),
+        })
+        .into();
+    let id = offer(&mut app, vec![second]).unwrap();
+    drop(app.update(Message::WorktreeRestore(Action::Restore(id))));
+    let left: Vec<_> = app
+        .project_ui
+        .deleted
+        .iter()
+        .map(|gone| gone.snapshot.clone())
+        .collect();
+    assert_eq!(left, [first.saved.refname]);
 }

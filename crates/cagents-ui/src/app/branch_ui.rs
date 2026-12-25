@@ -12,9 +12,9 @@ use std::sync::Arc;
 /// The fixed shortcut that stages or unstages, which a diff's header action
 /// answers to.
 const STAGE_SHORTCUT: &str = "Stage / unstage the open file";
-/// How soon after the last file a press is still part of the click that
-/// staged it.
-const DOUBLE_PRESS: Duration = Duration::from_millis(400);
+/// How soon after a press another is still part of the same double click, and
+/// not meant for what the first one brought up.
+pub(super) const DOUBLE_PRESS: Duration = Duration::from_millis(400);
 
 /// A "Save and stage" waiting on its save: what to stage when the save
 /// lands, and where to go next.

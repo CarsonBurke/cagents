@@ -27,6 +27,8 @@ pub mod loopback;
 #[doc(hidden)]
 pub use identity::load_or_create as load_or_create_id;
 pub(crate) use identity::local_handshake;
+#[cfg(feature = "ui")]
+pub(crate) use identity::read_saved as read_saved_id;
 pub use identity::{DeviceId, IdentityError, offer_local_identity, resolve_local_device_id};
 pub use key::{DeviceKey, DeviceUnavailable};
 mod multiplex;

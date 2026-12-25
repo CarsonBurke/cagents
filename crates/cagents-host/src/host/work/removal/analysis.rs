@@ -4,13 +4,13 @@ use crate::digest::{DigestWriter, hex};
 use crate::{
     git_requirement::{MINIMUM_GIT, at_least},
     process::{
-        CancellationToken, CommandSpec, DEFAULT_STDERR_LIMIT, ProcessExecutor, ProcessFailure,
-        ProcessFailureKind, ProcessOutput, SystemProcessExecutor,
+        CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
     },
-    repository::{MAX_FILE_INVENTORY_OUTPUT_BYTES, git_read},
+    repository::{KEEPING_REFS, git_read},
     worktree_content::{
-        Blocker, IgnoredEntry, Inspection, OPERATIONS, Request, SNAPSHOT_REFS, Snapshot, Verdict,
+        Blocker, IgnoredEntry, Inspection, Request, Snapshot, Verdict, unfinished_operation,
     },
+    worktree_snapshot::{self, Contents, IDENTITY},
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
@@ -23,34 +23,7 @@ use std::time::{Duration, SystemTime};
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, thiserror::Error)]
-pub(super) enum ContentError {
-    #[error("{0} is not a canonical absolute path")]
-    Path(PathBuf),
-    #[error("{0} is not the top level of a worktree")]
-    NotTopLevel(PathBuf),
-    #[error("{0}")]
-    Git(String),
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-    #[error("removal is refused: {0}")]
-    Blocked(Blocker),
-    #[error("the worktree changed since it was inspected")]
-    Changed,
-    #[error("the inspection was cancelled")]
-    Cancelled,
-    #[error("the worktree holds too much to check what removing it would lose")]
-    TooMuchToRead,
-}
-
-impl From<ProcessFailure> for ContentError {
-    fn from(failure: ProcessFailure) -> Self {
-        match failure.kind {
-            ProcessFailureKind::OutputLimit => Self::TooMuchToRead,
-            _ => Self::Git(failure.to_string()),
-        }
-    }
-}
+pub(super) use crate::worktree_snapshot::{ContentError, abandoned, been_at, forget};
 
 /// `merge-tree --merge-base` and `check-attr --source` arrived in 2.40.
 /// Before it no merge proves that content landed, so only ancestry, a clean
@@ -69,16 +42,9 @@ const WALK_LIMIT: u64 = 5_000_000;
 /// Tests ask in small batches, so their few files take more than one.
 const ATTRIBUTE_PATHS: usize = if cfg!(test) { 2 } else { 20_000 };
 const LISTED: usize = 100;
-const TIMEOUT: Duration = Duration::from_secs(120);
 const SCRATCH_PREFIX: &str = "cagents-content-";
 /// A crashed inspection's scratch directory is removed by a later one.
 const SCRATCH_RETENTION: Duration = Duration::from_secs(60 * 60);
-const IDENTITY: [(&str, &str); 4] = [
-    ("GIT_AUTHOR_NAME", "cagents"),
-    ("GIT_AUTHOR_EMAIL", "cagents@localhost"),
-    ("GIT_COMMITTER_NAME", "cagents"),
-    ("GIT_COMMITTER_EMAIL", "cagents@localhost"),
-];
 
 /// Judges what removing the worktree at `request.path` would lose. Writes no
 /// object, ref or index of the repository. A clean filter such as Git LFS
@@ -101,22 +67,34 @@ pub(super) fn inspect_again(
     Ok(analyze(request, Objects::Quarantine, taken, cancellation)?.inspection)
 }
 
-/// Stores the worktree's uncommitted content as a [`Snapshot`], provided it
-/// still matches the inspection that issued `token`.
+/// [`inspect`] for a worktree that a snapshot is taken of whatever it finds,
+/// with the content to [`store`](Content::store) unless removal is blocked.
+pub(super) fn inspect_to_store(
+    request: &Request,
+    cancellation: &CancellationToken,
+) -> Result<(Inspection, Option<Content>), ContentError> {
+    let analysis = analyze(request, Objects::Repository, None, cancellation)?;
+    Ok((analysis.inspection, analysis.content))
+}
+
+/// Stores the worktree's uncommitted content and the commits in `abandoned` as
+/// a [`Snapshot`], provided it still matches the inspection that issued
+/// `token`.
 pub(super) fn snapshot(
     request: &Request,
     token: &str,
+    abandoned: &[String],
     cancellation: &CancellationToken,
 ) -> Result<Snapshot, ContentError> {
-    let analysis = analyze(request, Objects::Repository, None, cancellation)?;
-    if let Verdict::Blocked(blocker) = analysis.inspection.verdict {
+    let (inspection, content) = inspect_to_store(request, cancellation)?;
+    if let Verdict::Blocked(blocker) = inspection.verdict {
         return Err(ContentError::Blocked(blocker));
     }
-    if analysis.inspection.token.as_deref() != Some(token) {
+    if inspection.token.as_deref() != Some(token) {
         return Err(ContentError::Changed);
     }
-    let content = analysis.content.expect("an unblocked analysis has content");
-    content.store(analysis.inspection.branch.as_deref())
+    let content = content.expect("an unblocked analysis has content");
+    content.store(inspection.branch.as_deref(), abandoned)
 }
 
 /// Where the trees' objects go. An inspection quarantines them; a snapshot
@@ -134,8 +112,10 @@ struct Analysis {
 
 /// The trees an unblocked analysis computed, with the scratch directory that
 /// holds its index copy and, for an inspection, its quarantined objects.
-struct Content {
+pub(super) struct Content {
     scratch: tempfile::TempDir,
+    /// Where Git runs.
+    repository: PathBuf,
     worktree: PathBuf,
     head: String,
     index: String,
@@ -160,36 +140,7 @@ impl Git<'_> {
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
     {
-        let mut command = crate::repository::RepositoryService::system("git")
-            .git_base(self.worktree, false)
-            .timeout(TIMEOUT)
-            .output_limits(MAX_FILE_INVENTORY_OUTPUT_BYTES, DEFAULT_STDERR_LIMIT)
-            .args([
-                "-c",
-                git_read::NO_FOUND_BARE_REPOSITORY,
-                "-c",
-                "core.splitIndex=false",
-                "-c",
-                "index.sparse=false",
-                "-c",
-                "core.untrackedCache=false",
-                // A case-folding repository copied onto a case-sensitive
-                // filesystem would hide files that differ only in case.
-                "-c",
-                "core.ignoreCase=false",
-                "-c",
-                "gc.auto=0",
-                "-c",
-                "maintenance.auto=false",
-            ])
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            // Replace refs could fake both ancestry and HEAD's tree.
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            // A partial clone must not fetch while it is judged.
-            .env("GIT_NO_LAZY_FETCH", "1");
-        for name in git_read::INHERITED_OVERRIDES {
-            command = command.env_remove(name);
-        }
+        let mut command = worktree_snapshot::git_command(self.worktree);
         if let Some(index) = self.index {
             command = command.env("GIT_INDEX_FILE", index);
         }
@@ -207,17 +158,7 @@ impl Git<'_> {
     }
 
     fn checked(&self, command: &CommandSpec) -> Result<Vec<u8>, ContentError> {
-        let output = self.output(command)?;
-        if output.success {
-            return Ok(output.stdout);
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.lines().find(|line| !line.is_empty()).unwrap_or("");
-        Err(ContentError::Git(format!(
-            "git exited with {:?}: {}",
-            output.exit_code,
-            detail.chars().take(240).collect::<String>()
-        )))
+        worktree_snapshot::checked(command, self.cancellation)
     }
 
     fn read<I, S>(&self, arguments: I) -> Result<Vec<u8>, ContentError>
@@ -246,13 +187,7 @@ impl Git<'_> {
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
     {
-        let command = self.command(arguments);
-        let output = self.output(&command)?;
-        match output.exit_code {
-            Some(0) => Ok(Some(output.stdout)),
-            Some(1) => Ok(None),
-            _ => self.checked(&command).map(Some),
-        }
+        worktree_snapshot::answer(&self.command(arguments), self.cancellation)
     }
 
     fn tree_of(&self, commit: &str) -> Result<String, ContentError> {
@@ -270,7 +205,15 @@ impl Git<'_> {
         to: &str,
         filter: Option<&str>,
     ) -> Result<Vec<Vec<u8>>, ContentError> {
-        let mut arguments = vec!["diff-tree", "-r", "-z", "--name-only", "--no-renames"];
+        let mut arguments = vec![
+            "diff-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            // A submodule can ask to be left out of a diff.
+            "--ignore-submodules=none",
+        ];
         arguments.extend(git_read::PLAIN_DIFF);
         arguments.extend(filter);
         arguments.extend([from, to]);
@@ -445,7 +388,7 @@ fn without_generated<'a>(root: &Path, listing: &'a [u8]) -> Vec<&'a [u8]> {
 /// Whether the `.gitignore` in `directory` ignores everything there and says
 /// nothing else, as tools write it. Reads a line as Git does, which takes one
 /// carriage return and then spaces off its end, but no tab.
-fn ignores_all(directory: &Path) -> bool {
+pub(super) fn ignores_all(directory: &Path) -> bool {
     /// More than a comment and the one pattern.
     const LONGEST: u64 = 4096;
     let file = directory.join(".gitignore");
@@ -1144,10 +1087,8 @@ fn analyze_with(
     else {
         return Ok(blocked(path, Blocker::UnbornHead));
     };
-    for (name, operation) in OPERATIONS {
-        if admin.join(name).symlink_metadata().is_ok() {
-            return Ok(blocked(path, Blocker::Operation(operation)));
-        }
+    if let Some(operation) = unfinished_operation(&admin) {
+        return Ok(blocked(path, Blocker::Operation(operation)));
     }
     // Per-worktree refs live in the admin directory removal deletes.
     let own_ref = plain.read([
@@ -1318,19 +1259,19 @@ fn analyze_with(
     let untracked = git.changed_by(&work_tree, &full_tree, Some("--diff-filter=A"))?;
     let lossy = filtered(&git, path, &full_tree, scratch.path())?;
 
-    // A remote-tracking ref disappears with a pruning fetch once its branch
-    // is deleted, so it never keeps commits alive.
-    let holders = git.read([
-        "for-each-ref",
-        // One more than `taken`, which may come first.
-        "--count=2",
-        "--format=%(refname)",
-        "--contains",
-        &head,
-        "refs/heads/",
-        "refs/tags/",
-        SNAPSHOT_REFS,
-    ])?;
+    // The default branch is among the targets below.
+    let holders = git.read(
+        [
+            "for-each-ref",
+            // One more than `taken`, which may come first.
+            "--count=2",
+            "--format=%(refname)",
+            "--contains",
+            &head,
+        ]
+        .into_iter()
+        .chain(KEEPING_REFS),
+    )?;
     let reachable = holders
         .split(|byte| *byte == b'\n')
         .any(|name| !name.is_empty() && taken.is_none_or(|taken| name != taken.as_bytes()));
@@ -1486,6 +1427,7 @@ fn analyze_with(
         },
         content: Some(Content {
             scratch,
+            repository: path.to_owned(),
             worktree: path.to_owned(),
             head,
             index: index_tree,
@@ -1498,88 +1440,60 @@ fn analyze_with(
 }
 
 impl Content {
-    /// Writes the stash-shaped commits and a ref that keeps them. Their trees
-    /// are already in the repository: a snapshot's analysis wrote no
-    /// quarantine.
-    fn store(self, branch: Option<&str>) -> Result<Snapshot, ContentError> {
-        let git = Git {
+    /// Stores it with the commits in `abandoned`. Its trees are already in the
+    /// repository: a snapshot's analysis wrote no quarantine.
+    pub(super) fn store(
+        self,
+        branch: Option<&str>,
+        abandoned: &[String],
+    ) -> Result<Snapshot, ContentError> {
+        let untracked = self.untracked_tree()?;
+        let contents = Contents {
+            repository: &self.repository,
             worktree: &self.worktree,
-            index: None,
+            branch,
+            head: &self.head,
+            index: &self.index,
+            work: &self.work,
+            untracked: untracked.as_deref(),
+            abandoned,
+        };
+        contents.store(&self.cancellation)
+    }
+
+    /// The tree of its untracked files alone, if it has any.
+    fn untracked_tree(&self) -> Result<Option<String>, ContentError> {
+        if self.untracked.is_empty() {
+            return Ok(None);
+        }
+        let index_path = self.scratch.path().join("untracked-index");
+        let only = Git {
+            worktree: &self.repository,
+            index: Some(&index_path),
             quarantine: None,
             cancellation: &self.cancellation,
         };
-        let short = &self.head[..12.min(self.head.len())];
-        let subject = format!("{}: {short}", branch.unwrap_or("(no branch)"));
-        let commit = |tree: &str, parents: &[&str], message: &str| {
-            let mut command = git.command(["commit-tree", tree]);
-            for parent in parents {
-                command = command.args(["-p", parent]);
-            }
-            for (name, value) in IDENTITY {
-                command = command.env(name, value);
-            }
-            Ok::<_, ContentError>(oid(git.checked(&command.args(["-m", message]))?))
-        };
-        let index = commit(&self.index, &[&self.head], &format!("index on {subject}"))?;
-        let untracked = if self.untracked.is_empty() {
-            None
-        } else {
-            let index_path = self.scratch.path().join("untracked-index");
-            let only = Git {
-                worktree: &self.worktree,
-                index: Some(&index_path),
-                quarantine: None,
-                cancellation: &self.cancellation,
-            };
-            let wanted = self.untracked.iter().collect::<BTreeSet<_>>();
-            // "<mode> <type> <oid>\t<path>" is also `--index-info` input.
-            let listing = only.read(["ls-tree", "-r", "-z", "--full-tree", &self.full])?;
-            let input = fields(&listing)
-                .filter(|record| {
-                    record
-                        .iter()
-                        .position(|byte| *byte == b'\t')
-                        .is_some_and(|tab| wanted.contains(&record[tab + 1..].to_vec()))
-                })
-                .fold(Vec::new(), |mut input, record| {
-                    input.extend_from_slice(record);
-                    input.push(0);
-                    input
-                });
-            only.read(["read-tree", "--empty"])?;
-            only.checked(
-                &only
-                    .command(["update-index", "-z", "--index-info"])
-                    .stdin(input),
-            )?;
-            let tree = only.line(["write-tree"])?;
-            Some(commit(
-                &tree,
-                &[],
-                &format!("untracked files on {subject}"),
-            )?)
-        };
-        let mut parents = vec![self.head.as_str(), index.as_str()];
-        parents.extend(untracked.as_deref());
-        let message = format!(
-            "WIP on {subject}\n\nCagents-Worktree: {}\n",
-            self.worktree.display()
-        );
-        let oid = commit(&self.work, &parents, &message)?;
-        let millis = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let refname = format!("{SNAPSHOT_REFS}{millis}-{short}");
-        // An empty old value creates the ref only if it does not exist.
-        git.read([
-            "update-ref",
-            "-m",
-            "cagents: snapshot before worktree removal",
-            &refname,
-            &oid,
-            "",
-        ])?;
-        Ok(Snapshot { refname, oid })
+        let wanted = self.untracked.iter().collect::<BTreeSet<_>>();
+        // "<mode> <type> <oid>\t<path>" is also `--index-info` input.
+        let listing = only.read(["ls-tree", "-r", "-z", "--full-tree", &self.full])?;
+        let input = fields(&listing)
+            .filter(|record| {
+                record
+                    .iter()
+                    .position(|byte| *byte == b'\t')
+                    .is_some_and(|tab| wanted.contains(&record[tab + 1..].to_vec()))
+            })
+            .fold(Vec::new(), |mut input, record| {
+                input.extend_from_slice(record);
+                input.push(0);
+                input
+            });
+        only.read(["read-tree", "--empty"])?;
+        only.checked(
+            &only
+                .command(["update-index", "-z", "--index-info"])
+                .stdin(input),
+        )?;
+        only.line(["write-tree"]).map(Some)
     }
 }

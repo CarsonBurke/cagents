@@ -3748,10 +3748,23 @@ mod tests {
         R: Operation + PartialEq + std::fmt::Debug,
         R::Reply: PartialEq + std::fmt::Debug,
     {
+        exchange_matches_the_recording_of(R::CAPABILITY, version, request, reply);
+    }
+
+    /// The same for what `R` answers only a client that offered `recorded`.
+    fn exchange_matches_the_recording_of<R>(
+        recorded: Capability,
+        version: u16,
+        request: &R,
+        reply: &R::Reply,
+    ) where
+        R: Operation + PartialEq + std::fmt::Debug,
+        R::Reply: PartialEq + std::fmt::Debug,
+    {
         let feature = R::CAPABILITY;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/wire-formats/capabilities")
-            .join(format!("{}.json", feature.name()));
+            .join(format!("{}.json", recorded.name()));
         let proof = HostSessionProof {
             host_session_id: "session".into(),
             boot_id: "boot".into(),
@@ -3762,7 +3775,7 @@ mod tests {
         let response = NamedEnvelope::new(version, 46, proof, feature, reply).unwrap();
         assert_eq!(&response.decode_payload::<R::Reply>().unwrap(), reply);
         let mut frames = serde_json::Map::new();
-        frames.insert("feature".into(), feature.name().into());
+        frames.insert("feature".into(), recorded.name().into());
         for (name, envelope) in [("request", framed), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
@@ -5838,6 +5851,26 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn a_review_of_a_disconnected_worktree_matches_its_recording() {
+        use crate::worktree_deletion::{Content, Reply, Request, Review};
+
+        let request = Request::Review {
+            repository: "/project".into(),
+            path: "/project/.worktrees/feature".into(),
+        };
+        let reply = Reply::Reviewed(Box::new(Review {
+            content: Content::Disconnected {
+                branch: Some("feature".into()),
+                token: "missing".into(),
+            },
+            merged_pull_request: None,
+            unpushed: Some(2),
+            sessions: Vec::new(),
+        }));
+        exchange_matches_the_recording_of(Capability::WorktreeDisconnected, 330, &request, &reply);
     }
 
     #[test]

@@ -122,7 +122,7 @@ pub(super) fn serve(
             stream,
             &frame,
             &proof,
-            capability,
+            negotiated,
             pending_transcript,
         )
     }))
@@ -169,12 +169,12 @@ fn dispatch(
     stream: &UnixStream,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
-    capability: Option<crate::terminal_ipc::capabilities::Capability>,
+    negotiated: Capabilities,
     pending_transcript: &mut Option<PendingTranscript>,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     use crate::device_service;
 
-    match capability {
+    match frame.capability().filter(|&name| negotiated.contains(name)) {
         Some(crate::device_trust::RelayStatuses::CAPABILITY) => {
             device::relay_statuses(host, client_id, frame, proof)
         }
@@ -277,7 +277,7 @@ fn dispatch(
             worktrees::remove(host, client_id, frame, proof)
         }
         Some(crate::worktree_deletion::Request::CAPABILITY) => {
-            worktrees::delete(host, client_id, frame, proof)
+            worktrees::delete(host, client_id, frame, proof, negotiated)
         }
         Some(crate::work::Restore::CAPABILITY) => worktrees::restore(host, client_id, frame, proof),
         Some(WorktreeCreation::CAPABILITY) => {

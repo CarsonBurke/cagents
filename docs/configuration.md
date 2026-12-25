@@ -719,6 +719,13 @@ clone-local Git configuration, which its linked worktrees share:
 git config --local cagents.cleanupDisposableDirectories '["node_modules","target"]'
 ```
 
+While a clone has no list of its own, the automatic
+[deletion of finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves)
+also wants to see that a tool made each `build`, `coverage`, `dist` and `target`
+folder. Once you set the list, the names in it are enough. It replaces the whole
+default list: with only `dist` in it, `node_modules` counts as your own files and
+keeps the worktree.
+
 An empty array treats every ignored directory as user data. Values must be
 simple directory names, with no slashes, traversal components or control
 characters.

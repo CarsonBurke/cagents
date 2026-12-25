@@ -2291,7 +2291,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn automatic_worktree_cleanup_refuses_while_account_operands_are_reserved() {
+    fn the_account_lifecycle_is_idle_only_while_nothing_is_reserved() {
         let root = tempfile::tempdir().unwrap();
         let homes = Homes::at(root.path().join("homes"));
         let store = Store::at(root.path().join("registry"));
@@ -2305,21 +2305,8 @@ pub(crate) mod tests {
         let gate = host.lock().unwrap().control_gate.clone();
         let _writer = gate.try_exclusive().unwrap();
         assert!(ensure_idle(&host).unwrap_err().retryable);
-        let error = host
-            .lock()
-            .unwrap()
-            .allow_automatic_worktree_cleanup(1, &[])
-            .unwrap_err();
-        assert!(error.contains("account operation"));
         drop(reservation);
         assert!(ensure_idle(&host).is_ok());
-        assert_eq!(
-            host.lock()
-                .unwrap()
-                .allow_automatic_worktree_cleanup(1, &[])
-                .unwrap_err(),
-            "A window has not established directory protection"
-        );
     }
     #[test]
     fn empty_codex_home_never_proves_foreign_home_for_a_reserved_working_directory() {
