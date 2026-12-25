@@ -409,6 +409,15 @@ fn a_definition_that_can_no_longer_start_pauses_before_its_precheck() {
 /// and says why, and one due after it still has its turn.
 #[test]
 fn a_schedule_that_no_longer_resolves_pauses_only_its_own_automation() {
+    // A tick claims nothing while an update holds the runtime folder's fence,
+    // which other test programs share.
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::a_schedule_that_no_longer_resolves_pauses_only_its_own_automation",
+    )
+    .is_some()
+    {
+        return;
+    }
     let (_directory, host, handle, broken) = manual_precheck_fixture();
     let now = service::now().unwrap();
     let registry = || handle.0.registry.lock().unwrap();
@@ -678,11 +687,25 @@ fn a_deleted_folder_starts_nothing_and_is_told_the_same_by_hand_and_on_time() {
 
 #[test]
 fn an_unremovable_retired_precheck_receipt_does_not_block_due_work() {
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_unremovable_retired_precheck_receipt_does_not_block_due_work",
+    )
+    .is_some()
+    {
+        return;
+    }
     retired_precheck_receipt_does_not_block_due_work(true);
 }
 
 #[test]
 fn an_unverifiable_retired_precheck_receipt_does_not_block_due_work() {
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_unverifiable_retired_precheck_receipt_does_not_block_due_work",
+    )
+    .is_some()
+    {
+        return;
+    }
     retired_precheck_receipt_does_not_block_due_work(false);
 }
 
@@ -766,6 +789,13 @@ fn retired_precheck_receipt_does_not_block_due_work(block_unlink: bool) {
 fn a_failed_precheck_retirement_ack_does_not_block_due_work() {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::a_failed_precheck_retirement_ack_does_not_block_due_work",
+    )
+    .is_some()
+    {
+        return;
+    }
     for startup in [false, true] {
         let (_directory, host, handle, original) = manual_precheck_fixture();
         let now = service::now().unwrap();
@@ -2330,6 +2360,13 @@ fn a_tick_with_nothing_scheduled_or_owned_sets_no_deadline() {
         host::model::Registry,
         model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
     };
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::a_tick_with_nothing_scheduled_or_owned_sets_no_deadline",
+    )
+    .is_some()
+    {
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
     let host = Arc::new(crate::host::state::HostLock::new(HostState::new(
@@ -2710,6 +2747,13 @@ fn a_tick_shows_a_background_run_already_waiting() {
         automations::Visibility,
         model::{BootId, CardId, HostIncarnation, HostSessionId, HostSessionProof, TerminalId},
     };
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::a_tick_shows_a_background_run_already_waiting",
+    )
+    .is_some()
+    {
+        return;
+    }
     let (_directory, host, handle, automation) = manual_precheck_fixture();
     let registry = &handle.0.registry;
     let (card, run) = {
