@@ -4526,6 +4526,7 @@ fn blocking_stop_waits_for_adopted_input_recovery_while_non_blocking_refuses() {
                 .unwrap();
         },
     );
+    // Must drop before `served` so panics unblock `MethodHold` before `ServedHelper::drop` joins.
     let release = release_tx;
     let actor = &served.actor;
 
@@ -4563,12 +4564,14 @@ fn blocking_stop_waits_for_adopted_input_recovery_while_non_blocking_refuses() {
         journal::RETIRED_RECEIPT
     );
     assert_eq!(served.input_request(2)[0]["sequence"], 2);
-    // Clearing after the short final page flushes avoids an extra empty poll.
+    // Clearing after the short final page flushes avoids an extra empty poll
+    // before the waiting input is admitted.
     let terminal_polls = served
         .requests
         .lock()
         .unwrap()
         .iter()
+        .take_while(|(method, _)| method != "input")
         .filter(|(method, _)| method == "terminal_inputs")
         .count();
     assert_eq!(terminal_polls, 1);
@@ -4645,6 +4648,7 @@ fn retiring_inputs_pressure_waits_for_flush_and_refuses_non_blocking_or_expired(
             journal.retire_terminal_inputs(&[seed]).unwrap();
         },
     );
+    // Must drop before `served` so panics unblock `MethodHold` before `ServedHelper::drop` joins.
     let release = release_tx;
     let actor = &served.actor;
     assert!(!actor.0.recovering_inputs.load(Ordering::Acquire));
