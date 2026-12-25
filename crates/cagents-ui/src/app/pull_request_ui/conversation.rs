@@ -1174,7 +1174,7 @@ fn merged_row<'a>(card: CardId, count: usize, open: bool) -> Element<'a, Action>
         ))
         .dense()
         .on_press(Action::ToggleMerged(card));
-    crate::interaction::context_menu_lazy(row, move || copy_menu(card, Copying::Merged))
+    crate::interaction::context_menu_lazy(card, row, move || copy_menu(card, Copying::Merged))
 }
 
 /// Why the list may be incomplete or out of date, when it may be.
@@ -1703,7 +1703,7 @@ fn work_row<'a>(
         candidate.map(|candidate| candidate.id),
         crate::device::selected().map(|device| device.name.as_str()),
     );
-    crate::interaction::context_menu_lazy(row, move || menu_items(&menu))
+    crate::interaction::context_menu_lazy(row_key(work, b"menu\0"), row, move || menu_items(&menu))
 }
 
 /// `menu` as the context menu draws it, each run of entries `within` one

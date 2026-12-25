@@ -36,6 +36,25 @@ The application regressions raise a tooltip and a popover from a control in an
 offset `button::custom` and check that each overlay is anchored to its control,
 with any ancestor translation applied once.
 
+# A switch keeps the keyboard while its window is away
+
+`Toggler` dropped its focus when the window lost it, which no other control
+does, so coming back left the keyboard nowhere, or wherever the application puts
+it when nothing holds it. It now forgets only a press the window took away.
+
+`settings_widgets::tests::a_switch_keeps_the_keyboard_while_the_window_is_away`
+in `crates/cagents-ui-kit` covers it.
+
+# A tap reaches the switch under the finger in a scrolled page
+
+A scrollable moves the cursor into its content but leaves a touch event's
+position in the window's space, and `Toggler` compared that position with its
+bounds in the content. In a page that had been scrolled, a tap flipped a switch
+further up. It now adds the layout's virtual offset to the position.
+
+`settings_widgets::tests::a_tap_in_a_scrolled_page_reaches_the_control_under_it`
+in `crates/cagents-ui-kit` covers it.
+
 # Text input cursors stop blinking
 
 `TextInput` blinks with `iced_core::text::Blink` (see `vendor/iced-core`). Ten
@@ -253,6 +272,27 @@ submenu. A disabled row, an empty folder, a divider and the menu's own edge
 keep the arrow.
 
 `interaction::context_menu::tests::only_rows_that_do_something_show_the_pointer`
+in `crates/cagents-ui-kit` covers it.
+
+A click on a folder's row closed the whole menu, since `Menu::update` took any
+click inside for a choice. It now leaves the menu open when the pointer is on
+the row whose submenu is open, and the pointer opens the submenu of a row the
+arrow keys had left active and closed.
+
+`interaction::context_menu::tests::pointer_opens_and_activates_folders_before_between_and_after_actions`
+and `a_click_opens_the_submenu_the_arrow_keys_closed` in
+`crates/cagents-ui-kit` cover it.
+
+# Submenus are as wide as their labels
+
+`menu_items` gave buttons a width for their label but checkboxes none, and a
+submenu took none of its items' widths, so a submenu was always 240 wide and
+cut a longer label in its middle. A checkbox now has a button's width and
+`MenuBounds::new` gives a menu with no width of its own that of its widest
+item. A folder's own width stays unset: it would widen the menu the folder is
+in.
+
+`interaction::context_menu::tests::a_submenu_is_as_wide_as_its_longest_label`
 in `crates/cagents-ui-kit` covers it.
 
 # Applications can read an open context menu

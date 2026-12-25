@@ -2385,6 +2385,9 @@ pub struct State<Highlighter: text::Highlighter, Theme = cosmic::Theme> {
     preedit: Option<input_method::Preedit>,
     last_click: Option<mouse::Click>,
     drag_click: Option<mouse::click::Kind>,
+    /// Whether a drag ended here whose selection has yet to become the
+    /// primary selection.
+    drag_finished: bool,
     /// Whether the keyboard has selected text here since the primary
     /// selection was last published.
     keyboard_selection: bool,
@@ -2490,6 +2493,7 @@ where
             preedit: None,
             last_click: None,
             drag_click: None,
+            drag_finished: false,
             keyboard_selection: false,
             partial_scroll: 0.0,
             modifiers: keyboard::Modifiers::default(),
@@ -2531,6 +2535,7 @@ where
             }
             state.content_identity = identity;
             state.pending_paste.clear();
+            state.drag_finished = false;
         }
         if let Some(popup) = &mut self.popup {
             if tree.children.is_empty() {
@@ -2746,6 +2751,17 @@ where
                 state.pending_paste.clear();
             }
             _ => {}
+        }
+        // The content holds all of a finished drag by the next frame. A press
+        // before it may paste the selection, or drop it.
+        if matches!(
+            event,
+            Event::Window(window::Event::RedrawRequested(_))
+                | Event::Mouse(mouse::Event::ButtonPressed(_))
+        ) && std::mem::take(&mut state.drag_finished)
+            && let Some(selection) = self.content.selection().filter(|text| !text.is_empty())
+        {
+            clipboard.write(clipboard::Kind::Primary, selection);
         }
         if !geometry.scrollable {
             state.scrollbar_grab = None;
@@ -3117,6 +3133,7 @@ where
                     } else {
                         click.kind()
                     });
+                    state.drag_finished = false;
 
                     shell.publish(on_edit(action));
                     shell.capture_event();
@@ -3129,13 +3146,12 @@ where
                     // become the primary selection, which middle click pastes.
                     // Every pane receives the release; only its gesture owner
                     // may publish a selection, including outside its viewport.
-                    if state.drag_click.take().is_some()
-                        && let Some(selection) = self
-                            .content
-                            .selection()
-                            .filter(|selection| !selection.is_empty())
-                    {
-                        clipboard.write(clipboard::Kind::Primary, selection);
+                    // The drag's last steps can still be messages the
+                    // application has yet to apply, so it is read at the
+                    // next frame or press.
+                    if state.drag_click.take().is_some() {
+                        state.drag_finished = true;
+                        shell.request_redraw();
                     }
                 }
                 Update::PastePrimary(position) => {

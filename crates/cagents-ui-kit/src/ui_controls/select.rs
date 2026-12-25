@@ -411,7 +411,10 @@ where
 
         let press_pos = match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => cursor.position(),
-            Event::Touch(touch::Event::FingerPressed { position, .. }) => Some(*position),
+            // A scrollable moves the cursor into its content, not the finger.
+            Event::Touch(touch::Event::FingerPressed { position, .. }) => {
+                Some(*position + layout.virtual_offset())
+            }
             _ => None,
         };
         if let Some(pos) = press_pos {

@@ -607,6 +607,174 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_keeps_the_keyboard_while_the_window_is_away() {
+        use iced::advanced::{
+            Layout, Shell, clipboard, layout, mouse,
+            widget::{Id, Operation, Tree, operation::Focusable},
+        };
+        use iced::{Event, Rectangle, Size, keyboard, window};
+
+        struct Focus;
+        impl Operation for Focus {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+                state.focus();
+            }
+        }
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let size = Size::new(400.0, 200.0);
+        let mut setting = toggle("Show the status bar", "", false, |on| on).view("");
+        let mut tree = Tree::new(&setting);
+        let node = setting.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        let layout = Layout::new(&node);
+        setting
+            .as_widget_mut()
+            .operate(&mut tree, layout, &renderer, &mut Focus);
+        let space = keyboard::Key::Character(" ".into());
+        let mut messages = Vec::new();
+        for event in [
+            Event::Window(window::Event::Unfocused),
+            Event::Window(window::Event::Focused),
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: space.clone(),
+                modified_key: space,
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Space),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: Some(" ".into()),
+                repeat: false,
+            }),
+        ] {
+            setting.as_widget_mut().update(
+                &mut tree,
+                &event,
+                layout,
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &Rectangle::with_size(size),
+            );
+        }
+        assert_eq!(messages, [true]);
+    }
+
+    /// A finger's place is the window's however far the page is scrolled.
+    #[test]
+    fn a_tap_in_a_scrolled_page_reaches_the_control_under_it() {
+        use iced::advanced::{
+            Layout, Shell, clipboard, layout, mouse,
+            widget::{Tree, operation::scrollable},
+        };
+        use iced::{Event, Point, Rectangle, Size, Vector, touch};
+        use iced_accessibility::accesskit::Role;
+
+        const SWITCHES: [&str; 8] = [
+            "First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh", "Eighth",
+        ];
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let window = Rectangle::with_size(Size::new(400.0, 200.0));
+        let mut settings: Vec<_> = SWITCHES
+            .into_iter()
+            .map(|label| toggle(label, "", false, move |_| label))
+            .collect();
+        settings.push(choice(
+            "Code colors",
+            "",
+            vec!["Match app", "Nord"],
+            Some(0),
+            |_| "chosen",
+        ));
+        let mut page: Element<'_, &'static str> = widget::scrollable(
+            group("Editor", "", settings)
+                .view("Editor", "")
+                .expect("nothing is searched for"),
+        )
+        .id(content_id())
+        .height(Length::Fill)
+        .into();
+        let mut tree = Tree::new(&page);
+        let node = page.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, window.size()),
+        );
+        let layout = Layout::new(&node);
+        page.as_widget_mut().operate(
+            &mut tree,
+            layout,
+            &renderer,
+            &mut scrollable::scroll_to(
+                content_id(),
+                scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(10_000.0),
+                },
+            ),
+        );
+        // Where each control is shown.
+        let shown = page
+            .as_widget()
+            .a11y_nodes(layout, &tree, mouse::Cursor::Unavailable);
+        let controls: Vec<_> = shown
+            .root()
+            .iter()
+            .chain(shown.children())
+            .map(|node| node.node())
+            .filter(|node| matches!(node.role(), Role::Switch | Role::ComboBox))
+            .filter_map(|node| {
+                let bounds = node.bounds()?;
+                let at = Point::new(
+                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                );
+                window
+                    .contains(at)
+                    .then(|| (node.role(), node.label().map(str::to_owned), at))
+            })
+            .collect();
+        assert!(controls.iter().any(|(role, ..)| *role == Role::Switch));
+        assert!(controls.iter().any(|(role, ..)| *role == Role::ComboBox));
+        for (role, label, position) in controls {
+            let mut messages = Vec::new();
+            let id = touch::Finger(1);
+            for event in [
+                touch::Event::FingerPressed { id, position },
+                touch::Event::FingerLifted { id, position },
+            ] {
+                page.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Touch(event),
+                    layout,
+                    mouse::Cursor::Available(position),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &window,
+                );
+            }
+            let opened = page
+                .as_widget_mut()
+                .overlay(&mut tree, layout, &renderer, &window, Vector::ZERO)
+                .is_some();
+            assert_eq!(opened, role == Role::ComboBox, "{label:?}");
+            let switched: Vec<_> = (role == Role::Switch)
+                .then_some(label.as_deref())
+                .flatten()
+                .into_iter()
+                .collect();
+            assert_eq!(messages, switched);
+        }
+    }
+
+    #[test]
     fn combined_editor_switches_keep_familiar_search_terms() {
         let settings = editor_options(
             false,

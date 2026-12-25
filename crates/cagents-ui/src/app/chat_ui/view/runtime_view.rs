@@ -4294,6 +4294,7 @@ impl Runtime {
             // Right-clicking anywhere on the status bar opens its customization
             // menu without taking horizontal space from the row.
             crate::interaction::context_menu_lazy(
+                target.card,
                 widget::container(footer)
                     .id(card_control_id(target.card, "chat-footer"))
                     .padding(

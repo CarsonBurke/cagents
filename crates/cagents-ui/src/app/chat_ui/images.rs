@@ -2482,6 +2482,7 @@ impl Gallery {
                     )
                 };
                 crate::interaction::context_menu(
+                    host,
                     surface,
                     clipboard::menu(
                         image,
@@ -3117,13 +3118,13 @@ impl Runtime {
                     self.row_target(item),
                 ))),
         );
-        crate::ui_controls::owned(
-            self.row_target(item),
-            crate::interaction::context_menu_lazy(
-                crate::interaction::tooltip(button, label),
-                move || clipboard::menu(image, path, false),
-            ),
-        )
+        let owner = self.row_target(item);
+        let button = crate::interaction::context_menu_lazy(
+            &owner,
+            crate::interaction::tooltip(button, label),
+            move || clipboard::menu(image, path, false),
+        );
+        crate::ui_controls::owned(owner, button)
     }
 }
 

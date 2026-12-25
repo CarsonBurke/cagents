@@ -16,8 +16,10 @@ use iced_accessibility::{
     A11yId, A11yNode, A11yTree, IdEq,
     accesskit::{Action, HasPopup, Node, Rect, Role},
 };
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 pub(super) fn surface<'a, Message: Clone + 'static>(
+    subject: impl Hash,
     menu: Vec<widget::menu::Tree<Message>>,
 ) -> Element<'a, Message> {
     let shape = MenuShape::of(&menu);
@@ -29,18 +31,21 @@ pub(super) fn surface<'a, Message: Clone + 'static>(
             Some(menu),
         ),
         shape,
+        subject: subject_key(subject),
         builder: None,
         footprint: layout::Node::new(Size::ZERO),
     })
 }
 
 pub(super) fn lazy_surface<'a, Message: Clone + 'static>(
+    subject: impl Hash,
     builder: impl Fn() -> Vec<widget::menu::Tree<Message>> + 'a,
 ) -> Element<'a, Message> {
-    Element::new(built_on_opening(builder))
+    Element::new(built_on_opening(subject, builder))
 }
 
 pub(super) fn built_on_opening<'a, Message: Clone + 'static>(
+    subject: impl Hash,
     builder: impl Fn() -> Vec<widget::menu::Tree<Message>> + 'a,
 ) -> MenuSurface<'a, Message> {
     MenuSurface {
@@ -51,9 +56,16 @@ pub(super) fn built_on_opening<'a, Message: Clone + 'static>(
             Some(Vec::new()),
         ),
         shape: MenuShape::of::<Message>(&[]),
+        subject: subject_key(subject),
         builder: Some(Box::new(builder)),
         footprint: layout::Node::new(Size::ZERO),
     }
+}
+
+fn subject_key(subject: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    subject.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// What the geometry of a menu depends on.
@@ -92,6 +104,8 @@ impl MenuShape {
 /// Keep the click in window space as well, to size the popup's anchor.
 struct MenuItems {
     shape: MenuShape,
+    /// What the menu is about, as [`super::context_menu`] was told.
+    subject: u64,
     anchor: Point,
     open: bool,
     /// What the runtime last moved this surface's overlay by: minus every
@@ -105,6 +119,7 @@ struct MenuItems {
 pub(super) struct MenuSurface<'a, Message> {
     native: widget::ContextMenu<'a, Message>,
     shape: MenuShape,
+    subject: u64,
     builder: Option<Box<dyn Fn() -> Vec<widget::menu::Tree<Message>> + 'a>>,
     footprint: layout::Node,
 }
@@ -185,6 +200,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
     fn state(&self) -> tree::State {
         tree::State::new(MenuItems {
             shape: self.shape.clone(),
+            subject: self.subject,
             anchor: Point::ORIGIN,
             open: false,
             translation: Vector::ZERO,
@@ -197,8 +213,13 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
     }
 
     fn diff(&mut self, tree: &mut Tree) {
+        // A list matched by position can hand this state to another row. A menu
+        // open on the first would then act on the second, so it closes.
+        let measured = tree.state.downcast_mut::<MenuItems>();
+        let moved = measured.subject != self.subject;
+        measured.subject = self.subject;
         // A closed menu is built as it opens, so it costs a rebuild nothing.
-        if tree.state.downcast_ref::<MenuItems>().open {
+        if measured.open && !moved {
             self.build_menu();
         }
         // An open menu measures its items once, at the click that opens it, and
@@ -222,7 +243,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
         if remeasured {
             measured.shape = self.shape.clone();
         }
-        if remeasured || tree.children.is_empty() {
+        if remeasured || moved || tree.children.is_empty() {
             measured.open = false;
             tree.children = vec![self.native_tree()];
         }
@@ -792,6 +813,12 @@ mod tests {
     use super::*;
     use cosmic::iced::advanced::{clipboard, renderer::Headless};
 
+    fn surface<'a, Message: Clone + 'static>(
+        menu: Vec<widget::menu::Tree<Message>>,
+    ) -> Element<'a, Message> {
+        super::surface((), menu)
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct Action;
 
@@ -947,6 +974,37 @@ mod tests {
                     messages.is_empty(),
                     "{case}: hover must not activate an action"
                 );
+                let id = cosmic::iced::touch::Finger(1);
+                for event in [
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                    Event::Touch(cosmic::iced::touch::Event::FingerPressed {
+                        id,
+                        position: pointer,
+                    }),
+                    Event::Touch(cosmic::iced::touch::Event::FingerLifted {
+                        id,
+                        position: pointer,
+                    }),
+                ] {
+                    popup.as_overlay_mut().update(
+                        &event,
+                        Layout::new(&measured),
+                        mouse::Cursor::Available(pointer),
+                        &renderer,
+                        &mut clipboard::Null,
+                        &mut Shell::new(&mut messages),
+                    );
+                    assert_eq!(
+                        popup
+                            .as_overlay_mut()
+                            .layout(&renderer, window)
+                            .children()
+                            .len(),
+                        2,
+                        "{case}: {event:?} on the folder leaves its submenu open"
+                    );
+                }
                 for event in [
                     mouse::Event::CursorMoved { position: hidden },
                     mouse::Event::ButtonPressed(mouse::Button::Left),
@@ -977,6 +1035,188 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The menu its folder is in keeps its own width.
+    #[test]
+    fn a_submenu_is_as_wide_as_its_longest_label() {
+        use widget::menu::Item;
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let window = Size::new(900.0, 600.0);
+        let viewport = Rectangle::with_size(window);
+        let anchor = mouse::Cursor::Available(Point::new(70.0, 60.0));
+        let label = "Use default (Hidden in every project)";
+        let mut element: Element<'_, usize> = surface(widget::menu::items(
+            &std::collections::HashMap::new(),
+            vec![Item::Folder(
+                "Worktrees in the sidebar".to_owned(),
+                vec![
+                    Item::CheckBox(label.to_owned(), None, true, RowAction(1)),
+                    Item::CheckBox("Grouped".to_owned(), None, false, RowAction(2)),
+                ],
+            )],
+        ));
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(window, window),
+        );
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+            Layout::new(&node),
+            anchor,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &viewport,
+        );
+        let mut popup = element
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                Vector::ZERO,
+            )
+            .expect("right click opens the native menu");
+        let initial = popup.as_overlay_mut().layout(&renderer, window);
+        popup.as_overlay_mut().update(
+            &Event::Window(window::Event::RedrawRequested(Instant::now())),
+            Layout::new(&initial),
+            anchor,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+        );
+        let measured = popup.as_overlay_mut().layout(&renderer, window);
+        let position = Layout::new(&measured)
+            .children()
+            .next()
+            .and_then(|menu| menu.children().next())
+            .expect("the folder's row")
+            .bounds()
+            .center();
+        popup.as_overlay_mut().update(
+            &Event::Mouse(mouse::Event::CursorMoved { position }),
+            Layout::new(&measured),
+            mouse::Cursor::Available(position),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+        );
+        let measured = popup.as_overlay_mut().layout(&renderer, window);
+        let [menu, submenu] = measured.children() else {
+            panic!("hover opens the submenu");
+        };
+        // The width a button with this label has.
+        let button = widget::menu::items(
+            &std::collections::HashMap::new(),
+            vec![Item::Button(label.to_owned(), None, RowAction(1))],
+        )[0]
+        .preferred_width();
+        assert!(button > 240);
+        assert_eq!(submenu.size().width, f32::from(button));
+        assert_eq!(menu.size().width, 240.0);
+    }
+
+    /// ArrowLeft closes a submenu and stays on its row, where the pointer may
+    /// be resting too.
+    #[test]
+    fn a_click_opens_the_submenu_the_arrow_keys_closed() {
+        use cosmic::iced::keyboard::{self, key::Named};
+        use widget::menu::Item;
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let window = Size::new(900.0, 600.0);
+        let viewport = Rectangle::with_size(window);
+        let anchor = Point::new(70.0, 60.0);
+        let mut element: Element<'_, usize> = surface(widget::menu::items(
+            &std::collections::HashMap::new(),
+            vec![Item::Folder(
+                "Open in".to_owned(),
+                vec![Item::Button("Editor".to_owned(), None, RowAction(4))],
+            )],
+        ));
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(window, window),
+        );
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+            Layout::new(&node),
+            mouse::Cursor::Available(anchor),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        let mut popup = element
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                Vector::ZERO,
+            )
+            .expect("right click opens the native menu");
+        // Sends one event and says how many menus are open after it.
+        let mut send = |event: Event, cursor: mouse::Cursor| {
+            let measured = popup.as_overlay_mut().layout(&renderer, window);
+            popup.as_overlay_mut().update(
+                &event,
+                Layout::new(&measured),
+                cursor,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+            );
+            let measured = popup.as_overlay_mut().layout(&renderer, window);
+            let folder = Layout::new(&measured)
+                .children()
+                .next()
+                .and_then(|menu| menu.children().next())
+                .map(|row| row.bounds().center());
+            (measured.children().len(), folder)
+        };
+        let key = |named: Named| {
+            let key = keyboard::Key::Named(named);
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
+        let away = mouse::Cursor::Unavailable;
+        let (_, folder) = send(
+            Event::Window(window::Event::RedrawRequested(Instant::now())),
+            mouse::Cursor::Available(anchor),
+        );
+        send(key(Named::ArrowDown), away);
+        assert_eq!(send(key(Named::ArrowRight), away).0, 2);
+        assert_eq!(send(key(Named::ArrowLeft), away).0, 1);
+        let pointer = mouse::Cursor::Available(folder.expect("the folder's row is shown"));
+        for event in [
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            assert_eq!(send(Event::Mouse(event), pointer).0, 2);
+        }
+        assert!(messages.is_empty());
     }
 
     /// The pointer marks what a press or a rest on the row would do; a row
@@ -2277,6 +2517,7 @@ mod tests {
         for in_popover in [false, true] {
             let view = || -> Element<'_, Told> {
                 let menu = context_menu(
+                    (),
                     cosmic::iced::widget::Space::new().width(100).height(100),
                     widget::menu::items(
                         &std::collections::HashMap::new(),

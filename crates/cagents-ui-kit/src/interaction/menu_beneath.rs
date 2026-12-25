@@ -8,14 +8,15 @@ use cosmic::iced::keyboard;
 /// content sees the right click first, so that it can select what the menu is
 /// for; `builder` is asked after that, and a menu with nothing in it stays
 /// closed. The Menu key and Shift+F10 open it where a control with the
-/// keyboard answers [`MenuPlace`].
+/// keyboard answers [`MenuPlace`]. `subject` is as for [`context_menu`].
 pub fn context_menu_beneath<'a, Message: Clone + 'static>(
+    subject: impl std::hash::Hash,
     content: impl Into<Element<'a, Message>>,
     builder: impl Fn() -> Vec<widget::menu::Tree<Message>> + 'a,
 ) -> Element<'a, Message> {
     Element::new(Beneath {
         content: content.into(),
-        menu: built_on_opening(builder),
+        menu: built_on_opening(subject, builder),
     })
 }
 

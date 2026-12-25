@@ -2577,6 +2577,77 @@ fn a_keyboard_selection_becomes_the_primary_selection() {
     assert!(send(&content, true, released()).1.is_empty());
 }
 
+/// The application hears of a drag's last step and its release together, and
+/// the primary selection still ends where the drag did.
+#[test]
+fn a_drag_that_ends_with_its_release_is_selected_whole() {
+    #[derive(Default)]
+    struct Recorder(Vec<(clipboard::Kind, String)>);
+    impl Clipboard for Recorder {
+        fn read_text(&self, _: clipboard::Kind, _: Box<dyn FnOnce(Option<String>) + Send>) {}
+        fn write(&mut self, kind: clipboard::Kind, text: String) {
+            self.0.push((kind, text));
+        }
+    }
+
+    let renderer = headless_renderer();
+    let viewport = Rectangle::with_size(WHEEL_VIEWPORT);
+    let mut content = Content::with_text("one line");
+    let mut tree = wheel_editor_tree(&content);
+    let mut together = |events: Vec<(f32, Event)>| {
+        let mut clipboard = Recorder::default();
+        let mut actions = Vec::new();
+        {
+            let mut editor = wheel_editor(&content, Wrapping::None);
+            let node = editor.layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            for (x, event) in events {
+                editor.update(
+                    &mut tree,
+                    &event,
+                    Layout::new(&node),
+                    mouse::Cursor::Available(Point::new(x, 12.0)),
+                    &renderer,
+                    &mut clipboard,
+                    &mut Shell::new(&mut actions),
+                    &viewport,
+                );
+            }
+        }
+        for action in actions {
+            content.perform(action);
+        }
+        clipboard.0
+    };
+    let pressed = || Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let released = || Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+    let redraw = || Event::Window(window::Event::RedrawRequested(Instant::now()));
+    let (start, end) = (1.0, WHEEL_VIEWPORT.width - 40.0);
+    let moved = Event::Mouse(mouse::Event::CursorMoved {
+        position: Point::new(end, 12.0),
+    });
+
+    together(vec![(start, pressed())]);
+    let mut written = together(vec![(end, moved), (end, released())]);
+    written.extend(together(vec![(end, redraw())]));
+    assert!(
+        matches!(
+            written.as_slice(),
+            [(clipboard::Kind::Primary, text)] if text == "one line"
+        ),
+        "{written:?}"
+    );
+    assert!(together(vec![(end, redraw())]).is_empty(), "written once");
+
+    // A click drops that selection rather than sharing it again.
+    let mut written = together(vec![(end, pressed()), (end, released())]);
+    written.extend(together(vec![(end, redraw())]));
+    assert!(written.is_empty(), "{written:?}");
+}
+
 #[test]
 fn explicit_focus_operation_still_requests_selection_clearing() {
     let renderer = headless_renderer();

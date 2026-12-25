@@ -4540,6 +4540,7 @@ impl Cagents {
             let name = entry.name.as_str();
             let busy = state.busy;
             crate::interaction::context_menu_lazy(
+                (&state.directory, name),
                 crate::interaction::tooltip(row, name),
                 move || {
                     let label = "Open in this computer's app";

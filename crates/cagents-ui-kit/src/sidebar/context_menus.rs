@@ -290,7 +290,7 @@ pub(super) fn context_controls_with_display<'a>(
     if modal_open || selection_count.is_none() {
         return content.into();
     }
-    crate::interaction::context_menu_lazy(content, move || {
+    crate::interaction::context_menu_lazy((project_id, worktree_id), content, move || {
         let mut commands = project_menu_commands(
             project_id,
             worktree_id,
@@ -675,6 +675,7 @@ pub(super) fn file_context_controls<'a>(
         ));
     }
     let menu = crate::interaction::context_menu(
+        (key, path),
         content,
         widget::menu::items(&std::collections::HashMap::new(), entries),
     );
@@ -747,13 +748,15 @@ impl ChangeKey {
 }
 
 /// The right-click menu of a changed file's row, whose `entries` are read as
-/// it opens. An entry without an action is shown as unavailable.
+/// it opens. An entry without an action is shown as unavailable. `change` names
+/// the row's file and the list it is in.
 pub(super) fn change_context_controls<'a>(
+    change: (&ActiveWorktreeKey, ChangeArea, &RepoPath),
     content: Element<'a, SidebarAction>,
     entries: impl Fn() -> Vec<ChangeEntry> + 'a,
 ) -> Element<'a, SidebarAction> {
     use widget::menu::Item;
-    crate::interaction::context_menu_lazy(content, move || {
+    crate::interaction::context_menu_lazy(change, content, move || {
         let entries = entries();
         let keys = entries
             .iter()

@@ -1500,7 +1500,7 @@ impl Cagents {
                         format: None,
                     },
                 ));
-        crate::interaction::context_menu_lazy(button, move || {
+        crate::interaction::context_menu_lazy(card, button, move || {
             pull_request_ui::copy_menu(card, pull_request_ui::Copying::Work)
         })
         .map(Message::PullRequestUi)
