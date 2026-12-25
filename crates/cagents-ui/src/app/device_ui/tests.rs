@@ -828,6 +828,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
         remote_heads: Vec::new(),
         operation: None,
         upstream_replaced: 0,
+        upstream_others: None,
         created_base: None,
     };
     let read = source_control_ui::source_control_read(

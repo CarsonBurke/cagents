@@ -541,17 +541,26 @@ pub(super) struct Palette {
     matched: Vec<usize>,
     /// The query `rows` and `matched` were ranked for.
     ranked: Query,
-    /// A folder's files are still being walked; `candidates` holds what its
-    /// tree has listed so far.
-    listing: bool,
+    /// The files are still being read: a folder's walked, `candidates`
+    /// holding what its tree has listed so far, or a Git tab's first list.
+    pub(super) listing: bool,
     /// How many entries the walk looked at before it stopped short of
     /// every file.
     partial: Option<usize>,
-    /// Why the list is incomplete when the walk couldn't finish or read
-    /// every folder.
-    trouble: Option<String>,
+    /// Why the list is incomplete when the files couldn't be read, or not
+    /// from every folder.
+    pub(super) trouble: Option<String>,
     generation: u64,
     cancel: CancellationToken,
+}
+
+/// The files among `files` as quick open offers them.
+fn file_candidates(files: &[RepositoryFile]) -> Vec<Candidate> {
+    files
+        .iter()
+        .filter(|file| !file.directory)
+        .map(|file| Candidate::new(file.path.clone()))
+        .collect()
 }
 
 impl Drop for Palette {
@@ -670,17 +679,13 @@ impl Editor {
         let card = tab.id;
         let walk = tab.runtime.is_directory_only();
         let root = tab.runtime.descriptor.worktree.clone();
-        // A Git tab's list already names every file. A folder's tree lists
-        // only the folders opened in it, which stands in while the walk runs.
+        // A Git tab's list names every file, once it is read. A folder's tree
+        // lists only the folders opened in it, which stands in while the walk
+        // runs.
         let recent = self.recent_files(card);
-        let mut candidates: Vec<Candidate> = tab
-            .runtime
-            .listed_files()
-            .iter()
-            .filter(|file| !file.directory)
-            .map(|file| Candidate::new(file.path.clone()))
-            .collect();
+        let mut candidates = Vec::new();
         if walk {
+            candidates = file_candidates(tab.runtime.listed_files());
             // The files visited lately are worth offering before the walk
             // reaches them.
             let listed: std::collections::HashSet<&Path> = candidates
@@ -707,7 +712,7 @@ impl Editor {
             rows: Vec::new(),
             matched: Vec::new(),
             ranked: Query::parse(""),
-            listing: walk,
+            listing: true,
             partial: None,
             trouble: None,
             generation,
@@ -739,15 +744,56 @@ impl Editor {
                 Message::QuickOpenListed { generation, result }
             })
         } else {
-            Task::none()
+            self.fill_quick_open(card)
         };
         Task::batch([self.focus_quick_open(), listing])
     }
 
-    /// Dismisses the palette and gives the keyboard back to the file.
+    /// Fills a palette waiting for the file list of `card`'s Git tab, which
+    /// has been read or has failed. One already filled keeps its files: a
+    /// background refresh would only rebuild them under the reader's typing.
+    pub(super) fn fill_quick_open(&mut self, card: CardId) -> Task<Message> {
+        let Some(palette) = self.quick_open.as_mut().filter(|palette| {
+            palette.card == card && (palette.listing || palette.trouble.is_some())
+        }) else {
+            return Task::none();
+        };
+        let Some(files) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == card && !tab.runtime.is_directory_only())
+            .and_then(|tab| tab.runtime.file_list())
+        else {
+            return Task::none();
+        };
+        palette.listing = false;
+        match files {
+            Ok(files) => {
+                palette.trouble = None;
+                palette.relist(file_candidates(files));
+            }
+            Err(error) => {
+                palette.trouble = Some(format!("Couldn't list this repository's files ({error})."));
+            }
+        }
+        palette.reveal()
+    }
+
+    /// Dismisses the palette and gives the keyboard back to the file, once
+    /// anything that waited behind the palette has gone ahead.
     fn close_quick_open(&mut self) -> Task<Message> {
         self.quick_open = None;
-        self.focus_active_editor()
+        let resume = self.resume_pending_files();
+        Task::batch([resume, self.focus_active_editor()])
+    }
+
+    /// Closes the palette for a choice made in it, which is newer than a
+    /// step to a folder still waiting for its save and supersedes it.
+    fn leave_quick_open_for_choice(&mut self) {
+        self.quick_open = None;
+        for tab in &mut self.tabs {
+            tab.leaving_for_folder = None;
+        }
     }
 
     fn focus_quick_open(&self) -> Task<Message> {
@@ -878,23 +924,26 @@ impl Editor {
             let Some(line) = line.filter(|_| has_lines) else {
                 return Task::none();
             };
-            self.quick_open = None;
-            return self.go_to_line_here(card, line);
+            self.leave_quick_open_for_choice();
+            let go = self.go_to_line_here(card, line);
+            return Task::batch([go, self.resume_pending_files()]);
         }
         let Some(path) = path else {
             return Task::none();
         };
-        self.quick_open = None;
+        self.leave_quick_open_for_choice();
         let current = self
             .tab(card)
             .is_some_and(|tab| tab.runtime.selected_path() == Some(path.as_path()));
-        if current {
-            return match line {
+        let chosen = if current {
+            match line {
                 Some(line) => self.go_to_line_here(card, line),
                 None => self.focus_active_editor(),
-            };
-        }
-        self.request_file_at(card, path, line)
+            }
+        } else {
+            self.request_file_at(card, path, line)
+        };
+        Task::batch([chosen, self.resume_pending_files()])
     }
 
     /// Moves the caret in the file `card` shows to `target`, now or, while
@@ -1050,11 +1099,15 @@ impl Editor {
             caption = if palette.listing {
                 Some("Listing files…".to_owned())
             } else if rows.is_empty() {
-                Some(if palette.candidates.is_empty() {
-                    "No files to open".to_owned()
+                if palette.candidates.is_empty() {
+                    // Files that couldn't be listed may well exist.
+                    palette
+                        .trouble
+                        .is_none()
+                        .then(|| "No files to open".to_owned())
                 } else {
-                    "No matching files".to_owned()
-                })
+                    Some("No matching files".to_owned())
+                }
             } else if palette.matched.len() > rows.len() {
                 Some(if palette.parsed.terms.is_empty() {
                     let lead = if palette.recent.is_empty() {
