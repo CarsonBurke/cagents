@@ -181,6 +181,38 @@ impl Listening {
     }
 }
 
+impl State {
+    /// Notes since when the first row is the one listed first.
+    pub(super) fn note_top(&mut self) {
+        let top = self.row_at(0).map(|row| row.card);
+        if self.top.map(|(card, _)| card) != top {
+            self.top = top.map(|card| (card, Instant::now()));
+        }
+    }
+
+    /// Before a search finds more: once the reader can have looked at the
+    /// list, the row they see highlighted is their choice, the one Enter
+    /// opens, unless it only has the letters of what they typed. Until then
+    /// the best is on top.
+    pub(super) fn keep_highlight(&mut self) {
+        let query = Query::new(&self.query);
+        if self.selected.is_some() || query.text().is_empty() {
+            return;
+        }
+        let listening = &self.listening;
+        let recent = |since: Instant| since.elapsed() < UNREAD;
+        let unread = self.top.is_some_and(|(_, since)| recent(since))
+            || listening.answered != query.text() && listening.typed.is_some_and(recent);
+        if !unread
+            && self.selected_row().is_some_and(|row| {
+                query.fit_told(&row.keys, listening.told(row, &query)) != Some(Fit::Loose)
+            })
+        {
+            self.selected = Some(self.selected_index());
+        }
+    }
+}
+
 impl Cagents {
     /// Asks the daemon what was said of the search once the reader pauses. An
     /// empty one has it read what is new, to be ready for the first.
@@ -191,6 +223,7 @@ impl Cagents {
         // character, of more bytes, can be a word.
         if query.text().len() == 1 {
             listening.clear();
+            listening.typed = Some(Instant::now());
             return Task::none();
         }
         listening.waiting = !query.text().is_empty();
@@ -231,38 +264,11 @@ impl Cagents {
         }
         let query = Query::new(&state.query);
         let searching = !query.text().is_empty();
-        let listening = &state.listening;
-        // Until the reader can have looked at the list, the best is on top.
-        let unread = listening.answered != query.text()
-            && listening
-                .typed
-                .is_some_and(|typed| typed.elapsed() < UNREAD);
-        // After that the row they see highlighted stays the one Enter opens,
-        // unless it only has the letters of what they typed.
-        let highlighted = state.selected_index();
-        if searching
-            && !unread
-            && state.selected.is_none()
-            && state.selected_row().is_some_and(|row| {
-                let told = listening.told(row, &query);
-                query.fit_told(&row.keys, told) != Some(Fit::Loose)
-            })
-        {
-            state.selected = Some(highlighted);
-        }
+        state.keep_highlight();
         let selected = state.selection_to_keep();
         state.listening.take(&query, answer);
         let again = state.listening.again();
         self.resume_rows_changed(selected);
-        let state = &mut self.resume_ui;
-        if searching && let Some(now) = state.selected {
-            // It stays where it is as well, and the others rank around it, so
-            // the list neither scrolls nor moves under the pointer.
-            let row = state.visible.remove(now);
-            let at = highlighted.min(state.visible.len());
-            state.visible.insert(at, row);
-            state.selected = Some(at);
-        }
         match again.filter(|_| searching) {
             Some(after) => self.ask_what_was_said(&query, after),
             None => Task::none(),

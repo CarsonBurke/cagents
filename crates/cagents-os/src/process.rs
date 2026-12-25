@@ -1,6 +1,5 @@
 //! Bounded synchronous process execution shared by UI services and daemon workers.
 
-#[cfg(any(feature = "host", feature = "ui", test))]
 pub mod clock;
 pub mod identity;
 mod image;

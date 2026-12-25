@@ -2,13 +2,6 @@ use super::*;
 use crate::worktree_deletion::Content;
 
 fn deleted(label: &str) -> Deleted {
-    deleted_holding(label, |_| {})
-}
-
-fn deleted_holding(
-    label: &str,
-    holding: impl FnOnce(&mut crate::worktree_content::Inspection),
-) -> Deleted {
     let worktree_deletion::Answer::Reviewed(review) = worktree_deletion::Answer::clean() else {
         unreachable!()
     };
@@ -22,7 +15,6 @@ fn deleted_holding(
         unreachable: false,
         beyond_snapshot: false,
     };
-    holding(inspection);
     let refname = format!("refs/cagents/snapshots/{label}");
     Deleted {
         project: ProjectId::new(),
@@ -30,6 +22,16 @@ fn deleted_holding(
         label: label.into(),
         saved: Saved::from_review(&review, Some(refname)).unwrap(),
     }
+}
+
+/// One whose snapshot holds only commits it had moved away from.
+fn nothing_unsaved(label: &str) -> Deleted {
+    let worktree_deletion::Answer::Reviewed(clean) = worktree_deletion::Answer::clean() else {
+        unreachable!()
+    };
+    let mut deleted = deleted(label);
+    deleted.saved = Saved::from_review(&clean, deleted.saved.refname.take()).unwrap();
+    deleted
 }
 
 fn refused() -> Unrestored {
@@ -57,8 +59,17 @@ fn offered(app: &Cagents) -> Vec<String> {
 }
 
 fn offer(app: &mut Cagents, deleted: Vec<Deleted>) -> Option<uuid::Uuid> {
-    let notice =
-        worktree_deletion::report(&saved(&deleted), &worktree_deletion::BranchOutcome::Kept);
+    let gone: Vec<_> = deleted
+        .iter()
+        .map(|deleted| worktree_deletion::Gone {
+            project: deleted.project,
+            label: deleted.label.clone(),
+            branch: worktree_deletion::BranchOutcome::Kept,
+            snapshot: deleted.saved.refname.clone(),
+        })
+        .collect();
+    let (latest, earlier) = gone.split_last().unwrap();
+    let notice = worktree_deletion::report(earlier, latest, &saved(&deleted));
     let notice = app.offer_worktree_restore(notice, deleted);
     let key = notice.key.clone();
     app.report_notice(notice);
@@ -211,80 +222,103 @@ fn the_report_says_what_came_back_and_what_did_not() {
 
     let moved = report(&[(deleted("a"), Ok(restored(Some("a has moved on"))))]);
     assert_eq!(moved.details.as_deref(), Some("a: a has moved on."));
+
+    let back = report(&[(nothing_unsaved("a"), Ok(restored(None)))]);
+    assert_eq!(back.message.to_string(), "Restored a.");
 }
 
-/// The deletion said these would be lost; restoring the rest doesn't undo it.
+/// Ignored files are in no snapshot, so the result names those that didn't
+/// come back, and stays until it is read.
 #[test]
-fn the_report_names_what_the_snapshot_could_not_hold() {
-    let ignoring = |label: &str, path: &str, directory| {
-        deleted_holding(label, |inspection| {
-            inspection.ignored = vec![crate::worktree_content::IgnoredEntry {
-                path: path.into(),
-                directory,
-            }];
-            inspection.ignored_total = 1;
-        })
+fn a_restored_worktree_says_which_ignored_files_are_still_gone() {
+    let without = |label: &str, ignored: &str| {
+        let mut deleted = deleted(label);
+        deleted.saved.ignored = Some(ignored.into());
+        deleted
     };
-    let back = |deleted| (deleted, Ok(restored(None)));
-    let said = |results: &[_]| report(results).message.to_string();
-    let env = || ignoring("feature", ".env", false);
+    let one = report(&[(without("a", ".env and node_modules/"), Ok(restored(None)))]);
     assert_eq!(
-        said(&[back(env())]),
-        "Restored feature with the unsaved work. Ignored files weren't kept: .env."
+        one.message,
+        "Restored a with the unsaved work, but not its ignored files: .env and node_modules/."
+    );
+    assert_eq!(one.details, None);
+    assert!(one.kept);
+
+    let two = report(&[
+        (without("a", ".env"), Ok(restored(None))),
+        (deleted("b"), Ok(restored(None))),
+    ]);
+    assert_eq!(
+        two.message,
+        "Restored 2 worktrees with the unsaved work, but not their ignored files."
     );
     assert_eq!(
-        said(&[
-            back(env()),
-            back(ignoring("b", "notes.txt", false)),
-            back(deleted("c")),
-        ]),
-        "Restored 3 worktrees with the unsaved work. Ignored files weren't kept."
-    );
-    assert_eq!(
-        said(&[back(env()), (deleted("b"), Err(refused()))]),
-        "Restored feature, but not b. Ignored files weren't kept: .env."
-    );
-    // What didn't come back lost nothing yet, and tools fill this one again.
-    assert_eq!(
-        said(&[
-            back(ignoring("a", "node_modules", true)),
-            (env(), Err(refused())),
-        ]),
-        "Restored a, but not feature."
-    );
-    let nesting = |label| {
-        deleted_holding(label, |inspection| {
-            inspection.nested = vec!["vendor/".into()];
-            inspection.filtered = vec!["plot.ipynb".into()];
-        })
-    };
-    assert_eq!(
-        said(&[back(nesting("feature"))]),
-        "Restored feature with the unsaved work. The Git repository inside feature, vendor/, wasn't \
-         kept. Git doesn't store all of plot.ipynb. What it leaves out wasn't kept."
-    );
-    // The repository is in the one that came back, not the one just named.
-    assert_eq!(
-        said(&[back(nesting("feature")), (deleted("b"), Err(refused()))]),
-        "Restored feature, but not b. The Git repository inside feature, vendor/, wasn't kept. \
-         Git doesn't store all of plot.ipynb. What it leaves out wasn't kept."
-    );
-    assert_eq!(
-        said(&[
-            back(nesting("feature")),
-            back(nesting("b")),
-            (deleted("c"), Err(refused())),
-        ]),
-        "Restored 2 worktrees, but not c. Git repositories inside the restored worktrees weren't \
-         kept. Some files came back incomplete, because Git doesn't store all of them."
+        two.details.as_deref(),
+        Some("a: its ignored files didn't come back: .env.")
     );
 
-    // What is lost for good waits to be read.
-    let stays = |deleted| {
-        let mut log = NoticeLog::default();
-        log.record_at(report(&[back(deleted)]), std::time::Instant::now());
-        log.next_expiry().is_none()
+    // Nothing was left out, so nothing is said of it.
+    let whole = report(&[(deleted("a"), Ok(restored(None)))]);
+    assert_eq!(whole.message, "Restored a with the unsaved work.");
+    assert!(!whole.kept);
+}
+
+/// The ignored files are named even if there was no unsaved work to bring back.
+#[test]
+fn a_restore_without_unsaved_work_still_names_the_ignored_files() {
+    let without = |mut deleted: Deleted| {
+        deleted.saved.ignored = Some(".env".into());
+        (deleted, Ok(restored(None)))
     };
-    assert!(stays(env()));
-    assert!(!stays(deleted("feature")));
+    let one = report(&[without(nothing_unsaved("a"))]);
+    assert_eq!(one.message, "Restored a, but not its ignored files: .env.");
+    assert!(one.kept);
+
+    let neither = report(&[
+        without(nothing_unsaved("a")),
+        (nothing_unsaved("b"), Ok(restored(None))),
+    ]);
+    assert_eq!(
+        neither.message,
+        "Restored 2 worktrees, but not their ignored files."
+    );
+    let mixed = report(&[
+        without(nothing_unsaved("a")),
+        (deleted("b"), Ok(restored(None))),
+    ]);
+    assert_eq!(
+        mixed.message,
+        "Restored 2 worktrees with the unsaved work, but not their ignored files."
+    );
+    assert_eq!(
+        mixed.details.as_deref(),
+        Some("a: its ignored files didn't come back: .env.")
+    );
+}
+
+/// A worktree made again and deleted again has the same name, so restoring one
+/// leaves the other among those the next report names.
+#[test]
+fn restoring_one_of_two_namesakes_leaves_the_other_deleted() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let first = deleted("feature");
+    let mut second = first.clone();
+    second.saved.refname = Some("refs/cagents/snapshots/feature-2".into());
+    app.project_ui.deleted = [&first, &second]
+        .map(|deleted| worktree_deletion::Gone {
+            project: deleted.project,
+            label: deleted.label.clone(),
+            branch: worktree_deletion::BranchOutcome::Kept,
+            snapshot: deleted.saved.refname.clone(),
+        })
+        .into();
+    let id = offer(&mut app, vec![second]).unwrap();
+    drop(app.update(Message::WorktreeRestore(Action::Restore(id))));
+    let left: Vec<_> = app
+        .project_ui
+        .deleted
+        .iter()
+        .map(|gone| gone.snapshot.clone())
+        .collect();
+    assert_eq!(left, [first.saved.refname]);
 }

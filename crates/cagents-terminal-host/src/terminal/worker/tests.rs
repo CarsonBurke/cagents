@@ -1048,8 +1048,14 @@ fn late_stop_after_actual_join_does_not_wait_for_cached_archive_metadata() {
 }
 
 #[test]
-fn live_copy_failure_names_its_request() {
+fn live_copy_failure_names_its_request_and_leaves_the_agent_working() {
     let (mut worker, events) = capture_worker();
+    let working = Some(crate::agent::Activity::new(
+        crate::agent::Provider::Claude,
+        crate::agent::ActivityState::Working,
+    ));
+    worker.set_agent_activity(working);
+    events.try_iter().for_each(drop);
     let request = uuid::Uuid::new_v4();
     worker.handle_command(Command::CopySelection {
         request,
@@ -1063,6 +1069,7 @@ fn live_copy_failure_names_its_request() {
         }
     );
     assert!(events.is_empty());
+    assert_eq!(*worker.published.agent_activity.lock().unwrap(), working);
     worker.run();
 }
 
@@ -2100,6 +2107,32 @@ fn a_carried_terminal_keeps_its_process_and_screen_for_a_successor() {
 }
 
 #[test]
+fn a_terminal_carried_partway_through_a_sequence_finishes_it() {
+    let directory = tempdir().unwrap();
+    let socket = directory.path().join("holder.sock");
+    let session = shell_session(
+        "stty -echo; printf 'before\\033]2;carried ti'; \
+             read line; printf 'tle\\007after'; read line",
+    );
+    let first = TerminalHandle::spawn(session.clone(), TerminalConfig::default(), |_| {}).unwrap();
+    wait_for_text(&first, "before");
+    first.carry(socket.clone()).unwrap();
+    let config = TerminalConfig {
+        adoption: Some(socket),
+        ..TerminalConfig::default()
+    };
+    let second = TerminalHandle::spawn(session, config, |_| {}).unwrap();
+    second.input(b"\n".to_vec()).unwrap();
+    wait_for_text(&second, "beforeafter");
+    let events: Vec<_> = second.events().try_iter().collect();
+    assert!(
+        events.contains(&TerminalEvent::TitleChanged("carried title".into())),
+        "{events:?}"
+    );
+    second.shutdown().unwrap();
+}
+
+#[test]
 fn a_carried_terminal_keeps_receiving_conversation_reports_from_its_original_process() {
     if isolated_retirement_worker_case() {
         return;
@@ -2744,6 +2777,63 @@ fn natural_close_cannot_replace_a_sealed_destructive_close_obligation() {
             .try_iter()
             .any(|event| matches!(event, TerminalEvent::Completed { .. }))
     );
+}
+
+/// `sudo` runs its command as root, which refuses this user's signals. It
+/// ignores the hangup here, and so outlives the shell.
+#[cfg(target_os = "linux")]
+#[test]
+fn closing_a_terminal_running_something_as_another_user_asks_then_names_what_is_left() {
+    use super::super::ipc::TerminalCloseResult;
+
+    let (mut worker, _events) = capture_worker_for(LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: vec!["-c".into(), "(trap '' HUP; exec sleep 60) & wait".into()],
+        working_directory: "/".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    });
+    let close = |worker: &mut Worker, allow_active| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        match worker.begin_checked_close(allow_active, deadline, true) {
+            CheckedClose::Finished(result) => result,
+            CheckedClose::AwaitNaturalExit => panic!("the job still runs"),
+        }
+    };
+    let started = Instant::now() + Duration::from_secs(10);
+    let job = loop {
+        assert!(Instant::now() < started, "the job never started");
+        let found = close_processes::inspect_session_processes(
+            worker.child.pid(),
+            Instant::now() + Duration::from_secs(5),
+        );
+        if let Some(job) = found.into_iter().find(|process| process.name == "sleep") {
+            break job.process;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    close_processes::refuse_signals_for_test(Some(job.pid as u32));
+
+    assert_eq!(close(&mut worker, false), TerminalCloseResult::Active);
+    assert!(!worker.child.exited_within(Duration::ZERO).unwrap());
+    let TerminalCloseResult::Unconfirmed { processes, .. } = close(&mut worker, true) else {
+        panic!("a close cannot be confirmed while the job runs");
+    };
+    assert_eq!(
+        processes
+            .iter()
+            .map(|process| (process.process, process.proved))
+            .collect::<Vec<_>>(),
+        [(job, true)]
+    );
+    assert!(worker.child.exited_within(Duration::ZERO).unwrap());
+    assert!(!worker.checked_shutdown && !worker.checked_close_started);
+    assert!(!worker.published.input_order.lock().unwrap().cleanup_sealed);
+
+    // Once nothing refuses, closing again ends what is left.
+    close_processes::refuse_signals_for_test(None);
+    assert_eq!(close(&mut worker, true), TerminalCloseResult::Closed);
+    assert!(worker.checked_shutdown);
 }
 
 #[test]
@@ -5642,6 +5732,70 @@ fn control_c_interrupts_whatever_keyboard_protocol_the_shell_left_behind() {
     }
 }
 
+/// A program that asks the kitty protocol only to tell chords apart reads what
+/// a key types as text, shifted or not. A German keyboard's AltGr, like an
+/// Option that types, reaches the terminal as no modifier.
+#[test]
+fn a_shifted_character_is_text_until_the_program_asks_for_every_key() {
+    let mut terminal = Terminal::new(TerminalOptions {
+        cols: 80,
+        rows: 24,
+        max_scrollback: 100,
+    })
+    .unwrap();
+    let mut encoder = KeyEncoder::new().unwrap();
+    let mut encode = |terminal: &Terminal<'_>, key, text, unshifted, modifiers| {
+        let mut input = key_input(KeyAction::Press, key, text, unshifted);
+        input.modifiers = modifiers;
+        String::from_utf8(encode_key_input(terminal, &mut encoder, input).unwrap()).unwrap()
+    };
+    let character = TerminalKey::Character;
+    let plain = KeyModifiers::default();
+    let shift = KeyModifiers {
+        shift: true,
+        ..plain
+    };
+    for protocol in [&b""[..], b"\x1b[=1u", b"\x1b[=3u", b"\x1b[=5u"] {
+        terminal.vt_write(protocol);
+        for (key, typed, modifiers) in [
+            ('a', "a", plain),
+            ('a', "A", shift),
+            ('1', "!", shift),
+            (' ', " ", shift),
+            ('8', "{", plain),
+            ('ß', "ẞ", shift),
+        ] {
+            assert_eq!(
+                encode(&terminal, character(key), Some(typed), Some(key), modifiers),
+                typed,
+                "{protocol:?}"
+            );
+        }
+    }
+
+    // A chord is still told apart, with Shift in it, and so is a key that
+    // types nothing.
+    terminal.vt_write(b"\x1b[=1u");
+    let control = KeyModifiers {
+        control: true,
+        ..shift
+    };
+    assert_eq!(
+        encode(&terminal, character('a'), Some("A"), Some('a'), control),
+        "\x1b[97;6u"
+    );
+    assert_eq!(
+        encode(&terminal, TerminalKey::Enter, None, None, shift),
+        "\x1b[13;2u"
+    );
+    // Every key, text or not.
+    terminal.vt_write(b"\x1b[=9u");
+    assert_eq!(
+        encode(&terminal, character('1'), Some("!"), Some('1'), shift),
+        "\x1b[49;2u"
+    );
+}
+
 /// Alt is a chord on every device. The window has already taken it off a
 /// character that a Mac's Option typed, which is then text whichever keyboard
 /// protocol the program asked for.
@@ -6700,6 +6854,44 @@ fn a_terminal_started_in_place_of_another_shows_what_that_printed() {
     let (_, screen) = run("echo third; exec sleep 60", Some(&second), "third");
     assert!(screen.contains("first"), "{screen}");
     assert_eq!(screen.matches("started again").count(), 2, "{screen}");
+}
+
+#[test]
+fn a_shell_starts_again_in_the_folder_it_was_in_last() {
+    let root = tempdir().unwrap();
+    let (first, last) = (root.path().join("first"), root.path().join("my last"));
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&last).unwrap();
+    let other = recorded_session("exit", root.path(), None);
+    let url = |directory| url::Url::from_directory_path(directory).unwrap();
+    let printed = format!(
+        "\x1b]7;{}\x07$ cd\r\n\x1b]7;{}\x1b\\$ ssh elsewhere\r\n\x1b]7;file://elsewhere.invalid/tmp\x07$ ",
+        url(&first),
+        url(&last),
+    );
+    crate::secure_file::open_private_append_file(other.transcript_path.as_ref().unwrap())
+        .unwrap()
+        .write_all(printed.as_bytes())
+        .unwrap();
+    let mut again = recorded_session("exit", root.path(), Some(&other));
+    // A command runs again where it ran.
+    assert_eq!(prior_output::last_directory(&again), None);
+    again.launch.arguments.clear();
+    assert_eq!(prior_output::last_directory(&again), Some(last.join("")));
+    // One another user owns, as after `sudo -s`, would not start at all.
+    if unsafe { libc::geteuid() } != 0 {
+        fs::set_permissions(&last, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(prior_output::last_directory(&again), None);
+    }
+    fs::remove_dir(&last).unwrap();
+    // What it printed itself since is newer.
+    crate::secure_file::open_private_append_file(again.transcript_path.as_ref().unwrap())
+        .unwrap()
+        .write_all(format!("\x1b]7;{}\x07$ ", url(&first)).as_bytes())
+        .unwrap();
+    assert_eq!(prior_output::last_directory(&again), Some(first.join("")));
+    fs::remove_dir(&first).unwrap();
+    assert_eq!(prior_output::last_directory(&again), None);
 }
 
 #[test]

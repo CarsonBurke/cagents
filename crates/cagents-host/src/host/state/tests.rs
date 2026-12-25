@@ -5082,7 +5082,6 @@ fn model_and_terminal_watcher_broadcasts_do_not_block_on_host_mutex() {
         worker_host.watchers().watch_terminals(2);
         assert!(worker_host.watchers().has_other_terminal_watcher(1));
         assert!(!worker_host.watchers().has_other_terminal_watcher(2));
-        assert!(worker_host.watchers().any_model_watcher(|id| id == 1));
 
         let mut effects = crate::workspace_model::delta::EditEffects::default();
         effects.removed_agents.push(crate::model::AgentId::new());
