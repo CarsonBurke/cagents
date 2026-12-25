@@ -2156,7 +2156,7 @@ impl Runtime {
                 cached.image_source.is_some(),
                 cached.image_wait.is_some(),
                 cached.image_unavailable,
-                cached.image_unreadable,
+                (cached.image_unreadable, cached.image_passing),
                 self.preview_requested(item),
             )
                 .hash(&mut revision);
@@ -3452,6 +3452,7 @@ impl Runtime {
             design::raised
         };
         let read_only = self.composer_read_only(transitioning);
+        let menu_open = self.has_open_menu();
         let editor = crate::ui_controls::field::editor("Message", &self.composer)
             .id(card_control_id(target.card, "chat-composer"))
             .placeholder(placeholder)
@@ -3503,6 +3504,11 @@ impl Runtime {
                             Action::CancelAutomaticSend(target.card),
                         )));
                     }
+                    // A list or menu over the box has these keys: see
+                    // `Cagents::chat_menu_key`.
+                    if menu_open && MenuKey::of(&press.key, press.modifiers).is_some() {
+                        return None;
+                    }
                     // Enter says at the composer why the draft can't go yet,
                     // as it does in a box that takes typing.
                     if let Some(mode) =
@@ -3537,7 +3543,7 @@ impl Runtime {
             // A press while one is already on its way back is still about
             // the queue, and is not left to fall through to that walk.
             let take_back =
-                !recall_newer && (self.newest_take_back().is_some() || !self.recalling.is_empty());
+                !recall_newer && (self.newest_take_back().is_some() || self.awaits_recall());
             let take_back_all = self.take_back_all_answers();
             let viewing = self.image_viewer.is_some();
             let side_question = self.side_question.is_some();
@@ -3628,6 +3634,12 @@ impl Runtime {
                         return self
                             .composer_history(target, redo)
                             .map(text_editor::Binding::Custom);
+                    }
+                    // A list or menu open over the box has these keys, however
+                    // it was opened, and none of them sends the draft from
+                    // under it: see `Cagents::chat_menu_key`.
+                    if menu_open && MenuKey::of(&press.key, press.modifiers).is_some() {
+                        return None;
                     }
                     if (press.modifiers.is_empty() || own_message_modifiers(press.modifiers))
                         && matches!(
@@ -4242,10 +4254,11 @@ impl Runtime {
             card_control_id(target.card, "chat-composer"),
             transcript_slot_id,
             // The key that took the control away, pressed twice, sends no
-            // draft. Here rather than in what each control does, so that
-            // none that goes is left out.
-            move || {
-                self.rest_composer_keys();
+            // draft, nor does one meant for a control that left by itself.
+            // Here rather than in what each control does, so that none that
+            // goes is left out.
+            move |by_itself| {
+                self.rest_composer_after(by_itself);
                 self.composer_keys_rest()
                     .then(|| action(Action::ComposerRests))
             },
