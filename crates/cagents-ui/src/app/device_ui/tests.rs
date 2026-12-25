@@ -503,9 +503,7 @@ fn switch_refusal(app: &Cagents) -> Option<&str> {
 /// Each refusal is shown in Notices, and goes once what it names is over.
 #[test]
 fn a_refused_switch_says_why_until_that_is_over() {
-    use super::super::tests::editing_repository_app;
-
-    let (mut app, _) = editing_repository_app();
+    let mut app = super::super::tests::context_inspector_test_app(false);
     app.device_ui.devices = vec!["fixture-device".into(), "other-device".into()];
     let look = |app: &mut Cagents| drop(app.update(Message::Device(Action::Menu(false))));
 
@@ -567,6 +565,7 @@ fn keeping_both_windows_ends_the_report_that_one_waits() {
         },
     );
     let slot = opened.slot.clone();
+    let waits = "Finish saving or resolve your editor changes.";
     let report = |app: &mut Cagents| {
         let (kept, mut heard) = std::os::unix::net::UnixStream::pair().unwrap();
         heard.set_nonblocking(true).unwrap();
@@ -578,9 +577,25 @@ fn keeping_both_windows_ends_the_report_that_one_waits() {
         })));
         move || matches!(heard.read(&mut [0; 1]), Ok(0))
     };
+    assert_eq!(app.held_window(waits), None, "nothing was opened");
     app.device_ui.ready_switch = Some(opened);
+    let (told, held) = app.held_window(waits).expect("it says so");
+    assert_eq!(told, slot);
+    assert_ne!(
+        told, held.slot,
+        "it names this window, not the one it tells"
+    );
+    assert_eq!(
+        held,
+        crate::instance::HeldWindow {
+            slot: crate::instance::window_slot().to_owned(),
+            device: None,
+            reason: waits.into(),
+        }
+    );
     let mut ended = report(&mut app);
     assert!(!ended(), "it still waits");
+    assert_eq!(app.held_window(waits), None, "it is said once");
     drop(app.update(Message::Device(Action::KeepBothWindows)));
     assert!(ended());
 

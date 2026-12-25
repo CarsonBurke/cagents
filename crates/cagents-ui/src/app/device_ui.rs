@@ -1974,17 +1974,10 @@ impl Cagents {
         reason: &'static str,
         source_token: Option<String>,
     ) -> Task<Message> {
-        let slot = opened.slot.clone();
         self.device_ui.ready_switch = Some(opened);
         let back = self.return_to_switch_source(source_token);
-        // Said once: what it waits for next is on the banner here.
-        if self.device_ui.held_report.is_some() {
+        let Some((slot, held)) = self.held_window(reason) else {
             return back;
-        }
-        let held = crate::instance::HeldWindow {
-            slot: crate::instance::window_slot().to_owned(),
-            device: selected_device(),
-            reason: reason.to_owned(),
         };
         let report = cosmic::task::future(async move {
             let destination = slot.clone();
@@ -2001,6 +1994,23 @@ impl Cagents {
             Message::Device(Action::HeldWindowReported { slot, report })
         });
         Task::batch([back, report])
+    }
+
+    /// What the window that a switch opened is told while this one waits for
+    /// `reason`, with that window's slot. It is told once: what this one waits
+    /// for next is on the banner here.
+    fn held_window(&self, reason: &str) -> Option<(String, crate::instance::HeldWindow)> {
+        let opened = self.device_ui.ready_switch.as_ref()?;
+        self.device_ui.held_report.is_none().then(|| {
+            (
+                opened.slot.clone(),
+                crate::instance::HeldWindow {
+                    slot: crate::instance::window_slot().to_owned(),
+                    device: selected_device(),
+                    reason: reason.to_owned(),
+                },
+            )
+        })
     }
 
     /// Says that a switch to this window left another open.
