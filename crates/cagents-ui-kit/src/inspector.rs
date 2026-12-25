@@ -722,11 +722,12 @@ pub fn status_lines(card: CardId, lsp: &LspInspectorContext) -> Vec<StatusLine> 
 }
 
 /// Whether the Problems section ends with its empty state: a running server
-/// that reports nothing for this file and is not busy.
+/// that reports nothing for this file, is not busy and hasn't just failed,
+/// which would leave open whether there are any.
 fn says_no_problems(lsp: &LspInspectorContext) -> bool {
     lsp.attachment.results.diagnostics.is_empty()
         && matches!(lsp.status, Some(LspStatus::Ready))
-        && !matches!(lsp.notice, Some(LspNotice::Progress(_)))
+        && lsp.notice.is_none()
 }
 
 /// The focused editor's diagnostics in file order, after a line for each

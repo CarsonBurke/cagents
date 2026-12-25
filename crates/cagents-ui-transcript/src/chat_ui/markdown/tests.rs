@@ -844,6 +844,55 @@ fn bare_addresses_and_file_positions_are_links() {
     );
 }
 
+/// Agents name a stretch of a file as often as a line of it. Verses, times,
+/// ports and versions are written with the same signs.
+#[test]
+fn ranges_of_lines_are_links_and_other_ranges_stay_text() {
+    let shown = |text: &str| -> Vec<String> {
+        links(&Content::parse(text))
+            .into_iter()
+            .map(|(shown, destination)| {
+                assert_eq!(shown, destination);
+                shown
+            })
+            .collect()
+    };
+    let references = [
+        "src/app.rs:42-50",
+        "main.rs:42–50",
+        "src/app.rs:42:5-9",
+        "docker/Dockerfile:4-8",
+        "src/app.rs#L42-L50",
+        "src/app.rs#L42",
+    ];
+    assert_eq!(
+        shown(&format!("See {}.", references.join(", "))),
+        references
+    );
+    for reference in references {
+        assert_eq!(shown(&format!("Open `{reference}`.")), [reference]);
+    }
+    for text in [
+        "3:42-50",
+        "12:30-13:00",
+        "12:30-45",
+        "9.30:10-20",
+        "localhost:3000-3010",
+        "127.0.0.1:8000-8010",
+        "api.example.com:8000-8010",
+        "node:18-20",
+        "bitnami/redis:7-8",
+        "v1.2:3-4",
+        "src/app.rs:50-42",
+        "acme/app#L42",
+        "#L42-L50",
+        "docs/guide.md#Links",
+    ] {
+        assert_eq!(shown(&format!("At {text} then.")), [""; 0], "{text}");
+        assert_eq!(shown(&format!("At `{text}` then.")), [""; 0], "{text}");
+    }
+}
+
 /// A file an answer names opens without a line: in prose when it is in
 /// a directory, and in a code span when its extension names a kind of
 /// file. Fields, projects, and words with slashes stay text.
@@ -978,12 +1027,14 @@ fn names_link_where_only_a_file_is_named_so() {
 /// answer links, including a position whose line arrives last.
 #[test]
 fn a_streamed_reference_is_linked_when_it_completes() {
-    let answer = "Open src/lib.rs:12 and see https://example.com/docs now";
+    let answer = "Open src/lib.rs:12-18 and see https://example.com/docs now";
     for cut in [
         "Open src/lib.rs:".len(),
         "Open src/lib.rs:1".len(),
-        "Open src/lib.rs:12 and see https".len(),
-        "Open src/lib.rs:12 and see https://example.com/do".len(),
+        "Open src/lib.rs:12".len(),
+        "Open src/lib.rs:12-".len(),
+        "Open src/lib.rs:12-18 and see https".len(),
+        "Open src/lib.rs:12-18 and see https://example.com/do".len(),
     ] {
         let mut streamed = Content::new();
         for piece in [&answer[..cut], &answer[cut..]] {

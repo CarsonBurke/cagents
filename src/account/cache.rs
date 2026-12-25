@@ -108,6 +108,14 @@ impl RoutingEntry {
         self.catalog.as_ref()?.offers(model, now)
     }
 
+    /// The model the account starts work on that names none, where its own
+    /// recent list says.
+    #[cfg(feature = "host")]
+    pub fn default_model(&self, now: u64) -> Option<&str> {
+        let default = self.catalog.as_ref()?.default_model.as_deref()?;
+        (self.offers(default, now) == Some(true)).then_some(default)
+    }
+
     /// Who was signed in when it was read, where that said.
     #[cfg(feature = "host")]
     pub fn identity(&self) -> Option<&super::Identity> {

@@ -77,6 +77,9 @@ pub(super) enum NoticeKey {
     ChatAttach(CardId),
     /// Saving the account that one sign-in produced.
     SignIn(uuid::Uuid),
+    /// This account is listed, but needs signing in again before it can be
+    /// used. Opening its sign-in withdraws this.
+    AccountSignIn(crate::account::AccountId),
     /// Adding an existing account home from the accounts table.
     AccountLink,
     /// Removing or forgetting this account.
@@ -87,6 +90,9 @@ pub(super) enum NoticeKey {
     GitCommit(ActiveWorktreeKey),
     /// Pushing from this exact worktree identity.
     GitPush(ActiveWorktreeKey),
+    /// Creating a worktree, which ended without one. Dismissing its row, and
+    /// creating it again from what was typed, withdraw this.
+    WorktreeCreate(crate::model::OperationId),
     /// Deleting this worktree, which is still there. Deleting it again, and
     /// keeping it, withdraw this.
     WorktreeDelete(crate::model::WorktreeId),
@@ -159,9 +165,15 @@ pub(super) enum NoticeKey {
     /// Saved panes that still need attention after the window opens.
     StartupPaneRecovery,
     ClipboardRead,
+    /// Copying something that took a moment to prepare. The next such copy
+    /// replaces this, or withdraws it.
+    ClipboardWrite,
     /// A slot the workspace has no room for, past Panes side by side.
     SlotLimit,
     WindowCloseSave,
+    /// A confirmed update waiting for this window to be ready. The window
+    /// getting ready, or the update ending, withdraws it.
+    UpdateWaiting,
     /// A job whose update could not be verified.
     UpdateVerification(String),
     /// Deleting this channel, which stopped short.
@@ -176,7 +188,10 @@ pub(super) enum NoticeKey {
     /// Opening the image the app stores itself with this digest, read
     /// from the device, in another app.
     StoredImageOpen(String),
-    /// Worktrees whose deletion saved unsaved work, and bringing them back.
+    /// Worktrees deleted with nothing left to bring back. The report of the
+    /// next one names them all, so it takes this one's place.
+    WorktreesDeleted,
+    /// Worktrees whose deletion saved what they held, and bringing them back.
     WorktreeRestore(uuid::Uuid),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
@@ -188,6 +203,14 @@ pub(super) enum NoticeKey {
     AskedLines(CardId),
     /// Pinning a card of the Work board. Pinning again withdraws it.
     WorkPin,
+    /// Reading this device project, which lost the connection. An outage the
+    /// window's banner names withdraws it.
+    ProjectLost(ProjectId),
+    /// Following this project's Git state as it changes. Its folder being
+    /// gone withdraws it.
+    GitWatch(ProjectId),
+    /// Reading this project's Git status. Its folder being gone withdraws it.
+    GitStatus(ProjectId),
     /// Queuing the work of the worktree at this path for stewarding.
     StewardWorktree(PathBuf),
     /// The pane that last left the channel this window shows, and the way to
@@ -501,6 +524,13 @@ impl NoticeLog {
             .any(|entry| entry.notice.key.as_ref() == Some(&key))
     }
 
+    /// Whether the report standing for `key` says `message`.
+    pub(super) fn says(&self, key: NoticeKey, message: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.notice.key.as_ref() == Some(&key) && entry.notice.message == message)
+    }
+
     /// Withdraws whatever `key` last reported, because its condition no
     /// longer holds.
     pub(super) fn resolve(&mut self, key: NoticeKey) {
@@ -738,6 +768,48 @@ pub(super) fn card_restore_notice(
     .with_key(NoticeKey::CardRestore(warning.card))
 }
 
+/// This window's saved data was damaged, and a new file has what could still
+/// be read of it. The damaged one is `kept`.
+pub(super) fn damaged_window_notice(kept: &std::path::Path) -> TransientNotice {
+    TransientNotice::warning(
+        Raised::Background,
+        "This window's saved data was damaged. What could still be read is back.",
+    )
+    .with_details(format!(
+        "Your chats and terminals are not affected, but panes, or messages you hadn't sent, can be missing. The damaged file is kept at {}.",
+        kept.display()
+    ))
+}
+
+/// The background service replaced its damaged registry, as `report` has it.
+pub(super) fn damaged_registry_notice(report: &crate::damaged_database::Report) -> TransientNotice {
+    use crate::damaged_database::Loss;
+    let lost = match report.loss {
+        Loss::Arrangement => "Panes, channels, projects or saved commands can be missing.",
+        Loss::Work => {
+            "Agents that were working are marked as interrupted, so nothing is done twice. Messages that were waiting for an agent, panes, channels, projects or saved commands can be missing."
+        }
+        Loss::Automations => {
+            "Automations are off so that none runs twice: check them and turn on the ones you want. Agents that were working are marked as interrupted. Messages that were waiting for an agent, panes, channels, projects or saved commands can be missing."
+        }
+        Loss::Everything => {
+            "Your automations, saved commands and the agents' records couldn't be read. Panes, channels and projects come back only as far as a window had them open."
+        }
+    };
+    TransientNotice::warning(
+        Raised::Background,
+        if report.loss == Loss::Everything {
+            "The background service's saved data was damaged and it started with new data."
+        } else {
+            "The background service's saved data was damaged. What could still be read is back."
+        },
+    )
+    .with_details(format!(
+        "{lost} Conversations are not affected. The damaged file is kept at {}.",
+        report.kept.display()
+    ))
+}
+
 /// Says that panes this window showed of other devices are missing from it,
 /// if `unread` layouts of theirs could not be restored. Not a count of
 /// devices: a damaged value may have held any number of them.
@@ -754,7 +826,7 @@ pub(super) fn device_layouts_restore_notice(unread: usize) -> Option<TransientNo
 }
 
 pub(super) fn chat_return_unsaved_notice(card: CardId) -> TransientNotice {
-    TransientNotice::error(Raised::Background, "Return to terminal is not saved")
+    TransientNotice::error(Raised::Background, "A chat's move to a terminal is not saved")
         .with_details(
             "The terminal keeps running in this pane, but the change is not saved. If saving does not recover, close the pane: that ends the terminal and clears this notice.",
         )
@@ -1312,7 +1384,7 @@ pub(super) fn save_lane_view(
         _,
         String,
         String,
-        &'static str,
+        Cow<'static, str>,
         Option<Element<'_, Message>>,
     ) = match &health.health {
         SessionSaveHealth::Healthy => return None,
@@ -1330,7 +1402,7 @@ pub(super) fn save_lane_view(
                 "Database: {path}\nFirst failure: {} · Attempts: {attempts}\nLast saved: {last_success}",
                 unix_time_label(*first_failed_at_unix_ms),
             ),
-            "Automatic retries are still running; cagents remains usable.",
+            "Automatic retries are still running; cagents remains usable.".into(),
             None,
         ),
         SessionSaveHealth::RetryExhausted {
@@ -1341,7 +1413,15 @@ pub(super) fn save_lane_view(
             // A requested retry keeps its button, busy, so the notice
             // doesn't jump while the writer works, and the button says
             // the retry is under way.
-            let guidance = category.guidance();
+            let guidance = if category.clears_by_itself() {
+                format!(
+                    "{} cagents also keeps trying on its own.",
+                    category.guidance()
+                )
+                .into()
+            } else {
+                category.guidance().into()
+            };
             let action = Some(notice_surface_busy_action(
                 "Retry save",
                 "Retrying save…",
@@ -1373,7 +1453,7 @@ pub(super) fn save_lane_view(
                 "Database: {path}\nRecovered: {}\nLast saved: {last_success}",
                 unix_time_label(*recovered_at_unix_ms),
             ),
-            "Changes are being saved again.",
+            "Changes are being saved again.".into(),
             Some(
                 crate::ui_controls::icon_button(Icon::Close, "Dismiss")
                     .id(widget::Id::new("session-save.acknowledge-recovery"))
@@ -1386,7 +1466,8 @@ pub(super) fn save_lane_view(
             NoticeSeverity::Error,
             "Changes in this window can't be saved".to_owned(),
             format!("Database: {path}\nLast saved: {last_success}"),
-            "Keep cagents open if you need the running terminals, then restart it to save again.",
+            "Keep cagents open if you need the running terminals, then restart it to save again."
+                .into(),
             None,
         ),
     };

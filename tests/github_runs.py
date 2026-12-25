@@ -19,7 +19,7 @@ import github_runs  # noqa: E402
 
 REPOSITORY = "fixture/repository"
 RUST, COMPILES, SCRIPTS = ".github/workflows/rust.yml", ".github/workflows/rust-compile.yml", ".github/workflows/script-contracts.yml"
-WEBSITE = ".github/workflows/pages.yml"
+WEBSITE, MAC = ".github/workflows/pages.yml", ".github/workflows/macos.yml"
 LIST = "actions/runs?"
 
 # Answers each request from a file of [part of the path, status, headers, body].
@@ -283,6 +283,43 @@ class Reading(GitHub):
             self.run_at(3, "success")
             self.assertEqual(stood(), {3: "success"})
 
+    def test_a_run_another_one_started_counts_for_the_commit_its_title_has(self):
+        def follows(number, conclusion, **more):
+            self.run_at(number, conclusion, event="workflow_run", head_sha=self.commits[4],
+                        display_title=f"Rust at {self.commits[number]}", **more)
+
+        follows(1, "success")
+        # Its commit didn't compile, so nothing was tested.
+        follows(2, "skipped")
+        follows(3, "failure")
+        self.job(3)
+        known = self.read()[0][RUST]
+        self.assertEqual((known["passed"], known["sha"]), (self.commits[1], self.commits[3]))
+        self.assertIn(f"failed at `{self.commits[3]}`", known["opening"])
+        self.assertEqual({sha: run["result"] for sha, run in github_runs.rust(self.state).items()},
+                         {self.commits[1]: "success", self.commits[3]: "failure"})
+        # One that has left the list by the time it ends.
+        follows(4, None, status="in_progress")
+        self.read()
+        follows(4, "success")
+        [run] = [run for run in self.runs if run["run_number"] == 4]
+        self.runs.remove(run)
+        self.answers = [[f"runs/{run['id']}", 200, {}, json.dumps(run)]]
+        self.assertEqual(self.read()[0][RUST]["passed"], self.commits[4])
+
+    def test_a_commits_newest_run_says_how_it_stands(self):
+        # `Rust compile` failed for want of a runner, ran again and passed.
+        here = {"event": "workflow_run", "head_sha": self.commits[1], "display_title": f"Rust at {self.commits[1]}"}
+        for older in ("skipped", "cancelled", "failure"):
+            for newest_first in (True, False):
+                with self.subTest(older=older, newest_first=newest_first):
+                    self.runs = []
+                    self.run_at(1, older, **here)
+                    self.run_at(2, "success", **here)
+                    self.runs.sort(key=lambda run: run["run_number"], reverse=newest_first)
+                    self.read()
+                    self.assertEqual(github_runs.rust(self.state), {self.commits[1]: {"number": 2, "result": "success"}})
+
     def test_a_cancelled_replaced_or_foreign_run_says_nothing(self):
         self.run_at(1, "failure")
         self.job(1)
@@ -308,6 +345,47 @@ class Reading(GitHub):
         # A release has it run on main without a push.
         self.run_at(4, "success", path=WEBSITE, event="workflow_dispatch")
         self.assertIsNone(self.read()[0][WEBSITE]["detail"])
+
+    def test_a_nightly_failure_stands_whatever_a_push_runs_until_the_mac_passes(self):
+        self.run_at(0, "success", path=MAC, event="workflow_dispatch")
+        self.run_at(1, "failure", path=MAC, event="schedule")
+        self.job(1, name="Behavior on Apple Silicon", step="Files, folders, ports and tools", log=stamped("""##[group]Run scripts/test-macos system
+##[group]os
+test volumes::fine ... ok
+test volumes::unmounts ... FAILED
+error: test failed, to rerun pass `-p cagents-os --lib`
+##[endgroup]
+##[error]os failed
+test-macos: failed: os
+##[error]Process completed with exit code 1."""))
+        failed = self.read()[0][MAC]
+        self.assertIn("[macOS behavior run 1](https://github.example/runs/101) of main failed", failed["opening"])
+        self.assertEqual(failed["detail"].splitlines()[-5:], [
+            "Behavior on Apple Silicon: failed in Files, folders, ports and tools",
+            "  test volumes::unmounts ... FAILED",
+            "  error: test failed, to rerun pass `-p cagents-os --lib`",
+            "  os failed",
+            "  test-macos: failed: os"])
+        # Newer runs that pass: another workflow's, and this one's for a push, for a branch and in a fork.
+        self.run_at(2, "success")
+        self.run_at(2, "success", path=MAC)
+        self.run_at(3, "success", path=MAC, event="workflow_dispatch", head_branch="fix")
+        self.run_at(4, "success", path=MAC, event="schedule", head_repository={"full_name": "someone/fork"})
+        known = self.read()[0]
+        self.assertEqual(known[MAC], failed)
+        self.assertIsNone(known[RUST]["detail"])
+        # Nor does a night's run speak for what a push runs.
+        self.run_at(3, "failure")
+        self.job(3)
+        red = self.read()[0][RUST]
+        self.run_at(4, "success", event="schedule")
+        self.assertEqual(self.read()[0][RUST], red)
+        # Started by hand on main, it confirms a fix the same day.
+        self.runs = [run for run in self.runs if run["path"] == RUST]
+        self.run_at(4, "success", path=MAC, event="workflow_dispatch")
+        known = self.read()[0]
+        self.assertIsNone(known[MAC]["detail"])
+        self.assertEqual(known[RUST], red)
 
     def test_a_run_going_again_neither_clears_nor_repeats_its_failure(self):
         self.run_at(1, "success")
@@ -527,7 +605,7 @@ Post job cleanup."""))
         self.assertIn("could not all be read", quiet())
 
     def test_the_files_no_rust_run_is_for_are_the_workflows_own(self):
-        listed = (ROOT / RUST).read_text().partition("paths-ignore:\n")[2]
+        listed = (ROOT / COMPILES).read_text().partition("paths-ignore:\n")[2]
         self.assertEqual(tuple(re.findall(r'^ +- "(.+)"\n', listed.partition("  # ")[0], re.MULTILINE)), github_runs.RUST_IGNORES)
 
     def test_a_log_without_a_verdict_blames_no_lane(self):
@@ -938,7 +1016,35 @@ not ok 4 - a title
         for path, name in github_runs.WORKFLOWS.items():
             text = (ROOT / path).read_text()
             self.assertRegex(text, rf"(?m)^name: {re.escape(name)}$")
-            self.assertRegex(text, r"(?m)^  push:\n    branches:\n      - main$")
+            # Runs of Rust that a push started are from before its workflow changed.
+            for event in ("workflow_run",) if path == RUST else github_runs.EVENTS.get(path, ("push",)):
+                self.assertRegex(text, {"push": r"(?m)^  push:\n    branches:\n      - main$",
+                                        "workflow_run": r"(?m)^  workflow_run:\n    workflows:\n      - Rust compile\n"
+                                                        r"    types:\n      - completed\n    branches:\n      - main$",
+                                        # GitHub runs a schedule on the default branch alone.
+                                        "schedule": r"(?m)^  schedule:\n    - cron: ",
+                                        "workflow_dispatch": r"(?m)^  workflow_dispatch:$"}[event])
+
+    def test_a_step_runs_out_of_time_before_its_job_does(self):
+        # GitHub ends a job at its limit as cancelled, which says nothing here. tests/rust_ci.py has the Rust workflows.
+        suites = {"contracts": {"Run this job's suites"}}
+        limited = {
+            SCRIPTS: suites, ".github/workflows/script-contracts-more.yml": suites,
+            ".github/workflows/mobile.yml": {"test": {"Test the shared protocol client and the app", "Build the minified preview"}},
+            WEBSITE: {"build": {"Install dependencies", "Test and build website", "List the pages this deployment changes"},
+                      "deploy": {"Deploy to GitHub Pages"}},
+            MAC: {"behavior": {"Files, folders, ports and tools", "Processes", "The interface and the Trash", "Open the app"}}}
+        self.assertEqual(set(limited), set(github_runs.WORKFLOWS) - set(github_runs.LANE_JOBS))
+        for path, expected in limited.items():
+            found = {}
+            for job in re.split(r"(?m)^  (?=[\w-]+:$)", (ROOT / path).read_text().partition("\njobs:\n")[2])[1:]:
+                limits = {step.partition("\n")[0]: int(limit[1]) for step in re.split(r"(?m)^      - name: ", job)[1:]
+                          if (limit := re.search(r"(?m)^        timeout-minutes: (\d+)$", step))}
+                if limits:
+                    found[job.partition(":")[0]] = set(limits)
+                    [total] = re.findall(r"(?m)^    timeout-minutes: (\d+)$", job)
+                    self.assertLessEqual(sum(limits.values()) + 5, int(total), f"{path}: {job.partition(':')[0]}")
+            self.assertEqual(found, expected, path)
 
 
 if __name__ == "__main__":

@@ -75,6 +75,15 @@ class Doctor(unittest.TestCase):
         # With a remote build host, no native build library is required here.
         self.assertFalse(any(call.startswith("pkg-config") for call in self.calls()))
 
+    def test_a_python_too_old_for_the_doctor_is_named(self):
+        # Beside the doctor, so it is found first: Python 3.10, which has no tomllib.
+        (self.root / "scripts/tomllib.py").write_text(
+            "import sys\nsys.version_info = (3, 10, 12)\nraise ModuleNotFoundError(\"No module named 'tomllib'\")\n")
+        result = self.doctor()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("FAIL Python: 3.10 is older than 3.11", result.stdout)
+        self.assertIn("build host:", result.stdout)
+
     def test_an_unreachable_build_host_fails_with_the_way_out(self):
         self.tool("ssh", "exit 255")
         result = self.doctor()

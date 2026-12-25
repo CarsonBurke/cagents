@@ -177,7 +177,7 @@ fn execute(
             })?
         }
         operation => {
-            use crate::device_service::{self, Operation};
+            use crate::device_service::{self, GitOperation, Operation};
             let reply = match operation {
                 Operation::AccountsRead | Operation::AccountsRefresh => {
                     device_service::accounts(|| drop(shared))
@@ -197,6 +197,28 @@ fn execute(
                 }
                 Operation::ConversationHistory(request) => {
                     conversation_history(host, shared, request)
+                }
+                // Git can take minutes, which must not hold the fence that
+                // shutdown and upgrades take. A running creation refuses
+                // those itself, once it is counted.
+                operation @ Operation::Git {
+                    operation:
+                        GitOperation::CreateWorktree { .. }
+                        | GitOperation::CreateWorktreeFromBranch { .. }
+                        | GitOperation::RecreateWorktree { .. },
+                    ..
+                } => {
+                    let _creating = host.services().worktree_creations().begin();
+                    drop(shared);
+                    device_service::execute(operation)
+                }
+                // Reads, which may wait for a creation.
+                operation @ Operation::Git {
+                    operation: GitOperation::Worktrees | GitOperation::CheckWorktreeRemoval { .. },
+                    ..
+                } => {
+                    drop(shared);
+                    device_service::execute(operation)
                 }
                 operation => device_service::execute(operation),
             };
