@@ -973,6 +973,13 @@ pub trait Adapter: Send {
         StoppedContinuity::None
     }
 
+    /// Whether the mode the provider last reported is the one the person last
+    /// chose. False while a choice waits or is unanswered: a provider that
+    /// stops then must not be started again in the mode it had before.
+    fn permission_mode_settled(&self) -> bool {
+        true
+    }
+
     /// Maintain the saved receipt for a turn whose outcome the provider
     /// could not confirm. An idle unknown outcome supplies its finish time.
     fn maintain_turn_outcome(&mut self, _unknown: Option<super::UnknownTurnOutcome>) {}

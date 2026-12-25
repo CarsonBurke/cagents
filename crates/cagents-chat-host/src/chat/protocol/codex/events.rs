@@ -306,7 +306,7 @@ impl Codex {
                     return Ok(step);
                 }
                 // A server too old to keep a queue left nothing in it.
-                if matches!(pending, Pending::LeftQueue) && error["code"].as_i64() == Some(-32601) {
+                if matches!(pending, Pending::LeftQueue) && confirmed::keeps_no_queue(error) {
                     self.attach_thread(&mut step)?;
                     return Ok(step);
                 }

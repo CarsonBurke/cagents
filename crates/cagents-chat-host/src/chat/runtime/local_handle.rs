@@ -304,6 +304,7 @@ impl LocalHandle {
         let stopped_continuity = Arc::new(Mutex::new(
             super::super::protocol::StoppedContinuity::default(),
         ));
+        let stopped_mode_settled = Arc::new(AtomicBool::new(false));
         let draining = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let provider_policy = Arc::new(Mutex::new(ProviderPolicy::of(adapter.as_ref())));
@@ -368,6 +369,7 @@ impl LocalHandle {
             completed: completed.clone(),
             exited_recovery_queue: exited_recovery_queue.clone(),
             stopped_continuity: stopped_continuity.clone(),
+            stopped_mode_settled: stopped_mode_settled.clone(),
             draining: draining.clone(),
             failure: failure.clone(),
             worker: Mutex::new(None),
@@ -862,6 +864,8 @@ impl LocalHandle {
                 ) {
                     *stopped_continuity.lock().unwrap_or_else(|p| p.into_inner()) = continuity;
                 }
+                stopped_mode_settled
+                    .store(actor.adapter.permission_mode_settled(), Ordering::Release);
                 completed.store(native_closed && direct_closed, Ordering::Release);
                 if native_closed && direct_closed {
                     if !parked
@@ -1964,6 +1968,10 @@ impl LocalHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    pub(super) fn stopped_mode_settled(&self) -> bool {
+        self.is_completed() && self.0.stopped_mode_settled.load(Ordering::Acquire)
     }
 
     pub(super) fn stopped_claude_settings(
