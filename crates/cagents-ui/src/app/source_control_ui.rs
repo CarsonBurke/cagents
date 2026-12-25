@@ -63,6 +63,14 @@ impl SecondarySource {
         self.dirty = false;
         self.read_at = None;
     }
+
+    /// Whether its folder's rows are for another filter than `query`, and
+    /// nothing reads it again by `at`.
+    fn owes_filter(&self, query: &str, at: Instant) -> bool {
+        self.cancel.is_none()
+            && self.read_at.is_none_or(|due| due > at)
+            && filtered_otherwise(&self.model, query)
+    }
 }
 
 impl InspectorSources {
@@ -333,8 +341,7 @@ impl Cagents {
 
     /// Unless a read or a change is under way that reads it anyway.
     fn owe_device_source_read(&mut self) {
-        if self.refresh_ui.source_cancel.is_some() || self.refresh_ui.source_reload.due().is_some()
-        {
+        if self.refresh_ui.source_cancel.is_some() {
             return;
         }
         let Some(source) = self
@@ -345,6 +352,19 @@ impl Cagents {
         else {
             return;
         };
+        let due = self.refresh_ui.source_reload.due();
+        // Every pane shares the filter, so another can have changed it.
+        if filtered_otherwise(source, self.sidebar_state.files_query()) {
+            let at = Instant::now() + DEVICE_FOLDER_SEARCH_SETTLE;
+            if due.is_none_or(|due| due > at) {
+                let key = source.key.clone();
+                self.settle_device_folder_search(&key);
+            }
+            return;
+        }
+        if due.is_some() {
+            return;
+        }
         // A folder project's filter searches all of it. Its results stand
         // until the filter changes or the window regains focus rather than
         // being searched for again each time.
@@ -687,6 +707,19 @@ impl Cagents {
             .map(|entry| &entry.model)
     }
 
+    /// Whether the last read of `key` failed. Rows it still shows are from
+    /// an earlier one.
+    pub(super) fn source_read_failed(&self, key: &ActiveWorktreeKey) -> bool {
+        if self.source_control_is_bound(key) {
+            self.refresh_ui.source_failed
+        } else {
+            self.inspector_sources
+                .entries
+                .get(key)
+                .is_some_and(|entry| entry.failed)
+        }
+    }
+
     /// Mutable counterpart to [`Self::source_control_model`].
     pub(super) fn source_control_model_mut(
         &mut self,
@@ -761,6 +794,15 @@ impl Cagents {
             };
             if needs_start {
                 tasks.push(self.secondary_source_snapshot_task(key));
+            } else if crate::device::is_remote() {
+                // Every pane shares the filter, so another can have changed
+                // it, and a filter's results are not otherwise read again.
+                let at = Instant::now() + DEVICE_FOLDER_SEARCH_SETTLE;
+                if let Some(entry) = self.inspector_sources.entries.get_mut(&key)
+                    && entry.owes_filter(self.sidebar_state.files_query(), at)
+                {
+                    entry.read_at = Some(at);
+                }
             }
         }
         Task::batch(tasks)
@@ -968,6 +1010,14 @@ pub(super) fn folder_outlasts_failed_read(source: &SourceControlModel, query: &s
         && source
             .folder_listing()
             .is_some_and(|listing| listing.query == query)
+}
+
+/// Whether `source` shows a folder project's files for another filter than
+/// `query`.
+fn filtered_otherwise(source: &SourceControlModel, query: &str) -> bool {
+    source
+        .folder_listing()
+        .is_some_and(|listing| listing.query != query)
 }
 
 /// Leaves `source` the rows it has after a read that failed, and says that

@@ -2022,7 +2022,7 @@ impl Cagents {
     /// The source control or files of `source` for `card`'s inspector, scoped
     /// to `card` so multiple open inspectors on the same worktree never share
     /// a `widget::Id`.
-    fn workspace_panel_for<'a>(
+    pub(super) fn workspace_panel_for<'a>(
         &'a self,
         card: CardId,
         view: WorkspaceView,
@@ -2031,7 +2031,7 @@ impl Cagents {
     ) -> sidebar::InspectorPanel<'a> {
         let scope = sidebar::PanelScope::Pane(card);
         let modal = self.modal_is_open();
-        match view {
+        let mut panel = match view {
             // The search is a view of its own, not one of the list's.
             WorkspaceView::Files | WorkspaceView::Search => sidebar::files_inspector_panel_for(
                 &self.sidebar_model,
@@ -2054,7 +2054,33 @@ impl Cagents {
                 scope,
                 modal,
             ),
+        };
+        // A read that failed with nothing to keep says so in place of rows.
+        if source.is_some_and(|source| {
+            matches!(source.data_state, sidebar::SidebarDataState::Ready)
+                && self.source_read_failed(&source.key)
+        }) {
+            let kept = design::caption(match view {
+                WorkspaceView::Files | WorkspaceView::Search => {
+                    "Couldn’t refresh these files, so they may be out of date."
+                }
+                WorkspaceView::SourceControl => {
+                    "Couldn’t refresh these changes, so they may be out of date."
+                }
+            })
+            .wrapping(iced::widget::text::Wrapping::Word);
+            panel.notices = Some(
+                widget::column::with_capacity(2)
+                    .push(
+                        widget::container(kept)
+                            .padding([0.0, 0.0, space::XS, 0.0])
+                            .width(Length::Fill),
+                    )
+                    .push_maybe(panel.notices)
+                    .into(),
+            );
         }
+        panel
     }
 
     /// An editor pane's Problems and its definition or references results,
