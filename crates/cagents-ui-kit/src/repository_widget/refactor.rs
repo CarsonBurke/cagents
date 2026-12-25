@@ -154,6 +154,8 @@ pub(super) struct Done {
 
 /// What stands under the editor about changes across files.
 pub(super) enum RefactorNotice<'a> {
+    /// The files being changed, which may take a while where there are many.
+    Writing(String),
     Said(&'a Said),
     Done(&'a Done),
 }
@@ -201,6 +203,14 @@ pub(super) struct Refactors {
 impl RepositoryRuntime {
     /// What to say under the editor about the last change, if anything.
     pub(super) fn refactor_notice(&self) -> Option<RefactorNotice<'_>> {
+        if let Some(running) = &self.refactors.running {
+            let files = counted_files(running.change.files());
+            return Some(RefactorNotice::Writing(if running.back {
+                format!("Putting back {files}\u{2026}")
+            } else {
+                format!("Changing {files}\u{2026}")
+            }));
+        }
         if let Some(said) = &self.refactors.said
             && said.caret == self.cursor_position()
         {

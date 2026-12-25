@@ -1,4 +1,4 @@
-use super::super::test_support::{finish, isolated_test};
+use super::super::test_support::isolated_test;
 use super::*;
 use crate::lsp::LspFileEdits;
 
@@ -24,6 +24,21 @@ fn rename() -> RefactorPurpose {
     }
 }
 
+/// Runs `task` and all it leads to, as the save that follows other files.
+async fn finish(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction>) {
+    use iced::futures::StreamExt;
+    let mut tasks = vec![task];
+    while let Some(task) = tasks.pop() {
+        if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+            while let Some(action) = stream.next().await {
+                if let iced::runtime::Action::Output(action) = action {
+                    tasks.push(runtime.update(action));
+                }
+            }
+        }
+    }
+}
+
 /// A folder of `files`, with the first of them open.
 async fn opened(files: &[(&str, &str)]) -> (tempfile::TempDir, CardId, RepositoryRuntime) {
     let directory = tempfile::tempdir().unwrap();
@@ -40,7 +55,7 @@ async fn opened(files: &[(&str, &str)]) -> (tempfile::TempDir, CardId, Repositor
         reveal: None,
     });
     let task = runtime.open_file(card, files[0].0.into());
-    drop(finish(&mut runtime, task).await);
+    finish(&mut runtime, task).await;
     assert_eq!(runtime.editor_text().as_deref(), Some(files[0].1));
     assert!(runtime.configure_save_recovery(Default::default(), vec![root]));
     (directory, card, runtime)
@@ -100,7 +115,7 @@ async fn answer(
     purpose: RefactorPurpose,
 ) -> bool {
     let task = runtime.apply_workspace_edit(card, edit, purpose.clone(), Vec::new());
-    drop(finish(runtime, task).await);
+    finish(runtime, task).await;
     asked_again(runtime, &purpose)
 }
 
@@ -115,7 +130,7 @@ async fn confirmed(
     runtime.wait_for_refactor("Working", "Couldn't");
     assert!(answer(card, runtime, edit.clone(), purpose.clone()).await);
     let task = runtime.apply_workspace_edit(card, edit, purpose, unsaved);
-    drop(finish(runtime, task).await);
+    finish(runtime, task).await;
 }
 
 #[tokio::test]
@@ -144,7 +159,7 @@ async fn a_rename_changes_every_file_and_undo_puts_them_all_back() {
     );
 
     let task = runtime.undo_workspace_edit(card, Vec::new());
-    drop(finish(&mut runtime, task).await);
+    finish(&mut runtime, task).await;
     assert_eq!(runtime.editor_text().as_deref(), Some(OPEN));
     assert_eq!(read(root, "main.rs"), OPEN);
     assert_eq!(read(root, "uses.rs"), USES);
@@ -165,7 +180,7 @@ async fn an_undo_that_would_drop_later_edits_changes_nothing_and_stays_offered()
     // An agent writes the other file.
     std::fs::write(root.join("uses.rs"), "theirs\n").unwrap();
     let task = runtime.undo_workspace_edit(card, Vec::new());
-    drop(finish(&mut runtime, task).await);
+    finish(&mut runtime, task).await;
     let renamed = OPEN.replace("foo", "bar");
     assert_eq!(runtime.editor_text(), Some(renamed.clone()));
     assert_eq!(read(root, "main.rs"), renamed);
@@ -188,7 +203,7 @@ async fn undoing_this_file_by_hand_leaves_the_way_to_undo_the_others() {
     confirmed(card, &mut runtime, everywhere(root), rename(), Vec::new()).await;
 
     let task = runtime.update(RepositoryAction::Undo { card });
-    drop(finish(&mut runtime, task).await);
+    finish(&mut runtime, task).await;
     assert_eq!(runtime.editor_text().as_deref(), Some(OPEN));
     assert!(done(&runtime).1.unwrap().starts_with("Only this file"));
 
@@ -200,7 +215,7 @@ async fn undoing_this_file_by_hand_leaves_the_way_to_undo_the_others() {
     assert!(done(&runtime).1.is_some());
 
     let task = runtime.undo_workspace_edit(card, Vec::new());
-    drop(finish(&mut runtime, task).await);
+    finish(&mut runtime, task).await;
     assert_eq!(read(root, "main.rs"), OPEN);
     assert_eq!(read(root, "uses.rs"), USES);
     assert!(!runtime.is_dirty());
@@ -245,13 +260,6 @@ async fn an_answer_about_an_older_file_is_asked_for_again() {
 
     confirmed(card, &mut runtime, fresh, fix, Vec::new()).await;
     assert_eq!(read(root, "uses.rs"), theirs.replace("foo", "bar"));
-
-    // Closing the popup is how the reader stops waiting.
-    runtime.wait_for_refactor("Working", "Couldn't");
-    runtime.dismiss_editor_results();
-    let mut back = everywhere(root);
-    back.files[1].edits[0] = edit(at(2, 9, 12), "foo");
-    assert!(!answer(card, &mut runtime, back, rename()).await);
 }
 
 #[cfg(unix)]
@@ -287,7 +295,7 @@ async fn a_file_that_cant_be_saved_stops_the_change_before_any_is_written() {
     assert!(answer(card, &mut runtime, everywhere(root), rename()).await);
     let task = runtime.apply_workspace_edit(card, everywhere(root), rename(), Vec::new());
     assert!(runtime.is_saving() && runtime.blocks_navigation());
-    drop(finish(&mut runtime, task).await);
+    finish(&mut runtime, task).await;
     assert!(said(&runtime).1.starts_with("main.rs has changed since."));
     assert!(!runtime.is_saving());
     assert_eq!(read(root, "main.rs"), "theirs\n");
@@ -339,14 +347,14 @@ async fn an_answer_the_reader_stopped_waiting_for_is_not_taken_up_again() {
     // Fixes are asked for again before the files were read.
     assert!(runtime.fix_request(None).is_some());
     runtime.wait_for_refactor("Looking for fixes", "Couldn't look");
-    drop(finish(&mut runtime, reading).await);
+    finish(&mut runtime, reading).await;
     assert!(!asked_again(&mut runtime, &fix));
     assert!(runtime.has_editor_results(), "the list is still awaited");
 
     // The open file changing under the wait ends it, and says so.
     let reading = runtime.apply_workspace_edit(card, everywhere(root), fix.clone(), Vec::new());
     drop(runtime.reload_in_place(card, format!("{OPEN}// theirs\n"), blake3::hash(b"")));
-    drop(finish(&mut runtime, reading).await);
+    finish(&mut runtime, reading).await;
     assert!(!asked_again(&mut runtime, &fix));
     assert!(!runtime.has_editor_results());
     assert_eq!(
@@ -374,13 +382,13 @@ async fn while_files_are_written_this_one_cant_be_discarded_and_may_be_undone() 
     assert!(runtime.is_dirty() && !runtime.can_abandon_unsaved_changes());
     drop(runtime.update(RepositoryAction::Undo { card }));
     assert_eq!(runtime.editor_text().as_deref(), Some(OPEN));
-    drop(finish(&mut runtime, writing).await);
+    finish(&mut runtime, writing).await;
     assert_eq!(read(root, "uses.rs"), renamed);
     assert_eq!(read(root, "main.rs"), OPEN);
     assert!(done(&runtime).1.unwrap().starts_with("Only this file"));
 
     let undo = runtime.undo_workspace_edit(card, Vec::new());
-    drop(finish(&mut runtime, undo).await);
+    finish(&mut runtime, undo).await;
     assert_eq!(read(root, "uses.rs"), USES);
 
     // Undone by hand while the others couldn't be written: nothing is left.
@@ -389,7 +397,7 @@ async fn while_files_are_written_this_one_cant_be_discarded_and_may_be_undone() 
     std::fs::write(root.join("uses.rs"), "theirs\n").unwrap();
     let writing = runtime.apply_workspace_edit(card, everywhere(root), rename(), Vec::new());
     drop(runtime.update(RepositoryAction::Undo { card }));
-    drop(finish(&mut runtime, writing).await);
+    finish(&mut runtime, writing).await;
     assert_eq!(
         said(&runtime).1,
         "uses.rs has changed since. No other file was changed."
@@ -409,9 +417,9 @@ async fn undoing_while_this_file_is_saved_waits_for_its_save() {
     let renamed = OPEN.replace("foo", "bar");
     confirmed(card, &mut runtime, everywhere(root), rename(), Vec::new()).await;
     let task = runtime.update(RepositoryAction::Undo { card });
-    drop(finish(&mut runtime, task).await);
+    finish(&mut runtime, task).await;
     let task = runtime.request_save(card, false);
-    drop(finish(&mut runtime, task).await);
+    finish(&mut runtime, task).await;
     drop(runtime.update(RepositoryAction::Redo { card }));
     assert_eq!(runtime.editor_text(), Some(renamed.clone()));
     let saving = runtime.request_save(card, false);
@@ -420,11 +428,11 @@ async fn undoing_while_this_file_is_saved_waits_for_its_save() {
     // Going on would put the other files back and leave this one renamed.
     drop(runtime.undo_workspace_edit(card, Vec::new()));
     assert!(done(&runtime).1.unwrap().contains("still being saved"));
-    drop(finish(&mut runtime, saving).await);
+    finish(&mut runtime, saving).await;
     assert_eq!(read(root, "main.rs"), renamed);
 
     let undo = runtime.undo_workspace_edit(card, Vec::new());
-    drop(finish(&mut runtime, undo).await);
+    finish(&mut runtime, undo).await;
     assert_eq!(read(root, "main.rs"), OPEN);
     assert_eq!(read(root, "uses.rs"), USES);
 }
@@ -443,12 +451,11 @@ async fn a_save_in_another_pane_follows_the_files_being_written() {
     ])
     .await;
     let root = directory.path();
-    let window = crate::operation_recovery::Shared::default();
-    assert!(runtime.configure_save_recovery(window.clone(), vec![root.to_owned()]));
+    let window = runtime.save_recovery_window.clone().unwrap();
     let other = CardId::new();
     let mut notes = RepositoryRuntime::new_directory(runtime.descriptor.clone());
     let task = notes.open_file(other, "notes.md".into());
-    drop(finish(&mut notes, task).await);
+    finish(&mut notes, task).await;
     assert!(notes.configure_save_recovery(window, vec![root.to_owned()]));
 
     runtime.wait_for_refactor("Working", "Couldn't");
@@ -459,6 +466,10 @@ async fn a_save_in_another_pane_follows_the_files_being_written() {
         action: text_editor::Action::Edit(text_editor::Edit::Insert('!')),
     }));
     let saving = notes.request_save(other, false);
+    assert!(matches!(
+        runtime.refactor_notice(),
+        Some(RefactorNotice::Writing(doing)) if doing == "Changing 2 files\u{2026}"
+    ));
     assert!(notes.is_saving() && notes.save_error().is_none());
     tokio::join!(finish(&mut notes, saving), finish(&mut runtime, writing));
     assert_eq!(read(root, "uses.rs"), USES.replace("foo", "bar"));

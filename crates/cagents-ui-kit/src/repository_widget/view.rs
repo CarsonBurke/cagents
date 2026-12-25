@@ -2133,6 +2133,7 @@ fn refactor_notice(
 ) -> Option<Element<'_, RepositoryAction>> {
     use crate::ui_controls::button;
     Some(match runtime.refactor_notice()? {
+        RefactorNotice::Writing(doing) => notice(None, doing.into(), None, Vec::new()),
         RefactorNotice::Said(said) => notice(
             Some(said.heading.as_str()),
             said.detail.as_str().into(),
