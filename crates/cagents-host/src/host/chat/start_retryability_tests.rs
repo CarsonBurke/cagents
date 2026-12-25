@@ -712,6 +712,68 @@ fn an_unmatched_ended_actor_waits_for_a_restart_rather_than_a_retry() {
     assert!(host.lock().unwrap().chats.is_empty());
 }
 
+/// Only the ended actor's own record names the terminal that was paired with
+/// it. Reopen refuses that chat, so a window isn't told that it stopped.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_chat_whose_ended_actor_had_a_paired_terminal_is_not_said_to_have_stopped() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let Some(root) =
+        isolated("a_chat_whose_ended_actor_had_a_paired_terminal_is_not_said_to_have_stopped")
+    else {
+        return;
+    };
+    let (host, proof) = setup(&root, "paired-actor");
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let mut provider = FixtureServer(
+        Command::new("/bin/sleep")
+            .arg("120")
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    );
+    let process = crate::daemon::holder_registry::Process::read(provider.0.id() as i32).unwrap();
+    provider.0.kill().unwrap();
+    provider.0.wait().unwrap();
+    let earlier = HostSessionProof {
+        host_incarnation: "earlier-in-this-boot".into(),
+        ..proof
+    };
+    for paired in [false, true] {
+        let mut source = retained_claude_source(&root, &earlier);
+        source.id = TerminalId::new();
+        let mut issued = source.clone();
+        if paired {
+            let recipe = source.launch.recipe.clone();
+            issued.terminal = Some(Box::new(crate::model::TerminalSession {
+                id: TerminalId::new(),
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+                launch: recipe.clone(),
+                transcript_path: None,
+                resume_hint: None,
+                continuity: crate::model::TerminalContinuity::RelaunchAvailable {
+                    recipe,
+                    last_exit: None,
+                },
+            }));
+        }
+        ended_claude_census(&host, &issued, process.clone());
+        assert!(super::retained_resume::provider_ended(&host, &source).unwrap());
+        assert_eq!(
+            super::retained_resume::ended_saved_chat(&host, &source),
+            !paired
+        );
+    }
+}
+
 #[test]
 #[cfg_attr(
     target_os = "macos",

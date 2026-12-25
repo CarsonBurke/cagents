@@ -363,17 +363,7 @@ fn abandoned_for_start(
     proof: &HostSessionProof,
 ) -> Result<(), SetupError> {
     let issued = ownership.source();
-    if ownership.is_pending()
-        || issued.id != source.id
-        || ownership.owner().terminal != source.id
-        || !crate::chat::runtime::supports_retained_json_lines(issued.launch.provider)
-        || issued.launch.provider != source.launch.provider
-        || issued.launch.recipe != source.launch.recipe
-        || issued
-            .launch
-            .session_id
-            .as_ref()
-            .is_some_and(|id| Some(id) != source.launch.session_id.as_ref())
+    if !ran_exactly(ownership, source)
         || issued
             .terminal
             .as_deref()
@@ -399,6 +389,52 @@ fn abandoned_for_start(
         .scope()
         .map_err(|_| "The ended Claude actor has no captured physical account identity")?;
     same_account_home_for_start(source, captured)
+}
+
+/// Whether `ownership` is of an actor that ran `source`'s exact launch.
+fn ran_exactly(ownership: &NativeActorOwnership, source: &Session) -> bool {
+    let issued = ownership.source();
+    !ownership.is_pending()
+        && issued.id == source.id
+        && ownership.owner().terminal == source.id
+        && crate::chat::runtime::supports_retained_json_lines(issued.launch.provider)
+        && issued.launch.provider == source.launch.provider
+        && issued.launch.recipe == source.launch.recipe
+        && issued
+            .launch
+            .session_id
+            .as_ref()
+            .is_none_or(|id| Some(id) == source.launch.session_id.as_ref())
+}
+
+/// Whether every actor of `source` on this boot ran its exact launch with no
+/// terminal paired to it. Only the actor's own record may name that terminal,
+/// which can still hold the conversation, so Reopen refuses then.
+fn ran_unpaired(host: &SharedHost, source: &Session) -> Result<bool, String> {
+    let boot = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .proof()
+        .boot_id
+        .clone();
+    let registry = super::super::agent_execution::registry(host)?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let mut after = None;
+    loop {
+        let page =
+            registry.native_actor_ownerships_in(after, 128, ActorCensus::Allocation(source.id))?;
+        let Some(last) = page.last() else {
+            return Ok(true);
+        };
+        after = Some(last.actor());
+        if page.iter().any(|ownership| {
+            ownership.source().id == source.id
+                && ownership.owner().boot == boot
+                && !(ran_exactly(ownership, source) && ownership.source().terminal.is_none())
+        }) {
+            return Ok(false);
+        }
+    }
 }
 
 /// Whether `terminal` is the console of the agent that ran in `source`. It
@@ -501,16 +537,21 @@ pub(super) fn ended_saved_chat(host: &SharedHost, source: &Session) -> bool {
     let waits_for_the_person = || -> Result<bool, String> {
         let registry = super::super::agent_execution::registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        // An agent is bound to its chat only once its launch is confirmed.
+        if registry.has_agent_launch_for_session(source.id)? {
+            return Ok(false);
+        }
         let Some(agent) = registry.agent_for_session(source.id)? else {
             return Ok(true);
         };
         Ok(!agent.closed
             && agent.console.is_none()
-            && registry.pending_agent_launch(agent.id)?.is_none()
             && !registry.cut_off_sessions_going_on()?.contains(&source.id))
     };
     waits_for_the_person().unwrap_or(false)
-        && (super::from_earlier_boot(host, source) || provider_ended(host, source).unwrap_or(false))
+        && (super::from_earlier_boot(host, source)
+            || ran_unpaired(host, source).unwrap_or(false)
+                && provider_ended(host, source).unwrap_or(false))
 }
 
 pub(super) fn inspect_resume_retirement_for_start(

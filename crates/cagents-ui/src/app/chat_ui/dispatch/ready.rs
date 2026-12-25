@@ -1016,13 +1016,16 @@ impl Cagents {
                 } else {
                     self.chat_ui.fresh_offers.remove(&target.card);
                 }
-                // A chat that only couldn't be reached still has its saved
-                // conversation to read, so it opens as one that isn't
-                // connected rather than as a pane that failed.
+                // A chat that only couldn't be reached, or that stopped with
+                // its service, still has its saved conversation to read, so
+                // it opens as one that isn't connected rather than as a pane
+                // that failed.
                 // One another window handed over, or whose place couldn't be
                 // saved, was reached: that failure stays the pane's own.
-                if failure.recovery == chat::Recovery::Retry
-                    && !account_removed
+                if matches!(
+                    failure.recovery,
+                    chat::Recovery::Retry | chat::Recovery::DaemonLost
+                ) && !account_removed
                     && attempt.shared_attachment.is_none()
                     && !attempt.upgrade_unsaved
                     && matches!(
