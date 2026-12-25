@@ -844,6 +844,18 @@ fn a_label_mutes_its_verb_and_place_around_the_matches() {
             (" · cagents", false)
         ]
     );
+    assert_eq!(
+        text(label, "Focus pane: Build", true),
+        [
+            ("Focus pane: ", false),
+            ("Build", true),
+            (" · cagents", false)
+        ]
+    );
+    assert_eq!(
+        text("Settings: Keyboard", "Settings:Keyboard", false),
+        [("Settings: ", false), ("Keyboard", true)]
+    );
     // A command has no place to mute, and its matches stand alone.
     assert_eq!(text("New terminal", "term", false), [("term", true)]);
 }
@@ -1271,6 +1283,155 @@ fn what_is_typed_finds_what_it_means_first() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Typing an entry's displayed label verbatim (including its kind prefix and
+/// colon, with or without the following space) finds that entry first and runs
+/// it on Enter, without breaking literal colons or Go to line mode.
+#[test]
+fn typing_displayed_labels_with_kind_prefixes_finds_their_entries_first() {
+    let (mut app, _directory) = ranked_app();
+    let project = app.sidebar_model.projects[0].id;
+    app.sidebar_model.projects.push(
+        SidebarProject::new(
+            ProjectId::new(),
+            RepositoryId::new(),
+            "acme".into(),
+            PathBuf::from("/palette-acme-folder"),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_kind(ProjectKind::Folder),
+    );
+    app.sidebar_model.projects[0]
+        .worktrees
+        .push(SidebarWorktree::from_durable(
+            crate::model::WorktreeId::new(),
+            PathBuf::from("/palette-feat-worktree"),
+            Some("feat".into()),
+        ));
+    let mut notes = super::super::tests::terminal_card_state();
+    notes.title = "notes".into();
+    let mut local = super::super::tests::terminal_card_state();
+    local.title = "localhost:3000".into();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.cards.push(notes.clone());
+    durable.cards.push(local.clone());
+    durable.channels.push(crate::model::ProjectChannel {
+        title_source: Default::default(),
+        id: crate::model::ChannelId::new(),
+        project_id: project,
+        title: "main".into(),
+        ordinal: 99,
+        shared: false,
+        cards: vec![notes.id, local.id],
+        focused: None,
+        checkout: None,
+    });
+    app.index_cards();
+    app.refresh_sidebar_channels();
+    app.refresh_palette();
+
+    let mut wrong = Vec::new();
+    for (query, expected) in [
+        ("Settings: Keyboard", "Settings: Keyboard"),
+        ("Settings:Keyboard", "Settings: Keyboard"),
+        ("Settings: key", "Settings: Keyboard"),
+        (
+            "Settings: Closing & restarting",
+            "Settings: Closing & restarting",
+        ),
+        ("keyboard", "Settings: Keyboard"),
+        ("settings keyboard", "Settings: Keyboard"),
+        ("Open project: acme", "Open project: acme"),
+        ("Open project:acme", "Open project: acme"),
+        ("Open channel: main", "Open channel: main · cagents"),
+        (
+            "Open channel: main · cagents",
+            "Open channel: main · cagents",
+        ),
+        ("Open worktree: main", "Open worktree: main · cagents"),
+        ("Open worktree: feat", "Open worktree: feat · cagents"),
+        (
+            "Open worktree: feat · cagents",
+            "Open worktree: feat · cagents",
+        ),
+        ("Focus pane: notes", "Focus pane: notes · main · cagents"),
+        (
+            "Focus pane: notes · main · cagents",
+            "Focus pane: notes · main · cagents",
+        ),
+        (
+            "localhost:3000",
+            "Focus pane: localhost:3000 · main · cagents",
+        ),
+        (
+            "Focus pane: localhost:3000",
+            "Focus pane: localhost:3000 · main · cagents",
+        ),
+    ] {
+        drop(app.update_palette(Action::Query(query.into())));
+        let found = app
+            .palette
+            .results()
+            .next()
+            .map(|entry| entry.label.clone());
+        if found.as_deref() != Some(expected) {
+            wrong.push(format!("{query:?} found {found:?}, not {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    for (prefix_query, expected_prefix) in [
+        ("Settings:", "Settings: "),
+        ("Open project:", "Open project: "),
+        ("Open channel:", "Open channel: "),
+        ("Open worktree:", "Open worktree: "),
+        ("Focus pane:", "Focus pane: "),
+    ] {
+        drop(app.update_palette(Action::Query(prefix_query.into())));
+        let labels: Vec<_> = app
+            .palette
+            .results()
+            .map(|entry| entry.label.as_str())
+            .collect();
+        assert!(!labels.is_empty(), "{prefix_query} must list its entries");
+        assert!(
+            labels
+                .iter()
+                .all(|label| label.starts_with(expected_prefix)),
+            "{prefix_query} matched unrelated entries: {labels:?}"
+        );
+    }
+
+    // Pressing Enter after typing the exact displayed label runs that entry.
+    drop(app.update_palette(Action::Query("Settings: Keyboard".into())));
+    drop(app.update(Message::Palette(Action::Submit)));
+    assert!(!app.palette.is_open());
+    let front = app.workspace.focused().unwrap();
+    assert!(matches!(app.cards.get(&front), Some(CardRuntime::Settings)));
+    assert_eq!(app.settings_ui.category, SettingsCategory::Keyboard);
+
+    // Leading `:` stays Go to line mode.
+    let (mut editor_app, editor_card) = diagnostic_palette_fixture();
+    let lines = "line\n".repeat(50);
+    let (runtime, _) =
+        repository_widget::RepositoryRuntime::open_fixture(editor_card, "notes.txt", &lines);
+    editor_app.card_state_mut(editor_card).unwrap().kind =
+        CardKind::Repository(runtime.descriptor.clone());
+    editor_app
+        .cards
+        .insert(editor_card, CardRuntime::Repository(Box::new(runtime)));
+    drop(editor_app.update_palette(Action::Open));
+    drop(editor_app.update_palette(Action::Query(":42".into())));
+    assert_eq!(
+        editor_app
+            .palette
+            .results()
+            .map(|entry| entry.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Go to line 42"]
+    );
 }
 
 /// The mode Claude Code calls Don't ask is found by that name and by the one
