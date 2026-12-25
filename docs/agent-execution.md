@@ -262,10 +262,14 @@ These runs don't go on by themselves:
 - one whose prompt may never have reached the provider
 - one you had asked to stop
 - one of an agent you took over by writing to it
-- one of an automation that was paused, changed or removed since
+- one of an automation that was removed or changed since, or paused if its
+  schedule or an event started the run
 
 After a restart they go on one after another, a few seconds apart, so that a
 computer that has just started doesn't open every conversation at once.
+
+Until the computer restarts, some agents can't go on because cagents can't tell
+whether their provider still runs.
 
 If a daemon restart loses proof of a prompt's outcome and the run can't go on,
 as when its conversation can't be reopened or its earlier process may still be

@@ -1980,9 +1980,11 @@ replies again.
 
 **Restart background service** asks first. Its chats and terminals close, and what
 their agents are doing stops, with any subagents and commands. You can resume a
-chat afterwards if its agent saved it. Files and drafts are kept. cagents never
-restarts it by itself because it doesn't reply. From a terminal, use
-`cagents daemon restart`.
+chat afterwards if its agent saved it. Agents given a task by another agent, the
+command line or a phone may go on by themselves, in the mode they had
+([Results and retries](agent-execution.md#results-and-retries)). Files and drafts
+are kept. cagents never restarts it by itself because it doesn't reply. From a
+terminal, use `cagents daemon restart`.
 
 ### Alerts while windows are closed
 
@@ -2221,6 +2223,11 @@ computer the window runs on. For another computer, such as one no one logs in
 to, run `cagents daemon boot enable --resume-sessions` there, for example over
 SSH: it also starts that computer's daemon when it starts.
 
+Agents given a task by another agent, the command line or a phone need no
+setting: one cut off in the middle of it goes on by itself, in the mode it had
+([Results and retries](agent-execution.md#results-and-retries)). Agent
+apps in terminals, such as Claude Code, aren't reopened.
+
 After a restart, every stopped chat and agent is resumed, as
 `cagents resume --all` would, also those that had stopped before the restart. It
 happens as soon as cagents' background service starts: with the computer, if you
@@ -2288,10 +2295,10 @@ it.
 
 Opening an image shows it over the chat. An outline shows that a key brought the
 keyboard to it, and the line below the image says which keys act there. **Left**
-and **Right** go through the images beside it, and **Tab** goes on to the
-commands above it. **Escape** closes it, from the message box too. Closed with a
-key, it returns the keyboard to the thumbnail a key opened it from, and brings
-that back into view.
+and **Right** go through the images beside it, or through all the pictures of
+the answer it is in, and **Tab** goes on to the commands above it. **Escape**
+closes it, from the message box too. Closed with a key, it returns the keyboard
+to the thumbnail a key opened it from, and brings that back into view.
 
 cagents keeps the images you attach, up to 4096 of them and 2 GiB on each computer.
 When that is full, new ones are refused; none is deleted by itself. To make room,
