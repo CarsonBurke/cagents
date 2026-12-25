@@ -30,9 +30,11 @@ const RESUME_CHAT_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a conversation may take to go on under another account.
 const CONTINUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 
+#[derive(Clone, Copy)]
 struct RequestBudget {
     max_write_time: Option<Duration>,
-    reply: Instant,
+    /// None is for as long as a person takes to approve it.
+    reply: Option<Instant>,
 }
 
 impl ControlClient {
@@ -828,7 +830,7 @@ impl ControlClient {
             sign_here,
             Some(RequestBudget {
                 max_write_time: Some(super::io_timeout()),
-                reply: now + super::TERMINAL_SPAWN_REPLY_TIMEOUT,
+                reply: Some(now + super::TERMINAL_SPAWN_REPLY_TIMEOUT),
             }),
         );
         self.restore_request_timeouts(reply)?
@@ -865,7 +867,24 @@ impl ControlClient {
             sign_here,
             Some(RequestBudget {
                 max_write_time: None,
-                reply: deadline,
+                reply: Some(deadline),
+            }),
+        );
+        self.restore_request_timeouts(result)
+    }
+
+    /// [`Self::request_named`], waiting without the short read timeout while a
+    /// sandboxed session asks the person to approve it.
+    pub(super) fn request_named_awaiting_approval<R: Operation>(
+        &mut self,
+        request: R,
+    ) -> Result<Option<R::Reply>, ControlError> {
+        let result = self.request_named_at(
+            request,
+            sign_here,
+            Some(RequestBudget {
+                max_write_time: Some(super::io_timeout()),
+                reply: None,
             }),
         );
         self.restore_request_timeouts(result)
@@ -891,11 +910,28 @@ impl ControlClient {
         sign: Signer,
         budget: Option<RequestBudget>,
     ) -> Result<Option<R::Reply>, ControlError> {
+        // The request carries what the device gave this connection for the
+        // calling session, which another connection has to prove again.
+        if self.device_peer.is_some() {
+            return self.request_named_on_connection(&request, sign, budget);
+        }
+        let end = budget.and_then(|budget| budget.reply);
+        self.ask_as(request.asked(), end, |client| {
+            client.request_named_on_connection(&request, sign, budget)
+        })
+    }
+
+    fn request_named_on_connection<R: Operation>(
+        &mut self,
+        request: &R,
+        sign: Signer,
+        budget: Option<RequestBudget>,
+    ) -> Result<Option<R::Reply>, ControlError> {
         let capability = R::CAPABILITY;
         if !self.supports(capability) {
             return Ok(None);
         }
-        let deadline = budget.as_ref().map(|budget| budget.reply);
+        let deadline = budget.and_then(|budget| budget.reply);
         self.renew_device_peer(sign, deadline)?;
         let request_id = self.take_request_id();
         let request = NamedEnvelope::new(
@@ -905,13 +941,19 @@ impl ControlClient {
             capability,
             request,
         )?;
+        if budget.is_some_and(|budget| budget.reply.is_none()) {
+            self.stream
+                .set_read_timeout(None)
+                .map_err(ControlError::Configure)?;
+        }
         let timeout = deadline
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             .or_else(|| self.stream.read_timeout().ok().flatten());
-        if let Some(budget) = budget {
-            let write_deadline = budget.max_write_time.map_or(budget.reply, |timeout| {
-                budget.reply.min(Instant::now() + timeout)
-            });
+        let write_deadline = budget.and_then(|budget| {
+            let written = budget.max_write_time.map(|time| Instant::now() + time);
+            written.into_iter().chain(budget.reply).min()
+        });
+        if let Some(write_deadline) = write_deadline {
             write_frame(
                 &mut DeadlineWriter::new(&mut self.stream, write_deadline),
                 &request.wire(),

@@ -9,12 +9,12 @@
 //! The window keeps this with its workspace, so it survives a restart, for
 //! every closed chat, for as long as [`KeptChatDraft::RETENTION_MS`]. Only
 //! what the reader confirmed a close discards is not kept. Attachments its
-//! device never received are kept too, but only as long as the window: see
-//! [`State::kept_attachments`].
+//! device never received are kept too, in [`State::kept_attachments`], and
+//! only as long as this window's files last.
 use super::*;
 use crate::model::{ConfirmedQueueSource, KeptChatDraft, SentAfter, UnconfirmedMessage};
 
-/// The most memory the images closed chats' devices never received take. The
+/// The most room the images closed chats' devices never received take. The
 /// oldest give way, and the chat closed last always keeps its own.
 const KEPT_ATTACHMENT_BYTES: usize = if cfg!(test) { 1 << 20 } else { 256 << 20 };
 
@@ -33,7 +33,8 @@ pub(in crate::app) enum KeptWork {
     Nothing,
     /// All of it is saved with the window.
     Saved,
-    /// Some of it is attachments a device never received, which nothing saves.
+    /// Some of it is attachments a device never received. This window has them
+    /// again after an update or a crash, and nothing else does.
     UntilWindowCloses,
 }
 
@@ -1563,7 +1564,7 @@ impl Runtime {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::app) mod tests {
     use super::super::tests::{
         KNOWN_THREAD, answer_start, attach_start, chat_runtime, chat_sending_its_first_message,
         draft_chat_in, fixture_handle, live_chat_in, submit, write,
@@ -1670,7 +1671,7 @@ mod tests {
 
     /// Closes `card` as its close button does, which has nothing to ask, and
     /// checks the card is gone.
-    fn close(app: &mut Cagents, card: CardId) {
+    pub(in crate::app) fn close(app: &mut Cagents, card: CardId) {
         drop(app.update(Message::EndCard(card)));
         assert!(!app.chat_close_asked(card), "the close asks a question");
         finish_close(app, card);
@@ -1678,7 +1679,7 @@ mod tests {
 
     /// [`close`], for a chat that still works or sends: its close asks first,
     /// and this confirms it.
-    fn close_confirmed(app: &mut Cagents, card: CardId) {
+    pub(in crate::app) fn close_confirmed(app: &mut Cagents, card: CardId) {
         drop(app.update(Message::EndCard(card)));
         assert!(app.chat_close_asked(card), "the close asks no question");
         drop(app.update(Message::ConfirmChatClose));
@@ -1775,7 +1776,7 @@ mod tests {
     }
 
     /// The conversation `card` held, as history lists it once its card closed.
-    fn saved(app: &Cagents, card: CardId) -> SavedConversation {
+    pub(in crate::app) fn saved(app: &Cagents, card: CardId) -> SavedConversation {
         let CardKind::Chat(mut session) = app.card_state(card).unwrap().kind.clone() else {
             panic!("a chat");
         };
@@ -1888,17 +1889,12 @@ mod tests {
         assert_eq!(app.window_close_transient_blocker(), None);
     }
 
-    #[test]
-    fn an_exact_return_keeps_the_draft_across_terminal_projection_and_switch_back() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let directory = tempfile::tempdir().unwrap();
-        let card = live_chat_in(
-            &mut app,
-            Provider::Claude,
-            directory.path(),
-            Some("68f91b66-a707-41cc-8a69-d55bc9fc1d2e"),
-        );
-        write(&mut app, card, "Native draft");
+    /// Has the conversation in `card` go on in a terminal there. What it was
+    /// and the terminal.
+    pub(in crate::app) fn switch_to_terminal(
+        app: &mut Cagents,
+        card: CardId,
+    ) -> (chat::Session, TerminalSession) {
         let original = app.chat_return_session(card).unwrap();
         let mut terminal = return_terminal(&original).unwrap();
         let proof = original.proof.as_ref().unwrap();
@@ -1913,6 +1909,21 @@ mod tests {
             target,
             Ok(Box::new(terminal.clone())),
         )));
+        (original, terminal)
+    }
+
+    #[test]
+    fn an_exact_return_keeps_the_draft_across_terminal_projection_and_switch_back() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let card = live_chat_in(
+            &mut app,
+            Provider::Claude,
+            directory.path(),
+            Some("68f91b66-a707-41cc-8a69-d55bc9fc1d2e"),
+        );
+        write(&mut app, card, "Native draft");
+        let (original, terminal) = switch_to_terminal(&mut app, card);
         let origin = app.terminal_return_draft(terminal.id, None).unwrap();
         assert_eq!(
             app.persistent_workspace().kept_chat_drafts[&origin].text,

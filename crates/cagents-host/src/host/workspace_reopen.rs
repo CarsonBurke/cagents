@@ -86,7 +86,8 @@ fn reopen_step(host: &SharedHost, stop: &AtomicBool) -> Result<Step, String> {
         state.workspace_reopening
     };
     if reopening {
-        let (workspace, _) = open_workspace(false, true).map_err(|error| error.to_string())?;
+        let (workspace, _) = open_workspace(false, true, super::UnopenedWorkspace::Left)
+            .map_err(|error| error.to_string())?;
         return Ok(if !adopt_workspace_after_reopen(host, workspace, stop) {
             Step::AwaitingAdmission
         } else if super::workspace_reopening(host) {

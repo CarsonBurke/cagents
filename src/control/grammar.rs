@@ -507,6 +507,11 @@ pub enum TopCommand {
         #[arg(help = "Detached update job ID.")]
         job_id: String,
     },
+    /// Go on with this version where a package manager put it over a running
+    /// one.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    FinishPackageUpgrade,
     /// Finish an accepted Linux application update after the updater exits.
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
@@ -1805,5 +1810,23 @@ mod tests {
                 command: CandidateCommand::Create { description, .. }
             } if description.description.as_deref() == Some("- item")
         ));
+    }
+
+    #[test]
+    fn agent_spawn_help_describes_directory_and_channel_defaults() {
+        let error = Cli::parse_arguments(["cagents", "agent", "spawn", "--help"]).unwrap_err();
+        assert_eq!(error.kind(), ClapErrorKind::DisplayHelp);
+        let help = error
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for expected in [
+            "defaults to the one containing the agent's directory, or --channel's project when --directory is omitted outside any open project",
+            "defaults to --worktree or --channel's bound worktree (unless --project names another project), else the current directory when inside the chosen project, else the --project path or the chosen project's main checkout",
+            "Without --directory, a channel bound to a worktree starts there unless --project names another project; without --project either, an unbound channel starts in its project's main checkout from outside any open project",
+        ] {
+            assert!(help.contains(expected), "missing {expected:?} in: {help}");
+        }
     }
 }

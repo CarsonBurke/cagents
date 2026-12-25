@@ -90,13 +90,51 @@ pub struct Source {
     github_https: bool,
 }
 
+/// What the command to clone starts with, before its address.
+const COMMAND: &str = "git clone ";
+
+/// What the tokens of GitHub and GitLab start with.
+const TOKENS: [&str; 7] = [
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+];
+
+/// Whether `typed`, finished or not, may hold a password or a token: any login
+/// but Git's own over SSH, or what may yet become one, what a server can be
+/// told after a `?` or a `#`, and everything around the address, such as an
+/// option of the command.
+pub fn may_hold_secret(typed: &str) -> bool {
+    const SCHEMES: [&str; 3] = ["https://", "http://", "ssh://"];
+    let typed = typed.trim();
+    let typed = typed.strip_prefix(COMMAND).unwrap_or(typed).trim();
+    // Not the colon of a scheme, or the space of the command, that is only
+    // half there.
+    if COMMAND.starts_with(typed) || SCHEMES.iter().any(|scheme| scheme.starts_with(typed)) {
+        return false;
+    }
+    let address = SCHEMES
+        .iter()
+        .find_map(|scheme| typed.strip_prefix(scheme))
+        .unwrap_or(typed);
+    let after_login = address.strip_prefix("git@");
+    address.contains(char::is_whitespace)
+        || TOKENS.iter().any(|token| address.contains(token))
+        || after_login.unwrap_or(address).contains(['@', '?', '#'])
+        || (after_login.is_none() && address.contains(':'))
+}
+
 impl Source {
     /// Reads what a person typed or pasted: an address, a page of a
     /// repository on its host, `owner/repository` for GitHub, or a whole
     /// `git clone` command.
     pub fn parse(typed: &str) -> Result<Self, &'static str> {
         let typed = typed.trim();
-        let typed = typed.strip_prefix("git clone ").unwrap_or(typed).trim();
+        let typed = typed.strip_prefix(COMMAND).unwrap_or(typed).trim();
         if typed.is_empty()
             || typed.contains(|character: char| {
                 character.is_whitespace() || character.is_control() || character == '\\'
@@ -296,18 +334,11 @@ fn check_ssh_user(user: &str, host: &str) -> Result<(), &'static str> {
             Err(NOT_GITHUBS_USER)
         };
     }
-    let token = [
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "glpat-",
-    ]
-    .iter()
-    .any(|prefix| user.starts_with(prefix));
-    if token { Err(HAS_LOGIN) } else { Ok(()) }
+    if TOKENS.iter().any(|token| user.starts_with(token)) {
+        Err(HAS_LOGIN)
+    } else {
+        Ok(())
+    }
 }
 
 /// Turns `shell`, the terminal a person would open, into one that clones
@@ -347,6 +378,41 @@ mod tests {
 
     fn read(typed: &str) -> Result<(String, String), &'static str> {
         Source::parse(typed).map(|source| (source.address, source.name))
+    }
+
+    #[test]
+    fn only_an_address_without_a_login_is_kept_as_it_is_typed() {
+        for typed in [
+            "",
+            "own",
+            "owner/repo",
+            "git cl",
+            "https:",
+            "git clone https:/",
+            "https://git",
+            "https://github.com/o/r",
+            "git clone git@github.com:o/r.git",
+            "ssh://git@host/o/r",
+        ] {
+            assert!(!may_hold_secret(typed), "{typed}");
+        }
+        for typed in [
+            "https://me:hun",
+            "me:hunter2@host/r",
+            "https://token@host/o/r",
+            "https://git:hunter2@host/r",
+            "me:hunter2@https://host/o/r",
+            "https://host/o/r?private_token=hunter2",
+            "https://host/o/r#hunter2",
+            "ghp_hunter2",
+            "https://ghp_hunter2github.com/o/r",
+            "git clone -c http.extraHeader=hunter2 owner/repo",
+            "git clone -c http.extraHeader=hunter2 https://host/o/r",
+            "GIT_TOKEN=hunter2 git clone https://host/o/r",
+            "git clone  https://me:hunter2@host/r",
+        ] {
+            assert!(may_hold_secret(typed), "{typed}");
+        }
     }
 
     #[test]

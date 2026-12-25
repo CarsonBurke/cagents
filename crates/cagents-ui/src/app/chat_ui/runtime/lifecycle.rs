@@ -322,7 +322,7 @@ impl Runtime {
     ) -> Option<IdleResumeAction> {
         let (_, pending) = self
             .idle_resume
-            .take_if(|(waits_for, _)| *waits_for == attempted)?;
+            .take_if(|(waits_for, _)| *waits_for == Some(attempted))?;
         let _ = self.present();
         Some(pending)
     }
@@ -876,6 +876,17 @@ impl Runtime {
             self.attachment_inserts
                 .owes_device()
                 .then_some(UNSENT_ATTACHMENT_BLOCKER)
+        })
+    }
+    /// As [`Self::restart_blocker`], for an update after which the window has
+    /// what it `carries` of the attachments.
+    pub(in crate::app) fn update_blocker(
+        &self,
+        carries: impl Fn(&attachment_inserts::Owed<'_>) -> bool,
+    ) -> Option<&'static str> {
+        self.unfinished_blocker().or_else(|| {
+            let owed = self.owed_to_device()?;
+            (!carries(&owed)).then_some(UNSENT_ATTACHMENT_BLOCKER)
         })
     }
     /// What is under way here that a restart would cut off.

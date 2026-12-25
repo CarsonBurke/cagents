@@ -28,8 +28,6 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
-from importlib.machinery import SourceFileLoader
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -49,21 +47,13 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 # What some chats change their permission mode to. A chat keeps its mode through a switch.
 CHANGED_MODES = ("acceptEdits", "plan")
 
-
-def load_torture():
-    loader = SourceFileLoader("torture_restart", str(SCRIPTS_DIR / "torture-restart"))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
-
-
 sys.path.insert(0, str(SCRIPTS_DIR))
 import prove_update_flushes as flushes
 import prove_update_providers as counting
 from prove_update_past import add_past, count_past
+import script_loader
 
-torture = load_torture()
+torture = script_loader.load_sibling(__file__, "torture_restart", "torture-restart")
 REHEARSE = SCRIPTS_DIR / "rehearse-update"
 
 # How long a client may wait and how long a killed switch may take to be usable again.

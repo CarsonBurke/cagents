@@ -354,6 +354,8 @@ impl Runtime {
     }
 
     fn status_label(&self, transitioning: bool, scope: Scope) -> Label {
+        // It stands as it was while the window brings the chat back.
+        let transitioning = transitioning && !self.reconnects_quietly();
         let mut memo = self.status.borrow_mut();
         let (state, text) = self.status_inputs(&mut memo);
         memo.label(state, text, transitioning, scope)
@@ -383,19 +385,20 @@ impl Runtime {
         let working = snapshot.busy || children.working + children.waiting > 0;
         let choosing_attachments = self.choosing_attachments();
         let silently_parked = self.silently_parked();
+        let disconnected = self.disconnected && !self.reconnects_quietly();
         let state = State {
             provider: self.session.launch.provider,
             closed: self
                 .closed_elsewhere
                 .then(|| self.has_unsent_text() || !self.attachments.is_empty()),
             starting: self.queued.is_some(),
-            reconnecting: self.disconnected && self.rejoin.follows() && !choosing_attachments,
+            reconnecting: disconnected && self.rejoin.follows() && !choosing_attachments,
             choosing_attachments,
             sending: self.on_its_way() && !(working && self.queue_sending()),
             restoring_update: self.start_blocked
                 == Some(super::blocked_recovery::Reopen::UpdateRecovery)
                 && self.update_wait == super::update_recovery::UpdateWait::Restoring,
-            disconnected: self.disconnected,
+            disconnected,
             exited: snapshot.exited && !silently_parked,
             owns_listener: snapshot.exited
                 && !silently_parked
