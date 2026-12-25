@@ -1370,8 +1370,24 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
     };
     let mut changed = recovery.clone();
     changed.source.launch.arguments.push("different".into());
+    assert!(
+        recent_inspections()
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.socket == socket && entry.record == record),
+        "inspect must populate the one-shot adoption inspection cache"
+    );
     let (exits, _exited) = crossbeam_channel::bounded(1);
     assert!(adopt_recoverable(&socket, exits, Some(changed)).is_err());
+    assert!(
+        !recent_inspections()
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.socket == socket || entry.record.terminal == record.terminal),
+        "attach must consume the cached inspection one-shot even on refusal"
+    );
     assert!(
         record.root.is_current(),
         "refusing a changed launch must not release the holder"
@@ -2085,6 +2101,81 @@ fn held_child_live_pinned_family_blocks_exited_confirmation_until_job_ends() {
     assert!(!held.child.has_live_pinned_family());
     super::super::confirm_exited_family(&held.child, Instant::now() + Duration::from_secs(5))
         .unwrap();
+}
+
+#[test]
+fn cached_inspection_is_one_shot_and_invalidates_on_mismatch_or_terminal() {
+    let terminal = crate::model::TerminalId::new();
+    let socket = PathBuf::from(format!(
+        "/var/tmp/cagents-cached-inspection-{terminal}.sock"
+    ));
+    let boot = crate::daemon::read_boot_id().unwrap();
+    let proof = crate::model::HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("cache-host-1"),
+        boot_id: boot.clone(),
+        host_incarnation: crate::model::HostIncarnation::new("cache-inc-1"),
+    };
+    let other_proof = crate::model::HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("cache-host-2"),
+        boot_id: boot.clone(),
+        host_incarnation: crate::model::HostIncarnation::new("cache-inc-2"),
+    };
+    let self_process = registry::Process::read(std::process::id() as libc::pid_t).unwrap();
+    let record = Record {
+        version: 4,
+        build: None,
+        kind: crate::daemon::holder_registry::Kind::Terminal,
+        application: crate::instance::APPLICATION_ID.into(),
+        boot: boot.clone(),
+        terminal,
+        holder: self_process.clone(),
+        root: self_process,
+    };
+    let recovery = Recovery {
+        source: crate::model::TerminalSession {
+            id: terminal,
+            launch: crate::model::LaunchRecipe::shell("/".into()).unwrap(),
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            transcript_path: None,
+            resume_hint: None,
+            continuity: crate::model::TerminalContinuity::DetachedSameBoot {
+                host_session_id: proof.host_session_id.clone(),
+                boot_id: boot,
+                host_incarnation: proof.host_incarnation.clone(),
+            },
+        },
+        previous_sources: Vec::new(),
+        relaunches: Vec::new(),
+        options: crate::terminal::TerminalSpawnOptions::default(),
+        execution_environment: None,
+        execution_recipe: None,
+        archived_history: None,
+    };
+
+    // Exact match returns once and consumes the cached entry.
+    cache_inspection(&socket, &record, &proof, recovery.clone(), true);
+    let (cached, archives_history) = take_cached_inspection(&socket, &record, &proof).unwrap();
+    assert_eq!(cached.source, recovery.source);
+    assert!(archives_history);
+    assert!(take_cached_inspection(&socket, &record, &proof).is_none());
+
+    // Proof mismatch returns None and still invalidates the terminal's entry.
+    cache_inspection(&socket, &record, &proof, recovery.clone(), false);
+    assert!(take_cached_inspection(&socket, &record, &other_proof).is_none());
+    assert!(take_cached_inspection(&socket, &record, &proof).is_none());
+
+    // Explicit invalidation clears the cached entry.
+    cache_inspection(&socket, &record, &proof, recovery.clone(), true);
+    invalidate_cached_inspection(&socket, terminal);
+    assert!(take_cached_inspection(&socket, &record, &proof).is_none());
+
+    // A stale holder process is rejected even on an otherwise matching entry.
+    let mut stale = record.clone();
+    stale.holder.start = stale.holder.start.wrapping_add(1);
+    cache_inspection(&socket, &stale, &proof, recovery, true);
+    assert!(take_cached_inspection(&socket, &stale, &proof).is_none());
 }
 
 /// An earlier version adopts only holders with a number it knows, and holders
