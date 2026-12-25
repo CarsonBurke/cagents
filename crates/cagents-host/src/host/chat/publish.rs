@@ -1388,11 +1388,14 @@ pub(super) fn start_publishing(
                 .unwrap_or_else(|| retryable_unavailable(message))
         })?;
         if let Some(reconnect) = reconnect {
+            let patience = reconnect.patience;
+            #[cfg(test)]
+            let patience = codex_reconnect::confirming(patience);
             let confirmed = confirm_saved_conversation(
                 &handle,
                 reconnect.thread(),
                 true,
-                Instant::now() + crate::upgrade::handoff::CODEX_RECONNECT_CONFIRMATION,
+                Instant::now() + patience,
                 || {
                     crate::daemon::termination_requested()
                         || host
