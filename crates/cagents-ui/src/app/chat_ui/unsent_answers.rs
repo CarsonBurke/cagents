@@ -317,7 +317,7 @@ impl Runtime {
             return;
         }
         let snapshot = Arc::clone(&self.snapshot);
-        for saved in std::mem::take(&mut self.saved_answers) {
+        for mut saved in std::mem::take(&mut self.saved_answers) {
             let field = snapshot
                 .requests
                 .iter()
@@ -334,35 +334,48 @@ impl Runtime {
                 self.saved_answers.push(saved);
                 continue;
             };
-            if !field_value::takes_typed(field)
-                && (saved.typed.is_some()
-                    || !saved
-                        .values
-                        .iter()
-                        .all(|value| field_value::offers(field, value)))
-            {
-                // A pick that isn't offered means nothing here. Words wait
-                // until the question goes, for the message box, also when
-                // they read like an option: nobody picked it.
-                if saved.typed.is_some() {
-                    self.saved_answers.push(saved);
+            if !field_value::takes_typed(field) {
+                // Words have no place among options, also when they read like
+                // one: nobody picked it. They wait until the question goes,
+                // for the message box, and what was picked comes back.
+                let typed = saved.typed.take().filter(|at| *at < saved.values.len());
+                if let Some(at) = typed {
+                    let words = saved.values.remove(at);
+                    self.saved_answers.push(UnsentAnswer {
+                        values: vec![words],
+                        typed: Some(0),
+                        ..saved.clone()
+                    });
                 }
-                continue;
+                // A pick that isn't offered means nothing here.
+                saved
+                    .values
+                    .retain(|value| field_value::offers(field, value));
+                if saved.values.is_empty() {
+                    continue;
+                }
             }
             let value = self
                 .answers
-                .entry((saved.request.clone(), saved.field))
+                .entry((saved.request.clone(), saved.field.clone()))
                 .or_insert_with(|| FieldValue::initial(field));
             if saved.sent {
                 self.doubtful_answers.insert(AskedField {
                     request: saved.request.clone(),
-                    asked: saved.asked,
+                    asked: saved.asked.clone(),
                 });
             }
-            // What was answered since is newer. A refusal's note comes back
-            // closed, under "Return to your note", so that none is sent unseen.
+            // What was answered since is newer, and older words wait beside it
+            // for the message box. A refusal's note comes back closed, under
+            // "Return to your note", so that none is sent unseen.
             if *value == FieldValue::initial(field) {
                 *value = FieldValue::restored(field, saved.values, saved.typed);
+            } else if saved
+                .typed
+                .and_then(|at| saved.values.get(at))
+                .is_some_and(|words| *words != value.typed)
+            {
+                self.saved_answers.push(saved);
             }
         }
         // An idle agent waits for none of them. An answer still on its way
@@ -1376,6 +1389,40 @@ pub(super) mod tests {
         app.cards.insert(card, CardRuntime::Chat(runtime));
 
         assert_word_waits_beside_options(&mut app, card, requests);
+    }
+
+    /// What was picked beside the word comes back as picked, and the word is
+    /// still there when the question has its box again.
+    #[test]
+    fn a_pick_beside_a_word_typed_like_an_option_comes_back() {
+        let (mut app, card) = begun();
+        let publish = |app: &mut Cagents, multiple: bool, choices_only: bool| {
+            let mut snapshot = (*chat_runtime(app, card).snapshot).clone();
+            snapshot.generation += 1;
+            let field = &mut snapshot.requests[0].fields[0];
+            field.multiple = multiple;
+            field.choices_only = choices_only;
+            show_chat_snapshot_for_test(app, card, snapshot);
+        };
+        publish(&mut app, true, false);
+        type_an_option(&mut app, card);
+        for choices_only in [true, false] {
+            publish(&mut app, true, choices_only);
+            let picked = FieldValue {
+                chosen: vec!["second".into()],
+                typed: String::new(),
+            };
+            assert_eq!(value(&app, card, "report"), picked);
+            assert_eq!(
+                begun_values(&app),
+                values(&[("first", false), ("second", false)])
+            );
+        }
+        end_question(&mut app, card);
+        assert_eq!(
+            chat_runtime(&app, card).unsent_text().trim_end(),
+            "first\nThen tidy up"
+        );
     }
 
     /// The agent goes idle without the question.
