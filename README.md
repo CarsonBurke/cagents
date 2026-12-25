@@ -24,7 +24,7 @@ Run Claude Code, Codex and the rest side by side on every account
 you have, with your terminals and PRs.
 
 cagents is a free, open-source desktop app for coding agents on Linux and macOS.
-Each account keeps its own allowance. Claude Code, Codex, Antigravity, Muse
+Each account keeps its own usage limit. Claude Code, Codex, Antigravity, Muse
 and Oh My Pi share one native app, across repositories and Git worktrees.
 
 A background service keeps your chats and terminals running. Close or restart
@@ -33,9 +33,9 @@ the window, and your agents keep working.
 ## Work with your agents
 
 - **Several accounts per agent.** Add each Claude Code and Codex login, see
-  how much of every allowance is left and when one will run out, and choose an
+  how much of every usage limit is left and when one will run out, and choose an
   account per chat or let work move to another plan when one runs out.
-- **Terminal or native chat.** Switch a supported agent session between a real
+- **Terminal or chat.** Switch a supported agent between a real
   terminal and cagents' own chat view. Speak messages with
   local, on-device [dictation](docs/user-guide.md#dictation) (`Ctrl+Shift+Space`
   on Linux, `Cmd+Shift+Space` on macOS) powered by `cagents-dictate`.
@@ -49,24 +49,24 @@ the window, and your agents keep working.
   editors, and browsers. Resize panes without leaving the keyboard.
 - **Built-in editor.** Edit files and working-tree diffs with syntax highlighting,
   autosave, and optional language servers. The Linux release includes the
-  standalone `ceditor` app and updates it alongside Cagents.
+  standalone `ceditor` app and updates it alongside cagents.
 - **Browser panes.** Open pages in the embedded Chromium (CEF) browser on Linux
   Wayland. On macOS or when the embedded browser is unavailable, links open in
   your system browser.
-- **Remote workspaces.** Connect to another machine's daemon over SSH for
-  terminals, native chats, files, Git, and worktrees. See [device windows](https://cagents.carsonburke.com/docs/devices/).
+- **Remote computers.** Connect to another computer's background service over SSH for
+  terminals, chats, files, Git, and worktrees. See [remote computers](https://cagents.carsonburke.com/docs/devices/).
 - **CLI automation.** Control projects, terminals, and channels with text or JSON
   output. [Submit prompts and read structured results](https://cagents.carsonburke.com/docs/cli/)
-  without an open window, or let sessions message one another. Use
+  without an open window, or let agents message one another. Use
   `cagents linear` to work with tickets from the command line.
 - **From your phone.** The [Android app](mobile/README.md) follows your agents
   over SSH: see what needs you, read chats as they stream, answer
-  approvals and questions, and send, steer or stop a turn.
+  approvals and questions, and send a message while it works or stop a turn.
 
 | | |
 | --- | --- |
-| ![Claude Code's accounts on Automatic, with their weekly usage history](website/src/screens/accounts-dark.webp) | ![A token refresh fix and its diff in native chat](website/src/screens/agents-dark.webp) |
-| Compare accounts and choose where new chats start | See an edit in native chat |
+| ![Claude Code's accounts on Automatic, with their weekly usage history](website/src/screens/accounts-dark.webp) | ![A token refresh fix and its diff in chat](website/src/screens/agents-dark.webp) |
+| Compare accounts and choose where new chats start | See an edit in chat |
 | ![A chat about an empty cart beside the working-tree diff](website/src/screens/review-dark.webp) | ![Active branches and agent status in the Work board](website/src/screens/worktrees-dark.webp) |
 | Review the diff beside the chat | Check active work across projects |
 
@@ -87,12 +87,13 @@ Git 2.36 or newer, and the agents you want to use, such as Claude Code or Codex.
 package, an installer for the terminal that checks its download, updating and
 uninstalling.
 
-## Your first session
+## Your first chat
 
 1. Open **cagents** from your application menu, or **Cagents** from Applications on
    a Mac.
-2. Choose **Open folder…** and pick your project. The same page shows which of your
-   agents are ready, and how to sign in to or install the others.
+2. Choose **Open folder…** and pick your project, or **Clone a repository…** if you
+   have its address and no copy yet. The same page shows which of your agents are
+   ready, and how to sign in to or install the others.
 3. The folder opens on a new chat. Say what you want done.
 
 [Getting started](https://cagents.carsonburke.com/docs/getting-started/) goes from
@@ -140,10 +141,10 @@ the guides in [`docs/`](docs/):
 - [Installation](https://cagents.carsonburke.com/docs/installation/): packages, updates, and uninstalling
 - [Projects and panes](https://cagents.carsonburke.com/docs/workspace/), [chats](https://cagents.carsonburke.com/docs/chat/), [review](https://cagents.carsonburke.com/docs/review/) and the [editor](https://cagents.carsonburke.com/docs/editor/)
 - [Configuration](https://cagents.carsonburke.com/docs/configuration/): settings and data locations
-- [Remote devices](https://cagents.carsonburke.com/docs/devices/): work on remote machines over SSH
+- [Remote devices](https://cagents.carsonburke.com/docs/devices/): work on remote computers over SSH
 - [Command line](https://cagents.carsonburke.com/docs/cli/): hosted prompts, results, and messaging
-- [Background service](https://cagents.carsonburke.com/docs/daemon/): session ownership and upgrade behavior
-- [Android app](mobile/README.md): follow and steer agents from your phone
+- [Background service](https://cagents.carsonburke.com/docs/daemon/): keeping chats and terminals running across restarts and upgrades
+- [Android app](mobile/README.md): follow agents and send messages from your phone
 - [Mobile API](docs/mobile-api.md): the protocol the phone app speaks
 - [Development](docs/development.md): building, running, and testing
 - [Words the app uses](docs/words.md): one name for each thing, and how to write the rest

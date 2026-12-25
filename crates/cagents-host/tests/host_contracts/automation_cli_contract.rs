@@ -515,7 +515,7 @@ fn precheck_preserves_shell_limits_and_requires_cleanup_ownership() {
     #[cfg(target_os = "linux")]
     let expected_state = "skipped";
     #[cfg(target_os = "macos")]
-    let expected_state = "interrupted";
+    let expected_state = "failed";
     loop {
         let detail = fixture.cli_until(&["automation", "run", firing], deadline);
         if detail["run"]["firing"]["state"] == expected_state {
@@ -527,7 +527,7 @@ fn precheck_preserves_shell_limits_and_requires_cleanup_ownership() {
                 detail["run"]["firing"]["diagnostic"]
                     .as_str()
                     .unwrap()
-                    .contains("can't tell whether its first command has ended"),
+                    .contains("The first command could not be started: "),
                 "{detail}"
             );
             break;

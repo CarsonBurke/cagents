@@ -29,8 +29,11 @@ impl LocalPublication {
             if served_version_root(&candidate)? == candidate.version_root {
                 return Err(invalid("The standby's build is already selected"));
             }
-            let link = Path::new("versions").join(&candidate.version);
-            crate::install_guard::CurrentExchange::prepare(&candidate.prefix, &link, expected)?
+            crate::install_guard::CurrentExchange::prepare(
+                &candidate.prefix,
+                candidate.link()?,
+                expected,
+            )?
         };
         let stamp = installed::stamp(&candidate.version_root)?;
         Ok(Self {

@@ -306,7 +306,8 @@ fn resolve_with_policy(
                 // only once the saved binding and absence are both proven.
                 if parked
                     || (native_error.code == ProtocolErrorCode::TerminalUnavailable
-                        && super::codex_reconnect::can_reopen_saved_chat(host, source))
+                        && (super::codex_reconnect::can_reopen_saved_chat(host, source)
+                            || super::retained_resume::ended_saved_chat(host, source)))
                 {
                     let error = ProtocolError::new(
                         ProtocolErrorCode::TerminalNotFound,
@@ -364,12 +365,14 @@ fn resolve_with_policy(
         let record = state
             .chats
             .get(&source.id)
-            .ok_or_else(|| unavailable("Resolved native actor is no longer hosted"))?;
+            .ok_or_else(|| retryable_unavailable("Resolved native actor is no longer hosted"))?;
         if record.handle().actor_identity().is_none() {
             // Existing local/Codex resolution keeps its ordinary attachment
             // contract. It cannot mint the retained-Claude transition witness.
             if resolved.native_continuity.is_retained_actor() {
-                return Err(unavailable("Retained recovery lost its exact remote actor"));
+                return Err(retryable_unavailable(
+                    "Retained recovery lost its exact remote actor",
+                ));
             }
             if record.handle().is_read_only_history() {
                 if state.chat_spawning.contains_key(&source.id) {
@@ -407,7 +410,7 @@ fn resolve_with_policy(
     grant.resolved = grant.resolve_actor()?;
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     if !grant.current(&state, client) {
-        return Err(unavailable(
+        return Err(retryable_unavailable(
             "The native actor changed while resolving its exact recovery source",
         ));
     }
@@ -482,20 +485,20 @@ pub(in crate::host) fn attach(
         unreachable!("session_snapshot returns ChatAttached")
     };
     if session != &grant.resolved || snapshot.session_id != grant.resolved.launch.session_id {
-        return Err(unavailable(
+        return Err(retryable_unavailable(
             "Native recovery snapshot changed the exact resolved conversation",
         ));
     }
     // Hydration may use a final-snapshot cache. Reauthenticate the captured
     // epoch and exact issued lineage after it, outside the HOST lock.
     if grant.resolve_actor()? != grant.resolved {
-        return Err(unavailable(
+        return Err(retryable_unavailable(
             "Native recovery lineage changed while its snapshot was loading",
         ));
     }
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     if !grant.current(&state, client) {
-        return Err(unavailable(
+        return Err(retryable_unavailable(
             "Native recovery attachment changed while its snapshot was loading",
         ));
     }
@@ -527,5 +530,290 @@ impl Drop for ProvisionalSubscription<'_> {
                 stream.observations.remove(&self.client);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{BootId, HostIncarnation, HostSessionId, LaunchRecipe};
+
+    struct ScriptedFixture {
+        host: SharedHost,
+        helper: chat::runtime::ScriptedHelper,
+        source: Session,
+        current: Session,
+        _root: tempfile::TempDir,
+    }
+
+    impl ScriptedFixture {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let previous_proof = HostSessionProof {
+                boot_id: BootId::new("upgrade-resolution-boot"),
+                host_session_id: HostSessionId::new("upgrade-resolution-host"),
+                host_incarnation: HostIncarnation::new("previous"),
+            };
+            let current_proof = HostSessionProof {
+                host_incarnation: HostIncarnation::new("current"),
+                ..previous_proof.clone()
+            };
+            let chat_id = TerminalId::new();
+            let recipe = LaunchRecipe {
+                program: "claude".into(),
+                arguments: Vec::new(),
+                working_directory: root.path().to_path_buf(),
+                environment: BTreeMap::from([(
+                    "CLAUDE_CONFIG_DIR".into(),
+                    root.path().join(".claude").to_string_lossy().into_owned(),
+                )]),
+                unset_environment: Default::default(),
+            };
+            let source = Session {
+                id: chat_id,
+                launch: chat::Launch {
+                    provider: Provider::Claude,
+                    recipe,
+                    session_id: None,
+                    draft_model: None,
+                },
+                proof: Some(previous_proof),
+                terminal: None,
+                owned_codex_listener: None,
+                native_continuity: chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+            };
+            let mut current = source.clone();
+            current.proof = Some(current_proof.clone());
+            let (handle, helper) =
+                Handle::fixture_scripted(&current, Err("fixture has no account".into()));
+            let instance = handle.actor_identity().unwrap().instance;
+            let mut state = HostState::new(current_proof);
+            state.register_client(1);
+            let stream = crate::host::chat::presentation::ChatStream::shared(
+                handle,
+                instance,
+                &current,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            );
+            state.chats.insert(
+                chat_id,
+                Record {
+                    console_recipe: None,
+                    paired_terminal: None,
+                    source_process: None,
+                    completion_observed: false,
+                    stream,
+                },
+            );
+            state.upgrade_chats.insert(
+                chat_id,
+                vec![crate::upgrade::handoff::ChatSource {
+                    source: source.clone(),
+                    launch: source.launch.clone(),
+                }],
+            );
+            let host = Arc::new(HostLock::new(state));
+            Self {
+                host,
+                helper,
+                source,
+                current,
+                _root: root,
+            }
+        }
+
+        fn session_with_id(&self, id: Option<String>) -> Session {
+            let mut session = self.current.clone();
+            session.launch.session_id = id;
+            session
+        }
+
+        fn set_snapshot(&self, id: Option<String>) {
+            self.helper.script.lock().unwrap().snapshot = Some(chat::Snapshot {
+                ready: true,
+                session_id: id,
+                native_continuity: chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+                ..Default::default()
+            });
+        }
+
+        fn resolve_reply(&self, reply: &Session) -> Result<Session, ProtocolError> {
+            let pending = self.helper.hold_next_json("resolve_source");
+            let encoded = serde_json::to_value(reply).unwrap();
+            thread::scope(|scope| {
+                let task = scope.spawn(|| resolve(&self.host, 1, &self.source));
+                pending
+                    .recv_timeout(crate::test_timing::EVENTUALLY)
+                    .expect("resolve_source RPC did not arrive")
+                    .send(encoded)
+                    .unwrap();
+                task.join().unwrap()
+            })
+        }
+
+        fn attach_reply(
+            &self,
+            requested: &Session,
+            reply: &Session,
+        ) -> Result<Option<ServerResponse>, ProtocolError> {
+            let pending = self.helper.hold_next_json("resolve_source");
+            let encoded = serde_json::to_value(reply).unwrap();
+            thread::scope(|scope| {
+                let task = scope.spawn(|| attach(&self.host, 1, requested));
+                pending
+                    .recv_timeout(crate::test_timing::EVENTUALLY)
+                    .expect("post-snapshot resolve_source RPC did not arrive")
+                    .send(encoded)
+                    .unwrap();
+                task.join().unwrap()
+            })
+        }
+
+        fn is_spent(&self) -> bool {
+            matches!(
+                self.host.lock().unwrap().chat_resolutions.get(&1),
+                Some(Attempt::Spent(_))
+            )
+        }
+
+        fn is_subscribed(&self) -> bool {
+            self.host.lock().unwrap().chats[&self.source.id].has_subscriber(1)
+        }
+    }
+
+    #[test]
+    fn snapshot_identity_confirmation_between_resolve_and_attach_is_retryable() {
+        let fixture = ScriptedFixture::new();
+        let unnamed = fixture.session_with_id(None);
+        let resolved = fixture.resolve_reply(&unnamed).unwrap();
+        assert_eq!(resolved, unnamed);
+
+        // Live provider confirms its conversation ID before Attach reads its snapshot.
+        let confirmed_id = uuid::Uuid::new_v4().to_string();
+        fixture.set_snapshot(Some(confirmed_id.clone()));
+        let refused = attach(&fixture.host, 1, &resolved).unwrap_err();
+        assert_eq!(refused.code, ProtocolErrorCode::TerminalUnavailable);
+        assert!(
+            refused.retryable,
+            "live identity confirmation must stay retryable: {refused:?}"
+        );
+        assert!(fixture.is_spent());
+        assert!(!fixture.is_subscribed());
+
+        // Retrying Resolve -> Attach picks up the confirmed conversation and succeeds.
+        let confirmed = fixture.session_with_id(Some(confirmed_id));
+        let retried = fixture.resolve_reply(&confirmed).unwrap();
+        assert_eq!(retried, confirmed);
+        let attached = fixture.attach_reply(&retried, &confirmed).unwrap();
+        assert!(matches!(
+            attached,
+            Some(ServerResponse::ChatAttached { session, .. }) if session == confirmed
+        ));
+        assert!(fixture.is_subscribed());
+    }
+
+    #[test]
+    fn live_transitions_during_resolve_and_attach_are_retryable_while_client_mismatch_is_not() {
+        // 1. Live provider resets its conversation after snapshot, before post-snapshot recheck.
+        let fixture = ScriptedFixture::new();
+        let id_a = uuid::Uuid::new_v4().to_string();
+        let id_b = uuid::Uuid::new_v4().to_string();
+        let session_a = fixture.session_with_id(Some(id_a.clone()));
+        let session_b = fixture.session_with_id(Some(id_b));
+        let resolved = fixture.resolve_reply(&session_a).unwrap();
+        fixture.set_snapshot(Some(id_a));
+        let refused = fixture.attach_reply(&resolved, &session_b).unwrap_err();
+        assert_eq!(refused.code, ProtocolErrorCode::TerminalUnavailable);
+        assert!(
+            refused.retryable,
+            "live reset during snapshot must stay retryable: {refused:?}"
+        );
+        assert!(fixture.is_spent());
+        assert!(!fixture.is_subscribed());
+
+        // 2. Host binding changes while the snapshot is loading.
+        let fixture = ScriptedFixture::new();
+        let session = fixture.session_with_id(None);
+        let resolved = fixture.resolve_reply(&session).unwrap();
+        fixture.set_snapshot(None);
+        let pending = fixture.helper.hold_next_json("resolve_source");
+        let encoded = serde_json::to_value(&session).unwrap();
+        let host = Arc::clone(&fixture.host);
+        let chat_id = fixture.source.id;
+        let refused = thread::scope(|scope| {
+            let task = scope.spawn(|| {
+                let _hook = after_snapshot_for_test(move || {
+                    host.lock()
+                        .unwrap()
+                        .chats
+                        .get_mut(&chat_id)
+                        .unwrap()
+                        .set_execution_instance_for_test(uuid::Uuid::new_v4());
+                });
+                attach(&fixture.host, 1, &resolved)
+            });
+            pending
+                .recv_timeout(crate::test_timing::EVENTUALLY)
+                .expect("post-snapshot resolve_source RPC did not arrive")
+                .send(encoded)
+                .unwrap();
+            task.join().unwrap()
+        })
+        .unwrap_err();
+        assert_eq!(refused.code, ProtocolErrorCode::TerminalUnavailable);
+        assert!(
+            refused.retryable,
+            "host binding transition during snapshot must stay retryable: {refused:?}"
+        );
+        assert!(fixture.is_spent());
+
+        // 3. Host binding changes while resolve waits on the helper RPC.
+        let fixture = ScriptedFixture::new();
+        let session = fixture.session_with_id(None);
+        let pending = fixture.helper.hold_next_json("resolve_source");
+        let encoded = serde_json::to_value(&session).unwrap();
+        let refused = thread::scope(|scope| {
+            let task = scope.spawn(|| resolve(&fixture.host, 1, &fixture.source));
+            let reply = pending
+                .recv_timeout(crate::test_timing::EVENTUALLY)
+                .expect("resolve_source RPC did not arrive");
+            fixture
+                .host
+                .lock()
+                .unwrap()
+                .chats
+                .get_mut(&fixture.source.id)
+                .unwrap()
+                .set_execution_instance_for_test(uuid::Uuid::new_v4());
+            reply.send(encoded).unwrap();
+            task.join().unwrap()
+        })
+        .unwrap_err();
+        assert_eq!(refused.code, ProtocolErrorCode::TerminalUnavailable);
+        assert!(
+            refused.retryable,
+            "host binding transition during resolve must stay retryable: {refused:?}"
+        );
+        assert!(fixture.is_spent());
+        assert!(!fixture.is_subscribed());
+
+        // 4. A mismatched client Attach descriptor remains non-retryable.
+        let fixture = ScriptedFixture::new();
+        let session = fixture.session_with_id(None);
+        let mut wrong = fixture.resolve_reply(&session).unwrap();
+        wrong
+            .launch
+            .recipe
+            .arguments
+            .push("--wrong-client-request".into());
+        let refused = attach(&fixture.host, 1, &wrong).unwrap_err();
+        assert_eq!(refused.code, ProtocolErrorCode::TerminalUnavailable);
+        assert!(
+            !refused.retryable,
+            "mismatched client request must remain non-retryable: {refused:?}"
+        );
+        assert!(fixture.is_spent());
+        assert!(!fixture.is_subscribed());
     }
 }

@@ -59,7 +59,20 @@ fn a_long_offline_peer_cannot_reseed_panes_after_scope_removal() {
 
     let mut registry = Registry::at(&path).unwrap();
     let retired = [closed, in_channel, in_worktree, moved];
-    assert!(registry.subscriber_snapshot().unwrap().1.is_empty());
+    let mut fenced = retired.each_ref().map(|pane| pane.id);
+    fenced.sort_by_key(ToString::to_string);
+    assert_eq!(registry.subscriber_snapshot().unwrap().1, fenced);
+    // Its project coming back takes away the only other word a window that
+    // was away would have had of these closes.
+    let reopened = registry
+        .apply(&ModelEdit::ReopenProject {
+            repository: "/repo".into(),
+            name: "repo".into(),
+            kind: Default::default(),
+        })
+        .unwrap();
+    assert!(reopened.changed);
+    assert_eq!(registry.subscriber_snapshot().unwrap().1, fenced);
     for pane in &retired {
         let start = registry.pane_chat_start_view(pane.id).unwrap();
         assert!(start.retired && start.view.is_none());
@@ -131,7 +144,7 @@ fn downgrade_with_tombstones_preserves_the_live_model() {
     assert!(store::retired_by_scope_removal(&registry.db, closed.id).unwrap());
     assert!(!store::retired_by_scope_removal(&registry.db, pane.id).unwrap());
     let before = registry.subscriber_snapshot().unwrap();
-    assert!(before.1.is_empty());
+    assert_eq!(before.1, vec![closed.id], "moving a pane doesn't close it");
     drop(registry);
 
     let path = directory.path().join("model.sqlite3");
@@ -148,7 +161,8 @@ fn downgrade_with_tombstones_preserves_the_live_model() {
     assert!(!exists);
     drop(old_db);
     let registry = Registry::at(&path).unwrap();
-    assert_eq!(registry.subscriber_snapshot().unwrap(), before);
+    // Going back discards the closes of deleted scopes, and nothing else.
+    assert_eq!(registry.subscriber_snapshot().unwrap(), (before.0, vec![]));
     assert_eq!(
         read(&registry.db, &Scope::Channel(destination))
             .unwrap()

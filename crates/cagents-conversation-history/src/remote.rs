@@ -19,9 +19,7 @@ fn outdated(device: Option<&str>) -> String {
             "{device} runs an older cagents that can't list the conversations kept there. Run \
              `cagents device update {device}`, then open Resume again."
         ),
-        None => "This computer's cagents service is older than this window. Restart cagents, \
-                 then open Resume again."
-            .to_owned(),
+        None => crate::device_service::device_outdated(None, "can't list saved conversations"),
     }
 }
 

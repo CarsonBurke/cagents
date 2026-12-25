@@ -15,7 +15,7 @@ use crate::{
         items::{GivenComment, Lines, Side, Spot},
     },
     control::{ControlClient, ControlError},
-    host::candidates::tests::{close_shell, fixture, hosted_shell},
+    host::candidates::tests::{act_line, acts, as_agent, close_shell, fixture, hosted_shell},
     terminal_ipc::ProtocolErrorCode,
 };
 
@@ -728,7 +728,7 @@ fn an_item_with_no_room_for_another_comment_still_lets_go_of_one() {
 /// An agent reads what the person did but can't speak for them, whether it
 /// shows whose session it is in or not.
 #[test]
-fn only_the_person_writes() {
+fn sessions_with_limited_approvals_only_read() {
     let (temp, host, _repo, worktree) = fixture();
     let registry = temp.path().join("model.sqlite3");
     let (shell, authority) = hosted_shell(&host, &worktree, &registry);
@@ -825,4 +825,110 @@ fn only_the_person_writes() {
         .unwrap();
     assert_eq!(after, [ItemRecord::default()]);
     close_shell(&host, shell);
+}
+
+/// An agent with Full approvals keeps comments in its own name, beside the
+/// person's, and doesn't look at the work for them.
+#[test]
+fn a_full_agents_comments_name_its_session() {
+    let desk = Desk::new();
+    let registry = desk.temp.path().join("model.sqlite3");
+    let (shell, authority) = hosted_shell(&desk.host, desk.temp.path(), &registry);
+    let full = as_agent(&authority, shell, true);
+    let limited = as_agent(&authority, shell, false);
+    let item = desk.branch("fix");
+    let ask = |authority: &Authority, request: ItemRequest| {
+        desk.candidates()
+            .process_items(&desk.host, authority.clone(), request)
+    };
+    let by = |id: Uuid| {
+        let comments = desk.record(&item).comments;
+        let comment = comments.into_iter().find(|comment| comment.id == id);
+        comment.unwrap().by
+    };
+    let reword = |id, revision| ItemRequest::Reword {
+        item: item.clone(),
+        id,
+        revision,
+        text: format!("Take {revision}"),
+    };
+
+    let (theirs, person) = (Uuid::new_v4(), desk.comment(&item, "Mine"));
+    ask(&full, comment(&item, theirs, "Why?")).unwrap();
+    assert_eq!((by(theirs), by(person)), (Some(shell), None));
+    assert_eq!(desk.waiting(None)[0].comments[1].by, Some(shell));
+
+    // Whoever says it anew, the words are theirs.
+    let log = acts(|| {
+        ask(&full, reword(theirs, 0)).unwrap();
+    });
+    assert!(log.is_empty(), "its own to change: {log:?}");
+    ask(&Authority::default(), reword(theirs, 1)).unwrap();
+    let log = acts(|| {
+        ask(&full, reword(person, 0)).unwrap();
+    });
+    assert_eq!(log, [act_line("reword_comment", person, "done")]);
+    assert_eq!((by(theirs), by(person)), (None, Some(shell)));
+
+    let seen = ItemRequest::Seen {
+        item: item.clone(),
+        head: Some(HEAD.into()),
+        at_unix_ms: None,
+    };
+    let refused = ask(&full, seen).unwrap_err();
+    assert_eq!(refused.code, ProtocolErrorCode::PermissionDenied);
+    assert!(
+        refused.message.contains("what they have seen"),
+        "{refused:?}"
+    );
+    assert_eq!(desk.record(&item).seen, None);
+
+    let remove = |id| ItemRequest::Remove {
+        item: item.clone(),
+        id,
+        revision: 1,
+    };
+    let refused = ask(&limited, remove(person)).unwrap_err();
+    assert_eq!(refused.code, ProtocolErrorCode::PermissionDenied);
+    let given = ItemRequest::Give {
+        comments: vec![GivenComment {
+            id: person,
+            revision: 1,
+        }],
+        session: None,
+    };
+    let log = acts(|| {
+        ask(&full, given).unwrap();
+        ask(&full, remove(theirs)).unwrap_err();
+        ask(&full, remove(person)).unwrap();
+    });
+    assert_eq!(
+        log,
+        [
+            act_line("give_comments", person, "done"),
+            act_line("remove_comment", theirs, "refused"),
+            act_line("remove_comment", person, "done"),
+        ]
+    );
+    assert_eq!(desk.comments(&item), ["Take 1"]);
+    close_shell(&desk.host, shell);
+    let ended = ask(&full, remove(theirs)).unwrap_err();
+    assert_eq!(ended.code, ProtocolErrorCode::PermissionDenied);
+}
+
+#[test]
+fn comments_kept_before_agents_wrote_any_are_the_persons() {
+    let desk = Desk::new();
+    let item = desk.branch("fix");
+    desk.comment(&item, "Before");
+    desk.candidates()
+        .store()
+        .connection()
+        .execute_batch("ALTER TABLE item_comments DROP COLUMN by_session;")
+        .unwrap();
+    desk.restart();
+    desk.comment(&item, "After");
+    assert_eq!(desk.comments(&item), ["Before", "After"]);
+    let comments = desk.record(&item).comments;
+    assert!(comments.iter().all(|comment| comment.by.is_none()));
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Shared Apple Silicon release workflow steps for .github/workflows/release.yml
 # so build-macos-shard, build-macos (macos-15) and build-macos-fallback
-# (macos-14) share one verification, toolchain and packaging path.
+# (macos-26) share one verification, toolchain and packaging path.
 set -euo pipefail
 
 PROGRAM=release-macos-steps
