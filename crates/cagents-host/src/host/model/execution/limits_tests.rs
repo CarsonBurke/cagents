@@ -1290,6 +1290,26 @@ fn a_run_from_before_stops_were_kept_is_not_taken_for_a_stopped_one() {
     }
 }
 
+/// Nor does not knowing keep the turn an update stopped from going on after it.
+#[test]
+fn a_run_from_before_stops_were_kept_goes_on_after_an_update_though_its_provider_exits() {
+    let (mut registry, directory, spawn) = fixture();
+    let (run, queued) = at_work(&mut registry, &spawn);
+    let agent = registry.agent_run(run).unwrap().agent;
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    crate::host::model::schema::downgrade(&path, 65).unwrap();
+    let mut registry = Registry::at(&path).unwrap();
+    assert_eq!(stop_kept(&registry, run), STOP_NOT_KNOWN);
+    assert_eq!(
+        registry.mark_update_suspension(agent, 5).unwrap(),
+        Some(run)
+    );
+    report(&mut registry, run, State::Failed, crashed(), 6);
+    assert_carries_on(&registry, &registry.agent_run(run).unwrap(), queued);
+    assert!(registry.agent_run_resumes_after_update(run).unwrap());
+}
+
 /// An older daemon would send a cut off run on as one a limit stopped.
 #[test]
 fn downgrading_interrupts_a_cut_off_run_and_keeps_a_held_one() {
