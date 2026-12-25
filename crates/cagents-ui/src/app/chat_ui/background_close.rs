@@ -3266,9 +3266,10 @@ mod tests {
         // No refusal waits to be shown on it once it attaches.
         assert!(!app.chat_refusal_to_show(session.id));
         assert_eq!(app.chat_ui.refusals_to_show.get(&session.id), Some(&None));
-        // Closed before it attaches, it no longer goes back to what ran: a
+        // Ended before it attaches, it no longer goes back to what ran: a
         // later reopen doesn't take the conversation to be running.
-        drop(app.update(Message::CloseCard(reopened)));
+        drop(app.update(Message::EndCard(reopened)));
+        drop(app.update(Message::ConfirmChatClose));
         assert!(!app.chat_ui.refusals_to_show.contains_key(&session.id));
         assert!(!app.reopens_refused_close(&session));
 
