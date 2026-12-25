@@ -492,7 +492,7 @@ fn large_commit_wal_held_by_a_reader_is_trimmed_when_buffered_text_flushes() {
 }
 
 #[test]
-fn buffered_text_warning_is_published_once_regardless_of_who_flushes() {
+fn buffered_oversized_text_records_notice_without_error_regardless_of_who_flushes() {
     let reloaded = Store::at(std::env::temp_dir()).unwrap();
     let readers: [fn(&mut Store, &Store); 4] = [
         |_, _| {}, // The next apply flushes the text.
@@ -517,19 +517,56 @@ fn buffered_text_warning_is_published_once_regardless_of_who_flushes() {
         assert!(store.apply(delta).unwrap().is_empty());
         read(&mut store, &reloaded);
 
-        let events = store.apply(Event::OpeningHistoryComplete).unwrap();
-        assert!(matches!(
-            events.as_slice(),
-            [Event::Error { message, fatal: false }]
-                if message.ends_with("exceeds the 64 KiB identity budget and was not cached")
-        ));
         assert!(
             store
                 .apply(Event::OpeningHistoryComplete)
                 .unwrap()
                 .is_empty()
         );
+        assert!(
+            store
+                .apply(Event::OpeningHistoryComplete)
+                .unwrap()
+                .is_empty()
+        );
+        let window = store.window().unwrap();
+        assert_eq!(window.items.len(), 1);
+        assert_eq!(window.items[0].role, Role::System);
+        assert!(
+            matches!(
+                &window.items[0].content,
+                ItemContent::Delivery {
+                    kind: DeliveryKind::Notice,
+                    from,
+                    sender,
+                    summary,
+                    body,
+                } if from.is_empty()
+                    && sender.is_empty()
+                    && summary == "A message here was too large to show"
+                    && body.is_empty()
+            ),
+            "{:?}",
+            window.items[0]
+        );
     }
+}
+
+#[test]
+fn buffered_deferred_warning_is_published_once_on_next_apply() {
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    store.defer_text_warning_for_test("buffered cache warning");
+    let events = store.apply(Event::OpeningHistoryComplete).unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [Event::Error { message, fatal: false }] if message == "buffered cache warning"
+    ));
+    assert!(
+        store
+            .apply(Event::OpeningHistoryComplete)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -752,7 +789,7 @@ fn history_coverage_preserves_child_payload_outside_parent_sql_rows() {
 }
 
 #[test]
-fn output_for_an_uncacheable_identity_remains_nonfatal() {
+fn output_for_an_uncacheable_identity_records_notice_without_error() {
     let mut store = Store::at(std::env::temp_dir()).unwrap();
     let id = "x".repeat(METADATA_LIMIT + 1);
     let item = Item {
@@ -767,21 +804,67 @@ fn output_for_an_uncacheable_identity_remains_nonfatal() {
             status: crate::chat::ToolStatus::Running,
         },
     };
-    assert!(!store.apply(Event::Item(item)).unwrap().is_empty());
+    assert!(store.apply(Event::Item(item.clone())).unwrap().is_empty());
     assert!(
-        !store
+        store
             .apply(Event::OutputDelta {
-                id,
+                id: id.clone(),
                 offset: 5,
                 delta: " tail".into()
             })
             .unwrap()
             .is_empty()
     );
-    store
-        .apply(Event::Item(history_item("later", "provider still alive")))
-        .unwrap();
-    assert_eq!(store.window().unwrap().items[0].id, "later");
+    assert!(
+        store
+            .apply(Event::ToolInputDelta {
+                id: id.clone(),
+                offset: 0,
+                delta: "{}".into()
+            })
+            .unwrap()
+            .is_empty()
+    );
+    // Re-applying the same oversized item flushes the buffered input delta
+    // without duplicating the inline notice or reporting an error.
+    assert!(store.apply(Event::Item(item)).unwrap().is_empty());
+    assert!(
+        store
+            .apply(Event::Item(history_item("later", "provider still alive")))
+            .unwrap()
+            .is_empty()
+    );
+    let window = store.window().unwrap();
+    assert_eq!(window.items.len(), 2);
+    assert_eq!(window.items[0].role, Role::System);
+    assert!(
+        matches!(
+            &window.items[0].content,
+            ItemContent::Delivery {
+                kind: DeliveryKind::Notice,
+                from,
+                sender,
+                summary,
+                body,
+            } if from.is_empty()
+                && sender.is_empty()
+                && summary == "A tool call here was too large to show"
+                && body.is_empty()
+        ),
+        "{:?}",
+        window.items[0]
+    );
+    assert_eq!(window.items[1].id, "later");
+    // Removing the original oversized ID also removes its inline notice.
+    assert!(
+        store
+            .apply(Event::ItemsRemoved { ids: vec![id] })
+            .unwrap()
+            .is_empty()
+    );
+    let window = store.window().unwrap();
+    assert_eq!(window.items.len(), 1);
+    assert_eq!(window.items[0].id, "later");
 }
 
 fn replay_claude_tool_input(bytes: usize) {
@@ -3148,9 +3231,10 @@ fn image_payloads_share_one_file_and_invalid_payloads_do_not_end_history() {
     drop(store);
     assert!(!image_path.exists());
 }
-/// Unbounded identity metadata degrades presentation instead of ending the actor.
+/// Unbounded identity metadata shortens display fields in place without
+/// marking the chat as failed.
 #[test]
-fn oversized_identity_metadata_reports_without_failing() {
+fn oversized_identity_metadata_shortens_without_failing() {
     let mut store = Store::at(std::env::temp_dir()).unwrap();
     let events = store
         .apply(Event::Item(Item {
@@ -3166,19 +3250,336 @@ fn oversized_identity_metadata_reports_without_failing() {
             at: None,
         }))
         .unwrap();
-    assert!(
-        matches!(events.as_slice(), [Event::Error { fatal: false, .. }]),
-        "{events:?}"
-    );
+    assert!(events.is_empty(), "{events:?}");
+    let events = store
+        .apply(Event::Item(Item {
+            id: "toolu_01long_cmd".into(),
+            role: Role::Assistant,
+            content: ItemContent::Command {
+                label: "Run script".into(),
+                command: format!("echo {}", "a".repeat(128 * 1024)),
+                working_directory: "/repo".into(),
+                action: CommandAction::Run,
+                status: ToolStatus::Succeeded,
+                exit_code: Some(0),
+                duration_ms: Some(12),
+                output: "ok\n".into(),
+            },
+            started_at: None,
+            at: None,
+        }))
+        .unwrap();
+    assert!(events.is_empty(), "{events:?}");
     let window = store.window().unwrap();
-    assert_eq!(window.items.len(), 1);
+    assert_eq!(window.items.len(), 2);
     match &window.items[0].content {
         ItemContent::Tool { name, input, .. } => {
             assert!(name.len() <= NAME_BYTES);
+            assert!(name.ends_with(SHORTENED), "{name:?}");
             assert_eq!(input, "{}");
         }
         other => panic!("unexpected content {other:?}"),
     }
+    match &window.items[1].content {
+        ItemContent::Command {
+            label,
+            command,
+            working_directory,
+            output,
+            ..
+        } => {
+            assert_eq!(label, "Run script");
+            assert!(command.len() <= NAME_BYTES);
+            assert!(command.ends_with(SHORTENED), "{command:?}");
+            assert_eq!(working_directory, "/repo");
+            assert_eq!(output, "ok\n");
+        }
+        other => panic!("unexpected content {other:?}"),
+    }
+}
+
+/// Replaying history with a shortened item and an uncacheable item places each
+/// inline without emitting a chat error or duplicating notices on replay.
+#[test]
+fn history_with_oversized_items_places_notice_inline_without_error() {
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    let items = vec![
+        history_item("before", "Checking the build."),
+        Item {
+            id: "toolu_short".into(),
+            role: Role::Assistant,
+            content: ItemContent::Command {
+                label: "Run build".into(),
+                command: format!("cargo test {}", "x".repeat(80 * 1024)),
+                working_directory: "/repo".into(),
+                action: CommandAction::Run,
+                status: ToolStatus::Succeeded,
+                exit_code: Some(0),
+                duration_ms: None,
+                output: "passed\n".into(),
+            },
+            started_at: None,
+            at: None,
+        },
+        Item {
+            id: "u".repeat(METADATA_LIMIT + 1),
+            role: Role::Assistant,
+            content: ItemContent::Tool {
+                name: "Bash".into(),
+                input: "{}".into(),
+                output: String::new(),
+                status: ToolStatus::Succeeded,
+            },
+            started_at: None,
+            at: None,
+        },
+        history_item("after", "Done."),
+    ];
+    for _ in 0..2 {
+        let events = store
+            .apply(Event::History {
+                items: items.clone(),
+                has_earlier: false,
+                unfetched: None,
+            })
+            .unwrap();
+        assert_eq!(events, [Event::HistoryRecovered]);
+    }
+    let window = store.window().unwrap();
+    assert_eq!(window.items.len(), 4);
+    assert_eq!(window.items[0].id, "before");
+    assert_eq!(window.items[1].id, "toolu_short");
+    assert!(matches!(
+        &window.items[1].content,
+        ItemContent::Command { command, output, .. }
+            if command.len() <= NAME_BYTES && command.ends_with(SHORTENED) && output == "passed\n"
+    ));
+    assert_eq!(window.items[2].role, Role::System);
+    assert!(matches!(
+        &window.items[2].content,
+        ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            summary,
+            body,
+            ..
+        } if summary == "A tool call here was too large to show" && body.is_empty()
+    ));
+    assert_eq!(window.items[3].id, "after");
+}
+
+#[test]
+fn short_id_uncached_notice_handles_removal_deltas_and_bidirectional_updates() {
+    let oversized_image = |id: &str| Item {
+        id: id.into(),
+        role: Role::Assistant,
+        content: ItemContent::Image {
+            path: String::new(),
+            description: String::new(),
+            reference: Some(crate::chat::ImageReference {
+                id: uuid::Uuid::nil(),
+                number: 1,
+                device: uuid::Uuid::nil(),
+                name: "n".repeat(METADATA_LIMIT + 1),
+                sha256: String::new(),
+                extension: "png".into(),
+            }),
+            steered: false,
+        },
+        started_at: None,
+        at: None,
+    };
+
+    // Event::ItemsRemoved removes an uncached notice even for a short provider ID.
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    store
+        .apply(Event::Item(history_item("before", "Before")))
+        .unwrap();
+    assert!(
+        store
+            .apply(Event::Item(oversized_image("img-1")))
+            .unwrap()
+            .is_empty()
+    );
+    store
+        .apply(Event::Item(history_item("after", "After")))
+        .unwrap();
+    let notice_id = uncached_notice_id("img-1");
+    let ids: Vec<_> = store
+        .window()
+        .unwrap()
+        .items
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    assert_eq!(ids, ["before", notice_id.as_str(), "after"]);
+    assert!(
+        store
+            .apply(Event::ItemsRemoved {
+                ids: vec!["img-1".into()]
+            })
+            .unwrap()
+            .is_empty()
+    );
+    let ids: Vec<_> = store
+        .window()
+        .unwrap()
+        .items
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    assert_eq!(ids, ["before", "after"]);
+    assert_eq!(store.item_count, 2);
+
+    // Updating a previously cached item to an uncacheable payload replaces it
+    // at the same ordinal under its notice ID, keeps later deltas nonfatal,
+    // and lets a subsequent smaller update reclaim the slot without duplicates.
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    store
+        .apply(Event::Item(history_item("before", "Before")))
+        .unwrap();
+    store
+        .apply(Event::Item(Item {
+            id: "slot".into(),
+            role: Role::Assistant,
+            content: ItemContent::Tool {
+                name: "Bash".into(),
+                input: String::new(),
+                output: "start".into(),
+                status: ToolStatus::Running,
+            },
+            started_at: None,
+            at: None,
+        }))
+        .unwrap();
+    store
+        .apply(Event::Item(history_item("after", "After")))
+        .unwrap();
+
+    assert!(
+        store
+            .apply(Event::Item(oversized_image("slot")))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .apply(Event::OutputDelta {
+                id: "slot".into(),
+                offset: 5,
+                delta: " more".into(),
+            })
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .apply(Event::ToolInputDelta {
+                id: "slot".into(),
+                offset: 0,
+                delta: "{}".into(),
+            })
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .apply(Event::TextDelta {
+                id: "slot".into(),
+                role: Role::Assistant,
+                thinking: false,
+                delta: "frag".into(),
+            })
+            .unwrap()
+            .is_empty()
+    );
+    let slot_notice = uncached_notice_id("slot");
+    let window = store.window().unwrap();
+    let ids: Vec<_> = window.items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["before", slot_notice.as_str(), "after"]);
+    assert_eq!(store.item_count, 3);
+    assert!(matches!(
+        &window.items[1].content,
+        ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            summary,
+            body,
+            ..
+        } if summary == "An image here was too large to show" && body.is_empty()
+    ));
+
+    // Reverse transition: a smaller update replaces the notice in place.
+    assert!(
+        store
+            .apply(Event::Item(history_item("slot", "Recovered text")))
+            .unwrap()
+            .is_empty()
+    );
+    let window = store.window().unwrap();
+    let ids: Vec<_> = window.items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["before", "slot", "after"]);
+    assert_eq!(store.item_count, 3);
+    assert!(matches!(
+        &window.items[1].content,
+        ItemContent::Text { text, .. } if text == "Recovered text"
+    ));
+}
+
+#[test]
+fn overlapping_history_anchored_on_an_uncacheable_item_preserves_order() {
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    let anchor = Item {
+        id: "u".repeat(METADATA_LIMIT + 1),
+        role: Role::Assistant,
+        content: ItemContent::Tool {
+            name: "Bash".into(),
+            input: "{}".into(),
+            output: String::new(),
+            status: ToolStatus::Succeeded,
+        },
+        started_at: None,
+        at: None,
+    };
+    let anchor_notice = uncached_notice_id(&anchor.id);
+
+    let events = store
+        .apply(Event::LatestHistory {
+            items: vec![anchor.clone(), history_item("d", "D")],
+            has_earlier: true,
+            unfetched: None,
+        })
+        .unwrap();
+    assert_eq!(events, [Event::HistoryRecovered]);
+    assert!(store.provider_floor.is_some());
+    assert!(store.opening_history_end.is_some());
+
+    // Earlier page overlaps on the uncacheable anchor and places a, b before it.
+    let events = store
+        .apply(Event::History {
+            items: vec![
+                history_item("a", "A"),
+                history_item("b", "B"),
+                anchor.clone(),
+            ],
+            has_earlier: false,
+            unfetched: None,
+        })
+        .unwrap();
+    assert_eq!(events, [Event::HistoryRecovered]);
+
+    // Overlapping page places c strictly between the uncacheable anchor and d.
+    let events = store
+        .apply(Event::History {
+            items: vec![anchor, history_item("c", "C"), history_item("d", "D")],
+            has_earlier: false,
+            unfetched: None,
+        })
+        .unwrap();
+    assert_eq!(events, [Event::HistoryRecovered]);
+
+    let window = store.window().unwrap();
+    let ids: Vec<_> = window.items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["a", "b", anchor_notice.as_str(), "c", "d"]);
+    assert_eq!(store.item_count, 5);
 }
 fn change_set(changes: Vec<crate::chat::FileChange>) -> Event {
     Event::Item(Item {
@@ -3331,10 +3732,7 @@ fn a_change_set_of_too_many_paths_keeps_its_first_files_whole() {
         })
         .collect();
     let events = store.apply(change_set(changes.clone())).unwrap();
-    assert!(
-        matches!(events.as_slice(), [Event::Error { fatal: false, .. }]),
-        "{events:?}"
-    );
+    assert!(events.is_empty(), "{events:?}");
     let [kept] = &patches(&mut store)[..] else {
         panic!("the paths that fit are one part");
     };

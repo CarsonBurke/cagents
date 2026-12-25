@@ -19,6 +19,20 @@ pub(super) enum TabMark {
     Own,
 }
 
+/// The mark `status` puts in the place of a tab's own. A page can ask
+/// something before it has loaded, and goes no further until it is answered,
+/// so on a shrunk tab, which has room for one mark, what it asks comes before
+/// a spinner.
+fn status_mark(
+    status: Option<&TabStatus>,
+    marked: sidebar::AttentionSummary,
+    compact: bool,
+) -> Option<TabMark> {
+    status
+        .map(|status| status.mark)
+        .filter(|mark| !(compact && marked.pages != 0 && *mark == TabMark::Spinner))
+}
+
 mod notice_visibility;
 
 /// What a tab spends beside its title at its natural width: its frame and
@@ -639,6 +653,10 @@ pub(super) fn notice_device_copy_id(id: u64, choice: &str) -> String {
 
 pub(super) fn notice_restore_id(id: u64) -> String {
     format!("chrome.notices.restore.{id}")
+}
+
+pub(super) fn notice_release_notes_id(id: u64) -> String {
+    format!("chrome.notices.release-notes.{id}")
 }
 
 pub(super) fn notice_show_window_id(id: u64) -> String {
@@ -3145,7 +3163,9 @@ impl Cagents {
             _ if self.first_send_held(id) => Some(busy("Waiting to send")),
             _ if self.terminal_switch_pending(id) => Some(busy("Switching to chat")),
             _ if self.chat_account_move_pending(id) => Some(busy("Moving account")),
-            _ if self.chat_start_pending(id) => Some(busy("Updating chat")),
+            _ if self.chat_start_pending(id) && !self.chat_reconnects_quietly(id) => {
+                Some(busy("Updating chat"))
+            }
             _ if self.saved_terminal_current(id).is_some() => {
                 self.saved_terminal_status(id).map(from_pair)
             }
@@ -3258,7 +3278,7 @@ impl Cagents {
         // its title: only a failure beside something it asks for keeps a
         // mark there, since neither hides the other. The tab's tip says it.
         let mut trailing_attention = sidebar::attention_indicator(marked);
-        let mark: Element<'_, Message> = match status.as_ref().map(|status| status.mark) {
+        let mark: Element<'_, Message> = match status_mark(status.as_ref(), marked, compact) {
             Some(TabMark::Spinner) => crate::ui_controls::activity_spinner(
                 design::TAB_STATUS_ICON_SIZE as f32,
                 design::accent_color,
