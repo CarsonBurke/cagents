@@ -471,6 +471,7 @@ pub(super) fn view(
     let mut captions = Vec::new();
     let mut accounts = None;
     if let Some(recovery) = recovery {
+        let pane_enabled = enabled;
         // Once signed in again, the chat stays on its account.
         let elsewhere = recovery.continue_on.filter(|_| !unread);
         let enabled = enabled && runtime.recovery_available() && !recovery.signing_in && !going;
@@ -480,13 +481,16 @@ pub(super) fn view(
         let needs_update = runtime.auth_needs_update();
         let resumes = runtime.resumes_after_sign_in();
         let again = claude.is_some_and(|login| login != ClaudeLogin::SignedOut);
+        let sign_in_label = if unread || again {
+            "Sign in again"
+        } else {
+            "Sign in"
+        };
         controls.push(
-            if unread {
-                crate::ui_controls::button::secondary("Sign in again")
-            } else if again {
-                crate::ui_controls::button::primary("Sign in again")
+            if unread || needs_update {
+                crate::ui_controls::button::secondary(sign_in_label)
             } else {
-                crate::ui_controls::button::primary("Sign in")
+                crate::ui_controls::button::primary(sign_in_label)
             }
             .instead("Signing in…", recovery.signing_in)
             .on_press_maybe(enabled.then_some(action(Action::SignIn(target, recovery.account))))
@@ -519,9 +523,9 @@ pub(super) fn view(
             }
         }
         if let Some(elsewhere) = &elsewhere {
-            controls.push(elsewhere.button(target));
+            controls.push(elsewhere.button(target, false, pane_enabled));
             controls.extend(elsewhere.cancel(target));
-            accounts = elsewhere.list(target);
+            accounts = elsewhere.list(target, pane_enabled);
         }
         if let Some(detail) = recovery.login_change {
             captions.push(format!("{detail} Open Accounts to accept that login, or sign in to the expected account before resuming."));
@@ -577,7 +581,7 @@ pub(super) fn view(
         .incidents
         .iter()
         .find(|incident| incident.active_recovery && !incident.limits());
-    let card = runtime.failure_card(
+    let card = runtime.failure_card_below(
         if unread {
             crate::ui_controls::tinted_icon(
                 Icon::Check,
@@ -588,12 +592,9 @@ pub(super) fn view(
             crate::ui_controls::passive_icon(Icon::Warning, design::LEADING_ICON_SIZE)
         },
         title,
-        captions
-            .into_iter()
-            .map(failure::card_text)
-            .chain(accounts)
-            .collect(),
+        captions.into_iter().map(failure::card_text).collect(),
         controls,
+        accounts,
         incident,
     );
     match incident {
