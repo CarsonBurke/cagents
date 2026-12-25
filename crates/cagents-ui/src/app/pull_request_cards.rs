@@ -343,6 +343,10 @@ impl Cagents {
     ) -> Task<Message> {
         let action = {
             let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
+                // The pane closed before GitHub answered for marks made there.
+                if let Some(said) = action.refused_marks() {
+                    self.status = Some(TransientNotice::warning(Raised::Asked, said));
+                }
                 return Task::none();
             };
             let Some(action) = pane.review.resolve_action(action, |number| {
@@ -963,6 +967,31 @@ mod tests {
             "Reads it once.\n\n## Testing\n\nRan it. Twice.\n\n```sh\nmise run test\n```",
         );
         card
+    }
+
+    #[test]
+    fn marks_refused_after_the_pane_closed_are_said() {
+        use pull_request_review::ViewedOutcome;
+        let (mut app, _) = pull_request_test_app(&[7]);
+        let card = open_review(&mut app);
+        app.cards.remove(&card);
+        app.status = None;
+        let answered = |outcome| Message::PullRequestReview {
+            card,
+            action: Action::ViewedApplied {
+                sending: 1,
+                number: 7,
+                results: vec![(review::path("a.rs"), true, outcome)],
+            },
+        };
+        drop(app.update(answered(ViewedOutcome::Applied)));
+        assert!(app.status.is_none());
+        let refused = ViewedOutcome::NotApplied("GitHub refused.".into());
+        drop(app.update(answered(refused)));
+        assert_eq!(
+            app.status.as_ref().map(|notice| notice.message.as_str()),
+            Some("Pull request #7: Could not mark a.rs as viewed. GitHub refused.")
+        );
     }
 
     /// The pull requests around the open one open from the keyboard.

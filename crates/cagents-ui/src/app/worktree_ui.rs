@@ -1564,9 +1564,13 @@ impl Cagents {
         {
             // Choosing the channel already open still means going to it: the
             // keyboard returns to its focused pane unless something inside
-            // that pane already holds it. Work that finished chose nothing.
+            // that pane already holds it. A change nobody asked for chose
+            // nothing, and gives it only where nothing in the window has it.
             return match self.workspace.focused() {
-                Some(card) if !self.shows_unasked() && self.card_holds_keyboard(card) => {
+                Some(_) if self.shows_unasked().is_some() => {
+                    self.focus_pane_keyboard_on_activation()
+                }
+                Some(card) if self.card_holds_keyboard(card) => {
                     self.focus_pane_keyboard_after_press(card)
                 }
                 _ => Task::none(),
@@ -2097,7 +2101,7 @@ impl Cagents {
                     }
                 })
             });
-        let followed = self.unasked(Self::adopt_strip_cards_and_follow);
+        let followed = self.adopt_strip_cards_and_follow();
         let followup = if std::mem::take(&mut self.channel_ui.queued_background_worktree_owners)
             && self.has_unresolved_ownership_paths(None)
         {
@@ -2699,7 +2703,10 @@ impl Cagents {
             return self.install_slots_strip(strip, change);
         }
         self.slots_ui.installed = false;
-        self.install_strip(Self::rebuild_workspace(&scoped), offset, change)
+        let strip = Self::rebuild_workspace(&scoped);
+        self.input_focus.awaiting_pane =
+            (strip.focused().is_none() && self.shows_unasked().is_none()).then(Instant::now);
+        self.install_strip(strip, offset, change)
     }
 
     /// Replaces the strip with `strip`, scrolled to `offset` or else to its

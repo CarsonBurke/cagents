@@ -294,6 +294,7 @@ impl Cagents {
         self.validate_reopening_chat_panes();
         // Capture before alias or canonical removal can detach a pane. All
         // views in this snapshot share one final camera/visibility projection.
+        let front = self.workspace.focused();
         let viewport = self.workspace.capture_viewport_anchor();
         let presentation = matches!(projection, ViewProjection::Selected(_));
         debug_assert_eq!(
@@ -656,7 +657,7 @@ impl Cagents {
         if !presentation {
             phase.mark("shared_project");
         }
-        tasks.push(self.finish_shared_viewport_projection(viewport));
+        tasks.push(self.finish_shared_viewport_projection(front, viewport));
         phase.mark(stage("selected_project", "shared_viewport"));
         self.shared_views.applying = false;
         // Capture after the active strip snapshot, then share this immutable

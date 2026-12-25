@@ -1020,7 +1020,8 @@ impl Registry {
     /// is idle, as after any restart. Holding the update for it would wait on
     /// a busy conversation under either policy, and a lead whose team keeps
     /// messaging it might never let the update start. Nor does an automation's
-    /// run that is tried again, which its scheduler does after the update.
+    /// run that is tried again, which its scheduler does after the update, or
+    /// a new agent's that waits for an agent slot, which the update defers.
     pub(crate) fn agent_update_holds(
         &self,
         session: Option<TerminalId>,
@@ -1039,9 +1040,11 @@ impl Registry {
                  EXISTS(SELECT 1 FROM agent_launches p WHERE p.agent = a.id)
                  OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND
                      ((r.state = 'accepted' AND (NOT ({UNSENT})
-                         OR (a.session_id IS NULL AND NOT ({SCHEDULED}))))
+                         OR (a.session_id IS NULL AND NOT ({SCHEDULED})
+                             AND NOT ({awaits_slot}))))
                       OR (a.session_id IS NULL AND r.state IN ('running', 'waiting'))))
-             ) {target} ORDER BY a.id LIMIT ?1"
+             ) {target} ORDER BY a.id LIMIT ?1",
+                awaits_slot = admission::awaits_slot(),
             ))
             .map_err(|error| error.to_string())?;
         let records = query
@@ -1231,7 +1234,7 @@ impl Registry {
         {
             return Err("The reopened ACP conversation does not match the stopped agent".into());
         }
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1246,7 +1249,7 @@ impl Registry {
                 "The stopped agent's durable binding changed before its prompt was accepted".into(),
             );
         }
-        let accepted = Self::submit_agent_in(&tx, origin, request, false, now, limits)?;
+        let accepted = Self::submit_agent_in(&tx, origin, request, false, now, slots)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(accepted)
     }
@@ -2589,7 +2592,10 @@ impl Registry {
 
     /// Each open agent's next queued prompt that nothing waits ahead of: an
     /// unsent accepted run, the agent's earliest unfinished one, unless it
-    /// is held at a usage limit or its automation's scheduler starts it.
+    /// is held at a usage limit or its automation's scheduler starts it. What
+    /// the person started comes first, then the caller with the least
+    /// unfinished work, so that one that starts agents without end can't keep
+    /// a free slot from the others, and then the oldest.
     pub(crate) fn queued_agent_runs(&self) -> Result<Vec<Accepted>, String> {
         let mut query = self
             .db
@@ -2598,12 +2604,13 @@ impl Registry {
                  WHERE {UNSENT} AND NOT ({SCHEDULED}) AND NOT ({held})
                    AND NOT EXISTS(SELECT 1 FROM agent_runs e WHERE e.agent = r.agent
                        AND e.rowid < r.rowid AND e.state IN ('accepted', 'running', 'waiting'))
-                 ORDER BY r.rowid",
+                 ORDER BY r.origin <> ?1, (SELECT count(*) FROM agent_runs o WHERE o.origin = r.origin
+                       AND o.state IN ('accepted', 'running', 'waiting')), r.rowid",
                 held = limits::HELD,
             ))
             .map_err(|e| e.to_string())?;
         let rows = query
-            .query_map([], |row| {
+            .query_map([encode(&Origin::User)?], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
@@ -2617,6 +2624,11 @@ impl Registry {
                 })
             })
             .collect()
+    }
+
+    /// Refuses a new agent whose place was closed while it waited to start.
+    pub(crate) fn require_agent_place(&self, agent: &Agent) -> Result<(), String> {
+        require_placement(&self.db, &agent.placement, &agent.spec.target.repository)
     }
 
     /// Returns a claimed run to its agent's queue: its dispatcher found the

@@ -1560,6 +1560,7 @@ impl Cagents {
                         created.recipe,
                         None,
                     );
+                    self.tell_left_out(created.key, &created.left_out);
                     Task::batch([task, self.reload_registry()])
                 }
                 // Refused before the home was made, so pressing Add again
@@ -1578,10 +1579,12 @@ impl Cagents {
                 Err(RequestError::Failed(error)) => {
                     self.status = Some(TransientNotice::failure(
                         Raised::Asked,
-                        format!(
-                            "Couldn't add the {} account on the device. Try again.",
-                            provider.label()
-                        ),
+                        settings_to_correct_first(&error).unwrap_or_else(|| {
+                            format!(
+                                "Couldn't add the {} account on the device. Try again.",
+                                provider.label()
+                            )
+                        }),
                         error,
                     ));
                     Task::none()
@@ -1720,6 +1723,7 @@ impl Cagents {
                 let owners_before = self.account_ui.discovery_owners();
                 let was_ready = self.account_ui.registry_ready;
                 let mut migration = Task::none();
+                let mut recovery = Task::none();
                 match loaded.registry {
                     Ok(mut registry) => {
                         let projects = self
@@ -1737,7 +1741,7 @@ impl Cagents {
                             );
                         }
                         self.account_ui.set_registry(registry);
-                        self.recover_logins();
+                        recovery = self.recover_logins();
                     }
                     Err(error) if current_discovery => {
                         let message = if self.account_ui.registry_ready {
@@ -1776,7 +1780,13 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([follow_up, migration, drafts, self.refresh_forecasts()])
+                Task::batch([
+                    follow_up,
+                    migration,
+                    recovery,
+                    drafts,
+                    self.refresh_forecasts(),
+                ])
             }
             Action::Located {
                 generation,
@@ -2220,8 +2230,20 @@ impl Cagents {
                 provider,
                 device,
                 recovery,
+                left_out,
                 result,
-            } => self.open_account_login(provider, device, recovery, result),
+            } => {
+                let key = result.as_ref().ok().map(|(key, ..)| *key);
+                let task = self.open_account_login(provider, device, recovery, result);
+                if let Some(key) = key {
+                    self.tell_left_out(key, &left_out);
+                }
+                task
+            }
+            Action::LoginLeftOut { key, left_out } => {
+                self.tell_left_out(key, &left_out);
+                Task::none()
+            }
             Action::LoginTick => self.check_logins(),
             Action::LoginRefusedBusy(key) => {
                 if let Some(login) = self
@@ -3339,11 +3361,13 @@ impl Cagents {
     /// Takes up the sign-ins an earlier run left pending: one whose terminal
     /// this window restored carries on as if nothing happened, and one old
     /// enough that no window can still be running it is asked who it signed
-    /// in as, which registers or deletes it.
-    pub(super) fn recover_logins(&mut self) {
+    /// in as, which registers or deletes it. One that carries on says again
+    /// what its account was made without, which the reader may have missed.
+    pub(super) fn recover_logins(&mut self) -> Task<Message> {
         let Some(homes) = self.account_ui.homes.clone() else {
-            return;
+            return Task::none();
         };
+        let mut restored_homes = Vec::new();
         let now = now_ms();
         let pending: Vec<registry::Pending> = self.account_ui.registry.pending().to_vec();
         for pending in pending {
@@ -3359,6 +3383,9 @@ impl Cagents {
             let restored = self.sign_in_card(pending.provider, &home).is_some();
             if !restored && now.saturating_sub(pending.started_at) < RECOVER_AFTER {
                 continue;
+            }
+            if restored {
+                restored_homes.push((pending.provider, pending.key, home.clone()));
             }
             self.account_ui.logins.push(Login {
                 provider: pending.provider,
@@ -3376,6 +3403,15 @@ impl Cagents {
                 discard_cancelled_code: false,
             });
         }
+        // A device keeps its accounts' files to itself.
+        if crate::device::is_remote() {
+            return Task::none();
+        }
+        Task::batch(
+            restored_homes
+                .into_iter()
+                .map(|(provider, key, home)| read_left_out(provider, key, home)),
+        )
     }
 
     /// Links an existing provider home without copying, signing out, or
@@ -3597,18 +3633,54 @@ impl Cagents {
                     None => create(),
                 }
                 .map_err(|error| format!("Its home could not be created and recorded: {error}"))?;
-                Ok((key, home, program, search_path))
+                let left_out = left_out_names(provider, system.as_deref(), &home);
+                Ok((left_out, (key, home, program, search_path)))
             })
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result);
+            let (left_out, result) = match result {
+                Ok((left_out, ready)) => (left_out, Ok(ready)),
+                Err(error) => (Vec::new(), Err(error)),
+            };
             Message::AccountUi(Action::HomeReady {
                 provider,
                 device,
                 recovery,
+                left_out,
                 result,
             })
         })
+    }
+
+    /// Says which settings the account being added got its copy
+    /// without, once its sign-in is open. The reader would otherwise
+    /// expect them to go on working there. It stays until dismissed, since
+    /// they are looking at the sign-in when it appears.
+    pub(super) fn tell_left_out(&mut self, key: uuid::Uuid, left_out: &[String]) {
+        let Some(login) = self
+            .account_ui
+            .logins
+            .iter()
+            .find(|login| login.key == key)
+            // One cancelled while its home was made opens no sign-in.
+            .filter(|login| login.phase != LoginPhase::Discarding && !login.discard_cancelled_code)
+            .filter(|_| !left_out.is_empty())
+        else {
+            return;
+        };
+        let kinds = account::home::kinds_left_out(left_out);
+        let names = left_out.join(", ");
+        let message = match login.provider {
+            // Their other accounts go on reading the one file.
+            Provider::Codex => format!(
+                "This account has its own copy of your Codex configuration without {kinds} ({names}), so it uses the sign-in you choose. Later changes to your config.toml don't reach the copy."
+            ),
+            _ => format!(
+                "Your Claude settings were copied without {kinds} ({names}), so the account uses the sign-in you choose."
+            ),
+        };
+        self.status = Some(TransientNotice::success(Raised::Asked, message).until_dismissed());
     }
 
     pub(super) fn open_account_login(
@@ -3645,11 +3717,13 @@ impl Cagents {
             Err(error) => {
                 let notice = TransientNotice::failure(
                     Raised::Asked,
-                    format!(
-                        "Couldn't add {} {} account. Try again.",
-                        article(provider, false),
-                        provider.label()
-                    ),
+                    settings_to_correct_first(&error).unwrap_or_else(|| {
+                        format!(
+                            "Couldn't add {} {} account. Try again.",
+                            article(provider, false),
+                            provider.label()
+                        )
+                    }),
                     error,
                 );
                 self.account_home_failed(source, notice);

@@ -514,8 +514,8 @@ The Source control, Files and Search views:
   A running Git command keeps its progress and blocks another command in that
   worktree until it finishes, including after leaving and returning. Files you
   stage or unstage during a push or fetch, or while others are being staged,
-  wait their turn instead. **Cancel** stops a commit, push or fetch, though not
-  yet in a worktree on another device. Cancelling a pull stops its fetch; once
+  wait their turn instead. **Cancel** stops a commit, push, pull or fetch, though
+  not yet in a worktree on another device. Cancelling a pull stops its fetch; once
   the commits have arrived, Git has ten seconds to finish joining them. After
   that it is stopped, and a rebase or merge left half done is undone, unless
   tracked files changed during a rebase, which undoing would reset. If only a
@@ -627,7 +627,9 @@ again** for the same requests.
 Large reviews mount only visible file rows and their folder ancestors. Viewed
 marks load in pages as you scroll or navigate; unfetched marks stay visibly
 unknown and cannot be toggled. **Load more viewed states** also fetches a page
-on demand. A failed page can be retried without losing the open diff.
+on demand. A failed page can be retried without losing the open diff. A file
+GitHub doesn't list can't be marked viewed; the list says how many there are,
+and **Next unviewed file** passes them over.
 
 Previously opened reviews retain their file list, viewed marks, and selected
 file locally. If GitHub is unavailable, enter `#123` in the browser and choose
@@ -2663,7 +2665,8 @@ Choosing a managed or linked Claude/Codex account uses that home's stored login.
 Cagents removes inherited credential overrides from its account probes, sign-in
 commands, new chats and terminals, and preserves those removals on resume and
 daemon upgrade. The provider's own login (shown as, for example, **Codex's own
-login**) keeps the environment behavior of the provider CLI. Only variable names are saved; cagents does not inspect credential values.
+login**) keeps the environment behavior of the provider CLI. Only variable names
+are saved. cagents never keeps or shows a credential's value.
 Older saved recipes that name a managed home inside this installation's account
 directory receive the same protection when a child is restarted. Older recipes
 for linked directories need an explicit account selection to record the policy;
@@ -2679,6 +2682,13 @@ credentials ahead of a stored `/login` according to Claude's
 [authentication precedence](https://code.claude.com/docs/en/iam#authentication-precedence)
 and [environment reference](https://code.claude.com/docs/en/env-vars).
 The refresh-token pair also bypasses browser account selection during sign-in.
+
+Claude reads the same variables, and `apiKeyHelper`, from an account's
+`settings.json`. A Claude account you add starts with a copy of your settings
+without them, and without a gateway address, its headers or a required sign-in method
+other than a plan's, so its work goes to the sign-in you choose. A Codex account you
+add leaves out another model provider, address or required key sign-in in your
+`config.toml` the same way.
 
 For Codex, the removed variables are `OPENAI_API_KEY`, `CODEX_API_KEY`,
 `CODEX_ACCESS_TOKEN`, `OPENAI_FEDERATION_RULE_ID`, `OPENAI_IDENTITY_TOKEN_FILE`,
@@ -2933,6 +2943,16 @@ Unsupported controls are not offered, and are never imitated with terminal
 keystrokes.
 Usage and cost come from provider reports.
 
+In a Codex chat, `/goal` followed by what to finish gives Codex a goal, which it
+keeps working on turn after turn until it is done. `/goal` alone shows the goal,
+and `/goal pause`, `/goal resume` and `/goal clear` pause it, carry on and drop
+it; each also works while Codex is busy. A new goal replaces the old one.
+Stopping Codex pauses its goal too, as does an update that interrupts it or a
+message that does, until you send `/goal resume`. Closing the chat doesn't.
+A goal belongs to the account it was set on: after moving the chat to another
+account, send the whole goal again.
+Goals need a Codex version that has them, and the chat says so when it doesn't.
+
 ### Files and images in an agent's answers
 
 When asking for feedback on generated artifacts, agents should provide one
@@ -2952,8 +2972,7 @@ provider image block or a file explicitly selected in the composer. For remote
 chats, local paths belong to the selected device; a matching filename
 on the UI computer does not identify the same artifact.
 Concrete remote image links open a read-only gallery on the selected device's
-bytes. Loading can be cancelled, and remote files cannot be opened in a local
-external viewer. Missing files and preview-capacity errors report the device
+bytes. Loading can be cancelled. Missing files and preview-capacity errors report the device
 and path so the producer can supply a concrete supported image.
 
 ### Copy, find and attach in a chat
@@ -3073,8 +3092,9 @@ provider keeps no queue and the chat was holding it, it is sent once the chat
 is ready, as after **Reconnect**. A chat whose provider had already stopped is
 not started again unasked, and neither is the chat of an agent started with
 `cagents agent spawn`: its pane rejoins the agent when the daemon still runs
-it, and keeps **Reconnect** otherwise. A window opened on another device does
-not reconnect its chats by itself; use **Reconnect** there.
+it, and keeps **Reconnect** otherwise. A window opened on another device
+reconnects by itself only the chats that device still runs; use **Reconnect**
+for the others.
 Transcripts use a private disk-backed cache and pageable display windows; use
 **Load earlier history** to go back and **New activity**, shown when something
 arrives below where you are reading, to jump to the latest. The cache is not a
