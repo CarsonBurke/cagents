@@ -426,6 +426,8 @@ fn automation_draft_close_cannot_discard_an_inflight_save() {
         sequence: 7,
         result: std::sync::Arc::new(Err("Save failed".into())),
     });
+    assert!(!state.can_discard_draft(), "it may have been saved");
+    not_made(&mut state);
     assert!(state.draft_dirty());
     assert!(state.can_discard_draft());
     assert!(state.discard_draft_before_close());
@@ -3621,7 +3623,7 @@ fn a_new_automation_saves_with_its_agent_visible_by_default() {
     )));
 
     let Some(Effect::Request {
-        request: Request::Create { definition },
+        request: Request::Create { definition, .. },
         ..
     }) = state.update(Action::Save)
     else {
@@ -3827,7 +3829,9 @@ fn a_new_automation_shows_what_when_and_where_first() {
         sequence,
         result: std::sync::Arc::new(Err("The account is signed out".into())),
     });
+    not_made(&mut state);
     assert!(state.draft.as_ref().unwrap().advanced);
+    assert_eq!(state.error.as_deref(), Some("The account is signed out"));
 }
 
 /// A choice under "Show more settings" is open when the automation is edited,
@@ -5070,6 +5074,7 @@ fn automation_lifecycle_create_receipt_retires_the_previous_selection_audit() {
     let Some(Effect::Request { sequence, .. }) = state.request(
         Pending::Save,
         Request::Create {
+            id: Some(created.id),
             definition: created.definition.clone(),
         },
     ) else {
@@ -5746,7 +5751,7 @@ fn paginated_list_refresh_rejects_bad_pages_and_yields_to_foreground_intent() {
     )));
     let Some(Effect::Request {
         sequence,
-        request: Request::Create { definition },
+        request: Request::Create { definition, .. },
     }) = state.update(Action::Save)
     else {
         panic!("the ordinary new draft issues Create: {:?}", state.error);
@@ -7985,6 +7990,268 @@ fn an_edit_is_saved_over_its_own_save_whose_reply_was_lost() {
         Some(Effect::Request { request: Request::Edit { revision, definition, .. }, .. })
             if revision == now.revision && definition.name == "Renamed again"
     ));
+}
+
+/// Answers the read that follows a failed save of a new automation: there is
+/// none.
+fn not_made(state: &mut State) {
+    let Some((sequence, Pending::Resave)) = state.pending else {
+        panic!("a failed save reads whether it was made");
+    };
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(refusal(crate::automations::NOT_FOUND)),
+    });
+}
+
+/// A new automation ready to be saved.
+fn writing_new() -> State {
+    let (mut state, _) = editing(None, None);
+    state.update(Action::CancelEdit);
+    state.selected = None;
+    state.update(Action::New);
+    state.update(Action::Provider(1));
+    state.update(Action::Field(Field::Name, "Daily review".into()));
+    state.update(Action::Field(Field::Timezone, "UTC".into()));
+    state.update(Action::Prompt(text_editor::Action::Edit(
+        text_editor::Edit::Insert('x'),
+    )));
+    state
+}
+
+/// Saves the open new automation, whose reply is lost, and returns it as the
+/// daemon made it with the read that follows.
+fn lose_the_reply_to_a_new_one(state: &mut State) -> (Automation, u64) {
+    let Some(Effect::Request {
+        sequence,
+        request: Request::Create {
+            id: Some(id),
+            definition,
+        },
+    }) = state.update(Action::Save)
+    else {
+        panic!("a new automation should save: {:?}", state.error);
+    };
+    let Some(Effect::Request {
+        sequence,
+        request: Request::Show { id: read },
+    }) = state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Err("Connection lost".into())),
+    })
+    else {
+        panic!("it is read whether it was made");
+    };
+    assert_eq!(read, id);
+    let mut made = automation();
+    made.id = id;
+    made.revision = 1;
+    made.definition = definition;
+    made.definition.settle_account(None);
+    (made, sequence)
+}
+
+/// Saving a new automation again, after its reply was lost, sends the ID it
+/// was first sent under, and never makes a second.
+#[test]
+fn a_new_automation_whose_reply_was_lost_is_made_once() {
+    // The daemon can be read again at once.
+    let mut state = writing_new();
+    let (made, sequence) = lose_the_reply_to_a_new_one(&mut state);
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::Automation(made.clone().into()))),
+    });
+    assert!(state.draft.is_none(), "it was saved");
+    assert!(state.error.is_none());
+    assert_eq!(state.selected.as_ref().unwrap().id, made.id);
+
+    // It can't, and the person saves again.
+    let mut state = writing_new();
+    let (first, _) = lose_the_reply_to_a_new_one(&mut state);
+    not_made(&mut state);
+    assert_eq!(state.error.as_deref(), Some("Connection lost"));
+    let (second, sequence) = lose_the_reply_to_a_new_one(&mut state);
+    assert_eq!(second.id, first.id);
+
+    // What was written since then is saved over the one already made.
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Err("Connection lost".into())),
+    });
+    state.update(Action::Field(Field::Name, "Nightly review".into()));
+    let (_, sequence) = lose_the_reply_to_a_new_one(&mut state);
+    assert!(matches!(
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::Automation(first.clone().into()))),
+        }),
+        Some(Effect::Request { request: Request::Edit { id, revision: 1, definition }, .. })
+            if id == first.id && definition.name == "Nightly review"
+    ));
+}
+
+/// A new automation is only said not to be saved when it was looked for and
+/// isn't there.
+#[test]
+fn a_new_automation_that_may_have_been_saved_says_so() {
+    let mut state = writing_new();
+    lose_the_reply_to_a_new_one(&mut state);
+    assert_eq!(answer(&mut state, refusal("Still starting")), None);
+    let error = state.error.as_deref().unwrap();
+    assert_eq!(error, format!("{SAVE_UNKNOWN}\nConnection lost"));
+    assert_eq!(state.draft.as_ref().unwrap().name, "Daily review");
+
+    lose_the_reply_to_a_new_one(&mut state);
+    not_made(&mut state);
+    assert_eq!(state.error.as_deref(), Some("Connection lost"));
+
+    // The daemon itself says that it was.
+    let otherwise = refusal(crate::automations::SAVED_OTHERWISE);
+    state.update(Action::Save);
+    assert!(matches!(
+        answer(&mut state, otherwise.clone()),
+        Some(Request::Show { .. })
+    ));
+    assert_eq!(answer(&mut state, refusal("Still starting")), None);
+    assert_eq!(state.error, otherwise.err());
+}
+
+/// One that was saved, then removed from elsewhere before that was known, is
+/// made anew only when the person saves again after reading so.
+#[test]
+fn a_new_automation_removed_since_its_save_can_be_saved_as_another() {
+    let mut state = writing_new();
+    let (first, _) = lose_the_reply_to_a_new_one(&mut state);
+    assert_eq!(answer(&mut state, refusal("Still starting")), None);
+
+    state.update(Action::Save);
+    let removed = crate::automations::REMOVED_SINCE;
+    assert!(matches!(
+        answer(&mut state, refusal(removed)),
+        Some(Request::Show { id }) if id == first.id
+    ));
+    assert_eq!(
+        answer(&mut state, refusal(crate::automations::NOT_FOUND)),
+        None
+    );
+    assert!(state.pending.is_none(), "nothing is made unasked");
+    assert!(state.error.as_deref().unwrap().contains(removed));
+
+    let (second, _) = lose_the_reply_to_a_new_one(&mut state);
+    assert_ne!(second.id, first.id);
+    assert_eq!(second.definition, first.definition);
+}
+
+/// An automation opened from elsewhere in the window during a save opens once
+/// that is done; a save that fails keeps what was written, and says why.
+#[test]
+fn an_automation_chosen_during_a_save_opens_after_it() {
+    let other = Uuid::new_v4();
+    let (mut state, mut saved) = editing(None, None);
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    let Some(Effect::Request {
+        sequence,
+        request: Request::Edit { definition, .. },
+    }) = state.update(Action::Save)
+    else {
+        panic!("the edit should save: {:?}", state.error);
+    };
+    assert!(state.update(Action::Select(other)).is_none());
+    assert_eq!(state.draft.as_ref().unwrap().name, "Renamed");
+    saved.revision += 1;
+    saved.definition = definition;
+    assert!(matches!(
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::Automation(saved.into()))),
+        }),
+        Some(Effect::Request { request: Request::Show { id }, .. }) if id == other
+    ));
+
+    let mut state = writing_new();
+    let (made, sequence) = lose_the_reply_to_a_new_one(&mut state);
+    assert!(state.update(Action::Select(other)).is_none());
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Err("Connection lost".into())),
+    });
+    assert_eq!(state.draft.as_ref().unwrap().name, "Daily review");
+    assert!(state.error.is_some());
+    // Saved later, it is the one shown.
+    let (_, sequence) = lose_the_reply_to_a_new_one(&mut state);
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::Automation(made.clone().into()))),
+    });
+    assert_eq!(state.selected.as_ref().unwrap().id, made.id);
+}
+
+/// So does one opened while the open automation is changed in another way.
+#[test]
+fn an_automation_chosen_during_a_command_opens_after_it() {
+    let other = Uuid::new_v4();
+    let opens = |next| matches!(next, Some(Request::Show { id }) if id == other);
+    let pausing = || {
+        let mut state = State {
+            selected: Some(automation()),
+            ..State::default()
+        };
+        let id = state.selected.as_ref().unwrap().id;
+        assert!(state.update(Action::Pause(id)).is_some());
+        assert!(state.update(Action::Select(other)).is_none());
+        (state, id)
+    };
+    let (mut state, _) = pausing();
+    let off = saved(&state, false);
+    assert!(opens(answer(
+        &mut state,
+        Ok(Response::Automation(off.into()))
+    )));
+
+    let (mut state, id) = pausing();
+    assert_eq!(answer(&mut state, refusal("Its run is starting")), None);
+    assert!(state.error.is_some());
+    assert_eq!(state.selected.as_ref().unwrap().id, id);
+
+    // The one shown was asked for last, and is still shown.
+    let (mut state, id) = pausing();
+    assert!(state.update(Action::Select(id)).is_none());
+    let off = saved(&state, false);
+    let next = answer(&mut state, Ok(Response::Automation(off.into())));
+    assert!(matches!(next, Some(Request::History { id: Some(read), .. }) if read == id));
+
+    // Behind a new draft, the one it was started from isn't shown.
+    let mut state = writing_new();
+    let behind = automation();
+    let id = behind.id;
+    state.selected = Some(behind);
+    let (made, _) = lose_the_reply_to_a_new_one(&mut state);
+    assert!(state.update(Action::Select(id)).is_none());
+    let next = answer(&mut state, Ok(Response::Automation(made.into())));
+    assert!(matches!(next, Some(Request::Show { id: read }) if read == id));
+
+    // Confirming a folder takes several requests, and is done after the last.
+    let doubt = StartProblem::FolderUnconfirmed;
+    let mut state = paused_by_folder(doubt);
+    use_folder(&mut state).unwrap();
+    assert!(state.update(Action::Select(other)).is_none());
+    answer(&mut state, refusal(doubt.why_paused())).unwrap();
+    let off = saved(&state, false);
+    let next = answer(&mut state, Ok(Response::Automation(off.into())));
+    assert!(matches!(next, Some(Request::SetEnabled { .. })));
+    let on = saved(&state, true);
+    assert!(opens(answer(
+        &mut state,
+        Ok(Response::Automation(on.into()))
+    )));
+
+    // Reading a run to open its chat changes nothing, so it isn't waited for.
+    let mut state = State {
+        pending: Some((1, Pending::OpenRun)),
+        ..State::default()
+    };
+    assert!(opens(sent(state.update(Action::Select(other)))));
 }
 
 /// An automation read behind the saved commands is seen once they are left.

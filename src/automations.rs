@@ -48,6 +48,11 @@ pub enum Request {
         id: Uuid,
     },
     Create {
+        /// The ID to create it under, so that sending the request again
+        /// returns the automation already made. Its sender chooses it. Only
+        /// [`crate::terminal_ipc::named::AutomationJson`] carries it.
+        #[serde(skip)]
+        id: Option<Uuid>,
         definition: Definition,
     },
     Edit {
@@ -134,7 +139,7 @@ pub enum Request {
 impl Request {
     pub fn definition_mut(&mut self) -> Option<&mut Definition> {
         match self {
-            Self::Create { definition }
+            Self::Create { definition, .. }
             | Self::Edit { definition, .. }
             | Self::Propose { definition, .. } => Some(definition),
             _ => None,
@@ -242,6 +247,19 @@ const TARGET_REPLACED: &str =
 /// comes after its folder was looked at, so it also says that the folder is
 /// the one the automation was saved with.
 pub const CONFIRM_ENABLING: &str = "Confirm unattended execution before enabling this automation";
+
+/// The refusal to read or change an automation that isn't there.
+pub const NOT_FOUND: &str = "Automation was removed or does not exist";
+
+/// The refusal to create an automation again under an ID whose automation has
+/// another definition.
+pub const SAVED_OTHERWISE: &str =
+    "This automation is already saved, with other settings. Edit it to change them.";
+
+/// The refusal to create an automation again under an ID whose automation has
+/// been removed. The app then saves what was written under another.
+pub const REMOVED_SINCE: &str =
+    "This automation was saved, and has been removed since. Save again to add it as a new one.";
 
 impl StartProblem {
     /// The doubts about a folder that the person settles by confirming it.

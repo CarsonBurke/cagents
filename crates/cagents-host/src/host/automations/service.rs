@@ -219,7 +219,11 @@ fn process_user(
                 .map(|detail| Response::Detail(Box::new(detail)))
                 .map_err(Into::into);
         }
-        Request::Create { definition } => Response::Automation(Box::new(create(host, definition)?)),
+        Request::Create { id, definition } => Response::Automation(Box::new(create_as(
+            host,
+            id.unwrap_or_else(Uuid::new_v4),
+            definition,
+        )?)),
         Request::Edit {
             id,
             revision,
@@ -415,15 +419,21 @@ fn proposals_changed(host: &SharedHost, repository: &std::path::Path) {
     host.watchers().automation_proposals_changed(repository);
 }
 
+#[cfg(test)]
 pub(in crate::host) fn create(
     host: &SharedHost,
     definition: Definition,
 ) -> Result<Automation, String> {
+    create_as(host, Uuid::new_v4(), definition)
+}
+
+/// Creates it under `id`, or returns what `id` already made of `definition`.
+fn create_as(host: &SharedHost, id: Uuid, definition: Definition) -> Result<Automation, String> {
     let (definition, identity) = prepare(host, definition, None)?;
     agent_execution::registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .create_automation(definition, now()?, identity)
+        .create_automation_as(id, definition, now()?, identity)
 }
 
 pub(super) fn edit(
@@ -1107,6 +1117,40 @@ mod tests {
             .automation(automation.id)
             .unwrap();
         assert!(!saved.enabled);
+    }
+
+    #[test]
+    fn a_create_request_sent_again_makes_no_second_automation() {
+        use crate::automations::Response;
+        let name = "host::automations::service::tests::a_create_request_sent_again_makes_no_second_automation";
+        if crate::host::agent_execution::tests::isolated(name).is_some() {
+            return;
+        }
+        let (host, request, _) = crate::host::agent_execution::tests::fixture();
+        let crate::agent_execution::Destination::New(agent) = request.destination else {
+            unreachable!()
+        };
+        let definition: Definition = serde_json::from_value(serde_json::json!({
+            "name": "Daily check", "prompt": "Fixture prompt", "agent": agent,
+            "schedule": {"pattern": {"daily": {"hour": 9, "minute": 0}}, "timezone": "UTC"},
+            "session_mode": "fresh", "precheck": null
+        }))
+        .unwrap();
+        let id = Uuid::new_v4();
+        let create = |id| {
+            let request = Request::Create {
+                id,
+                definition: definition.clone(),
+            };
+            match process_under_control(&host, Authority::default(), request).unwrap() {
+                Response::Automation(automation) => automation.id,
+                other => panic!("expected the automation, got {other:?}"),
+            }
+        };
+        assert_eq!(create(Some(id)), id);
+        assert_eq!(create(Some(id)), id);
+        // An older app names none.
+        assert_ne!(create(None), id);
     }
 
     #[test]

@@ -397,7 +397,7 @@ impl Operation for AutomationWithVisibility {
 #[derive(Serialize, Deserialize)]
 pub struct AutomationJson {
     pub authority: crate::agent_execution::Authority,
-    #[serde(with = "automation_reply_json")]
+    #[serde(with = "automation_request_json")]
     pub operation: crate::automations::Request,
 }
 
@@ -529,6 +529,63 @@ mod automation_reply_json {
     ) -> Result<T, D::Error> {
         let json = String::deserialize(deserializer)?;
         serde_json::from_str(&json).map_err(de::Error::custom)
+    }
+}
+
+/// [`automation_reply_json`] for a request, with the ID to create an
+/// automation under, which the positional layout has no place for.
+mod automation_request_json {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+    use uuid::Uuid;
+
+    use crate::automations::{Definition, Request};
+
+    #[derive(Serialize)]
+    enum WithId<'a> {
+        Create {
+            id: Uuid,
+            definition: &'a Definition,
+        },
+    }
+
+    #[derive(Deserialize)]
+    enum IdOf {
+        Create {
+            #[serde(default)]
+            id: Option<Uuid>,
+        },
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        request: &Request,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match request {
+            Request::Create {
+                id: Some(id),
+                definition,
+            } => super::automation_reply_json::serialize(
+                &WithId::Create {
+                    id: *id,
+                    definition,
+                },
+                serializer,
+            ),
+            _ => super::automation_reply_json::serialize(request, serializer),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Request, D::Error> {
+        let json = String::deserialize(deserializer)?;
+        let mut request: Request = serde_json::from_str(&json).map_err(de::Error::custom)?;
+        if let Request::Create { id, .. } = &mut request {
+            let IdOf::Create { id: sent } =
+                serde_json::from_str(&json).map_err(de::Error::custom)?;
+            *id = sent;
+        }
+        Ok(request)
     }
 }
 
@@ -3123,6 +3180,47 @@ mod tests {
         }
     }
 
+    /// Either side may be the older one, which neither sends nor reads the ID.
+    #[test]
+    fn an_automation_is_created_under_the_id_sent_with_it() {
+        use crate::automations::{Request, builtin};
+
+        let definition = builtin::default_at(
+            builtin::PERMISSION_REVIEWER,
+            1,
+            crate::agent_execution::Target {
+                repository: "/repo".into(),
+                directory: "/repo".into(),
+                placement: None,
+            },
+        )
+        .unwrap();
+        for id in [None, Some(uuid::Uuid::from_u128(7))] {
+            let operation = Request::Create {
+                id,
+                definition: definition.clone(),
+            };
+            let sent = postcard::to_stdvec(&AutomationJson {
+                authority: crate::agent_execution::Authority::default(),
+                operation: operation.clone(),
+            })
+            .unwrap();
+            let read: AutomationJson = postcard::from_bytes(&sent).unwrap();
+            assert_eq!(read.operation, operation);
+
+            let (_, json): (crate::agent_execution::Authority, String) =
+                postcard::from_bytes(&sent).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Request>(&json).unwrap(),
+                Request::Create {
+                    id: None,
+                    definition: definition.clone(),
+                },
+                "an older daemon still creates it"
+            );
+        }
+    }
+
     #[test]
     fn automation_json_frames_match_the_recording() {
         use crate::automations::{
@@ -3153,7 +3251,10 @@ mod tests {
             },
         )
         .unwrap();
-        let operation = Request::Create { definition };
+        let operation = Request::Create {
+            id: None,
+            definition,
+        };
         let request = NamedEnvelope::new(
             305,
             41,
