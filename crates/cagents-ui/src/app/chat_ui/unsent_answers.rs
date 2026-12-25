@@ -121,22 +121,6 @@ const QUESTION_GONE_IN_DOUBT: &str = "The question you answered is no longer ope
 pub(super) const ANSWER_NOT_SENT: &str =
     "The agent asked something else before your answer could be sent, so it wasn't sent.";
 
-/// The answer a field starts with.
-pub(super) fn initial(field: &chat::Field) -> Vec<String> {
-    // A preset a choices-only field would refuse is not shown as an answer
-    // the reader could not have given.
-    let refused = field.choices_only
-        && !field
-            .choices
-            .iter()
-            .any(|choice| choice.id == field.initial);
-    if field.initial.is_empty() || refused {
-        Vec::new()
-    } else {
-        vec![field.initial.clone()]
-    }
-}
-
 /// What was typed among `answers`, without the choices, which mean nothing
 /// once their question is gone, and whether some of it was sent and may have
 /// arrived.
@@ -172,30 +156,31 @@ impl Runtime {
             .chain(self.saved_answers.iter().cloned())
     }
 
-    /// The answers to the questions shown that aren't as they came, secrets
-    /// among them.
-    fn changed_answers(&self) -> impl Iterator<Item = (&chat::Request, &chat::Field, &[String])> {
+    /// What the person has changed in the questions shown, secrets included:
+    /// a preset they left as it was is no answer of theirs.
+    pub(super) fn begun(
+        &self,
+    ) -> impl Iterator<Item = (&chat::Request, &chat::Field, &FieldValue)> + '_ {
         self.snapshot.requests.iter().flat_map(move |request| {
             request.fields.iter().filter_map(move |field| {
-                let values = self.answers.get(&(request.id.clone(), field.id.clone()))?;
-                (*values != initial(field)).then_some((request, field, values.as_slice()))
+                let value = self.answers.get(&(request.id.clone(), field.id.clone()))?;
+                (*value != FieldValue::initial(field)).then_some((request, field, value))
             })
         })
     }
 
     /// The answers begun and not sent to the questions shown.
     fn begun_answers(&self) -> impl Iterator<Item = UnsentAnswer> + '_ {
-        self.changed_answers()
+        self.begun()
             .filter(|(_, field, _)| !field.secret)
-            .map(move |(request, field, values)| {
+            .map(move |(request, field, value)| {
+                let (values, typed) = value.saved();
                 let question = AskedField::of(request, field);
                 UnsentAnswer {
                     chat: self.session.id,
                     field: field.id.clone(),
-                    values: values.to_vec(),
-                    typed: values
-                        .iter()
-                        .position(|value| field.choices.iter().all(|c| c.id != *value)),
+                    values,
+                    typed,
                     sent: self.doubtful_answers.contains(&question)
                         || self.commands.answering_field(&question),
                     request: question.request,
@@ -205,20 +190,16 @@ impl Runtime {
     }
 
     /// Whether the reader gave a question shown an answer and hasn't sent it.
-    /// One it came with is not theirs.
     pub(super) fn answer_begun(&self) -> bool {
-        self.changed_answers()
-            .any(|(_, _, values)| values.iter().any(|value| !value.is_empty()))
+        self.begun().any(|(.., value)| !value.is_empty())
     }
 
     /// [`Self::answer_begun`] for a secret, which is never saved. A chat
     /// behind its terminal doesn't show what was answered there, so the
     /// question has to be open still, and not another that has its ID.
     pub(super) fn secret_answer_begun(&self) -> bool {
-        self.changed_answers()
-            .filter(|(_, field, values)| {
-                field.secret && values.iter().any(|value| !value.is_empty())
-            })
+        self.begun()
+            .filter(|(_, field, value)| field.secret && !value.is_empty())
             .any(|(request, ..)| {
                 self.handle().is_none_or(|handle| {
                     let open = handle.snapshot();
@@ -353,8 +334,11 @@ impl Runtime {
                 self.saved_answers.push(saved);
                 continue;
             };
-            let offered = |value: &String| field.choices.iter().any(|choice| choice.id == *value);
-            if field.choices_only && !field.choices.is_empty() && !saved.values.iter().all(offered)
+            if !field_value::takes_typed(field)
+                && !saved
+                    .values
+                    .iter()
+                    .all(|value| field_value::offers(field, value))
             {
                 // A pick that isn't offered means nothing here. Words wait
                 // until the question goes, for the message box.
@@ -363,10 +347,10 @@ impl Runtime {
                 }
                 continue;
             }
-            let values = self
+            let value = self
                 .answers
                 .entry((saved.request.clone(), saved.field))
-                .or_insert_with(|| initial(field));
+                .or_insert_with(|| FieldValue::initial(field));
             if saved.sent {
                 self.doubtful_answers.insert(AskedField {
                     request: saved.request.clone(),
@@ -375,8 +359,8 @@ impl Runtime {
             }
             // What was answered since is newer. A refusal's note comes back
             // closed, under "Return to your note", so that none is sent unseen.
-            if *values == initial(field) {
-                *values = saved.values;
+            if *value == FieldValue::initial(field) {
+                *value = FieldValue::restored(field, saved.values, saved.typed);
             }
         }
         // An idle agent waits for none of them. An answer still on its way
@@ -568,8 +552,12 @@ pub(super) mod tests {
         show_chat_snapshot_for_test(app, card, snapshot);
     }
 
-    fn answer(app: &Cagents, card: CardId, field: &str) -> Vec<String> {
+    fn value(app: &Cagents, card: CardId, field: &str) -> FieldValue {
         chat_runtime(app, card).answers[&("1".to_owned(), field.to_owned())].clone()
+    }
+
+    fn answer(app: &Cagents, card: CardId, field: &str) -> Vec<String> {
+        value(app, card, field).saved().0
     }
 
     /// Answers begun are saved as they are given, except to a secret, and
@@ -873,7 +861,7 @@ pub(super) mod tests {
         show_chat_snapshot_for_test(&mut app, card, snapshot);
         let runtime = chat_runtime(&app, card);
         assert_eq!(
-            runtime.answers[&("2".to_owned(), "report".to_owned())],
+            runtime.answers[&("2".to_owned(), "report".to_owned())].chosen,
             ["first"]
         );
         assert_eq!(runtime.transition_blocker(), None);
@@ -968,6 +956,51 @@ pub(super) mod tests {
             assert_eq!(app.unsent_text().answers.len(), saved);
             assert_eq!(chat_runtime(&app, card).unsent_text().trim_end(), draft);
         }
+    }
+
+    /// Words that read just like an option are still words: after a restart
+    /// they are back in the box with no option chosen, and when the question
+    /// is answered in another window they go to the message box.
+    #[test]
+    fn words_that_read_like_an_option_are_kept_as_words() {
+        let (mut app, card) = begun();
+        let target = chat_runtime(&app, card).target;
+        for (field, text) in [("report", "first"), ("why", "")] {
+            drop(app.update(Message::ChatUi(Action::Field(
+                target,
+                "1".into(),
+                field.into(),
+                text.into(),
+            ))));
+        }
+        let saved = app.persistent_workspace().unsent_text.answers.clone();
+        assert_eq!(saved.len(), 1);
+        // An older version reads the same text.
+        assert_eq!(saved[0].values, ["first"]);
+
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.answers.clear();
+        let mut snapshot = (*runtime.snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.requests.clear();
+        show_chat_snapshot_for_test(&mut app, card, snapshot);
+        app.chat_runtime_mut(target).unwrap().restore_answers(saved);
+        ask(&mut app, card, "Before I start", "Two reports");
+        let words = FieldValue {
+            chosen: Vec::new(),
+            typed: "first".into(),
+        };
+        assert_eq!(value(&app, card, "report"), words);
+
+        let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.busy = false;
+        snapshot.requests.clear();
+        show_chat_snapshot_for_test(&mut app, card, snapshot);
+        assert_eq!(
+            chat_runtime(&app, card).unsent_text().trim_end(),
+            "first\nThen tidy up"
+        );
     }
 
     /// Ending the chat ends its question, so what was typed for it is kept
@@ -1521,8 +1554,8 @@ pub(super) mod tests {
         assert_eq!(chat_composer_note_for_test(&app, card), Some(QUESTION_GONE));
     }
 
-    /// Words are found wherever they stand among the choices, and an answer
-    /// that may have arrived says so.
+    /// Words are found among the choices, and an answer that may have arrived
+    /// says so.
     #[test]
     fn an_answer_in_doubt_comes_back_as_one() {
         let (mut app, card) = begun();
@@ -1530,7 +1563,10 @@ pub(super) mod tests {
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.answers.insert(
             ("1".into(), "report".into()),
-            vec!["Neither of them".into(), "first".into()],
+            FieldValue {
+                chosen: vec!["first".into()],
+                typed: "Neither of them".into(),
+            },
         );
         runtime.answers.remove(&("1".into(), "why".into()));
         doubt(runtime);

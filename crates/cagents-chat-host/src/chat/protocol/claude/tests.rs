@@ -19616,6 +19616,78 @@ fn a_stopped_turn_stays_interrupted_once_its_last_decision_is_answered() {
     assert_eq!(last_status(&idle), Some((false, chat::TURN_INTERRUPTED)));
 }
 
+/// A Stop pressed while only a background agent's question is open stops no
+/// turn: the next one, sent with the question still open, works and stops as
+/// usual.
+#[test]
+fn a_stop_beside_an_open_question_never_stops_the_next_turn() {
+    // Claude Code can also say that it waits for the answer, and a courier's
+    // message that an earlier stopped turn took in can still be listed.
+    for (says_so, taken_in) in [(false, false), (true, false), (false, true)] {
+        let mut adapter = Claude {
+            ready: true,
+            async_input: true,
+            ..Claude::default()
+        };
+        let first = adapter
+            .send_prompt("first".into(), vec![], PromptMode::Send)
+            .unwrap();
+        let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+        adapter
+            .receive(lifecycle(&first.writes[0]["uuid"], "started"))
+            .unwrap();
+        adapter
+            .receive(approval("background-1", "Bash", json!({"command":"true"})))
+            .unwrap();
+        adapter
+            .receive(json!({"type":"result","uuid":"done","subtype":"success","is_error":false}))
+            .unwrap();
+        if says_so {
+            adapter
+                .receive(json!({"type":"system","subtype":"session_state_changed","state":"requires_action"}))
+                .unwrap();
+        }
+        if taken_in {
+            adapter
+                .submit_prompt("peer".into(), vec![], PromptMode::Steer, true, None)
+                .unwrap();
+            for submission in adapter.submissions.values_mut() {
+                submission.released = true;
+            }
+        }
+        let stop = adapter.command(Command::Interrupt).unwrap();
+        assert_eq!(stop.writes[0]["request"]["subtype"], "interrupt");
+        let accepted = adapter
+            .receive(reply(
+                stop.writes[0]["request_id"].as_str().unwrap(),
+                json!({"still_queued":[]}),
+            ))
+            .unwrap();
+        for step in [&stop, &accepted] {
+            assert_ne!(
+                last_status(step).map(|(_, detail)| detail),
+                Some(chat::TURN_STOPPING),
+                "{says_so} {taken_in}"
+            );
+        }
+
+        let next = adapter
+            .send_prompt("next".into(), vec![], PromptMode::Queue)
+            .unwrap();
+        let started = adapter
+            .receive(lifecycle(&next.writes[0]["uuid"], "started"))
+            .unwrap();
+        assert_eq!(
+            last_status(&started),
+            Some((true, WORKING)),
+            "{says_so} {taken_in}"
+        );
+        let stop = adapter.command(Command::Interrupt).unwrap();
+        assert_eq!(stop.writes[0]["request"]["subtype"], "interrupt");
+        assert_eq!(last_status(&stop), Some((true, chat::TURN_STOPPING)));
+    }
+}
+
 /// An adapter whose turn the reader stopped, acknowledged and settled.
 fn stopped_and_settled() -> Claude {
     let mut adapter = Claude {

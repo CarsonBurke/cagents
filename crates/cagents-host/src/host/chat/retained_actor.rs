@@ -2448,7 +2448,7 @@ fn restart_close_scope(host: &SharedHost, id: TerminalId) -> DetachedWork {
 }
 
 /// Whether `issued`'s paired CLI view has no worker here and its original
-/// holder left an exact close receipt, so cleanup may proceed without it.
+/// holder is proved to have released it, so cleanup may proceed without it.
 fn paired_view_proved_closed(
     host: &SharedHost,
     issued: &Session,
@@ -2473,7 +2473,7 @@ fn paired_view_proved_closed(
         .as_ref()
         .ok_or("The retained Claude pair lacks its issuing daemon proof")?;
     let role = crate::daemon::holder_registry::OriginalRole::authenticated(pair, original, proof)?;
-    crate::terminal::holder::cleanup::confirmed_owner_with_role(pair, proof, role.as_ref())
+    crate::terminal::holder::cleanup::proved_released(pair, proof, role.as_ref())
 }
 
 /// Proves that `issued`'s paired CLI view ended if its worker here completed,
@@ -2894,8 +2894,8 @@ fn restore_actor_inner(
         session.terminal = Some(Box::new(replacement.terminal.clone()));
     }
     // A paired CLI view whose worker is gone may have been closed by the
-    // exit that left this helper. Only its original holder's exact close
-    // receipt lets cleanup proceed without it; no terminal worker is touched.
+    // exit that left this helper, or killed. Only proof that its original
+    // holder released it lets cleanup proceed; no terminal worker is touched.
     let pair_closed = !publish_snapshot
         && paired_view_proved_closed(
             host,
@@ -3094,33 +3094,7 @@ fn restore_actor_inner(
         // window. Preserve those authorized subscriptions, rebasing their
         // notification fence onto the actual new attachment's generation.
         let previous = state.chats.get(&id).expect("replacement was validated");
-        let (prev_subscribers, prev_epochs): (BTreeMap<_, _>, BTreeMap<_, u64>) = {
-            let prev_stream = previous.stream();
-            (
-                prev_stream.subscribers.clone(),
-                prev_stream
-                    .observations
-                    .iter()
-                    .map(|(&client, obs)| (client, obs.epoch))
-                    .collect(),
-            )
-        };
-        let mut next_stream = record.stream();
-        next_stream.subscribers.extend(prev_subscribers);
-        next_stream.observations = next_stream
-            .subscribers
-            .keys()
-            .map(|&client| {
-                (
-                    client,
-                    Observation {
-                        epoch: prev_epochs.get(&client).copied().unwrap_or(0),
-                        after_generation,
-                        notified: false,
-                    },
-                )
-            })
-            .collect();
+        record.carry_subscribers(previous, after_generation);
     }
     // A retained actor can still carry its previous attachment's visibility.
     // Publish the new level under HostState before a client can change it.
@@ -4103,11 +4077,7 @@ fn close_verified_unattached(
                 &receipt.proof,
                 proof,
             )?;
-            if !crate::terminal::holder::cleanup::confirmed_owner_with_role(
-                pair,
-                proof,
-                role.as_ref(),
-            )? {
+            if !crate::terminal::holder::cleanup::proved_released(pair, proof, role.as_ref())? {
                 return Err(
                     "The retired actor's exact paired terminal has no confirmed close proof".into(),
                 );
