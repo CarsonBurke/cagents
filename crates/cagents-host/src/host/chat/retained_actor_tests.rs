@@ -1742,6 +1742,9 @@ for line in sys.stdin:
                 send({'type':'system','subtype':'init','claude_code_version':'2.1.325','session_id':session})
                 waiting=json.loads(sys.stdin.readline())['uuid']
                 send({'type':'command_lifecycle','command_uuid':waiting,'state':'queued','session_id':session,'uuid':'lifecycle-'+waiting})
+                # An ordinary crash. After a forced kill, below, cagents stops
+                # what the provider left running, to give its memory back.
+                os._exit(1)
             import signal
             os.kill(os.getpid(), signal.SIGKILL)
         send({'type':'command_lifecycle','command_uuid':received,'state':'started','session_id':session,'uuid':'lifecycle-'+received})
