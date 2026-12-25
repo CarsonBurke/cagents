@@ -617,8 +617,10 @@ on trial for a minute: everything the old one had in hand has to go on, and ever
 window that still runs has to connect again. Only then does the installation
 select it. If it ends, or something doesn't go on, the supervisor starts the old
 version again, and `status` says why in `update_failed`. If the old version can't
-go on either, such as with a store that the new one has changed, the new one
-stays after all.
+go on either, the new one does after all, and `status` says so in `trouble`. With
+a store that only the new one can use, the installation selects it once it has
+run for a minute. If the old one just ended three times before it served, the
+next ordinary start tries it again.
 
 A daemon that is meant to stop says so to its supervisor first: from the signal
 handler on `SIGTERM`, `SIGINT` and `SIGHUP`, before an update takes over, and

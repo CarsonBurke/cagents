@@ -720,6 +720,7 @@ fn serve_connection_inner<R: Into<Answer>>(
             {
                 break;
             }
+            host.client_standing().admit(client_id);
             negotiated = answer.map(|answer| answer.capabilities).unwrap_or_default();
             for message in replay {
                 let message = ServerEnvelope {

@@ -9,10 +9,7 @@
 //! the client that a request wasn't taken, so that it can ask the next daemon
 //! the same. Whatever doesn't finish in time is left as a crash leaves it.
 
-use super::{
-    delivery::InHand,
-    state::{ClientId, SharedHost},
-};
+use super::{delivery::InHand, state::SharedHost};
 use crate::{
     daemon::{
         holder_registry::{self, Kind, holding_process},
@@ -145,10 +142,11 @@ pub(super) fn let_go(host: &SharedHost) -> Option<Note> {
     }
     let closed = started.elapsed();
 
-    let (deliveries, terminals, sessions, clients) = {
+    // Before they hear the last word, after which they leave.
+    let connected = host.client_standing().connected_pids();
+    let (deliveries, terminals, sessions) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let deliveries: Vec<_> = state.clients.values().cloned().collect();
-        let clients: Vec<_> = state.clients.keys().copied().collect();
         let terminals: Vec<TerminalHandle> = state
             .terminals
             .values()
@@ -156,7 +154,7 @@ pub(super) fn let_go(host: &SharedHost) -> Option<Note> {
             .filter(|handle| !handle.is_completed())
             .collect();
         let sessions = held_sessions(&state);
-        (deliveries, terminals, sessions, clients)
+        (deliveries, terminals, sessions)
     };
     for delivery in &deliveries {
         delivery.part(last_word(host.proof()));
@@ -182,7 +180,11 @@ pub(super) fn let_go(host: &SharedHost) -> Option<Note> {
         .is_none_or(|unfinished| unfinished.written_by(deadline));
     let note = Note {
         sessions: sessions.into_iter().map(TerminalId::as_uuid).collect(),
-        windows: windows(host, &clients).into_iter().collect(),
+        windows: connected
+            .into_iter()
+            .filter(|pid| is_window(*pid))
+            .collect(),
+        unrestored: matches!(host.startup_state(), StartupState::Retained { .. }),
     };
     tracing::info!(
         closed_ms = closed.as_millis() as u64,
@@ -214,17 +216,6 @@ fn held_sessions(state: &super::state::HostState) -> Vec<TerminalId> {
     chats.chain(terminals).collect()
 }
 
-/// The processes of the windows among `clients`.
-fn windows(host: &SharedHost, clients: &[ClientId]) -> BTreeSet<u32> {
-    clients
-        .iter()
-        .filter_map(|client| host.client_standing().peer_pid(*client))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter(|pid| is_window(*pid))
-        .collect()
-}
-
 fn is_window(pid: u32) -> bool {
     crate::process::program_of(pid).is_ok_and(|(program, _)| names_window(&program))
 }
@@ -249,13 +240,19 @@ pub(super) fn watch_health(
         .name("cagents-trial".into())
         .spawn(move || {
             let in_doubt = matches!(expected, Expected::InDoubt(_));
-            let mut waiting = Waiting::new(match expected {
-                Expected::ByTrial(Some(note)) | Expected::InDoubt(note) => note,
-                Expected::ByTrial(None) => Note {
-                    sessions: living_sessions(),
-                    windows: Vec::new(),
+            // What failed for the one before it too is no worse here. One that
+            // came back looks for whether it fails here as well.
+            let tolerates = matches!(&expected, Expected::ByTrial(Some(note)) if note.unrestored);
+            let mut waiting = Waiting::new(
+                match expected {
+                    Expected::ByTrial(Some(note)) | Expected::InDoubt(note) => note,
+                    Expected::ByTrial(None) => Note {
+                        sessions: living_sessions(),
+                        ..Note::default()
+                    },
                 },
-            });
+                tolerates,
+            );
             let health = loop {
                 match waiting.look(&host) {
                     Health::Coming => thread::sleep(HEALTH_CHECK),
@@ -293,10 +290,15 @@ fn living_sessions() -> Vec<uuid::Uuid> {
         .collect()
 }
 
-/// What is still to come back.
+/// What is to come back.
 struct Waiting {
+    /// Without those that have.
     sessions: BTreeSet<TerminalId>,
+    /// All that still run. One that is refused later is missing again.
     windows: BTreeSet<u32>,
+    /// Whether this daemon may stay
+    /// [`Retained`](StartupState::Retained).
+    tolerates: bool,
     started: Instant,
 }
 
@@ -308,7 +310,7 @@ enum Health {
 }
 
 impl Waiting {
-    fn new(note: Note) -> Self {
+    fn new(note: Note, tolerates: bool) -> Self {
         Self {
             sessions: note
                 .sessions
@@ -316,14 +318,13 @@ impl Waiting {
                 .map(TerminalId::from_uuid)
                 .collect(),
             windows: note.windows.into_iter().collect(),
+            tolerates,
             started: Instant::now(),
         }
     }
 
     fn look(&mut self, host: &SharedHost) -> Health {
-        if let StartupState::Retained { detail } = host.startup_state() {
-            return Health::Unwell(detail.into());
-        }
+        let startup = host.startup_state();
         {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             self.sessions
@@ -331,26 +332,38 @@ impl Waiting {
         }
         // Not while the host is locked: each reads a file.
         self.sessions.retain(|id| helper_lives(*id));
-        let connected = host.client_standing().peer_pids();
-        self.windows
-            .retain(|pid| !connected.contains(pid) && is_window(*pid));
-        self.judge(
-            self.started.elapsed(),
-            host.startup_state() == StartupState::Ready,
-        )
+        self.windows.retain(|pid| is_window(*pid));
+        let connected = host.client_standing().connected_pids();
+        self.judge(self.started.elapsed(), startup, &connected)
     }
 
-    fn judge(&self, elapsed: Duration, ready: bool) -> Health {
-        if ready && self.sessions.is_empty() && self.windows.is_empty() {
+    fn judge(&self, elapsed: Duration, startup: StartupState, connected: &BTreeSet<u32>) -> Health {
+        let windows: Vec<u32> = self.windows.difference(connected).copied().collect();
+        let sessions: Vec<_> = self.sessions.iter().map(|id| id.as_uuid()).collect();
+        let started = match startup {
+            StartupState::Ready => true,
+            StartupState::Restoring { .. } => false,
+            StartupState::Retained { .. } if self.tolerates => true,
+            StartupState::Retained { detail } => {
+                return Health::Unwell(Unwell {
+                    why: detail,
+                    missing: Note {
+                        unrestored: true,
+                        ..Note::default()
+                    },
+                });
+            }
+        };
+        if started && sessions.is_empty() && windows.is_empty() {
             return Health::Well;
         }
-        let why = if elapsed >= TAKING_UP && !self.sessions.is_empty() {
-            match self.sessions.len() {
+        let why = if elapsed >= TAKING_UP && !sessions.is_empty() {
+            match sessions.len() {
                 1 => "a running session wasn't taken up".into(),
                 count => format!("{count} running sessions weren't taken up"),
             }
         } else if elapsed >= CONNECTING {
-            match self.windows.len() {
+            match windows.len() {
                 0 => "it didn't finish starting".into(),
                 1 => "a window didn't connect again".into(),
                 count => format!("{count} windows didn't connect again"),
@@ -361,8 +374,9 @@ impl Waiting {
         Health::Unwell(Unwell {
             why,
             missing: Note {
-                sessions: self.sessions.iter().map(|id| id.as_uuid()).collect(),
-                windows: self.windows.iter().copied().collect(),
+                sessions,
+                windows,
+                unrestored: false,
             },
         })
     }
@@ -462,36 +476,72 @@ mod tests {
     #[test]
     fn a_version_is_well_once_every_session_and_window_is_back() {
         let id = TerminalId::new();
-        let mut waiting = Waiting::new(Note {
-            sessions: vec![id.as_uuid()],
-            windows: vec![1],
-        });
-        assert_eq!(waiting.judge(Duration::ZERO, true), Health::Coming);
+        let mut waiting = Waiting::new(
+            Note {
+                sessions: vec![id.as_uuid()],
+                windows: vec![1],
+                unrestored: false,
+            },
+            false,
+        );
+        let judge = |waiting: &Waiting, elapsed, connected: &[u32]| {
+            let connected = connected.iter().copied().collect();
+            waiting.judge(elapsed, StartupState::Ready, &connected)
+        };
+        assert_eq!(judge(&waiting, Duration::ZERO, &[1]), Health::Coming);
         assert_eq!(
-            waiting.judge(TAKING_UP, true),
+            judge(&waiting, TAKING_UP, &[]),
             Health::Unwell(Unwell {
                 why: "a running session wasn't taken up".into(),
                 missing: Note {
                     sessions: vec![id.as_uuid()],
                     windows: vec![1],
+                    unrestored: false,
                 },
             })
         );
         waiting.sessions.clear();
-        assert_eq!(waiting.judge(TAKING_UP, true), Health::Coming);
+        assert_eq!(judge(&waiting, TAKING_UP, &[2]), Health::Coming);
         assert_eq!(
-            waiting.judge(CONNECTING, true),
+            judge(&waiting, CONNECTING, &[2]),
             Health::Unwell(Unwell {
                 why: "a window didn't connect again".into(),
                 missing: Note {
-                    sessions: Vec::new(),
                     windows: vec![1],
+                    ..Note::default()
                 },
             })
         );
-        waiting.windows.clear();
-        assert_eq!(waiting.judge(Duration::ZERO, false), Health::Coming);
-        assert_eq!(waiting.judge(Duration::ZERO, true), Health::Well);
+        assert_eq!(judge(&waiting, Duration::ZERO, &[1, 2]), Health::Well);
+        let restoring = StartupState::Restoring { awaiting: 1 };
+        assert_eq!(
+            waiting.judge(Duration::ZERO, restoring, &BTreeSet::from([1])),
+            Health::Coming
+        );
+    }
+
+    #[test]
+    fn a_start_that_failed_counts_unless_it_failed_before_too() {
+        let judge = |tolerates| {
+            Waiting::new(Note::default(), tolerates).judge(
+                Duration::ZERO,
+                StartupState::Retained {
+                    detail: "a chat's helper is out of reach".into(),
+                },
+                &BTreeSet::new(),
+            )
+        };
+        assert_eq!(judge(true), Health::Well);
+        assert_eq!(
+            judge(false),
+            Health::Unwell(Unwell {
+                why: "a chat's helper is out of reach".into(),
+                missing: Note {
+                    unrestored: true,
+                    ..Note::default()
+                },
+            })
+        );
     }
 
     #[test]

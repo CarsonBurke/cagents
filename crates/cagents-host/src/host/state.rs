@@ -1747,6 +1747,8 @@ pub(in crate::host) struct ClientPeer {
     unconfined: bool,
     /// What the daemon saw of the peer's process inside a terminal.
     presenter: Option<std::sync::Arc<crate::agent_execution::Presenter>>,
+    /// Its greeting was answered with a connection, not refused.
+    admitted: bool,
 }
 
 #[derive(Default)]
@@ -1808,8 +1810,16 @@ impl SharedClientStanding {
                 requires_session_authority,
                 unconfined,
                 presenter,
+                admitted: false,
             },
         );
+    }
+
+    /// The client's greeting is answered with a connection.
+    pub(in crate::host) fn admit(&self, client: ClientId) {
+        if let Some(peer) = self.lock().peers.get_mut(&client) {
+            peer.admitted = true;
+        }
     }
 
     pub(in crate::host) fn disconnect(&self, client: ClientId) {
@@ -1851,11 +1861,12 @@ impl SharedClientStanding {
         self.lock().peers.get(&client).and_then(|peer| peer.pid)
     }
 
-    /// The processes that are connected.
-    pub(in crate::host) fn peer_pids(&self) -> BTreeSet<u32> {
+    /// The processes that are connected. One that is refused at each try isn't.
+    pub(in crate::host) fn connected_pids(&self) -> BTreeSet<u32> {
         self.lock()
             .peers
             .values()
+            .filter(|peer| peer.admitted)
             .filter_map(|peer| peer.pid)
             .collect()
     }
@@ -1898,6 +1909,7 @@ impl SharedClientStanding {
                     requires_session_authority: false,
                     unconfined,
                     presenter: None,
+                    admitted: false,
                 },
             );
         }
