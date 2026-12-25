@@ -2139,6 +2139,12 @@ impl Editor {
             .into_iter()
             .map(repository_task)
             .collect();
+        tasks.push(
+            applied
+                .focus
+                .map(move |action| Message::PullRequestReview(id, action))
+                .map(cosmic::Action::App),
+        );
         for url in applied.open_urls {
             tasks.push(self.open_external_link(url));
         }

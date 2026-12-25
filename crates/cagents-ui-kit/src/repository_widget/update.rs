@@ -2424,7 +2424,7 @@ impl RepositoryRuntime {
                 self.realize_current_change();
                 self.scroll_to_change()
             }
-            RepositoryAction::RevealDiffLine { card, line } => {
+            RepositoryAction::RevealDiffLine { card, side, line } => {
                 if self.selected.is_none()
                     || (self.source_surface != SourceSurface::Diff && !self.can_show_diff())
                 {
@@ -2432,11 +2432,15 @@ impl RepositoryRuntime {
                 }
                 let surface = self.show_diff_surface(card);
                 self.pending_diff_source = Some(SourceLineAnchor {
+                    side,
                     line,
                     fraction: 0.0,
                     horizontal: self.live_diff_horizontal(),
                 });
-                self.settle_pending_diff_source();
+                // The number may name another line in the rows on screen.
+                if !self.shows_earlier_rows() {
+                    self.settle_pending_diff_source();
+                }
                 Task::batch([surface, self.restore_visible_scroll()])
             }
             RepositoryAction::RevealDiffTop { card } => {
