@@ -825,19 +825,30 @@ impl Cagents {
         // discard every shortcut, font, theme and language-server entry the
         // user configured, with only a copy of the file to go back to.
         self.settings_ui.reset_confirm.then(|| {
+            let mut rows: Vec<Element<'_, Message>> = vec![
+                design::title("Reset all settings?").into(),
+                notice_body(
+                    "Every customization returns to its default: keyboard shortcuts, \
+                     terminal font and theme, editor syntax theme, interface scale, \
+                     pane widths, and the configured language servers.",
+                ),
+            ];
+            // The defaults trust every project, and the answers go with the rest.
+            let refused = self.settings.project_trust.values().any(|trusted| !trusted);
+            if refused {
+                rows.push(notice_body(
+                    "Chats will trust all your projects again, also those you said no to.",
+                ));
+            } else if !self.settings.trust_projects_in_chats {
+                rows.push(notice_body("Chats will trust all your projects again."));
+            }
+            rows.push(notice_detail(
+                "The file with your current settings is kept as a copy beside the new one.",
+            ));
             dialog_ui::overlay(
                 dialog_ui::confirmation_surface(
                     dialog_ui::Question::ResetSettings,
-                    widget::column::with_children(vec![
-                        design::title("Reset all settings?").into(),
-                        notice_body(
-                            "Every customization returns to its default: keyboard shortcuts, \
-                             terminal font and theme, editor syntax theme, interface scale, \
-                             pane widths, and the configured language servers.",
-                        ),
-                        notice_detail("The file with your current settings is kept as a copy beside the new one."),
-                    ])
-                    .spacing(space::M),
+                    widget::column::with_children(rows).spacing(space::M),
                     dialog_ui::confirmation_actions(
                         crate::ui_controls::button::secondary("Cancel")
                             .id(widget::Id::new("dialog.reset-settings.cancel"))

@@ -7170,6 +7170,39 @@ fn initial_native_window_size_replaces_the_estimated_geometry() {
     assert!(window_geometry_message(&window::Event::Focused, window::Id::unique()).is_none());
 }
 
+/// The defaults trust every project, which takes back a "no".
+#[test]
+fn resetting_settings_says_when_chats_will_trust_projects_again() {
+    let mut app = context_inspector_test_app(false);
+    drop(app.update(Message::ResetSettings));
+    for (automatic, answers, says) in [
+        (true, &[][..], None),
+        (true, &[("/repo/a", true)], None),
+        (
+            false,
+            &[("/repo/a", true)],
+            Some("Chats will trust all your projects again."),
+        ),
+        (
+            true,
+            &[("/repo/a", true), ("/repo/b", false)],
+            Some("Chats will trust all your projects again, also those you said no to."),
+        ),
+    ] {
+        app.settings.trust_projects_in_chats = automatic;
+        app.settings.project_trust = answers
+            .iter()
+            .map(|(project, trusted)| ((*project).to_owned(), *trusted))
+            .collect();
+        let texts = chat_ui::tests::texts(
+            cosmic::Application::dialog(&app).unwrap(),
+            cosmic::iced::Size::new(1200.0, 800.0),
+        );
+        let trust = texts.iter().find(|text| text.contains("trust"));
+        assert_eq!(trust.map(String::as_str), says);
+    }
+}
+
 #[test]
 fn reset_settings_dialog_starts_on_reset_cycles_within_and_escape_restores_origin() {
     let mut app = context_inspector_test_app(true);
