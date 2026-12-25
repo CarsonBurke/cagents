@@ -232,6 +232,8 @@ data class Session(
     @SerialName("waiting_for") val waitingFor: WaitingFor? = null,
     /** What goes on while it does nothing itself, for the person: a command it left running, or that it runs again. */
     val background: String? = null,
+    /** What it is doing where [activity] alone would mislead; absent from an older computer. */
+    val standing: AgentStanding? = null,
     /** What its pending request asks, in a line, while it waits on one. */
     val request: RequestSummary? = null,
     val exited: Boolean = false,
@@ -289,6 +291,38 @@ enum class Activity(override val wire: String) : WireEnum {
     Unknown("unknown");
 
     object Serializer : WireEnumSerializer<Activity>("Activity", entries, Unknown)
+}
+
+/** What an agent is doing that [Activity] has no word for. */
+@Serializable(with = AgentStanding.Serializer::class)
+enum class AgentStanding(override val wire: String) : WireEnum {
+    Starting("starting"),
+
+    /** At work still, on a turn it was asked to stop. */
+    Stopping("stopping"),
+
+    /** Its work waits for something it runs in the background. */
+    Background("background"),
+
+    /** It finished and left something running. */
+    LeftRunning("left_running"),
+
+    /** It finished and runs again by itself. */
+    Scheduled("scheduled"),
+
+    /** A usage limit stops it, though a subagent may still work. */
+    Limited("limited"),
+    Failed("failed"),
+    Crashed("crashed"),
+
+    /** The computer or cagents went down while it worked. */
+    CutOff("cut_off"),
+
+    /** The computer lost touch with it, so nobody can say what it does. */
+    NotConnected("not_connected"),
+    Unknown("unknown");
+
+    object Serializer : WireEnumSerializer<AgentStanding>("AgentStanding", entries, Unknown)
 }
 
 /** What a waiting session needs from the person, when its provider says. */
@@ -843,6 +877,10 @@ data class TextAppend(
 data class ConversationState(
     val title: String? = null,
     val activity: Activity = Activity.Unknown,
+    /** As [Session.background]. */
+    val background: String? = null,
+    /** As [Session.standing], of what the conversation itself shows. */
+    val standing: AgentStanding? = null,
     val busy: Boolean = false,
     val ready: Boolean = false,
     @SerialName("can_attach_image") val canAttachImage: Boolean = false,
