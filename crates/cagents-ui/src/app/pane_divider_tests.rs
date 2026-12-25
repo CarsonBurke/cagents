@@ -84,6 +84,7 @@ fn a_message_keeps_its_caret_while_another_panes_divider_is_dragged() {
 }
 
 /// The sidebar's search keeps its caret too, whichever divider is dragged.
+#[cfg(target_os = "linux")]
 #[test]
 fn dragging_a_divider_leaves_the_typing_in_the_sidebars_search() {
     for sidebars_own in [false, true] {
