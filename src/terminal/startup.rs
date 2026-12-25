@@ -36,8 +36,6 @@ const DAEMON_LEAVING_TIMEOUT: Duration = Duration::from_secs(1);
 /// stopping, as long as the CLI waits for a stop it asked for.
 const DAEMON_STOPPING_TIMEOUT: Duration = Duration::from_secs(30);
 const DAEMON_STOPPING_POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// How long a command waits for an update that is in its way.
-const UPDATE_PATIENCE: Duration = Duration::from_secs(15);
 /// How long nothing starts another daemon by itself after one ended because a
 /// newer version saved what it opens. Open windows ask every two seconds, and
 /// only a newer version or an older store changes the answer.
@@ -585,12 +583,12 @@ fn finished_package_upgrade(socket: &Path) -> Result<bool, HostedTerminalStartEr
 }
 
 /// What `reach` returns once no update is in its way. One that replaces the
-/// daemon at once is over in a moment; a longer one is what the caller hears
-/// about.
+/// daemon at once is over in a moment; one that takes longer than a takeover
+/// may is what the caller hears about.
 pub fn past_update<T>(
     mut reach: impl FnMut() -> Result<T, HostedTerminalStartError>,
 ) -> Result<T, HostedTerminalStartError> {
-    let deadline = Instant::now() + UPDATE_PATIENCE;
+    let deadline = Instant::now() + crate::control::takeover_time();
     loop {
         match reach() {
             Err(HostedTerminalStartError::UpdateInProgress(_)) if Instant::now() < deadline => {
