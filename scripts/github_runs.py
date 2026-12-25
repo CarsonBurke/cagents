@@ -22,11 +22,16 @@ is of the whole workflow, so one pass clears all that failed. Some workflows run
 only for a push that touches what they cover: no other push has a run, and what
 the last one said stands, also once GitHub's list no longer reaches it.
 
+Where a lane doesn't compile, a Rust run tests the others and fails that lane's
+job at once. Such a run never passes. It adds to what the newest one of every lane
+said, and is judged after it, whichever ends first. While no lane is known to fail
+its tests it leaves nothing to say, as `Rust compile` tells of the one untested.
+
 Beside them, `rust` keeps by commit how the Rust workflow's runs stand; see
 `rust`. `going` has the runs on main that had yet to end, by their IDs, so that
 one GitHub's list no longer reaches is still judged. `quiet` says when GitHub
 has said nothing new for too long, from `answered`, when all of it was last read,
-`error`, the first one since, and `judged`, the newest Rust run that ended.
+`error`, the first one since, and `judged`, the newest Rust run of every lane that ended.
 
 A Rust run's lanes end up to half an hour apart, so `under_way` has, by ID, those
 that go on, with what their failed jobs `said` so far. That stands beside what
@@ -62,11 +67,13 @@ LANE_JOBS = {RUST: "Rust ", COMPILES: "Compile "}
 # What starts the runs on main that count, where that isn't a push alone. The
 # website's, the Mac's and every script suite's are of main as it then is: the
 # website's also by hand or for a release, and the others each day or by hand.
-# `Rust compile` starts Rust's at the commit it compiled; a push did before that.
+# `Rust compile` starts Rust's at the commit it checked; a push did before that.
 EVENTS = {RUST: ("push", "workflow_run"),
           ".github/workflows/pages.yml": ("push", "workflow_dispatch"),
           ".github/workflows/script-contracts-daily.yml": ("schedule", "workflow_dispatch"),
           ".github/workflows/macos.yml": ("schedule", "workflow_dispatch")}
+# As rust.yml titles a run that one started: the commit it checked, and whether only some lanes compile there.
+RUN_TITLE = re.compile(r"Rust at ([0-9a-f]{40})(, where it compiles)?")
 # The steps of its jobs that fail for the code, when no log says why.
 CODE_STEPS = {"Build and lint", "Test", "Check and lint every target", "Check the executable as it ships"}
 # The files a push may change without a Rust run, as `Rust compile` has them.
@@ -342,8 +349,8 @@ def job_log(repository, job, logs):
 
 def failed_jobs(repository, run, every, logs):
     """What failed among EVERY job of RUN: each job, the step it failed in, and what
-    that said; how each Rust lane whose code failed did, as "failed", "unbuilt" or
-    "warned", without those stopped by something else; and each finding, after the lane its job is for."""
+    that said; how each Rust lane whose code failed did, as "failed", "unbuilt",
+    "warned" or "untested", without those stopped by something else; and each finding, after the lane its job is for."""
     jobs = [job for job in every if job["conclusion"] in FAILED]
     prefix = LANE_JOBS.get(run["path"], "Rust ")
     if not jobs:
@@ -365,6 +372,9 @@ def failed_jobs(repository, run, every, logs):
                 # The job fails in its test step, which reads as a failed test.
                 how = "warned"
                 said_of[-1] = f"{job['name']}: failed only for warnings" + ("; its tests passed" if run["path"] == RUST else "")
+            elif verdict and verdict.get("step") == "compile":
+                how, lane, lines = "untested", verdict.get("lane"), []
+                said_of[-1] = f"{job['name']}: not tested, as it does not compile there"
         except Refused as error:
             if error.retry_at or run["status"] != "completed":
                 raise
@@ -464,7 +474,7 @@ def failure(checkout, repository, run, jobs, before, logs):
     said_of, lanes, found = failed_jobs(repository, run, jobs, logs)
     prefix = LANE_JOBS.get(run["path"])
     green = {job["name"].removeprefix(prefix) for job in jobs if prefix and job["conclusion"] == "success"}
-    failed = [lane for lane, how in lanes.items() if how != "warned"]
+    failed = [lane for lane, how in lanes.items() if how not in ("warned", "untested")]
     now = {"lanes": failed, "failed_at": dict.fromkeys(failed, sha),
            **{name: [lane for lane, how in lanes.items() if how == name] for name in ("unbuilt", "warned")}}
     lane_passed = before.get("lane_passed") or {}
@@ -475,10 +485,15 @@ def failure(checkout, repository, run, jobs, before, logs):
     # What failed can be long, and an issue keeps only the start.
     detail = [f"Run {run['run_number']}, attempt {run['run_attempt']}, at {sha}" + (", not finished" if going else ""), "",
               *likely, *([""] if likely else []), *commits_since(checkout, passed, sha), "", *said_of]
-    return {"sha": sha, "detail": "\n".join(detail), **lanes_after(before, now, green.union(now["warned"])),
-            "found": named, "lane_passed": lane_passed | dict.fromkeys(sorted(green), sha),
-            "opening": f"GitHub's {link_to(run)} of main failed at `{sha}`.{' It has not finished, so more may fail.' if going else ''}"
-                       f"{compare} This closes once a later run passes."}
+    stands = lanes_after(before, now, green.union(now["warned"]))
+    entry = {"sha": sha, "detail": "\n".join(detail), **stands, "found": named, "lane_passed": lane_passed | dict.fromkeys(sorted(green), sha),
+             "opening": f"GitHub's {link_to(run)} of main failed at `{sha}`.{' It has not finished, so more may fail.' if going else ''}"
+                        f"{compare} This closes once a later run passes."}
+    # Why a lane does not compile is the other workflow's to say.
+    untested = [lane for lane, how in lanes.items() if how == "untested"]
+    if len(untested) == sum(job["conclusion"] in FAILED for job in jobs) and not (stands["lanes"] or stands["warned"]):
+        entry |= {"detail": None, "recovery": f"GitHub's {link_to(run)} passed at `{sha}` in the lanes that compile there."}
+    return entry
 
 
 def judge(checkout, repository, run, before, logs):
@@ -491,10 +506,11 @@ def judge(checkout, repository, run, before, logs):
 
 
 def tested(run):
-    """RUN with the commit it tests. GitHub lists a Rust run that `Rust compile`
-    started at main's newest commit, and its title has the one that compiled."""
-    if run["path"] == RUST and run["event"] == "workflow_run" and (at := re.fullmatch(r"Rust at ([0-9a-f]{40})", run["display_title"])):
-        return run | {"head_sha": at[1]}
+    """RUN with the commit it tests, and whether only some lanes compile there. GitHub
+    lists a Rust run that `Rust compile` started at main's newest commit, and its
+    title has the one that was checked."""
+    if run["path"] == RUST and run["event"] == "workflow_run" and (at := RUN_TITLE.fullmatch(run["display_title"])):
+        return run | {"head_sha": at[1], "partly": bool(at[2])}
     return run
 
 
@@ -507,6 +523,9 @@ def on_main(repository, runs, path):
 def note_rust(repository, runs, noted):
     """NOTED, the Rust runs by commit, brought up to date with RUNS."""
     for run in on_main(repository, runs, RUST):
+        # Known not to compile, so nothing else is to be built or tested there.
+        if run.get("partly"):
+            continue
         # A queued run may yet be replaced by a newer one, and a cancelled one
         # says nothing.
         result = ("running" if run["status"] == "in_progress" else
@@ -544,13 +563,6 @@ def ended_since(repository, runs, going):
     return found
 
 
-def newest_judged(repository, runs, path):
-    """The newest of the RUNS of main's workflow at PATH that passed or failed."""
-    return max((run for run in on_main(repository, runs, path)
-                if run["status"] == "completed" and run["conclusion"] in ("success", *FAILED)),
-               key=lambda run: run["run_number"], default=None)
-
-
 def later(run, said):
     """Whether RUN came after the one that what is SAID of its workflow is from.
     A run that goes again has not ended until it does, which makes an older one
@@ -558,10 +570,26 @@ def later(run, said):
     return (run["run_number"], run["run_attempt"]) > (said.get("number", 0), said.get("attempt", 0))
 
 
+def due(repository, runs, path, said):
+    """Those of the RUNS of main's workflow at PATH to judge after what is SAID of it, oldest first,
+    and those that have to wait. The newest that passed or failed says it all, unless it tested only
+    the lanes that compile. Then it takes each such run since the newest that tested every lane, and
+    one waits for any before it that is yet to say how the others do."""
+    found, waiting, behind = [], [], False
+    for run in sorted(on_main(repository, runs, path), key=lambda run: run["run_number"]):
+        if run["status"] != "completed":
+            behind = behind or not run.get("partly")
+        elif run["conclusion"] in ("success", *FAILED):
+            if not run.get("partly"):
+                found, waiting, behind = [], [], False
+            (waiting if behind else found).append(run)
+    return [run for run in found if later(run, said)], waiting
+
+
 def unread(repository, runs, known):
-    """The IDs of RUNS that KNOWN should come from and doesn't, as GitHub did not answer for them."""
-    newest = [(newest_judged(repository, runs, path), known.get(path, {})) for path in WORKFLOWS]
-    return {run["id"] for run, said in newest if run and later(run, said)}
+    """The IDs of RUNS that KNOWN should come from and doesn't yet, as GitHub did not answer
+    for them or an earlier one goes on."""
+    return {run["id"] for path in WORKFLOWS for judged in due(repository, runs, path, known.get(path, {})) for run in judged}
 
 
 def last_failures(said):
@@ -591,25 +619,22 @@ def update(checkout, repository, runs, known, noted, keep):
     workflow GitHub does not answer for leaves the others their turn."""
     refused = None
     for path in WORKFLOWS:
-        if not (newest := newest_judged(repository, runs, path)):
-            continue
-        before = known.get(path) or {}
-        if not later(newest, before):
-            continue
-        passes = [run for run in on_main(repository, runs, path) if run["conclusion"] == "success"
-                  and before.get("number", 0) < run["run_number"] < newest["run_number"]]
-        # One that passed since cleared what failed before it.
-        stood = {"passed": max(passes, key=lambda run: run["run_number"])["head_sha"]} if passes else before
-        # A pass keeps the failure's opening, for a report that has yet to be made.
-        try:
-            found = judge(checkout, repository, newest, stood, read_so_far(noted, newest))
-        except Refused as error:
-            if error.retry_at:
-                raise
-            refused = refused or error
-            continue
-        known[path] = {"opening": before.get("opening", "")} | found
-        keep()
+        for newest in due(repository, runs, path, known.get(path) or {})[0]:
+            before = known.get(path) or {}
+            passes = [run for run in on_main(repository, runs, path) if run["conclusion"] == "success"
+                      and before.get("number", 0) < run["run_number"] < newest["run_number"]]
+            # One that passed since cleared what failed before it.
+            stood = {"passed": max(passes, key=lambda run: run["run_number"])["head_sha"]} if passes else before
+            # A pass keeps the failure's opening, for a report that has yet to be made.
+            try:
+                found = judge(checkout, repository, newest, stood, read_so_far(noted, newest))
+            except Refused as error:
+                if error.retry_at:
+                    raise
+                refused = refused or error
+                break
+            known[path] = {"opening": before.get("opening", "")} | found
+            keep()
     if refused:
         raise refused
 
@@ -644,7 +669,9 @@ def read_under_way(checkout, repository, known, noted, keep):
             jobs = json.loads(body).get("jobs", [])
             failed = sorted(job["id"] for job in jobs if job["conclusion"] in FAILED)
             if failed and not (still and failed == entry.get("failed")):
-                entry["said"] = failure(checkout, repository, run, jobs, since, entry.setdefault("logs", {}))
+                said = failure(checkout, repository, run, jobs, since, entry.setdefault("logs", {}))
+                if said["detail"]:
+                    entry["said"] = said
         except Refused as error:
             keep()
             if error.retry_at:
@@ -691,8 +718,8 @@ def quiet(checkout, directory):
     landed, commit = listed.stdout.splitlines()[0].split(" ", 1)
     if now - int(landed) <= QUIET:
         return None
-    return (f"No Rust run of main has ended since the one at {last[:12]}, so nothing has tested the CLI, editor, UI and host "
-            f"lanes from this commit on, which landed {at(int(landed))}:\n  {commit[:LINE_CHARACTERS]}")
+    return (f"No Rust run of main has tested every lane since the one at {last[:12]}, so nothing says that the CLI, editor, UI and "
+            f"host lanes pass from this commit on, which landed {at(int(landed))}:\n  {commit[:LINE_CHARACTERS]}")
 
 
 def load(path):

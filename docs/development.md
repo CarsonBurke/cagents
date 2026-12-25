@@ -1282,7 +1282,9 @@ the log of each that failed once. When GitHub limits
 requests, it waits as long as the answer says. What it last read is in
 `github-runs.json` in the state directory. See `scripts/github_runs.py`. The
 Rust workflow's issue lists each lane whose code failed, and `scripts/land-pr`
-[holds landings into those](#landing-a-pull-request). A lane stopped by
+[holds landings into those](#landing-a-pull-request). A lane that wasn't tested
+because it doesn't compile isn't among them, and opens no issue there: Rust
+compile's names its errors. A lane stopped by
 something else, such as a full disk or a step that ran out of time before any
 test had failed, is named only in what the run said. It holds no landing unless
 its code had failed before: a lane that failed holds them until it passes. Where
@@ -1295,8 +1297,9 @@ tell those from an error without a file.
 
 When GitHub has said nothing for four hours, the sentinel opens **Main GitHub
 sentinel: no word on main**: either its runs could not be read, or no Rust run
-has ended since a commit that landed that long ago, as when the workflow is
-disabled or every run is cancelled. The next answer closes it.
+of every lane has ended since a commit that landed that long ago, as when `main`
+hasn't compiled since, the workflow is disabled or every run is cancelled. The
+next answer closes it.
 
 An error that stops the watcher itself opens a separate issue, **Main Rust
 build sentinel: watcher error**. The next completed tick comments and closes it.
@@ -2810,7 +2813,7 @@ frontend and its retry on one thread after a crash. The log then has a
 `cargo-gate:` note naming the crate. The tests' temporary files are on an ext4
 image in memory, where a sync costs nothing.
 
-Nothing runs on a pull request. `main` is tested only at commits that compile:
+Nothing runs on a pull request. `main` is checked first and then tested:
 `.github/workflows/rust-compile.yml`, `Rust compile`, runs for every push to it,
 unless the push changes only guides, the website or the mobile clients, which no
 lane builds or reads; `tests/lane_reads.py` holds the workflow to that. When it
@@ -2820,9 +2823,17 @@ runs go at a time, even and odd by number, so one compiles what landed while the
 other tests, and each always finishes. Commits that compile meanwhile wait: GitHub
 keeps only the newest queued run of each kind, so it tests everything that landed
 before it. A failure therefore belongs to one of the commits after the last run
-that passed. After a commit that doesn't compile, `Rust` has a run whose jobs were
-all skipped. Running `Rust compile` again for a commit starts the tests only while
-that commit is `main`'s newest, so that no older one is judged after a newer one.
+that passed. After a check that was cancelled, `Rust` has a run whose jobs were all
+skipped. Running `Rust compile` again for a commit starts the tests only while that
+commit is `main`'s newest, so that no older one is judged after a newer one.
+
+When a lane doesn't compile, the others are tested all the same, in a run titled
+`Rust at COMMIT, where it compiles`, so that a broken `main` still hears of its
+failed tests. The job of the lane that doesn't compile ends at once and says so,
+which fails the run: it never counts as a pass of `main`, or stands in for a run of
+every lane. These runs go one at a time beside the others and replace only each
+other. A lane that fails for warnings alone, or only as a release selects it, is
+tested.
 
 For each lane `Rust compile` checks and lints every target, then the executable as a
 release selects it, which its verdict calls `shipped`. It links no executable and
