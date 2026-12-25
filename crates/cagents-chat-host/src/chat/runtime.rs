@@ -342,6 +342,21 @@ enum ActorCommand {
     StopTask(String),
 }
 
+impl ActorCommand {
+    fn chooses_mode(&self) -> bool {
+        matches!(
+            self,
+            Self::Provider {
+                command: Command::SetPermissionMode { .. },
+                ..
+            } | Self::RetainedProvider {
+                command: Command::SetPermissionMode { .. },
+                ..
+            }
+        )
+    }
+}
+
 struct SourceUpdate {
     source: super::Session,
     execution_console: Option<crate::model::LaunchRecipe>,
@@ -796,6 +811,9 @@ struct Inner {
     /// [`super::protocol::Adapter::permission_mode_settled`] as the provider
     /// stopped.
     stopped_mode_settled: Arc<AtomicBool>,
+    /// Whether a permission mode was refused because the chat was ending or had
+    /// ended, so the one the provider had isn't the person's last choice.
+    mode_refused: Arc<AtomicBool>,
     /// [`super::protocol::Adapter::unanswered_permission_mode`] as the provider
     /// stopped.
     unanswered_mode: Arc<Mutex<Option<String>>>,
@@ -1105,6 +1123,8 @@ impl super::protocol::LaunchCleanup for LocalHandle {
 }
 
 struct Actor {
+    /// See [`Inner::mode_refused`].
+    mode_refused: Arc<AtomicBool>,
     /// A restart the adapter asked for, which ends [`Actor::run`] for the
     /// worker to carry out; see [`Adapter::take_restart`].
     restart: Option<super::protocol::ProviderRestart>,

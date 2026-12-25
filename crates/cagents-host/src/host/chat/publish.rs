@@ -1829,7 +1829,12 @@ pub(super) fn start_publishing(
             let _ = record.handle().close();
             return Err(retryable_unavailable(failure));
         }
-        if let Some(previous) = state.chats.get(&id) {
+        // A window that showed a crashed chat connects to it again when its
+        // reader asks. That is when it puts what was queued back in the draft,
+        // and until then it sends nothing it holds.
+        if crashed_resume.is_none()
+            && let Some(previous) = state.chats.get(&id)
+        {
             record.carry_subscribers(previous, installed_handle.observe_next_update());
         }
         let retired = state.chats.insert(id, record);

@@ -12736,6 +12736,185 @@ fn commands_still_queued_when_the_chat_ends_are_refused() {
     handle.close().unwrap();
 }
 
+/// The mode the provider had isn't the one the person chose last, though the
+/// provider never heard of that one.
+#[test]
+fn a_mode_refused_as_the_chat_ends_is_not_settled() {
+    for chosen in [
+        Command::Interrupt,
+        Command::SetPermissionMode {
+            mode: "plan".into(),
+        },
+    ] {
+        let settles = matches!(chosen, Command::Interrupt);
+        let (handle, release) = pause_idle_stdio_actor();
+        let answer = handle
+            .enqueue_actor_command(ActorCommand::Provider {
+                run: None,
+                command: chosen,
+                decline_only: false,
+            })
+            .unwrap();
+        handle.request_stop();
+        release.send(()).unwrap();
+        assert_eq!(
+            answer.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(Rejection::Refused("Chat is closing".into()))
+        );
+        handle.close().unwrap();
+        assert!(handle.is_completed());
+        assert_eq!(handle.stopped_mode_settled(), settles);
+    }
+}
+
+/// Commands are refused as they are sent once the actor stopped taking them,
+/// which is before the chat counts as stopped, and from then on.
+#[test]
+fn a_mode_refused_as_it_is_sent_is_not_settled() {
+    let mode = || Command::SetPermissionMode {
+        mode: "plan".into(),
+    };
+    for chosen in [Command::Interrupt, mode()] {
+        let settles = matches!(chosen, Command::Interrupt);
+        let (entered, parked) = crossbeam_channel::bounded(1);
+        let (release, wait) = crossbeam_channel::bounded(1);
+        let spec = ProcessSpec::from(&crate::model::LaunchRecipe {
+            program: "/bin/sh".into(),
+            arguments: vec!["-c".into(), "exit 7".into()],
+            working_directory: std::env::temp_dir(),
+            environment: BTreeMap::new(),
+            unset_environment: Default::default(),
+        });
+        let mut initial = Step::default();
+        let store = preflight(&spec, &mut initial).unwrap();
+        // The worker reports the failed exit while it tears the chat down.
+        let handle =
+            LocalHandle::start(spec, Box::new(Echo), initial, store, None, move |update| {
+                if matches!(update, Update::FailureChanged) {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            })
+            .unwrap();
+        let send = |command| {
+            handle.enqueue_actor_command(ActorCommand::Provider {
+                run: None,
+                command,
+                decline_only: false,
+            })
+        };
+        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(handle.0.draining.load(Ordering::Acquire));
+        assert!(!handle.is_completed());
+        assert!(send(chosen).is_err());
+        release.send(()).unwrap();
+        handle.close().unwrap();
+        assert!(handle.is_completed());
+        assert_eq!(handle.stopped_mode_settled(), settles);
+
+        assert!(send(mode()).is_err());
+        assert!(!handle.stopped_mode_settled());
+    }
+}
+
+/// A provider that ended can still have output to read, and commands that
+/// arrive meanwhile are refused before the worker empties its queue.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mode_refused_while_the_last_output_is_read_is_not_settled() {
+    struct Parks {
+        entered: crossbeam_channel::Sender<()>,
+        release: crossbeam_channel::Receiver<()>,
+    }
+    impl Adapter for Parks {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            panic!("no provider input expected")
+        }
+
+        fn receive(&mut self, frame: Value) -> Result<Step, String> {
+            if frame.is_number() {
+                self.entered.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            Ok(Step::default())
+        }
+    }
+
+    for chosen in [
+        Command::Interrupt,
+        Command::SetPermissionMode {
+            mode: "plan".into(),
+        },
+    ] {
+        let settles = matches!(chosen, Command::Interrupt);
+        let (entered, parked) = crossbeam_channel::bounded(1);
+        let (release, wait) = crossbeam_channel::bounded(1);
+        // The actor reads 8 KiB a pass. The second number is past what it read
+        // before the exit, and what follows takes it more passes.
+        let spec = ProcessSpec {
+            stdout_noise: None,
+            followed: false,
+            execution: None,
+            messages: None,
+            unset_environment: Default::default(),
+            transport: TransportSpec::JsonLines,
+            program: "/bin/sh".into(),
+            arguments: vec![
+                "-c".into(),
+                r#"printf '1\n"%09000d"\n2\n"%020000d"\n' 0 0; exit 7"#.into(),
+            ],
+            working_directory: std::env::temp_dir(),
+            environment: BTreeMap::new(),
+        };
+        let mut adapter = Parks {
+            entered,
+            release: wait,
+        };
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle =
+            LocalHandle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap();
+        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Ended, and left for the actor to reap.
+        let provider = handle.provider_process().unwrap();
+        let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        assert_eq!(
+            unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    provider.pid as libc::id_t,
+                    status.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            },
+            0
+        );
+        release.send(()).unwrap();
+        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let answer = handle
+            .enqueue_actor_command(ActorCommand::Provider {
+                run: None,
+                command: chosen,
+                decline_only: false,
+            })
+            .unwrap();
+        release.send(()).unwrap();
+        // The worker's own refusal, once all is read, says that the provider
+        // exited.
+        assert_eq!(
+            answer.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(Rejection::Refused("Chat is closing".into()))
+        );
+        handle.close().unwrap();
+        assert!(handle.is_completed());
+        assert_eq!(handle.stopped_mode_settled(), settles);
+    }
+}
+
 #[test]
 fn idle_close_keeps_a_provider_that_has_work_scheduled() {
     let (handle, release) = pause_idle_stdio_actor();

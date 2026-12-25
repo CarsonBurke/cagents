@@ -1018,6 +1018,11 @@ fn a_crashed_acp_chat_resumes_in_place_without_repeating_its_message() {
             .as_deref(),
             Some("This conversation is already running")
         );
+        let other_window = |request| crate::host::chat::process(&host, 18, request);
+        other_window(ClientRequest::ChatAttach {
+            session: running.clone(),
+        })
+        .unwrap();
         say("hold this thought");
         eventually(
             || prompts_with(&state, "hold this thought") == 1,
@@ -1067,6 +1072,24 @@ fn a_crashed_acp_chat_resumes_in_place_without_repeating_its_message() {
         let reopened = host.lock().unwrap().chats[&id].handle();
         assert!(!reopened.same_actor(&old));
         assert_eq!(reopened.local_model_settings(), old.local_model_settings());
+        // Another window that showed the chat sends nothing it held until its
+        // reader connects it again.
+        let refused = other_window(ClientRequest::ChatCommand {
+            chat_id: id,
+            command: Command::Prompt {
+                text: "held in the other window".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            },
+        })
+        .err()
+        .unwrap();
+        assert_eq!(
+            refused.code,
+            crate::terminal_ipc::ProtocolErrorCode::PermissionDenied
+        );
+        assert_eq!(refused.message, "Client is not attached to this chat");
+        assert_eq!(prompts_with(&state, "held in the other window"), 0);
         // A second window, or a reply that got lost, joins the same provider.
         resume().unwrap();
         assert!(
