@@ -247,7 +247,10 @@ under its old paths and built with the shared library's features. The daemon's n
 `crates/cagents-chat-host`, between the shared library and the daemon; it uses
 the same re-exports, so `crate::chat::protocol` still names it. Editing a
 provider adapter recompiles that package and the daemon, not the shared
-library. The terminal worker (`terminal::worker`, its reactor and service
+library. The process a Linux window belongs to while its program is replaced (`cagents
+keep-window`) is the `cagents-window-keeper` package in `crates/cagents-window-keeper`; it knows
+Wayland's messages and nothing of cagents, only the CLI depends on it, and `mise run test:lib --
+window-keeper` tests it alone. The terminal worker (`terminal::worker`, its reactor and service
 setup) is likewise the `cagents-terminal-host` package in `crates/cagents-terminal-host`,
 and the only package that resolves libghostty-vt. Preparing the next version in the
 background (finding, fetching, building and verifying it) is the `cagents-stage` package in
@@ -2431,7 +2434,7 @@ daemon and payload.
 | Same Mac | Direct launch without a job | Payload inherits the caller's resource coalition | Same coalition as payload |
 
 **Linux launch paths.** With unified cgroup v2 and a verified user manager,
-the PTY keeper, retained Claude actor and native holder confirm their unique
+the PTY keeper, chat helper and native holder confirm their unique
 session scope before creating a payload. For direct providers, the daemon
 starts a trusted copy of its own image and enrolls that child while it waits
 on a private socket. The stage verifies membership and execs the provider in

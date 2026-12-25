@@ -544,6 +544,7 @@ impl Registry {
             // left added but off.
             automation = super::automations::set_enabled_in(
                 &tx,
+                &self.validated_schema_cookie,
                 automation.id,
                 automation.revision,
                 true,
