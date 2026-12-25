@@ -224,6 +224,7 @@ impl Editor {
                 if let Some(tab) = self.tab_mut(card) {
                     tab.runtime.clear_context_menu_at();
                 }
+                self.explain_no_language_server(card);
                 if let Some((doc, caret)) = self.caret_request(card) {
                     self.reconcile_completion_intent(card);
                     let at = at.unwrap_or(caret);
@@ -239,6 +240,7 @@ impl Editor {
                 if let Some(tab) = self.tab_mut(card) {
                     tab.runtime.clear_context_menu_at();
                 }
+                self.explain_no_language_server(card);
                 if let Some((doc, caret)) = self.caret_request(card) {
                     self.reconcile_completion_intent(card);
                     let at = at.unwrap_or(caret);
@@ -321,6 +323,27 @@ impl Editor {
             return None;
         }
         Some((doc, tab.runtime.cursor_position()?))
+    }
+
+    /// Says why a definition or references request goes nowhere when no
+    /// server has the file, and takes that back once one does. Only for what
+    /// the reader asked for by hand; completion while typing stays silent. A
+    /// server that couldn't start is already named in the notices.
+    fn explain_no_language_server(&mut self, card: CardId) {
+        let Some(tab) = self
+            .tab(card)
+            .filter(|tab| tab.runtime.editable_surface_visible())
+        else {
+            return;
+        };
+        let notice = if tab.attachment.document.is_some() {
+            None
+        } else if self.language_server_assistance {
+            Some(format!("No language server is set up for {}.", tab.title))
+        } else {
+            Some("Language servers are off. Turn them on in Settings.".to_owned())
+        };
+        self.set_notice(NoticeSource::LanguageServer, notice);
     }
 
     /// Opens completions shortly after the reader types one of the server's

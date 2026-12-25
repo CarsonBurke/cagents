@@ -152,6 +152,7 @@ impl RepositoryRuntime {
                 | RepositoryAction::ToggleDiffWrap { .. }
                 | RepositoryAction::SetDiffIgnoreWhitespace { .. }
                 | RepositoryAction::ApplyDiffBasis { .. }
+                | RepositoryAction::SelectCommittedBasis { .. }
                 | RepositoryAction::OpenExternal { .. }
                 | RepositoryAction::CopyImage { .. }
         ) && std::mem::take(&mut self.toolbar_overflow_open)

@@ -2884,6 +2884,9 @@ impl Cagents {
         }
         // Each unsaved editor is offered Save first, as closing it alone
         // would; the deletion continues once every one is resolved.
+        if self.refuse_while_close_saves() {
+            return Task::none();
+        }
         let editors = current.unsaved.iter().map(|(card, _)| *card).collect();
         self.channel_ui.resolving = Some((id, consent.clone()));
         self.begin_dirty_close(DirtyCloseIntent::Channel(id), editors)

@@ -121,15 +121,14 @@ pub(super) fn whitespace_toggle_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.{card}.ignore-whitespace"))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ExternalEditorCommand<'a>(CardId, &'a str);
-
 /// An entry in the editor's context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditorMenuCommand {
     Undo(CardId),
     Redo(CardId),
     Clipboard(CardId, ClipboardOp),
+    Find(CardId),
+    Replace(CardId),
     Definition(CardId, Option<LspPosition>),
     References(CardId, Option<LspPosition>),
     ToggleComment(CardId),
@@ -146,6 +145,8 @@ impl widget::menu::Action for EditorMenuCommand {
             Self::Undo(card) => RepositoryAction::Undo { card },
             Self::Redo(card) => RepositoryAction::Redo { card },
             Self::Clipboard(card, op) => RepositoryAction::Clipboard { card, op },
+            Self::Find(card) => RepositoryAction::OpenFind { card },
+            Self::Replace(card) => RepositoryAction::OpenReplace { card },
             Self::Definition(card, at) => RepositoryAction::Language {
                 card,
                 action: EditorLspAction::Definition(at),
@@ -175,9 +176,9 @@ fn refactor_action(card: CardId, action: RefactorAction) -> RepositoryAction {
     }
 }
 
-/// The editor's context menu: history, clipboard, and (when a language server
-/// is attached) navigation actions, each showing the chord that does the same
-/// thing.
+/// The editor's context menu: history, clipboard, find, and (when a language
+/// server is attached) navigation actions, each showing the chord that does
+/// the same thing. `keys` names the ones the shell binds.
 /// While a Reload reads the file, `reading` leaves only the commands that
 /// don't edit or query the reloaded buffer (Copy and Select all) available.
 pub(super) fn editor_context_menu(
@@ -186,16 +187,22 @@ pub(super) fn editor_context_menu(
     reading: bool,
     has_lsp: bool,
     lsp_target: Option<LspPosition>,
+    keys: TabFocus<'_>,
 ) -> Vec<widget::menu::Tree<RepositoryAction>> {
     use widget::menu::{Item, KeyBind, key_bind::Modifier};
-    let chord = |modifiers: &[Modifier], key: &str| KeyBind {
-        modifiers: modifiers.to_vec(),
-        key: iced::keyboard::Key::Character(key.into()),
+    let chord = |modifiers: &[Modifier], key: &str| {
+        Some(KeyBind {
+            modifiers: modifiers.to_vec(),
+            key: iced::keyboard::Key::Character(key.into()),
+        })
     };
-    let named = |modifiers: &[Modifier], key: iced::keyboard::key::Named| KeyBind {
-        modifiers: modifiers.to_vec(),
-        key: iced::keyboard::Key::Named(key),
+    let named = |modifiers: &[Modifier], key: iced::keyboard::key::Named| {
+        Some(KeyBind {
+            modifiers: modifiers.to_vec(),
+            key: iced::keyboard::Key::Named(key),
+        })
     };
+    let shell = |key: Option<&str>| key.and_then(crate::workspace_widget::menu_keybind);
     let ctrl = [Modifier::Ctrl];
     let mut entries = vec![
         (
@@ -233,6 +240,18 @@ pub(super) fn editor_context_menu(
             EditorMenuCommand::Clipboard(card, ClipboardOp::SelectAll),
             chord(&ctrl, "a"),
             true,
+        ),
+        (
+            "Find",
+            EditorMenuCommand::Find(card),
+            shell(keys.find),
+            !reading,
+        ),
+        (
+            "Replace",
+            EditorMenuCommand::Replace(card),
+            shell(keys.replace),
+            !reading,
         ),
     ];
     if document.indent_syntax().has_comments() {
@@ -278,11 +297,12 @@ pub(super) fn editor_context_menu(
     }
     let key_binds = entries
         .iter()
-        .map(|(_, command, chord, _)| (chord.clone(), *command))
+        .filter_map(|(_, command, chord, _)| Some((chord.clone()?, *command)))
         .collect::<HashMap<_, _>>();
-    let mut items = Vec::with_capacity(entries.len() + 2);
+    let mut items = Vec::with_capacity(entries.len() + 3);
     for (index, (label, command, _, enabled)) in entries.into_iter().enumerate() {
-        if index == 2 || index == 6 {
+        // After history, the clipboard and find.
+        if matches!(index, 2 | 6 | 8) {
             items.push(Item::Divider);
         }
         items.push(if enabled {
@@ -294,15 +314,29 @@ pub(super) fn editor_context_menu(
     widget::menu::items(&key_binds, items)
 }
 
-impl widget::menu::Action for ExternalEditorCommand<'_> {
-    type Message = RepositoryAction;
+/// The width of the menu [`toolbar_overflow_id`] opens, as other menus have.
+const FILE_MENU_WIDTH: f32 = 280.0;
 
-    fn message(&self) -> RepositoryAction {
-        RepositoryAction::OpenExternal {
-            card: self.0,
-            editor_id: self.1.to_owned(),
-        }
-    }
+/// The tallest that menu grows before it scrolls: what the smallest window
+/// has room for under the toolbar.
+pub(super) const FILE_MENU_MAX_HEIGHT: f32 = 480.0;
+
+/// A command of that menu, dimmed while it can't run.
+fn file_menu_item<'a>(
+    icon: impl Into<widget::icon::Handle>,
+    label: impl Into<Cow<'a, str>>,
+    detail: impl Into<Cow<'a, str>> + 'a,
+    action: Option<RepositoryAction>,
+    card: CardId,
+) -> widget::button::Button<'a, RepositoryAction> {
+    // An item is built with something to send; what it sends is `action`.
+    crate::ui_controls::popover_item(
+        icon,
+        label,
+        detail,
+        RepositoryAction::CloseToolbarOverflow { card },
+    )
+    .on_press_maybe(action)
 }
 
 fn toolbar_group<'a>(
@@ -575,32 +609,15 @@ fn file_chrome<'a, M: Clone + 'a>(
     }
     let mut controls: Vec<Element<'_, RepositoryAction>> =
         vec![crate::ui_controls::segmented_controls(modes)];
-    // File actions stay mounted whether or not they can run: an inactive
-    // icon renders muted but keeps its tooltip, so the toolbar never jumps
-    // around as edits, saves, and staging change what is available. What a
-    // pane can never do, such as staging in a folder without Git, is absent.
-    let mut document_actions = Vec::new();
-    let mut note_save_as = None;
+    // File actions stay mounted whether or not they can run: an inactive one
+    // renders muted, so nothing jumps around as edits, saves, and staging
+    // change what is available. What a pane can never do, such as staging in
+    // a folder without Git, is absent. Save is an icon in the toolbar; the
+    // rest are rows of the menu, which say what they do in words.
+    let mut file_commands: Vec<Element<'_, RepositoryAction>> = Vec::new();
     // A file on its way keeps Discard and Save in place, inactive, so the
     // controls after them don't shift left and back as each file opens.
     if editable || matches!(runtime.document, DocumentState::Loading { .. }) {
-        document_actions.push(
-            icon_button(
-                Icon::RevertFile,
-                crate::interaction::RichTip::new("Discard unsaved edits").row(
-                    crate::interaction::TipRow::shortcut(
-                        "Undo restores them",
-                        format!("{}+Z", cagents::settings::ModifierNames::CURRENT.primary),
-                    ),
-                ),
-            )
-            .on_press_maybe(
-                runtime
-                    .can_discard_edits()
-                    .then(|| RepositoryAction::DiscardEdits { card }),
-            )
-            .into(),
-        );
         // A note is saved from its buffer, so a write of it under way does
         // not hold Save as back.
         let save_as = (runtime.note && matches!(runtime.document, DocumentState::Editable(_)))
@@ -639,13 +656,23 @@ fn file_chrome<'a, M: Clone + 'a>(
         // A note's only way to a file of its own is also listed by name
         // among the file actions, where a menu of them would put it.
         if runtime.note {
-            note_save_as = Some(
-                widget::button::text("Save as…")
-                    .leading_icon(Icon::Save)
-                    .on_press_maybe(save_as)
-                    .into(),
-            );
+            file_commands.push(file_menu_item(Icon::Save, "Save as…", "", save_as, card).into());
         }
+        file_commands.push(
+            file_menu_item(
+                Icon::RevertFile,
+                "Discard unsaved edits",
+                format!(
+                    "{}+Z restores them",
+                    cagents::settings::ModifierNames::CURRENT.primary
+                ),
+                runtime
+                    .can_discard_edits()
+                    .then_some(RepositoryAction::DiscardEdits { card }),
+                card,
+            )
+            .into(),
+        );
     }
     // Stage and unstage follow the file the buffer is. On a symbolic link
     // that is the target's row, or nothing when that row has no changes.
@@ -659,28 +686,39 @@ fn file_chrome<'a, M: Clone + 'a>(
     };
     for &(stage, icon, label) in staging {
         let has_changes = if stage { unstaged } else { staged };
-        document_actions.push(
-            icon_button(icon, label)
-                .on_press_maybe(
-                    (has_changes
-                        && !runtime.mutation_refresh_pending
-                        && !runtime.blocks_navigation())
-                    .then(|| RepositoryAction::StageSelected { card, stage }),
-                )
-                .into(),
+        let enabled =
+            has_changes && !runtime.mutation_refresh_pending && !runtime.blocks_navigation();
+        file_commands.push(
+            file_menu_item(
+                icon,
+                label,
+                "",
+                enabled.then_some(RepositoryAction::StageSelected { card, stage }),
+                card,
+            )
+            .into(),
         );
-    }
-    if !document_actions.is_empty() {
-        controls.push(toolbar_group(document_actions));
     }
     // Diff navigation follows the file it compares: view modes, file
     // actions, then diff scope.
+    let mut comparisons: Vec<Element<'_, RepositoryAction>> = Vec::new();
+    let mut settings: Vec<Element<'_, RepositoryAction>> = Vec::new();
     if !in_header {
         if !runtime.directory_only && !runtime.reviews_pull_request() {
-            controls.push(diff_basis_controls(card, runtime));
+            comparisons.extend(basis_options(card, runtime).into_iter().map(|option| {
+                crate::ui_controls::popover_choice(
+                    option.icon,
+                    option.label,
+                    "",
+                    option.selected,
+                    RepositoryAction::CloseToolbarOverflow { card },
+                )
+                .on_press_maybe(option.action)
+                .into()
+            }));
         }
         if runtime.source_surface == SourceSurface::Diff {
-            controls.push(
+            settings.push(
                 widget::row::with_children(diff_review_controls(card, runtime, chords, files))
                     .spacing(crate::design::TOOLBAR_GROUP_SPACING)
                     .align_y(Alignment::Center)
@@ -688,6 +726,7 @@ fn file_chrome<'a, M: Clone + 'a>(
             );
         }
     }
+    let mut tools: Vec<Element<'_, RepositoryAction>> = Vec::new();
     if editing && runtime.lsp_document.is_some() {
         let errors = runtime
             .language
@@ -701,70 +740,56 @@ fn file_chrome<'a, M: Clone + 'a>(
             .iter()
             .filter(|diagnostic| diagnostic.severity == crate::lsp::LspSeverity::Warning)
             .count();
-        controls.push(crate::interaction::tooltip(
-            widget::button::custom(crate::design::caption(format!(
-                "{errors} errors · {warnings} warnings"
-            )))
+        tools.push(
+            file_menu_item(
+                Icon::Warning,
+                "Show problems",
+                format!("{errors} errors · {warnings} warnings"),
+                Some(RepositoryAction::Language {
+                    card,
+                    action: EditorLspAction::Diagnostics,
+                }),
+                card,
+            )
             .name(format!(
                 "Show problems: {errors} errors, {warnings} warnings"
             ))
-            .class(crate::ui_controls::control_style(false, None))
-            .on_press(RepositoryAction::Language {
+            .into(),
+        );
+    }
+    if !runtime.standalone {
+        let enabled = runtime.can_open_external();
+        tools.extend(runtime.external_editors.iter().map(|editor| {
+            file_menu_item(
+                crate::external_editor::icon(editor),
+                editor.open_label(),
+                "Outside cagents",
+                enabled.then(|| RepositoryAction::OpenExternal {
+                    card,
+                    editor_id: editor.id.clone(),
+                }),
                 card,
-                action: EditorLspAction::Diagnostics,
-            }),
-            "Show problems",
+            )
+            .into()
+        }));
+    }
+    settings.extend(language_choice(card, runtime));
+    // The common commands stay visible. File, comparison, review and external
+    // editor commands use a menu rather than clipping an icon rail.
+    let mut commands: Vec<Element<'_, RepositoryAction>> = Vec::new();
+    for group in [file_commands, comparisons, tools] {
+        if !commands.is_empty() && !group.is_empty() {
+            commands.push(crate::design::horizontal_rule());
+        }
+        commands.extend(group);
+    }
+    let mut overflow: Vec<Element<'_, RepositoryAction>> = Vec::new();
+    if !commands.is_empty() {
+        overflow.push(crate::ui_controls::pointer_moves_focus(
+            widget::column::with_children(commands).width(FILE_MENU_WIDTH),
         ));
     }
-    let mut secondary = Vec::new();
-    if !runtime.standalone
-        && let Some(editor) = runtime.external_editors.first()
-    {
-        let icon = |editor: &crate::sidebar::SidebarEditor| {
-            if Path::new(&editor.icon).is_absolute() {
-                widget::icon::from_path(PathBuf::from(&editor.icon))
-            } else {
-                widget::icon::from_name(editor.icon.clone()).handle()
-            }
-        };
-        let button = icon_button(
-            icon(editor),
-            format!("Open in {} · right-click for other editors", editor.name),
-        )
-        .on_press_maybe(runtime.can_open_external().then(|| {
-            RepositoryAction::OpenExternal {
-                card,
-                editor_id: editor.id.clone(),
-            }
-        }));
-        if runtime.is_saving() {
-            secondary.push(button.into());
-        } else {
-            let entries = runtime
-                .external_editors
-                .iter()
-                .map(|editor| {
-                    widget::menu::Item::Button(
-                        editor.name.clone(),
-                        Some(icon(editor)),
-                        ExternalEditorCommand(card, editor.id.as_str()),
-                    )
-                })
-                .collect();
-            secondary.push(crate::interaction::context_menu(
-                card,
-                button,
-                widget::menu::items(&HashMap::new(), entries),
-            ));
-        }
-    }
-    // The common commands stay visible. File, comparison, review and external
-    // editor commands use a popover rather than clipping an icon rail.
-    let primary_count = if editable { 2 } else { 1 };
-    let mut overflow: Vec<_> = note_save_as.into_iter().collect();
-    overflow.extend(controls.drain(primary_count..));
-    overflow.extend(secondary);
-    overflow.extend(language_choice(card, runtime));
+    overflow.extend(settings);
     // Tab doing something other than indenting is a mode the reader turned
     // on, so it stays in sight while it lasts, out of the overflow, and
     // pressing it turns it off.
@@ -787,15 +812,17 @@ fn file_chrome<'a, M: Clone + 'a>(
             .id(toolbar_overflow_id(card))
             .selected(runtime.toolbar_overflow_open)
             .on_press(RepositoryAction::ToggleToolbarOverflow { card });
-        controls.push(crate::ui_controls::popover(
+        controls.push(crate::ui_controls::scrolling_popover(
             more,
             runtime.toolbar_overflow_open.then(|| {
-                widget::container(
+                widget::container(crate::ui_controls::popover_scroll(
                     widget::column::with_children(overflow)
                         .spacing(crate::design::TOOLBAR_GROUP_SPACING),
-                )
+                    widget::Id::new(format!("repository.{card}.more.scroll")),
+                    FILE_MENU_MAX_HEIGHT,
+                    crate::ui_controls::SCROLLING_FRAME,
+                ))
                 .id(toolbar_overflow_content_id(card))
-                .padding(crate::design::TOOLBAR_INSET)
                 .into()
             }),
             widget::popover::Position::Bottom,
@@ -1190,6 +1217,7 @@ pub(super) fn find_strip<'a>(
     };
     let matched = total != 0;
     let has_editor_results = runtime.has_editor_results();
+    let replaces = binds_replace(runtime);
     let mut row: Vec<Element<'a, RepositoryAction>> = Vec::new();
     if buffer {
         row.push(
@@ -1219,36 +1247,7 @@ pub(super) fn find_strip<'a>(
             focused: false,
         })
         .width(Length::Fill),
-        move |event| {
-            let keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(key),
-                modifiers,
-                ..
-            } = event
-            else {
-                return None;
-            };
-            match key {
-                keyboard::key::Named::Escape => Some(if has_editor_results {
-                    RepositoryAction::Language {
-                        card,
-                        action: EditorLspAction::Dismiss,
-                    }
-                } else {
-                    RepositoryAction::CloseFind { card }
-                }),
-                keyboard::key::Named::Enter
-                    if !modifiers.control() && !modifiers.alt() && !modifiers.logo() =>
-                {
-                    Some(if modifiers.shift() {
-                        RepositoryAction::FindPrevious { card }
-                    } else {
-                        RepositoryAction::FindNext { card }
-                    })
-                }
-                _ => None,
-            }
-        },
+        move |event| find_field_key(card, has_editor_results, replaces, event),
     ));
     // A count is read off the cache the search filled in; an empty query has
     // not searched for anything and says nothing rather than "No results".
@@ -1410,6 +1409,68 @@ pub(super) fn find_strip<'a>(
             .width(Length::Fill)
             .into(),
     )
+}
+
+/// Whether the editor itself answers [`replace_chord`]. An independent
+/// editor window has the command in its own table of shortcuts, where the
+/// reader may have given the chord to something else.
+fn binds_replace(runtime: &RepositoryRuntime) -> bool {
+    !runtime.standalone && runtime.editable_surface_visible()
+}
+
+/// Whether a key press opens Find with its Replace row: Ctrl+H, except on
+/// macOS, where that deletes backwards and Cmd+H hides the application.
+fn replace_chord(
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+) -> bool {
+    !cfg!(target_os = "macos")
+        && modifiers == keyboard::Modifiers::CTRL
+        && crate::interaction::latin_key(key, physical_key) == Some('h')
+}
+
+/// Keys the Find field answers while it has the keyboard: Enter and
+/// Shift+Enter step through the matches, Escape closes Find, and where the
+/// field is over text that `replaces`, Ctrl+H shows the Replace row.
+pub(super) fn find_field_key(
+    card: CardId,
+    has_editor_results: bool,
+    replaces: bool,
+    event: &keyboard::Event,
+) -> Option<RepositoryAction> {
+    let keyboard::Event::KeyPressed {
+        key,
+        physical_key,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    match key {
+        _ if replaces && replace_chord(key, *physical_key, *modifiers) => {
+            Some(RepositoryAction::OpenReplace { card })
+        }
+        keyboard::Key::Named(keyboard::key::Named::Escape) => Some(if has_editor_results {
+            RepositoryAction::Language {
+                card,
+                action: EditorLspAction::Dismiss,
+            }
+        } else {
+            RepositoryAction::CloseFind { card }
+        }),
+        keyboard::Key::Named(keyboard::key::Named::Enter)
+            if !modifiers.control() && !modifiers.alt() && !modifiers.logo() =>
+        {
+            Some(if modifiers.shift() {
+                RepositoryAction::FindPrevious { card }
+            } else {
+                RepositoryAction::FindNext { card }
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Keys the Replace field answers while it has the keyboard: Enter replaces
@@ -2722,16 +2783,22 @@ pub(super) fn editable_document_view<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     document: &'a EditorDocument,
-    tab: TabFocus<'_>,
+    keys: TabFocus<'_>,
 ) -> Element<'a, RepositoryAction> {
-    let mut error_rows: Vec<Element<'a, RepositoryAction>> =
-        disk_notice(card, runtime, document).into_iter().collect();
-    error_rows.extend(refactor_notice(card, runtime));
     // Tab indents here, so a reader who arrived by Tab learns how to go on.
-    if runtime.keyboard_focus && !tab.moves && !runtime.retains_reload_buffer() {
-        error_rows.push(tab_exit_hint(tab));
-    }
-    let tab_moves = tab.moves;
+    let hint = if runtime.keyboard_focus && !keys.moves && !runtime.retains_reload_buffer() {
+        tab_exit_hint(keys)
+    } else {
+        iced::widget::Space::new().into()
+    };
+    // The notices are below the hint, whose place is kept while it is away: a
+    // press on one of their buttons can bring or take the keyboard, and the
+    // button must stay where it is, and stay pressed, until the release.
+    let mut error_rows = vec![hint];
+    error_rows.extend(disk_notice(card, runtime, document));
+    error_rows.extend(refactor_notice(card, runtime));
+    let tab_moves = keys.moves;
+    let replaces = binds_replace(runtime);
     let reading = runtime.retains_reload_buffer();
     let comparison = runtime.current_disk_comparison();
     let content: Element<'a, RepositoryAction> = if let Some(comparison) = comparison {
@@ -2941,7 +3008,7 @@ pub(super) fn editable_document_view<'a>(
                     .unwrap_or(document.path.as_os_str())
                     .to_string_lossy(),
             )
-            .description(tab.description())
+            .description(keys.description())
             .on_focus(move |change| RepositoryAction::EditorFocus { card, change })
             .assumed_focus(runtime.keyboard_focus)
             .highlight_with::<crate::editor_highlight::Highlighter>(
@@ -3032,6 +3099,11 @@ pub(super) fn editable_document_view<'a>(
                         card,
                         edit,
                     }));
+                }
+                if replaces && replace_chord(&press.key, press.physical_key, press.modifiers) {
+                    return Some(text_editor::Binding::Custom(
+                        RepositoryAction::OpenReplace { card },
+                    ));
                 }
                 let action = match &press.key {
                     _ if crate::interaction::completion_chord(
@@ -3150,6 +3222,7 @@ pub(super) fn editable_document_view<'a>(
                 reading,
                 runtime.lsp_document.is_some(),
                 runtime.language.context_menu_at,
+                keys,
             ),
         )
     };
@@ -3186,7 +3259,16 @@ pub(super) fn editable_document_view<'a>(
         .into()
 }
 
-fn diff_basis_controls(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, RepositoryAction> {
+/// A comparison the pane can show.
+struct BasisOption {
+    icon: widget::icon::Handle,
+    label: &'static str,
+    selected: bool,
+    /// What shows it, while it can be shown.
+    action: Option<RepositoryAction>,
+}
+
+fn basis_options(card: CardId, runtime: &RepositoryRuntime) -> [BasisOption; 4] {
     let selected = match &runtime.basis_resolution {
         Some(BasisResolution::Resolving(choice)) => Some(BasisChoice::Committed(*choice)),
         Some(BasisResolution::NeedsBase(_)) => {
@@ -3195,52 +3277,62 @@ fn diff_basis_controls(card: CardId, runtime: &RepositoryRuntime) -> Element<'_,
         Some(BasisResolution::NoCommits | BasisResolution::Unavailable(_)) => None,
         None => basis_choice(&runtime.diff_basis),
     };
-    let unstaged = runtime.can_select_diff_basis(&DiffBasis::IndexToWorktree);
-    let staged = runtime.can_select_diff_basis(&DiffBasis::HeadToIndex);
-    crate::ui_controls::segmented_controls(vec![
-        icon_button(Icon::Changes, "Unstaged changes")
-            .selected(unstaged && selected == Some(BasisChoice::Unstaged))
-            .on_press_maybe(unstaged.then(|| RepositoryAction::ApplyDiffBasis {
-                card,
-                basis: DiffBasis::IndexToWorktree,
-            }))
-            .into(),
-        icon_button(Icon::Check, "Staged changes")
-            .selected(staged && selected == Some(BasisChoice::Staged))
-            .on_press_maybe(staged.then(|| RepositoryAction::ApplyDiffBasis {
-                card,
-                basis: DiffBasis::HeadToIndex,
-            }))
-            .into(),
-        icon_button(branch_comparison_icon(), "Compare branch with base")
-            .selected(
-                runtime.can_select_committed_basis(CommittedChoice::Branch)
-                    && selected == Some(BasisChoice::Committed(CommittedChoice::Branch)),
-            )
-            .on_press_maybe(
-                runtime
-                    .can_select_committed_basis(CommittedChoice::Branch)
-                    .then(|| RepositoryAction::SelectCommittedBasis {
-                        card,
-                        choice: CommittedChoice::Branch,
-                    }),
-            )
-            .into(),
-        icon_button(Icon::History, "Last commit changes")
-            .selected(
-                runtime.can_select_committed_basis(CommittedChoice::LastCommit)
-                    && selected == Some(BasisChoice::Committed(CommittedChoice::LastCommit)),
-            )
-            .on_press_maybe(
-                runtime
-                    .can_select_committed_basis(CommittedChoice::LastCommit)
-                    .then(|| RepositoryAction::SelectCommittedBasis {
-                        card,
-                        choice: CommittedChoice::LastCommit,
-                    }),
-            )
-            .into(),
-    ])
+    let working = |icon: Icon, label, choice, basis| {
+        let available = runtime.can_select_diff_basis(&basis);
+        BasisOption {
+            icon: icon.handle(),
+            label,
+            selected: available && selected == Some(choice),
+            action: available.then_some(RepositoryAction::ApplyDiffBasis { card, basis }),
+        }
+    };
+    let committed = |icon, label, choice| {
+        let available = runtime.can_select_committed_basis(choice);
+        BasisOption {
+            icon,
+            label,
+            selected: available && selected == Some(BasisChoice::Committed(choice)),
+            action: available.then_some(RepositoryAction::SelectCommittedBasis { card, choice }),
+        }
+    };
+    [
+        working(
+            Icon::Changes,
+            "Unstaged changes",
+            BasisChoice::Unstaged,
+            DiffBasis::IndexToWorktree,
+        ),
+        working(
+            Icon::Check,
+            "Staged changes",
+            BasisChoice::Staged,
+            DiffBasis::HeadToIndex,
+        ),
+        committed(
+            branch_comparison_icon(),
+            "Compare branch with base",
+            CommittedChoice::Branch,
+        ),
+        committed(
+            Icon::History.handle(),
+            "Last commit changes",
+            CommittedChoice::LastCommit,
+        ),
+    ]
+}
+
+fn diff_basis_controls(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, RepositoryAction> {
+    crate::ui_controls::segmented_controls(
+        basis_options(card, runtime)
+            .into_iter()
+            .map(|option| {
+                icon_button(option.icon, option.label)
+                    .selected(option.selected)
+                    .on_press_maybe(option.action)
+                    .into()
+            })
+            .collect(),
+    )
 }
 
 fn diff_review_controls<'a>(

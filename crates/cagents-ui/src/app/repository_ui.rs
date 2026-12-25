@@ -96,14 +96,25 @@ impl Cagents {
             RepositoryAction::Save { .. } | RepositoryAction::AutoSaveDue { .. }
         ) && !self.prepare_editor_save(action.card())
         {
-            if let RepositoryAction::AutoSaveDue {
+            let refused = if let RepositoryAction::AutoSaveDue {
                 identity,
                 revision,
                 ticket,
             } = &action
                 && let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&identity.card)
             {
-                runtime.retire_auto_save_due(identity, *revision, *ticket);
+                runtime.retire_auto_save_due(identity, *revision, *ticket)
+            } else {
+                false
+            };
+            // A close waiting on this save is given up; the next one asks.
+            if refused
+                && self
+                    .dialogs
+                    .close_saving_first()
+                    .is_some_and(|close| close.card == action.card())
+            {
+                return ControlFlow::Continue(self.settle_dirty_close(true));
             }
             return ControlFlow::Break(Task::none());
         }
@@ -207,6 +218,18 @@ impl Cagents {
             .dirty_repository_close
             .as_ref()
             .map(|close| close.card);
+        // Whether this is the save a close waits for being started, or refused.
+        let close_save_due = self
+            .dialogs
+            .close_saving_first()
+            .is_some_and(|close| close.card == card)
+            && matches!(
+                (&action, self.cards.get(&card)),
+                (
+                    RepositoryAction::AutoSaveDue { ticket, .. },
+                    Some(CardRuntime::Repository(runtime)),
+                ) if runtime.awaits_auto_save(*ticket)
+            );
         let holds_keyboard = self.card_holds_keyboard(card);
         let task = match self.cards.get_mut(&card) {
             Some(CardRuntime::Repository(runtime)) => runtime
@@ -369,8 +392,8 @@ impl Cagents {
         if save_finished {
             tasks.push(self.stage_after_save_finished(card, landed));
         }
-        if (save_finished || files_written) && closing_card == Some(card) {
-            tasks.push(self.advance_dirty_close());
+        if closing_card == Some(card) {
+            tasks.push(self.settle_dirty_close(save_finished || files_written || close_save_due));
         }
         tasks.extend(self.resume_project_channel_deletions());
         if !self.project_ui.closing.is_empty() {

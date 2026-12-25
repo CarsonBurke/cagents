@@ -152,6 +152,47 @@ impl RepositoryRuntime {
             .map_or_else(Task::none, Task::done)
     }
 
+    /// Saves what autosave owes this buffer, for its pane being closed: starts
+    /// the save, or joins the running one when that writes all of the text.
+    /// `None` when a save alone doesn't settle it, as with autosave off, a
+    /// conflict, an earlier failure, or text the running save hasn't got.
+    pub fn save_for_close(&mut self, card: CardId) -> Option<Task<RepositoryAction>> {
+        if self.saving_all_text() {
+            return Some(Task::none());
+        }
+        // `auto_save_revision` wants no save running, nor anything the reader
+        // has to settle.
+        let revision = self.auto_save_revision()?;
+        self.schedule_auto_save(card, revision).map(Task::done)
+    }
+
+    /// Whether autosave is on and a save is running that writes everything in
+    /// the buffer, with nothing else in the way of leaving it.
+    pub fn saving_all_text(&self) -> bool {
+        self.auto_save
+            && !self.refactor_running()
+            && self.save_releases_navigation()
+            && matches!(&self.document, DocumentState::Editable(document)
+                if document
+                    .active_save
+                    .as_ref()
+                    .is_some_and(|running| running.revision == document.revision))
+    }
+
+    /// Which version of its text the buffer holds. Every edit moves it on.
+    pub fn text_revision(&self) -> Option<u64> {
+        match &self.document {
+            DocumentState::Editable(document) => Some(document.revision),
+            _ => None,
+        }
+    }
+
+    /// Whether `ticket` is of the automatic save scheduled last, rather than
+    /// of one another has replaced.
+    pub fn awaits_auto_save(&self, ticket: u64) -> bool {
+        ticket == self.next_auto_save_ticket
+    }
+
     pub(super) fn schedule_auto_save(
         &mut self,
         card: CardId,

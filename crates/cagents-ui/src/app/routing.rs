@@ -458,6 +458,10 @@ pub(super) fn resolve_restore_card(
     preferred.filter(|card| exists(*card)).or(current)
 }
 
+/// Whether a message waits for the focused editor's save, because it goes to
+/// other work or starts some. The application's own pages, such as Settings,
+/// and the inspectors open beside the editor and leave it as it is, so they
+/// don't wait.
 pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> bool {
     if let Message::SavedTerminal(action) = message {
         return action.is_user_action();
@@ -506,10 +510,6 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | WorkspaceViewportEvent::KeyboardStepped { .. },
                 ..
             }
-            | Message::ToggleContextInspector
-            | Message::ToggleAllInspectors
-            | Message::TogglePaneInspector(_)
-            | Message::ClosePaneInspector(_)
             | Message::Repository(RepositoryAction::NewTerminal { .. })
             | Message::Repository(RepositoryAction::AskAboutLines { .. })
             | Message::Repository(RepositoryAction::MarkdownLink { .. })
@@ -526,9 +526,6 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::OpenInNewSlot(_)
                     | SidebarAction::OpenPaletteResultInNewSlot(_)
                     | SidebarAction::CreatePullRequest { .. }
-                    | SidebarAction::OpenSettings
-                    | SidebarAction::OpenAutomations
-                    | SidebarAction::OpenWork
                     | SidebarAction::NextDecision
                     | SidebarAction::NextFailed
             )

@@ -2157,7 +2157,7 @@ impl Cagents {
         }
     }
 
-    pub(super) fn pane_move_lifecycle_pending(&self, card: CardId) -> bool {
+    pub(in crate::app) fn pane_move_lifecycle_pending(&self, card: CardId) -> bool {
         self.pane_close_owned(card)
             || self.terminal_start_in_flight(card)
             || self.chat_start_pending(card)
@@ -2815,10 +2815,13 @@ impl Cagents {
             return Task::none();
         }
         if self.pane_move_lifecycle_pending(card) {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "Wait for this pane to finish opening, closing or changing views before moving it.",
-            ));
+            self.report_wait(
+                Wait::PaneChange(card),
+                TransientNotice::warning(
+                    Raised::Asked,
+                    "Wait for this pane to finish opening, closing or changing views before moving it.",
+                ),
+            );
             return Task::none();
         }
         if self.shared_views.quarantined.contains(&card) {

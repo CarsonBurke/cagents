@@ -199,6 +199,8 @@ pub(super) struct DiffFind {
     /// The search came along from another file, whose current match the
     /// reader hasn't been taken to: the next step goes there, not past it.
     arrived: bool,
+    /// A closed search is going on, forward or back, from the selection.
+    resumed: Option<bool>,
 }
 
 /// A search going along to the next file.
@@ -222,6 +224,11 @@ impl DiffFind {
 
     pub(super) fn searching(&self) -> bool {
         self.active.is_some()
+    }
+
+    /// Goes on with a search from where it was closed, once it is run again.
+    pub(super) fn resume(&mut self, forward: bool) {
+        self.resumed = Some(forward);
     }
 
     fn step(&mut self, forward: bool) {
@@ -547,6 +554,15 @@ impl RepositoryRuntime {
             return Task::none();
         }
         find.current = find.origin.map_or(0, |origin| find.matches.from(origin));
+        match find.resumed.take() {
+            // The match it was closed on is still selected, or else the next
+            // one is the one to go to.
+            Some(true) if find.origin.and_then(|at| find.matches.at(at)).is_none() => {}
+            Some(forward) => find.step(forward),
+            None => {}
+        }
+        // It is shown here already.
+        find.stepped = false;
         self.show_diff_match()
     }
 

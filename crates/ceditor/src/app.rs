@@ -362,6 +362,8 @@ enum NoticeSource {
     FileReveal,
     /// Why Save as asks for a place again.
     SaveAs,
+    /// Why the definition or references asked for can't be looked up.
+    LanguageServer,
 }
 
 struct SourcedNotice {
@@ -891,12 +893,17 @@ impl crate::preferences::EditorShortcuts {
         (!value.is_empty()).then(|| value.to_owned())
     }
 
-    /// What Tab does in the editor, and the chord that switches it.
+    /// What Tab does in the editor, the chord that switches it, and those
+    /// that find and replace.
     fn tab_focus(&self, moves: bool) -> cagents_ui_kit::repository_widget::TabFocus<'_> {
-        let toggle = self.toggle_tab_focus.trim();
+        fn bound(chord: &str) -> Option<&str> {
+            Some(chord.trim()).filter(|chord| !chord.is_empty())
+        }
         cagents_ui_kit::repository_widget::TabFocus {
             moves,
-            toggle: (!toggle.is_empty()).then_some(toggle),
+            toggle: bound(&self.toggle_tab_focus),
+            find: bound(&self.find_in_file),
+            replace: bound(&self.replace_in_file),
         }
     }
 

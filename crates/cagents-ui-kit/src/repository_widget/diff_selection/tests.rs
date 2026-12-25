@@ -616,6 +616,51 @@ fn space_stages_and_delete_reverts_the_selected_lines() {
     assert_eq!(pane.runtime.editor_text().unwrap(), AFTER);
 }
 
+/// Enter opens the caret's line in the editor, once however long it is held,
+/// and says why when the file isn't there to edit.
+#[test]
+fn enter_opens_the_carets_line_in_the_editor() {
+    let enter = || keyboard::Key::Named(Named::Enter);
+    let none = keyboard::Modifiers::empty();
+    let mut pane = Pane::new(BEFORE, AFTER);
+    assert!(pane.pressed(enter(), none, false).is_empty());
+    let at = pane.at(UNIFIED, 3, 2.0);
+    pane.drag(at, at);
+    assert!(pane.pressed(enter(), none, true).is_empty());
+    let shift = keyboard::Modifiers::SHIFT;
+    assert!(pane.pressed(enter(), shift, false).is_empty());
+    let opened = pane.pressed(enter(), none, false);
+    assert!(
+        matches!(
+            opened[..],
+            [RepositoryAction::DiffText {
+                command: DiffTextCommand::OpenInEditor,
+                ..
+            }]
+        ),
+        "{opened:?}"
+    );
+    // Held on, it breaks no lines in the file it opened.
+    let held = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: enter(),
+        modified_key: enter(),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: none,
+        text: None,
+        repeat: true,
+    });
+    assert!(crate::interaction::follows_menu_key(&held));
+
+    pane.runtime.document = DocumentState::None;
+    assert!(matches!(
+        pane.runtime.diff_text_key(pane.card, &enter()),
+        Some(RepositoryAction::LinesRefused { .. })
+    ));
+}
+
 /// A selection whose lines an agent has changed names other lines than the
 /// reader chose, so it stages and reverts nothing until it is made again, and
 /// lines carried by an action name nothing in the comparison after.

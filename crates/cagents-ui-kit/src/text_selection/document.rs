@@ -1661,6 +1661,11 @@ impl<'a, Message: 'a> Body<'a, Message> {
                     // Held down, it would go on to what comes after.
                     if !repeat {
                         shell.publish(message);
+                        if matches!(key, keyboard::Key::Named(Named::Enter)) {
+                            // What it opens takes the keyboard, and its
+                            // repeats would break lines there.
+                            crate::interaction::note_menu_key(event);
+                        }
                     }
                     shell.capture_event();
                 } else if self.take_key(

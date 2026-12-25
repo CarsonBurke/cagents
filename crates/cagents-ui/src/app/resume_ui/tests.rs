@@ -727,6 +727,13 @@ fn a_busy_picker_reports_refusals_from_a_row_and_enter() {
         assert_eq!(app.resume_ui.queued_draft_check, Some(1));
         assert!(app.resume_ui.reopening.is_empty());
     }
+    let refused = |app: &Cagents| {
+        app.notices.recent().any(|entry| {
+            entry.notice.message
+                == "A chat is already opening. Wait for it to open, then try again."
+        })
+    };
+    assert!(refused(&app), "the picker may close before it is read");
 
     drop(
         app.update(Message::ResumeConversation(Action::QueuedDraftChecked(
@@ -739,14 +746,7 @@ fn a_busy_picker_reports_refusals_from_a_row_and_enter() {
     let (card, _) = reopening(&app);
     assert_eq!(app.resume_ui.reopening[&card].entry.card, first.card);
     assert!(!app.resume_ui.open && !app.resume_ui.loading);
-    assert!(app.notices.recent().any(|entry| {
-        entry.notice
-            == TransientNotice::error(
-                Raised::Asked,
-                "A chat is already opening. Wait for it to open, then try again.",
-            )
-            && entry.repeats == 2
-    }));
+    assert!(!refused(&app), "it has opened");
 }
 
 #[test]

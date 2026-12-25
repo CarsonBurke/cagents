@@ -2444,6 +2444,36 @@ fn standalone_find_tracks_real_edits_undo_redo_and_preserves_selection_on_close(
 }
 
 #[test]
+fn standalone_f3_goes_on_with_a_closed_search_unless_it_is_bound() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(root.join("a.rs"), "hit hit\n").unwrap();
+    let mut app = editor();
+    let id = add(&mut app, root.to_str().unwrap(), Some("a.rs"));
+    file_loaded(&mut app, id, root, "a.rs");
+    drop(app.update(Message::FindInFile));
+    drop(
+        app.update(Message::Repository(RepositoryAction::FindQueryChanged {
+            card: id,
+            query: "hit".into(),
+        })),
+    );
+    drop(app.update(Message::Repository(RepositoryAction::CloseFind {
+        card: id,
+    })));
+    let bound = std::mem::replace(&mut app.shortcuts.toggle_sidebar, "F3".into());
+    navigate_find_key(&mut app, false);
+    assert!(!app.find_is_open());
+    app.shortcuts.toggle_sidebar = bound;
+    navigate_find_key(&mut app, false);
+    assert!(app.find_is_open());
+    assert_eq!(
+        app.tab(id).unwrap().runtime.find_match_position(),
+        Some((1, 2))
+    );
+}
+
+#[test]
 fn standalone_find_leaves_captured_buffer_keys_to_their_owner() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
@@ -3355,6 +3385,37 @@ fn definition_references_and_hover_apply_only_the_current_reply() {
             .is_none()
     );
     assert!(app.tab(card).unwrap().lsp_error.is_none());
+}
+
+/// F12 and Shift+F12 without a server say why; completion stays silent.
+#[test]
+fn a_definition_or_references_request_without_a_server_says_why() {
+    use cagents_ui_kit::repository_widget::EditorLspAction as Action;
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("notes.txt"), "abc\n").unwrap();
+    let mut app = editor();
+    let card = add(
+        &mut app,
+        directory.path().to_str().unwrap(),
+        Some("notes.txt"),
+    );
+    load_selected(&mut app, card);
+    assert!(app.tab(card).unwrap().attachment.document.is_none());
+
+    drop(app.update(language(card, Action::Complete)));
+    assert_eq!(app.notices_text(), None);
+
+    for (assistance, says) in [
+        (false, "Language servers are off. Turn them on in Settings."),
+        (true, "No language server is set up for notes.txt."),
+    ] {
+        app.language_server_assistance = assistance;
+        for action in [Action::Definition(None), Action::References(None)] {
+            app.set_notice(NoticeSource::LanguageServer, None);
+            drop(app.update(language(card, action)));
+            assert_eq!(app.notices_text().as_deref(), Some(says));
+        }
+    }
 }
 
 /// #7817: a reply superseded by a newer document version, or by a newer

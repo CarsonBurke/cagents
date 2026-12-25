@@ -309,6 +309,11 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Whether an automation is being read to open it from its notification.
+    pub(super) fn opening_automation(&self) -> bool {
+        self.lifecycle_read.is_some()
+    }
+
     pub(super) fn has_bound_host(&self) -> bool {
         self.host.is_some()
     }
@@ -1363,10 +1368,13 @@ impl Cagents {
                 // Invalidating the desired target does not cancel blocking I/O.
                 // Keep one real read outstanding, including across host changes.
                 if self.notification_ui.lifecycle_read.is_some() {
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "Another automation's notification is still opening. Try again in a moment, or find this one in Automations.",
-                    ));
+                    self.report_wait(
+                        Wait::AutomationNotice,
+                        TransientNotice::warning(
+                            Raised::Asked,
+                            "Another automation's notification is still opening. Try again in a moment, or find this one in Automations.",
+                        ),
+                    );
                     return self.activate_main_window(None);
                 }
                 if !self.can_open_lifecycle_notice() {

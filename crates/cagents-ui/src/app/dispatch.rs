@@ -271,7 +271,13 @@ impl Cagents {
         self.attention_scope_changed |= changes_attention_scope(&message);
         let (message, settled) = match self.admit(message) {
             ControlFlow::Continue(admitted) => admitted,
-            ControlFlow::Break(refused) => return refused,
+            ControlFlow::Break(refused) => {
+                // A message held back owes no projection, which is where a
+                // notice is otherwise recorded. Said later, why it was held
+                // back may be over already.
+                self.report_status_notice();
+                return refused;
+            }
         };
         if !self.workspace.is_animating() && !self.pane_inspectors.is_animating() {
             // Whatever this message starts is measured from now. Its first
@@ -1317,13 +1323,24 @@ impl Cagents {
                 self.apply_viewport(update, true, DurableChange::None)
             }
             Message::CloseCard(_) | Message::EndCard(_)
-                if self.dialogs.dirty_repository_close.is_some() => Task::none(),
+                if self.dialogs.dirty_close_question().is_some() => Task::none(),
+            // It is closing already, once its file is saved.
+            Message::CloseCard(id) | Message::EndCard(id)
+                if self
+                    .dialogs
+                    .dirty_repository_close
+                    .as_ref()
+                    .is_some_and(|close| close.holds(id)) => Task::none(),
             Message::CloseCard(id) | Message::EndCard(id)
                 if self
                     .cards
                     .get(&id)
                     .is_some_and(CardRuntime::blocks_navigation) =>
             {
+                if let Some(saving) = self.dialogs.close_saving_first().map(|close| close.card) {
+                    self.queue_card_close_behind(id, saving, false);
+                    return Task::none();
+                }
                 self.begin_dirty_close(DirtyCloseIntent::Card(id), VecDeque::from([id]))
             }
             Message::UpdateUi(action) => self.update_update_ui(action),
@@ -1716,7 +1733,7 @@ impl Cagents {
                 // request, and a second close must not reopen the exit.
                 if self.window_exit.exit.is_some()
                     || self.window_exit.window_close_save.is_some()
-                    || self.dialogs.dirty_repository_close.is_some()
+                    || self.dialogs.dirty_close_question().is_some()
                 {
                     return Task::none();
                 }
@@ -1955,6 +1972,7 @@ impl Cagents {
                 self.advance_dirty_close()
             }
             Message::CancelRepositoryClose => self.cancel_dirty_close(),
+            Message::CloseSaveSlow(attempt) => self.close_save_slow(attempt),
             Message::CommitClose(id) => {
                 // This Close asked for the placement only. A newly admitted
                 // source must not turn the focus callback into a stop request.

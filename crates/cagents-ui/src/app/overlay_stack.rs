@@ -21,6 +21,12 @@ pub(super) struct Dialogs {
     /// Opening or dismissing a newer draft supersedes in-flight draft recovery.
     pub(super) pull_request_generation: u64,
     pub(super) dirty_repository_close: Option<DirtyRepositoryClose>,
+    /// Numbers the closes that waited for a save.
+    pub(super) close_saves: u64,
+    /// The editor that last kept a close from going on after it had waited
+    /// for a save, and the version of its text. Closing over that same text
+    /// asks rather than wait for a save that may never begin.
+    pub(super) close_left_unsaved: Option<(CardId, Option<u64>)>,
     pub(super) chat_close_confirm: Option<chat_close::ChatCloseConfirm>,
     pub(super) transient_work_close: Option<window::Id>,
     /// Why the window that [`Self::transient_work_close`] asks about couldn't
@@ -66,6 +72,22 @@ fn close_without_saving_dialog(window: window::Id, error: &str) -> Element<'stat
         Some(Message::CancelTransientWorkClose),
         1.0,
     )
+}
+
+impl Dialogs {
+    /// The close asking what to do with unsaved text, if its dialog is open.
+    pub(super) fn dirty_close_question(&self) -> Option<&DirtyRepositoryClose> {
+        self.dirty_repository_close
+            .as_ref()
+            .filter(|close| !close.is_saving_first())
+    }
+
+    /// The close waiting for autosave to write an editor's text, if one is.
+    pub(super) fn close_saving_first(&self) -> Option<&DirtyRepositoryClose> {
+        self.dirty_repository_close
+            .as_ref()
+            .filter(|close| close.is_saving_first())
+    }
 }
 
 #[cfg(test)]
@@ -220,7 +242,7 @@ impl Cagents {
             ModalLayer::SidebarGitConfirmation => {
                 self.sidebar_state.pending_git_confirmation().is_some()
             }
-            ModalLayer::DirtyRepositoryClose => self.dialogs.dirty_repository_close.is_some(),
+            ModalLayer::DirtyRepositoryClose => self.dialogs.dirty_close_question().is_some(),
             ModalLayer::SidebarSelection => self.sidebar_selection_ui.dialog.is_some(),
             ModalLayer::CandidatesSelection => self.candidates_selection_ui.dialog.is_some(),
             ModalLayer::MergePullRequest => self.merge_pull_request.is_open(),
@@ -583,8 +605,7 @@ impl Cagents {
             ModalLayer::UpdateConfirmation => Some(update_ui::confirmation_focus()),
             ModalLayer::DirtyRepositoryClose => self
                 .dialogs
-                .dirty_repository_close
-                .as_ref()
+                .dirty_close_question()
                 .map(|close| dirty_close_control_id(close.card, close.focused)),
             ModalLayer::AutomationDraft => Some(crate::automation_ui::draft_dialog_focus_id()),
             #[cfg(target_os = "linux")]
@@ -945,7 +966,7 @@ impl Cagents {
     }
 
     fn dirty_repository_close_dialog_view(&self) -> Option<Element<'_, Message>> {
-        let close = self.dialogs.dirty_repository_close.as_ref()?;
+        let close = self.dialogs.dirty_close_question()?;
         let card = close.card;
         let runtime = match self.cards.get(&card) {
             Some(CardRuntime::Repository(runtime)) => runtime,
@@ -1271,6 +1292,7 @@ mod tests {
             intent: DirtyCloseIntent::PaneGroup,
             restore_card: None,
             focused: DirtyCloseControl::Cancel,
+            stage: DirtyCloseStage::Asking,
         });
         assert_eq!(app.top_modal(), Some(ModalLayer::DirtyRepositoryClose));
         assert!(app.dismiss_top_modal_on_escape(false).is_some());

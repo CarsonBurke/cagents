@@ -48,6 +48,14 @@ pub const SAVE_FILE: &str = "Save file";
 /// the request it waits on.
 pub const ANSWER_REQUEST: &str = "Answer a request from the message box";
 
+/// What opens Find with its Replace row in a file's text, where the platform
+/// has a chord for it. It gives way to the reader's own binding of it.
+pub const REPLACE_IN_FILE: Option<&str> = if cfg!(target_os = "macos") {
+    None
+} else {
+    Some("Ctrl+H")
+};
+
 /// The first chord of the fixed shortcut named `label` on this platform,
 /// such as `Ctrl+S` for [`SAVE_FILE`].
 pub fn fixed_chord(label: &str) -> Option<&'static str> {

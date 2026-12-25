@@ -75,6 +75,7 @@ pub fn text_menu<M: Clone + 'static>(
     let keys = HashMap::from([
         alone(Key::Character(" ".into()), DiffTextCommand::StageLines),
         alone(Key::Named(Named::Delete), DiffTextCommand::RevertLines),
+        alone(Key::Named(Named::Enter), DiffTextCommand::OpenInEditor),
         chord("c", DiffTextCommand::Copy),
         chord("a", DiffTextCommand::SelectAll),
         chord("f", DiffTextCommand::Find),

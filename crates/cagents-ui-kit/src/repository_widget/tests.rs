@@ -14496,6 +14496,86 @@ fn replace_with_the_same_text_still_advances() {
     assert_eq!(editor_cursor(&runtime), selected(caret(0, 4), caret(0, 7)));
 }
 
+/// Next and Previous go on with a closed search from the caret, with the
+/// keyboard left in the text; without an earlier search they do nothing.
+#[test]
+fn stepping_goes_on_with_a_search_that_was_closed() {
+    let card = CardId::new();
+    for large in [false, true] {
+        // A file too large to search at once finishes the step later.
+        let text = format!(
+            "foo foo foo\n{}",
+            "bar\n".repeat(if large { 3000 } else { 1 })
+        );
+        let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", &text);
+        assert!(!runtime.can_resume_find());
+        update_find_settled(&mut runtime, RepositoryAction::FindNext { card });
+        assert!(!runtime.find_is_open());
+
+        update_find_settled(&mut runtime, RepositoryAction::OpenFind { card });
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::FindQueryChanged {
+                card,
+                query: "foo".into(),
+            },
+        );
+        update_find_settled(&mut runtime, RepositoryAction::CloseFind { card });
+        assert!(runtime.can_resume_find());
+        update_find_settled(&mut runtime, RepositoryAction::FindNext { card });
+        assert_eq!(runtime.find_query(), Some("foo"), "large: {large}");
+        assert_eq!(runtime.find_match_position(), Some((1, 3)));
+        assert_eq!(editor_cursor(&runtime), selected(caret(0, 4), caret(0, 7)));
+        assert_eq!(runtime.last_editor_input, EditorInput::Source);
+
+        update_find_settled(&mut runtime, RepositoryAction::CloseFind { card });
+        update_find_settled(&mut runtime, RepositoryAction::FindPrevious { card });
+        assert_eq!(runtime.find_match_position(), Some((0, 3)));
+    }
+}
+
+/// Find, asked for again from the text, takes what has been selected there
+/// since. A match a step selected, several lines or a selection made before
+/// the keyboard went to the query leave the search as it is.
+#[test]
+fn find_asked_for_again_takes_a_term_selected_in_the_text() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "foo bar\nfob bar\n");
+    update_find_settled(&mut runtime, RepositoryAction::OpenFind { card });
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::FindOptionsChanged {
+            card,
+            option: crate::ui_controls::FindOption::Regex,
+            enabled: true,
+        },
+    );
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::FindQueryChanged {
+            card,
+            query: "fo.".into(),
+        },
+    );
+    let again = |runtime: &mut RepositoryRuntime, cursor, from| {
+        place_caret(runtime, cursor);
+        runtime.last_editor_input = from;
+        update_find_settled(runtime, RepositoryAction::OpenFind { card });
+        assert_eq!(runtime.last_editor_input, EditorInput::Find);
+        runtime.find_query.clone()
+    };
+    let word = selected(caret(1, 4), caret(1, 7));
+    let source = EditorInput::Source;
+    let matched = selected(caret(1, 0), caret(1, 3));
+    assert_eq!(again(&mut runtime, matched, source), "fo.");
+    let lines = selected(caret(0, 4), caret(1, 3));
+    assert_eq!(again(&mut runtime, lines, source), "fo.");
+    assert_eq!(again(&mut runtime, word, EditorInput::Find), "fo.");
+
+    assert_eq!(again(&mut runtime, word, source), "bar");
+    assert_eq!(runtime.find_match_position(), Some((1, 2)));
+}
+
 /// After the reader moves the caret, Replace first selects the next match
 /// from there rather than editing one that is no longer on screen; Next
 /// and Previous likewise step from the caret. A match the reader selected
@@ -14649,6 +14729,75 @@ fn open_replace_shows_the_replace_row_and_focuses_what_is_next_to_type() {
         runtime.loaded_focus_target(card),
         Some(replace_focus_id(card))
     );
+}
+
+/// Ctrl+H in the text and in the Find field asks for Replace, but not over a
+/// rendered preview, whose text can't be edited, nor in an independent editor
+/// window, whose own table of shortcuts has the command.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn ctrl_h_asks_for_replace_where_the_text_can_be_edited() {
+    let press = |key: &str, modifiers| keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character(key.into()),
+        modified_key: keyboard::Key::Character(key.into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyH),
+        location: keyboard::Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    };
+    let card = CardId::new();
+    let ctrl_h = press("h", keyboard::Modifiers::CTRL);
+    assert!(matches!(
+        view::find_field_key(card, false, true, &ctrl_h),
+        Some(RepositoryAction::OpenReplace { .. })
+    ));
+    assert!(view::find_field_key(card, false, false, &ctrl_h).is_none());
+    for modifiers in [
+        keyboard::Modifiers::empty(),
+        keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+        keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT,
+    ] {
+        assert!(view::find_field_key(card, false, true, &press("h", modifiers)).is_none());
+    }
+
+    let in_text = |runtime: &RepositoryRuntime| {
+        use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
+        use cosmic::iced::{Rectangle, Size, mouse};
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut element = editor_surface(card, runtime, TabFocus::default());
+        let mut tree = Tree::new(&element);
+        let bounds = Rectangle::with_size(Size::new(600.0, 400.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut iced::advanced::widget::operation::focusable::focus::<()>(editor_focus_id(card)),
+        );
+        let mut published = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Keyboard(ctrl_h.clone()),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut published),
+            &bounds,
+        );
+        published
+            .iter()
+            .any(|action| matches!(action, RepositoryAction::OpenReplace { .. }))
+    };
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "a.rs", "fn a() {}\n");
+    assert!(in_text(&runtime));
+    runtime.set_standalone(true);
+    assert!(!in_text(&runtime));
 }
 
 fn large_unicode_replacement_fixture() -> (CardId, RepositoryRuntime, String) {
@@ -16853,6 +17002,112 @@ fn the_toolbar_overflow_takes_the_keyboard_and_gives_it_back() {
     assert!(focuses(task, &more));
     // With nothing open, the same command from the toolbar moves nothing.
     assert!(!focuses(runtime.update(diff), &more));
+
+    // Each comparison in the menu closes it, one Git has to resolve too.
+    drop(runtime.update(RepositoryAction::ToggleToolbarOverflow { card }));
+    let task = runtime.update(RepositoryAction::SelectCommittedBasis {
+        card,
+        choice: CommittedChoice::LastCommit,
+    });
+    assert!(!runtime.toolbar_overflow_open);
+    assert!(focuses(task, &more));
+}
+
+/// The menu More opens says in words what each of its commands does, and
+/// lists every other editor rather than hiding all but one behind a right
+/// click.
+#[test]
+fn the_file_actions_menu_names_its_commands() {
+    use crate::ui_controls::accessibility_probe::texts_with_overlays;
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "text\n");
+    runtime.set_external_editors(
+        ["Zed", "Helix"]
+            .map(|name| crate::sidebar::SidebarEditor {
+                id: name.to_lowercase(),
+                name: name.to_owned(),
+                icon: name.to_lowercase(),
+            })
+            .into(),
+    );
+    let shown = |runtime: &RepositoryRuntime| {
+        texts_with_overlays(selected_file_toolbar(card, runtime).unwrap())
+    };
+    let git = [
+        "Stage file changes",
+        "Unstage file changes",
+        "Unstaged changes",
+        "Staged changes",
+        "Compare branch with base",
+        "Last commit changes",
+    ];
+    let always = ["Discard unsaved edits", "Open in Zed", "Open in Helix"];
+    let has = |texts: &[String], name: &str| texts.iter().any(|text| text == name);
+
+    let closed = shown(&runtime);
+    assert!(!always.iter().any(|name| has(&closed, name)), "{closed:?}");
+    drop(runtime.update(RepositoryAction::ToggleToolbarOverflow { card }));
+    let open = shown(&runtime);
+    for name in always.iter().chain(&git) {
+        assert!(has(&open, name), "{name}: {open:?}");
+    }
+
+    runtime.directory_only = true;
+    let plain = shown(&runtime);
+    for name in always {
+        assert!(has(&plain, name), "{name}: {plain:?}");
+    }
+    assert!(!git.iter().any(|name| has(&plain, name)), "{plain:?}");
+}
+
+/// With more commands than the smallest window has room for, the menu stays
+/// inside it, under the toolbar, and scrolls.
+#[test]
+fn a_long_file_actions_menu_scrolls_inside_a_short_window() {
+    use cosmic::iced::advanced::widget::Operation;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Rectangle, Size};
+    struct Bounds(widget::Id, Option<Rectangle>);
+    impl Operation for Bounds {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn container(&mut self, id: Option<&widget::Id>, bounds: Rectangle) {
+            if id == Some(&self.0) {
+                self.1 = Some(bounds);
+            }
+        }
+    }
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "text\n");
+    runtime.set_external_editors(
+        (0..12)
+            .map(|index| crate::sidebar::SidebarEditor {
+                id: format!("editor-{index}"),
+                name: format!("Editor {index}"),
+                icon: "editor".into(),
+            })
+            .collect(),
+    );
+    drop(runtime.update(RepositoryAction::ToggleToolbarOverflow { card }));
+    let mut renderer = headless_renderer();
+    let mut ui = UserInterface::build(
+        selected_file_toolbar(card, &runtime).unwrap(),
+        Size::new(900.0, 600.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let mut menu = Bounds(toolbar_overflow_content_id(card), None);
+    ui.operate(&renderer, &mut menu);
+    let bounds = menu.1.expect("the open menu");
+    assert!(
+        (bounds.height - super::view::FILE_MENU_MAX_HEIGHT).abs() < 1.0,
+        "{bounds:?}"
+    );
+    assert!(
+        bounds.y > 0.0 && bounds.y + bounds.height <= 600.0,
+        "{bounds:?}"
+    );
 }
 
 /// #3430: the preview's fences are drawn in the editor's syntax theme, which
@@ -18903,8 +19158,8 @@ fn the_editor_says_how_the_keyboard_leaves_it() {
     let card = CardId::new();
     let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "a.rs", "fn a() {}\n");
     let indents = TabFocus {
-        moves: false,
         toggle: Some("Ctrl+Shift+M"),
+        ..TabFocus::default()
     };
     let moves = TabFocus {
         moves: true,
@@ -19276,13 +19531,18 @@ fn editor_context_menu_exposes_lsp_navigation_when_attached_and_tracks_right_cli
     assert_eq!(runtime.line_text(1).as_deref(), Some("fn second() {}"));
     assert_eq!(runtime.line_text(9), None);
 
-    // Without an attached LSP document, only edit/clipboard commands appear.
+    let keys = TabFocus {
+        find: Some("Ctrl+F"),
+        replace: Some("Ctrl+H"),
+        ..TabFocus::default()
+    };
+    // Without an attached LSP document, only edit/clipboard/find commands appear.
     let DocumentState::Editable(doc) = &runtime.document else {
         panic!("expected editable document");
     };
-    let without_lsp = view::editor_context_menu(card, doc, false, false, None);
-    // Toggle comment follows the 6 commands, with 2 dividers.
-    assert_eq!(without_lsp.len(), 9);
+    let without_lsp = view::editor_context_menu(card, doc, false, false, None, keys);
+    // Find, Replace and Toggle comment follow the 6 commands, with 3 dividers.
+    assert_eq!(without_lsp.len(), 12);
 
     // With an attached LSP document, Go to definition, Find references,
     // Rename symbol, Quick fix and Format file follow, targeting the recorded context-menu position.
@@ -19302,8 +19562,9 @@ fn editor_context_menu_exposes_lsp_navigation_when_attached_and_tracks_right_cli
         false,
         runtime.lsp_document().is_some(),
         runtime.language.context_menu_at,
+        keys,
     );
-    assert_eq!(with_lsp.len(), 14);
+    assert_eq!(with_lsp.len(), 17);
 
     // Any normal editor action clears the stale right-click anchor.
     drop(runtime.update(RepositoryAction::EditorAction {

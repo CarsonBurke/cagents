@@ -98,6 +98,8 @@ impl RepositoryRuntime {
             editor_font_size: 14.0,
             find_open: false,
             find_query: String::new(),
+            last_find: None,
+            find_resume: None,
             find_options: crate::editor_search::FindOptions::default(),
             find_selection: None,
             find_selection_revision: None,
@@ -941,6 +943,8 @@ impl RepositoryRuntime {
         runtime
     }
 
+    /// A buffer with unsaved text and autosave off, so nothing but the reader
+    /// decides what becomes of it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn dirty_fixture(card: CardId) -> Self {
         let (mut runtime, _) = Self::post_persist_failure_fixture(card);
@@ -951,6 +955,7 @@ impl RepositoryRuntime {
         document.dirty = true;
         document.revision = 1;
         document.active_save = None;
+        runtime.auto_save = false;
         runtime
     }
 
@@ -2350,6 +2355,13 @@ impl RepositoryRuntime {
         Ok(Task::batch([shown, self.focus_editor(card)]))
     }
 
+    /// Whether showing a line of the buffer has to wait for a save or for a
+    /// comparison with the file on disk.
+    pub fn jump_waits(&self) -> bool {
+        self.current_disk_comparison().is_some()
+            || (!self.editable_surface_visible() && self.is_saving())
+    }
+
     /// Brings the buffer on screen for a jump the reader asked for, from
     /// Preview or Diff, before the caret moves there.
     ///
@@ -2366,9 +2378,7 @@ impl RepositoryRuntime {
             return Err(RevealRefusal::NotInBuffer);
         }
         // Refused before anything switches, so a refusal changes nothing.
-        if self.current_disk_comparison().is_some()
-            || (!self.editable_surface_visible() && self.is_saving())
-        {
+        if self.jump_waits() {
             return Err(RevealRefusal::Busy);
         }
         let mut tasks = Vec::new();
@@ -2761,8 +2771,20 @@ impl RepositoryRuntime {
         if !self.find_available() && !self.find_is_shown() {
             return Task::none();
         }
+        let from_text = self.last_editor_input == EditorInput::Source;
         self.last_editor_input = EditorInput::Find;
         if self.find_open {
+            // Text selected since is what to look for now, unless it is the
+            // match a step selected, which a regular expression names better.
+            if from_text
+                && self.editable_surface_visible()
+                && self.match_at_caret().is_none()
+                && let Some(selection) = self.term_selected()
+            {
+                self.find_query = selection;
+                self.find_index = 0;
+                self.select_find_from_caret();
+            }
             return iced::widget::operation::focus(find_focus_id(card));
         }
         if self.preview_surface_visible() {
@@ -2780,10 +2802,7 @@ impl RepositoryRuntime {
             self.set_search_mode(true);
             return iced::widget::operation::focus(find_focus_id(card));
         }
-        if let Some(selection) = self.selected_text()
-            && !selection.trim().is_empty()
-            && !selection.contains('\n')
-        {
+        if let Some(selection) = self.term_selected() {
             self.find_query = selection;
         }
         self.find_selection_candidate = self.current_selection_scope();
@@ -2791,6 +2810,47 @@ impl RepositoryRuntime {
         self.set_search_mode(true);
         self.select_find_from_caret();
         iced::widget::operation::focus(find_focus_id(card))
+    }
+
+    /// The selected text, when it is one to search for.
+    fn term_selected(&self) -> Option<String> {
+        self.selected_text()
+            .filter(|selection| !selection.trim().is_empty() && !selection.contains('\n'))
+    }
+
+    /// Whether Next and Previous have a closed search to go on with here.
+    pub fn can_resume_find(&self) -> bool {
+        !self.find_open && self.last_find.is_some() && self.find_available()
+    }
+
+    /// Goes on with the last search after it was closed, one match on from
+    /// the caret. The bar shows how far it got, and the keyboard stays where
+    /// it is.
+    fn resume_find(&mut self, forward: bool) {
+        if !self.can_resume_find() {
+            return;
+        }
+        self.find_query = self.last_find.clone().unwrap_or_default();
+        self.find_open = true;
+        self.set_search_mode(true);
+        if self.preview_surface_visible() {
+            // It has no caret to go on from.
+            self.preview_find_reveal = preview_find::Reveal::FromView;
+            return;
+        }
+        if self.diff_text_visible() {
+            self.diff_find.resume(forward);
+            return;
+        }
+        self.find_selection_candidate = self.current_selection_scope();
+        self.prepare_find_matches();
+        if self.find_cache.as_ref() == self.wanted_find().as_ref() {
+            self.find_total = self.find_matches.len();
+            self.step_find(forward);
+        } else {
+            self.find_select_on_finish = true;
+            self.find_resume = Some(forward);
+        }
     }
 
     /// Selects the first match at or after the caret's selection. A search
@@ -2845,7 +2905,11 @@ impl RepositoryRuntime {
     /// Drops the strip and its transient match/selection state.
     pub(super) fn clear_find(&mut self) {
         self.find_open = false;
-        self.find_query.clear();
+        let query = std::mem::take(&mut self.find_query);
+        if !query.is_empty() {
+            self.last_find = Some(query);
+        }
+        self.find_resume = None;
         self.find_index = 0;
         self.find_total = 0;
         self.find_input_focused = false;
@@ -2875,6 +2939,7 @@ impl RepositoryRuntime {
     /// Selects one occurrence and records the count that search reported,
     /// which is the only place the count is ever computed.
     pub(super) fn select_find_match(&mut self, occurrence: usize) {
+        self.find_resume = None;
         self.prepare_find_matches();
         if self.find_cache.as_ref() != self.wanted_find().as_ref() {
             // Keep the requested occurrence while a revision is re-searched;
@@ -3053,8 +3118,14 @@ impl RepositoryRuntime {
             self.find_index
         };
         self.find_origin = None;
+        let resume = self.find_resume.take();
         if std::mem::take(&mut self.find_select_on_finish) && self.editable_surface_visible() {
-            self.select_find_match(occurrence);
+            if let Some(forward) = resume {
+                self.find_total = self.find_matches.len();
+                self.step_find(forward);
+            } else {
+                self.select_find_match(occurrence);
+            }
         } else {
             self.find_total = self.find_matches.len();
             self.find_index = if self.find_total == 0 {
@@ -3457,6 +3528,10 @@ impl RepositoryRuntime {
     /// divides 2^64, so a wrapped index re-selects occurrence zero for a
     /// total of three or five and Previous appears to do nothing at all.
     pub(super) fn step_find(&mut self, forward: bool) {
+        if !self.find_open {
+            self.resume_find(forward);
+            return;
+        }
         if self.preview_surface_visible() {
             if self.preview_find.step(forward) {
                 self.preview_find_reveal =

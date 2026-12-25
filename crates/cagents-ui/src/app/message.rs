@@ -426,6 +426,8 @@ pub enum Message {
     OverwriteAndCloseRepository(CardId),
     DiscardAndCloseRepository(CardId),
     CancelRepositoryClose,
+    /// A close has waited a while for the save it follows.
+    CloseSaveSlow(u64),
     Viewport {
         generation: u64,
         event: WorkspaceViewportEvent,

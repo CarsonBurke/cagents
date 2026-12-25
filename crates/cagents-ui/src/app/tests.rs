@@ -1,4 +1,5 @@
 mod automation_work_authority;
+mod close_saves;
 pub(super) mod window_close;
 
 pub(super) const DAEMON_OUTAGE_ERROR: &str = "the daemon closed the connection before responding";
@@ -1260,6 +1261,7 @@ fn application_close_sequence_visits_every_unresolved_repository_card() {
         intent: DirtyCloseIntent::Application(window),
         focused: DirtyCloseControl::Save,
         restore_card: Some(origin),
+        stage: DirtyCloseStage::Asking,
     };
     assert_eq!(close.next_unresolved(|card| card == second), Some(second));
     assert_eq!(close.restore_card, Some(origin));
@@ -5564,6 +5566,7 @@ fn close_stays_fenced_after_post_persist_failure_until_retry_succeeds() {
             },
             focused: DirtyCloseControl::Save,
             restore_card: Some(card),
+            stage: DirtyCloseStage::Asking,
         });
 
         let _ = app.update(failure);
@@ -5653,7 +5656,6 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
         )),
         Message::FocusCard(CardId::new()),
         Message::FocusAdjacent(crate::workspace::FocusDirection::Right),
-        Message::ToggleContextInspector,
         Message::Repository(RepositoryAction::NewTerminal { card: focused }),
         // Opening in a new slot, from a sidebar row or the palette.
         Message::Sidebar(SidebarAction::OpenInNewSlot(sidebar::SelectionRow::Card(
@@ -5668,6 +5670,23 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
             .iter()
             .all(workspace_navigation_blocked_during_save)
     );
+
+    // The application's own pages and the inspectors leave the editor as it
+    // is.
+    for message in [
+        Message::Sidebar(SidebarAction::OpenSettings),
+        Message::Sidebar(SidebarAction::OpenAutomations),
+        Message::Sidebar(SidebarAction::OpenWork),
+        Message::ToggleContextInspector,
+        Message::ToggleAllInspectors,
+        Message::TogglePaneInspector(focused),
+        Message::ClosePaneInspector(focused),
+    ] {
+        assert!(
+            !workspace_navigation_blocked_during_save(&message),
+            "{message:?}"
+        );
+    }
 
     assert!(completion_navigates(&Message::OpenCreatedPullRequest(
         Url::parse("https://github.com/owner/repo/pull/45").unwrap(),
@@ -14571,6 +14590,65 @@ fn publish_test_completions(
     targets
 }
 
+/// F12, Ctrl+click and Shift+F12 are asked for by hand, so a file no server
+/// can answer for says why; completion, which also comes from typing, doesn't.
+#[test]
+fn a_definition_or_references_request_without_a_server_says_why() {
+    use context_sections::Section;
+    use repository_widget::EditorLspAction as Action;
+    const NONE_SET_UP: &str = "No language server is set up for this file.";
+    let mut app = context_inspector_test_app(true);
+    app.settings.language_servers = Vec::new();
+    app.lsp_ui.manager = LspManager::new(Vec::new());
+    let card = app.workspace.focused().unwrap();
+    let (runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "tail\n");
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    drop(app.drain_lsp_intents(card));
+    assert!(app.lsp_document(card).is_none());
+    let ask = |app: &mut Cagents, action| {
+        app.notices.clear();
+        app.context_sections.set_open(Section::Problems, false);
+        app.context_sections.set_open(Section::Locations, false);
+        drop(app.update(Message::Repository(RepositoryAction::Language {
+            card,
+            action,
+        })));
+        let told = app.notices.recent().next();
+        told.map(|entry| entry.notice.message.clone())
+    };
+    let asked = || {
+        [
+            Action::Definition(None),
+            Action::Definition(Some(LspPosition::new(0, 1))),
+            Action::References(None),
+            Action::References(Some(LspPosition::new(0, 1))),
+        ]
+    };
+
+    for action in asked() {
+        assert_eq!(ask(&mut app, action).as_deref(), Some(NONE_SET_UP));
+        assert!(!app.context_sections.is_open(Section::Locations));
+        assert!(!app.context_sections.is_open(Section::Problems));
+    }
+    assert_eq!(ask(&mut app, Action::Complete), None);
+
+    // A server that should be there is explained where it can be retried.
+    lsp_state(&mut app, card)
+        .context
+        .set_status(LspStatus::Missing {
+            server: "rust".into(),
+            program: "rust-analyzer".into(),
+        });
+    for action in asked() {
+        assert_eq!(ask(&mut app, action), None);
+        assert!(app.context_sections.is_open(Section::Problems));
+        assert!(!app.context_sections.is_open(Section::Locations));
+    }
+    assert_eq!(ask(&mut app, Action::Complete), None);
+    assert!(!app.context_sections.is_open(Section::Problems));
+}
+
 // A current-thread runtime is entered, never driven, by these tests.
 // Registration has a real manager version/request ID, while discovery and
 // server tasks cannot run; response injection exercises App admission only.
@@ -14660,6 +14738,58 @@ fn editor_find_respects_configured_f3_shortcuts() {
         );
         assert_eq!(position(&app), Some((second, 3)), "held, bound {chord}");
     }
+}
+
+/// F3 in the text goes on with a search Escape closed, but not one bound to
+/// another command, nor typed in a field.
+#[test]
+fn f3_goes_on_with_a_closed_search_from_the_text_only() {
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let (runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "tail tail tail\n");
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    let open = |app: &Cagents| repository_runtime(app, card).find_is_open();
+    drop(app.update(editor_find_key(false).message(false)));
+    assert!(!open(&app), "nothing was searched for yet");
+
+    drop(app.update(Message::Repository(RepositoryAction::OpenFind { card })));
+    drop(
+        app.update(Message::Repository(RepositoryAction::FindQueryChanged {
+            card,
+            query: "tail".into(),
+        })),
+    );
+    drop(app.update(Message::Repository(RepositoryAction::CloseFind { card })));
+
+    drop(app.update(editor_find_key(false).message(true)));
+    assert!(!open(&app), "a field took the key");
+    let bound = app.settings.keyboard_shortcuts.command_palette.clone();
+    app.settings.keyboard_shortcuts.command_palette = settings::parse_chords("F3");
+    drop(app.update(editor_find_key(false).message(false)));
+    assert!(!open(&app), "F3 opens the palette");
+    drop(app.update(Message::Palette(palette_ui::Action::Close)));
+    app.settings.keyboard_shortcuts.command_palette = bound;
+
+    drop(app.update(editor_find_key(false).message(false)));
+    let position = |app: &Cagents| repository_runtime(app, card).find_match_position();
+    assert_eq!(position(&app), Some((1, 3)));
+    drop(app.update(editor_find_key(true).message(false)));
+    assert_eq!(position(&app), Some((0, 3)));
+}
+
+/// The editor's menu names the chords in use: Find's as the reader bound it,
+/// and Ctrl+H for Replace unless they gave that to another command.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn the_editor_menu_is_given_the_find_and_replace_chords_in_use() {
+    let mut app = context_inspector_test_app(true);
+    assert_eq!(app.tab_focus().find, Some("Ctrl+F"));
+    assert_eq!(app.tab_focus().replace, Some("Ctrl+H"));
+    app.settings.keyboard_shortcuts.find_in_pane = settings::parse_chords("Alt+Shift+F");
+    app.settings.keyboard_shortcuts.command_palette = settings::parse_chords("Ctrl+H");
+    assert_eq!(app.tab_focus().find, Some("Alt+Shift+F"));
+    assert_eq!(app.tab_focus().replace, None);
 }
 
 #[test]
@@ -20196,6 +20326,7 @@ fn save_and_close_prepares_original_read_custody_without_prior_save() {
             intent: DirtyCloseIntent::Card(card),
             focused: DirtyCloseControl::Save,
             restore_card: None,
+            stage: DirtyCloseStage::Asking,
         });
         let task = app.update(if overwrite {
             Message::OverwriteAndCloseRepository(card)

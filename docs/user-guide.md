@@ -1914,8 +1914,9 @@ the moment an alert is sent can lose or repeat it.
 
 - Files save automatically after a pause. Conflicts, save errors, and
   durability warnings stop autosave and stay visible; autosave never silently
-  overwrites external changes. Turn off **Save files automatically** in Settings
-  to save manually.
+  overwrites external changes. Closing a pane or the window just after typing
+  saves first. If that fails, or you go on typing, it stays open and says why.
+  Turn off **Save files automatically** in Settings to save manually.
 - Unsaved edits are kept in a private file on this computer while you type. If
   the app or the computer goes down, opening the file again brings them back
   under **Recovered unsaved edits**. **Keep mine** keeps them, **Reload** takes the
@@ -1948,7 +1949,9 @@ the moment an alert is sent can lose or repeat it.
 - **Ctrl+F** opens Find and focuses its query. Click the buffer to keep editing,
   undoing and redoing with Find open; the match count updates without moving
   your caret. **Enter** / **Shift+Enter** in the query and **F3** / **Shift+F3**
-  in the buffer move between matches. **Escape** closes Find and focuses the buffer.
+  in the buffer move between matches. **Escape** closes Find and focuses the buffer;
+  **F3** / **Shift+F3** there go on with the same search. With Find open, select
+  other text on one line and press **Ctrl+F** again to search for that.
 - Find offers **Aa** (match case), **Word** (whole words), and `.*` (regular
   expressions). Invalid expressions show an inline error. **Selection** searches
   only the selection captured when enabled. Matching preferences persist for
@@ -1963,8 +1966,9 @@ the moment an alert is sent can lose or repeat it.
   **Enter** replaces and **Ctrl+Enter** or **Ctrl+Alt+Enter** replaces all.
   Replace all keeps your caret and view where they were and is one undo step;
   undoing it returns the caret to where it was. After you move the caret,
-  next and previous match start from it. In ceditor, **Ctrl+H** opens Find with
-  the replacement field.
+  next and previous match start from it. **Ctrl+H** in the text or in Find
+  opens Find with the replacement field, except on a Mac. The right-click menu
+  has **Find** and **Replace** too, on every system.
 
 ### Errors, completion and definitions
 
@@ -1976,6 +1980,8 @@ the moment an alert is sent can lose or repeat it.
   unless macOS uses it to switch input sources, where **Option+Escape** does; arrow keys choose a
   result and **Tab** or **Enter** applies it. Hover over a symbol for details,
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
+  Without a server to ask, they say that none is set up for the file, or open
+  **Problems** when one is missing or stopped.
   **Alt+Shift+F**, or **Format file** in the context menu, lays the file out the way
   its language server does.
 - **Shift+F6**, or **Rename symbol** in the context menu, renames the symbol at
@@ -2014,7 +2020,8 @@ the moment an alert is sent can lose or repeat it.
   gives a patch of just those lines, which `git apply` takes on the old
   version. **Copy line reference** gives `path:12-18`, and says `(old)` for
   lines the new version doesn't have. **Copy without removed lines** appears
-  when a selection has both. **Open in editor** goes to the line in the file.
+  when a selection has both. **Open in editor**, or **Enter**, goes to the line
+  in the file.
   An entry that can't be used says why beneath its name.
 - **Stage 3 added and 1 removed line** in that menu, or **Space**, stages only
   the selected lines; in the staged comparison it unstages them. **Revert**, or

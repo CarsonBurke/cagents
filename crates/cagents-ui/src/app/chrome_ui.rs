@@ -1237,6 +1237,9 @@ impl Cagents {
                 restore.chain(self.save_settings_task(false))
             }
             Action::CloseOthers(id) | Action::CloseToRight(id) => {
+                if self.refuse_while_close_saves() {
+                    return Task::none();
+                }
                 let to_right = matches!(action, Action::CloseToRight(_));
                 let order: Vec<_> = self.workspace.shown().collect();
                 let index = order

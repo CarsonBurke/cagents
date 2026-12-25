@@ -1360,7 +1360,8 @@ thread_local! {
     /// Whether the Space held down pressed a control, whose repeats then
     /// type nothing where the press took the keyboard.
     static SPACE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The keys held down whose presses a menu took: see [`follows_menu_key`].
+    /// The keys held down whose presses a menu took, or a diff to open its
+    /// line in the editor: see [`follows_menu_key`].
     static MENU_KEYS: RefCell<Vec<cosmic::iced::keyboard::key::Physical>> =
         const { RefCell::new(Vec::new()) };
 }
@@ -1408,9 +1409,9 @@ fn repeats_space_press(event: &Event) -> bool {
         )
 }
 
-/// Notes that an open menu took `event`, when it is a key's press. A repeat is
-/// no press of its own: a key held since before the menu opened is let go of
-/// where its press went.
+/// Notes that an open menu took `event`, when it is a key's press, or that a
+/// diff did, to open its line in the editor. A repeat is no press of its own:
+/// a key held since before the menu opened is let go of where its press went.
 pub(crate) fn note_menu_key(event: &Event) {
     use cosmic::iced::keyboard;
     if let Event::Keyboard(keyboard::Event::KeyPressed {
