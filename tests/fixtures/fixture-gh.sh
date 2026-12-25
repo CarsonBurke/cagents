@@ -755,10 +755,19 @@ review_not_found() {
     exit 1
 }
 
+# What gh prints for a REST path GitHub doesn't have.
+not_found() {
+    ! "$include" || headers '404 Not Found' core
+    printf '%s' '{"message":"Not Found","documentation_url":"https://docs.github.com/rest","status":"404"}'
+    printf '%s\n' 'gh: Not Found (HTTP 404)' >&2
+    exit 1
+}
+
 api() {
     include=false method= endpoint= query= number= cursor= fields=false owner= name= limit=50
     node= review_path= branches= numbers= merge_head= merge_method= merge_title= merge_body=
     search_open= search_all= search_text= open_cursor= open_limit=50 all_limit=100 if_none_match=
+    projection=.
     while [ "$#" -gt 0 ]; do
         case $1 in
             -i | --include) include=true ;;
@@ -770,7 +779,8 @@ api() {
                     [Ii][Ff]-[Nn]one-[Mm]atch:*) if_none_match=$(printf '%s' "${1#*:}" | sed 's/^ *//') ;;
                 esac
                 ;;
-            --hostname | --input | -q | --jq | -t | --template | --cache) need "$#" "$1"; shift ;;
+            -q | --jq) need "$#" "$1"; shift; projection=$1 ;;
+            --hostname | --input | -t | --template | --cache) need "$#" "$1"; shift ;;
             -f | --raw-field | -F | --field)
                 need "$#" "$1"
                 shift
@@ -1167,12 +1177,37 @@ api() {
             ! "$include" || headers '200 OK' core
             printf '[]\n'
             ;;
-        *)
-            ! "$include" || headers '404 Not Found' core
-            printf '%s' '{"message":"Not Found","documentation_url":"https://docs.github.com/rest","status":"404"}'
-            printf '%s\n' 'gh: Not Found (HTTP 404)' >&2
-            exit 1
+        GET:repos/*/*/pulls/* | GET:repos/*/*/issues/*)
+            # One pull request or issue, as a saved command reads what it runs
+            # on; see command_context.rs. The issues endpoint answers for pull requests too.
+            slug=${endpoint#repos/}
+            number=${slug##*/}
+            slug=${slug%/*}
+            kind=${slug##*/}
+            slug=${slug%/*}
+            case $number in '' | *[!0-9]*) not_found ;; esac
+            check_seed
+            item=$(seeded "$slug" | jq -c --argjson number "$number" --arg kind "$kind" '
+                map(select(.number == $number)) | .[0] // empty
+                | (.url | split("/") | .[3:5] | join("/")) as $base
+                | {number, title, body: (.body // null), html_url: .url,
+                    state: (if .state == "OPEN" then "open" else "closed" end)}
+                    + if $kind == "issues" then {pull_request: {html_url: .url}} else {
+                        head: {ref: .headRefName,
+                            repo: {full_name: "\(.headRepositoryOwner.login)/\(.headRepository.name)"}},
+                        base: {ref: .baseRefName, repo: {full_name: $base}}} end')
+            if [ -z "$item" ] && [ "$kind" = issues ]; then
+                found_issues=$(seeded_issues "$slug")
+                item=$(printf '%s\n' "$found_issues" | jq -c --argjson number "$number" '
+                    map(select(.number == $number)) | .[0] // empty
+                    | {number, title, body: (.body // null), html_url: .url,
+                        state: (.state | ascii_downcase)}')
+            fi
+            [ -n "$item" ] || not_found
+            ! "$include" || headers '200 OK' core
+            printf '%s\n' "$item" | jq -c "$projection"
             ;;
+        *) not_found ;;
     esac
 }
 
