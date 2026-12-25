@@ -220,6 +220,49 @@ mod tests {
         );
     }
 
+    /// `/permissions` is where a mode is chosen, so the names of the mode
+    /// Claude Code calls Don't ask lead to it: in a draft, and in the `+`
+    /// menu's search, which takes spaces and apostrophes too.
+    #[test]
+    fn a_permission_mode_s_names_find_the_permissions_command() {
+        let found = |modes: &[&str], query: &str| {
+            let snapshot = Snapshot {
+                capabilities: Capabilities {
+                    permission_modes: modes.iter().map(|mode| (*mode).into()).collect(),
+                    ..Capabilities::default()
+                },
+                ..Snapshot::default()
+            };
+            let token = Token {
+                line: 0,
+                start: 0,
+                end: 1 + query.len(),
+                sigil: COMMAND_SIGIL,
+                query: query.into(),
+                tail: String::new(),
+                leading: true,
+            };
+            candidates(&snapshot, &token)
+                .into_iter()
+                .map(|row| row.insertion.into_owned())
+                .collect::<Vec<_>>()
+        };
+        let label = crate::chat::permission_mode::label(crate::agent::Provider::Claude, "dontAsk");
+        for query in [
+            label,
+            "allowed",
+            "dontAsk",
+            "dontask",
+            "dont-ask",
+            "don't ask",
+            "don’t ask",
+        ] {
+            assert_eq!(found(&["manual", "dontAsk"], query), ["/permissions"]);
+            // A chat without the mode has nowhere to lead.
+            assert!(found(&["readOnly", "yolo"], query).is_empty(), "{query}");
+        }
+    }
+
     #[test]
     fn resume_is_reserved_and_unavailable_permissions_stay_with_provider() {
         let snapshot = Snapshot {

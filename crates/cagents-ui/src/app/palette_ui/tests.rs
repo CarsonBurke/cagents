@@ -1244,6 +1244,32 @@ fn what_is_typed_finds_what_it_means_first() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The mode Claude Code calls Don't ask is found by that name and by the one
+/// cagents shows, however either is typed.
+#[test]
+fn a_permission_mode_s_names_find_where_it_is_chosen() {
+    let (mut app, _directory) = ranked_app();
+    drop(app.update_palette(Action::Close));
+    super::super::chat_ui::tests::draft_chat(&mut app);
+    drop(app.update_palette(Action::Open));
+    for query in [
+        "Allowed actions only",
+        "allowed actions",
+        "Don't ask",
+        "don’t ask",
+        "dont ask",
+        "dontAsk",
+    ] {
+        drop(app.update_palette(Action::Query(query.into())));
+        let found = app
+            .palette
+            .results()
+            .next()
+            .map(|entry| entry.label.clone());
+        assert_eq!(found.as_deref(), Some("Choose chat permissions"), "{query}");
+    }
+}
+
 /// A command that would do nothing isn't offered, and comes back with what
 /// it needs.
 #[test]

@@ -3368,6 +3368,10 @@ mod keyboard_table_tests {
         for (query, label) in [
             ("new thread", "New chat"),
             ("permission mode", "Choose chat permissions"),
+            ("allowed actions only", "Choose chat permissions"),
+            ("Don't ask", "Choose chat permissions"),
+            ("don’t ask", "Choose chat permissions"),
+            ("dontAsk", "Choose chat permissions"),
         ] {
             let controls = announced(
                 SettingsCategory::Keyboard,

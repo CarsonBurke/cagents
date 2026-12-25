@@ -319,6 +319,21 @@ mod tests {
         );
     }
 
+    /// Claude Code calls one of its modes by another name than cagents does,
+    /// so its line says which. No other provider's mode is Claude Code's.
+    #[test]
+    fn only_claude_s_line_names_claude_code_s_own_word_for_a_mode() {
+        for provider in Provider::ALL {
+            let line = description(provider, "dontAsk");
+            assert_eq!(
+                line.contains("Claude Code calls it Don't ask"),
+                provider == Provider::Claude,
+                "{provider:?}: {line}"
+            );
+        }
+        assert_eq!(label(Provider::Claude, "dontAsk"), "Allowed actions only");
+    }
+
     /// Every approval and sandbox pair a Codex thread or launch runs in has
     /// a name of its own, and one the named modes share reads the same.
     #[test]
