@@ -2509,7 +2509,8 @@ impl SidebarState {
     /// Whether the panel shows `source` as History, chosen or in place of a
     /// Branch view it isn't offered.
     pub fn shows_history(&self, source: &SourceControlModel) -> bool {
-        PanelView::Git(self.changes_tab_for(&source.key)).shown(source) == PanelView::Git(ChangesTab::History)
+        PanelView::Git(self.changes_tab_for(&source.key)).shown(source)
+            == PanelView::Git(ChangesTab::History)
     }
 
     /// Picks the Git view for a worktree the panel has just bound, once its

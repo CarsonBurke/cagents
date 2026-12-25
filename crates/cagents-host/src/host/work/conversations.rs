@@ -1171,8 +1171,7 @@ impl Place {
     ) -> Self {
         let held = directory.ancestors().find(|held| held.is_dir());
         let exists = held == Some(directory);
-        let held =
-            held.map(|held| std::fs::canonicalize(held).unwrap_or_else(|_| held.to_owned()));
+        let held = held.map(|held| std::fs::canonicalize(held).unwrap_or_else(|_| held.to_owned()));
         let git = held
             .as_deref()
             .and_then(|held| held.ancestors().find_map(git_directories));
