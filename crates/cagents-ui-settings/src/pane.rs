@@ -102,7 +102,7 @@ pub struct UpdateSummary {
     /// its release notes and the command to copy.
     pub installer: Option<(String, String)>,
     /// Why this window would refuse to apply `available` right now.
-    pub apply_blocker: Option<&'static str>,
+    pub apply_blocker: Option<Cow<'static, str>>,
     pub detail: String,
 }
 
@@ -802,7 +802,7 @@ fn settings_category_controls<'a>(
             }
             fields.push(setting_field(
                 "Updates",
-                match updates.apply_blocker {
+                match &updates.apply_blocker {
                     Some(reason) => format!("{} {reason}", updates.detail),
                     None => updates.detail.clone(),
                 },

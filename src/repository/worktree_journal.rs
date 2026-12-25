@@ -330,6 +330,26 @@ pub(super) fn lock_worktree_lease(
     }
 }
 
+/// The lease of a creation to settle, and whether nothing else holds it.
+///
+/// What a hook leaves running in the background keeps a share of it for as
+/// long as it runs. Once Git is known to have finished the checkout, that is
+/// no reason to wait, and a share beside it will do. An owner that hasn't
+/// started Git yet holds the lease alone, and refuses either.
+fn settlement_lease(
+    journal: &WorktreeJournal,
+    grace: Duration,
+) -> io::Result<(crate::instance::OwnedLock, bool)> {
+    match worktree_lease_with_grace(&journal.lease_path, false, grace) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock && journal.checkout_completed => {
+            let lease = open_worktree_lease(&journal.lease_path, false)?;
+            let shared = crate::instance::owned_file_lock(lease, libc::LOCK_SH | libc::LOCK_NB)?;
+            Ok((shared, false))
+        }
+        lease => lease.map(|lease| (lease, true)),
+    }
+}
+
 /// Prepare a child handoff while retaining the parent's scoped ownership.
 /// Settlement always requests EX, so SH still fences it. The process opens its
 /// independent SH description only after fork: unrelated parent forks can copy
@@ -352,11 +372,13 @@ pub(super) fn inherited_worktree_lease(lease: &fs::File) -> Result<i32, Reposito
 const CHECKOUT_CLEANUP: Duration = Duration::from_secs(10);
 
 /// A checkout takes as long as its files, filters and hooks do: whoever asked
-/// for the worktree can cancel it.
+/// for the worktree can cancel it. It is over when Git is, not when what a
+/// hook left running in the background is.
 fn checking_out(command: CommandSpec) -> CommandSpec {
     command
         .without_timeout()
         .termination_grace(CHECKOUT_CLEANUP)
+        .keep_output_ends()
 }
 
 /// Whether Git holds the lock on `branch`, or left it behind. It is evidence,
@@ -1089,7 +1111,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             );
         }
         // Closing our reference allows a fresh independent flock to prove that
-        // no inherited child/escaped hook reference is still live.
+        // no inherited child/escaped hook reference is still live, or that it
+        // outlived a checkout Git had finished.
         drop(lease);
         self.settle_worktree_journal(&mut journal, CLEANUP_GRACE);
         if journal.state == WorktreeOperationState::Created {
@@ -1170,9 +1193,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         lease_grace: Duration,
     ) {
         journal.outcome = None;
-        let evidence = worktree_lease_with_grace(&journal.lease_path, false, lease_grace);
-        let _lease = match evidence {
-            Ok(lease) => {
+        let (_lease, alone) = match settlement_lease(journal, lease_grace) {
+            Ok((lease, alone)) => {
                 if journal.lease_identity.is_some()
                     && lease_file_identity(&lease).ok() != journal.lease_identity
                 {
@@ -1181,10 +1203,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                         "Process lease identity changed; a prior child may still be live".into();
                     return;
                 }
-                Some(lease)
+                (Some(lease), alone)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound && !journal.effects_started => {
-                None
+                (None, true)
             }
             Err(error) => {
                 journal.state = WorktreeOperationState::OutcomeUnknown;
@@ -1195,6 +1217,15 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             }
         };
         self.reconcile_quiescent_worktree_journal(journal);
+        // Beside something that still runs, only the finished worktree itself
+        // is evidence. Its absence may not last.
+        if !alone && journal.state != WorktreeOperationState::Created {
+            journal.state = WorktreeOperationState::OutcomeUnknown;
+            journal.outcome = None;
+            journal.detail =
+                "A live/orphaned child prevents settlement, and the worktree isn't as it was made"
+                    .into();
+        }
     }
 
     /// Reconciles while the caller excludes the operation's Git effects.
@@ -1292,6 +1323,15 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     return;
                 }
             }
+            // Hooks run after the files are there, and stop with Git.
+            if !journal.checkout_completed
+                && let Some(warning) = journal.warnings.last_mut()
+                && warning.kind == ProcessFailureKind::Cancelled
+            {
+                warning.message =
+                    "It was cancelled when its files were complete, so a hook that sets it up may not have finished"
+                        .into();
+            }
             journal.admin_dir = admin_dir;
             journal.state = WorktreeOperationState::Created;
             journal.outcome = Some(WorktreeCreationOutcome::Created {
@@ -1322,7 +1362,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             }
             if residual.branch_exists && journal.existing_branch_oid.is_none() {
                 journal.detail = format!(
-                    "The branch {} was left without a worktree. Create the worktree again, with no base, to use that branch.{}",
+                    "The branch {} was left without a worktree. Create the worktree again to use that branch.{}",
                     journal.request.branch.as_str(),
                     failure_reason(journal)
                 );
@@ -1424,7 +1464,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// reconciliation deliberately never calls this mutating helper.
     pub(super) fn unlock_created_worktree(&self, journal: &mut WorktreeJournal) {
         let cleanup = (|| -> Result<(), RepositoryError> {
-            let lease = worktree_lease_with_grace(&journal.lease_path, false, CLEANUP_GRACE)
+            let (lease, _) = settlement_lease(journal, CLEANUP_GRACE)
                 .map_err(|error| ValidationError::Io(error.to_string()))?;
             if lease_file_identity(&lease).ok() != journal.lease_identity {
                 return Err(ValidationError::Io(

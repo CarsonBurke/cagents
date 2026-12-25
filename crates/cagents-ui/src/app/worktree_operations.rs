@@ -191,14 +191,16 @@ fn stage_order(stage: WorktreeProgressStage) -> u8 {
     }
 }
 impl Cagents {
-    /// Whether this process is creating a worktree. One on a device goes on
-    /// without it.
-    pub(super) fn has_active_worktree_operations(&self) -> bool {
-        !crate::device::is_remote()
-            && self
-                .worktree_operations
-                .values()
-                .any(|operation| !operation.finished)
+    /// The name of a worktree this process is creating. One on a device goes
+    /// on without it.
+    pub(super) fn running_worktree_creation(&self) -> Option<&str> {
+        if crate::device::is_remote() {
+            return None;
+        }
+        self.worktree_operations
+            .values()
+            .find(|operation| !operation.finished)
+            .map(|operation| operation.label.as_str())
     }
 
     pub(super) fn start_worktree_operation(
@@ -769,6 +771,12 @@ mod tests {
                     taken_on: false,
                     elsewhere: false,
                 },
+            );
+            assert_eq!(
+                app.window_update_blocker().as_deref(),
+                Some(
+                    "The worktree review is still being made. Wait for it, or cancel it in the sidebar, before updating."
+                )
             );
             let _ = app.cancel_worktree_operation(id);
             let _ = app.cancel_worktree_operation(id);

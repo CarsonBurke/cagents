@@ -1748,6 +1748,42 @@ fn a_failed_checkout_says_what_it_left_and_can_be_repeated() {
     assert_eq!(fixture.git(&["rev-parse", "feature"]), kept);
 }
 
+/// The dialog comes back with everything that was typed, the base included.
+#[test]
+fn a_failed_creation_from_a_typed_base_can_be_repeated_as_it_was() {
+    let mut fixture = Fixture::new();
+    fixture.git(&["branch", "start"]);
+    fixture.git(&["commit", "--allow-empty", "-m", "later"]);
+    let start = fixture.git(&["rev-parse", "start"]);
+    let typed = |fixture: &Fixture, base: &str| {
+        let mut input = fixture.input("topic");
+        input.base = base.into();
+        input
+    };
+    fixture.resolve(typed(&fixture, "start"));
+    // As Git leaves it when the checkout fails or is cancelled.
+    fixture.git(&["branch", "topic", "start"]);
+
+    let refused = fixture
+        .service
+        .resolve_worktree_request(&typed(&fixture, "main"), &CancellationToken::new())
+        .unwrap_err();
+    assert!(
+        matches!(&refused, RepositoryError::Validation(ValidationError::InvalidBase(detail))
+            if detail.starts_with("The branch topic already exists. Clear the base")),
+        "{refused:?}"
+    );
+
+    fixture.resolve(typed(&fixture, "start"));
+    assert_eq!(
+        fixture.request.base,
+        BaseRevision::LocalBranch(ValidatedBranchName::parse("topic").unwrap())
+    );
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    assert_eq!(fixture.git(&["rev-parse", "topic"]), start);
+}
+
 /// What a creation left is only its own while nobody has used it.
 #[test]
 fn a_kept_branch_with_new_work_or_a_worktree_elsewhere_stays_unknown() {
@@ -2252,6 +2288,13 @@ fn cancellation_during_real_git_hook_preserves_reconciled_created_worktree() {
     waiter.join().unwrap();
     assert!(cancellation.is_cancelled());
     assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    assert!(
+        matches!(&report.outcome, Some(WorktreeCreationOutcome::Created { warnings, .. })
+            if warnings.len() == 1
+                && warnings[0].message
+                    == "It was cancelled when its files were complete, so a hook that sets it up may not have finished"),
+        "{report:?}"
+    );
     assert_eq!(
         fixture
             .service
@@ -2260,6 +2303,47 @@ fn cancellation_during_real_git_hook_preserves_reconciled_created_worktree() {
             .state,
         WorktreeOperationState::Created
     );
+}
+
+/// A hook may start a watcher or a server and leave it running.
+#[test]
+fn what_a_hook_leaves_running_neither_holds_the_creation_nor_is_stopped() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let go = fixture.directory.path().join("go");
+    let survived = fixture.directory.path().join("survived");
+    fs::create_dir_all(fixture.request.repository.join(".git/hooks")).unwrap();
+    let hook = fixture.request.repository.join(".git/hooks/post-checkout");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\n(tries=0\nwhile [ ! -e '{}' ] && [ $tries -lt 1200 ]; do\n\
+             sleep 0.05\ntries=$((tries + 1))\ndone\n\
+             echo built\necho built >&2\n: > '{}') &\n",
+            go.display(),
+            survived.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let report = fixture.run(&CancellationToken::new());
+    assert!(!survived.exists(), "the creation waited for it");
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    assert!(
+        matches!(&report.outcome, Some(WorktreeCreationOutcome::Created { warnings, .. })
+            if warnings.is_empty()),
+        "{report:?}"
+    );
+    let listed = fixture.git(&["worktree", "list", "--porcelain"]);
+    assert!(!listed.contains("locked"), "{listed}");
+
+    fs::write(&go, b"").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !survived.exists() {
+        assert!(Instant::now() < deadline, "the creation stopped it");
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 struct FailCreationFollowup {
