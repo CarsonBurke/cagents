@@ -44,8 +44,8 @@ impl PrivateHostFixture {
         self.install_acp("agy", "agy")
     }
 
-    /// Muse with its sign-in, behind a wrapper of the person's own whose
-    /// options must not reach `muse-upstream acp`.
+    /// Muse, signed in with its own command, behind a wrapper of the person's
+    /// own whose options must not reach `muse-upstream acp`.
     #[cfg(target_os = "linux")]
     fn install_muse(&self) -> std::path::PathBuf {
         let root = self.root.path();
@@ -55,8 +55,15 @@ impl PrivateHostFixture {
             "#!/bin/sh\nexec muse-upstream --approval-mode never --disable-sandbox \"$@\"\n",
         );
         fs::create_dir_all(root.join("config/muse")).unwrap();
-        fs::write(root.join("config/muse/auth.json"), "{\"fixture\": true}\n").unwrap();
-        self.install_acp("muse", "muse-upstream")
+        let state = self.install_acp("muse", "muse-upstream");
+        let login = DAEMON_ENVIRONMENT
+            .command(root, root.join("bin/muse-upstream"))
+            .arg("login")
+            .env("FAKE_ACP_LOGIN_SECONDS", "0")
+            .output()
+            .unwrap();
+        assert!(login.status.success(), "{login:?}");
+        state
     }
 
     /// Installs the offline ACP agent as `program`, and returns where it keeps
