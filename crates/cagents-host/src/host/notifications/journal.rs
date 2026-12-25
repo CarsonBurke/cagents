@@ -2,6 +2,7 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -108,8 +109,8 @@ impl From<String> for OpenError {
 }
 
 impl Journal {
-    /// As [`Self::open`] for the broker, which alone writes to it. A reader
-    /// that has the damaged file open goes on reading that one.
+    /// As [`Self::open`] for the broker, which alone writes to it. Who keeps it
+    /// open to read does so with a [`Reader`], which finds the repaired file.
     fn open_or_repair(path: &Path) -> Result<Self, OpenError> {
         crate::host::damaged::open_or_repair(path, |db, _| rollback::count_on(db), Self::open)
     }
@@ -394,6 +395,22 @@ impl Journal {
         )?;
         stmt.query_map(params![after, through, MAX_SESSIONS], |row| row.get(0))?
             .collect()
+    }
+
+    /// The latest unread notice after `after` that is no longer [`NEWS`], or
+    /// `after`. Only what came later is worth telling of after a restart.
+    pub(super) fn old_through(&mut self, after: i64) -> rusqlite::Result<i64> {
+        let mut stmt = self.0.prepare(
+            "SELECT ordinal, id FROM attention_notices \
+             WHERE acknowledged = 0 AND ordinal > ?1 ORDER BY ordinal DESC",
+        )?;
+        let mut rows = stmt.query([after])?;
+        while let Some(row) = rows.next()? {
+            if !row.get::<_, String>(1)?.parse::<Uuid>().is_ok_and(is_news) {
+                return row.get(0);
+            }
+        }
+        Ok(after)
     }
 
     /// Like [`Self::unread_events_since`], with each notice's ordinal.
@@ -1284,6 +1301,27 @@ impl Journal {
         }
         prune_owners(&tx).map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())
+    }
+}
+
+/// The journal, kept open only to read it. A repair puts another file in its
+/// place, which is read from then on.
+#[derive(Default)]
+pub(super) struct Reader(Option<((u64, u64), Journal)>);
+
+impl Reader {
+    /// The journal at `path` as it is now.
+    pub(super) fn at(&mut self, path: &Path) -> Result<&mut Journal, String> {
+        // Looked at before the file is opened, so that one put there in
+        // between is opened again the next time.
+        let file = std::fs::metadata(path).map_err(|error| error.to_string())?;
+        let file = (file.dev(), file.ino());
+        // Closed before the next is opened: SQLite names its logs by the path.
+        let open = match self.0.take().filter(|(open, _)| *open == file) {
+            Some(open) => open,
+            None => (file, Journal::open_reader(path)?),
+        };
+        Ok(&mut self.0.insert(open).1)
     }
 }
 
