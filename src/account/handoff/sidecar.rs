@@ -5,7 +5,10 @@
 use super::{
     STAGED_PREFIX, Temporary, create_stage, open_directory, open_transcript, prepare_copy, sweep,
 };
-use crate::fs_safety::{self, FileRevision, ResolveError};
+use crate::{
+    account::remote::{LeftOutFile, LeftOutReason},
+    fs_safety::{self, FileRevision, ResolveError},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -24,6 +27,7 @@ pub(super) struct Sidecar {
     source: PathBuf,
     destination: PathBuf,
     files: BTreeMap<PathBuf, Compared>,
+    left_out: BTreeSet<LeftOutFile>,
 }
 
 /// A file, and the one in its place on the alternate account, as they were
@@ -64,6 +68,7 @@ impl Sidecar {
             source: transcript.with_extension(""),
             destination: destination.with_extension(""),
             files: BTreeMap::new(),
+            left_out: BTreeSet::new(),
         };
         sidecar.update()?;
         Ok(sidecar)
@@ -71,8 +76,9 @@ impl Sidecar {
 
     /// Publishes the files as the closed conversation left them. They replace
     /// older ones that an earlier stay left on that account; a transcript with
-    /// something the new one lacks is kept beside it.
-    pub(super) fn publish(mut self) -> io::Result<()> {
+    /// something the new one lacks is kept beside it. Returns any files that
+    /// were left out because they couldn't be read or were symbolic links.
+    pub(super) fn publish(mut self) -> io::Result<Vec<LeftOutFile>> {
         self.update()?;
         let mut directories = BTreeSet::new();
         for (file, copied) in self.copies() {
@@ -106,7 +112,7 @@ impl Sidecar {
                 break;
             }
         }
-        Ok(())
+        Ok(self.left_out.into_iter().collect())
     }
 
     fn copies(&self) -> impl Iterator<Item = (&PathBuf, &Copied)> {
@@ -120,22 +126,41 @@ impl Sidecar {
     /// file this user may not read stays behind: the conversation goes on
     /// without it.
     fn update(&mut self) -> io::Result<()> {
+        self.left_out.clear();
         let source = match open_directory(&self.source) {
             Ok(source) => source,
             Err(error) => {
                 // A link leads out of the account, so what it names isn't moved.
-                let linked = fs::symlink_metadata(&self.source).is_ok_and(|entry| !entry.is_dir());
-                let error = if linked {
+                let meta = fs::symlink_metadata(&self.source).ok();
+                let non_dir = meta.as_ref().is_some_and(|entry| !entry.is_dir());
+                let reason = if let Some(entry) = meta.filter(|entry| !entry.is_dir()) {
+                    Some(if entry.file_type().is_symlink() {
+                        LeftOutReason::Link
+                    } else {
+                        LeftOutReason::Unreadable
+                    })
+                } else if error.kind() == io::ErrorKind::PermissionDenied {
+                    Some(LeftOutReason::Unreadable)
+                } else {
+                    None
+                };
+                let error = if non_dir {
                     io::Error::new(io::ErrorKind::PermissionDenied, error)
                 } else {
                     error
                 };
                 stay_behind(&self.source, error)?;
+                if let Some(reason) = reason {
+                    self.left_out.insert(LeftOutFile {
+                        name: sidecar_root_name(&self.source),
+                        reason,
+                    });
+                }
                 self.files.clear();
                 return Ok(());
             }
         };
-        let files = files(source.path())?;
+        let files = files(source.path(), &mut self.left_out)?;
         self.files.retain(|file, _| files.contains(file));
         let mut copied = Vec::new();
         for file in files {
@@ -145,14 +170,25 @@ impl Sidecar {
                 Err(error) => {
                     // Claude can clean up an old file at any time.
                     if !error.is_not_found() {
-                        let refused = matches!(error, ResolveError::Escaped { .. })
-                            || error.is_write_refused();
-                        let kind = if refused {
+                        let reason = if matches!(error, ResolveError::Escaped { .. }) {
+                            Some(LeftOutReason::Link)
+                        } else if error.is_write_refused() {
+                            Some(LeftOutReason::Unreadable)
+                        } else {
+                            None
+                        };
+                        let kind = if reason.is_some() {
                             io::ErrorKind::PermissionDenied
                         } else {
                             io::ErrorKind::Other
                         };
                         stay_behind(&self.source.join(&file), io::Error::new(kind, error))?;
+                        if let Some(reason) = reason {
+                            self.left_out.insert(LeftOutFile {
+                                name: file.display().to_string(),
+                                reason,
+                            });
+                        }
                     }
                     self.files.remove(&file);
                     continue;
@@ -423,29 +459,61 @@ fn compare(kept: &mut fs::File, original: &mut fs::File) -> io::Result<Contents>
     }
 }
 
-/// The regular files beneath `directory`, relative to it.
-fn files(directory: &Path) -> io::Result<BTreeSet<PathBuf>> {
+fn sidecar_root_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "sidecar".into())
+}
+
+/// The regular files beneath `directory`, relative to it. Unreadable
+/// subdirectories and symbolic links are recorded in `left_out`.
+fn files(directory: &Path, left_out: &mut BTreeSet<LeftOutFile>) -> io::Result<BTreeSet<PathBuf>> {
     let mut files = BTreeSet::new();
     let mut pending = vec![PathBuf::new()];
     while let Some(relative) = pending.pop() {
         let entries = match fs::read_dir(directory.join(&relative)) {
             Ok(entries) => entries,
             Err(error) => {
+                let unreadable = error.kind() == io::ErrorKind::PermissionDenied;
                 stay_behind(&directory.join(&relative), error)?;
+                if unreadable {
+                    let name = if relative.as_os_str().is_empty() {
+                        sidecar_root_name(directory)
+                    } else {
+                        relative.display().to_string()
+                    };
+                    left_out.insert(LeftOutFile {
+                        name,
+                        reason: LeftOutReason::Unreadable,
+                    });
+                }
                 continue;
             }
         };
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
+            if name
+                .as_encoded_bytes()
+                .starts_with(STAGED_PREFIX.as_bytes())
+            {
+                continue;
+            }
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 pending.push(relative.join(name));
-            } else if kind.is_file()
-                && !name
-                    .as_encoded_bytes()
-                    .starts_with(STAGED_PREFIX.as_bytes())
-            {
+            } else if kind.is_symlink() {
+                let skipped = relative.join(name);
+                tracing::warn!(
+                    path = %directory.join(&skipped).display(),
+                    "A conversation moved without a symbolic link beside it"
+                );
+                left_out.insert(LeftOutFile {
+                    name: skipped.display().to_string(),
+                    reason: LeftOutReason::Link,
+                });
+            } else if kind.is_file() {
                 files.insert(relative.join(name));
             }
         }
@@ -563,7 +631,14 @@ mod tests {
         fs::write(&working, "asked\nstopped by the limit\n").unwrap();
         from("subagents/agent-c3.jsonl", "asked late\n");
         fs::remove_file(cleaned).unwrap();
-        staged.publish().unwrap();
+        let left_out = staged.publish().unwrap();
+        assert_eq!(
+            left_out,
+            vec![LeftOutFile {
+                name: "subagents/agent-link.jsonl".into(),
+                reason: LeftOutReason::Link,
+            }]
+        );
 
         assert_eq!(
             accounts.moved(),
@@ -722,7 +797,7 @@ mod tests {
         accounts.write(&accounts.transcript, file, "one\n");
         let staged = accounts.stage();
         accounts.write(&accounts.destination, file, "one\ntwo\n");
-        staged.publish().unwrap();
+        assert!(staged.publish().unwrap().is_empty());
         assert_eq!(accounts.moved(), contents(&[(file, "one\ntwo\n")]));
     }
 
@@ -752,8 +827,15 @@ mod tests {
         let real = kept.with_file_name("real");
         fs::rename(&kept, &real).unwrap();
         symlink(&real, &kept).unwrap();
-        accounts.stage().publish().unwrap();
+        let left_out = accounts.stage().publish().unwrap();
         assert_eq!(accounts.moved(), contents(&[]));
+        assert_eq!(
+            left_out,
+            vec![LeftOutFile {
+                name: "11111111-1111-4111-8111-111111111111".into(),
+                reason: LeftOutReason::Link,
+            }]
+        );
         assert!(elsewhere.exists());
     }
 
@@ -779,7 +861,7 @@ mod tests {
             };
             fs::set_permissions(refused, fs::Permissions::from_mode(0o0)).unwrap();
         }
-        accounts.stage().publish().unwrap();
+        let left_out = accounts.stage().publish().unwrap();
         fs::set_permissions(
             accounts.transcript.with_extension("").join("private"),
             fs::Permissions::from_mode(0o700),
@@ -788,6 +870,19 @@ mod tests {
         assert_eq!(
             accounts.moved(),
             contents(&[("subagents/agent-a1.jsonl", "asked\n")])
+        );
+        assert_eq!(
+            left_out,
+            vec![
+                LeftOutFile {
+                    name: "private".into(),
+                    reason: LeftOutReason::Unreadable,
+                },
+                LeftOutFile {
+                    name: "tool-results/output.txt".into(),
+                    reason: LeftOutReason::Unreadable,
+                },
+            ]
         );
     }
 
@@ -931,7 +1026,7 @@ mod tests {
     fn a_refused_switch_and_a_conversation_without_subagents_leave_nothing() {
         let accounts = Accounts::new();
         let staged = accounts.stage();
-        staged.publish().unwrap();
+        assert!(staged.publish().unwrap().is_empty());
         assert!(!accounts.destination.with_extension("").exists());
 
         accounts.write(&accounts.transcript, "subagents/agent-a1.jsonl", "asked\n");

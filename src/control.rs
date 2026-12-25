@@ -488,19 +488,39 @@ impl RequestDeadline {
 
 /// Why a request a person is waiting on did not complete, separating the
 /// daemon's refusals before it did anything, after which the same request may
-/// be sent again, from every other failure.
+/// be sent again, and reply timeouts after the request reached the daemon from
+/// every other failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RequestError {
     #[error(transparent)]
     Refused(Refusal),
+    /// The request reached the background service, which had not answered when
+    /// the wait ended; the work may still be running and finish on its own.
+    #[error("{0}")]
+    TimedOut(String),
     #[error("{0}")]
     Failed(String),
+}
+
+impl RequestError {
+    /// Classifies an error that happened before the request was sent (such as
+    /// connecting or authenticating), so a timeout there is never reported as
+    /// work still running on the daemon.
+    pub fn before_send(error: ControlError) -> Self {
+        match error.refusal() {
+            Some(refusal) => Self::Refused(refusal),
+            None => Self::Failed(error.reason()),
+        }
+    }
 }
 
 impl From<ControlError> for RequestError {
     fn from(error: ControlError) -> Self {
         match error.refusal() {
             Some(refusal) => Self::Refused(refusal),
+            None if matches!(error, ControlError::ReplyTimeout { .. }) => {
+                Self::TimedOut(error.reason())
+            }
             None => Self::Failed(error.reason()),
         }
     }

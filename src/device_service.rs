@@ -3558,14 +3558,16 @@ pub fn request_since(
 #[cfg(feature = "ui")]
 pub fn request_unless_busy(operation: Operation) -> Result<Reply, crate::control::RequestError> {
     let authority = crate::agent_execution::Authority::from_environment();
-    request_described(
-        operation,
+    let mut client = connect_described(
         authority,
         crate::control::daemon_autostart_disabled(),
         || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
         ready_client,
-        crate::control::RequestError::from,
-    )
+        crate::control::RequestError::before_send,
+    )?;
+    client
+        .device_operation(operation)
+        .map_err(crate::control::RequestError::from)
 }
 
 /// A User connection to the daemon, started if need be, on the connection

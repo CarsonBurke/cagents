@@ -12924,9 +12924,14 @@ fn an_account_is_not_removed_while_an_agent_waits_to_start_on_it() {
             assert!(refused.message.contains(said), "{refused:?}");
         }
         assert!(waits_for_slot(&host, waiting.run.id), "it still waits");
-        let second = ask(&format!("{key}-second"), Some(account)).unwrap();
+        let second_name = format!("{key}-second");
+        let second = ask(&second_name, Some(account)).unwrap();
         let refused = archive(account).err().unwrap().message;
         assert!(refused.starts_with("2 agents are waiting"), "{refused}");
+        let close_second = format!("`cagents agent close {}`", second.agent.id);
+        for said in [key, second_name.as_str(), &close, &close_second] {
+            assert!(refused.contains(said), "{refused}");
+        }
         process(
             &host,
             Authority::default(),
