@@ -3221,7 +3221,7 @@ impl Runtime {
         if let Some((url, instructions)) = &snapshot.open_url {
             content.push(
                 widget::column::with_children(vec![
-                    body(crate::chat::subject::spelled_out(instructions)),
+                    copied_body(crate::chat::subject::spelled_out(instructions)),
                     widget::button::custom(design::body("Open authorization page"))
                         .class(crate::ui_controls::control_style(false, None))
                         .on_press(action(Action::OpenUrl(url.clone())))
