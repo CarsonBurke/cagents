@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod arrive;
 mod discard;
 mod heard;
+mod kept;
 mod unsent;
 mod view;
 
@@ -108,6 +109,12 @@ pub(super) struct State {
     results: crate::interaction::ListScroll,
     /// The row the reader chose. With no choice, highlight the best match.
     selected: Option<usize>,
+    /// What the reader chose in the window's last process, until it is
+    /// listed.
+    returning: Option<kept::Chosen>,
+    /// Whether the listing began before this window had read which accounts
+    /// there are.
+    accounts_unread: bool,
     /// The conversation listed first, and since when.
     top: Option<(CardId, std::time::Instant)>,
     /// Where the chat last picked opens, until it has.
@@ -171,12 +178,16 @@ impl State {
             .and_then(|&index| self.rows.get(index))
     }
 
-    fn selected_index(&self) -> usize {
-        self.selected.unwrap_or_default()
+    fn selected_index(&self) -> Option<usize> {
+        if self.awaits_returning() {
+            return None;
+        }
+        let index = self.selected.unwrap_or(0);
+        (index < self.visible.len()).then_some(index)
     }
 
     fn selected_row(&self) -> Option<&Row> {
-        self.row_at(self.selected_index())
+        self.row_at(self.selected_index()?)
     }
 
     /// Capture the choice before changing the rows that `visible` indexes.
@@ -446,9 +457,10 @@ impl Row {
 }
 
 /// How far beyond where it was opened the picker lists conversations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Reach {
     Worktree,
+    #[default]
     Project,
     Everywhere,
     /// What was never sent, wherever its chat ran. Offered only while there
@@ -470,8 +482,10 @@ impl Reach {
 }
 
 /// Where the picker was opened from: a project, and the worktree in it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(super) struct Scope {
+    #[serde(deserialize_with = "sidebar::known_or_default")]
     pub(super) reach: Reach,
     pub(super) project: String,
     /// The project's repository and worktrees, as configured and as their
@@ -480,7 +494,8 @@ pub(super) struct Scope {
     pub(super) worktree: Option<WorktreeScope>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(super) struct WorktreeScope {
     pub(super) label: String,
     pub(super) roots: Vec<PathBuf>,
@@ -1274,11 +1289,14 @@ impl Cagents {
         let step = ListStep::pressed_in_field(event, state.query.is_empty())?;
         state.selected = view::ROWS.step(
             step,
-            Some(state.selected_index()),
+            state.selected_index(),
             state.visible.len(),
             state.results.view_or(view::FIRST_VIEW),
             Ends::Stop,
         );
+        if state.selected.is_some() {
+            state.returning = None;
+        }
         Some(self.reveal_resume_selection())
     }
 
@@ -1307,7 +1325,9 @@ impl Cagents {
     /// reports builds the rows it scrolls to.
     fn reveal_resume_selection(&mut self) -> Task<Message> {
         let state = &mut self.resume_ui;
-        let selected = state.selected_index();
+        let Some(selected) = state.selected_index() else {
+            return Task::none();
+        };
         let results = &mut state.results;
         if results.view() > 0.0 {
             results.scroll_to(view::ROWS.reveal(
@@ -1549,6 +1569,8 @@ impl Cagents {
         state.indexing = Some((0, 0));
         state.results.reset();
         state.selected = None;
+        state.returning = None;
+        state.accounts_unread = self.account_ui.reading_registry();
         let generation = state.generation;
         state.cancel = Arc::default();
         let cancel = state.cancel.clone();
@@ -1804,6 +1826,7 @@ impl Cagents {
                 let state = &mut self.resume_ui;
                 if state.row_at(index).is_some_and(|row| row.card == card) {
                     state.selected = Some(index);
+                    state.returning = None;
                 }
                 Task::none()
             }
@@ -2147,7 +2170,9 @@ impl Cagents {
             self.resume_ui.keep_highlight();
             let selected = self.resume_ui.selection_to_keep();
             tasks.push(self.ask_agents());
-            self.resume_rows_changed(selected);
+            if self.resume_rows_changed(selected) {
+                tasks.push(self.reveal_resume_selection());
+            }
         }
         Task::batch(tasks)
     }
@@ -2349,8 +2374,12 @@ impl Cagents {
                     .filter(|(read, total)| read < total);
             }
         }
-        self.resume_rows_changed(selected);
-        asking
+        let revealed = self.resume_rows_changed(selected);
+        if revealed {
+            Task::batch([asking, self.reveal_resume_selection()])
+        } else {
+            asking
+        }
     }
 
     /// Asks each agent among the seeds for the conversations it keeps,
@@ -2533,8 +2562,11 @@ impl Cagents {
         state.keep_highlight();
         let selected = state.selection_to_keep();
         self.apply_listing(seed, &listing);
-        self.resume_rows_changed(selected);
-        Task::none()
+        if self.resume_rows_changed(selected) {
+            self.reveal_resume_selection()
+        } else {
+            Task::none()
+        }
     }
 
     /// Lists what the agent of seed `seed` listed in place of what it
@@ -2605,10 +2637,14 @@ impl Cagents {
         state.rows.extend(rows);
     }
 
-    /// Orders and filters the rows again, restoring a choice made before the change.
-    fn resume_rows_changed(&mut self, selected: Option<Selection>) {
+    /// Orders and filters the rows again, restoring a choice made before the
+    /// change. Returns whether a choice carried from the window's last process
+    /// was just listed.
+    fn resume_rows_changed(&mut self, selected: Option<Selection>) -> bool {
         let state = &mut self.resume_ui;
         let highlighted = state.selected_index();
+        let was_returning = state.returning.is_some();
+        let selected = selected.or_else(|| state.returned_choice());
         // Stable, so rows already listed keep their order among equals.
         state
             .rows
@@ -2628,8 +2664,12 @@ impl Cagents {
         state.selected = selected.and_then(|selection| {
             selection.position(state.visible.iter().map(|&index| &state.rows[index]))
         });
+        let returned = was_returning && state.selected.is_some();
+        if state.selected.is_some() || !state.still_listing() {
+            state.returning = None;
+        }
         if !state.query.trim().is_empty()
-            && let Some(now) = state.selected
+            && let (Some(highlighted), Some(now)) = (highlighted, state.selected)
         {
             // The row stays where it is as well, and the others rank around
             // it, so matches found later neither scroll it out of view nor
@@ -2640,6 +2680,7 @@ impl Cagents {
             state.selected = Some(at);
         }
         state.note_top();
+        returned
     }
 
     /// The agents being asked for their conversations, named for the header.
@@ -2706,6 +2747,7 @@ impl Cagents {
         let state = &mut self.resume_ui;
         state.results.reset();
         state.selected = None;
+        state.returning = None;
         let (visible, counts) = resume_matches(
             &state.rows,
             &state.query,
@@ -4621,6 +4663,8 @@ impl Cagents {
         state.visible = Vec::new();
         state.listening.clear();
         state.selected = None;
+        state.returning = None;
+        state.accounts_unread = false;
         state.preview = None;
         state.seeds = Arc::from([]);
         state.seed_accounts = Vec::new();

@@ -1649,15 +1649,24 @@ impl SidebarProject {
         })
     }
 
-    /// Whether an open pull request merges into `branch`, going by the last
-    /// list read while GitHub gives no newer one.
-    pub fn pull_requests_target(&self, branch: &str) -> bool {
-        self.display_pull_requests().iter().any(|pull_request| {
-            pull_request.base_ref == branch
-                && matches!(
-                    pull_request.state,
-                    Some(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
-                )
+    /// Whether pull requests merge into `branch`: one is open or draft, or
+    /// one merged lately, as with a branch that releases are gathered on. It
+    /// goes by the last list read while GitHub gives no newer one, and nothing
+    /// is known until a list names some pull request.
+    pub fn pull_requests_target(&self, branch: &str) -> Option<bool> {
+        let listed = self.display_pull_requests();
+        (!listed.is_empty()).then(|| {
+            listed.iter().any(|pull_request| {
+                pull_request.base_ref == branch
+                    && matches!(
+                        pull_request.state,
+                        Some(
+                            WorktreePullRequestState::Open
+                                | WorktreePullRequestState::Draft
+                                | WorktreePullRequestState::Merged
+                        )
+                    )
+            })
         })
     }
 
@@ -2603,7 +2612,8 @@ pub struct SidebarPullRequest {
     /// Whose credentials read it, when known.
     pub reader: Option<u64>,
     /// When this row's own GitHub read occurred (Unix ms), which vouches for
-    /// the checks and review details this row carries.
+    /// the checks and review details this row carries. Its checks can come
+    /// from an earlier read than the rest, which this is then.
     pub read_at: Option<u64>,
     /// When any credential-scoped read last confirmed this pull request's
     /// lifecycle state (Unix ms), which may be newer than `read_at`.
@@ -2685,11 +2695,11 @@ impl SidebarPullRequest {
 impl SidebarPullRequest {
     /// Read with the credentials and timestamp of `read`.
     pub fn read_by(self, read: Option<crate::work::Read>) -> Self {
-        let read_at = read.map(|read| read.at_unix_ms);
+        let confirmed_at = read.map(|read| read.at_unix_ms);
         Self {
             reader: read.map(|read| read.reader),
-            read_at,
-            confirmed_at: read_at,
+            read_at: confirmed_at.map(|at| self.read_at.map_or(at, |checks| checks.min(at))),
+            confirmed_at,
             ..self
         }
     }
@@ -2756,6 +2766,7 @@ impl SidebarPullRequest {
             .parse::<jiff::Timestamp>()
             .ok()
             .and_then(|at| u64::try_from(at.as_millisecond()).ok());
+        row.read_at = pull_request.checks_read_at;
         row.review = pull_request.work_review();
         row.merges_cleanly = pull_request.merges_cleanly();
         row.size = pull_request.work_diff().map(|diff| PullRequestSize {
@@ -4296,6 +4307,8 @@ pub struct SidebarState {
     failures: BTreeMap<CardId, Failure>,
     /// Cards whose agent asked for scheduled work the user has not decided.
     approval_requests: BTreeSet<CardId>,
+    /// Browser panes out of view whose page waits for an answer.
+    page_dialogs: BTreeSet<CardId>,
     /// Cards whose agent goes on by itself once its account has usage again.
     /// The background service keeps the wait, so it outlasts the process that
     /// met the limit.

@@ -44,6 +44,7 @@ use std::{
     path::Path,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -57,6 +58,7 @@ use crate::{
             still_running,
         },
     },
+    daemon::holder_registry::Kind,
     model::TerminalId,
 };
 
@@ -689,15 +691,15 @@ pub(super) struct Handle(Arc<Shared>);
 /// How long after a write that failed, such as on a full disk, the record is
 /// written again when nothing changes: chats at rest may change nothing for
 /// hours, and what they were doing would be lost with the daemon.
-const WRITE_AGAIN: std::time::Duration = if cfg!(test) {
-    std::time::Duration::from_millis(20)
+const WRITE_AGAIN: Duration = if cfg!(test) {
+    Duration::from_millis(20)
 } else {
-    std::time::Duration::from_secs(10)
+    Duration::from_secs(10)
 };
 
 /// How long someone's word waits to be on disk before it is acted on anyway: a
 /// Stop has to work on a disk that hangs, too.
-const KEEP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+const KEEP_WAIT: Duration = Duration::from_secs(2);
 
 /// Writes the record until dropped, which waits for the last change.
 pub(super) struct Writer {
@@ -927,19 +929,26 @@ impl Handle {
     /// writer takes all there is at once, so however many wait, each waits for
     /// two writes at most. The caller doesn't hold the host.
     pub(super) fn keep(&self) {
-        let inner = self.lock();
-        let batch = inner.taken + u64::from(inner.pending);
-        let waited = self
-            .0
-            .written
-            .wait_timeout_while(inner, KEEP_WAIT, |inner| {
-                inner.tried < batch && !inner.closed
-            })
-            .unwrap_or_else(PoisonError::into_inner)
-            .1;
-        if waited.timed_out() {
+        if !self.written_by(Instant::now() + KEEP_WAIT) {
             tracing::warn!("what someone said of a chat is not on disk yet");
         }
+    }
+
+    /// [`Self::keep`], but only until `deadline`. Whether it was in time.
+    pub(super) fn written_by(&self, deadline: Instant) -> bool {
+        let inner = self.lock();
+        let batch = inner.taken + u64::from(inner.pending);
+        !self
+            .0
+            .written
+            .wait_timeout_while(
+                inner,
+                deadline.saturating_duration_since(Instant::now()),
+                |inner| inner.tried < batch && !inner.closed,
+            )
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .timed_out()
     }
 
     fn change<T>(&self, change: impl FnOnce(&mut Record) -> T) -> T {
@@ -1111,6 +1120,35 @@ impl Handle {
 
     fn restored(&self, hosted: impl Fn(TerminalId) -> bool) {
         self.change(|record| record.restored(hosted));
+    }
+
+    /// The chat was at work when a daemon ended that kept no record of it.
+    /// [`Self::restored`] settles whether it survived.
+    #[cfg(target_os = "linux")]
+    pub(super) fn was_at_work(
+        &self,
+        id: TerminalId,
+        provider: Provider,
+        conversation: Option<String>,
+    ) {
+        let entry = Entry {
+            provider,
+            conversation,
+            state: State::Underway {
+                working: true,
+                stopping: false,
+            },
+            failed: false,
+            settled: false,
+            commands: Vec::new(),
+            changed_at: now(),
+        };
+        self.change(|record| {
+            // One that did knows better.
+            if !record.entries.contains_key(&id) {
+                record.put(id, entry);
+            }
+        });
     }
 
     /// The chat's provider is gone, and `asked` says whether that was meant.
@@ -1640,6 +1678,7 @@ pub(super) fn restored(host: &SharedHost) {
     let Some(unfinished) = host.services().unfinished() else {
         return;
     };
+    let returning = host.lifecycle().taking_up().still_returning(host);
     let state = host.lock().unwrap_or_else(PoisonError::into_inner);
     // A provider that ended while no daemon ran says itself what it lost,
     // and may have finished its work first.
@@ -1649,8 +1688,10 @@ pub(super) fn restored(host: &SharedHost) {
         }
     }
     unfinished.restored(|id| {
-        // A held agent only lacks its console: its provider still works.
+        // A held agent only lacks its console: its provider still works. So
+        // may one whose helper hasn't answered yet.
         state.held_agent(id).is_some()
+            || returning.contains(&(Kind::Native, id))
             || state.chats.get(&id).is_some_and(|record| {
                 let handle = record.handle();
                 !handle.is_ending() && !handle.is_read_only_history() && !handle.lost_helper()

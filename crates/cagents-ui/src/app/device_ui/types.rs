@@ -295,7 +295,7 @@ pub enum Action {
         generation: u64,
         result: Result<editor::Reply, String>,
         /// What a window that is gone left unsaved of the file read.
-        unsaved: Option<unsaved::Recovered>,
+        unsaved: Option<Box<unsaved::Recovered>>,
     },
     /// The open file was typed in for a moment, so its unsaved text is
     /// copied to this computer's disk.
@@ -504,7 +504,7 @@ pub enum OpenFailure {
     },
     Other(String),
 }
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Panel {
     #[default]
     Files,

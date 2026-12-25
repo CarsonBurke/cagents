@@ -3141,7 +3141,7 @@ fn restore_actor_inner(
             .get(&id)
             .is_some_and(|reserved| reserved != requested)
     {
-        return Err("Daemon ownership changed before retained Claude registration; the provider remains owned by its holder".into());
+        return Err(SetupError::Unavailable("Daemon ownership changed before retained Claude registration; the provider remains owned by its holder".into()));
     }
     if replacing.is_some() {
         // Failed legacy attachments may already have observers in another

@@ -4,6 +4,10 @@
 //! it. A file an editor pane of the channel already shows is shown at the
 //! line there instead of opening twice.
 //!
+//! An agent whose own pane doesn't say which channel that is needn't name one
+//! where its lineage last belonged to a channel of its project, or else where
+//! the directory its session was started in belongs to one.
+//!
 //! An agent opens files where it could rename the channel: its own, one
 //! showing a pane it controls, or any with Full approvals. The file must
 //! lie, as its real path past every symbolic link, in a checkout of the
@@ -11,7 +15,10 @@
 //! pane then shows. The edit is the `Insert` or `Update` a window would send, and
 //! every window applies it as it applies one of its own.
 use super::{
-    super::agent_execution::terminals::{self, Mover, Reach},
+    super::agent_execution::{
+        lineage_home,
+        terminals::{self, Mover, Reach},
+    },
     edit_then_guarded,
     pane_move::{ATTEMPTS, default_pane_width, shows},
     rename::{authorize_channel, denied, refused},
@@ -80,10 +87,10 @@ fn open_once(
     request: &FileOpen,
 ) -> Result<FileOpened, ProtocolError> {
     let model = snapshot(host, None)?;
-    let (channel, beside) = destination(&model, mover, request.channel)?;
+    let (channel, beside) = destination(host, &model, mover, request.channel)?;
     authorize_channel(host, mover, &model, channel.id, "OpenFile", |id| {
         format!(
-            "Channel {id} wasn't created by and shows no pane of this session or the terminals and agents it started, so this agent can't open files in it. Open the file in your own channel, or message a session there with `cagents send`"
+            "Channel {id} wasn't created by and shows no pane of this session or the terminals and agents it started, so this agent can't open files in it. Name a channel you created or that shows your pane with `--channel CHANNEL` (`cagents channel list` lists the channels), or message a session there with `cagents send`"
         )
     })?;
     let (file, worktree, relative) = confine(&request.path, &checkouts(channel))?;
@@ -200,6 +207,7 @@ fn open_once(
 /// The channel the file opens in, and the caller's own pane there, which the
 /// new pane opens beside.
 fn destination<'a>(
+    host: &SharedHost,
     model: &'a WorkspaceModel,
     mover: &Mover,
     channel: Option<ChannelId>,
@@ -217,8 +225,12 @@ fn destination<'a>(
             .collect::<Vec<_>>()
     });
     let id = match (channel, showing.as_slice()) {
+        (Some(id), _) => Some(id),
+        (None, [(Scope::Channel(id), _)]) => Some(*id),
+        (None, _) => inferred_channel(host, model, mover, &showing)?,
+    };
+    let id = match (id, showing.as_slice()) {
         (Some(id), _) => id,
-        (None, [(Scope::Channel(id), _)]) => *id,
         (None, [(Scope::Worktree { .. }, _)]) => {
             return Err(refused(
                 "Your pane shows in a worktree's own view, not a channel. Name a channel with `--channel CHANNEL`",
@@ -253,6 +265,81 @@ fn destination<'a>(
         .find(|(scope, _)| **scope == Scope::Channel(id))
         .map(|(_, pane)| pane);
     Ok((channel, beside))
+}
+
+/// The channel an agent means without naming one, when `showing`, its own
+/// panes, aren't one pane in a channel: its worktree view's, or else the one
+/// its lineage last belonged to, or else that of the directory its session was
+/// started in. A person's shell says nothing of a channel, so it names one.
+///
+/// `agent spawn` also goes by the view and then the lineage, but keeps an
+/// agent in an earlier channel of another project, whose files `confine`
+/// would refuse here, and makes a new channel rather than go by a directory.
+fn inferred_channel(
+    host: &SharedHost,
+    model: &WorkspaceModel,
+    mover: &Mover,
+    showing: &[(&Scope, crate::model::CardId)],
+) -> Result<Option<ChannelId>, ProtocolError> {
+    let Mover::Agent {
+        lineage, session, ..
+    } = mover
+    else {
+        return Ok(None);
+    };
+    if let [(Scope::Worktree { repository, path }, _)] = showing
+        && let Some(channel) = directory_channel(&model.channels, repository, path)
+    {
+        return Ok(Some(channel));
+    }
+    let Some((directory, project)) = host
+        .session_working_directory(*session)
+        .and_then(|directory| std::fs::canonicalize(directory).ok())
+        .and_then(|directory| {
+            let project =
+                crate::project_location::place_among(&directory, &model.projects).project?;
+            Some((directory, project))
+        })
+    else {
+        return Ok(None);
+    };
+    let home = lineage_home(host, *lineage)
+        .map_err(super::unavailable)?
+        .filter(|home| home.repository == project)
+        .and_then(|home| model.channel(home.id))
+        .filter(|channel| !channel.internal);
+    Ok(match home {
+        Some(home) => Some(home.id),
+        None => directory_channel(&model.channels, &project, &directory),
+    })
+}
+
+/// The channel of `project` that `directory`, a canonical path in it, belongs
+/// to. A linked worktree's is its oldest, as `agent spawn --worktree` chooses.
+/// The main checkout's channels are different conversations, so it is the only
+/// one or none.
+fn directory_channel(
+    channels: &[ModelChannel],
+    project: &Path,
+    directory: &Path,
+) -> Option<ChannelId> {
+    let worktree = crate::workspace_model::linked_worktrees(project)
+        .into_iter()
+        .filter(|worktree| directory.starts_with(worktree))
+        .max_by_key(|worktree| worktree.components().count());
+    let mut channels = channels.iter().filter(|channel| {
+        !channel.internal && channel.repository == project && channel.checkout == worktree
+    });
+    let channel = if worktree.is_some() {
+        channels.min_by_key(|channel| channel.ordinal)?
+    } else {
+        let only = channels.next()?;
+        if channels.next().is_some() {
+            return None;
+        }
+        only
+    };
+    Some(channel.id)
 }
 
 /// The index after which a new editor pane opens in `view`: past the pane

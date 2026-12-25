@@ -103,6 +103,8 @@ struct FixtureCarrier<F> {
     admissions: Arc<Mutex<AdmissionLog>>,
     /// How each session was let connect.
     routes: Arc<Mutex<Vec<Route>>>,
+    /// Connect timeout override given to each session.
+    connect_timeouts: Arc<Mutex<Vec<Option<Duration>>>>,
     connect: F,
 }
 
@@ -123,7 +125,7 @@ where
             .destination
             .as_ref()
             .map_or(Admission::Start(Plan::default()), |destination| {
-                destination.admission(unattended, waiting_since, || true, now)
+                destination.admission(unattended, waiting_since, true, || true, now)
             });
         let mut log = self.admissions.lock().unwrap();
         match &admission {
@@ -144,6 +146,10 @@ where
 
     fn connect(&self, _: &Device, _: bool, plan: Plan) -> Result<Link, StartFailure> {
         self.routes.lock().unwrap().push(plan.route);
+        self.connect_timeouts
+            .lock()
+            .unwrap()
+            .push(plan.connect_timeout);
         (self.connect)(self.sessions.fetch_add(1, Ordering::SeqCst))
     }
 }
@@ -155,6 +161,7 @@ struct Bridge {
     sessions: Arc<AtomicUsize>,
     admissions: Arc<Mutex<AdmissionLog>>,
     routes: Arc<Mutex<Vec<Route>>>,
+    connect_timeouts: Arc<Mutex<Vec<Option<Duration>>>>,
     slept: Arc<AtomicBool>,
     _directory: tempfile::TempDir,
 }
@@ -194,6 +201,7 @@ impl Bridge {
         let sessions = Arc::new(AtomicUsize::new(0));
         let admissions = Arc::new(Mutex::new(AdmissionLog::default()));
         let routes = Arc::new(Mutex::new(Vec::new()));
+        let connect_timeouts = Arc::new(Mutex::new(Vec::new()));
         let mut transport = transport_for(
             directory.path(),
             Arc::new(FixtureCarrier {
@@ -203,6 +211,7 @@ impl Bridge {
                 clock,
                 admissions: admissions.clone(),
                 routes: routes.clone(),
+                connect_timeouts: connect_timeouts.clone(),
                 connect,
             }),
         );
@@ -227,6 +236,7 @@ impl Bridge {
             sessions,
             admissions,
             routes,
+            connect_timeouts,
             slept,
             _directory: directory,
         }
@@ -270,6 +280,14 @@ fn round_trip(stream: &mut UnixStream, message: &[u8]) {
     let mut reply = vec![0; message.len()];
     stream.read_exact(&mut reply).unwrap();
     assert_eq!(reply, message);
+}
+
+/// Waits for the other side to end `stream` without another byte. The signal
+/// that a child of any test has ended interrupts a read with a deadline: this
+/// reads on, where a single `read` fails.
+#[track_caller]
+fn assert_ends(stream: &mut UnixStream) {
+    assert_eq!(stream.read_to_end(&mut Vec::new()).unwrap(), 0);
 }
 
 #[test]
@@ -473,7 +491,7 @@ fn a_replaced_daemon_is_reached_over_the_same_session() {
             connection.shutdown(std::net::Shutdown::Both).unwrap();
         }
         for stream in &mut streams {
-            assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+            assert_ends(stream);
         }
     }
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 1);
@@ -635,6 +653,7 @@ fn a_dial_that_finds_the_device_down_records_it_and_a_greeting_clears_it() {
             destination: Some(destination()),
             route: Route::Alone,
             dial: Some(destination().begin_dial().unwrap()),
+            connect_timeout: None,
         };
         let mut session = Session::with_link(spawn_shared_link(command, plan).unwrap()).unwrap();
         assert!(
@@ -666,7 +685,7 @@ fn a_dial_that_finds_the_device_down_records_it_and_a_greeting_clears_it() {
     );
     let now = SystemTime::now();
     assert!(matches!(
-        destination().admission(true, None, || true, now),
+        destination().admission(true, None, true, || true, now),
         Admission::Down(UnreachableReason::Reported(recorded), retry_after)
             if recorded == reason && retry_after > now
     ));
@@ -676,6 +695,7 @@ fn a_dial_that_finds_the_device_down_records_it_and_a_greeting_clears_it() {
         destination: Some(destination()),
         route: Route::Alone,
         dial: Some(destination().begin_dial().unwrap()),
+        connect_timeout: None,
     };
     let mut link = spawn_shared_link(Command::new("/bin/cat"), plan).unwrap();
     link.lifecycle.greeted();
@@ -701,6 +721,7 @@ fn a_session_through_a_shared_master_retires_it_when_it_stops_answering() {
                 destination: Some(destination()),
                 route,
                 dial: None,
+                connect_timeout: None,
             },
         )
         .unwrap()
@@ -716,7 +737,7 @@ fn a_session_through_a_shared_master_retires_it_when_it_stops_answering() {
     assert_eq!(destination().master().unwrap().generation, 1);
     // Its replacement leads a master of the next generation.
     assert!(matches!(
-        destination().admission(false, None, || true, SystemTime::now()),
+        destination().admission(false, None, true, || true, SystemTime::now()),
         Admission::Start(Plan { route: Route::Lead(next), .. }) if next.generation == 1
     ));
 }
@@ -760,6 +781,7 @@ fn a_dial_lets_go_once_the_device_is_reached() {
         destination: Some(destination()),
         route: Route::Alone,
         dial: Some(destination().begin_dial().unwrap()),
+        connect_timeout: None,
     };
     let session = Session::with_link(
         spawn_shared_link(saying(&format!("\n{BRIDGE_LOGIN_MARKER}")), plan).unwrap(),
@@ -782,6 +804,7 @@ fn a_session_the_shared_master_refuses_connects_on_its_own() {
         destination: Some(destination()),
         route: Route::Join(master.clone()),
         dial: None,
+        connect_timeout: None,
     };
     let mut session = Session::with_link(
         spawn_shared_link(
@@ -820,6 +843,7 @@ fn end_a_lead_without_reaching_the_device(scope: &'static Scope) {
         route: Route::Lead(destination.master().unwrap()),
         destination: Some(destination),
         dial: None,
+        connect_timeout: None,
     };
     let session = Session::with_link(spawn_scoped_link(command, plan, scope).unwrap()).unwrap();
     assert!(matches!(settle(session.end(), &transport).0, Ended::Failed));
@@ -979,6 +1003,105 @@ fn a_session_that_does_not_reach_the_device_in_time_is_given_up() {
     assert!(started.elapsed() >= Duration::from_millis(300));
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
     assert_eq!(unanswered.load(Ordering::SeqCst), 1, "given up once");
+    let timeouts = bridge.connect_timeouts.lock().unwrap().clone();
+    assert_eq!(timeouts.len(), 2);
+    assert_eq!(
+        timeouts[0], None,
+        "normal attempt gets full CONNECT_TIMEOUT"
+    );
+    let fallback = timeouts[1].expect("fallback after unreached Join carries remaining budget");
+    assert!(
+        fallback >= Duration::from_secs(1) && fallback < CONNECT_TIMEOUT,
+        "expected reduced connect timeout in 1s..{CONNECT_TIMEOUT:?}, got {fallback:?}"
+    );
+}
+
+#[test]
+fn remaining_connect_timeout_bounds_fallback_after_unreached_join() {
+    assert_eq!(remaining_connect_timeout(Duration::ZERO), CONNECT_TIMEOUT);
+    assert_eq!(
+        remaining_connect_timeout(Duration::from_millis(300)),
+        Duration::from_secs(CONNECT_TIMEOUT.as_secs() - 1)
+    );
+    assert_eq!(
+        remaining_connect_timeout(JOIN_REACH),
+        Duration::from_secs(CONNECT_TIMEOUT.as_secs() - JOIN_REACH.as_secs())
+    );
+    assert_eq!(
+        remaining_connect_timeout(JOIN_REACH + Duration::from_millis(50)),
+        Duration::from_secs(CONNECT_TIMEOUT.as_secs() - JOIN_REACH.as_secs() - 1)
+    );
+    assert_eq!(
+        remaining_connect_timeout(CONNECT_TIMEOUT - Duration::from_millis(500)),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        remaining_connect_timeout(CONNECT_TIMEOUT + Duration::from_secs(5)),
+        Duration::from_secs(1)
+    );
+}
+
+/// After an unreached Join falls back with a reduced connect timeout and
+/// recovers, a later independent session after that link drops gets the full
+/// default connect timeout again.
+#[test]
+fn fallback_connect_timeout_resets_for_later_independent_sessions() {
+    struct Joined;
+
+    impl LinkLifecycle for Joined {
+        fn reach_within(&self) -> Option<Duration> {
+            Some(Duration::from_millis(200))
+        }
+
+        fn finish(self: Box<Self>, _: &Transport, _: &StreamStatus, _: Greeting) -> LinkEnd {
+            LinkEnd::Failed(StreamFailure::default())
+        }
+    }
+
+    let wedged = Arc::new(Mutex::new(Vec::new()));
+    let ended = Arc::new(Mutex::new(Vec::<UnixStream>::new()));
+    let bridge = Bridge::start({
+        let wedged = wedged.clone();
+        let ended = ended.clone();
+        move |session| {
+            if session == 0 {
+                let (input, device_input) = UnixStream::pair().unwrap();
+                let (device_output, output) = UnixStream::pair().unwrap();
+                wedged.lock().unwrap().extend([device_input, device_output]);
+                return Link {
+                    diagnostics: CarrierDiagnostics::Ssh,
+                    peer_reached: false,
+                    input: file(input),
+                    output: file(output),
+                    lifecycle: Box::new(Joined),
+                };
+            }
+            let link = device(Arc::new(echo_daemon));
+            if session == 1 {
+                ended.lock().unwrap().push(UnixStream::from(OwnedFd::from(
+                    link.output.try_clone().unwrap(),
+                )));
+            }
+            link
+        }
+    });
+
+    let mut first = bridge.connect();
+    round_trip(&mut first, b"fallback");
+    for output in ended.lock().unwrap().drain(..) {
+        output.shutdown(std::net::Shutdown::Both).unwrap();
+    }
+    assert_ends(&mut first);
+    round_trip(&mut bridge.connect(), b"fresh");
+
+    let timeouts = bridge.connect_timeouts.lock().unwrap().clone();
+    assert_eq!(timeouts.len(), 3);
+    assert_eq!(timeouts[0], None);
+    assert!(timeouts[1].is_some_and(|timeout| timeout < CONNECT_TIMEOUT));
+    assert_eq!(
+        timeouts[2], None,
+        "budget must reset for a new independent dial"
+    );
 }
 
 /// The session tells its link when the device greets it, which is when an
@@ -1029,7 +1152,7 @@ fn a_device_known_down_fails_unattended_connections_without_dialling() {
         });
     for _ in 0..3 {
         let mut client = unattended.connect();
-        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        assert_ends(&mut client);
         let stream = unattended.transport.newest_stream().unwrap();
         let error = failed_request_error(
             &unattended.transport.device,
@@ -1106,7 +1229,7 @@ fn an_unattended_replacement_on_an_explicit_bridge_honors_down_backoff() {
     // Advance the clock past the 15 s backoff: the silent session is replaced
     // and its open connection ends so its owner can reconnect.
     *clock.lock().unwrap() = base + Duration::from_secs(20);
-    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_ends(&mut open);
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
     assert_eq!(destination().down_reason(*clock.lock().unwrap()), None);
     held.store(false, Ordering::SeqCst);
@@ -1244,7 +1367,7 @@ fn admission_down_records_down_until_and_clears_on_subsequent_stream() {
     );
 
     let mut blocked = unattended.connect();
-    assert_eq!(blocked.read(&mut [0]).unwrap(), 0);
+    assert_ends(&mut blocked);
     let stream = unattended.transport.newest_stream().unwrap();
     let failure = stream.failure();
     assert!(
@@ -1266,7 +1389,7 @@ fn admission_down_records_down_until_and_clears_on_subsequent_stream() {
     // A later non-down refusal also reports `down_until == None`.
     absent.store(true, Ordering::SeqCst);
     let mut refused = unattended.connect();
-    assert_eq!(refused.read(&mut [0]).unwrap(), 0);
+    assert_ends(&mut refused);
     let absent_stream = unattended.transport.newest_stream().unwrap();
     let absent_failure = absent_stream.failure();
     assert!(absent_failure.daemon_missing);
@@ -1316,7 +1439,7 @@ fn a_connection_that_waited_on_a_failed_dial_fails_with_it() {
     let now = SystemTime::now();
     destination().record_down(reason, now, now).unwrap();
     drop(dial);
-    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    assert_ends(&mut client);
     let stream = bridge.transport.newest_stream().unwrap();
     assert!(
         matches!(silence(&stream, &stream.failure()), Some(Silence::Unreachable(recorded)) if recorded.to_string() == reason)
@@ -1369,7 +1492,7 @@ fn peer_offline_is_recorded_before_the_waiting_connection_ends() {
         })
     });
     let mut client = bridge.connect();
-    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    assert_ends(&mut client);
     let stream = bridge.transport.newest_stream().unwrap();
     assert_eq!(
         stream.failure().diagnostic(stream.carrier()).as_deref(),
@@ -1405,7 +1528,7 @@ fn a_relayed_session_keeps_its_path_and_latency_on_the_stream() {
         Ok(link)
     });
     let mut client = bridge.connect();
-    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    assert_ends(&mut client);
     let stream = bridge.transport.newest_stream().unwrap();
     assert_eq!(stream.carrier().connection(), Some(connection));
     assert_eq!(
@@ -1524,7 +1647,7 @@ fn a_device_window_uses_its_carrier_for_both_start_policies_and_teardown() {
     );
     context.close();
     for mut stream in open {
-        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        assert_ends(&mut stream);
     }
     assert_eq!(settled.load(Ordering::Relaxed), 2);
 }
@@ -1707,7 +1830,7 @@ fn a_silent_session_ends_its_connections_once_another_reaches_the_device() {
     let mut open = bridge.connect();
     round_trip(&mut open, b"before the link died");
     held.store(true, Ordering::SeqCst);
-    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_ends(&mut open);
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
     let mut again = bridge.connect();
     round_trip(&mut again, b"after connecting again");
@@ -1765,7 +1888,7 @@ fn a_silent_session_is_replaced_once_the_device_can_be_reached_again() {
     let mut open = bridge.connect();
     round_trip(&mut open, b"before the link died");
     held.store(true, Ordering::SeqCst);
-    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_ends(&mut open);
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 3);
     held.store(false, Ordering::SeqCst);
 }
@@ -1798,7 +1921,7 @@ fn a_wake_asks_at_once_and_gives_up_sooner_only_on_silence() {
     session.woke(now, 2);
     assert_eq!(session.ping.map(|ping| ping.token), Some(2));
     assert_eq!(session.answer_by(), Some(now + WAKE_DEADLINE));
-    assert!(session.keepalive(now, 3, false).is_empty());
+    assert!(session.keepalive(now, 3, false).waiting.is_empty());
     assert!(!session.retiring);
 
     session.heard = now + Duration::from_millis(1);
@@ -1838,7 +1961,7 @@ fn a_wake_replaces_a_dead_link_without_waiting_for_the_next_check() {
     let mut asked = bridge.connect();
     round_trip(&mut asked, b"asked on waking");
     assert!(woke.elapsed() < PING_DEADLINE, "{:?}", woke.elapsed());
-    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_ends(&mut open);
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
     held.store(false, Ordering::SeqCst);
 }
@@ -1927,7 +2050,7 @@ fn a_network_that_returns_after_a_wake_is_tried_again_soon() {
     round_trip(&mut open, b"before the sleep");
     held.store(true, Ordering::SeqCst);
     bridge.sleep();
-    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_ends(&mut open);
     let attempts = attempts.lock().unwrap();
     assert_eq!(attempts.len(), 5);
     let after = |index: usize| attempts[index].duration_since(attempts[index - 1]);
@@ -2000,9 +2123,10 @@ fn a_reply_sent_just_before_the_daemon_closes_arrives_whole() {
     let mut buffer = vec![0u8; 16 * 1024];
     loop {
         thread::sleep(Duration::from_millis(5));
-        match stream.read(&mut buffer).unwrap() {
-            0 => break,
-            count => received += count,
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => received += count,
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}"),
         }
     }
     assert_eq!(received, REPLY);
@@ -2220,9 +2344,10 @@ impl Attended {
             if let Some(frame) = self.decoder.next().unwrap() {
                 return Some(frame);
             }
-            match self.window.read(&mut buffer).unwrap() {
-                0 => return None,
-                count => self.decoder.extend(&buffer[..count]),
+            match self.window.read(&mut buffer) {
+                Ok(0) => return None,
+                Ok(count) => self.decoder.extend(&buffer[..count]),
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}"),
             }
         }
     }

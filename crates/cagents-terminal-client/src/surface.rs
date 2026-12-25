@@ -139,7 +139,7 @@ impl TerminalSurface {
     /// paste still being read counts too, once the terminal runs another
     /// program than the one it was for.
     pub fn take_typing_lost(&self) -> bool {
-        let replaced = self.forget_replaced_input();
+        let replaced = self.take_replaced_input();
         self.handle.take_typing_lost() || replaced
     }
 

@@ -143,7 +143,11 @@ pub fn spawn_ui_process(command: &mut Command) -> io::Result<Option<String>> {
     // budget is not stored on the client, whose repository filesystem is gated.
     // What the child opens decides, not what this process selected: a device
     // window opened from this computer reaches its device all the same.
-    let timeout = ui_launch_timeout(opens_device_window(command))?;
+    let mut timeout = ui_launch_timeout(opens_device_window(command))?;
+    // The window finishes that first, and says so.
+    if crate::update::package_upgrade_waits() {
+        timeout += crate::update::PACKAGE_UPGRADE_LIMIT;
+    }
     command
         .env_remove(instance::UI_LAUNCH_FROM_APP_ENV)
         .env(UI_LAUNCH_HANDSHAKE_ENV, "1")
@@ -190,6 +194,38 @@ pub fn spawn_ui_process(command: &mut Command) -> io::Result<Option<String>> {
         }
     }
     result
+}
+
+/// The window program `program`, to run beside this process and outlive it.
+#[cfg(feature = "ui")]
+pub(crate) fn window_program(program: &crate::window_words::Program) -> Command {
+    let mut command = Command::new(&program.program);
+    command.args(&program.arguments);
+    crate::install_guard::sanitize_child_environment(&mut command);
+    for name in [
+        instance::UI_LAUNCH_FROM_APP_ENV,
+        UI_LAUNCH_HANDSHAKE_ENV,
+        instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV,
+        UI_LAUNCH_PANE_NOTES_ENV,
+        UI_LAUNCH_DEVICE_FAILURE_ENV,
+        // Whoever opened this process's window allowed that one to come up.
+        "XDG_ACTIVATION_TOKEN",
+        "DESKTOP_STARTUP_ID",
+    ] {
+        command.env_remove(name);
+    }
+    let stderr = ui_launch_stderr(&command);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .process_group(0);
+    // SAFETY: the hook performs only the close_range syscall before exec.
+    unsafe {
+        command.pre_exec(crate::daemon::seal_inherited_descriptors);
+    }
+    crate::descriptor_limit::inherit(&mut command);
+    command
 }
 
 pub(crate) fn ui_launch_timeout(device_window: bool) -> io::Result<Duration> {

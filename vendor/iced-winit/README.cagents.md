@@ -240,9 +240,14 @@ A screen reader hears focus only from the surface that says it is focused, so
 a popup the toplevel's keys are routed to says so in the toplevel's stead for
 as long as either has the platform's keyboard (`a11y::HostFocus`,
 `Control::RoutesKeyboard`), and the last of several does. Without that a
-reader stayed on the control behind a dialog or the command palette. In a
-tree, an open list inside a modal dialog holds the reader's focus rather than
-the dialog (`modal_focus`).
+reader stayed on the control behind a dialog or the command palette. On
+Wayland, SCTK `KeyboardEventVariant::Enter` and `Leave` report non-subsurface
+surface keyboard focus straight to `a11y::HostFocus` through
+`Control::KeyboardFocus`, without emitting a general `WindowEvent::Focused(false)`
+to the application, so a grabbing popup and its window's stand-in lose reader
+focus as soon as the keyboard leaves the popup or the popup closes. In a tree,
+an open list inside a modal dialog holds the reader's focus rather than the
+dialog (`modal_focus`).
 
 The runner drops the application's `run_instance` future when it completes and
 then ignores further events, including those `process_event` delivers to
@@ -426,7 +431,8 @@ windows: a toplevel is on the screen from its first frame on. A window opened
 with it off now has its surface and renderer made and draws nothing until
 `window::set_mode` shows it, and it then appears with its first frame, on every
 platform. The window that takes over from another version's opens this way, so
-that making the graphics device is over before it is asked to appear. The
+that making the graphics device is over before it is asked to appear. On X11 it
+asks to be maximized then, as window managers disregard that before. The
 `window_visibility` contract covers the rule. Remove this when the pinned
 dependency can hold back a window's first frame.
 

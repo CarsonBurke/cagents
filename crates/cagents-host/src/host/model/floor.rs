@@ -77,7 +77,10 @@ impl Registry {
     }
 
     fn restore_update_floor_inner(&mut self, record: &mut Record) -> Result<(), String> {
-        let transaction = self.db.transaction().map_err(|e| e.to_string())?;
+        let transaction = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         let mut changed = false;
         for saved in &record.presentations {
             if saved.restored {
@@ -189,6 +192,7 @@ fn capture_presentations_at(path: &Path, record: &mut Record) -> Result<(), Stri
         mail_posted: Default::default(),
         write_turn: super::super::lock::WriteTurn::for_database(path),
         unsynced: std::sync::Arc::new(super::late_sync::Unsynced::new(path)),
+        prompt_settled_generation: 0,
     };
     let snapshot = registry
         .db
@@ -535,6 +539,7 @@ mod tests {
                 unsynced: std::sync::Arc::new(super::super::late_sync::Unsynced::new(
                     &PathBuf::new(),
                 )),
+                prompt_settled_generation: 0,
             },
             Record::new(proof, vec![session], vec![]),
             agent,

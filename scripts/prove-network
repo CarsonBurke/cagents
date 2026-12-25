@@ -1,0 +1,453 @@
+#!/usr/bin/python3
+"""Update linked computers by one press, with something in the way.
+
+Each computer is a private user of scripts/rehearse-update with an installation
+and a background service of its own, and `ssh` between them starts the command
+as the other user. Nothing here reaches a real installation, or the network.
+
+    prove-network --install DIR --feed DIR [SCENARIO ...]
+
+DIR of --install holds the release they start with (archive, SHA256SUMS,
+install.sh), and --feed the newer one they find (see scripts/release feed).
+What the chats and terminals lose meanwhile is scripts/prove-update's part.
+"""
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+
+REPOSITORY = Path(__file__).resolve().parent.parent
+REHEARSE = REPOSITORY / "scripts/rehearse-update"
+SSH = REPOSITORY / "tests/fixtures/computers-ssh.py"
+NAMES = ("desk", "laptop", "server")
+ARCHIVE = ("cagents-", "-x86_64-unknown-linux-gnu.tar.gz")
+# Instead of the minute a new version has to prove itself. Pauses between two
+# calls to a computer that doesn't answer stay as long as they are.
+TRIAL_SECONDS = 3
+PREPARE_SECONDS = 180.0
+# How long a service may take after its start to look when it is asked to.
+ACCEPT_SECONDS = 20.0
+SWITCH_SECONDS = 60.0
+# Longer than the first pause before a computer is called again.
+CALLED_AGAIN_SECONDS = 75.0
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+# Set once somebody ends this, so that nothing goes on waiting.
+ENDED = threading.Event()
+
+
+class Failed(Exception):
+    """A computer isn't where it should be."""
+
+
+def version_in(directory):
+    """The version of the one release archive in `directory`."""
+    names = [path.name for path in Path(directory).glob("*".join(ARCHIVE))]
+    if len(names) != 1:
+        raise ValueError(f"{directory} holds {len(names)} releases, not one")
+    return names[0].removeprefix(ARCHIVE[0]).removesuffix(ARCHIVE[1])
+
+
+def newest_in(feed):
+    """The version everybody finds in `feed`. Files with lower numbers are for older builds."""
+    def generation(path):
+        return int(path.stem.removeprefix("release-metadata").removeprefix("-") or 1)
+
+    files = Path(feed, "latest/download").glob("release-metadata*.json")
+    return json.loads(max(files, key=generation).read_text(encoding="utf-8"))["version"]
+
+
+def number(version):
+    """A version as something to compare. One that isn't known is before all others."""
+    parts = (version or "").partition("-")[0].split(".")
+    return tuple(map(int, parts)) if all(part.isdigit() for part in parts) else ()
+
+
+class Computer:
+    """A private user with an installation, a service and links to the others."""
+
+    def __init__(self, name):
+        self.name = name
+        # No real ssh finds it, should one ever be started.
+        self.host = f"{name}.invalid"
+        self.root = Path(tempfile.mkdtemp(prefix="tn", dir="/var/tmp"))
+        self.home = self.root / "home"
+        self.versions = self.home / ".local/share/cagents-install/versions"
+
+    def rehearse(self, *arguments, timeout=300.0, check=True):
+        """Runs a command of scripts/rehearse-update for this user."""
+        done = subprocess.run([str(REHEARSE), "--root", str(self.root), *map(str, arguments)],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+                              start_new_session=True)
+        if check and done.returncode != 0:
+            said = (done.stderr.strip() or done.stdout.strip())[-600:]
+            raise Failed(f"{self.name}: {' '.join(map(str, arguments[:4]))} ended with {done.returncode}: {said}")
+        return done
+
+    def cagents(self, *arguments, **options):
+        return self.rehearse("env", f"CAGENTS_DAEMON_TRIAL_SECONDS={TRIAL_SECONDS}", "cagents", *arguments, **options)
+
+    def install(self, release, version, feed):
+        self.rehearse("init")
+        # The installer starts a service, which reads the feed it started with.
+        self.rehearse("feed", feed)
+        self.rehearse("install", release, version, Path(release) / "install.sh")
+        self.rehearse("stop-daemon")
+        ssh = self.root / "bin/ssh"
+        shutil.copyfile(SSH, ssh)
+        ssh.chmod(0o755)
+        (self.root / "asleep").mkdir()
+        (self.root / "apart").touch()
+
+    def environment(self):
+        text = self.rehearse("env", f"CAGENTS_DAEMON_TRIAL_SECONDS={TRIAL_SECONDS}", "/usr/bin/env", "-0").stdout
+        return dict(entry.split("=", 1) for entry in text.split("\0") if entry)
+
+    def meet(self, others, environments):
+        """Lets this one reach the others by ssh, and lists them as its devices."""
+        reached = {other.host: environments[other.name] for other in others}
+        (self.root / "computers.json").write_text(json.dumps(reached), encoding="utf-8")
+        config = self.home / ".config/cagents"
+        config.mkdir(parents=True, exist_ok=True)
+        devices = [{"name": other.name, "host": other.host} for other in others]
+        (config / "devices.json").write_text(json.dumps({"devices": devices}), encoding="utf-8")
+
+    def ask(self, word):
+        """What it answers when another computer asks it `word`."""
+        done = subprocess.run([str(REHEARSE), "--root", str(self.root), "env", "cagents", "network"],
+                              input=json.dumps({"ask": word}) + "\n", capture_output=True, text=True, timeout=30.0)
+        for line in done.stdout.splitlines():
+            if line.strip():
+                return json.loads(line)
+        raise Failed(f"{self.name} answered nothing: {done.stderr.strip()[-300:]}")
+
+    def status(self):
+        """What it tells another computer about itself."""
+        status = self.ask("status").get("status") or {}
+        # A local build adds the commit it was made from.
+        return {**status, "running": (status.get("running") or "").partition("+")[0]}
+
+    def wait_for(self, what, condition, seconds):
+        """Waits until its status fulfils `condition`. Returns when that was."""
+        deadline = time.monotonic() + seconds
+        status = {}
+        while time.monotonic() < deadline:
+            if ENDED.is_set():
+                raise Failed(f"{self.name}: not {what} when this was ended")
+            status = self.status()
+            if condition(status):
+                return time.monotonic()
+            time.sleep(0.2)
+        raise Failed(f"{self.name}: not {what} within {seconds:.0f} s; it says {json.dumps(status)}")
+
+    def notes(self):
+        """The end of what its service wrote down."""
+        logs = sorted((self.home / ".local/state").rglob("cagentsd.*.jsonl"), key=lambda path: path.stat().st_mtime)
+        return {path.name: path.read_text(encoding="utf-8", errors="replace").splitlines()[-25:] for path in logs[-3:]}
+
+
+class Network:
+    """The linked computers of one person, all of them on the version from before."""
+
+    def __init__(self, options):
+        self.old, self.new = version_in(options.install), newest_in(options.feed)
+        if number(self.old) >= number(self.new):
+            raise ValueError(f"the feed's {self.new} isn't newer than {self.old}")
+        self.options = options
+        self.computers = [Computer(name) for name in NAMES]
+        # Whoever kills this cleans them up with scripts/rehearse-update.
+        for computer in self.computers:
+            print(f"{computer.name}: {computer.root}", file=sys.stderr, flush=True)
+        self.desk, self.laptop, self.server = self.computers
+        self.measured = {}
+
+    def each(self, action, computers=None):
+        """Has all of them do something at the same time."""
+        computers = self.computers if computers is None else computers
+        with ThreadPoolExecutor(len(computers)) as pool:
+            return list(pool.map(action, computers))
+
+    def build(self):
+        feed = Path(self.options.feed).resolve()
+        with self.timed("install_ms"):
+            self.each(lambda computer: computer.install(self.options.install, self.old, feed))
+        environments = {computer.name: computer.environment() for computer in self.computers}
+        for computer in self.computers:
+            computer.meet([other for other in self.computers if other is not computer], environments)
+        with self.timed("start_ms"):
+            self.each(lambda computer: computer.cagents("daemon", "start"))
+
+        def link(computer):
+            for other in self.computers:
+                if other is not computer:
+                    computer.cagents("device", "link", other.name)
+
+        with self.timed("link_ms"):
+            self.each(link)
+
+    @contextmanager
+    def timed(self, name):
+        since = time.monotonic()
+        yield
+        self.measured[name] = round((time.monotonic() - since) * 1000)
+
+    def asleep(self, computer, sleeps=True):
+        """Whether the others reach `computer`, and it them."""
+        pairs = [(other, computer.host) for other in self.computers if other is not computer]
+        pairs += [(computer, other.host) for other in self.computers if other is not computer]
+        for one, host in pairs:
+            note = one.root / "asleep" / host
+            if sleeps:
+                note.touch()
+            else:
+                note.unlink()
+        if sleeps:
+            self.hang_up(computer)
+
+    def hang_up(self, computer):
+        """Cuts the connections there are to and from `computer`, as sleep does."""
+        for one in self.computers:
+            log = one.root / "ssh.log"
+            for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else ():
+                host, process, started = line.split()
+                if (host == computer.host or one is computer) and is_still(int(process), started):
+                    os.kill(int(process), signal.SIGKILL)
+
+    def is_ready(self, computers=None):
+        """Has all look for the new version, and waits until they have it."""
+        def ready(computer):
+            # By itself a service looks only two minutes after it started, and
+            # in its first moments it can't be asked to.
+            deadline = time.monotonic() + ACCEPT_SECONDS
+            while (refused := computer.ask("prepare").get("refused")) is not None:
+                if not refused.get("retry") or time.monotonic() > deadline or ENDED.is_set():
+                    raise Failed(f"{computer.name} doesn't look for {self.new}: {refused.get('why')}")
+                time.sleep(0.5)
+            return computer.wait_for(f"ready for {self.new}", lambda it: it.get("ready") == self.new, PREPARE_SECONDS)
+
+        with self.timed("ready_ms"):
+            self.each(ready, computers)
+
+    def press(self, *arguments, check=True):
+        """What the button does, on the desk. Returns when it was pressed and what was said."""
+        pressed = time.monotonic()
+        with self.timed("press_answered_ms"):
+            done = self.desk.cagents("update", *arguments, timeout=120.0, check=check)
+        return pressed, done
+
+    def reach(self, version, computers, since, seconds=SWITCH_SECONDS):
+        """Waits until `computers` run `version` for good, and notes when each did."""
+        def arrive(computer):
+            return computer.wait_for(f"on {version}", lambda it: runs(it, version), seconds)
+
+        for computer, when in zip(computers, self.each(arrive, computers)):
+            self.measured[f"{computer.name}_ms"] = round((when - since) * 1000)
+
+    def stay(self, version, computers, seconds):
+        """Sees that `computers` go on running `version`."""
+        until = time.monotonic() + seconds
+        while time.monotonic() < until and not ENDED.is_set():
+            for computer in computers:
+                if not runs(status := computer.status(), version):
+                    raise Failed(f"{computer.name} left {version}: {json.dumps(status)}")
+            time.sleep(1.0)
+
+    def isnt_tried_again(self, broken, computers):
+        """Sees that `computers` stay on the old version, and that `broken` leaves the new one alone."""
+        starts = self.measured["starts_of_the_broken_one"] = starts_of(broken)
+        self.stay(self.old, computers, CALLED_AGAIN_SECONDS)
+        if (now := starts_of(broken)) != starts:
+            raise Failed(f"{broken.name} started the broken version {now - starts} more times")
+
+    def end(self):
+        def clean(computer):
+            if self.options.keep:
+                return computer.rehearse("stop", check=False)
+            return computer.rehearse("cleanup", check=False)
+
+        for computer, done in zip(self.computers, self.each(clean)):
+            if done.returncode != 0:
+                print(f"{computer.name}: {computer.root} is left over: {done.stderr.strip()[-300:]}", file=sys.stderr)
+
+
+def is_still(process, started):
+    """Whether that process, and not another one of its number, is there."""
+    try:
+        stat = Path(f"/proc/{process}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return stat.rpartition(")")[2].split()[19] == started
+
+
+def runs(status, version):
+    return status.get("running") == status.get("selected") == version and bool(status.get("serving"))
+
+
+def together(network):
+    """One press on the desk brings all three to the new version."""
+    network.is_ready()
+    pressed, _ = network.press()
+    network.reach(network.new, network.computers, pressed)
+
+
+def asleep(network):
+    """The laptop sleeps through the press, and gets the new version by itself once it wakes."""
+    network.is_ready()
+    network.asleep(network.laptop)
+    pressed, _ = network.press()
+    network.reach(network.new, [network.desk, network.server], pressed)
+    if not runs(network.laptop.status(), network.old):
+        raise Failed("the laptop heard of the press although it sleeps")
+    woke = time.monotonic()
+    network.asleep(network.laptop, sleeps=False)
+    # Whoever calls first: another computer after its pause, or itself.
+    network.reach(network.new, [network.laptop], woke, seconds=360.0)
+
+
+def off(network):
+    """No service runs on the laptop during the press. It is brought along once one does."""
+    network.is_ready()
+    network.laptop.rehearse("stop-daemon")
+    pressed, _ = network.press()
+    network.reach(network.new, [network.desk, network.server], pressed)
+    status = network.laptop.status()
+    if status["running"] or status.get("selected") != network.old:
+        raise Failed(f"the laptop didn't stay off: {json.dumps(status)}")
+    started = time.monotonic()
+    network.laptop.cagents("daemon", "start")
+    network.reach(network.new, [network.laptop], started, seconds=360.0)
+
+
+def broken_here(network):
+    """The new version doesn't start on the desk: it goes on as before, and tells nobody to follow."""
+    network.is_ready()
+    break_program(network.desk, network.new)
+    pressed, done = network.press(check=False)
+    network.measured["said"] = done.stderr.strip()[-300:]
+    if done.returncode == 0:
+        raise Failed("the command says that the version works which doesn't start")
+    network.reach(network.old, [network.desk], pressed)
+    failed = [it.get("version") for it in network.desk.status().get("failed") or ()]
+    if network.new not in failed:
+        raise Failed(f"the desk doesn't remember that {network.new} failed: {failed}")
+    network.isnt_tried_again(network.desk, network.computers)
+
+
+def broken_there(network):
+    """The new version doesn't start on the laptop alone. The others have it, and it isn't tried again."""
+    network.is_ready()
+    break_program(network.laptop, network.new)
+    pressed, _ = network.press()
+    network.reach(network.new, [network.desk, network.server], pressed)
+    network.laptop.wait_for("done with the version that doesn't start",
+                            lambda it: any(one.get("version") == network.new for one in it.get("failed") or ()),
+                            SWITCH_SECONDS)
+    network.isnt_tried_again(network.laptop, [network.laptop])
+
+
+def back(network):
+    """The desk goes back. It stays there, and the others stay where they are."""
+    together(network)
+    pressed = time.monotonic()
+    network.desk.cagents("update", "--back", timeout=120.0)
+    network.desk.wait_for(f"back on {network.old}", lambda it: runs(it, network.old), SWITCH_SECONDS)
+    network.measured["back_ms"] = round((time.monotonic() - pressed) * 1000)
+    network.stay(network.old, [network.desk], 30.0)
+    network.stay(network.new, [network.laptop, network.server], 1.0)
+
+
+def break_program(computer, version):
+    """Has the service of `version` end as soon as it starts there."""
+    # One that was prepared in advance has a part of its list's hash in its name.
+    programs = [path for name in (version, f"{version}-*") for path in computer.versions.glob(f"{name}/bin/cagentsd")]
+    if len(programs) != 1:
+        raise Failed(f"{computer.name} keeps {len(programs)} services of {version}, not one")
+    program = programs[0]
+    # In place of the file, which other versions may share.
+    other = program.with_name("cagentsd.broken")
+    other.write_text(f"#!/bin/sh\necho start >> '{computer.root}/broken'\necho 'made to fail' >&2\nexit 1\n",
+                     encoding="utf-8")
+    other.chmod(0o755)
+    os.replace(other, program)
+
+
+def starts_of(computer):
+    """How often the program of `break_program` was started."""
+    try:
+        return len((computer.root / "broken").read_text(encoding="utf-8").splitlines())
+    except FileNotFoundError:
+        raise Failed(f"{computer.name} never started the broken version") from None
+
+
+SCENARIOS = {scenario.__name__.replace("_", "-"): scenario
+             for scenario in (together, asleep, off, broken_here, broken_there, back)}
+
+
+def carry_out(name, options):
+    network = Network(options)
+    report = {"scenario": name, "from": network.old, "to": network.new}
+    since = time.monotonic()
+    try:
+        network.build()
+        report["built_ms"] = round((time.monotonic() - since) * 1000)
+        SCENARIOS[name](network)
+        report["passed"] = True
+    except (Failed, subprocess.TimeoutExpired) as error:
+        report.update(passed=False, why=str(error))
+        report["notes"] = {computer.name: computer.notes() for computer in network.computers}
+    finally:
+        report["measured"] = network.measured
+        # They would stay if this was cut short as well.
+        before = [signal.signal(it, signal.SIG_IGN) for it in SIGNALS]
+        network.end()
+        for it, handler in zip(SIGNALS, before):
+            signal.signal(it, handler)
+    return report
+
+
+def stop(number_, _):
+    ENDED.set()
+    sys.exit(128 + number_)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="prove-network", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     epilog="\n".join(f"  {name:14}{it.__doc__}" for name, it in SCENARIOS.items()))
+    parser.add_argument("--install", metavar="DIR", required=True, help="the release they start with")
+    parser.add_argument("--feed", metavar="DIR", required=True, help="where they find the newer one")
+    parser.add_argument("--keep", action="store_true", help="keep the private users' directories")
+    parser.add_argument("--report", metavar="FILE", help="write what was measured here")
+    parser.add_argument("scenarios", nargs="*", metavar="SCENARIO", help="default: all of them")
+    options = parser.parse_args(argv)
+    names = options.scenarios or list(SCENARIOS)
+    if unknown := sorted(set(names) - SCENARIOS.keys()):
+        parser.error(f"there is no scenario {', '.join(unknown)}")
+    # scripts/rehearse-update refuses to run with it.
+    if "CAGENTS_AGENT_AUTHORITY" in os.environ:
+        parser.error("an agent's own shell can't run this; use a plain `ssh fw16`")
+    for it in SIGNALS:
+        signal.signal(it, stop)
+    reports = []
+    for name in names:
+        reports.append(report := carry_out(name, options))
+        print(json.dumps({key: value for key, value in report.items() if key != "notes"}), flush=True)
+    if options.report:
+        Path(options.report).write_text(json.dumps(reports, indent=1), encoding="utf-8")
+    return 0 if all(report["passed"] for report in reports) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

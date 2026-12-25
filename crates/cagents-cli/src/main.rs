@@ -52,8 +52,19 @@ fn keep_window() -> std::process::ExitCode {
     };
     let arguments: Vec<_> = arguments.collect();
     let once = &cagents::instance::UI_LAUNCH_ENVIRONMENT;
-    // SAFETY: this is the first thing the process does.
-    match unsafe { cagents_window_keeper::run(program.clone(), arguments.clone(), once) } {
+    // Once this version's folder is gone, nothing tells where it was.
+    static INSTALL: std::sync::OnceLock<cagents::install::Install> = std::sync::OnceLock::new();
+    if let Ok((install, _)) = cagents::install::Install::of_running() {
+        let _ = INSTALL.set(install);
+    }
+    // SAFETY: this process has no other thread.
+    let kept = unsafe {
+        cagents_window_keeper::run(program.clone(), arguments.clone(), once, |gone| {
+            let name = gone.file_name()?.to_str()?;
+            Some(INSTALL.get()?.current().ok()?.program(name))
+        })
+    };
+    match kept {
         Ok(status) => std::process::ExitCode::from(status as u8),
         Err(error) => {
             say(format_args!("cagents window keeper: {error}"));

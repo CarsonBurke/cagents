@@ -177,6 +177,8 @@ pub mod upgrade;
 pub mod usage;
 use cagents_os::user_runtime;
 pub mod git_lock;
+#[cfg(feature = "ui")]
+pub mod window_host;
 pub mod work;
 pub mod worktree_cleanup;
 pub use cagents_os::window_words;

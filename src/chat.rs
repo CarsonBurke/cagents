@@ -552,10 +552,14 @@ pub const OWNERSHIP_CHANGING: &str =
 
 impl StartFailure {
     /// Whether the daemon refused this only for the moment, because it is
-    /// still bringing the chat up ([`OWNERSHIP_CHANGING`]). An attach-only
-    /// attempt adds its own words after the daemon's.
+    /// still bringing the chat up ([`OWNERSHIP_CHANGING`]) or taking it over
+    /// from the daemon before it. An attach-only attempt adds its own words
+    /// after the daemon's.
     pub fn is_ownership_changing(&self) -> bool {
-        self.recovery == Recovery::Retry && self.message.starts_with(OWNERSHIP_CHANGING)
+        self.recovery == Recovery::Retry
+            && [OWNERSHIP_CHANGING, crate::terminal_ipc::DAEMON_TAKING_OVER]
+                .iter()
+                .any(|refusal| self.message.starts_with(refusal))
     }
 
     pub fn retry(message: impl Into<String>) -> Self {
@@ -3495,6 +3499,39 @@ pub fn continue_after_cut(at: &str, cut: &crate::agent_execution::CutOff) -> Str
     text
 }
 
+/// How [`ask_again`] ends.
+const ASKED_AGAIN: &str = "This conversation may have lost its end when the computer went down, so what you were working on stands above once more. Some or all of it may be done even if nothing here says so. Look at the files and everything else it is about to find out.";
+
+/// `prompt` for a conversation that may have lost it with what it did about
+/// it, then `notice`, the prompt of cagents' own that has the agent go on. The
+/// prompt comes first, as a command is one only where it opens the message.
+#[cfg(feature = "host")]
+pub fn ask_again(prompt: &str, notice: &str) -> String {
+    let gap = if prompt.is_empty() { "" } else { "\n\n" };
+    format!("{prompt}{gap}{notice}\n\n{ASKED_AGAIN}")
+}
+
+/// What a message that another agent or cagents sent says of itself, before
+/// the end of its first line, where [`ask_again`] would say it of a person's.
+#[cfg(feature = "host")]
+pub const GIVEN_AGAIN: &str = "; given to you again, because you were cut off while working on it when the computer went down, and this conversation may have lost it: some or all of it may be done already, so find out before you do any of it again, and don't run again in the same way what may have brought the computer down";
+
+/// The prompt in what [`ask_again`] made of it, if `text` is that and the
+/// prompt has any words.
+fn asked_again(text: &str) -> Option<&str> {
+    let text = text.trim_end();
+    if !text.ends_with(ASKED_AGAIN) || internal_notice(text).is_some() {
+        return None;
+    }
+    // The notice is a few paragraphs, of which a later one can read as a
+    // notice by itself.
+    text.rmatch_indices("\n\n")
+        .take(6)
+        .filter(|(gap, _)| internal_notice(&text[gap + 2..]).is_some())
+        .last()
+        .map(|(gap, _)| &text[..gap])
+}
+
 /// What the daemon asks an automation's agent whose turn a sign-in that had
 /// ended stopped, once its account is signed in again.
 pub const CONTINUE_SIGNED_IN: &str = "Your account was signed out, and that stopped your turn before it finished. It is signed in again. Check what you had already done, then carry on with the task from where you left off.";
@@ -3592,6 +3629,15 @@ fn prompt_end(text: &str) -> Option<usize> {
 /// the first line of `text` ends. Every one of these is fixed text or ends in
 /// it, so where it ends is certain.
 fn leading_prompt(text: &str, line: usize) -> Option<(usize, Option<&'static str>)> {
+    let (length, notice) = leading_notice(text, line)?;
+    let again = text[length..]
+        .strip_prefix("\n\n")
+        .and_then(|added| added.strip_prefix(ASKED_AGAIN));
+    Some((again.map_or(length, |rest| text.len() - rest.len()), notice))
+}
+
+/// As [`leading_prompt`], without what [`ask_again`] adds.
+fn leading_notice(text: &str, line: usize) -> Option<(usize, Option<&'static str>)> {
     for (prompt, notice) in [
         (CONTINUE_AFTER_UPDATE, CONTINUED_AFTER_UPDATE_NOTICE),
         (CONTINUE_PAST_LIMIT, CONTINUED_PAST_LIMIT_NOTICE),
@@ -3648,6 +3694,9 @@ fn after_ended_commands(text: &str) -> Option<&str> {
 /// in its place: the person did not write it, so it must not read as their
 /// message. Its words stay in the notice's body for whoever opens it.
 ///
+/// A person's prompt that cagents gave the conversation again is their message
+/// as it was, without the words that are not theirs.
+///
 /// Messages between agents are the courier's, which seals them, so this
 /// recognizes only prompts that name no sender. A person who types one of
 /// these prompts word for word sees it as cagents' own, which claims
@@ -3656,13 +3705,20 @@ pub fn internal_prompt(item: &Item) -> Option<ItemContent> {
     let ItemContent::Text {
         text,
         thinking: false,
-        ..
+        phase,
     } = &item.content
     else {
         return None;
     };
     if item.role != Role::User {
         return None;
+    }
+    if let Some(prompt) = asked_again(text) {
+        return Some(ItemContent::Text {
+            text: prompt.into(),
+            thinking: false,
+            phase: *phase,
+        });
     }
     let (summary, body) = internal_notice(text)?;
     Some(ItemContent::Delivery {
@@ -3674,7 +3730,7 @@ pub fn internal_prompt(item: &Item) -> Option<ItemContent> {
     })
 }
 
-/// As [`internal_prompt`], in place. Whether `item` was one.
+/// As [`internal_prompt`], in place. Whether cagents worded any of `item`.
 pub fn recognize_internal_prompt(item: &mut Item) -> bool {
     match internal_prompt(item) {
         Some(content) => {
@@ -5139,7 +5195,7 @@ impl OpeningTitle {
     }
 
     pub fn from_text_with_images(text: &str, has_image: bool) -> Option<Self> {
-        let text = text.trim();
+        let text = asked_again(text).unwrap_or(text).trim();
         // What cagents or another agent sent names nothing the person asked,
         // nor does what stands in for a goal whose words were lost.
         if text.is_empty()

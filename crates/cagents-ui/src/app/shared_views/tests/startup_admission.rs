@@ -591,6 +591,18 @@ fn model(
     }
 }
 
+/// Lists the project of [`model`]'s channels, as the registry does. A pane is
+/// removed from no project the registry doesn't list. The snapshots leave it
+/// out, so that applying one doesn't open a folder that isn't there.
+fn list_project(app: &mut Cagents) {
+    app.workspace_model.projects = vec![crate::workspace_model::ModelProject {
+        repository: "/fixture-project".into(),
+        name: "Fixture".into(),
+        kind: Default::default(),
+        ordinal: 1,
+    }];
+}
+
 /// Drive the real initial-model and SeedView acknowledgement reducer routes.
 /// A Connected metadata snapshot alone does not yet admit the cached pane.
 fn admit(
@@ -1036,6 +1048,7 @@ fn resume_agent_left_without_pane(
     let read = app
         .apply_workspace_model_update(crate::app::workspace_model_sync::ModelUpdate::Read(model));
     settle(&mut app, read);
+    list_project(&mut app);
     drop(app.resume_saved_conversation(entry));
     let resumed = app.workspace.focused().unwrap();
     assert_eq!(
@@ -1309,6 +1322,7 @@ fn retained_agent_attach_fallback_preserves_draft_and_queue_across_preparation()
     let read = app
         .apply_workspace_model_update(crate::app::workspace_model_sync::ModelUpdate::Read(model));
     settle(&mut app, read);
+    list_project(&mut app);
 
     drop(app.resume_saved_conversation(entry));
     let attached = app.workspace.focused().unwrap();
@@ -1617,6 +1631,7 @@ fn closing_local_copy_of_fenced_pane_stays_local_until_canonical_proof_matches()
     assert!(!app.chat_awaiting_admission(canonical.id));
     assert_eq!(daemon.requests(), vec![live]);
 
+    list_project(&mut app);
     drop(app.update(Message::CloseCard(canonical.id)));
     assert!(!app.card_state(canonical.id).unwrap().existence.is_open());
     assert!(!app.workspace.order().any(|id| id == canonical.id));

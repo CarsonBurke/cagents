@@ -1233,7 +1233,7 @@ pub(super) fn finish(
     match finished {
         Ok(()) => {
             job.phase = UpdatePhase::Complete;
-            job.message = "Update installed; saved windows reopened".into();
+            job.message = updated(&job);
         }
         Err(ref error) => {
             job.phase = UpdatePhase::Failed;

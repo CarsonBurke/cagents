@@ -215,6 +215,7 @@ pub(in crate::host) fn reopen_parked(
         None,
         Some(&reconnect),
         None,
+        None,
     )?
     .into_response(host)?;
     drop(published);
@@ -382,6 +383,7 @@ fn restore_managed(
         None,
         None,
         Some(&reconnect),
+        None,
         None,
     )
     .and_then(|started| started.into_response(host));

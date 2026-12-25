@@ -136,6 +136,10 @@ REHEARSAL_FIXTURES = tuple(f"tests/fixtures/{fixture}" for fixture in (
     "chat-composer-claude.sh", "fixture-gh.sh", "rehearsal-codex.sh", "rehearsal-codex.py",
     "codex-tool-rows.py", "codex-permission-review.py", "terminal-escape-codex.py"))
 
+PROOF_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/prove-update", "scripts/prove_update_flushes.py",
+                 "scripts/prove_update_past.py", "scripts/prove_update_providers.py", "scripts/torture-restart", "scripts/git_ancestry.py",
+                 "scripts/script_loader.py")
+
 JOBS = (
     Job("native evidence", suites=(
         Suite("native evidence", "tests/native_evidence.py",
@@ -399,7 +403,8 @@ JOBS = (
               syntax=(("bash", "scripts/release"), ("bash", "scripts/publish-release"),
                       ("bash", "scripts/build-release-linux"))),
         Suite("release files", "tests/release_files.py",
-              sources=("scripts/release-files", "scripts/release-metadata", "scripts/script_loader.py")),
+              sources=("scripts/release-files", "scripts/release-metadata", "scripts/script_loader.py"),
+              reads=("src/terminal/ipc.rs",)),
         Suite("older releases for patches", "tests/fetch_older_releases.py",
               sources=("scripts/fetch-older-releases", "scripts/release-signatures.sh"),
               syntax=(("bash", "scripts/fetch-older-releases"),)),
@@ -432,9 +437,17 @@ JOBS = (
               sources=("scripts/release-actions", "scripts/release-github-tags.sh", "scripts/release-metadata",
                        ".github/workflows/release.yml", ".github/release-macos-steps", "scripts/check-update-sources",
                        "scripts/protocol_contract_source.py", "scripts/build-release-linux", "scripts/package-macos",
-                       ".github/release-runner-setup"),
+                       ".github/release-runner-setup", ".github/workflows/release-signing-key.yml"),
               syntax=(("bash", "scripts/release-actions"), ("bash", ".github/release-runner-setup"),
                       ("bash", ".github/release-macos-steps"))),
+        Suite("update status", "tests/release_status.py",
+              sources=("scripts/release-status", "scripts/release-metadata", "scripts/script_loader.py",
+                       "scripts/release-actions", "scripts/release-github-tags.sh", "scripts/publish-release",
+                       ".github/workflows/release-status.yml"),
+              # Installed builds read what it writes.
+              reads=("crates/cagents-stage/src/feed.rs", "crates/cagents-install/src/signature.rs",
+                     "crates/cagents-install/src/state.rs", "src/update/release-keys.pub",
+                     "packaging/update-status-keys/*")),
         Suite("GitHub status bootstrap", "tests/gh-pr-status.py", sources=LANDING),
         Suite("GitHub request telemetry", "tests/gh-observe.py",
               sources=("scripts/gh-observe", "scripts/script_loader.py")),
@@ -516,6 +529,17 @@ JOBS = (
               sources=("tests/fixtures/rehearsal-startup-bind.c",)),
         Suite("update rehearsal Codex peer", "tests/rehearse_codex.py",
               sources=(*CODEX_PEER, "tests/fixtures/rehearsal-codex.py", "tests/fixtures/codex-permission-review.py")),
+        # The proof's own rules: routes, comparisons, reports. The switches run
+        # only on fw16 (see "Proving updates" in docs/development.md).
+        Suite("update proof", "tests/prove_update.py", sources=PROOF_SCRIPTS),
+        Suite("update proof providers", "tests/prove_update_providers.py",
+              sources=(*PROOF_SCRIPTS, *REHEARSAL_FIXTURES, "tests/fixtures/fake-acp-agent.py",
+                       "tests/fixtures/fixture-acp.sh", "tests/fixtures/fixture-omp.sh",
+                       "tests/fixtures/omp-child-errors.py"),
+              reads=("src/chat.rs",)),
+        Suite("update proof computers", "tests/computers_ssh.py", sources=("tests/fixtures/computers-ssh.py",)),
+        Suite("update proof network", "tests/prove_network.py",
+              sources=("scripts/prove-network", "scripts/script_loader.py")),
     )),
 )
 

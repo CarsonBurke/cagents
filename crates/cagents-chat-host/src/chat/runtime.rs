@@ -804,9 +804,7 @@ struct Inner {
     prompt_cache: PromptCache,
     /// Also set while a stop is unconfirmed: either way no turn may start yet.
     compaction_pending: Arc<AtomicBool>,
-    /// Whether the courier may steer messages into the running turn, as the
-    /// actor last published it; see [`Actor::publish_activity`].
-    courier_steerable: Arc<AtomicBool>,
+    courier_steering: Arc<CourierSteering>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
     visible: Arc<AtomicBool>,
     observe_next: Arc<AtomicBool>,
@@ -1180,7 +1178,7 @@ struct Actor {
     agent_addresses: AgentAddresses,
     prompt_cache: PromptCache,
     compaction_pending: Arc<AtomicBool>,
-    courier_steerable: Arc<AtomicBool>,
+    courier_steering: Arc<CourierSteering>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
     tracked_compaction: Option<uuid::Uuid>,
     /// Set when [`Command::RunScheduled`] is accepted by the adapter, consumed
@@ -1613,16 +1611,27 @@ fn meets_turn(state: &Snapshot, stopping: bool, command: Command) -> Command {
     }
 }
 
+/// What the actor last published of the courier's way into a running turn;
+/// see [`Actor::publish_activity`].
+#[derive(Default)]
+struct CourierSteering {
+    /// Whether the courier may steer messages into the running turn now.
+    now: AtomicBool,
+    /// Whether the provider takes them into its turns at all.
+    turns: AtomicBool,
+}
+
 /// Whether the courier may start a turn: the conversation takes a prompt,
 /// and the provider holds nothing the person queued, which goes first.
 fn accepts_courier(state: &Snapshot) -> bool {
     accepts_prompt(state) && state.queued_messages.is_empty()
 }
 
-/// Whether the courier may steer messages into the running turn: its agent
-/// takes messages mid-turn, and the turn waits on nothing the person must
-/// answer, with nothing the person queued, which goes first. A turn that
-/// answers a correlated run is refused on the actor, which alone knows it.
+/// Whether the conversation leaves room for the courier to steer messages
+/// into the running turn: it waits on nothing the person must answer, with
+/// nothing the person queued, which goes first. Whether its agent takes them
+/// is the adapter's to say, not [`Capabilities::steer`](super::Capabilities),
+/// which is about the person's messages.
 fn accepts_courier_steer(state: &Snapshot) -> bool {
     state.ready
         && state.busy
@@ -1630,7 +1639,6 @@ fn accepts_courier_steer(state: &Snapshot) -> bool {
         && !state.exited
         && state.requests.is_empty()
         && state.queued_messages.is_empty()
-        && state.capabilities.steer
 }
 
 fn recognize_prompts<'a>(
