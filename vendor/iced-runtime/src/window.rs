@@ -13,6 +13,7 @@ use crate::task::{self, Task};
 pub use raw_window_handle;
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, WindowHandle};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static IN_BACKGROUND: AtomicBool = AtomicBool::new(false);
@@ -27,6 +28,62 @@ pub fn open_in_background() {
 /// Whether [`open_in_background`] was called.
 pub fn opens_in_background() -> bool {
     IN_BACKGROUND.load(Ordering::Relaxed)
+}
+
+struct InputHold {
+    generation: u64,
+    observer: Option<Box<dyn FnMut(&crate::core::Event)>>,
+}
+
+thread_local! {
+    static INPUT_HOLD: RefCell<InputHold> = const {
+        RefCell::new(InputHold {
+            generation: 0,
+            observer: None,
+        })
+    };
+}
+
+/// Holds user interaction events in the shell until [`release_input`] is
+/// called, notifying `on_event` of each held event as it arrives.
+///
+/// While input is held, widgets are not updated against frozen application
+/// state, so controlled widgets such as one-line text inputs do not overwrite
+/// earlier edits when the view rebuilds. Once [`release_input`] is called, the
+/// shell replays every held event in order, updating and rebuilding the view
+/// between events that produce messages.
+pub fn hold_input(on_event: impl FnMut(&crate::core::Event) + 'static) {
+    INPUT_HOLD.with_borrow_mut(|hold| {
+        hold.generation = hold.generation.wrapping_add(1);
+        hold.observer = Some(Box::new(on_event));
+    });
+}
+
+/// Stops holding user interaction events started by [`hold_input`].
+pub fn release_input() {
+    INPUT_HOLD.with_borrow_mut(|hold| {
+        hold.generation = hold.generation.wrapping_add(1);
+        hold.observer = None;
+    });
+}
+
+/// Whether user interaction events are currently held by [`hold_input`].
+pub fn is_holding_input() -> bool {
+    INPUT_HOLD.with_borrow(|hold| hold.observer.is_some())
+}
+
+/// Notifies the active [`hold_input`] observer of a held `event`, if any.
+pub fn observe_held_input(event: &crate::core::Event) {
+    let (generation, observer) = INPUT_HOLD
+        .with_borrow_mut(|hold| (hold.generation, hold.observer.take()));
+    if let Some(mut callback) = observer {
+        callback(event);
+        INPUT_HOLD.with_borrow_mut(|hold| {
+            if hold.generation == generation {
+                hold.observer = Some(callback);
+            }
+        });
+    }
 }
 
 /// An operation to be performed on some window.

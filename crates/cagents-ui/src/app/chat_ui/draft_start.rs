@@ -2034,6 +2034,7 @@ impl Cagents {
         };
         // Stopped somewhere else, the turn leaves them to the reader.
         runtime.observe_stopped_followups(&latest);
+        runtime.observe_access_failure(&latest);
         // The daemon says when the limit is gone. The look back covers a
         // turn it never judges, and a reset that passes without word of it.
         if runtime.followups_wait_for_usage(&latest) {
@@ -2051,6 +2052,11 @@ impl Cagents {
                 tokio::time::sleep(wait).await;
                 Message::ChatUi(Action::DispatchQueued(target))
             });
+        }
+        // A sign-in refusal or missing allowance would only fail these again
+        // until access returns or the reader chooses Send now.
+        if runtime.followups_wait_for_access(&latest).is_some() {
+            return Task::none();
         }
         // Nobody asked its provider, parked while idle, for anything since
         // these were restored, so they start it again themselves, once.

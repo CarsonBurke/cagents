@@ -9608,6 +9608,327 @@ fn a_followup_waits_while_its_account_is_out_of_usage() {
     }
 }
 
+/// Follow-ups held in this window wait when the conversation fails for lack
+/// of sign-in or usage allowance, reset any stale release from an earlier
+/// turn, keep withdraw/edit controls available, and go on explicit Send now.
+#[test]
+fn a_followup_waits_on_sign_in_or_no_allowance_and_allows_queue_controls() {
+    let cases = [
+        (
+            Provider::Codex,
+            "Authentication required. Please sign in again.".to_owned(),
+            "Queued · 1 · waiting for sign-in",
+            "Waiting for sign-in",
+            chat::failure::FailureKind::Authentication,
+        ),
+        (
+            Provider::Muse,
+            format!(
+                "{}model request failed: 402 Payment Required",
+                chat::ACP_NO_ALLOWANCE_PREFIX
+            ),
+            "Queued · 1 · waiting for usage",
+            "Waiting for usage",
+            chat::failure::FailureKind::NoAllowance,
+        ),
+    ];
+    for (provider, error, expected_title, expected_status, expected_kind) in cases {
+        let (mut app, card, target) = live_app_for(provider, Some("followup-access"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = true;
+            snapshot.capabilities.queue = false;
+        });
+        for text in ["first", "second", "third"] {
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .replace_draft(text_editor::Content::with_text(text));
+            drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
+        }
+        // A release from an earlier turn must not auto-fire into a fresh
+        // sign-in or no-allowance error.
+        let turn = chat_runtime(&app, card).snapshot.turn_generation;
+        app.chat_runtime_mut(target).unwrap().followups_go = Some(turn);
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = false;
+            snapshot.finished_at = chat::now_ms();
+            snapshot.error = Some(error.clone());
+        });
+        drop(app.dispatch_queued(target));
+
+        let (first_id, second_id) = {
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.commands.is_idle(), "{provider:?}: nothing is sent");
+            assert_eq!(runtime.followups_go, None, "{provider:?}: stale go cleared");
+            assert_eq!(
+                runtime.followups_wait_for_access(&runtime.snapshot),
+                Some(expected_kind),
+                "{provider:?}"
+            );
+            assert!(runtime.holds_messages(), "{provider:?}");
+            assert!(runtime.queue_held(), "{provider:?}");
+            assert!(runtime.can_send_now(), "{provider:?}");
+            assert_eq!(runtime.send_now_count(), 3, "{provider:?}");
+            assert_eq!(runtime.followups.len(), 3, "{provider:?}");
+            (runtime.followups[0].id, runtime.followups[1].id)
+        };
+        let shown = visible_text(&app, card);
+        assert!(
+            shown.iter().any(|text| text == expected_status),
+            "{provider:?}: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|text| text == "Send all now"),
+            "{provider:?}: {shown:?}"
+        );
+
+        // Withdraw removes the first waiting followup.
+        drop(app.handle_chat_ui(Action::RemoveQueued(target, QueueEntry::Local(first_id))));
+        assert_eq!(chat_runtime(&app, card).followups.len(), 2, "{provider:?}");
+
+        // Edit takes the second waiting followup back to the composer.
+        drop(app.handle_chat_ui(Action::TakeBackQueued(
+            target,
+            Some(QueueEntry::Local(second_id)),
+        )));
+        {
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.composer.text(), "second", "{provider:?}");
+            assert_eq!(runtime.followups.len(), 1, "{provider:?}");
+            assert_eq!(runtime.queue_title(1), expected_title, "{provider:?}");
+            assert_eq!(runtime.send_now_count(), 1, "{provider:?}");
+            assert!(runtime.can_send_now(), "{provider:?}");
+        }
+
+        // Send now releases and sends the remaining followup.
+        drop(app.handle_chat_ui(Action::SendQueuedNow(target)));
+        let sent = chat_runtime(&app, card)
+            .commands
+            .in_flight()
+            .expect("Send now dispatches the waiting followup");
+        assert_eq!(
+            sent.sent.as_deref().unwrap().trim(),
+            "third",
+            "{provider:?}"
+        );
+        settle(&mut app, card, Ok(()));
+        assert!(
+            chat_runtime(&app, card).followups.is_empty(),
+            "{provider:?}"
+        );
+    }
+}
+
+/// When sign-in recovers and clears `snapshot.error` (along with any stale
+/// local auth error), the waiting followup is dispatched automatically once
+/// and never twice.
+#[test]
+fn sign_in_recovery_sends_waiting_followup_once_even_with_stale_local_error() {
+    let (mut app, card, target) = live_app(Some("followup-login-recovery"));
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.capabilities.queue = false;
+    });
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("resume after login"));
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
+
+    let auth_failure = "Authentication required. Please sign in again.";
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = false;
+        snapshot.finished_at = chat::now_ms();
+        snapshot.error = Some(auth_failure.into());
+    });
+    app.chat_runtime_mut(target).unwrap().error = Some(auth_failure.into());
+    drop(app.dispatch_queued(target));
+    {
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle(), "waiting for sign-in");
+        assert_eq!(runtime.followups.len(), 1);
+        assert_eq!(runtime.queue_title(1), "Queued · 1 · waiting for sign-in");
+    }
+
+    republish(&handle, |snapshot| snapshot.error = None);
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    let sent_id = {
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.error, None, "stale local auth error cleared");
+        let sent = runtime
+            .commands
+            .in_flight()
+            .expect("sign-in recovery sends waiting followup");
+        assert_eq!(sent.sent.as_deref().unwrap().trim(), "resume after login");
+        assert_eq!(runtime.commands.waiting(), 0);
+        sent.id
+    };
+
+    // Repeated wakes or dispatch checks while in flight must not double-send.
+    drop(app.dispatch_queued(target));
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    {
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.commands.in_flight().map(|pending| pending.id),
+            Some(sent_id)
+        );
+        assert_eq!(runtime.commands.waiting(), 0);
+    }
+
+    settle(&mut app, card, Ok(()));
+    assert!(chat_runtime(&app, card).followups.is_empty());
+    drop(app.dispatch_queued(target));
+    assert!(chat_runtime(&app, card).commands.is_idle());
+}
+
+/// An ordinary non-auth, non-usage failure still lets waiting follow-ups
+/// advance automatically.
+#[test]
+fn an_ordinary_failure_still_advances_waiting_followups() {
+    let (mut app, card, target) = live_app(Some("followup-ordinary-failure"));
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.capabilities.queue = false;
+    });
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("try next step"));
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
+
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = false;
+        snapshot.finished_at = chat::now_ms();
+        snapshot.error = Some("Connection reset by peer".into());
+    });
+    drop(app.dispatch_queued(target));
+
+    let sent = chat_runtime(&app, card)
+        .commands
+        .in_flight()
+        .expect("ordinary failure does not hold followups");
+    assert_eq!(sent.sent.as_deref().unwrap().trim(), "try next step");
+    settle(&mut app, card, Ok(()));
+    assert!(chat_runtime(&app, card).followups.is_empty());
+}
+
+/// A Stop pressed by the reader still holds follow-ups waiting for the
+/// reader unchanged.
+#[test]
+fn a_user_stop_still_holds_followups_for_the_reader() {
+    let (mut app, card, target) = live_app(Some("followup-user-stop"));
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.capabilities.queue = false;
+    });
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("after stop"));
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
+
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = false;
+        snapshot.unknown_turn_stopped_by_reader = true;
+    });
+    drop(app.dispatch_queued(target));
+
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle(), "stop holds followups");
+    assert!(runtime.followups_wait_for_reader());
+    assert_eq!(runtime.followups_wait_for_access(&runtime.snapshot), None);
+    assert!(!runtime.holds_messages());
+    assert!(runtime.queue_held());
+    assert!(runtime.can_send_now());
+    assert_eq!(runtime.queue_title(1), "Queued · 1 · waiting for you");
+    assert_eq!(runtime.followups.len(), 1);
+}
+
+/// Edge cases for access-held follow-ups: a fresh access error observed in
+/// `latest` before `install_snapshot`, a local access error while scrolled up
+/// (`has_later = true`), and a local access error arriving via
+/// `CommandFinished` while `followups_go` is armed all keep the follow-up held.
+#[test]
+fn access_hold_survives_uninstalled_snapshot_scroll_and_command_error() {
+    let (mut app, card, target) = live_app(Some("followup-access-edge"));
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.capabilities.queue = false;
+    });
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("wait for auth"));
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
+
+    let auth_failure = "Authentication required. Please sign in again.";
+    let turn = chat_runtime(&app, card).snapshot.turn_generation;
+    app.chat_runtime_mut(target).unwrap().followups_go = Some(turn);
+    // Publish directly to the handle without refreshing the runtime first:
+    // `dispatch_queued` reads `handle.snapshot()` directly and must still
+    // clear stale `followups_go` and hold.
+    republish(&handle, |snapshot| {
+        snapshot.busy = false;
+        snapshot.finished_at = chat::now_ms();
+        snapshot.error = Some(auth_failure.into());
+    });
+    drop(app.dispatch_queued(target));
+    {
+        let runtime = chat_runtime(&app, card);
+        assert!(
+            runtime.commands.is_idle(),
+            "fresh latest error holds before install_snapshot"
+        );
+        assert_eq!(runtime.followups_go, None);
+        assert_eq!(runtime.followups.len(), 1);
+    }
+
+    // Scrolling up (`has_later = true`) must not release a local access error.
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.error = None;
+        snapshot.has_later = true;
+    });
+    app.chat_runtime_mut(target).unwrap().error = Some(auth_failure.into());
+    drop(app.dispatch_queued(target));
+    {
+        let runtime = chat_runtime(&app, card);
+        assert!(
+            runtime.commands.is_idle(),
+            "local auth error still holds while scrolled up"
+        );
+        assert_eq!(
+            runtime.followups_wait_for_access(&runtime.snapshot),
+            Some(chat::failure::FailureKind::Authentication)
+        );
+        assert_eq!(runtime.followups.len(), 1);
+    }
+
+    // A local access error reported via `CommandFinished` clears an armed
+    // `followups_go` before `CommandFinished` runs `dispatch_queued`.
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_later = false;
+        snapshot.error = None;
+    });
+    {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.error = None;
+        runtime.followups_go = Some(runtime.snapshot.turn_generation);
+    }
+    drop(app.chat_send(target, Command::SendQueuedNow, false));
+    settle(&mut app, card, Err(auth_failure.into()));
+    {
+        let runtime = chat_runtime(&app, card);
+        assert!(
+            runtime.commands.is_idle(),
+            "local CommandFinished auth error holds followups instead of auto-dispatching"
+        );
+        assert_eq!(runtime.followups_go, None);
+        assert_eq!(runtime.error.as_deref(), Some(auth_failure));
+        assert_eq!(runtime.followups.len(), 1);
+    }
+}
+
 /// A chat out of usage since `ago`, with one message waiting here for that
 /// and another account that has room.
 fn queued_out_of_usage(app: &mut Cagents, ago: u64) -> (CardId, Target) {
@@ -41222,33 +41543,143 @@ fn a_reissued_attachment_the_daemon_does_not_confirm_keeps_the_draft_for_retry()
     assert_draft_kept_without_copy(&mut f, &reissued);
 }
 
+/// Projects `change` of the pane the shared view lists, as the daemon's next
+/// publication of the conversation, and returns what it lists then.
+fn republish_live_shared_recovery(
+    f: &mut LiveSharedRecovery,
+    change: impl FnOnce(&mut chat::Session),
+) -> chat::Session {
+    f.model.sequence += 1;
+    f.model.views[0].revision += 1;
+    let CardKind::Chat(published) = &mut f.model.views[0].panes[0].kind else {
+        unreachable!()
+    };
+    change(published);
+    let published = published.clone();
+    drop(f.app.update(Message::WorkspaceModelObserved(Box::new(
+        super::super::workspace_model_sync::ModelUpdate::Read(f.model.clone()),
+    ))));
+    published
+}
+
+fn stored_recovery_chat(f: &LiveSharedRecovery) -> CardKind {
+    flush_session(&f.app);
+    f.app
+        .session
+        .as_ref()
+        .unwrap()
+        .operation_store()
+        .load_card(f.card, None)
+        .unwrap()
+        .unwrap()
+        .kind
+}
+
 #[test]
 fn a_new_shared_proof_cannot_attach_an_unnamed_actor_by_descriptor_alone() {
     let mut f = live_shared_recovery_fixture_for_identity(None);
     let target = project_live_shared_recovery(&mut f);
     let handle = live_shared_recovery_handle(&f);
-    let mut model = f.model.clone();
-    model.sequence += 1;
-    model.views[0].revision += 1;
-    let CardKind::Chat(reissued) = &mut model.views[0].panes[0].kind else {
-        unreachable!()
-    };
-    reissued.proof.as_mut().unwrap().host_incarnation = "reissued-daemon".into();
-    let reissued = reissued.clone();
-    drop(f.app.update(Message::WorkspaceModelObserved(Box::new(
-        super::super::workspace_model_sync::ModelUpdate::Read(model),
-    ))));
-    assert!(f.app.chat_ui.attempt(f.card).is_none());
-    drop(f.app.update(Message::ChatUi(Action::Ready(
-        target,
-        Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
-    ))));
+    let reissued = republish_live_shared_recovery(&mut f, |session| {
+        session.proof.as_mut().unwrap().host_incarnation = "reissued-daemon".into();
+    });
+    // Only the daemon can say that the actor owns this draft, so it is asked
+    // for its exact grant again rather than attached to.
+    let attempt = f.app.chat_ui.attempt(f.card).expect("the grant is asked");
+    assert!(matches!(&attempt.shared_attachment,
+        Some(SharedChatAttachment::Upgrade(session)) if session == &reissued));
+    let asked = attempt.target;
+    assert_ne!(asked, target);
+    answer_start(&mut f.app, target, Ok(handle));
+    assert_eq!(f.app.chat_ui.attempt(f.card).unwrap().target, asked);
+    assert_live_recovery_content(&f);
+
+    answer_start(&mut f.app, asked, Err("no such former chat".into()));
     assert!(f.app.chat_ui.attempt(f.card).is_none());
     assert!(matches!(
         f.app.cards.get(&f.card),
         Some(CardRuntime::Failed(message)) if message.contains("Retry to reconnect")
     ));
     assert_draft_kept_without_copy(&mut f, &reissued);
+}
+
+/// A new service publishes a chat it took over under its own proof first and
+/// with the conversation's name moments later. A window that never learned
+/// the name is still asking about the first by then.
+#[test]
+fn a_chat_named_while_its_upgrade_is_asked_about_reconnects_under_its_name() {
+    let mut f = live_shared_recovery_fixture_for_identity(None);
+    let target = project_live_shared_recovery(&mut f);
+    f.canonical = republish_live_shared_recovery(&mut f, |session| {
+        session.launch.session_id = Some(KNOWN_THREAD.into());
+    });
+    let attempt = f.app.chat_ui.attempt(f.card).expect("the name is asked");
+    assert!(matches!(&attempt.shared_attachment,
+        Some(SharedChatAttachment::Upgrade(session)) if session == &f.canonical));
+    let asked = attempt.target;
+    assert_ne!(asked, target);
+    assert_live_recovery_content(&f);
+    assert_eq!(stored_recovery_chat(&f), CardKind::Chat(f.source.clone()));
+
+    let handle = live_shared_recovery_handle(&f);
+    let checkpoint = f.app.update(Message::ChatUi(Action::Ready(
+        asked,
+        Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+    )));
+    drop(f.app.update(account_commit_reply(checkpoint)));
+    assert_live_recovery_content(&f);
+    let runtime = chat_runtime(&f.app, f.card);
+    assert!(runtime.connected());
+    assert_eq!(runtime.session, f.canonical);
+    f.app.persist();
+    assert_eq!(
+        stored_recovery_chat(&f),
+        CardKind::Chat(f.canonical.clone())
+    );
+    assert_eq!(f.app.session.as_ref().unwrap().last_error(), None);
+}
+
+/// Whatever keeps the window from reconnecting a chat, its store follows what
+/// the shared view lists. A store left behind refuses every later save of the
+/// pane, and a window with unsaved panes can't give way to a new version.
+#[test]
+fn a_chat_that_does_not_reconnect_after_an_upgrade_is_still_saved_as_its_view_lists_it() {
+    for superseded in [false, true] {
+        let mut f = live_shared_recovery_fixture_for_identity(None);
+        if superseded {
+            // Another launch is no upgrade of what this window holds.
+            project_live_shared_recovery(&mut f);
+            f.canonical = republish_live_shared_recovery(&mut f, |session| {
+                session.launch.session_id = Some(KNOWN_THREAD.into());
+                session
+                    .launch
+                    .recipe
+                    .arguments
+                    .push("--different-launch".into());
+            });
+        } else {
+            f.canonical.launch.session_id = Some(KNOWN_THREAD.into());
+            f.model.views[0].panes[0].kind = CardKind::Chat(f.canonical.clone());
+            let target = project_live_shared_recovery(&mut f);
+            answer_start(&mut f.app, target, Err("no such former chat".into()));
+        }
+        assert!(
+            matches!(f.app.cards.get(&f.card), Some(CardRuntime::Failed(_))),
+            "superseded: {superseded}"
+        );
+        f.app.persist();
+        assert_eq!(
+            stored_recovery_chat(&f),
+            CardKind::Chat(f.canonical.clone()),
+            "superseded: {superseded}"
+        );
+        assert_eq!(
+            f.app.session.as_ref().unwrap().last_error(),
+            None,
+            "superseded: {superseded}"
+        );
+        assert_inert_live_recovery_copy(&f);
+    }
 }
 
 #[test]

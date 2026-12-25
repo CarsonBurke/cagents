@@ -387,6 +387,38 @@ class Strikes(unittest.TestCase):
         self.assertEqual(first, second)
 
 
+class SavedText(unittest.TestCase):
+    PRINTED = "".join(f"T1-LINE-{number:06}\r\n" for number in range(1, 269))
+
+    def lost(self, saved, **options):
+        run = proof.Proof.__new__(proof.Proof)
+        run.options = SimpleNamespace(**{"way": "update", "strikes": None, "install": None, **options})
+        run.transcript_metrics = {"term-1": {**proof.torture.check_transcript_repeats(saved, "T1"), "printed": 268}}
+        failures = []
+        run.record_failure = lambda kind, area, detail, **_: failures.append((kind, detail))
+        run.verify_saved_text()
+        return failures
+
+    def test_what_was_not_written_out_is_a_failure(self):
+        lines = self.PRINTED.splitlines(keepends=True)
+        for saved, missing in (
+            (lines, None),
+            (lines[:179] + lines[180:], "line 180"),
+            (lines[:179] + lines[190:], "lines 180 to 190"),
+            (lines[1:], "line 1"),
+            (lines[:179], "lines 180 to 268"),
+            ([], "lines 1 to 268"),
+        ):
+            with self.subTest(missing=missing):
+                self.assertEqual(self.lost("".join(saved)), [] if missing is None else [
+                    ("terminal_text_lost", f"term-1: {missing} of 268 missing from what is saved of it")])
+
+    def test_only_a_killed_service_may_leave_some_out(self):
+        self.assertEqual(len(self.lost("", way="kill", install="release")), 1)
+        self.assertEqual(self.lost("", strikes=1), [])
+        self.assertEqual(self.lost("", way="kill"), [])
+
+
 class Steps(unittest.TestCase):
     def test_the_last_start_that_is_over_names_its_parts(self):
         said = "".join(
@@ -396,6 +428,10 @@ class Steps(unittest.TestCase):
         )
         self.assertEqual(proof.start_steps(said + "2026 INFO cagents_host::host: starting cagentsd\n"),
                          {"answering_ms": 14, "ready_ms": 529, "parts_ms": {"process": 0.2, "Work board": 1.3}})
+        parting = ("2026-12-25T13:24:13Z  INFO cagents_host::host::parting: let go for the daemon that takes this one's "
+                   "place closed_ms=3 took_ms=21 sessions=111 windows=1 without=[] remembered=true\n")
+        self.assertEqual(proof.start_steps(parting + said)["let_go"],
+                         {"closed_ms": 3, "took_ms": 21, "sessions": 111, "windows": 1})
         for half in ("", "starting cagentsd\n", "cagents daemon is ready ready_ms=5\n", said.rstrip()[:-3]):
             self.assertIsNone(proof.start_steps(half.splitlines(keepends=True)[-1] if half else half))
 

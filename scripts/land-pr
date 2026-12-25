@@ -208,11 +208,11 @@ def fetch_branches(root, *branches, timeout=None):
         raise Stop(1, f"{shlex.join(error.cmd)} failed: {error.stderr.strip()}") from error
 
 
-def gh(*args):
+def gh(*args, input=None):
     env = dict(os.environ, GH_PROMPT_DISABLED="1", GH_PAGER="cat", NO_COLOR="1")
     for variable in ("GH_REPO", "GH_FORCE_TTY"):
         env.pop(variable, None)
-    return subprocess.run(["gh", *args], capture_output=True, text=True, env=env, timeout=120)
+    return subprocess.run(["gh", *args], capture_output=True, text=True, env=env, input=input, timeout=120)
 
 
 def api(path):
@@ -220,6 +220,12 @@ def api(path):
     if result.returncode:
         raise Stop(1, f"GitHub read of {path} failed: {result.stderr.strip()}")
     return json.loads(result.stdout)
+
+
+def send(method, path, **fields):
+    """What gh made of a request to change something. The FIELDS go over standard
+    input: a squash message can be longer than Linux lets one argument be."""
+    return gh("api", "-X", method, path, "--input", "-", input=json.dumps(fields))
 
 
 def origin_repository(root):
@@ -262,6 +268,16 @@ def clean(message):
     return "\n".join(lines)
 
 
+def pr_commits(root, main, head):
+    """(message, parent count) of the commits HEAD has and MAIN lacks, oldest first.
+
+    From Git: for a branch that main was merged into, GitHub can go on listing
+    commits that main has had since."""
+    fields = git(root, "log", "-z", "--reverse", "--topo-order", "--format=%P%x00%B",
+                 f"{main}..{head}").stdout.split("\0")
+    return [(message, len(parents.split())) for parents, message in zip(fields[::2], fields[1::2])]
+
+
 def squash_message(number, title, commits):
     """Title and body from the PR's commits: (message, parent count) in order."""
     entries = []
@@ -284,16 +300,6 @@ def squash_message(number, title, commits):
         # An empty message would let GitHub substitute its own, trailers included.
         raise Stop(REFUSED, "the PR's commits leave an empty squash message; refusing")
     return title, body
-
-
-def pr_commits(repository, number):
-    commits = []
-    for page in range(1, 4):  # GitHub lists at most 250 commits.
-        batch = api(f"repos/{repository}/pulls/{number}/commits?per_page=100&page={page}")
-        commits += [(entry["commit"]["message"], len(entry.get("parents", []))) for entry in batch]
-        if len(batch) < 100:
-            break
-    return commits
 
 
 # ---- Preconditions ----------------------------------------------------------
@@ -1117,7 +1123,7 @@ def reword_description(repository, number, kept):
     body = api(f"repos/{repository}/pulls/{number}").get("body") or ""
     reworded = landing_checks.reword_closing(body, repository, kept)
     if reworded != body:
-        result = gh("api", "-X", "PATCH", f"repos/{repository}/pulls/{number}", "-f", f"body={reworded}")
+        result = send("PATCH", f"repos/{repository}/pulls/{number}", body=reworded)
         if result.returncode:
             raise Stop(1, f"GitHub refused the reworded description: {result.stderr.strip()}")
         sleep(LINK_SETTLE)
@@ -1531,8 +1537,8 @@ def clean_evidence(root, target):
 
 
 def merge(repository, number, head, title, body):
-    result = gh("api", "-X", "PUT", f"repos/{repository}/pulls/{number}/merge", "-f", f"sha={head}",
-                "-f", "merge_method=squash", "-f", f"commit_title={title}", "-f", f"commit_message={body}")
+    result = send("PUT", f"repos/{repository}/pulls/{number}/merge", sha=head, merge_method="squash",
+                  commit_title=title, commit_message=body)
     if result.returncode:
         error = result.stderr.strip()
         if "HTTP 409" in error:
@@ -1605,7 +1611,7 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
             if dirty and expect_head is not None:
                 raise Stop(CONFLICT, f"GitHub reports #{number} at {head[:12]} conflicting with {BASE}, though Git "
                            "merges it cleanly; run without --expect-head to have it merged in")
-            title, body = squash_message(number, pr["title"], pr_commits(repository, number))
+            title, body = squash_message(number, pr["title"], pr_commits(root, main, target))
             # Main's history then says a fix landed, for landings before the retest.
             body += "".join(f"\n\nRepairs #{issue}" for issue in fixes)
             title, body = (landing_checks.reword_closing(text, repository, kept, code=False)

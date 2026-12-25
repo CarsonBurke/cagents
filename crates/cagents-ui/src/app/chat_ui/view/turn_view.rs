@@ -900,6 +900,9 @@ impl Runtime {
                 (&agent.id, &agent.kind, &agent.description, &agent.model).hash(&mut hasher);
                 self.hash_agent_state(agent, &mut hasher);
             }
+            for child in &self.activity.children {
+                (child.agent, &child.name, &child.task).hash(&mut hasher);
+            }
             // The client replaces its map whenever it learns an address, and a
             // new handle brings its own.
             std::sync::Arc::as_ptr(&self.agent_addresses).hash(&mut hasher);
@@ -1840,6 +1843,12 @@ impl Runtime {
                     QueueTiming::Held
                 } else if self.update_holds {
                     QueueTiming::AfterUpdate
+                } else if let Some(kind) = self.followups_wait_for_access(&self.snapshot) {
+                    if kind == chat::failure::FailureKind::NoAllowance {
+                        QueueTiming::WithUsage
+                    } else {
+                        QueueTiming::WithSignIn
+                    }
                 } else if self.goes_on_after_limit() {
                     QueueTiming::WithUsage
                 } else if self.provider_stopped() && !self.silently_parked() {
@@ -2059,6 +2068,7 @@ impl Runtime {
                 Some(
                     QueueTiming::AfterUpdate
                     | QueueTiming::WithUsage
+                    | QueueTiming::WithSignIn
                     | QueueTiming::OnceRunning
                     | QueueTiming::OnceConnected
                     | QueueTiming::Held

@@ -107,13 +107,13 @@ class GitHub(unittest.TestCase):
             [f"jobs/{7000 + number}/logs", status, headers or {}, log]]
 
     def lanes(self, number, etag=None, prefix="Rust ", **ended):
-        """How run NUMBER's jobs stand: lane=None goes on, "success", or the log it failed with."""
+        """How run NUMBER's jobs stand: lane=None goes on, "success", "untaken" by any machine, or the log it failed with."""
         self.answers = [answer for answer in self.answers if f"runs/{100 + number}/" not in answer[0]]
         jobs = []
         for index, (lane, log) in enumerate(ended.items()):
-            conclusion = log if log in (None, "success", "cancelled") else "failure"
+            conclusion = log if log in (None, "success", "cancelled") else "cancelled" if log == "untaken" else "failure"
             jobs.append({"id": number * 1000 + index, "name": prefix + lane, "conclusion": conclusion,
-                         "steps": [{"name": "Test", "conclusion": conclusion}]})
+                         "steps": [] if log == "untaken" else [{"name": "Test", "conclusion": conclusion}]})
             if conclusion == "failure":
                 self.answers.insert(0, [f"jobs/{number * 1000 + index}/logs", 200, {}, log])
         body = json.dumps({"jobs": jobs})
@@ -635,20 +635,25 @@ Post job cleanup."""))
         self.read(wait=github_runs.QUIET)
         self.assertIn("could not all be read", quiet())
 
-    def test_a_daily_run_that_github_leaves_out_is_started_an_hour_late(self):
-        hour = 60 * 60
+    def nightly(self):
+        """The Mac's run becomes due each day. Returns when it next is, what `read` asks of it at a
+        time, and the paths that list its runs and start one."""
         self.commit("a nightly run", MAC, 'on:\n  schedule:\n    - cron: "41 9 * * *"\n')
         self.git("-C", str(self.repo), "update-ref", "refs/remotes/origin/main", "HEAD")
-        runs, start = "actions/workflows/macos.yml/runs?branch=main&per_page=20", "actions/workflows/macos.yml/dispatches"
 
         def asked(at):
             return [path for path in self.read(wait=at - self.now)[1] if "/workflows/" in path]
 
+        workflow = "actions/workflows/macos.yml"
+        return ((20 * 24 + 9) * 60 + 41) * 60, asked, f"{workflow}/runs?branch=main&per_page=20", f"{workflow}/dispatches"
+
+    def test_a_daily_run_that_github_leaves_out_is_started_an_hour_late(self):
+        hour = 60 * 60
+        due, asked, runs, start = self.nightly()
         # Yesterday's is long off the list of main's newest runs, and no run of a branch counts.
-        midnight = 20 * 24 * hour
-        due = midnight + 9 * hour + 41 * 60
         self.now = due - 24 * hour + 300
-        listed = [{"path": MAC, "event": "schedule", "head_branch": "main", "head_repository": {"full_name": REPOSITORY}, "created_at": self.stamp()}]
+        listed = [{"path": MAC, "run_number": 1, "event": "schedule", "head_branch": "main",
+                   "head_repository": {"full_name": REPOSITORY}, "created_at": self.stamp()}]
         self.answers = [["workflows/macos.yml/runs", 200, {}, json.dumps({"workflow_runs": listed})], [start, 204, {}, ""]]
         self.assertEqual(asked(due - 2 * hour), [runs], "yesterday's came")
         self.assertEqual(asked(due - hour), [], "which is remembered")
@@ -683,6 +688,68 @@ Post job cleanup."""))
         self.assertEqual(asked(due + 121 * hour + 1), [runs, start])
         self.assertEqual(asked(due + 97 * hour + 1), [runs, start])
         self.assertEqual(asked(due + 98 * hour + 1), [])
+
+    def test_a_daily_run_no_machine_took_says_nothing_and_is_started_again_an_hour_later(self):
+        hour = 60 * 60
+        due, asked, runs, start = self.nightly()
+        self.answers = [["workflows/macos.yml/runs", 200, {}, json.dumps({"workflow_runs": []})], [start, 204, {}, ""]]
+
+        def idle(number, **more):
+            self.run_at(number, "failure", path=MAC, **more)
+            self.lanes(number, prefix="", **{"macOS behavior": "untaken"})
+
+        self.now = due
+        self.run_at(1, "failure", path=MAC, event="schedule")
+        self.job(1, name="macOS behavior")
+        self.assertEqual(asked(due + 600), [])
+        failed, _ = self.read()
+        self.assertIn("macOS behavior: failed in Test", failed[MAC]["detail"])
+
+        # The next one leaves that failure as it was, and one that passed since cleared it.
+        self.now = due + 24 * hour
+        idle(2, event="schedule")
+        self.assertEqual(asked(due + 24 * hour + 600), [], "a machine may be long in coming")
+        known, _ = self.read()
+        self.assertEqual({name: known[MAC][name] for name in ("opening", "detail", "found")},
+                         {name: failed[MAC][name] for name in ("opening", "detail", "found")})
+        self.assertEqual(asked(due + 25 * hour - 300), [])
+        self.assertEqual(asked(due + 25 * hour + 601), [runs, start])
+        self.assertEqual(asked(due + 26 * hour), [], "once")
+        self.run_at(3, "success", path=MAC, event="workflow_dispatch")
+        idle(4, event="workflow_dispatch")
+        self.assertEqual(asked(due + 27 * hour), [])
+        known, _ = self.read()
+        self.assertIsNone(known[MAC]["detail"])
+        self.assertEqual(known[MAC]["passed"], self.commits[3])
+        self.assertIn("runs/103) passed at", known[MAC]["recovery"])
+        self.assertEqual(asked(due + 28 * hour + 1), [runs, start])
+
+        # A failure after it is told as ever, and the day's run has come.
+        self.run_at(4, "failure", path=MAC, attempt=2, event="workflow_dispatch")
+        self.job(4, name="macOS behavior")
+        self.assertEqual(asked(due + 29 * hour + 600), [])
+        self.assertIn("macOS behavior: failed in Test", self.read()[0][MAC]["detail"])
+        self.assertEqual(asked(due + 48 * hour), [])
+
+    def test_a_daily_run_no_machine_took_hides_no_failure(self):
+        self.run_at(1, "success", path=MAC, event="schedule")
+        self.run_at(2, "failure", path=MAC, event="schedule")
+        self.job(2, name="macOS behavior")
+        self.run_at(3, "failure", path=MAC, event="workflow_dispatch")
+        self.lanes(3, prefix="", **{"macOS behavior": "untaken"})
+        known, _ = self.read()
+        self.assertIn("macOS behavior: failed in Test", known[MAC]["detail"], "nobody read the one before it yet")
+        self.assertEqual(known[MAC]["passed"], self.commits[1])
+
+        # A job that ran until GitHub stopped it had a machine, and so did one that failed.
+        for attempt, (jobs, said) in enumerate([
+                ({"macOS behavior": "cancelled"}, "No job failed"),
+                ({"Another": "untaken", "macOS behavior": stamped("##[error]No such file")}, "macOS behavior: failed in Test")], 1):
+            self.run_at(4, "failure", path=MAC, attempt=attempt, event="schedule")
+            self.lanes(4, prefix="", **jobs)
+            known, _ = self.read()
+            self.assertIn(said, known[MAC]["detail"])
+            self.assertNotIn("idle", known[MAC])
 
     def test_the_files_no_rust_run_is_for_are_the_workflows_own(self):
         listed = (ROOT / COMPILES).read_text().partition("paths-ignore:\n")[2]

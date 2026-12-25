@@ -432,7 +432,12 @@ impl Cagents {
         if runtime.send_now_skips_usage() {
             return self.send_queue_before_usage(target);
         }
-        if runtime.followups_wait_for_reader() {
+        if runtime.followups_wait_for_reader()
+            || (!runtime.update_holds
+                && runtime
+                    .followups_wait_for_access(&runtime.snapshot)
+                    .is_some())
+        {
             runtime.send_followups();
             // What the provider holds has waited longer: the turn it
             // starts sends these when it ends.
@@ -3524,6 +3529,9 @@ impl Cagents {
                         // unconnected as it was, for the reason it was.
                         } else if !(unasked || reading && runtime.disconnected) {
                             runtime.commands.failed_with(&pending, &error);
+                            if Runtime::access_failure_kind(provider, &error).is_some() {
+                                runtime.followups_go = None;
+                            }
                             runtime.note(error.clone());
                             runtime.error = Some(error);
                         }
