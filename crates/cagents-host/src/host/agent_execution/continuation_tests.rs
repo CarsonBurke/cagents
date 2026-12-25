@@ -6235,6 +6235,32 @@ fn the_persons_move_cancels_nothing_their_provider_scheduled() {
     chat.assert_stays(1);
 }
 
+/// Trying again can't help where the account they picked has other messages in
+/// the conversation, so they aren't told to.
+#[test]
+fn the_person_is_told_that_the_chat_differs_on_the_account_they_chose() {
+    if isolated("host::agent_execution::continuation::tests::the_person_is_told_that_the_chat_differs_on_the_account_they_chose").is_some() {
+        return;
+    }
+    let chat = Limited::held("0", |_, _| {});
+    chat.run_out();
+    chat.settled();
+    let copy = chat.history(&chat.accounts.other);
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::write(&copy, "another conversation\n").unwrap();
+    assert_eq!(
+        chat.continue_on(chat.chat.id, &chat.accounts.other),
+        Err(HISTORY_DIFFERS.into())
+    );
+    chat.assert_stays(1);
+    assert_eq!(chat.starts(&chat.accounts.other), 0);
+    assert_eq!(
+        std::fs::read_to_string(copy).unwrap(),
+        "another conversation\n"
+    );
+    assert!(chat.wait().is_some(), "it still waits for its own account");
+}
+
 /// The account they picked can't open the conversation.
 #[test]
 fn the_persons_move_that_fails_leaves_the_conversation_where_it_was() {

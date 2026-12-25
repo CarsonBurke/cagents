@@ -141,6 +141,8 @@ const FOLLOW_UP_FIRST: Duration = Duration::from_secs(5 * 60);
 const NOT_OPEN: &str = "This chat isn't open any more. Open it again, then try again.";
 const WORKS_AGAIN: &str = "The account this chat is on works again. Send a message to go on.";
 const COULD_NOT_MOVE: &str = "The chat didn't move to that account. Try again in a moment.";
+const HISTORY_DIFFERS: &str =
+    "That account has this chat with different messages, so the chat stays where it is.";
 /// Added where they took an agent over for a move that then failed.
 const TAKEN_OVER: &str =
     "What started this agent no longer follows it, so what it does next is up to you.";
@@ -2128,13 +2130,19 @@ impl<'a> Attempt<'a> {
                 let account = choice.account.id();
                 // One whose history still can't be read after so many attempts
                 // may never be. The others, or its own account, are left.
-                if picked.is_none()
-                    && (history_refused(source, &choice.account)
-                        || self.is_last_attempt() && !can_stage(source, &choice.account))
+                if history_refused(source, &choice.account)
+                    || picked.is_none()
+                        && self.is_last_attempt()
+                        && !can_stage(source, &choice.account)
                 {
-                    tracing::info!(%chat, "a limited conversation's history can't go to another account; looking on without that one");
+                    tracing::info!(%chat, "a limited conversation's history can't go to another account");
                     return Outcome {
-                        after: After::Look,
+                        // Only the person's own choice has no other to look for.
+                        after: if picked.is_some() {
+                            After::Refused
+                        } else {
+                            After::Look
+                        },
                         closed_to: Some(account),
                         ..*outcome
                     };
@@ -3033,6 +3041,7 @@ fn carry_picked(
             _ if outcome.moved => Err(
                 "The chat is on that account now, but it couldn't be asked to go on. Send it a message to continue.".into(),
             ),
+            _ if outcome.closed_to.is_some() => Err(HISTORY_DIFFERS.into()),
             After::Look | After::Refused if tries < TRIES => {
                 if let Some(successor) = &outcome.successor {
                     chat = successor.id;

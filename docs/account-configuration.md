@@ -405,7 +405,8 @@ in a different file. A branch stays if a chat it goes on from went back to an
 earlier message, was compressed, is in a different file on the other account or
 isn't saved whole. At a usage limit a chat that has to stay waits for its own
 account's reset, and so does one of either provider that has different messages
-on the other account. Omp handles its own account rotation. Shell terminals
+on the other account. If you choose that account yourself, the chat stays and
+says so. Omp handles its own account rotation. Shell terminals
 retain their launch homes for their lifetime.
 
 A Claude chat takes along the directory Claude keeps beside its
