@@ -1649,7 +1649,7 @@ impl Codex {
                             self.goals.turn_began();
                         }
                         // Without it, a refusal asks again.
-                        if self.submissions.turn_started()
+                        if self.submissions.turn_started(turn_id)
                             && let Err(error) = self.read_queue(&mut step)
                         {
                             tracing::debug!(%error, "Could not read the queue a turn may have used");
