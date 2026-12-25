@@ -798,15 +798,11 @@ fn to_agent(
 /// Has every message to `agent` that waits to become one of its runs take
 /// its place, before a follow-up accepted after them. An error says why one
 /// cannot yet.
-///
-/// `limited` is whether a usage limit stops the agent's own conversation,
-/// as the caller judged it for the follow-up.
 pub(super) fn hand_earlier(
     host: &SharedHost,
     registry: &SharedRegistry,
     origin: &crate::agent_execution::Origin,
     agent: crate::model::AgentId,
-    limited: bool,
 ) -> Result<(), String> {
     let seal = host
         .services()
@@ -822,7 +818,7 @@ pub(super) fn hand_earlier(
         else {
             return Ok(());
         };
-        let why = match to_agent(host, registry, &seal, &message, limited, true)?.into_receipt() {
+        let why = match to_agent(host, registry, &seal, &message, false, true)?.into_receipt() {
             Some(Handoff::Run { .. } | Handoff::Ended { .. } | Handoff::Unknown { .. }) => continue,
             None => {
                 let store = registry.lock().unwrap_or_else(|p| p.into_inner());
