@@ -93,6 +93,7 @@ fn saved_commands(operation: commands::Request, populated: bool) -> commands::Re
                     routing: None,
                     accepted_ms: 1,
                     state: State::Succeeded,
+                    waits_for_slot: false,
                 })
                 .into_iter()
                 .collect(),

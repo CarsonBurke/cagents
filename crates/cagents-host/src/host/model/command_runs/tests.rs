@@ -796,3 +796,57 @@ fn a_command_runs_in_each_worktree_and_numbers_agents_of_one_name() {
         RunOutcome::AlreadyRunning(run) if run.agent == first.id
     ));
 }
+
+/// A command accepted while every agent slot is taken says that it waits,
+/// wherever it is read, until it has one.
+#[test]
+fn a_command_run_says_it_waits_for_an_agent_slot() {
+    let mut fixture = Fixture::new();
+    fixture
+        .registry
+        .use_concurrency(crate::agent_execution::concurrency::Setting::fixed(1));
+    let holder = fixture
+        .registry
+        .submit_agent(
+            &Origin::User,
+            &execution(&fixture.project, None, Uuid::new_v4()),
+            1,
+        )
+        .unwrap();
+    let request = fixture.request();
+    let accepted = fixture.submit(&Origin::User, &request, 2).unwrap();
+    let id = accepted.accepted.unwrap().run.id;
+    assert!(matches!(
+        accepted.outcome,
+        RunOutcome::ContinuedInBackground(run) if run.waits_for_slot
+    ));
+    let waits = |fixture: &Fixture| {
+        let registry = &fixture.registry;
+        let run = registry.command_run(&Origin::User, id).unwrap();
+        let listed = registry
+            .command_run_history(&Origin::User, fixture.command, None, 10)
+            .unwrap();
+        assert_eq!(listed, std::slice::from_ref(&run.summary));
+        run.summary.waits_for_slot
+    };
+    assert!(waits(&fixture));
+    assert!(matches!(
+        fixture.registry.replay_command_run(&Origin::User, &request),
+        Ok(Some(RunOutcome::Replayed(run))) if run.waits_for_slot
+    ));
+
+    fixture
+        .registry
+        .update_agent_run(
+            holder.run.id,
+            holder.run.revision,
+            Update::Finished {
+                state: State::Failed,
+                result: Default::default(),
+            },
+            3,
+        )
+        .unwrap();
+    assert!(fixture.registry.take_agent_slot(id).unwrap());
+    assert!(!waits(&fixture));
+}

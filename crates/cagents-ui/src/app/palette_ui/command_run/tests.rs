@@ -47,6 +47,68 @@ fn finish(app: &mut Cagents, response: Response) {
     });
 }
 
+fn accepted_run(command: Uuid) -> crate::commands::RunSummary {
+    crate::commands::RunSummary {
+        id: crate::model::RunId::new(),
+        agent: AgentId::new(),
+        provenance: crate::commands::CommandRun {
+            command,
+            revision: 1,
+            hook: None,
+            cause_chain: Default::default(),
+        },
+        origin: crate::agent_execution::Origin::User,
+        subject: None,
+        input: None,
+        project: "/work/app".into(),
+        session: Session::Foreground,
+        routing: None,
+        accepted_ms: 1,
+        state: crate::agent_execution::State::Accepted,
+        waits_for_slot: false,
+    }
+}
+
+/// One accepted while every agent slot is taken hasn't started, in the palette
+/// or after it closed.
+#[test]
+fn a_run_waiting_for_an_agent_slot_does_not_say_it_started() {
+    let ask = summary("Ask", Accepts::Nothing, None);
+    let started = accepted_run(ask.id);
+    let waiting = crate::commands::RunSummary {
+        waits_for_slot: true,
+        ..started.clone()
+    };
+    let subject = Some("pull request #42");
+    assert_eq!(
+        headline(&RunOutcome::Started(started), subject),
+        "Started on pull request #42."
+    );
+    const WAITS: &str =
+        "Waiting for a free agent slot. It starts on pull request #42 once there is one.";
+    for outcome in [
+        RunOutcome::Started(waiting.clone()),
+        RunOutcome::AlreadyRunning(waiting.clone()),
+        RunOutcome::ContinuedInBackground(waiting.clone()),
+    ] {
+        assert_eq!(headline(&outcome, subject), WAITS);
+    }
+
+    let mut app = app_with(vec![ask.clone()]);
+    let _ = app.update_palette(super::super::Action::OpenCommands);
+    let _ = app.update_command_run(Action::Choose(ask.id));
+    let key = flow(&app).last.as_ref().unwrap().idempotency_key;
+    let _ = app.update_palette(super::super::Action::Close);
+    let _ = app.update_command_run(Action::Finished {
+        key,
+        result: Arc::new(Ok(Response::Run(Box::new(RunOutcome::Started(waiting))))),
+    });
+    assert_eq!(
+        app.status.as_ref().map(|notice| notice.message.as_str()),
+        Some(waits_for_slot(None).as_str())
+    );
+}
+
 #[test]
 fn a_row_says_what_the_command_runs_on_or_asks_for() {
     let here = Context {
@@ -1274,26 +1336,7 @@ fn an_argument_is_kept_until_its_run_starts() {
     use super::super::Action as Palette;
     let ask = summary("Ask", Accepts::Nothing, Some("Question"));
     let refused = || Response::Refused(RunError::NoEligibleAccount { earliest: None });
-    let started = || {
-        Response::Run(Box::new(RunOutcome::Started(crate::commands::RunSummary {
-            id: crate::model::RunId::new(),
-            agent: AgentId::new(),
-            provenance: crate::commands::CommandRun {
-                command: ask.id,
-                revision: 1,
-                hook: None,
-                cause_chain: Default::default(),
-            },
-            origin: crate::agent_execution::Origin::User,
-            subject: None,
-            input: None,
-            project: "/work/app".into(),
-            session: Session::Foreground,
-            routing: None,
-            accepted_ms: 1,
-            state: crate::agent_execution::State::Accepted,
-        })))
-    };
+    let started = || Response::Run(Box::new(RunOutcome::Started(accepted_run(ask.id))));
     let mut app = app_with(vec![ask.clone()]);
     let _ = app.update_palette(Palette::OpenCommands);
     let _ = app.update_command_run(Action::Choose(ask.id));
