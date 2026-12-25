@@ -3316,6 +3316,37 @@ fn definition_references_and_hover_apply_only_the_current_reply() {
     assert!(app.tab(card).unwrap().lsp_error.is_none());
 }
 
+/// F12 and Shift+F12 without a server say why; completion stays silent.
+#[test]
+fn a_definition_or_references_request_without_a_server_says_why() {
+    use cagents_ui_kit::repository_widget::EditorLspAction as Action;
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("notes.txt"), "abc\n").unwrap();
+    let mut app = editor();
+    let card = add(
+        &mut app,
+        directory.path().to_str().unwrap(),
+        Some("notes.txt"),
+    );
+    load_selected(&mut app, card);
+    assert!(app.tab(card).unwrap().attachment.document.is_none());
+
+    drop(app.update(language(card, Action::Complete)));
+    assert_eq!(app.notices_text(), None);
+
+    for (assistance, says) in [
+        (false, "Language servers are off. Turn them on in Settings."),
+        (true, "No language server is set up for notes.txt."),
+    ] {
+        app.language_server_assistance = assistance;
+        for action in [Action::Definition(None), Action::References(None)] {
+            app.set_notice(NoticeSource::LanguageServer, None);
+            drop(app.update(language(card, action)));
+            assert_eq!(app.notices_text().as_deref(), Some(says));
+        }
+    }
+}
+
 /// #7817: a reply superseded by a newer document version, or by a newer
 /// request, is not an error; a real failure is, and clears once the server
 /// reports it is answering again.

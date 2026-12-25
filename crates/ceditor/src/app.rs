@@ -359,6 +359,8 @@ enum NoticeSource {
     FileReveal,
     /// Why Save as asks for a place again.
     SaveAs,
+    /// Why the definition or references asked for can't be looked up.
+    LanguageServer,
 }
 
 struct SourcedNotice {

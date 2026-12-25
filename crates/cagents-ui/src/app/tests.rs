@@ -13942,6 +13942,64 @@ fn publish_test_completions(
 // A current-thread runtime is entered, never driven, by these tests.
 // Registration has a real manager version/request ID, while discovery and
 // server tasks cannot run; response injection exercises App admission only.
+/// F12, Ctrl+click and Shift+F12 are asked for by hand, so a file no server
+/// can answer for says why; completion, which also comes from typing, doesn't.
+#[test]
+fn a_definition_or_references_request_without_a_server_says_why() {
+    use context_sections::Section;
+    use repository_widget::EditorLspAction as Action;
+    const NONE_SET_UP: &str = "No language server is set up for this file.";
+    let mut app = context_inspector_test_app(true);
+    app.settings.language_servers = Vec::new();
+    app.lsp_ui.manager = LspManager::new(Vec::new());
+    let card = app.workspace.focused().unwrap();
+    let (runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "tail\n");
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    drop(app.drain_lsp_intents(card));
+    assert!(app.lsp_document(card).is_none());
+    let ask = |app: &mut Cagents, action| {
+        app.status = None;
+        app.context_sections.set_open(Section::Problems, false);
+        app.context_sections.set_open(Section::Locations, false);
+        drop(app.update(Message::Repository(RepositoryAction::Language {
+            card,
+            action,
+        })));
+        app.status.as_ref().map(|notice| notice.message.clone())
+    };
+    let asked = || {
+        [
+            Action::Definition(None),
+            Action::Definition(Some(LspPosition::new(0, 1))),
+            Action::References(None),
+            Action::References(Some(LspPosition::new(0, 1))),
+        ]
+    };
+
+    for action in asked() {
+        assert_eq!(ask(&mut app, action).as_deref(), Some(NONE_SET_UP));
+        assert!(!app.context_sections.is_open(Section::Locations));
+        assert!(!app.context_sections.is_open(Section::Problems));
+    }
+    assert_eq!(ask(&mut app, Action::Complete), None);
+
+    // A server that should be there is explained where it can be retried.
+    lsp_state(&mut app, card)
+        .context
+        .set_status(LspStatus::Missing {
+            server: "rust".into(),
+            program: "rust-analyzer".into(),
+        });
+    for action in asked() {
+        assert_eq!(ask(&mut app, action), None);
+        assert!(app.context_sections.is_open(Section::Problems));
+        assert!(!app.context_sections.is_open(Section::Locations));
+    }
+    assert_eq!(ask(&mut app, Action::Complete), None);
+    assert!(!app.context_sections.is_open(Section::Problems));
+}
+
 fn completion_intent_fixture() -> (Cagents, CardId, LspDocumentId) {
     completion_intent_fixture_text("tail\n", false)
 }

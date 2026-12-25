@@ -973,6 +973,35 @@ impl Cagents {
         Task::none()
     }
 
+    /// Answers a definition or references request no server can: a server
+    /// that is missing, refused or stopped is explained in Problems, and a
+    /// file none is set up for in a line. `None` when the request can go
+    /// ahead. Only for what the reader asked for by hand; completion while
+    /// typing stays silent.
+    fn explain_no_language_server(&mut self, card: CardId) -> Option<Task<Message>> {
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        if !runtime.editable_surface_visible() {
+            return None;
+        }
+        match self.lsp_context(card)?.status.as_ref()? {
+            LspStatus::Missing { .. }
+            | LspStatus::Unavailable { .. }
+            | LspStatus::Failed { .. } => {
+                Some(self.reveal_context_section(card, context_sections::Section::Problems))
+            }
+            LspStatus::Disabled if self.lsp_document(card).is_none() => {
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    "No language server is set up for this file.",
+                ));
+                Some(Task::none())
+            }
+            LspStatus::Disabled | LspStatus::Starting | LspStatus::Ready => None,
+        }
+    }
+
     /// The files editor panes other than `card` hold unsaved edits of.
     fn unsaved_editor_files(&self, card: CardId) -> Vec<PathBuf> {
         self.cards
@@ -1054,6 +1083,9 @@ impl Cagents {
                     runtime.clear_context_menu_at();
                 }
                 self.reconcile_completion_intent(card);
+                if let Some(explained) = self.explain_no_language_server(card) {
+                    return explained;
+                }
                 let Some(doc) = self.lsp_document(card) else {
                     return Task::none();
                 };
@@ -1116,6 +1148,10 @@ impl Cagents {
             Action::References(at) => {
                 if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
                     runtime.clear_context_menu_at();
+                }
+                if let Some(explained) = self.explain_no_language_server(card) {
+                    self.reconcile_completion_intent(card);
+                    return explained;
                 }
                 let reveal =
                     self.reveal_context_section(card, context_sections::Section::Locations);

@@ -1867,6 +1867,7 @@ impl Editor {
             return Task::none();
         }
         self.language_server_assistance = enabled;
+        self.set_notice(NoticeSource::LanguageServer, None);
         let ids: Vec<_> = self.tabs.iter().map(|tab| tab.id).collect();
         let mut tasks = Vec::new();
         if enabled {

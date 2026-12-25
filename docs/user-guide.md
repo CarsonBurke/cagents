@@ -1919,6 +1919,8 @@ the moment an alert is sent can lose or repeat it.
   unless macOS uses it to switch input sources, where **Option+Escape** does; arrow keys choose a
   result and **Tab** or **Enter** applies it. Hover over a symbol for details,
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
+  Without a server to ask, they say that none is set up for the file, or open
+  **Problems** when one is missing or stopped.
   **Alt+Shift+F**, or **Format file** in the context menu, lays the file out the way
   its language server does.
 - **Shift+F6**, or **Rename symbol** in the context menu, renames the symbol at
