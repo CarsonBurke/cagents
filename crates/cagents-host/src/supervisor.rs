@@ -1848,6 +1848,9 @@ struct LineState {
     unfit: Option<Unfit>,
     /// The same, while it isn't clear whether that was its fault.
     doubted: Option<Unfit>,
+    /// A version that was excused from doubt, so a put-off retry still marks it
+    /// as tried again rather than looping forever.
+    excused: Option<PathBuf>,
     /// Asked for while this daemon is on trial. Its turn comes once this one is
     /// healthy.
     after_trial: Option<PathBuf>,
@@ -2036,10 +2039,8 @@ impl Line {
             };
         }
         state.unfit = None;
-        state.want(Replace {
-            program,
-            again: false,
-        });
+        let again = state.excused.as_deref() == Some(program.as_path());
+        state.want(Replace { program, again });
         self.say_so();
         Ok(())
     }
@@ -2087,6 +2088,7 @@ impl Line {
     fn follow(&self, go: &Go) {
         let mut state = self.change();
         state.supervised = true;
+        state.excused = None;
         state.deaths = (go.deaths >= TOLD_FROM).then(|| Dying {
             times: go.deaths,
             until: Instant::now() + SOON,
@@ -2145,6 +2147,7 @@ impl Line {
             %reason,
             "the other version wasn't at fault, so it is tried again"
         );
+        state.excused = Some(program.clone());
         state.want(Replace {
             program,
             again: true,
@@ -2156,6 +2159,7 @@ impl Line {
         let mut state = self.change();
         state.instead = None;
         state.trial = None;
+        state.excused = None;
         state.unselected = true;
     }
 
@@ -2201,6 +2205,7 @@ impl Line {
     fn stay_alone(&self) {
         let mut state = self.change();
         state.supervised = false;
+        state.excused = None;
         let wanted = state.wanted.take().map(|replace| replace.program);
         if let Some(program) = state.after_trial.take().or(wanted) {
             state.unfit = Some(Unfit {
@@ -2254,6 +2259,7 @@ impl Line {
         let mut state = self.change();
         if let Some(Replace { program, .. }) = state.wanted.take() {
             tracing::warn!(program = %program.display(), %reason, "another version doesn't take this daemon's place");
+            state.excused = None;
             state.unfit = Some(Unfit { program, reason });
         }
     }
@@ -2845,6 +2851,21 @@ mod tests {
         let replace = heard_first(&line).unwrap().replace.unwrap();
         assert_eq!(
             replace,
+            Replace {
+                program: "/versions/two/bin/cagentsd".into(),
+                again: true,
+            }
+        );
+
+        // If that retry is put off (e.g. an installer held the fence), asking
+        // for the same version again still carries `again: true` so it cannot
+        // loop indefinitely.
+        line.put_off();
+        assert_eq!(line.wanted(), None);
+        assert_eq!(line.replace("/versions/two/bin/cagentsd".into()), Ok(()));
+        let retried = heard_first(&line).unwrap().replace.unwrap();
+        assert_eq!(
+            retried,
             Replace {
                 program: "/versions/two/bin/cagentsd".into(),
                 again: true,

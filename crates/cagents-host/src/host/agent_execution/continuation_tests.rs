@@ -6360,7 +6360,7 @@ fn a_mode_picked_during_a_long_turn_stays_picked() {
     assert!(shown.is_some_and(|mode| mode != "bypassPermissions"));
     assert!(handle.turn_state().running);
     let chats = host.services().unfinished().unwrap();
-    chats.pick_mode(&conversation_of(&session), "bypassPermissions");
+    chats.pick_mode(session.id, &conversation_of(&session), "bypassPermissions");
     for _ in 0..3 {
         see_picked_modes(host);
     }
@@ -10017,6 +10017,35 @@ fn a_mode_still_on_its_way_at_an_update_is_kept_once_it_arrives() {
     assert_eq!(chat.mode_kept(&conversation).as_deref(), Some("plan"));
 }
 
+/// Its process ends with this daemon, and the next one opens it again.
+#[test]
+fn a_mode_changed_just_before_an_update_is_kept() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_mode_changed_just_before_an_update_is_kept",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    chat.courier = None;
+    let id = chat.chat.id;
+    let conversation = chat.named(id);
+    chat.choose_mode(id, "plan");
+    eventually("the chosen mode being kept", || {
+        last_look(&chat.host, id);
+        chat.mode_kept(&conversation).as_deref() == Some("plan")
+    });
+    chat.takes_mode_unseen("acceptEdits");
+    assert_eq!(chat.mode_kept(&conversation).as_deref(), Some("plan"));
+    let gone = parting::let_go(&chat.host);
+    assert!(matches!(gone, crate::supervisor::LetGo::Done(..)));
+    assert_eq!(
+        chat.mode_kept(&conversation).as_deref(),
+        Some("acceptEdits")
+    );
+}
+
 /// Its provider can start in another mode than its launch names, which nobody
 /// chose.
 #[test]
@@ -12193,6 +12222,30 @@ fn a_chat_started_in_full_access_has_it_again_after_an_account_that_refuses_it()
     assert_eq!(chat.mode(id).as_deref(), Some("yolo"));
     let last = chat.works_then_moves(id, &third);
     assert_eq!(chat.mode(last).as_deref(), Some("yolo"));
+}
+
+/// Codex confirms the thread before it answers to the mode, so its refusal can
+/// come once the chat is open there.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_account_that_refuses_full_access_late_does_not_take_the_chat_over() {
+    if isolated("host::agent_execution::continuation::tests::an_account_that_refuses_full_access_late_does_not_take_the_chat_over").is_some() {
+        return;
+    }
+    let chat = Limited::codex_launched(&[], CODEX_FULL_ACCESS_CONFIG);
+    let refuses = chat.accounts.other.resolved_home().unwrap();
+    std::fs::write(refuses.join("fixture-mode-updates"), "refused late").unwrap();
+    ignore_resumes(&refuses);
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    eventually("Codex becoming ready", || handle.is_ready());
+    chat.prompt(id, "Hello");
+    eventually("the turn ending", || {
+        handle.finished_at().is_some() && handle.is_idle()
+    });
+    let refused = chat.switch_to(id, &chat.accounts.other).unwrap_err();
+    let why = &refused.message;
+    assert!(why.contains("refuses this permission mode"), "{refused:?}");
 }
 
 #[cfg(target_os = "linux")]

@@ -2611,6 +2611,7 @@ impl Runtime {
         let target = self.target;
         // Nothing is sent past a first message still waiting to go.
         let available = self.composer_available(transitioning);
+        let stop_available = self.stop_available(transitioning);
         // A new chat can't be made while the shared workspace is held.
         let can_copy_draft = available && provider_available && !waiting_for_workspace;
         let snapshot = &self.snapshot;
@@ -3699,7 +3700,7 @@ impl Runtime {
                 selected.is_some(),
                 modes.first().copied(),
                 self.turn_running(),
-                snapshot.stopping(),
+                snapshot.stopping() || self.stop_on_return,
             )
         };
         let placeholder = match self.composer.quotes().len() {
@@ -4094,7 +4095,7 @@ impl Runtime {
                         )));
                     }
                     if snapshot.busy
-                        && available
+                        && stop_available
                         && !picking
                         && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
                     {
@@ -4202,7 +4203,7 @@ impl Runtime {
                         shown,
                         alternate,
                         enter_sends,
-                        snapshot.stopping(),
+                        snapshot.stopping() || self.stop_on_return,
                         send_refusal.clone(),
                     );
                     let control = crate::ui_controls::icon_button(name, tooltip)
@@ -4222,7 +4223,7 @@ impl Runtime {
                         control.into()
                     }
                 }
-                Trailing::Stop => self.stop_control(available),
+                Trailing::Stop => self.stop_control(stop_available),
                 Trailing::Dictate => self.dictation_control(shortcuts, !read_only)?,
             })
         })

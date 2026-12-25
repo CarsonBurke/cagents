@@ -398,6 +398,9 @@ impl Cagents {
         let Some(runtime) = runtime else {
             return;
         };
+        if !runtime.reconnects_quietly() {
+            runtime.clear_stop_on_return();
+        }
         let target = runtime.target;
         let returned = !connecting && runtime.return_unconnected_followups();
         let pending = runtime.take_idle_resume(attempted).or_else(|| {
@@ -431,6 +434,7 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return;
         };
+        runtime.clear_stop_on_return();
         if let Some((waits_for @ None, _)) = &mut runtime.idle_resume {
             let target = runtime.target;
             *waits_for = Some(attempted.unwrap_or(target));
