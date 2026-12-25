@@ -132,6 +132,7 @@ pub(super) fn plan_card_in<'a>(
             lead,
             design::body("Plan")
                 .font(design::transcript_name_font())
+                .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
         ];
         if let Some(entry) = current {
@@ -178,8 +179,8 @@ pub(super) fn plan_card_in<'a>(
         .align_y(Alignment::Center)
         .width(Length::Fill);
     let heading: Element<'a, Message> = match toggle {
-        Some(toggle) => crate::interaction::a11y_target(
-            widget::button::custom(heading_row)
+        Some(toggle) => {
+            let mut button = widget::button::custom(heading_row)
                 .name(format!("Plan · {progress_label}"))
                 .description(if collapsed {
                     "Expand plan"
@@ -189,8 +190,12 @@ pub(super) fn plan_card_in<'a>(
                 .class(crate::ui_controls::control_style(false, None))
                 .padding([step::GAP_XS as u16, step::GAP_S as u16])
                 .width(Length::Fill)
-                .on_press(action(toggle)),
-        ),
+                .on_press(action(toggle.clone()));
+            if let Action::TogglePlan(target) = toggle {
+                button = button.id(card_control_id(target.card, "chat-plan-toggle"));
+            }
+            crate::interaction::a11y_target(button)
+        }
         None => heading_row.into(),
     };
     let steps_inset = if has_toggle {
@@ -198,9 +203,10 @@ pub(super) fn plan_card_in<'a>(
     } else {
         iced::Padding::ZERO
     };
-    let body: Element<'a, Message> = if collapsed {
-        heading
-    } else {
+    // Keep heading at index 0 of the same column whether folded or expanded so
+    // Tree::diff preserves keyboard focus on the toggle button across clicks.
+    let mut rows = vec![heading];
+    if !collapsed {
         let steps = plan.iter().map(|entry| -> Element<'a, Message> {
             let marker = step_marker(entry.status);
             let lines = iced::advanced::text::EllipsizeHeightLimit::Lines(PLAN_STEP_LINES);
@@ -249,23 +255,25 @@ pub(super) fn plan_card_in<'a>(
             .spacing(step::GAP_S)
             .into()
         });
-        widget::column::with_children(vec![
-            heading,
-            crate::interaction::overflow_fade_y(
-                widget::scrollable(
-                    widget::column::with_children(steps.collect::<Vec<_>>())
-                        .spacing(step::GAP_XS)
-                        .padding(design::with_vertical_rail(steps_inset)),
-                )
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                )),
-                design::raised,
-            ),
-        ])
-        .spacing(step::GAP_S)
-        .into()
-    };
+        rows.push(crate::interaction::overflow_fade_y(
+            widget::scrollable(
+                widget::column::with_children(steps.collect::<Vec<_>>())
+                    .spacing(step::GAP_XS)
+                    .padding(design::with_vertical_rail(steps_inset)),
+            )
+            .direction(iced::widget::scrollable::Direction::Vertical(
+                design::scrollbar(),
+            )),
+            design::raised,
+        ));
+    }
+    let body: Element<'a, Message> = widget::column::with_children(rows)
+        .spacing(if has_toggle {
+            step::GAP_XS
+        } else {
+            step::GAP_S
+        })
+        .into();
     let card_padding = if has_toggle {
         iced::Padding::from([step::GAP_XS, step::GAP_XS]).bottom(if collapsed {
             step::GAP_XS
