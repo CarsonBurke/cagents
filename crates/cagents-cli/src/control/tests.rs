@@ -579,18 +579,21 @@ fn release_upgrade_preserves_the_selected_version_and_review_options() {
 #[test]
 fn update_runs_in_the_command_that_was_typed() {
     use clap::Parser;
-    for (arguments, asked) in [
-        (&["cagents", "update"][..], None),
-        (&["cagents", "update", "0.2.21"][..], Some("0.2.21")),
+    for (arguments, asked, goes_back) in [
+        (&["cagents", "update"][..], None, false),
+        (&["cagents", "update", "0.2.21"][..], Some("0.2.21"), false),
+        (&["cagents", "update", "--back"][..], None, true),
     ] {
         let command = super::Cli::try_parse_from(arguments).unwrap().command;
         assert!(!super::routes_to_staged_owner(&command));
         assert!(!super::staged_command_requires_daemon(&command));
         assert!(matches!(
             command,
-            super::TopCommand::Update { version } if version.as_deref() == asked
+            super::TopCommand::Update { version, back }
+                if version.as_deref() == asked && back == goes_back
         ));
     }
+    assert!(super::Cli::try_parse_from(["cagents", "update", "0.2.20", "--back"]).is_err());
 }
 
 /// A hosted session stops a development daemon with a runtime of its own,

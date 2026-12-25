@@ -23,11 +23,21 @@ pub(super) fn start(
         let _shared = gate.shared();
         admit_person_or_full(host, client_id)?;
     }
-    let subject = request.version.as_deref().unwrap_or("newest").to_owned();
-    let act = Act::begin(host, client_id, "start_update", subject);
-    let answer = Answer::of(direct::start(request.version.as_deref()));
+    let subject = match &request.version {
+        _ if request.back => "back",
+        Some(version) => version,
+        None => "newest",
+    };
+    let act = Act::begin(host, client_id, "start_update", subject.to_owned());
+    let answer = if request.back {
+        // No version is kept to go back to yet, which is also why no window
+        // offers it: `Here::back` names none.
+        Answer::Failed("There is no earlier version on this computer to go back to".into())
+    } else {
+        Answer::of(direct::start(request.version.as_deref()))
+    };
     act.end(match &answer {
-        Answer::Started(_) | Answer::Newest => Outcome::Done,
+        Answer::Started(_) | Answer::Switching(_) | Answer::Newest => Outcome::Done,
         Answer::Failed(_) => Outcome::Refused,
     });
     reply::<StartUpdate>(frame, proof, StartUpdateReply(answer), Vec::new())

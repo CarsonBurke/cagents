@@ -64,6 +64,8 @@ pub enum Action {
     OpenUpdateLog,
     /// Go on to this version.
     UpdateTo(String),
+    /// Go back to this one.
+    GoBack(String),
     #[cfg(target_os = "linux")]
     ImportBrowserLogins,
     CancelDictationDownload,
@@ -125,6 +127,8 @@ pub struct UpdateFace {
     pub stands: String,
     /// The version to go on to.
     pub offer: Option<String>,
+    /// The version to go back to.
+    pub back: Option<String>,
     /// The address of its release notes.
     pub notes: Option<String>,
     /// The linked computers there is something to say about, a line each.
@@ -936,9 +940,23 @@ fn settings_category_controls<'a>(
                     );
                 }
             }
+            let version = design::body(version);
+            let version: Element<'a, Action> = match updates.face.as_ref().and_then(|face| face.back.as_ref()) {
+                Some(back) => widget::row::with_children(vec![
+                    version.width(Length::Fill).into(),
+                    ui_controls::button::secondary(format!("Back to {back}"))
+                        .id(widget::Id::new("settings.updates.back"))
+                        .on_press(Action::GoBack(back.clone()))
+                        .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(space::S)
+                .width(Length::Fill)
+                .into(),
+                None => version.into(),
+            };
             let mut fields = vec![
-                setting_field("Version", "", design::body(version).into())
-                    .keywords("window version build"),
+                setting_field("Version", "", version).keywords("window version build"),
             ];
             if let Some(browser_frames) = &context.browser_frames {
                 fields.push(

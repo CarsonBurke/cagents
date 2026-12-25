@@ -2387,8 +2387,11 @@ fn the_service_offers_one_button_and_a_press_shows_at_once() {
     assert_eq!(about.offer, None, "one press is enough");
 
     // It couldn't begin: the button is back, and says why it did nothing.
-    drop(app.update_update_ui(Action::Answered {
+    let pressed = crate::update::face::Button::Updating {
         version: "0.2.21".into(),
+    };
+    drop(app.update_update_ui(Action::Answered {
+        pressed,
         answer: Err("the disk is full".into()),
     }));
     let about = app.update_summary().face.unwrap();
@@ -2396,6 +2399,38 @@ fn the_service_offers_one_button_and_a_press_shows_at_once() {
     assert_eq!(said(&app), ["Couldn't update to 0.2.21"]);
     drop(app.update_update_ui(Action::UpdateTo("0.2.21".into())));
     assert!(said(&app).is_empty());
+}
+
+#[test]
+fn about_goes_back_to_the_version_before() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let status = serde_json::json!({"here": {"running": "0.2.21", "back": "0.2.20"}});
+    stands(&mut app, status);
+    assert!(
+        !app.has_update_control(),
+        "the header only offers what is new"
+    );
+    let about = app.update_summary().face.unwrap();
+    assert_eq!(about.stands, "Up to date");
+    assert_eq!(about.back.as_deref(), Some("0.2.20"));
+
+    drop(app.update_update_ui(Action::GoBack("0.2.20".into())));
+    let about = app.update_summary().face.unwrap();
+    assert_eq!(about.stands, "Going back to 0.2.20");
+    assert_eq!(about.back, None, "one press is enough");
+
+    let pressed = crate::update::face::Button::GoingBack {
+        version: "0.2.20".into(),
+    };
+    drop(app.update_update_ui(Action::Answered {
+        pressed,
+        answer: Ok(Some(crate::update::direct::Answer::Failed(
+            "the disk is full".into(),
+        ))),
+    }));
+    assert_eq!(said(&app), ["Couldn't go back to 0.2.20"]);
+    let about = app.update_summary().face.unwrap();
+    assert_eq!(about.back.as_deref(), Some("0.2.20"));
 }
 
 #[test]

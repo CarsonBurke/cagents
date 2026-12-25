@@ -474,6 +474,9 @@ pub enum TopCommand {
     Update {
         /// Update to this release instead of the newest.
         version: Option<String>,
+        /// Go back to the version you had before.
+        #[arg(long, conflicts_with = "version")]
+        back: bool,
     },
     /// Manage the background service, which keeps chats and terminals running.
     Daemon {
