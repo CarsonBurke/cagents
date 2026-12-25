@@ -2300,7 +2300,11 @@ for line in sys.stdin:
         .unwrap_err();
     assert!(
         refusal.message.contains(&typed.id.to_string())
-            && refusal.message.contains("Close one of the two"),
+            && refusal.message.contains("open elsewhere")
+            && refusal.message.contains("The update was not carried out.")
+            && refusal
+                .message
+                .contains("Quit that agent or close the other conversation"),
         "{refusal:?}"
     );
     assert!(Store::open(&cwd).unwrap().load().unwrap().is_none());

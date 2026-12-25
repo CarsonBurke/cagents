@@ -660,6 +660,11 @@ pub(super) fn prepare_upgrade_with_carry_policy(
 /// launch is the shell. The restore can't tell it from a second writer, and
 /// would stop once this daemon is gone. `carried` holds the handles of
 /// `checkpoint.carried`, in its order.
+///
+/// A standalone Codex conversation counts on macOS too. Its restore skips
+/// [`crate::upgrade::ensure_no_surviving_process`], but what it reads instead
+/// takes any Codex process whose arguments name the conversation for its
+/// writer.
 fn refuse_agents_launched_into_restarted_conversations(
     checkpoint: &crate::upgrade::handoff::Checkpoint,
     carried: &[PreparedTerminalInput],
@@ -678,7 +683,7 @@ fn refuse_agents_launched_into_restarted_conversations(
                 && agent.launched_into(conversation)
         }) {
             return Err(upgrade_error(format!(
-                "{} in {} (terminal {}) was started on a conversation that is now open in another pane, which this update has to restart. Close one of the two, then update again; nothing was stopped",
+                "{} in {} (terminal {}) was started on a conversation that is now open elsewhere, where the update has to restart it. The update was not carried out. Quit that agent or close the other conversation, then update again.",
                 agent.provider.label(),
                 agent.launch.working_directory.display(),
                 terminal.source.id

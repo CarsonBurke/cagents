@@ -1482,6 +1482,39 @@ fn codex_writer_identity_uses_executable_and_recognizes_script_launchers() {
     }
 }
 
+/// On macOS a standalone Codex conversation is restored on this proof alone.
+/// It stops on a Codex that has left the conversation too, so an update must
+/// count the conversation among those such an agent refuses.
+#[test]
+fn a_codex_that_left_a_conversation_stops_its_standalone_restore() {
+    use crate::upgrade::handoff::{Chat, Checkpoint};
+    let thread = uuid::Uuid::new_v4();
+    let mut source = codex_card(Path::new("/tmp"), NativeContinuity::ReconnectOnly);
+    source.launch.session_id = Some(thread.to_string());
+    assert!(source.terminal.is_none());
+    let (id, proof) = (source.id, source.proof.clone().unwrap());
+    let checkpoint = Checkpoint::new(
+        proof,
+        Vec::new(),
+        Vec::new(),
+        vec![Chat {
+            launch: source.launch.clone(),
+            source,
+            previous_sources: Vec::new(),
+        }],
+    );
+    assert_eq!(
+        checkpoint.restarted_conversations(),
+        [(id, Provider::Codex, thread)]
+    );
+    assert!(codex_writer_arguments(
+        Path::new("/usr/bin/codex"),
+        format!("codex\0resume\0{thread}\0").as_bytes(),
+        format!("cagents-codex-{id}").as_bytes(),
+        Some(&thread.to_string()),
+    ));
+}
+
 #[test]
 fn codex_supported_script_launcher_is_a_writer_before_a_server_exists() {
     let root = inspection_tempdir();
