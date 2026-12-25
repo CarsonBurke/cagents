@@ -92,21 +92,35 @@ pub fn archive(
         .ok_or("This account has no credential directory")?;
     crate::secure_file::reject_symlink_components(&home)?;
     crate::secure_file::validate_owned_directory(&home)?;
-    let moved = if let Some(target) = target {
+    let (moved, left_out, left_out_more) = if let Some(target) = target {
         let original = inventory(&source)?;
         let destination = inventory(&target)?;
         let staged = original.stage_to(&destination)?;
         let count = staged.len();
         reservation.verify()?;
-        staged.into_iter()
-            .try_for_each(|transcript| transcript.commit(destination.home()))
-            .and_then(|()| original.verify_published(&destination))
-            .map_err(|error| format!(
+        let mut skipped = Vec::new();
+        for transcript in staged {
+            let omitted = transcript.commit(destination.home()).map_err(|error| {
+                format!(
+                    "{error}. All source transcripts were kept. Some copies may already be on the target."
+                )
+            })?;
+            skipped.extend(omitted);
+        }
+        original.verify_published(&destination).map_err(|error| {
+            format!(
                 "{error}. All source transcripts were kept. Some copies may already be on the target."
-            ))?;
-        count
+            )
+        })?;
+        let total_skipped = skipped.len();
+        let left_out: Vec<_> = skipped
+            .into_iter()
+            .take(super::MAX_LEFT_OUT_FILES)
+            .collect();
+        let left_out_more = total_skipped.saturating_sub(left_out.len());
+        (count, left_out, left_out_more)
     } else {
-        0
+        (0, Vec::new(), 0)
     };
 
     if !registry.is_signed_out(key) {
@@ -126,6 +140,8 @@ pub fn archive(
     serde_json::to_value(Archived {
         revision: registry.revision(),
         moved,
+        left_out,
+        left_out_more,
     })
     .map_err(|error| error.to_string().into())
 }

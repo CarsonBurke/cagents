@@ -1,5 +1,5 @@
 //! Copy provider transcripts between CLI homes, preserving their relative paths.
-use crate::{agent::Provider, chat::Session, fs_safety};
+use crate::{account::remote::LeftOutFile, agent::Provider, chat::Session, fs_safety};
 use std::{
     ffi::OsStr,
     fs,
@@ -74,8 +74,9 @@ enum Publication {
 }
 
 impl Staged {
-    /// Publish and sync before an account removal can proceed.
-    pub(crate) fn commit(self, home: &fs_safety::Root) -> Result<(), String> {
+    /// Publish and sync before an account removal can proceed. Returns any
+    /// sidecar files left out because they couldn't be read or were symbolic links.
+    pub(crate) fn commit(self, home: &fs_safety::Root) -> Result<Vec<LeftOutFile>, String> {
         self.commit_with(home, fs_safety::sync_directory)
     }
 
@@ -83,14 +84,14 @@ impl Staged {
         mut self,
         home: &fs_safety::Root,
         sync_directory: impl FnMut(&fs_safety::Root) -> io::Result<()>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<LeftOutFile>, String> {
         require_named_home(home).map_err(commit_error)?;
-        let publication = commit_transcript(&mut self, |parent| {
+        let (publication, left_out) = commit_transcript(&mut self, |parent| {
             sync_archive_directories(home, parent, sync_directory)
         })
         .map_err(commit_error)?;
         match publication {
-            Publication::Synced => Ok(()),
+            Publication::Synced => Ok(left_out),
             Publication::Visible(error) => Err(commit_error(error)),
         }
     }
@@ -101,9 +102,9 @@ impl Staged {
         for base in std::mem::take(&mut self.bases).into_iter().rev() {
             base.commit_after_close()?;
         }
-        if let Publication::Visible(error) =
-            commit_transcript(&mut self, fs_safety::sync_directory).map_err(commit_error)?
-        {
+        let (publication, _left_out) =
+            commit_transcript(&mut self, fs_safety::sync_directory).map_err(commit_error)?;
+        if let Publication::Visible(error) = publication {
             // The exact history is already visible. A sync error affects
             // crash durability; the live switch can continue.
             tracing::warn!(%error, "Published account history could not be synced");
@@ -123,8 +124,10 @@ impl Staged {
     /// Publishes what is kept beside the transcript. This comes last before
     /// the transcript itself: whoever finds that on the alternate account
     /// finds its subagents too, and a transcript refused there leaves none.
-    fn publish_sidecar(&mut self) -> io::Result<()> {
-        self.sidecar.take().map_or(Ok(()), Sidecar::publish)
+    fn publish_sidecar(&mut self) -> io::Result<Vec<LeftOutFile>> {
+        self.sidecar
+            .take()
+            .map_or_else(|| Ok(Vec::new()), Sidecar::publish)
     }
 }
 
@@ -659,7 +662,7 @@ fn prepare_copy(
 fn commit_transcript(
     staged: &mut Staged,
     sync_directory: impl FnOnce(&fs_safety::Root) -> io::Result<()>,
-) -> io::Result<Publication> {
+) -> io::Result<(Publication, Vec<LeftOutFile>)> {
     let history = staged.history()?;
     match destination_status(
         open_transcript(&staged.destination),
@@ -667,9 +670,10 @@ fn commit_transcript(
         staged.accept_extension,
     )? {
         Destination::Complete(file) => {
-            staged.publish_sidecar()?;
+            let left_out = staged.publish_sidecar()?;
             let parent = open_read_parent(&staged.destination)?;
-            return sync_existing(file, &parent, &staged.destination, sync_directory);
+            return sync_existing(file, &parent, &staged.destination, sync_directory)
+                .map(|publication| (publication, left_out));
         }
         Destination::Prefix if staged.base_length.is_some() => return Err(shorter_base()),
         Destination::Prefix | Destination::Missing => {}
@@ -711,7 +715,7 @@ fn commit_transcript(
         // isn't newer than the chat it is of.
         file.set_modified(history.file.metadata()?.modified()?)?;
     }
-    staged.publish_sidecar()?;
+    let left_out = staged.publish_sidecar()?;
     let publication = publish(
         staged.temporary.as_ref().unwrap(),
         &parent,
@@ -721,7 +725,7 @@ fn commit_transcript(
         sync_directory,
     )?;
     staged.temporary = None;
-    Ok(publication)
+    Ok((publication, left_out))
 }
 
 fn publish(
@@ -830,6 +834,7 @@ mod tests {
     fn copy_transcript(source: &Path, destination: &Path) -> io::Result<()> {
         stage_at(source, destination)?
             .commit(&open_read_parent(source)?)
+            .map(|_| ())
             .map_err(io::Error::other)
     }
     #[test]

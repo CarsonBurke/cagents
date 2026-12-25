@@ -40,7 +40,7 @@ pub(super) fn save_on_device(
     };
     let revision = seen.revision();
     let error = match save(seen) {
-        Err(error @ RequestError::Failed(_)) => error,
+        Err(error @ (RequestError::TimedOut(_) | RequestError::Failed(_))) => error,
         settled => return settled,
     };
     let now = match request(Operation::AccountsRead) {
@@ -1641,7 +1641,7 @@ impl Cagents {
                     ));
                     Task::none()
                 }
-                Err(RequestError::Failed(error)) => {
+                Err(RequestError::TimedOut(error) | RequestError::Failed(error)) => {
                     self.status = Some(TransientNotice::failure(
                         Raised::Asked,
                         settings_to_correct_first(&error).unwrap_or_else(|| {
@@ -2181,7 +2181,7 @@ impl Cagents {
                             ),
                         ));
                     }
-                    Err(RequestError::Failed(error)) => {
+                    Err(RequestError::TimedOut(error) | RequestError::Failed(error)) => {
                         self.status = Some(TransientNotice::failure(
                             raised,
                             "Couldn't save the change to your accounts. Try again.",
@@ -2289,7 +2289,7 @@ impl Cagents {
                         );
                         Task::none()
                     }
-                    Err(RequestError::Failed(error)) => {
+                    Err(RequestError::TimedOut(error) | RequestError::Failed(error)) => {
                         self.status = Some(
                             TransientNotice::error(
                                 Raised::Asked,
@@ -2636,7 +2636,7 @@ impl Cagents {
                         Ok(plan) => table::SavedChats::Counted(plan.conversations),
                         Err(error) => {
                             tracing::warn!(%error, "couldn't count an account's saved chats");
-                            table::SavedChats::Unknown
+                            table::SavedChats::Unavailable(error.to_string())
                         }
                     };
                 }
@@ -2680,10 +2680,16 @@ impl Cagents {
                                 }
                             ),
                         };
-                        TransientNotice::success(
-                            Raised::Asked,
-                            format!("{name} is signed out and in Archived.{copied}"),
-                        )
+                        match archived.left_out_summary() {
+                            Some(left_out) => TransientNotice::warning(
+                                Raised::Asked,
+                                format!("{name} is signed out and in Archived.{copied} {left_out}"),
+                            ),
+                            None => TransientNotice::success(
+                                Raised::Asked,
+                                format!("{name} is signed out and in Archived.{copied}"),
+                            ),
+                        }
                     }
                     Err(RequestError::Refused(refusal)) => TransientNotice::warning(
                         Raised::Asked,
@@ -2692,6 +2698,20 @@ impl Cagents {
                             refusal.cause()
                         ),
                     ),
+                    // A very long chat copy can outlast the window's reply
+                    // timeout while the daemon keeps running and finishes it.
+                    Err(RequestError::TimedOut(error)) => TransientNotice::warning(
+                        Raised::Asked,
+                        match copied_to {
+                            Some(target) => format!(
+                                "Removing {name} and copying its chats to {target} is taking longer than expected and is still running in the background. Check Accounts again in a moment."
+                            ),
+                            None => format!(
+                                "Removing {name} is taking longer than expected and is still running in the background. Check Accounts again in a moment."
+                            ),
+                        },
+                    )
+                    .with_details(error),
                     // It may be archived with its sign-out unfinished, which
                     // the list read again below shows.
                     Err(RequestError::Failed(error)) => TransientNotice::failure(
@@ -2791,14 +2811,16 @@ impl Cagents {
                     )),
                     // Nothing came back to say what changed, so the account
                     // stays as last listed.
-                    Err(RequestError::Failed(error)) => Some(TransientNotice::failure(
-                        Raised::Asked,
-                        format!(
-                            "Couldn't remove {}. Try again.",
-                            name.as_deref().unwrap_or("the account")
-                        ),
-                        error,
-                    )),
+                    Err(RequestError::TimedOut(error) | RequestError::Failed(error)) => {
+                        Some(TransientNotice::failure(
+                            Raised::Asked,
+                            format!(
+                                "Couldn't remove {}. Try again.",
+                                name.as_deref().unwrap_or("the account")
+                            ),
+                            error,
+                        ))
+                    }
                 };
                 match notice {
                     Some(notice) => self.status = Some(notice.with_key(key)),

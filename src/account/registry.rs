@@ -760,6 +760,22 @@ impl Registry {
         }
     }
 
+    /// How many projects have chosen `account` for its provider's new work.
+    pub fn project_default_count(&self, account: &Account) -> usize {
+        let Some(chosen) = (match account.registry_key() {
+            Some(key) if !self.is_archived(key) => Some(key.hyphenated().to_string()),
+            None if account.is_system() => Some(SYSTEM.to_owned()),
+            _ => None,
+        }) else {
+            return 0;
+        };
+        let provider = account.provider.executable();
+        self.project_defaults
+            .values()
+            .filter(|choices| choices.get(provider).is_some_and(|value| *value == chosen))
+            .count()
+    }
+
     pub fn set_project_default(&mut self, repository: &Path, account: &Account) {
         if account
             .registry_key()

@@ -558,6 +558,16 @@ impl Reservation {
                 true,
             ));
         }
+        struct ActiveOwner {
+            kind: &'static str,
+            id: crate::model::TerminalId,
+            title: Option<String>,
+            cwd: PathBuf,
+            environment: BTreeMap<String, String>,
+            unset: BTreeSet<String>,
+            inherit: bool,
+            antigravity_home: Result<Option<PathBuf>, String>,
+        }
         let owners = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             let mut owners = state
@@ -566,19 +576,22 @@ impl Reservation {
                 .filter(|record| !record.handle.is_completed())
                 .map(|record| {
                     let launch = record.execution_launch();
-                    (
-                        "terminal",
-                        launch.working_directory.clone(),
-                        record
+                    ActiveOwner {
+                        kind: "terminal",
+                        id: record.session.id,
+                        title: record.conversation_title().map(str::to_owned),
+                        cwd: launch.working_directory.clone(),
+                        environment: record
                             .execution_environment
                             .as_ref()
                             .map(|value| value.0.clone())
                             .unwrap_or_else(|| launch.environment.clone()),
-                        crate::account::launch_credential_overrides(launch),
-                        record.execution_environment.is_none(),
-                        crate::agent::antigravity::launch_home(launch)
-                            .map(|path| path.map(Path::to_path_buf)),
-                    )
+                        unset: crate::account::launch_credential_overrides(launch),
+                        inherit: record.execution_environment.is_none(),
+                        antigravity_home: crate::agent::antigravity::launch_home(launch)
+                            .map(|path| path.map(Path::to_path_buf))
+                            .map_err(str::to_owned),
+                    }
                 })
                 .collect::<Vec<_>>();
             owners.extend(
@@ -586,40 +599,120 @@ impl Reservation {
                     .chats
                     .values()
                     .filter(|record| record.handle().owns_work())
-                    .map(|record| {
-                        (
-                            "chat",
-                            record.session().launch.recipe.working_directory.clone(),
-                            record.handle().execution_environment().0,
-                            crate::account::launch_credential_overrides(
-                                &record.session().launch.recipe,
-                            ),
-                            false,
-                            crate::agent::antigravity::launch_home(&record.session().launch.recipe)
-                                .map(|path| path.map(Path::to_path_buf)),
+                    .map(|record| ActiveOwner {
+                        kind: "chat",
+                        id: record.session().id,
+                        title: None,
+                        cwd: record.session().launch.recipe.working_directory.clone(),
+                        environment: record.handle().execution_environment().0,
+                        unset: crate::account::launch_credential_overrides(
+                            &record.session().launch.recipe,
+                        ),
+                        inherit: false,
+                        antigravity_home: crate::agent::antigravity::launch_home(
+                            &record.session().launch.recipe,
                         )
+                        .map(|path| path.map(Path::to_path_buf))
+                        .map_err(str::to_owned),
                     }),
             );
             owners
         };
-        for (kind, cwd, environment, unset, inherit, antigravity_home) in owners {
-            // Say what to close. The refusals' own words are for a start that
-            // waits for this very operation.
-            let in_use = |error: ProtocolError| {
+        let mut blocked = Vec::new();
+        for owner in owners {
+            let mut occupied = false;
+            if let Err(error) = ensure_paths(host, owner.antigravity_home.map_err(refusal)?) {
                 if !error.retryable {
-                    return error;
+                    return Err(error);
                 }
+                occupied = true;
+            }
+            if !occupied {
+                require_absolute_roots(&owner.environment, &owner.unset, owner.inherit)?;
+                if let Err(error) = ensure_credential_roots(
+                    host,
+                    &owner.cwd,
+                    &owner.environment,
+                    &owner.unset,
+                    owner.inherit,
+                ) {
+                    if !error.retryable {
+                        return Err(error);
+                    }
+                    occupied = true;
+                }
+            }
+            if occupied {
+                blocked.push((owner.kind, owner.id, owner.title, owner.cwd));
+            }
+        }
+        if !blocked.is_empty() {
+            let registry = super::agent_execution::registry(host).ok();
+            let registry = registry
+                .as_ref()
+                .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
+            let describe = |kind: &str,
+                            id: crate::model::TerminalId,
+                            title: Option<&str>,
+                            cwd: &Path,
+                            include_kind: bool| {
                 let place = cwd.file_name().map_or_else(
                     || cwd.display().to_string(),
                     |name| name.to_string_lossy().into_owned(),
                 );
-                pending_operation(format!(
-                    "An open {kind} in {place} may be using an account this changes. Close it first."
-                ))
+                let name = registry
+                    .as_ref()
+                    .and_then(|registry| registry.saved_names(id).ok())
+                    .and_then(|saved| saved.name(title))
+                    .or_else(|| title.map(str::to_owned))
+                    .map(|name| name.trim().to_owned())
+                    .filter(|name| !name.is_empty());
+                match (include_kind, name) {
+                    (false, Some(name)) => format!("“{name}” in {place}"),
+                    (false, None) => format!("in {place}"),
+                    (true, Some(name)) => format!("{kind} “{name}” in {place}"),
+                    (true, None) => format!("{kind} in {place}"),
+                }
             };
-            ensure_paths(host, antigravity_home.map_err(refusal)?).map_err(in_use)?;
-            require_absolute_roots(&environment, &unset, inherit)?;
-            ensure_credential_roots(host, &cwd, &environment, &unset, inherit).map_err(in_use)?;
+            if let [(kind, id, title, cwd)] = blocked.as_slice() {
+                let shown = describe(kind, *id, title.as_deref(), cwd, false);
+                let message = if shown.starts_with("in ") {
+                    format!(
+                        "An open {kind} {shown} may be using an account this changes. Close it first."
+                    )
+                } else {
+                    format!(
+                        "An open {kind} ({shown}) may be using an account this changes. Close it first."
+                    )
+                };
+                return Err(pending_operation(message));
+            }
+            const MAX_NAMED: usize = 5;
+            let all_chats = blocked.iter().all(|(kind, ..)| *kind == "chat");
+            let all_terminals = blocked.iter().all(|(kind, ..)| *kind == "terminal");
+            let subject = if all_chats {
+                format!("{} open chats", blocked.len())
+            } else if all_terminals {
+                format!("{} open terminals", blocked.len())
+            } else {
+                format!("{} open chats and terminals", blocked.len())
+            };
+            let include_kind = !all_chats && !all_terminals;
+            let mut items: Vec<String> = blocked
+                .iter()
+                .take(MAX_NAMED)
+                .map(|(kind, id, title, cwd)| {
+                    describe(kind, *id, title.as_deref(), cwd, include_kind)
+                })
+                .collect();
+            let remaining = blocked.len().saturating_sub(items.len());
+            if remaining > 0 {
+                items.push(format!("and {remaining} more"));
+            }
+            return Err(pending_operation(format!(
+                "{subject} may be using an account this changes: {}. Close them first.",
+                items.join(", ")
+            )));
         }
         Ok(())
     }
