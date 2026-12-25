@@ -476,6 +476,11 @@ const DIVIDED_SCOPE: &[&[&str]] = &[
     &[],
 ];
 
+/// The same for a scope that stays one leaf, such as a terminal's. systemd
+/// would otherwise stop all of it, the shell and the agent in it included,
+/// once the kernel ends any one command there for want of memory.
+const WHOLE_SCOPE: &[&[&str]] = &[&["OOMPolicy", "s", "continue"], &[]];
+
 /// Delegation lets the provider's owner divide the scope; systemd leaves the
 /// cgroups below a delegated unit to it. A divided scope is asked for in
 /// forms older systemd accepts too, down to the undelegated scope.
@@ -484,7 +489,7 @@ fn enroll_proven_process(
     divide: bool,
     membership: impl Fn() -> io::Result<String>,
 ) -> io::Result<Enrolled> {
-    let requests: &[&[&str]] = if divide { DIVIDED_SCOPE } else { &[&[]] };
+    let requests: &[&[&str]] = if divide { DIVIDED_SCOPE } else { WHOLE_SCOPE };
     first_accepted(requests, |properties| {
         let unit = format!("cagents-session-{}.scope", uuid::Uuid::new_v4());
         #[cfg(test)]
@@ -1283,6 +1288,25 @@ mod tests {
         assert_eq!(asked, [DIVIDED_SCOPE[0], DIVIDED_SCOPE[1]]);
         assert!(enrolled.delegated);
         assert_eq!(enrolled.membership, "/app.slice/fixture.scope");
+
+        // One that isn't divided is asked for without the policy as well.
+        let mut asked = Vec::new();
+        let enrolled = first_accepted(WHOLE_SCOPE, |properties| {
+            asked.push(properties.to_vec());
+            enroll_with(
+                Command::new(if properties.is_empty() {
+                    "/bin/true"
+                } else {
+                    "/bin/false"
+                }),
+                "fixture.scope",
+                Duration::from_secs(1),
+                || Ok("/app.slice/fixture.scope".into()),
+            )
+        })
+        .unwrap();
+        assert_eq!(asked, WHOLE_SCOPE);
+        assert!(!enrolled.delegated);
 
         // Refused throughout: the scope stays whole, as without division.
         let enrolled = first_accepted(DIVIDED_SCOPE, |properties| {

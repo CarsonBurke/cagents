@@ -90,10 +90,14 @@ pub(in crate::host) fn paired_upgrade_recipe(
         confirmed_id.expect("checked identity"),
     )
     .ok_or("The confirmed Codex source no longer has a safe exact resume recipe")?;
-    if launch.terminal_recipe().as_ref() != Some(&recipe) {
+    if !launch.resumes_in_terminal(&recipe) {
         return Err("The confirmed Codex source account or launch changed before upgrade".into());
     }
-    Ok(recipe)
+    // A checkpoint names the launch as recorded, the form every version reads.
+    // This version leaves the permission options out as it restores it.
+    launch
+        .terminal_recipe()
+        .ok_or_else(|| "The confirmed Codex source has no exact recipe".into())
 }
 
 pub(super) fn restore_selection(
@@ -101,9 +105,6 @@ pub(super) fn restore_selection(
     launch: &chat::Launch,
     deadline: Instant,
 ) -> Result<PendingBinding, String> {
-    let expected = launch
-        .terminal_recipe()
-        .ok_or("Restored Codex conversation has no exact recipe")?;
     let id = launch
         .session_id
         .as_deref()
@@ -127,8 +128,8 @@ pub(super) fn restore_selection(
         // need not have loaded its shared thread yet. Neither is readiness.
         if let Some(process) = handle.observe_agent_process()
             && process.provider == Provider::Codex
-            && crate::model::agent_recovery::resume_recipe(&process.recovery).as_ref()
-                == Some(&expected)
+            && crate::model::agent_recovery::resume_recipe(&process.recovery)
+                .is_some_and(|recipe| launch.resumes_in_terminal(&recipe))
             && let Ok((title, working_directory)) =
                 crate::agent::observe::codex_preview(&process.recovery, id)
             && handle.observe_agent_process().as_ref() == Some(&process)
@@ -434,6 +435,49 @@ pub(in crate::host) fn restored_terminal_source(
     Ok(replacement)
 }
 
+/// What a replay records for a paired terminal that no longer runs.
+fn lost_terminal(launch: &chat::Launch) -> Option<crate::model::TerminalContinuity> {
+    Some(crate::model::TerminalContinuity::RelaunchAvailable {
+        recipe: launch.terminal_recipe()?,
+        last_exit: None,
+    })
+}
+
+/// Whether `started` is exactly what [`restore_upgrade`] makes of `saved`, a
+/// chat with its conversation's ID, in another daemon. Beside that daemon's
+/// proof, a replay rewrites only a paired terminal's continuity and, if no such
+/// terminal runs, the listener that a legacy Codex recipe names.
+pub(in crate::host) fn replays(
+    started: &Session,
+    saved: &Session,
+    listeners: &CodexListenerRoots,
+) -> bool {
+    let Some(proof) = started
+        .proof
+        .as_ref()
+        .filter(|proof| proof.is_complete() && saved.proof.as_ref() != Some(*proof))
+    else {
+        return false;
+    };
+    let mut replayed = saved.clone();
+    replayed.proof = Some(proof.clone());
+    let hosted = started
+        .terminal
+        .as_ref()
+        .map(|terminal| &terminal.continuity)
+        .filter(|continuity| continuity.live_proof().as_ref() == Some(proof));
+    if let Some(terminal) = replayed.terminal.as_mut() {
+        let Some(continuity) = hosted.cloned().or_else(|| lost_terminal(&replayed.launch)) else {
+            return false;
+        };
+        terminal.continuity = continuity;
+    }
+    if hosted.is_none() {
+        listeners.claim(&mut replayed, proof);
+    }
+    replayed == *started
+}
+
 pub(in crate::host) fn restore_upgrade(
     host: &SharedHost,
     saved: &crate::upgrade::handoff::Chat,
@@ -472,13 +516,8 @@ pub(in crate::host) fn restore_upgrade_with_queue_budget(
                     .session;
                 **terminal = restored_terminal_source(terminal, &current)?;
             } else {
-                terminal.continuity = crate::model::TerminalContinuity::RelaunchAvailable {
-                    recipe: session
-                        .launch
-                        .terminal_recipe()
-                        .ok_or("Native exact recipe unavailable")?,
-                    last_exit: None,
-                };
+                terminal.continuity =
+                    lost_terminal(&session.launch).ok_or("Native exact recipe unavailable")?;
             }
         }
         state

@@ -2794,7 +2794,7 @@ fn a_deferred_removal_listed_in_two_views_closes_here_only() {
 }
 
 /// The closes a window started again asks its views to take over.
-fn seeded_closes_after_a_restart(app: &mut Cagents) -> Vec<CardId> {
+pub(super) fn seeded_closes_after_a_restart(app: &mut Cagents) -> Vec<CardId> {
     app.shared_views = State::for_workspace(&app.durable);
     let (tx, published) = crate::app::workspace_model_sync::model_channel();
     app.workspace_model_tx = tx;
