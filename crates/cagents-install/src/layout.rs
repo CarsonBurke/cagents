@@ -365,7 +365,8 @@ impl Install {
     /// Where the next `name` is made, under the lock, cleared of what an
     /// earlier attempt left.
     fn temporary(&self, name: &str) -> Result<PathBuf> {
-        let new = self.prefix.join(format!(".{name}.new"));
+        let file = name.rsplit('/').next().unwrap_or(name);
+        let new = self.prefix.join(format!(".{file}.new"));
         match fs::remove_file(&new) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error).at(&new),
             _ => Ok(new),

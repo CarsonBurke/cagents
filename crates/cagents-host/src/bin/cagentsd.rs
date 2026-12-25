@@ -55,6 +55,28 @@ fn command() -> clap::Command {
                 .help("Try the copies in DIR as another version left them there"),
         )
         .arg(
+            // The service starts this by itself; see `host::next_version`.
+            clap::Arg::new("prepare-update")
+                .long(cagents_host::host::next_version::PREPARE.trim_start_matches("--"))
+                .hide(true)
+                .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
+            clap::Arg::new("from")
+                .long("from")
+                .value_name("FOLDER")
+                .value_parser(clap::value_parser!(std::path::PathBuf))
+                .requires("prepare-update")
+                .hide(true),
+        )
+        .arg(
+            clap::Arg::new("base-only")
+                .long("base-only")
+                .requires("prepare-update")
+                .hide(true)
+                .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
             clap::Arg::new("ceditor-notifications")
                 .long(cagents::instance::CEDITOR_NOTIFICATION_ARGUMENT.trim_start_matches("--"))
                 .hide(true)
@@ -152,6 +174,14 @@ fn main() -> std::process::ExitCode {
         } else {
             std::process::ExitCode::FAILURE
         };
+    }
+    if matches.get_flag("prepare-update") {
+        return cagents_host::host::next_version::prepare(
+            matches
+                .get_one::<std::path::PathBuf>("from")
+                .map(std::path::PathBuf::as_path),
+            matches.get_flag("base-only"),
+        );
     }
     if matches.get_flag("stored-schema") {
         return match cagents_host::host::stored_schema() {
@@ -276,6 +306,19 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.kind(), kind);
             assert_eq!(error.exit_code(), 0);
+        }
+    }
+
+    #[test]
+    fn preparing_an_update_is_asked_for_by_its_own_name() {
+        let parse = |arguments: &[&str]| {
+            super::command().try_get_matches_from([&["cagentsd"], arguments].concat())
+        };
+        let prepare = cagents_host::host::next_version::PREPARE;
+        let matches = parse(&[prepare, "--from", "/some/folder", "--base-only"]).unwrap();
+        assert!(matches.get_flag("prepare-update") && matches.get_flag("base-only"));
+        for serving in [&["--from", "/some/folder"][..], &["--base-only"]] {
+            assert!(parse(serving).is_err());
         }
     }
 

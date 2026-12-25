@@ -39,6 +39,7 @@ mod fixture_test;
 mod lifecycle;
 mod lock;
 mod model;
+pub mod next_version;
 mod notifications;
 mod phone_access;
 mod private_store;
@@ -2328,7 +2329,16 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
 
     let mut account_refresh = None;
+    let mut next_version = None;
     if !recovery_only {
+        match next_version::start() {
+            Ok(keeper) => {
+                host.services()
+                    .set_next_version(keeper.as_ref().map(next_version::Keeper::handle));
+                next_version = keeper;
+            }
+            Err(error) => tracing::warn!(%error, "new versions will not be prepared"),
+        }
         match account_refresh::start(&host) {
             Ok(refresh) => account_refresh = refresh,
             Err(error) => {
@@ -2467,6 +2477,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         let exit_requested = host.is_shutting_down();
         if exit_requested {
             drop(account_refresh.take());
+            drop(next_version.take());
         }
         #[cfg(target_os = "linux")]
         if start_reopened_services && !workspace_reopening(&host) && !exit_requested {
@@ -2723,6 +2734,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
 
     drop(account_refresh.take());
+    drop(next_version.take());
     #[cfg(target_os = "linux")]
     drop(workspace_retry.take());
     tracing::info!("cagents daemon is shutting down");

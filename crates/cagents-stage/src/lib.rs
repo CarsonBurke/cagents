@@ -20,7 +20,7 @@ pub use network::network;
 pub use offer::{BACK, TRY_OUT, let_others_go_first};
 pub use schedule::{Looked, Schedule};
 
-use cagents_install::{Checked, Install, Staged, Tree};
+use cagents_install::{Checked, Install, Staged, Tree, Withdrawn};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -160,12 +160,29 @@ struct Only {
 }
 
 /// Counts failures in a row and waits longer after each.
-#[derive(Default)]
 struct Patience {
+    attempts: u32,
     failures: u32,
 }
 
+impl Default for Patience {
+    fn default() -> Self {
+        Self {
+            attempts: ATTEMPTS,
+            failures: 0,
+        }
+    }
+}
+
 impl Patience {
+    /// For somebody who can go on without an answer.
+    fn none() -> Self {
+        Self {
+            attempts: 1,
+            failures: 0,
+        }
+    }
+
     fn progress(&mut self) {
         self.failures = 0;
     }
@@ -173,7 +190,7 @@ impl Patience {
     /// Returns once it is time to try again, or gives the error back.
     fn after(&mut self, error: FetchError) -> Result<(), FetchError> {
         self.failures += 1;
-        if !error.may_pass() || self.failures >= ATTEMPTS {
+        if !error.may_pass() || self.failures >= self.attempts {
             return Err(error);
         }
         let mut pause = FIRST_PAUSE * 2_u32.pow(self.failures - 1);
@@ -322,6 +339,18 @@ impl Stager<'_> {
             });
         })?;
         Ok(Some(tree))
+    }
+
+    /// Whether its publisher took `version` back, and why, as far as one look
+    /// can tell. For a version that is about to take over: it was offered some
+    /// time ago.
+    pub fn taken_back(&self, version: &str) -> Result<Option<Withdrawn>> {
+        let mut patience = Patience::none();
+        if let Some(latest) = patience.persist(|| self.feed.latest())? {
+            self.read_status(&latest, &mut patience)?;
+        }
+        let withdrawn = self.install.state().withdrawn;
+        Ok(withdrawn.into_iter().find(|it| it.version == version))
     }
 
     /// Remembers which versions were taken back. A release without a status

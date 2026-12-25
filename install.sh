@@ -395,7 +395,7 @@ remove_owned_link() {
     if [ -L "$link" ]; then
         target=$(readlink "$link") || fail "cannot inspect $link"
         case $target in
-            "$PREFIX/current"/*) rm -f "$link" ;;
+            "$PREFIX/current"/*|"$PREFIX/entries"/*) rm -f "$link" ;;
         esac
     fi
 }
@@ -558,9 +558,12 @@ remove_editor_launchers() {
     for editor_asset in applications/io.github.cagents.ceditor.desktop \
         icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg; do
         remove_owned_link "$DATA_HOME/$editor_asset"
-        if [ -L "$DATA_HOME/$editor_asset" ] \
-            && [ "$(readlink "$DATA_HOME/$editor_asset")" = "$editor_prefix/current/share/$editor_asset" ]; then
-            rm -f "$DATA_HOME/$editor_asset"
+        if [ -L "$DATA_HOME/$editor_asset" ]; then
+            case $(readlink "$DATA_HOME/$editor_asset") in
+                "$editor_prefix/current/share/$editor_asset"|"$editor_prefix/entries/${editor_asset##*/}")
+                    rm -f "$DATA_HOME/$editor_asset"
+                    ;;
+            esac
         fi
     done
 }
@@ -677,8 +680,11 @@ uninstall_installation() {
     remove_boot_unit
     remove_editor_launchers
 
-    rm -f "$PREFIX/current"
-    rm -rf "$PREFIX/versions"
+    # What the background service keeps beside the versions, and what a change
+    # that was cut off left of it.
+    rm -f "$PREFIX/current" "$PREFIX/previous" "$PREFIX/next" "$PREFIX/start" \
+        "$PREFIX/state.json" "$PREFIX/.stage.lock" "$PREFIX"/.*.new
+    rm -rf "$PREFIX/versions" "$PREFIX/incoming" "$PREFIX/entries"
     # Remove the held lock last: an updater that opens it meanwhile finds it
     # held rather than creating another.
     find "$update_state" -mindepth 1 -maxdepth 1 ! -name lock -exec rm -rf -- {} +
@@ -2628,8 +2634,12 @@ check_link_destination() {
     shift 2
     if [ -L "$link" ]; then
         target=$(readlink "$link") || fail "cannot inspect $link"
-        [ "$target" = "$PREFIX/current/$link_member" ] \
-            || fail "refusing to replace unowned symlink $link"
+        # The background service keeps the desktop's entries outside of the
+        # versions once it runs.
+        case $target in
+            "$PREFIX/current/$link_member"|"$PREFIX/entries/${link_member##*/}") ;;
+            *) fail "refusing to replace unowned symlink $link" ;;
+        esac
     elif [ -e "$link" ]; then
         is_managed_copy "$link" "$link_member" "$@" \
             || fail "refusing to replace existing file $link"
@@ -2990,7 +3000,7 @@ ensure_link() {
         check_link_destination "$link_path" "$link_member"
         if [ "$link_kind" = desktop ]; then
             # Refresh directory watchers after switching the version target.
-            ln -snf "$link_target" "$link_path" || fail "cannot refresh link $link_path"
+            ln -snf "$target" "$link_path" || fail "cannot refresh link $link_path"
         fi
         return
     fi
