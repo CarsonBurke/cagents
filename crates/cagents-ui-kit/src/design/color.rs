@@ -1313,6 +1313,25 @@ mod tests {
         }
     }
 
+    /// A radio button's ring is all there is of one that isn't chosen, so it
+    /// has to be found on the card a question is asked on, and on the row
+    /// under the pointer there.
+    #[test]
+    fn an_unchosen_ring_is_found_on_a_card_in_every_theme() {
+        for (name, theme) in every_theme() {
+            let card = raised(&theme);
+            let ink: Color = theme.current_container().on.into();
+            let ring = faint_color(&theme);
+            for (place, ground) in [
+                ("a card", card),
+                ("a hovered row", mix(card, ink, HOVERED_TINT)),
+            ] {
+                let ratio = contrast(ring, ground);
+                assert!(ratio >= CONTROL_CONTRAST, "{name} on {place}: {ratio}");
+            }
+        }
+    }
+
     /// Detailed budget bars share these thresholds, so a budget that has
     /// crossed one must not still be drawn as background.
     #[test]

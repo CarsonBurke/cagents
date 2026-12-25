@@ -7658,6 +7658,7 @@ impl PanelKeys {
             SavedDiscard {
                 recovery: path.into(),
                 paths: vec![repo_path(path)],
+                conflict: false,
             },
         );
     }
@@ -18840,6 +18841,7 @@ fn a_discard_offers_undo_until_its_files_are_back() {
             .iter()
             .map(|name| RepoPath::parse(name).unwrap())
             .collect(),
+        conflict: false,
     };
     let offered = |state: &SidebarState, source: &SourceControlModel| {
         frame_enter_presses(
@@ -18881,6 +18883,7 @@ fn a_discard_offers_undo_until_its_files_are_back() {
                 failures: Vec::new(),
             },
             recovery: Some("second".into()),
+            conflict: false,
         },
     );
     assert!(said(&state, &source).contains(&"Discarded c.rs.".to_owned()));
@@ -18901,6 +18904,19 @@ fn a_discard_offers_undo_until_its_files_are_back() {
     state.apply(&dismiss("second"));
     assert!(state.discard_undo(&key).is_some());
     state.apply(&dismiss("first"));
+    assert!(state.discard_undo(&key).is_none());
+
+    // Nothing was discarded by keeping one side of a conflict.
+    state.offer_discard_undo(
+        &key,
+        SavedDiscard {
+            conflict: true,
+            ..undo("third", &["d.rs"])
+        },
+    );
+    assert!(offered(&state, &source).contains(&undo_action));
+    assert!(said(&state, &source).contains(&"Resolved d.rs.".to_owned()));
+    state.apply(&dismiss("third"));
     assert!(state.discard_undo(&key).is_none());
 }
 

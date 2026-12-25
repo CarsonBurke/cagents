@@ -432,12 +432,21 @@ impl<'a, Message: Clone + 'static> Widget<Message, crate::Theme, crate::Renderer
         state: &Tree,
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
-        let inner_state = if self.has_context_menu {
-            &state.children[0]
-        } else {
-            state
-        };
-        ew::<Message>(&self.inner).a11y_nodes(layout, inner_state, cursor)
+        if !self.has_context_menu {
+            return ew::<Message>(&self.inner).a11y_nodes(layout, state, cursor);
+        }
+        let inner_state = &state.children[0];
+        let text = ew::<Message>(&self.inner).a11y_nodes(layout, inner_state, cursor);
+        let menu = crate::widget::text_context_menu::overlay_nodes(
+            &self.inner,
+            inner_state,
+            &state
+                .state
+                .downcast_ref::<EditorWrapperState>()
+                .menu_bar_state,
+            Vector::ZERO - layout.virtual_offset(),
+        );
+        iced_accessibility::A11yTree::join([text, menu].into_iter())
     }
 
     fn id(&self) -> Option<iced_core::widget::Id> {

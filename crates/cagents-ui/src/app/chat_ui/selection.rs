@@ -62,7 +62,7 @@ pub struct CopyRequest {
     pub(super) intent: text_copy::Intent,
     range: CopyRange,
     highlighted: Vec<Highlighted>,
-    purpose: Purpose,
+    pub(super) purpose: Purpose,
 }
 
 /// Mounted text a copy was asked for, as it read then. A selection's saved
@@ -107,6 +107,8 @@ impl Highlighted {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
     Copy,
+    /// To offer to a middle click, as text selected elsewhere is on Linux.
+    Primary,
     /// To write about, in the chat's own message.
     Quote,
 }
@@ -131,7 +133,10 @@ impl CopyRequest {
         Some(Self {
             scope,
             document,
-            intent: text_copy::Intent::begin(),
+            intent: match purpose {
+                Purpose::Copy | Purpose::Quote => text_copy::Intent::begin(),
+                Purpose::Primary => text_copy::Intent::begin_primary(),
+            },
             range,
             highlighted: Vec::new(),
             purpose,
@@ -199,6 +204,7 @@ impl CopyRequest {
         })
         .then(move |ready| match (ready, purpose) {
             (Some((intent, text)), Purpose::Copy) => intent.write_literal(text),
+            (Some((intent, text)), Purpose::Primary) => intent.write_primary(text),
             (Some((_, text)), Purpose::Quote) => {
                 cosmic::task::message(action(Action::QuoteWords(target, text)))
             }
@@ -1904,6 +1910,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
             self.request_catalog(shell);
         }
         let mut captured = false;
+        let mut finished = false;
         let visible = layout.bounds().intersection(viewport).unwrap_or_default();
         if state
             .pointer
@@ -2041,6 +2048,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                     state.extend(&read, block);
                 }
                 if release {
+                    finished = true;
                     state.dragging = false;
                     state.next_scroll = None;
                     if !state.moved
@@ -2092,41 +2100,43 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 layout,
                 renderer,
             );
-            if command == Some('c') {
+            let wanted = if command == Some('c') {
+                Some(Purpose::Copy)
+            } else {
+                (finished && state.anchor != state.end).then_some(Purpose::Primary)
+            };
+            if let Some(purpose) = wanted {
                 if let Some(request) = self.request {
-                    let range = self
-                        .bookmark
-                        .as_ref()
-                        .and_then(|bookmark| bookmark.borrow().range());
-                    if let Some(range) = range
-                        && let Some((target, scope)) = &self.context
+                    if let Some((target, scope)) = &self.context
+                        && let Some(bookmark) = &self.bookmark
+                        && let Some(mut copy) = CopyRequest::of(
+                            *bookmark.borrow(),
+                            scope.as_deref().map(str::to_owned),
+                            request.document,
+                            purpose,
+                        )
                     {
                         // All of a conversation still being read is whatever
                         // it holds by the time it has been.
-                        let highlighted = ranges
+                        copy.highlighted = ranges
                             .iter()
                             .filter(|_| state.pending.is_none())
                             .flat_map(|ranges| read.blocks.iter().zip(ranges.iter()))
                             .filter_map(|(block, range)| Highlighted::of(block, range))
                             .collect();
-                        shell.publish(action(Action::SelectionRequested(
-                            *target,
-                            Some(CopyRequest {
-                                scope: scope.as_deref().map(str::to_owned),
-                                document: request.document,
-                                intent: text_copy::Intent::begin(),
-                                range,
-                                highlighted,
-                                purpose: Purpose::Copy,
-                            }),
-                        )));
+                        shell.publish(action(Action::SelectionRequested(*target, Some(copy))));
                         captured = true;
                     }
                 } else if let Some(ranges) = &ranges {
                     let text = read.copy(ranges);
                     if !text.is_empty() {
-                        text_copy::invalidate();
-                        clipboard.write(iced::advanced::clipboard::Kind::Standard, text);
+                        let kind = if purpose == Purpose::Primary {
+                            iced::advanced::clipboard::Kind::Primary
+                        } else {
+                            text_copy::invalidate();
+                            iced::advanced::clipboard::Kind::Standard
+                        };
+                        clipboard.write(kind, text);
                         captured = true;
                     }
                 }
