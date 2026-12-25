@@ -445,7 +445,12 @@ impl Runtime {
             (prompt.text.len(), prompt.attachments.len())
         };
         for waiting in self.history.set_aside() {
-            prompt(waiting).hash(mark);
+            prompt(&waiting.prompt).hash(mark);
+            waiting
+                .mark
+                .as_ref()
+                .map(composer_note::MaybeSent::mark)
+                .hash(mark);
         }
         self.history.last_recoverable().map(prompt).hash(mark);
         if self.is_draft() {
