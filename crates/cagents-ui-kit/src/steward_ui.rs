@@ -215,6 +215,31 @@ pub fn choices_for_all(queue: &Queue, items: &[ItemRef]) -> Vec<Choice> {
     choices
 }
 
+/// What one key does with `items` together: mark those that aren't on the queue
+/// yet or came off it finished, or once all of them wait there, take them off.
+/// Nothing where an agent has them all.
+pub fn toggle(queue: &Queue, items: &[ItemRef]) -> Option<Command> {
+    let mut waiting = Vec::new();
+    let mut unmarked = Vec::new();
+    for item in items {
+        match queue.of(item) {
+            Some(entry) if entry.is_held() => {}
+            Some(entry) if entry.state == State::Queued => waiting.push(entry.id),
+            Some(_) | None => unmarked.push(item.clone()),
+        }
+    }
+    if !unmarked.is_empty() {
+        Some(Command::Ask(Request::Mark {
+            items: unmarked,
+            mode: Mode::Soft,
+        }))
+    } else if !waiting.is_empty() {
+        Some(Command::Ask(Request::Remove { ids: waiting }))
+    } else {
+        None
+    }
+}
+
 /// What came of the pull request of an entry's work, as far as GitHub was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Landing {
@@ -306,6 +331,38 @@ pub fn words(queue: &Queue, entry: &Entry, landing: Option<Landing>) -> Cow<'sta
         .map_or(label.into(), |ahead| {
             format!("{label} {}{held_up}", ahead + 1).into()
         })
+}
+
+/// The state as a sentence that stands by itself, without its full stop, for
+/// the lines about a piece of work.
+pub fn sentence(entry: &Entry, landing: Option<Landing>) -> Cow<'static, str> {
+    match entry.state {
+        State::Queued => {
+            let marked = match entry.mode {
+                Mode::Soft => "Will be stewarded",
+                Mode::Merge => "Will be merged when it’s ready",
+            };
+            if entry.automation.is_none() {
+                format!("{marked}, once an automation that does it is on").into()
+            } else if entry.note.is_some() {
+                format!("{marked}, but is held up").into()
+            } else {
+                marked.into()
+            }
+        }
+        // Its run has something to say only while it can't go on.
+        State::Running if entry.note.is_some() => "Stewarding is held up".into(),
+        State::Running => "Stewarding".into(),
+        State::NeedsMe => "Stewarding needs you".into(),
+        State::Done => match landing.filter(|_| was_to_merge(entry)) {
+            Some(Landing::Merged) => "Merged".into(),
+            Some(Landing::NotMerged) => "Stewarded, but not merged".into(),
+            Some(Landing::NoneFound) => "Stewarded, but no pull request was found".into(),
+            None if left_work(entry) => "Stewarded, but its background work was stopped".into(),
+            None => "Stewarded".into(),
+        },
+        State::Failed => "Stewarding failed".into(),
+    }
 }
 
 /// The same with what it is about, for where nothing beside it says that.
@@ -675,6 +732,87 @@ mod tests {
         done.mode = Mode::Merge;
         assert_eq!(words(&queue, &done, None), left);
         assert_eq!(words(&queue, &done, Some(Landing::Merged)), "Merged");
+    }
+
+    /// Beside other sentences about a piece of work, each says by itself what
+    /// becomes of it, and what the person asked for.
+    #[test]
+    fn a_state_is_a_sentence_of_its_own() {
+        let of = |mode, state, landing| {
+            sentence(
+                &Entry {
+                    mode,
+                    ..entry(branch("one"), state)
+                },
+                landing,
+            )
+        };
+        for (state, soft, merge) in [
+            (
+                State::Queued,
+                "Will be stewarded",
+                "Will be merged when it’s ready",
+            ),
+            (State::Running, "Stewarding", "Stewarding"),
+            (
+                State::NeedsMe,
+                "Stewarding needs you",
+                "Stewarding needs you",
+            ),
+            (State::Done, "Stewarded", "Stewarded, but not merged"),
+            (State::Failed, "Stewarding failed", "Stewarding failed"),
+        ] {
+            let landing = Some(Landing::NotMerged);
+            assert_eq!(of(Mode::Soft, state, landing), soft);
+            assert_eq!(of(Mode::Merge, state, landing), merge);
+        }
+        assert_eq!(
+            of(Mode::Merge, State::Done, Some(Landing::Merged)),
+            "Merged"
+        );
+        assert_eq!(of(Mode::Merge, State::Done, None), "Stewarded");
+
+        let mut waiting = entry(branch("one"), State::Queued);
+        waiting.note = Some("Its project is closed".into());
+        assert_eq!(
+            sentence(&waiting, None),
+            "Will be stewarded, but is held up"
+        );
+        waiting.automation = None;
+        assert_eq!(
+            sentence(&waiting, None),
+            "Will be stewarded, once an automation that does it is on"
+        );
+    }
+
+    #[test]
+    fn one_key_marks_what_is_not_marked_and_then_takes_it_all_back() {
+        let queue = Queue {
+            entries: vec![
+                entry(branch("runs"), State::Running),
+                entry(branch("one"), State::Queued),
+                entry(branch("done"), State::Done),
+            ],
+        };
+        let of = |names: &[&str]| {
+            let items: Vec<_> = names.iter().map(|name| branch(name)).collect();
+            match toggle(&queue, &items) {
+                Some(Command::Ask(request)) => Some(request),
+                Some(command) => panic!("{command:?}"),
+                None => None,
+            }
+        };
+        let mark = |names: &[&str]| {
+            Some(Request::Mark {
+                items: names.iter().map(|name| branch(name)).collect(),
+                mode: Mode::Soft,
+            })
+        };
+        assert_eq!(of(&["runs", "one", "done", "new"]), mark(&["done", "new"]));
+        let ids = vec![queue.entries[1].id];
+        assert_eq!(of(&["runs", "one"]), Some(Request::Remove { ids }));
+        assert_eq!(of(&["runs"]), None);
+        assert_eq!(of(&[]), None);
     }
 
     #[test]

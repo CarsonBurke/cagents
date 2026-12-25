@@ -1286,30 +1286,34 @@ out first.
 
 ### Candidates
 
-The Work pane's fourth view is one list of the work there is to go through:
-your open pull requests, drafts too, and every branch with commits of its own
-or uncommitted changes, in every open project. It opens on the pull requests.
-The two buttons at the right above the list, each with a count, show branches
-that have none yet or pull requests; press the one that is on for both. Your
-choice is remembered. The **Candidates** button at the top right of the tab
-bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the command palette's **Open
-candidates** open the pane on it.
+The Work pane's fourth view is one list of the work there is to go through, in
+every open project. **Pull requests** has the open ones, drafts too, and
+**Branches** the branches with commits of their own or uncommitted changes that
+have no pull request yet. Your choice of the two is remembered. A project with
+branches and no pull request opens on its branches. The **Candidates** button at
+the top right of the tab bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the
+command palette's **Open candidates** open the pane on the list.
 
-Each row names the work as its card on the board does and says when it last
-changed. Beneath are the first sentence of its description, the lines it adds
-and removes, how many files it changes and how its checks went. When an agent
-there waits for you, or something keeps the work from landing, such as a
-failing check, a merge conflict or changes a reviewer asked for, that takes the
-description's place. A branch counts its commits since it left the default
-branch; hover its marks to see how much is not committed yet, or that GitHub is
-still checking for merge conflicts. Work nobody touched for as long as makes a
-card **Stale** waits behind one line at the end of the list.
+Under each title is what you should know first: that an agent there waits for
+you, what keeps the work from landing, such as failing checks, a merge conflict
+or changes a reviewer asked for, commits in its worktree that aren't pushed, and
+feedback you wrote and didn't send. The first sentence of its description
+follows. At the end of the row are the files and lines it changes and when it
+last changed; beside another pane, only when. Hover the words under the title
+for the rest, such as how its checks went and what is not committed yet. Work
+nobody touched for as long as makes a card **Stale** waits behind one line at
+the end of the list.
 
-The same place says when the agent stopped partway through, such as "Cut off 5
-min ago", or is out of usage, and until when if the provider says. Press the
-mark at the row's agent, or `C` on the row, to open its chat and carry on. If
-there is nothing left to do, select the row and press **Mark as done**, and it
-stops saying so. Usage limits show only for chats this window has loaded.
+A row also says when the agent stopped partway through, such as "Cut off 5 min
+ago", or is out of usage, and until when if the provider says. Press **Open
+chat**, or `C` on the row, to carry on there. If there is nothing left to do,
+select the row and press **Mark as done**, and it stops saying so. Usage limits
+show only for chats this window has loaded.
+
+To have an automation look after work, press **Steward** on its row, or `S`; do
+it again to take it back while it still waits. The row then says what becomes of
+it, such as "Will be stewarded" or "Merged". Right-click the row to have it
+merged as well.
 
 A **bold title** is work you haven't opened since it last changed: since its
 last commit was pushed, or without a pull request, since anything in its branch
@@ -1318,25 +1322,27 @@ page, and again when the agent updates it. Opening work from this list, or a
 pull request anywhere in cagents, makes its title regular. To do that without
 opening it, select it and press **Mark as read**.
 
-`↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
-its worktree when it has none. A pull request opened with `Enter` leaves the
-keyboard on its row while the list is in view beside it, so `↓` and `Enter` go
-on to the next. From the pull request itself, such as after a comment,
-`Alt+PageDown` opens the next one listed and `Alt+PageUp` the previous. `Space`
-selects the row, holding `Shift` selects as you move, and `Ctrl+A` selects every
-row listed. With the mouse, press the
-mark at a row's left edge, or hold `Ctrl` or `Shift` and click. Rows you select
-stay selected when a filter hides them, but are left alone until they are
-listed again. Rows keep their places while you go through them, and are put in
-order when you come back to the view.
+`↑` and `↓` move through the list, `Page Up` and `Page Down` by a screenful, and
+`Enter` opens a row: its pull request, or its worktree when it has none. A pull
+request opened with `Enter` leaves the keyboard on its row while the list is in
+view beside it, so `↓` and `Enter` go on to the next. From the pull request
+itself, such as after a comment, `Alt+PageDown` opens the next one listed and
+`Alt+PageUp` the previous. `Space` selects the row, holding `Shift` selects as
+you move, and `Ctrl+A` selects every row listed. With the mouse, press the mark
+at a row's left edge, or hold `Ctrl` or `Shift` and click. What can be done with
+the selected rows is in a bar under the list. Rows you select stay selected when
+a filter hides them, but are left alone until they are listed again. Rows keep
+their places while you go through them, and are put in order when you come back
+to the view.
 
 The filter finds rows that have every word you type in their title, description,
 project, branch, pull request number, Linear ticket or the agents working
-there. **Working** keeps only what an agent is on.
+there. Where nothing matches, a button shows what does under the other tab or in
+your other projects.
 
 An agent can file its branch for review with `cagents candidates create`, which
 gives the row a title and description of its own and a page to read them on.
-Until it has a pull request, press the branches button to list it. A worktree
+Until it has a pull request, it is under **Branches**. A worktree
 or chat whose work was filed links to that page. A selection of filed
 work can be dismissed together.
 

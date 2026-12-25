@@ -14,7 +14,7 @@ use std::{
 use crate::{
     candidates::{Candidate, State as CandidateState},
     settings::PullRequestFilter,
-    work::{Board, Column, DAY_MS, Item, ItemKey, PullRequestState, Size},
+    work::{Board, Column, DAY_MS, Forge, Item, ItemKey, PullRequestState, Size},
     work_ui::CardRef,
 };
 
@@ -37,8 +37,6 @@ pub struct Row {
     pub pull_request: bool,
     /// Untouched for so long that the list folds it away.
     pub old: bool,
-    /// An agent is at work on it, or waits there for the person.
-    pub worked_on: bool,
     /// When it last changed, or zero when nothing says.
     pub touched_ms: u64,
     /// How much there is to read. Work that is not committed yet has only
@@ -224,7 +222,6 @@ fn of_item(
         namesake: false,
         pull_request,
         old: item.column == Column::Stale,
-        worked_on: item.has_live_agent(),
         touched_ms: item.touched_at_unix_ms().unwrap_or_default(),
         size,
         search,
@@ -247,7 +244,6 @@ fn of_candidate(
         namesake: false,
         pull_request: false,
         old: candidate.updated_ms < old_before,
-        worked_on: false,
         touched_ms: candidate.updated_ms,
         size: Size::default(),
         search: [
@@ -326,14 +322,30 @@ fn tell_namesakes_apart(rows: &mut [Row]) {
     }
 }
 
+/// Whether two boards have the same work, told apart at most by when the
+/// projects and GitHub were last read.
+pub fn same_work(was: &Board, now: &Board) -> bool {
+    let same_forge = |was: &Forge, now: &Forge| match (was, now) {
+        (Forge::Synced { error: was, .. }, Forge::Synced { error: now, .. }) => was == now,
+        (was, now) => was == now,
+    };
+    was.stale_after_days == now.stale_after_days
+        && was.projects.len() == now.projects.len()
+        && was.projects.iter().zip(&now.projects).all(|(was, now)| {
+            was.repository == now.repository
+                && was.base == now.base
+                && was.scan_error == now.scan_error
+                && same_forge(&was.forge, &now.forge)
+        })
+        && was.items == now.items
+}
+
 /// What the person narrowed the list to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
     /// One project, by its repository, or all of them.
     pub project: Option<PathBuf>,
     pub pull_requests: PullRequestFilter,
-    /// Only what an agent is on.
-    pub worked_on: bool,
     /// What is typed in the filter field.
     pub query: String,
 }
@@ -341,27 +353,22 @@ pub struct Filter {
 impl Filter {
     /// Whether anything but the project narrows the list.
     pub fn narrows(&self) -> bool {
-        self.worked_on
-            || self.pull_requests != PullRequestFilter::Any
-            || !self.query.trim().is_empty()
+        self.pull_requests != PullRequestFilter::Any || !self.query.trim().is_empty()
     }
 
-    /// What is typed alone, without the choices beside it.
-    pub fn typed(&self) -> Self {
-        Self {
-            query: self.query.clone(),
-            ..Self::default()
+    /// How many of these rows it lets through: the old ones, which no count
+    /// has among the others, only where there is nothing else.
+    pub fn finds(&self, rows: &[Row]) -> usize {
+        let (old, current): (Vec<_>, Vec<_>) = rows
+            .iter()
+            .zip(self.matches(rows))
+            .filter(|(_, found)| *found)
+            .partition(|(row, _)| row.old);
+        if current.is_empty() {
+            old.len()
+        } else {
+            current.len()
         }
-    }
-
-    /// Whether it keeps one project's work, or what is worked on.
-    pub fn narrows_otherwise(&self) -> bool {
-        self.worked_on || self.project.is_some()
-    }
-
-    /// Whether it lets any of these rows through.
-    pub fn finds_any(&self, rows: &[Row]) -> bool {
-        self.matches(rows).contains(&true)
     }
 
     pub fn has_project(&self, row: &Row) -> bool {
@@ -379,7 +386,6 @@ impl Filter {
             .map(|row| {
                 self.has_project(row)
                     && self.pull_requests.admits(row.pull_request)
-                    && (row.worked_on || !self.worked_on)
                     && words.iter().all(|word| row.search.contains(word))
             })
             .collect()
@@ -533,12 +539,10 @@ pub fn lines(listing: &Listing, unfolded: bool) -> Vec<Line> {
     lines
 }
 
-/// How many rows each of the header's choices would show, within the project
-/// chosen, before the others narrow them.
+/// How many rows each of the header's tabs has, within the project chosen,
+/// before what is typed narrows them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
-    pub all: usize,
-    pub worked_on: usize,
     pub local: usize,
     pub pull_requests: usize,
 }
@@ -550,8 +554,6 @@ impl Counts {
             .iter()
             .filter(|row| !row.old && filter.has_project(row))
         {
-            counts.all += 1;
-            counts.worked_on += usize::from(row.worked_on);
             if row.pull_request {
                 counts.pull_requests += 1;
             } else {
@@ -601,8 +603,8 @@ pub(super) mod tests {
         candidates::StewardMode,
         model::TerminalId,
         work::{
-            Activity, ActivitySource, Comparison, Dirty, Forge, Head, Project, PullRequest,
-            Session, Worktree,
+            Activity, ActivitySource, Comparison, Dirty, Head, Project, PullRequest, Session,
+            Worktree,
         },
     };
 
@@ -1058,25 +1060,17 @@ pub(super) mod tests {
         assert_eq!(found(&query("rounding")), ["Close the seam"]);
         assert!(found(&query("map seam")).is_empty());
         assert!(!query("  ").narrows());
-        let working = Filter {
-            worked_on: true,
-            ..Filter::default()
-        };
-        assert_eq!(found(&working), ["Close the seam"]);
-        assert!(working.narrows());
         let local = Filter {
             pull_requests: PullRequestFilter::Without,
             query: "labels".to_owned(),
             ..Filter::default()
         };
         assert!(found(&local).is_empty());
-        assert!(!local.finds_any(&rows));
-        assert!(local.typed().finds_any(&rows));
+        assert_eq!(local.finds(&rows), 0);
+        assert_eq!(query("labels").finds(&rows), 1);
         assert_eq!(
             Counts::of(&rows, &local),
             Counts {
-                all: 2,
-                worked_on: 1,
                 local: 1,
                 pull_requests: 1
             }
