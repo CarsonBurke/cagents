@@ -15,10 +15,12 @@
 //! the target changes nothing. A custom merge driver voids a merge proof.
 //!
 //! Ignored files are always deleted with the worktree; an inspection lists
-//! them, with ignored directories collapsed. Its token binds the content it
-//! judged, so the daemon can refuse a removal when anything changed after the
-//! user saw the plan. Changes inside a collapsed ignored directory are not
-//! bound, nor are those inside the repository of a submodule that is no longer
+//! them, with ignored directories collapsed. It leaves out files that are
+//! unchanged copies of the main checkout's own, since nothing is lost with
+//! them. Its token binds the content it judged, and which files were such
+//! copies, so the daemon can refuse a removal when anything changed after the
+//! user saw the plan. Changes inside a collapsed ignored directory it lists are
+//! not bound, nor are those inside the repository of a submodule that is no longer
 //! checked out, which is bound by name. Removal also drops the worktree's admin
 //! directory: its `config.worktree` and sparse-checkout patterns; and its HEAD
 //! reflog. Commits reachable only from that, such as those a `reset --hard` left
@@ -65,7 +67,9 @@ pub struct Inspection {
     /// The first repositories below the top level, ignored directories
     /// included, such as a tool's cached clone. Removal deletes them whole.
     pub nested: Vec<String>,
-    /// The first ignored entries removal deletes, directories collapsed.
+    /// The first ignored entries whose content removal loses, directories
+    /// collapsed. A copy of the main checkout's file is among them only once
+    /// either differs.
     pub ignored: Vec<IgnoredEntry>,
     pub ignored_total: u32,
     /// Binds the inspected content. Absent for a blocked worktree, which is

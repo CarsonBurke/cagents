@@ -121,6 +121,7 @@ fn a_deletion_that_saved_work_can_be_undone_from_its_notice() {
     drop(app.update(Message::WorktreeRestore(Action::Finished {
         offer: id,
         results: vec![(feature.clone(), Err(refused()))],
+        uncopied: Vec::new(),
     })));
     let entry = app.notices.recent().next().unwrap();
     assert_eq!(
@@ -136,11 +137,18 @@ fn a_deletion_that_saved_work_can_be_undone_from_its_notice() {
     drop(app.update(Message::WorktreeRestore(Action::Finished {
         offer: id,
         results: vec![(feature, Ok(restored(None)))],
+        uncopied: vec!["/repo/my feature".into()],
     })));
     let entry = app.notices.recent().next().unwrap();
     assert_eq!(
         entry.notice.message.to_string(),
         "Restored feature with the unsaved work."
+    );
+    assert_eq!(
+        entry.notice.details.as_deref(),
+        Some(
+            "Files that setup copies aren't in it. To copy them, run cagents work setup prepare '/repo/my feature'"
+        )
     );
     assert!(offered(&app).is_empty());
 }
@@ -169,6 +177,7 @@ fn two_notices_never_offer_the_same_worktree() {
             (first, Ok(restored(None))),
             (second.clone(), Err(refused())),
         ],
+        uncopied: Vec::new(),
     })));
     assert_eq!(app.project_ui.restorable[&one], [second]);
     assert_eq!(app.project_ui.restorable[&later].len(), 1);
@@ -184,6 +193,7 @@ fn a_restore_without_an_answer_is_not_called_a_failure() {
     drop(app.update(Message::WorktreeRestore(Action::Finished {
         offer: id,
         results: vec![(feature, Err(Unrestored::Unanswered("timed out".into())))],
+        uncopied: Vec::new(),
     })));
     let entry = app.notices.recent().next().unwrap();
     assert_eq!(
@@ -204,6 +214,20 @@ fn only_a_snapshot_whose_name_is_known_is_offered() {
     assert_eq!(offered(&app), ["Restore"]);
     assert!(offer(&mut app, vec![deleted("a"), deleted("b")]).is_some());
     assert_eq!(offered(&app), ["Restore all"]);
+}
+
+/// What else there is to say about a restore stays.
+#[test]
+fn how_to_copy_files_again_comes_last() {
+    let results = [(deleted("a"), Ok(restored(Some("a has moved on"))))];
+    let details = |worktrees: &[PathBuf]| with_copying(report(&results), worktrees).details;
+    assert_eq!(details(&[]).as_deref(), Some("a: a has moved on."));
+    assert_eq!(
+        details(&["/repo/a".into()]).as_deref(),
+        Some(
+            "a: a has moved on.\nFiles that setup copies aren't in it. To copy them, run cagents work setup prepare /repo/a"
+        )
+    );
 }
 
 #[test]

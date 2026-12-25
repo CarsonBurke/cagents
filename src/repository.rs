@@ -70,6 +70,8 @@ mod stale_worktree_lock;
 #[cfg(feature = "ui")]
 pub use stale_worktree_lock::WorktreeLockStatus;
 mod stashed_work;
+mod unchanged_copies;
+pub use unchanged_copies::UnchangedCopies;
 mod worktree_setup_intent;
 pub use worktree_setup_intent::{WorktreeSetupIntent, WorktreeSetupPlan};
 mod worktree_preview;
