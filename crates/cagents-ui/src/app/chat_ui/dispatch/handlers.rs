@@ -464,6 +464,7 @@ impl Cagents {
                 Task::batch([
                     self.observe_update_resume_advance(target.card),
                     settled,
+                    self.keep_stop_keyboard(target),
                     refresh_limits,
                     refresh_login,
                     if reported_limit || signed_out {

@@ -1076,7 +1076,8 @@ impl Cagents {
                     || runtime.account_picker
                     || runtime.scope_picker.is_some()
                     || runtime.composer_actions
-                    || runtime.branch_picker)
+                    || runtime.branch_picker
+                    || runtime.command_stops.menu)
             })
     }
 
@@ -1092,7 +1093,8 @@ impl Cagents {
             || runtime.account_picker
             || runtime.scope_picker.is_some()
             || runtime.composer_actions
-            || runtime.branch_picker;
+            || runtime.branch_picker
+            || runtime.command_stops.menu;
         runtime.permission_picker = false;
         runtime.close_account_picker();
         runtime.close_scope_picker();

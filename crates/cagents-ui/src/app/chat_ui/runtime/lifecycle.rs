@@ -551,13 +551,15 @@ impl Runtime {
             || self.scope_picker.is_some()
             || self.composer_actions
             || self.branch_picker
+            || self.command_stops.menu
     }
 
-    /// Closes the composer footer's menus, for another to open in their
-    /// place.
+    /// Closes the composer footer's menus and the closing line's, for another
+    /// to open in their place.
     pub(in crate::app) fn close_footer_menus(&mut self) {
         self.composer_actions = false;
         self.branch_picker = false;
+        self.command_stops.menu = false;
     }
 
     /// How a picker opened from its own `control` closes: Escape returns
@@ -579,8 +581,8 @@ impl Runtime {
         )
     }
 
-    /// Where the open account, model or permission picker returns the
-    /// keyboard on Escape, when one is open.
+    /// Where the open account, model or permission picker, or the menu of
+    /// commands to stop, returns the keyboard on Escape, when one is open.
     pub(in crate::app) fn open_picker_opener(&self) -> Option<widget::Id> {
         let control = if self.account_picker {
             ACCOUNT_PICKER_CONTROL
@@ -590,6 +592,8 @@ impl Runtime {
             PERMISSION_PICKER_CONTROL
         } else if let Some(picker) = &self.scope_picker {
             picker.kind.control()
+        } else if self.command_stops.menu {
+            command_stops::STOP_CONTROL
         } else {
             return None;
         };

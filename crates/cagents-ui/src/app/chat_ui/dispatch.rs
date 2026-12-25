@@ -1988,7 +1988,9 @@ impl Cagents {
                 let open = runtime.account_picker
                     || runtime.scope_picker.is_some()
                     || runtime.permission_picker
-                    || runtime.model_picker.is_some();
+                    || runtime.model_picker.is_some()
+                    || runtime.command_stops.menu;
+                runtime.command_stops.menu = false;
                 runtime.close_account_picker();
                 runtime.close_scope_picker();
                 runtime.permission_picker = false;
@@ -2490,6 +2492,14 @@ impl Cagents {
                 return cancelled;
             }
             Action::CommandStopOverdue(target, at) => self.command_stop_overdue(target, at),
+            Action::CommandStopsMenu(target, open) => {
+                return self.show_command_stops(target, open);
+            }
+            Action::CommandStopKeyboard(target, held) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.command_stops.keyboard = held;
+                }
+            }
             Action::DisarmInterrupt(target, at) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && runtime.interrupt_armed == Some(at)

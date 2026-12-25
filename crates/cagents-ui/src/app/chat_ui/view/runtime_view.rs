@@ -2137,7 +2137,6 @@ impl Runtime {
             self.child_find_revision(),
             dark,
             cached.shows_figures().then(|| self.figures.version()),
-            self.command_stops_fingerprint(),
         )
             .hash(&mut revision);
         if let Some(coordinated) = &cached.coordination {

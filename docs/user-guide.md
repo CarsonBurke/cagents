@@ -3235,8 +3235,8 @@ preserving the original line wrapping and column coordinates.
   commands, or set to run again by itself, says that instead. Claude Code and
   Codex report their running commands, so one that ends or is lost is
   no longer shown. In a finished chat, **Stop** beside the line ends that
-  command and leaves the chat open; with several running, each command's own
-  row in the transcript has its Stop. A Claude Code agent in a terminal says
+  command and leaves the chat open; with several running, it asks which one to
+  stop. A Claude Code agent in a terminal says
   only that something runs in the background.
 - A chat is marked **failed** when its turn ended in an error, and **cut off**
   when it lost work nobody asked to stop: its daemon crashed, was ended by the system or lost

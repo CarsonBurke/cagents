@@ -557,6 +557,11 @@ pub enum Action {
     /// A command left running, asked to stop at this time, may have been
     /// given long enough.
     CommandStopOverdue(Target, Instant),
+    /// Opens or closes the list of commands left running to stop one from.
+    CommandStopsMenu(Target, bool),
+    /// Stop for a command left running, or its menu, took the keyboard or
+    /// lost it.
+    CommandStopKeyboard(Target, bool),
     /// Runs a job or wakeup that came due while the agent had exited, as
     /// soon as the conversation can take it.
     RunMissed(Target, view::ScheduleStop),
@@ -1198,6 +1203,8 @@ impl Action {
             Self::BranchPicker(..) => "BranchPicker",
             Self::StopScheduled(..) => "StopScheduled",
             Self::CommandStopOverdue(..) => "CommandStopOverdue",
+            Self::CommandStopsMenu(..) => "CommandStopsMenu",
+            Self::CommandStopKeyboard(..) => "CommandStopKeyboard",
             Self::RunMissed(..) => "RunMissed",
             Self::ScheduleShown(..) => "ScheduleShown",
             Self::ChangesPicker(..) => "ChangesPicker",
@@ -1445,6 +1452,8 @@ impl Action {
                 | Self::ClearCopied(..)
                 | Self::DisarmInterrupt(..)
                 | Self::CommandStopOverdue(..)
+                | Self::CommandStopsMenu(_, false)
+                | Self::CommandStopKeyboard(..)
                 | Self::Files(..)
                 | Self::Tick
                 | Self::AccountPicker(_, false)

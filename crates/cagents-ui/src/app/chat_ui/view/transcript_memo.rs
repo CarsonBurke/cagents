@@ -119,7 +119,6 @@ struct GlobalKey {
     reset_controls_hash: Option<u64>,
     notice_context_hash: u64,
     schedule_stops_hash: u64,
-    command_stops: u64,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1101,6 +1100,7 @@ impl Runtime {
                     self.agents_beside.get().hash(&mut hasher);
                     self.work_shown(None).hash(&mut hasher);
                     activity_label(&self.snapshot).hash(&mut hasher);
+                    self.command_stops_fingerprint().hash(&mut hasher);
                     failed.len().hash(&mut hasher);
                     for agent in &failed {
                         (&agent.id, &agent.kind, &agent.description, &agent.detail)
@@ -1202,7 +1202,6 @@ impl Runtime {
             reset_controls_hash,
             notice_context_hash,
             schedule_stops_hash,
-            command_stops: self.command_stops_fingerprint(),
         };
 
         let (prefix_key, prefix_specs) = self.build_prefix_specs(unloaded, reset_controls);
