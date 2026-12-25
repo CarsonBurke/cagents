@@ -1,6 +1,6 @@
 use iced_winit::visibility::{
-    InterfaceDecision, Visibility, X11HiddenState, ensure_all_interfaces_built,
-    ensure_interface_built, rebuild_interfaces, reload_interface,
+    InterfaceDecision, Visibility, X11FillState, X11HiddenState, X11RestoredFullscreen,
+    ensure_all_interfaces_built, ensure_interface_built, rebuild_interfaces, reload_interface,
 };
 use std::collections::HashMap as FxHashMap;
 
@@ -491,4 +491,97 @@ fn visibility_reports_combined_obscured_transitions_once_per_change() {
     assert!(visibility.set_hidden(false));
     assert_eq!(visibility.take_reported_obscured(), Some(false));
     assert_eq!(visibility.take_reported_obscured(), None);
+}
+
+#[test]
+fn x11_fill_state_tracks_maximize_and_fullscreen_and_ignores_unrelated_atoms() {
+    const MAX_HORZ: u32 = 310;
+    const MAX_VERT: u32 = 311;
+    const FULLSCREEN: u32 = 312;
+    const FOCUSED: u32 = 313;
+
+    let from = |atoms: &[u32]| X11FillState::from_atoms(atoms, MAX_HORZ, MAX_VERT, FULLSCREEN);
+
+    let mut state = X11FillState::default();
+    assert!(!state.maximized());
+    assert!(!state.fullscreen());
+
+    // Unrelated `_NET_WM_STATE` updates (such as focus) and single-axis
+    // maximization do not change fill state.
+    assert!(!state.update(from(&[FOCUSED])));
+    assert!(!state.update(from(&[MAX_HORZ, FOCUSED])));
+    assert!(!state.update(from(&[MAX_VERT])));
+    assert!(!state.maximized());
+
+    // Both maximize axes flip maximized on; focus churn while maximized stays quiet.
+    assert!(state.update(from(&[MAX_HORZ, MAX_VERT])));
+    assert!(state.maximized() && !state.fullscreen());
+    assert!(!state.update(from(&[MAX_HORZ, MAX_VERT, FOCUSED])));
+
+    // Maximized -> fullscreen (same size on a panel-less monitor) is detected.
+    assert!(state.update(from(&[MAX_HORZ, MAX_VERT, FULLSCREEN])));
+    assert!(state.maximized() && state.fullscreen());
+
+    // Fullscreen -> maximized is detected, then maximized -> free (or property delete).
+    assert!(state.update(from(&[MAX_HORZ, MAX_VERT])));
+    assert!(state.maximized() && !state.fullscreen());
+    assert!(state.update(from(&[])));
+    assert!(!state.maximized() && !state.fullscreen());
+    assert!(!state.update(from(&[])));
+}
+
+#[test]
+fn x11_restored_fullscreen_moves_to_saved_position_once_when_first_fullscreen_ends() {
+    use iced_core::{Point, window::Position};
+
+    const MAX_HORZ: u32 = 310;
+    const MAX_VERT: u32 = 311;
+    const FULLSCREEN: u32 = 312;
+
+    let free = X11FillState::from_atoms(&[], MAX_HORZ, MAX_VERT, FULLSCREEN);
+    let maximized = X11FillState::from_atoms(&[MAX_HORZ, MAX_VERT], MAX_HORZ, MAX_VERT, FULLSCREEN);
+    let fullscreen = X11FillState::from_atoms(&[FULLSCREEN], MAX_HORZ, MAX_VERT, FULLSCREEN);
+    let corner = Point::new(300.0, 80.0);
+
+    // Opening fullscreen with a specific corner waits until fullscreen is
+    // observed, then restores that corner once when fullscreen ends free.
+    let mut restored = X11RestoredFullscreen::new(true, Position::Specific(corner));
+    assert_eq!(restored.on_fill(free), None);
+    assert_eq!(restored.on_fill(fullscreen), None);
+    assert_eq!(restored.on_fill(fullscreen), None);
+    // Input while Active does not cancel the pending exit move.
+    restored.cancel_pending();
+    assert_eq!(restored.on_fill(free), Some(corner));
+    // A second fullscreen cycle must not jump back to the startup corner.
+    assert_eq!(restored.on_fill(fullscreen), None);
+    assert_eq!(restored.on_fill(free), None);
+
+    // Leaving restored fullscreen into a maximized window does not move it
+    // and consumes the one-shot restore.
+    let mut to_maximized = X11RestoredFullscreen::new(true, Position::Specific(corner));
+    assert_eq!(to_maximized.on_fill(fullscreen), None);
+    assert_eq!(to_maximized.on_fill(maximized), None);
+    assert_eq!(to_maximized.on_fill(free), None);
+
+    // Input before fullscreen is ever observed drops a pending restore.
+    let mut ignored = X11RestoredFullscreen::new(true, Position::Specific(corner));
+    ignored.cancel_pending();
+    assert_eq!(ignored.on_fill(fullscreen), None);
+    assert_eq!(ignored.on_fill(free), None);
+
+    // An explicit move clears even an active restore.
+    let mut moved = X11RestoredFullscreen::new(true, Position::Specific(corner));
+    assert_eq!(moved.on_fill(fullscreen), None);
+    moved.clear();
+    assert_eq!(moved.on_fill(free), None);
+
+    // Non-fullscreen or non-specific positions never arm a restore.
+    for mut inert in [
+        X11RestoredFullscreen::new(false, Position::Specific(corner)),
+        X11RestoredFullscreen::new(true, Position::Default),
+        X11RestoredFullscreen::new(true, Position::Centered),
+    ] {
+        assert_eq!(inert.on_fill(fullscreen), None);
+        assert_eq!(inert.on_fill(free), None);
+    }
 }

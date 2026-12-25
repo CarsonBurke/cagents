@@ -501,13 +501,19 @@ impl State {
             }
         }
         chats.restore_places(&mut self.found, workspace, unrestored);
+        let mut unsaved = HashSet::new();
         for card in self.found.cards(DRAFT) {
             if unrestored.contains(&card) {
                 continue;
             }
             let key = CarriedKey::Card(card);
+            let was_saved = self.found.was_saved(key, DRAFT);
             match chats.restore_draft(&mut self.found, workspace, card) {
-                Restored::Here => {}
+                Restored::Here => {
+                    if !was_saved && chats.panes.contains_key(&card) {
+                        unsaved.insert(card);
+                    }
+                }
                 Restored::GaveWay(composer) => self.set_aside(key, DRAFT_ASIDE, &composer),
                 Restored::Over(composer) => {
                     if let Some(composer) = composer {
@@ -518,12 +524,29 @@ impl State {
             }
         }
         self.put_back_attachments(workspace, unrestored);
-        // The window's store may still have the terminal that a chat replaced,
-        // in which nothing would be unsent.
+        // The window's store may still have the terminal that a chat replaced
+        // when its carried draft is newer than the store. Once the store has
+        // saved it as a terminal, settle_unsent clears chat-only state.
         workspace.settle_unsent(
-            |card| unrestored.contains(card) || chats.panes.contains_key(card),
+            |card| unrestored.contains(card) || unsaved.contains(card),
             unix_millis(),
         );
+        let restored: Vec<_> = chats.panes.keys().copied().collect();
+        for card in restored {
+            let settled = UnsentInPane::saved(workspace, card);
+            let changed = chats.panes.get(&card).is_some_and(|pane| {
+                !pane.closed && pane.unsent.as_ref().is_some_and(|had| *had != settled)
+            });
+            if !changed {
+                continue;
+            }
+            if settled == UnsentInPane::default() {
+                self.set::<()>(CarriedKey::Card(card), DRAFT, None);
+                chats.panes.remove(&card);
+            } else if let Some(pane) = chats.panes.get_mut(&card) {
+                pane.unsent = None;
+            }
+        }
         for card in workspace
             .cards
             .iter()

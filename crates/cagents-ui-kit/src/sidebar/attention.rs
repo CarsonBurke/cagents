@@ -670,6 +670,64 @@ impl Summary {
         }
         parts.join(", ")
     }
+
+    /// The summary for a single pane (such as a workspace tab), without counts
+    /// or container nouns: `"Unread"` instead of `"1 unread chat"`, `"Working"`
+    /// instead of `"1 agent working"`.
+    pub fn pane_description(self) -> String {
+        let mut parts = Vec::new();
+        if self.approval != 0 {
+            parts.push(State::Approval.look().label);
+        }
+        if self.plan != 0 {
+            parts.push(State::Plan.look().label);
+        }
+        let asking = self.question.saturating_sub(self.pages);
+        if asking != 0 {
+            parts.push(State::Question.look().label);
+        }
+        if self.pages != 0 {
+            parts.push("Web page waiting for your answer");
+        }
+        let unnamed = self
+            .waiting
+            .saturating_sub(self.approval + self.plan + self.question);
+        if unnamed != 0 {
+            parts.push(State::Waiting.look().label);
+        }
+        for (count, failure) in [
+            (
+                self.failed.saturating_sub(self.crashed + self.cut_off),
+                Failure::Failed,
+            ),
+            (self.crashed, Failure::Crashed),
+            (self.cut_off, Failure::CutOff),
+        ] {
+            if count != 0 {
+                parts.push(failure.label());
+            }
+        }
+        if self.limited != 0 {
+            parts.push(State::Limited.look().label);
+        }
+        if self.unconfirmed != 0 {
+            parts.push(State::Unconfirmed.look().label);
+        }
+        let working = self.working.saturating_sub(self.stopping);
+        if working != 0 {
+            parts.push(State::Working.look().label);
+        }
+        if self.stopping != 0 {
+            parts.push(Standing::Stopping.words());
+        }
+        if self.unread != 0 {
+            parts.push("Unread");
+        }
+        if self.background != 0 {
+            parts.push(State::Background.look().label);
+        }
+        parts.join(", ")
+    }
 }
 
 #[cfg(test)]
@@ -1234,5 +1292,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pane_description_omits_counts_for_single_tabs() {
+        let unread = Summary {
+            unread: 1,
+            ..Summary::default()
+        };
+        assert_eq!(unread.description(), "1 unread chat");
+        assert_eq!(unread.pane_description(), "Unread");
+
+        let working_and_unread = Summary {
+            working: 1,
+            unread: 1,
+            ..Summary::default()
+        };
+        assert_eq!(working_and_unread.pane_description(), "Working, Unread");
+
+        let stopping = Summary {
+            working: 1,
+            stopping: 1,
+            ..Summary::default()
+        };
+        assert_eq!(stopping.pane_description(), "Stopping");
+
+        let failed = Summary {
+            failed: 1,
+            cut_off: 1,
+            unread: 1,
+            ..Summary::default()
+        };
+        assert_eq!(failed.pane_description(), "Cut off, Unread");
+
+        let page = Summary {
+            waiting: 1,
+            question: 1,
+            pages: 1,
+            ..Summary::default()
+        };
+        assert_eq!(page.pane_description(), "Web page waiting for your answer");
     }
 }

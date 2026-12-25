@@ -6510,8 +6510,10 @@ mod tests {
         assert_eq!(runtime.commands.waiting(), 0);
         assert_eq!(runtime.commands.accepted().count(), 1);
         assert_eq!(runtime.composer.text().trim_end(), "Second prompt");
+        // The pane says nothing of the loss for its first moments.
+        app.chat_loss_shows_for_test(card);
         assert_eq!(
-            runtime.stopped(false, false).primary,
+            chat_runtime(&app, card).stopped(false, false).primary,
             Some(("Reconnect now", stopped::Press::Reconnect, true))
         );
         assert!(app.chat_ui.reattach.waits(card));
@@ -6543,8 +6545,9 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert!(runtime.commands.is_idle());
         assert_eq!(runtime.commands.accepted().count(), 1);
+        app.chat_loss_shows_for_test(card);
         assert_eq!(
-            runtime.stopped(false, false).primary,
+            chat_runtime(&app, card).stopped(false, false).primary,
             Some(("Reconnect now", stopped::Press::Reconnect, true))
         );
     }

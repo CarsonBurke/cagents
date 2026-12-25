@@ -39198,7 +39198,7 @@ fn child_failure_copy_refuses_unavailable_original_instead_of_copying_preview() 
         });
         runtime.refresh();
         assert_eq!(runtime.failure_originals_retained(&key), Some(false));
-        let task = app.handle_chat_ui(Action::CopyFailure(target, key));
+        let task = app.handle_chat_ui(Action::CopyFailure(target, key.clone()));
         assert_chat_copy_task_has_no_clipboard_write(
             task,
             "an unavailable original must never copy the resident excerpt",
@@ -39209,7 +39209,64 @@ fn child_failure_copy_refuses_unavailable_original_instead_of_copying_preview() 
                 .unwrap()
                 .contains("Original diagnostic unavailable")
         );
+        assert!(
+            !copy_refusal(runtime)
+                .unwrap()
+                .contains("no longer retained")
+        );
         assert!(runtime.error.is_none(), "a copy is not the chat's failure");
+
+        // Opened details disable Copy details with the truthful reason instead
+        // of leaving a dead-end button that only refuses.
+        drop(app.handle_chat_ui(Action::ToggleFailure(target, key.clone())));
+        let runtime = app.chat_runtime(target).unwrap();
+        let incident = runtime
+            .failure_ui
+            .incidents
+            .iter()
+            .find(|incident| incident.key == key)
+            .expect("child failure incident");
+        let mut opened = runtime
+            .opened_diagnostics(incident, design::sunken)
+            .expect("expanded child failure details");
+        let renderer = crate::app::tests::headless_renderer();
+        let mut tree = cosmic::iced::advanced::widget::Tree::new(opened.as_widget());
+        let node = opened.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &cosmic::iced::advanced::layout::Limits::new(
+                cosmic::iced::Size::ZERO,
+                cosmic::iced::Size::new(600.0, 900.0),
+            ),
+        );
+        let a11y = opened.as_widget().a11y_nodes(
+            cosmic::iced::advanced::Layout::new(&node),
+            &tree,
+            cosmic::iced::mouse::Cursor::Unavailable,
+        );
+        fn collect(
+            tree: &iced_accessibility::A11yTree,
+            out: &mut Vec<(String, Option<String>, bool)>,
+        ) {
+            for entry in tree.root().iter().chain(tree.children()) {
+                let node = entry.node();
+                if let Some(label) = node.label() {
+                    out.push((
+                        label.to_owned(),
+                        node.description().map(str::to_owned),
+                        node.is_disabled(),
+                    ));
+                }
+            }
+        }
+        let mut nodes = Vec::new();
+        collect(&a11y, &mut nodes);
+        let copy = nodes
+            .iter()
+            .find(|(label, _, _)| label.starts_with("Copy original diagnostics for "))
+            .unwrap_or_else(|| panic!("expected Copy details button in {nodes:?}"));
+        assert!(copy.2, "Copy details should be disabled: {copy:?}");
+        assert_eq!(copy.1.as_deref(), Some("The full diagnostic was not kept."));
     }
 }
 

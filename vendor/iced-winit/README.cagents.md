@@ -64,7 +64,17 @@ it then.
 
 On X11 `GetMode` answers with the full screen state the window manager has given
 the window. Upstream answers with what the application asked for last, whatever
-the window manager has done since.
+the window manager has done since. `x11_visibility` also watches `_NET_WM_STATE`
+for `_NET_WM_STATE_MAXIMIZED_HORZ`, `_NET_WM_STATE_MAXIMIZED_VERT`, and
+`_NET_WM_STATE_FULLSCREEN` transitions (ignoring unrelated state churn such as
+`_NET_WM_STATE_FOCUSED`) and broadcasts `window::Event::StateChanged`, so a
+state change that keeps the window's size is not missed. When an X11 window
+opens full screen with a validated specific position (`X11RestoredFullscreen`),
+leaving that first full screen into a non-maximized window moves it back to its
+saved position if the current monitor still contains it, because X11 window
+managers may otherwise place a window created directly in full screen at the
+monitor's corner. The `window_visibility` contract in `cagents-iced-contracts`
+covers `visibility::X11FillState` and `visibility::X11RestoredFullscreen`.
 
 The pinned shell kept an already-elapsed `WaitUntil` deadline whenever a later
 one was requested, because it always preferred the earlier deadline. A redraw

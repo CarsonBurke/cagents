@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -33,9 +34,10 @@ def diagnostic(package_id, level, text, file_name="src/lib.rs", line=3):
 
 
 # The stand-in gate prints the messages in $LANE_MESSAGES as Cargo's standard
-# output, records its arguments, and exits with $LANE_STATUS.
+# output, records its arguments, and exits with $LANE_STATUS. It can end with a line of
+# Cargo's own, and leave a process running whose ID it writes to $LANE_LEAVES.
 GATE = """#!/usr/bin/python3
-import json, os, signal, sys, time
+import json, os, signal, subprocess, sys, time
 with open(os.environ["LANE_CALLS"], "a") as calls:
     calls.write(json.dumps(sys.argv[1:]) + "\\n")
 print("    Checking cagents", file=sys.stderr, flush=True)
@@ -54,6 +56,10 @@ if os.environ.get("LANE_WAIT"):
     # Ended by the signal; longer than the test's hang guard, this bounds
     # only a test that never sends it.
     time.sleep(300)
+if os.environ.get("LANE_LEAVES"):
+    with open(os.environ["LANE_LEAVES"], "w") as left:
+        left.write(str(subprocess.Popen(["sleep", "300"]).pid))
+sys.stderr.write(os.environ.get("LANE_LAST", ""))
 sys.exit(int(os.environ.get("LANE_STATUS", "0")))
 """
 
@@ -362,6 +368,20 @@ class Lane(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, output)
 
+    def test_what_cargo_says_can_stay_in_its_place_among_what_programs_print(self):
+        # More than a pipe holds, so that a line on another stream would overtake some of it.
+        output = "".join(f"line {number}\n" for number in range(20_000))
+        result = self.lane("--in-order", "test", status=101, messages=[output], LANE_LAST="error: test failed\n")
+        self.assertEqual(result.returncode, 101)
+        self.assertEqual(result.stdout, f"    Checking cagents\n{output}error: test failed\n")
+        self.assertEqual(self.recorded(), [["test", "--message-format=json"]])
+
+    def test_what_a_test_left_running_is_not_waited_for(self):
+        left = self.root / "left"
+        self.addCleanup(lambda: os.kill(int(left.read_text()), signal.SIGKILL))
+        result = self.lane("--in-order", "test", messages=["it ran\n"], LANE_LEAVES=str(left), LANE_LAST="as it should\n")
+        self.assertEqual(result.stdout, "    Checking cagents\nit ran\nas it should\n")
+
     def ran(self, *tests, filtered=0):
         """What a test program prints that ran TESTS, `!` marking an ignored one."""
         ignored = sum(test.startswith("!") for test in tests)
@@ -428,7 +448,6 @@ class Lane(unittest.TestCase):
         self.assertNotIn("src/lib.rs:10", last)
 
     def test_a_signal_reaches_the_gate_whose_status_and_output_are_kept(self):
-        import signal
         for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
             with self.subTest(signal=number.name):
                 ready = self.root / f"ready-{number}"

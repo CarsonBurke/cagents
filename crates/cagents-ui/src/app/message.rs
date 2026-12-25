@@ -517,6 +517,9 @@ pub enum Message {
         window: window::Id,
         position: iced::Point,
     },
+    /// The window manager changed a window state (such as maximized or full
+    /// screen) without necessarily resizing it, as on X11 `_NET_WM_STATE`.
+    WindowStateChanged(window::Id),
     WindowEdgeState {
         window: window::Id,
         fill: window_lifecycle::WindowFill,
@@ -528,6 +531,8 @@ pub enum Message {
         fill: window_lifecycle::WindowFill,
         /// The size the window had when it was asked.
         asked_at: Option<iced::Size>,
+        /// Which `query_window_filled` request this answers.
+        generation: u64,
     },
     ActivateUi {
         token: Option<String>,
