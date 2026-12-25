@@ -68,6 +68,9 @@ impl TranscriptOptions {
     }
 }
 
+/// What clears a terminal's scrollback.
+const CLEARED: &[u8] = b"\x1b[3J";
+
 /// What of `printed` came after `recorded`, the end of the terminal's
 /// transcript, which lacks its start if `cut`. `None` if that can't be told.
 fn unrecorded(recorded: &[u8], cut: bool, printed: &Printed) -> Option<Vec<u8>> {
@@ -85,24 +88,27 @@ fn unrecorded(recorded: &[u8], cut: bool, printed: &Printed) -> Option<Vec<u8>> 
     if end.len() < SURE {
         return None;
     }
-    let place = |length| {
-        let at = memchr::memmem::rfind(&bytes, &end[end.len() - length..])?;
-        Some(at + length)
-    };
-    let mut through = place(end.len());
+    let place = |end: &[u8]| Some(memchr::memmem::rfind(&bytes, end)? + end.len());
+    let mut through = place(end);
     if through.is_none() {
         // Part of it isn't in `bytes` like that: output from before they began,
         // a cleared scrollback, or a place where an earlier version lost some.
-        // The longest end without that is, and so is every shorter one.
-        let (mut least, mut most) = (SURE, end.len());
-        while least < most {
-            let length = least.midpoint(most);
-            match place(length) {
+        // The longest end without that is, and so is every shorter one. Where
+        // the scrollback was cleared is known, and what a program printed to
+        // clear it looks the same, so none of these reaches back across it.
+        let end = match memchr::memmem::rfind(end, CLEARED) {
+            Some(at) => &end[at + CLEARED.len()..],
+            None => end,
+        };
+        let (mut least, mut beyond) = (SURE, end.len() + 1);
+        while least < beyond {
+            let length = least.midpoint(beyond);
+            match place(&end[end.len() - length..]) {
                 Some(found) => {
                     through = Some(found);
                     least = length + 1;
                 }
-                None => most = length,
+                None => beyond = length,
             }
         }
     }
@@ -634,7 +640,7 @@ mod tests {
         let (start, end) = (lines(0..2980), lines(2980..2990));
         for recorded in [
             with_more(b"$ an earlier shell\r\n", &start, &end),
-            with_more(&start, b"\x1b[3J", &end),
+            with_more(&start, CLEARED, &end),
             with_more(&lines(0..2970), b"", &end),
         ] {
             assert_eq!(recorded, text(lines(2990..3000)));
@@ -645,9 +651,21 @@ mod tests {
             text(all[begun.len()..].to_vec())
         );
 
+        // It was cleared by a program before, and then by the user.
+        let shell = b"~/a/checkout $ ";
+        let by_program = [lines(0..50).as_slice(), CLEARED, shell].concat();
+        let printed = [by_program.as_slice(), &lines(50..90), shell].concat();
+        for (before, after, expected) in [
+            (lines(50..88), lines(88..90), text(shell.to_vec())),
+            (lines(50..90), shell.to_vec(), None),
+        ] {
+            let recorded = [by_program.as_slice(), &before, CLEARED, &after].concat();
+            assert_eq!(missing(&recorded, false, &printed, false), expected);
+        }
+
         // Whatever can't be placed isn't recorded twice, such as a prompt.
         let busy = [prompts.as_slice(), &lines(0..50), prompts].concat();
-        let cleared = [busy.as_slice(), b"\x1b[3J", b"$ "].concat();
+        let cleared = [busy.as_slice(), CLEARED, b"$ "].concat();
         let after = [busy.as_slice(), b"ls\r\na\r\n$ "].concat();
         assert_eq!(missing(&cleared, false, &after, false), None);
         assert_eq!(missing(b"something else\r\n", false, &all, true), None);
