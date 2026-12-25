@@ -814,22 +814,25 @@ def failed_versions(state):
     return [entry.get("version") for entry in state.get("failed") or [] if isinstance(entry, dict)]
 
 
-def update_button_ref(seen, version, *, include_updating=False):
-    """The click reference of an Update button for `version` in observed window text, if shown."""
+def _update_button_match(seen, version, *, include_updating=False):
     targets = [f"Update to {version}", "Update to "]
     if include_updating:
-        targets.extend((f"Updating to {version}", "Updating to ", "Updating"))
+        targets.extend((f"Updating to {version}", "Updating to "))
     for target in targets:
         for reference, text in seen.items():
             if target in text:
-                return reference
-    return None
+                return reference, target
+    return None, None
+
+
+def update_button_ref(seen, version, *, include_updating=False):
+    """The click reference of an Update button for `version` in observed window text, if shown."""
+    return _update_button_match(seen, version, include_updating=include_updating)[0]
 
 
 def update_button_text(seen, version, *, include_updating=False):
-    """The visible label of an Update button for `version` in observed window text, if shown."""
-    reference = update_button_ref(seen, version, include_updating=include_updating)
-    return seen.get(reference) if reference is not None else None
+    """Canonical substring label of an Update button for `version` in observed window text, if shown."""
+    return _update_button_match(seen, version, include_updating=include_updating)[1]
 
 
 def window_update_error(seen):
@@ -1815,7 +1818,11 @@ class InstalledProof(Proof):
             return 0
         target = self.route[kill_index]
         # Re-preparing a previously refused version at owner's size runs the full try-out on copies again.
-        size_extra = 35 if getattr(self.options, "chats", 0) >= 20 else 0
+        chats = getattr(self.options, "chats", None)
+        if chats is None:
+            profile = getattr(self.options, "profile", "full")
+            chats = torture.PROFILES.get(profile, {}).get("chats", 0)
+        size_extra = 35 if chats >= 20 else 0
         return max(20, math.ceil(self.next_ready_ms.get(target, 10000) / 1000.0) + 12 + size_extra)
 
     def leg_patience(self, leg):

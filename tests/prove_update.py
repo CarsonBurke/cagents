@@ -1087,13 +1087,14 @@ class FreshEyesTrials(unittest.TestCase):
             self.assertEqual(watch.seen, ["versions/0.2.21-1c7fc09e3d79", "versions/0.2.20"])
 
     def test_window_button_and_false_error_detection(self):
-        seen = {"r1": "chat-1", "r2": "Update to 0.2.21"}
+        seen = {"r1": "chat-1", "r2": "- Update to 0.2.21"}
         self.assertEqual(proof.update_button_ref(seen, "0.2.21"), "r2")
         self.assertEqual(proof.update_button_text(seen, "0.2.21"), "Update to 0.2.21")
         self.assertIsNone(proof.update_button_ref({"r1": "chat-1"}, "0.2.21"))
-        updating = {"r1": "chat-1", "r3": "Updating to 0.2.21"}
+        updating = {"r1": "Updating this chat…", "r3": "Updating to 0.2.21"}
         self.assertIsNone(proof.update_button_ref(updating, "0.2.21"))
         self.assertEqual(proof.update_button_text(updating, "0.2.21", include_updating=True), "Updating to 0.2.21")
+        self.assertIsNone(proof.update_button_text({"r1": "Updating this chat…"}, "0.2.21", include_updating=True))
         self.assertIsNone(proof.window_update_error(seen))
         self.assertEqual(
             proof.window_update_error({"r1": "Couldn't update to 0.2.21"}),
@@ -1112,11 +1113,17 @@ class FreshEyesTrials(unittest.TestCase):
         clicks, focuses = [], []
         seen_frames = iter([
             {"r1": "chat-1"},  # main window already followed to 0.2.21: button is gone
-            {"r2": "Updating to 0.2.21"},  # second window still shows Updating
+            {"r2": "Updating to 0.2.21"},  # second window still shows Updating, then disappears during click
         ])
         run.seen = lambda: next(seen_frames)
         run.focus_window_id = lambda wid: focuses.append(wid)
-        run.rehearse = lambda *args: clicks.append(args)
+
+        def fake_rehearse(*args):
+            clicks.append(args)
+            if args == ("drive", "click", "Updating to 0.2.21"):
+                raise RuntimeError("no visible text matching 'Updating to 0.2.21'")
+
+        run.rehearse = fake_rehearse
         leg = {"leg": 1}
         run.start_window_double_press(leg, "0.2.21", "t1", 10, 20)
         for thread in run.extra_presses:
@@ -1129,17 +1136,29 @@ class FreshEyesTrials(unittest.TestCase):
         self.assertEqual(leg["window_presses"], [
             {"window": "main_window", "click": 1, "clicked": "t1"},
             {"window": "main_window", "click": 2, "clicked": None},
-            {"window": "second_window", "id": 20, "clicked": "Updating to 0.2.21"},
+            {
+                "window": "second_window",
+                "id": 20,
+                "clicked": None,
+                "gone": "no visible text matching 'Updating to 0.2.21'",
+            },
         ])
 
     def test_leg_hold_extra_scales_for_owners_size_reprepare(self):
         run = object.__new__(proof.InstalledProof)
-        run.options = SimpleNamespace(back_in_trial=True, broken_current=False, chats=60)
+        run.options = SimpleNamespace(back_in_trial=True, broken_current=False, chats=60, profile="full")
         run.route = ["0.2.20", "0.2.21", "0.2.20", "0.2.21"]
         run.next_ready_ms = {"0.2.21": 15000}
         self.assertEqual(run.leg_hold_extra(1), 0)
         self.assertEqual(run.leg_hold_extra(3), 62)
         run.options.chats = 4
+        self.assertEqual(run.leg_hold_extra(3), 27)
+        run.options.chats = None
+        run.options.profile = "full"
+        self.assertEqual(run.leg_hold_extra(3), 27)
+        run.options.profile = "scale"
+        self.assertEqual(run.leg_hold_extra(3), 62)
+        run.options = SimpleNamespace(back_in_trial=True, broken_current=False)
         self.assertEqual(run.leg_hold_extra(3), 27)
 
     def test_back_in_trial_checks_links_and_state_failed(self):
