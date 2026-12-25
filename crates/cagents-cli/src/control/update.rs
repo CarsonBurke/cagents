@@ -17,6 +17,8 @@ const AWAY: Duration = Duration::from_secs(60);
 const UNDECIDED: Duration = Duration::from_secs(10);
 /// How long a service of another protocol may take to say who it is.
 const GREETING: Duration = Duration::from_secs(5);
+/// How long to wait before asking a service again.
+const AGAIN: Duration = Duration::from_millis(100);
 
 impl From<UpdateError> for AppError {
     fn from(error: UpdateError) -> Self {
@@ -34,9 +36,12 @@ struct Asked {
 
 impl Asked {
     fn of(answer: Answer, client: &mut ControlClient) -> Self {
-        let running = client
-            .daemon_version()
-            .unwrap_or_else(|_| cagents::version().to_owned());
+        // Only this answer is about that version, and asking takes a moment in
+        // which Ctrl-C would leave a started update behind.
+        let running = matches!(answer, Answer::Newest)
+            .then(|| client.daemon_version().ok())
+            .flatten()
+            .unwrap_or_else(|| cagents::version().to_owned());
         Self { answer, running }
     }
 }
@@ -164,7 +169,7 @@ fn ask_running(request: &StartUpdateRequest) -> Result<Option<Asked>, AppError> 
 }
 
 fn ask_at(socket: &Path, request: &StartUpdateRequest) -> Result<Option<Asked>, AppError> {
-    let since = Instant::now();
+    let mut away = None;
     loop {
         let error = match ControlClient::connect(socket) {
             Ok(mut client) => match client.start_update(request.clone()) {
@@ -184,10 +189,10 @@ fn ask_at(socket: &Path, request: &StartUpdateRequest) -> Result<Option<Asked>, 
         // and the next service can be asked the same.
         let changing = error.is_daemon_changing()
             && cagents::daemon::HostLease::is_held_at(socket).unwrap_or(false);
-        if !changing || since.elapsed() >= AWAY {
+        if !changing || away.get_or_insert_with(Instant::now).elapsed() >= AWAY {
             return Ok(None);
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(AGAIN);
     }
 }
 
@@ -208,6 +213,10 @@ fn underway(socket: &Path, request: &StartUpdateRequest) -> Option<Asked> {
 fn gone_on(here: Here, request: &StartUpdateRequest) -> Option<Asked> {
     let own = cagents::version();
     let wanted = request.version.as_deref().unwrap_or(own);
+    if request.version.is_some() && !precedes(own, wanted) {
+        // Somebody wants this version, or an earlier one, whatever runs.
+        return None;
+    }
     let does = |version: &String| !precedes(version, own) && !precedes(version, wanted);
     let Here {
         running, updating, ..
@@ -245,8 +254,9 @@ fn follow_at(
     back: bool,
 ) -> Result<CommandOutput, AppError> {
     let mut known = None;
-    // When a service last served, and since when it goes nowhere.
-    let mut heard = Instant::now();
+    // Since when no service serves, and since when the one that does goes
+    // nowhere.
+    let mut away: Option<Instant> = None;
     let mut idle: Option<Instant> = None;
     loop {
         let hold = if idle.is_some() {
@@ -267,7 +277,6 @@ fn follow_at(
                 ..
             }) = by_name(socket)
         {
-            heard = Instant::now();
             if running == version {
                 return Ok(output(
                     version,
@@ -275,18 +284,21 @@ fn follow_at(
                     format!("cagents {version} is running"),
                 ));
             }
-            if idle.get_or_insert(heard).elapsed() >= UNDECIDED {
+            if idle.get_or_insert_with(Instant::now).elapsed() >= UNDECIDED {
                 return Err(goes_on(&running));
             }
+            away = None;
+            thread::sleep(AGAIN);
+            continue;
         }
         match said {
             Ok(Some(status)) => {
-                heard = Instant::now();
+                away = None;
                 match status.arrived(version) {
                     Some(Ok(())) => return Ok(output(version, true, arrival(&status, back))),
                     Some(Err(reason)) => return Err(AppError::new("update", reason)),
                     None if status.here.updating.is_some() => idle = None,
-                    None if idle.get_or_insert(heard).elapsed() < UNDECIDED => {}
+                    None if idle.get_or_insert_with(Instant::now).elapsed() < UNDECIDED => {}
                     None => {
                         let Here {
                             running, trouble, ..
@@ -307,7 +319,7 @@ fn follow_at(
             Err(error) if !error.is_daemon_changing() && error.failure_class().is_some() => {
                 return Err(protocol_error(error));
             }
-            Err(_) if heard.elapsed() < AWAY => {}
+            Err(_) if away.get_or_insert_with(Instant::now).elapsed() < AWAY => {}
             Err(error) => {
                 return Err(AppError::new(
                     "daemon_connection",
@@ -318,7 +330,7 @@ fn follow_at(
             }
         }
         // Also for a service that answers at once although nothing is new.
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(AGAIN);
     }
 }
 
@@ -341,9 +353,16 @@ fn stands(
 }
 
 /// A service of another protocol still says which version it is and whether it
-/// serves yet, but not whether that version has proven itself.
+/// serves yet, but not whether that version has proven itself. One that ends
+/// closes the connection instead, as one from before 0.2.20 always does.
 fn by_name(socket: &Path) -> Option<Here> {
-    let hello = any_version::hello(socket, Instant::now() + GREETING).ok()?;
+    let deadline = Instant::now() + GREETING;
+    let ask = || any_version::hello(socket, deadline).ok();
+    let again = || {
+        thread::sleep(AGAIN);
+        ask()
+    };
+    let hello = ask().or_else(again).or_else(again)?;
     Some(Here {
         updating: (!hello.serving).then(|| hello.version.clone()),
         running: hello.version,
@@ -635,6 +654,15 @@ mod tests {
             let answer = learns(&socket, connections, || ask_at(&socket, &asked()));
             assert_eq!(answer.unwrap(), None);
         }
+        // Whoever names a version that this one is past gets it.
+        let earlier = StartUpdateRequest {
+            version: Some("0.0.2".into()),
+            back: false,
+        };
+        let answer = learns(&socket, vec![foreign(), named(NEXT, true)], || {
+            ask_at(&socket, &earlier)
+        });
+        assert_eq!(answer.unwrap(), None);
         // Before 0.2.20 none says who it is.
         let silent: Connection = Box::new(|_| ());
         let answer = learns(&socket, vec![foreign(), silent], || {
