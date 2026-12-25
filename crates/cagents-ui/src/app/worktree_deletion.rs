@@ -469,7 +469,9 @@ fn delete_reviewed(
         delete_branch,
     }));
     let branch = match &review.content {
-        Content::Inspected(inspection) => &inspection.branch,
+        Content::Inspected(inspection) | Content::WithDiscards { inspection, .. } => {
+            &inspection.branch
+        }
         Content::Missing { branch, .. } | Content::Disconnected { branch, .. } => branch,
     };
     let not_deleted = if branch.is_some() {
@@ -563,9 +565,9 @@ pub(super) fn landed_branch(review: &Review) -> Option<&str> {
 
 /// Whether `answer` has nothing for the person to read or choose before the
 /// worktree goes: no work that isn't on a branch, no ignored files that may be
-/// theirs, no agent at work, no terminal, no refusal, and no branch that could
-/// go too. This names all that is fine, so whatever else a review may come to
-/// say has to be shown first.
+/// theirs, no discard to undo, no agent at work, no terminal, no refusal, and
+/// no branch that could go too. This names all that is fine, so whatever else a
+/// review may come to say has to be shown first.
 pub(super) fn nothing_to_show(answer: &Answer) -> bool {
     let Answer::Reviewed(review) = answer else {
         return false;
@@ -626,7 +628,7 @@ pub(super) enum Telling {
 pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
     let mut said = Consequences::default();
     let inspection = match &review.content {
-        Content::Inspected(inspection) => inspection,
+        Content::Inspected(inspection) | Content::WithDiscards { inspection, .. } => inspection,
         Content::Missing { branch, .. } | Content::Disconnected { branch, .. } => {
             said.kept.push(match branch {
                 Some(branch) => format!(
@@ -746,6 +748,9 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
     if let Some(ignored) = notable_ignored(inspection) {
         said.lost.push(ignored);
     }
+    if let Content::WithDiscards { discarded, .. } = &review.content {
+        said.lost.push(discarded.clone());
+    }
     said
 }
 
@@ -804,6 +809,7 @@ fn short_ref(name: &str) -> &str {
 /// group's list says it of each.
 pub(super) fn group_consequences<'a>(reviews: impl Iterator<Item = &'a Review>) -> Consequences {
     let (mut saved, mut unpushed, mut ignored, mut missing) = (0, 0, 0, 0);
+    let mut discarded = 0;
     for review in reviews {
         let Some(inspection) = review.inspection() else {
             missing += 1;
@@ -817,6 +823,7 @@ pub(super) fn group_consequences<'a>(reviews: impl Iterator<Item = &'a Review>) 
                 && review.unpushed.is_some_and(|commits| commits > 0),
         );
         ignored += usize::from(notable_ignored(inspection).is_some());
+        discarded += usize::from(matches!(review.content, Content::WithDiscards { .. }));
     }
     let has = |n: usize, what: &str| {
         format!(
@@ -839,6 +846,12 @@ pub(super) fn group_consequences<'a>(reviews: impl Iterator<Item = &'a Review>) 
         said.lost.push(format!(
             "{} that will be lost, named above.",
             has(ignored, "ignored files")
+        ));
+    }
+    if discarded > 0 {
+        said.lost.push(format!(
+            "{} that Undo can't put back afterwards, named above.",
+            has(discarded, "discarded files")
         ));
     }
     if unpushed > 0 {

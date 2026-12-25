@@ -54,8 +54,8 @@ pub enum Capability {
     AgentSettings,
     Arrange,
     WorktreeDeletion,
-    /// Reads `worktree_deletion::Content::Disconnected`, which a review holds
-    /// for no other client. It is no operation of its own.
+    /// Reads `worktree_deletion::Content::Disconnected` and `WithDiscards`,
+    /// which a review holds for no other client. It is no operation of its own.
     WorktreeDisconnected,
     CandidateItems,
     StewardQueue,

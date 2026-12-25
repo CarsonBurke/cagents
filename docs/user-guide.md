@@ -175,7 +175,8 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   brings them back, as does
   [`cagents work restore`](#restore-what-a-removal-kept). Unsaved editor changes
   are lost, and so is what a snapshot can't hold, such as an ignored `.env` or a
-  nested repository; the dialog names the first few and counts the rest. A linked
+  nested repository; the dialog names the first few and counts the rest. It also
+  says so if files you discarded there could no longer be put back. A linked
   device with an older cagents takes no snapshot, and keeps a worktree that has
   uncommitted changes or a checked-out commit on no branch. The branch stays unless
   **Delete the branch … too** is ticked. Deleting one worktree offers that when
@@ -1240,6 +1241,12 @@ If those commits can't be read, the worktree stays. `--discard` removes it
 without them and without anything unsaved in it, so commit what you want to keep
 on a branch first.
 
+Files you discarded in the app can be put back with **Undo** for 7 days. They are
+kept in a folder above the worktree or, where none is suitable, in Git's directory
+for it. From there they would go with the worktree, and no snapshot holds them, so
+the removal stops and says how many there are, or that this can't be read.
+`--discard` also removes the worktree without those.
+
 ```sh
 cagents work rm fix/login --dry-run          # the plan; removes nothing
 cagents work rm fix/login --yes              # remove when nothing would be lost
@@ -1289,6 +1296,7 @@ It never discards unsaved work. A worktree stays if:
   but you would no longer have the worktree to restore it in. A stash whose
   branch no worktree has checked out, or that names none, counts too if the
   worktree was once at the commit it was made at
+- it keeps discarded files that **Undo** could still put back
 - it was worked in within the last 3 hours, since an agent may still be using
   it from another directory. Such an agent shows only through its last commit
   and its uncommitted files, not through what it reads
@@ -1317,8 +1325,9 @@ A worktree goes only if all of this holds:
 - no pane, agent or automation opens in it, even one that is stopped or turned
   off, and none of your programs on that computer is in it
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
-  untracked files or ignored files outside folders that tools recreate, and
-  nothing was stashed on its branch
+  untracked files or ignored files outside folders that tools recreate, nothing
+  was stashed on its branch, and **Undo** has no discarded files to put back that
+  would go with it
 - something in each ignored folder named `build`, `coverage`, `dist` or `target`
   shows that a tool made it, such as `CACHEDIR.TAG`, compiled files, source maps
   or a coverage report, and no file directly in it is of a kind people write,

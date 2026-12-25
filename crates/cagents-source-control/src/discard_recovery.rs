@@ -71,7 +71,11 @@ impl Store {
     /// nowhere to save above it: one mounted by itself, as in a container, in
     /// a folder the person can't write, or inside another repository, which
     /// would list the store as a change.
-    fn in_repository(checkout: &Root, admin: &Root, create: bool) -> io::Result<Option<Self>> {
+    pub(super) fn in_repository(
+        checkout: &Root,
+        admin: &Root,
+        create: bool,
+    ) -> io::Result<Option<Self>> {
         if admin.metadata()?.dev() != checkout.metadata()?.dev() {
             return Ok(None);
         }
@@ -181,7 +185,7 @@ impl Store {
         for id in self.batches()? {
             let batch = self.batch(&id)?;
             let modified = batch.metadata()?.modified()?;
-            if modified.elapsed().is_ok_and(|elapsed| elapsed >= RETENTION) {
+            if expired(modified) {
                 // One that can't go must not stop every later discard.
                 let _ = remove_batch(&self.directory, &batch);
                 continue;
@@ -288,6 +292,11 @@ impl Store {
         };
         Ok(retained_paths(&batch, checkout)?.map(|paths| (batch, paths)))
     }
+}
+
+/// Whether a batch that last changed then goes with the next discard.
+pub(super) fn expired(changed: SystemTime) -> bool {
+    changed.elapsed().is_ok_and(|elapsed| elapsed >= RETENTION)
 }
 
 pub(super) struct Batch {

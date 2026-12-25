@@ -288,6 +288,18 @@ fn a_clearing_plan_leaves_what_a_person_might_miss() {
     fixture.refresh();
     assert_eq!(stays("landed"), None);
 
+    let admin = fixture.repository.join(".git/worktrees/landed");
+    let store = discards::leave(&admin, &landed, "one");
+    assert_eq!(
+        stays("landed").as_deref(),
+        Some("it keeps 1 discarded file for Undo, which would be lost with it")
+    );
+    std::fs::write(store.join("discard-one/original-paths"), "cut").unwrap();
+    let unread = stays("landed").unwrap();
+    assert!(unread.contains("can't be read"), "{unread}");
+    std::fs::remove_dir_all(store).unwrap();
+    assert_eq!(stays("landed"), None);
+
     let mut resident = Command::new("sleep")
         .arg("30")
         .current_dir(&landed)
@@ -534,6 +546,15 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     assert!(matches!(error, Stays::Lasting(_)));
     git(&fixture.repository, &["branch", "idea", &idea]);
 
+    // Nor does anything go that Undo could still put back.
+    let admin = fixture.repository.join(".git/worktrees/landed");
+    let store = discards::leave(&admin, &landed, "one");
+    let error = stays(3, "it keeps 1 discarded file for Undo");
+    assert!(matches!(error, Stays::Lasting(_)));
+    std::fs::write(store.join("discard-one/original-paths"), "cut").unwrap();
+    stays(3, "can't be read");
+    std::fs::remove_dir_all(store).unwrap();
+
     // Nothing goes that isn't written down first.
     let state = crate::diagnostics::state_path().unwrap();
     let log = state.with_file_name("deleted-worktrees.log");
@@ -601,7 +622,47 @@ fn a_write_in_an_ignored_folder_after_the_check_stops_it() {
     let refusal = remove(&|| std::fs::write(&output, "two\n").unwrap()).unwrap_err();
     assert_eq!(refusal, WRITTEN_MEANWHILE);
     assert_eq!(std::fs::read_to_string(&output).unwrap(), "two\n");
+    // Nor does a discard made since go with it.
+    let admin = fixture.repository.join(".git/worktrees/landed");
+    let refusal = remove(&|| drop(discards::leave(&admin, &landed, "late"))).unwrap_err();
+    assert!(refusal.contains("1 discarded file for Undo"), "{refusal}");
+    assert!(landed.exists());
+    std::fs::remove_dir_all(discards::leave(&admin, &landed, "late")).unwrap();
     remove(&|| ()).unwrap();
+    assert!(!landed.exists());
+}
+
+/// The plan has no place for them, so the refusal names them and the way out.
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
+fn discarded_files_undo_can_put_back_go_only_with_a_discard() {
+    let Some(root) = isolated("discarded_files_undo_can_put_back_go_only_with_a_discard") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let landed = fixture.repository.join(".worktrees/landed");
+    let admin = fixture.repository.join(".git/worktrees/landed");
+    let token = fixture.plan("landed").inspection.token.unwrap();
+    discards::leave(&admin, &landed, "one");
+    let store = discards::leave(&admin, &landed, "two");
+    let refused = |keep| {
+        let error = fixture.remove("landed", &token, keep, false).unwrap_err();
+        assert!(error.contains("`--discard` removes"), "{error}");
+        assert!(landed.join("readme").exists());
+        error
+    };
+    for keep in [Keep::Nothing, Keep::Snapshot] {
+        let error = refused(keep);
+        assert!(error.contains("it keeps 2 discarded files"), "{error}");
+    }
+    let paths = store.join("discard-one/original-paths");
+    std::fs::write(paths, "cut").unwrap();
+    let error = refused(Keep::Nothing);
+    assert!(error.contains("can't be read"), "{error}");
+
+    fixture
+        .remove("landed", &token, Keep::Discard, false)
+        .unwrap();
     assert!(!landed.exists());
 }
 

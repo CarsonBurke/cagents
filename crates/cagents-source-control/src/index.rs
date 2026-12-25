@@ -1161,6 +1161,19 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
         Ok(recoveries.into_iter().map(|(_, saved)| saved).collect())
     }
 
+    /// The discards saved in this checkout's own Git directory, which goes with
+    /// a linked worktree, without those due to go. Others are kept above the
+    /// checkout.
+    pub fn discards_going_with(&self, worktree: &Path) -> io::Result<Vec<SavedDiscard>> {
+        let checkout = DiscardCheckout::open(worktree, None).map_err(io::Error::other)?;
+        let Some(store) = Store::in_repository(checkout.root(), checkout.admin(), false)? else {
+            return Ok(Vec::new());
+        };
+        let mut saved = store.list(checkout.root())?;
+        saved.retain(|(changed, _)| !discard_recovery::expired(*changed));
+        Ok(saved.into_iter().map(|(_, saved)| saved).collect())
+    }
+
     /// Puts back the paths of one discard. A path that changed since is left
     /// as it is, and its saved copy stays available: the answer names the
     /// discard again while there is still something to put back.

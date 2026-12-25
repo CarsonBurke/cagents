@@ -3,7 +3,7 @@
 //! left for a decision about that worktree alone.
 use std::time::Duration;
 
-use super::{Handle, SharedHost, Subject, analysis};
+use super::{Handle, SharedHost, Subject, analysis, discards};
 use crate::{
     repository::{CancellationToken, RepositoryService, ignored_beyond},
     work::{
@@ -51,6 +51,7 @@ impl Handle {
             .map_or_else(Some, |landing| loses(&plan, landing.as_deref()))
             .map(Stays::Lasting)
             .or_else(|| stashed(&repository, &plan.inspection, cancellation).map(Stays::Lasting))
+            .or_else(|| discards::ensure_none(path).err().map(Stays::Lasting))
             .or_else(|| in_recent_use(&subject.item, now_ms).map(Stays::Passing))
             .or_else(
                 || match repository.disposable_ignored_directories(path, cancellation) {

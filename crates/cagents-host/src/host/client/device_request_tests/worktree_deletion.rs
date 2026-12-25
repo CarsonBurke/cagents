@@ -1,7 +1,10 @@
 //! A person's deletion loses only what they confirmed, however far it gets.
 use super::*;
 use crate::{
-    host::work::removal::deletion::{delete, review},
+    host::work::removal::{
+        deletion::{delete, review},
+        discards,
+    },
     terminal_ipc::capabilities::{Capabilities, Capability},
     worktree_content::Verdict,
     worktree_deletion::{Confirmed, Content, Deleted, Reply, Request, Review, SessionKind},
@@ -759,6 +762,64 @@ fn what_no_snapshot_keeps_is_confirmed_as_it_is_now() {
         // Without anything a snapshot could keep, none is taken.
         let deleted = fixture.deleted(&fixture.confirm(&fixture.review()));
         assert_eq!(deleted.snapshot, None);
+    });
+}
+
+/// A snapshot doesn't hold them, so whoever deletes the worktree is told, and
+/// asked again if there are more by then.
+#[test]
+fn files_undo_could_put_back_are_named_before_they_go() {
+    isolated(|fixture| {
+        let admin = git(&fixture.worktree, &["rev-parse", "--absolute-git-dir"]);
+        let leave = |id| discards::leave(Path::new(&admin), &fixture.worktree, id);
+        let unaware = fixture.confirm(&fixture.review());
+        let store = leave("one");
+        fixture.changed(&unaware);
+        let named = fixture.review();
+        let discarded = |review: &Review| match &review.content {
+            Content::WithDiscards { discarded, .. } => discarded.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            discarded(&named),
+            "It keeps 1 discarded file for Undo, which would be lost with it."
+        );
+
+        let all = Capabilities::supported();
+        assert_eq!(fixture.review_offering(all), named);
+        // An app from before it is told too, as well as it can show it.
+        let older = fixture.review_offering(all.without(Capability::WorktreeDisconnected));
+        assert!(matches!(older.content, Content::Inspected(_)));
+        assert_eq!(older.token(), named.token());
+        let inspection = older.inspection().unwrap();
+        assert!(inspection.ignored[0].path.contains("Undo"), "{older:?}");
+        assert_eq!(inspection.ignored_total, 1);
+
+        // More, while a session is open.
+        let session = spawn(&fixture.host, &fixture.worktree).id;
+        let confirmed = fixture.confirm(&fixture.review());
+        leave("two");
+        fixture.changed(&confirmed);
+        assert!(fixture.worktree.exists() && fixture.hosts(session));
+
+        // What can't be read keeps the worktree, and its sessions.
+        let confirmed = fixture.confirm(&fixture.review());
+        let paths = store.join("discard-two/original-paths");
+        let whole = std::fs::read(&paths).unwrap();
+        std::fs::write(&paths, "cut").unwrap();
+        let refused = review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+        for error in [refused, fixture.delete(&confirmed).unwrap_err()] {
+            assert!(error.contains("can't be read"), "{error}");
+            assert!(error.contains("`cagents work rm --discard`"), "{error}");
+        }
+        assert!(fixture.worktree.exists() && fixture.hosts(session));
+        std::fs::write(&paths, whole).unwrap();
+
+        // What a snapshot can hold is saved all the same.
+        std::fs::write(fixture.worktree.join("draft"), "unsaved\n").unwrap();
+        let deleted = fixture.deleted(&fixture.confirm(&fixture.review()));
+        assert!(deleted.snapshot.is_some());
+        assert!(!fixture.worktree.exists());
     });
 }
 

@@ -6,6 +6,7 @@ mod analysis;
 mod branch;
 mod clearing;
 pub(in crate::host) mod deletion;
+pub(in crate::host) mod discards;
 mod generated;
 mod landing;
 pub(in crate::host) mod restore;
@@ -145,6 +146,16 @@ impl Handle {
                         return Err(WRITTEN_MEANWHILE.into());
                     }
                     checked = Ok(found);
+                    if removal.keep != Keep::Discard {
+                        discards::ensure_none(&request.path).map_err(|reason| match care {
+                            Care::Accepted => format!(
+                                "Removal is refused: {reason}. To keep such files, put them back \
+                                 with Undo first. `--discard` removes the worktree without them \
+                                 and without anything unsaved in it."
+                            ),
+                            Care::Unattended { .. } => reason,
+                        })?;
+                    }
                     confirm_content(
                         request,
                         &removal.token,

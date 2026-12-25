@@ -1636,6 +1636,85 @@ fn a_discard_is_undone_only_in_the_worktree_it_was_made_in() {
     );
 }
 
+/// Where nothing above a worktree can keep what is discarded in it, Git's
+/// directory for it does, and goes with it.
+#[test]
+fn only_what_undo_can_still_put_back_counts_as_going_with_a_worktree() {
+    let fixture = tempfile::tempdir().unwrap();
+    let main = fixture.path().canonicalize().unwrap().join("main");
+    fs::create_dir(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    git(&main, &["config", "user.name", "Fixture"]);
+    git(&main, &["config", "user.email", "fixture@example.com"]);
+    git(&main, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    git(&main, &["worktree", "add", "-q", ".worktrees/linked"]);
+    let (linked, admin) = (
+        main.join(".worktrees/linked"),
+        main.join(".git/worktrees/linked"),
+    );
+    let service = service();
+    let index = Index::new(&service);
+    let going = || {
+        let saved = index.discards_going_with(&linked).unwrap();
+        saved.iter().map(|saved| saved.paths.len()).sum::<usize>()
+    };
+    assert_eq!(going(), 0);
+
+    let draft = path("draft");
+    fs::write(linked.join("draft"), "unsaved").unwrap();
+    let id = {
+        let open = |path| fs_safety::Root::open(path).unwrap();
+        let (checkout, private) = (open(&linked), open(&admin));
+        let store = Store::in_repository(&checkout, &private, true)
+            .unwrap()
+            .unwrap();
+        // Empty.
+        drop(store);
+        assert_eq!(going(), 0);
+        let store = Store::in_repository(&checkout, &private, true)
+            .unwrap()
+            .unwrap();
+        let metadata = fs::metadata(linked.join("draft")).unwrap();
+        let mut batch = store
+            .begin(&checkout, std::slice::from_ref(&draft))
+            .unwrap();
+        batch
+            .preserve(&checkout, draft.as_os_str(), 0, &metadata)
+            .unwrap();
+        let id = batch.id();
+        assert!(store.finish(batch).unwrap());
+        id
+    };
+    assert_eq!(going(), 1);
+
+    let user = fs::metadata(&admin).unwrap().uid();
+    let kept = admin.join(format!(".cagents-discard-{user}")).join(&id);
+    let changed = |ago: u64| {
+        let now = std::time::SystemTime::now();
+        fs::File::open(&kept)
+            .unwrap()
+            .set_modified(now - std::time::Duration::from_secs(ago))
+            .unwrap();
+    };
+    changed(8 * 24 * 60 * 60);
+    assert_eq!(going(), 0);
+    changed(6 * 24 * 60 * 60);
+    assert_eq!(going(), 1);
+
+    // One that can't be read isn't none.
+    let paths = kept.join("original-paths");
+    let whole = fs::read(&paths).unwrap();
+    fs::write(&paths, "cut").unwrap();
+    assert!(index.discards_going_with(&linked).is_err());
+    fs::write(&paths, whole).unwrap();
+
+    index
+        .restore_discarded(&linked, None, &id, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(fs::read(linked.join("draft")).unwrap(), b"unsaved");
+    assert_eq!(going(), 0);
+}
+
 /// Git calls some of its own files changed the moment it writes them: one
 /// added without its contents, and one whose filter doesn't round-trip.
 #[test]

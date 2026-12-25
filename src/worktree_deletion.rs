@@ -14,7 +14,7 @@ use crate::{
     model::TerminalId,
     terminal_ipc::capabilities::{Capabilities, Capability},
     worktree_cleanup::RemovedWorktree,
-    worktree_content::{Blocker, Inspection, Snapshot, Verdict},
+    worktree_content::{Blocker, IgnoredEntry, Inspection, Snapshot, Verdict},
 };
 
 /// How long the client waits for either request. Reading a large tree of
@@ -90,17 +90,37 @@ pub enum Content {
         branch: Option<String>,
         token: String,
     },
+    /// Inspected, and files somebody discarded there go with it although they
+    /// could still be put back. No snapshot holds them. Also only for a client
+    /// that offered [`Capability::WorktreeDisconnected`].
+    WithDiscards {
+        inspection: Inspection,
+        /// Says so in a sentence.
+        discarded: String,
+    },
 }
 
 impl Review {
     /// As a client that offered `capabilities` can read it. What an older one
-    /// says of [`Content::Missing`] also asks about the disk.
+    /// says of [`Content::Missing`] also asks about the disk, and it names
+    /// ignored files among what is lost.
     pub fn readable_by(mut self, capabilities: Capabilities) -> Self {
-        if !capabilities.contains(Capability::WorktreeDisconnected)
-            && let Content::Disconnected { branch, token } = self.content
-        {
-            self.content = Content::Missing { branch, token };
+        if capabilities.contains(Capability::WorktreeDisconnected) {
+            return self;
         }
+        self.content = match self.content {
+            Content::Disconnected { branch, token } => Content::Missing { branch, token },
+            Content::WithDiscards { mut inspection, .. } => {
+                let discarded = IgnoredEntry {
+                    path: "discarded files that Undo could still put back".into(),
+                    directory: false,
+                };
+                inspection.ignored.insert(0, discarded);
+                inspection.ignored_total += 1;
+                Content::Inspected(inspection)
+            }
+            content => content,
+        };
         self
     }
 
@@ -108,14 +128,18 @@ impl Review {
     /// deleted.
     pub fn token(&self) -> Option<&str> {
         match &self.content {
-            Content::Inspected(inspection) => inspection.token.as_deref(),
+            Content::Inspected(inspection) | Content::WithDiscards { inspection, .. } => {
+                inspection.token.as_deref()
+            }
             Content::Missing { token, .. } | Content::Disconnected { token, .. } => Some(token),
         }
     }
 
     pub fn inspection(&self) -> Option<&Inspection> {
         match &self.content {
-            Content::Inspected(inspection) => Some(inspection),
+            Content::Inspected(inspection) | Content::WithDiscards { inspection, .. } => {
+                Some(inspection)
+            }
             Content::Missing { .. } | Content::Disconnected { .. } => None,
         }
     }
