@@ -194,6 +194,9 @@ fn a_try_out_reaches_nothing_that_the_copies_name() {
 
     let answer = try_out(&root, &copies, false);
     assert_eq!(answer["ok"], true, "{answer}");
+    // It goes without a start when the path of its socket is too long.
+    let socket = copies.join("run/cagentsd.sock");
+    fs::remove_file(&socket).unwrap();
 
     // Only the copy is due, since the service in use would start it too.
     let copy = rusqlite::Connection::open(copies.join("data/workspace-model.sqlite3")).unwrap();
@@ -211,6 +214,7 @@ fn a_try_out_reaches_nothing_that_the_copies_name() {
 
     let answer = try_out(&root, &copies, true);
     assert_eq!(answer["ok"], true, "{answer}");
+    assert!(socket.exists(), "no service was started on the copies");
 
     let copy = rusqlite::Connection::open(copies.join("data/workspace-model.sqlite3")).unwrap();
     let left: (Option<i64>, Option<String>) = copy
