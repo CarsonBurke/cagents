@@ -902,9 +902,9 @@ if [[ ${GITHUB_ACTIONS:-} == true && -n ${GITHUB_RUN_ID:-} ]]; then
 fi
 if [[ -n $ON_GITHUB ]]; then
     # These steps run elsewhere than the build; they keep the release's account
-    # of where it was built.
+    # of where it was built. GitHub's page ends the lines of an edited one in \r\n.
     built=$(jq -r --arg commit "\`$SOURCE_COMMIT\`." \
-        '(.body // "") | split("\n") | map(select(startswith("Built") and endswith($commit))) | last // empty' <<< "$served_release")
+        '(.body // "") | split("\n") | map(rtrimstr("\r")) | map(select(startswith("Built") and endswith($commit))) | last // empty' <<< "$served_release")
     [[ -n $built ]] || fail "the $WORK_NAME of $TAG does not say where it was built from $SOURCE_COMMIT"
     BUILT_BY=$built
 fi
@@ -1041,7 +1041,7 @@ release_for_tag() {
 assert_owned_release() {
     jq -e --arg tag "$TAG" --arg marker "$RELEASE_MARKER" --arg bundle "$BUNDLE_MARKER" '
         .tag_name == $tag and '"$EXPECTED_STATE"' and
-        (.body | split("\n") | index($marker) != null and index($bundle) != null)
+        (.body | split("\n") | map(rtrimstr("\r")) | index($marker) != null and index($bundle) != null)
     ' <<< "$1" >/dev/null && return
     [[ $ON_GITHUB != offer ]] || fail "refusing to modify a release that is not the prerelease this publisher made of this exact bundle"
     fail "refusing to modify a published release or a draft not owned by this local publisher for this exact bundle; to publish this bundle instead of an unpublished draft of $TAG, delete that draft on GitHub first"

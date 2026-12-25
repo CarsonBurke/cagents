@@ -812,6 +812,15 @@ class PublisherSignatures(unittest.TestCase):
         self.assertRefused(self.offer("0.2.5", digest), "has no file lists")
         self.assertEqual((self.state("0.2.20"), self.latest()), ("prerelease", "v0.2.4"))
 
+    def test_a_prerelease_whose_description_was_edited_on_github_is_offered(self):
+        _, digest = self.in_trial()
+        state = self.directory / "github/releases/v0.2.20/release.json"
+        release = json.loads(state.read_text())
+        release["body"] = ("Please try this one.\n" + release["body"]).replace("\n", "\r\n")
+        state.write_text(json.dumps(release))
+        self.assertOffered("0.2.20", digest)
+        self.assertIn("Please try this one.", self.body("0.2.20"))
+
     def test_a_prerelease_that_changed_is_not_offered(self):
         release, digest = self.in_trial()
         assets = self.directory / "github/releases/v0.2.20/assets"

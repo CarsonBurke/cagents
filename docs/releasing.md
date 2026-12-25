@@ -767,12 +767,20 @@ see [Trust generations](#trust-generations).
 
 ### Taking a release back
 
-1. Make the last good release the latest again, so that nobody is offered the
-   withdrawn one any more:
+1. Make the last good release that leads nobody to the withdrawn one the latest
+   again, so that nobody is offered it any more:
    `gh release edit vPREVIOUS -R CarsonBurke/cagents --latest`
+
+   Usually that is the one before it. But if the withdrawn release was the first
+   of its [trust generation](#trust-generations) to be offered, every release
+   since leads builds of older generations to it, also the good ones: then go
+   back to the last release before it. Newer builds are then offered nothing.
 2. Then make the withdrawn one a prerelease, or later releases could still lead
-   builds of an older [trust generation](#trust-generations) to it:
+   builds of an older trust generation to it:
    `gh release edit vVERSION -R CarsonBurke/cagents --prerelease`
+3. Build the website again, which links to the latest release it finds and
+   notices neither step:
+   `gh workflow run pages.yml -R CarsonBurke/cagents --ref main`
 
 Change nothing else about it, and never delete it: the computers that took it
 update from it, as after failed canaries. Its description says that it was
