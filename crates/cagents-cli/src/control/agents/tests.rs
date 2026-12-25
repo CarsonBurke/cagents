@@ -1401,7 +1401,7 @@ fn requests_say_what_each_action_does() {
     );
     let text = requests_lines(agent, &[claude], Handles::default());
     assert!(
-        text.contains("  --field Which crash report?=…  Report\n"),
+        text.contains("  --field Report=…  Which crash report?\n"),
         "{text}"
     );
 
@@ -1462,6 +1462,131 @@ fn requests_say_what_each_action_does() {
     );
     assert!(
         text.contains("\n  +\tlet a = 1;\\u{1b}[2K\\u{202e}\n  ```\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn requests_shell_quote_multi_word_field_keys_and_prefer_unique_headers() {
+    use cagents::chat::{Choice, Field, Request, RequestKind};
+    let choice = |id: &str| Choice {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+    };
+    let question = |id: &str, label: &str, description: &str, choices: Vec<Choice>| Field {
+        id: id.into(),
+        label: label.into(),
+        description: description.into(),
+        choices,
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only: false,
+    };
+    let base = Request {
+        kind: RequestKind::Question,
+        id: "fw-qreq-1".into(),
+        title: "Claude questions".into(),
+        description: cagents::chat::CLAUDE_QUESTION_WAITING.into(),
+        fields: Vec::new(),
+        actions: vec![choice("allow"), choice("deny")],
+        subject: None,
+    };
+    let agent = AgentId::new();
+
+    // Unique short header is shown unquoted; multi-word unique header is quoted;
+    // simple single-word IDs stay unquoted.
+    let single = Request {
+        fields: vec![
+            question(
+                "Which style should the How to run it section use?",
+                "Style",
+                "Which style should the How to run it section use?",
+                vec![choice("Brief"), choice("Detailed")],
+            ),
+            question(
+                "Which rate limiting algorithm should we implement?",
+                "Rate limit",
+                "Which rate limiting algorithm should we implement?",
+                vec![choice("Token bucket"), choice("Sliding window")],
+            ),
+            question("engine", "Engine", "Pick one.", vec![choice("pg")]),
+        ],
+        ..base.clone()
+    };
+    let text = requests_lines(agent, &[single], Handles::default());
+    assert!(
+        text.contains(
+            "  --field Style=…  Which style should the How to run it section use? (one of Brief, Detailed, or an answer of your own)\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "  --field 'Rate limit=…'  Which rate limiting algorithm should we implement? (one of Token bucket, Sliding window, or an answer of your own)\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "  --field engine=…  Engine Pick one. (one of pg, or an answer of your own)\n"
+        ),
+        "{text}"
+    );
+
+    // Ambiguous duplicate headers, unlabeled multi-word keys, apostrophes, shell
+    // metacharacters, hyphen-prefixed keys, '=' in IDs, and headers that collide
+    // with another field's ID all format as valid, pasteable `--field` flags.
+    let quoted = Request {
+        fields: vec![
+            question(
+                "Which header style?",
+                "Style",
+                "Which header style?",
+                vec![],
+            ),
+            question(
+                "Which footer style?",
+                "Style",
+                "Which footer style?",
+                vec![],
+            ),
+            question("What's the target?", "", "What's the target?", vec![]),
+            question("foo$bar", "", "", vec![]),
+            question("-foo", "", "", vec![]),
+            question("- Which option?", "", "- Which option?", vec![]),
+            question("a=b", "Equation", "Set a=b", vec![]),
+            question("mode", "Mode", "", vec![]),
+            question(
+                "Which mode should it use?",
+                "Mode",
+                "Which mode should it use?",
+                vec![],
+            ),
+        ],
+        ..base
+    };
+    let text = requests_lines(agent, &[quoted], Handles::default());
+    assert!(
+        text.contains("  --field 'Which header style?=…'  Style\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  --field 'Which footer style?=…'  Style\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  --field 'What'\\''s the target?=…'\n"),
+        "{text}"
+    );
+    assert!(text.contains("  --field 'foo$bar=…'\n"), "{text}");
+    assert!(text.contains("  --field=-foo=…\n"), "{text}");
+    assert!(text.contains("  --field='- Which option?=…'\n"), "{text}");
+    assert!(text.contains("  --field Equation=…  Set a=b\n"), "{text}");
+    assert!(text.contains("  --field mode=…  Mode\n"), "{text}");
+    assert!(
+        text.contains("  --field 'Which mode should it use?=…'  Mode\n"),
         "{text}"
     );
 }
@@ -3398,4 +3523,327 @@ fn a_results_end_still_names_the_pictures_before_it() {
         tail.result("Done\n\n![After](/a/after.png)\nNot checked: the phone"),
         "… 2 earlier lines (--full for all)\n![After](/a/after.png)\nNot checked: the phone"
     );
+}
+
+fn serve_spawn_target_model(model: WorkspaceModel) -> (Session, thread::JoinHandle<()>) {
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    server_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let server = thread::spawn(move || {
+        answer(
+            &mut server_stream,
+            |request| matches!(request, ClientRequest::Connect { .. }),
+            connected(),
+        );
+        while let Some(request) = read_frame::<ClientEnvelope>(&mut server_stream).unwrap() {
+            let response = match request.request {
+                ClientRequest::ReadWorkspaceModel => ServerResponse::WorkspaceModel {
+                    model: model.clone(),
+                },
+                ClientRequest::Agent {
+                    operation: Operation::Context { scope, .. },
+                    ..
+                } => {
+                    let resolved = match scope {
+                        Scope::Containing(path) => {
+                            match cagents::project_location::place_among(&path, &model.projects)
+                                .project
+                            {
+                                Some(project) => Scope::Project(project),
+                                None => Scope::All,
+                            }
+                        }
+                        Scope::Project(path) => {
+                            let found = model
+                                .projects
+                                .iter()
+                                .find(|project| {
+                                    project.repository == path
+                                        || primary_checkout(&project.repository) == path
+                                        || project.name == path.to_string_lossy()
+                                })
+                                .map(|project| project.repository.clone())
+                                .or_else(|| {
+                                    cagents::project_location::place_among(&path, &model.projects)
+                                        .project
+                                });
+                            match found {
+                                Some(project) => Scope::Project(project),
+                                None => Scope::All,
+                            }
+                        }
+                        Scope::All => Scope::All,
+                    };
+                    ServerResponse::Agent(Reply::Context(directory::Context {
+                        sessions: directory::Sessions {
+                            caller: None,
+                            scope: resolved,
+                            sessions: Vec::new(),
+                        },
+                        lineage_channel: None,
+                    }))
+                }
+                other => panic!("unexpected spawn target request: {other:?}"),
+            };
+            write_frame(
+                &mut server_stream,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(request.request_id),
+                    proof: proof(),
+                    message: ServerMessage::Response { response },
+                },
+            )
+            .unwrap();
+        }
+    });
+    let mut session = Session::new(&ServiceRequestContext {
+        authority: Authority::default(),
+        person_in_shell: Some(false),
+    });
+    session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+    (session, server)
+}
+
+fn spawn_target_fixture(
+    checkout: &cagents::workspace_model::CheckoutFixture,
+    other: &cagents::workspace_model::CheckoutFixture,
+) -> (WorkspaceModel, ChannelId) {
+    let channel_id = ChannelId::new();
+    let model = WorkspaceModel {
+        identity: uuid::Uuid::new_v4(),
+        sequence: 1,
+        projects: vec![
+            ModelProject {
+                repository: checkout.repository.clone(),
+                name: "atlas".into(),
+                kind: cagents::model::ProjectKind::Git,
+                ordinal: 0,
+            },
+            ModelProject {
+                repository: other.repository.clone(),
+                name: "docs".into(),
+                kind: cagents::model::ProjectKind::Git,
+                ordinal: 1,
+            },
+        ],
+        channels: vec![ModelChannel {
+            id: channel_id,
+            repository: checkout.repository.clone(),
+            title: "Auth middleware".into(),
+            title_source: Default::default(),
+            ordinal: 1,
+            checkout: Some(checkout.linked.clone()),
+            internal: false,
+            agent_title: None,
+        }],
+        ..WorkspaceModel::default()
+    };
+    (model, channel_id)
+}
+
+#[test]
+fn agent_spawn_in_channel_with_bound_checkout_starts_in_worktree() {
+    use cagents::control::grammar::Handle as GrammarHandle;
+    let checkout = cagents::workspace_model::CheckoutFixture::new();
+    let other = cagents::workspace_model::CheckoutFixture::new();
+    let outside = tempfile::tempdir().unwrap();
+    let (model, channel_id) = spawn_target_fixture(&checkout, &other);
+    let (mut session, server) = serve_spawn_target_model(model);
+
+    // Invoked from main checkout, outside any project, or another project:
+    // `--channel` without `--directory` starts in the channel's bound worktree.
+    for (handle, cwd) in [
+        (GrammarHandle::Id(channel_id), checkout.main.clone()),
+        (
+            GrammarHandle::Named("Auth middleware".into()),
+            outside.path().to_path_buf(),
+        ),
+        (GrammarHandle::Id(channel_id), other.main.clone()),
+    ] {
+        let target =
+            resolve_spawn_target(&mut session, None, None, Some(handle), None, false, || {
+                Ok(cwd)
+            })
+            .unwrap();
+        assert_eq!(target.repository, checkout.repository);
+        assert_eq!(target.directory, checkout.linked);
+        assert_eq!(target.placement, Some(Placement::Channel(channel_id)));
+    }
+
+    // Naming the channel's own project without `--directory` still uses the
+    // channel's bound worktree.
+    let same_project = resolve_spawn_target(
+        &mut session,
+        Some(checkout.main.clone()),
+        None,
+        Some(GrammarHandle::Id(channel_id)),
+        None,
+        false,
+        || Ok(checkout.main.clone()),
+    )
+    .unwrap();
+    assert_eq!(same_project.repository, checkout.repository);
+    assert_eq!(same_project.directory, checkout.linked);
+    assert_eq!(same_project.placement, Some(Placement::Channel(channel_id)));
+
+    // Naming a different project preserves cross-project placement rather than
+    // forcing the channel's own worktree.
+    let cross_project = resolve_spawn_target(
+        &mut session,
+        Some(other.main.clone()),
+        None,
+        Some(GrammarHandle::Id(channel_id)),
+        None,
+        false,
+        || Ok(checkout.main.clone()),
+    )
+    .unwrap();
+    assert_eq!(cross_project.repository, other.repository);
+    assert_eq!(cross_project.directory, other.main);
+    assert_eq!(
+        cross_project.placement,
+        Some(Placement::Channel(channel_id))
+    );
+
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn agent_spawn_with_explicit_directory_overrides_channel_checkout() {
+    use cagents::control::grammar::Handle as GrammarHandle;
+    let checkout = cagents::workspace_model::CheckoutFixture::new();
+    let other = cagents::workspace_model::CheckoutFixture::new();
+    let (model, channel_id) = spawn_target_fixture(&checkout, &other);
+    let (mut session, server) = serve_spawn_target_model(model);
+
+    for handle in [
+        GrammarHandle::Id(channel_id),
+        GrammarHandle::Named("Auth middleware".into()),
+    ] {
+        let target = resolve_spawn_target(
+            &mut session,
+            None,
+            Some(checkout.main.clone()),
+            Some(handle),
+            None,
+            false,
+            || Ok(checkout.linked.clone()),
+        )
+        .unwrap();
+        assert_eq!(target.repository, checkout.repository);
+        assert_eq!(target.directory, checkout.main);
+        assert_eq!(target.placement, Some(Placement::Channel(channel_id)));
+    }
+
+    // Even after the channel's bound worktree is deleted, an explicit
+    // `--directory` still wins.
+    std::fs::remove_dir_all(&checkout.linked).unwrap();
+    let target = resolve_spawn_target(
+        &mut session,
+        None,
+        Some(checkout.main.clone()),
+        Some(GrammarHandle::Id(channel_id)),
+        None,
+        false,
+        || Ok(checkout.main.clone()),
+    )
+    .unwrap();
+    assert_eq!(target.repository, checkout.repository);
+    assert_eq!(target.directory, checkout.main);
+    assert_eq!(target.placement, Some(Placement::Channel(channel_id)));
+
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn agent_spawn_in_channel_with_deleted_checkout_refuses_without_falling_back_to_main() {
+    use cagents::control::grammar::Handle as GrammarHandle;
+    let checkout = cagents::workspace_model::CheckoutFixture::new();
+    let other = cagents::workspace_model::CheckoutFixture::new();
+    let (model, channel_id) = spawn_target_fixture(&checkout, &other);
+    std::fs::remove_dir_all(&checkout.linked).unwrap();
+    let (mut session, server) = serve_spawn_target_model(model);
+
+    for repository in [None, Some(checkout.main.clone())] {
+        let error = resolve_spawn_target(
+            &mut session,
+            repository,
+            None,
+            Some(GrammarHandle::Id(channel_id)),
+            None,
+            false,
+            || Ok(checkout.main.clone()),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind, "target");
+        assert!(
+            error.message.contains("no longer available") && error.message.contains("--directory"),
+            "{}",
+            error.message
+        );
+    }
+
+    // Recreating a plain non-worktree directory at the old path is also refused.
+    std::fs::create_dir(&checkout.linked).unwrap();
+    let error = resolve_spawn_target(
+        &mut session,
+        None,
+        None,
+        Some(GrammarHandle::Id(channel_id)),
+        None,
+        false,
+        || Ok(checkout.main.clone()),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind, "target");
+    assert!(
+        error.message.contains("no longer available"),
+        "{}",
+        error.message
+    );
+    std::fs::remove_dir(&checkout.linked).unwrap();
+
+    // A keyed retry preserves the channel's checkout path so the daemon can
+    // match an earlier acceptance (or reject a fresh key itself).
+    let keyed = resolve_spawn_target(
+        &mut session,
+        None,
+        None,
+        Some(GrammarHandle::Id(channel_id)),
+        None,
+        true,
+        || Ok(checkout.main.clone()),
+    )
+    .unwrap();
+    assert_eq!(keyed.repository, checkout.repository);
+    assert_eq!(keyed.directory, checkout.linked);
+    assert_eq!(keyed.placement, Some(Placement::Channel(channel_id)));
+
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn agent_spawn_without_channel_keeps_cwd_or_directory() {
+    let checkout = cagents::workspace_model::CheckoutFixture::new();
+    let other = cagents::workspace_model::CheckoutFixture::new();
+    let (model, _) = spawn_target_fixture(&checkout, &other);
+    let (mut session, server) = serve_spawn_target_model(model);
+
+    let target = resolve_spawn_target(&mut session, None, None, None, None, false, || {
+        Ok(checkout.main.clone())
+    })
+    .unwrap();
+    assert_eq!(target.repository, checkout.repository);
+    assert_eq!(target.directory, checkout.main);
+    assert_eq!(target.placement, None);
+
+    drop(session);
+    server.join().unwrap();
 }

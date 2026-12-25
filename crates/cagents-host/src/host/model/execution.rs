@@ -3674,6 +3674,7 @@ impl Registry {
         {
             return Err("The agent's original process has not settled for the view switch".into());
         }
+        note_interrupted_process_gone_in(&tx, agent.id)?;
         if source.id() != successor.id() && process_agent(&tx, successor)?.is_some() {
             return Err("The replacement already belongs to another agent".into());
         }
@@ -4018,6 +4019,7 @@ impl Registry {
         if !earlier_boot && !stopped {
             return Err("The predecessor may still be running; stop it first".into());
         }
+        note_interrupted_process_gone_in(&tx, agent.id)?;
         // Any authority left from an earlier boot is stale. Rewriting the
         // record below also drops the predecessor's stop marker.
         if in_place {
@@ -4186,6 +4188,7 @@ impl Registry {
         {
             return Ok(false);
         }
+        note_interrupted_process_gone_in(&tx, id)?;
         tx.execute(
             "UPDATE agents SET record = json_remove(record, '$.process_end') WHERE id = ?1",
             [id.to_string()],
@@ -5324,8 +5327,65 @@ pub(super) fn agent_is_interactive_in(db: &Connection, id: AgentId) -> Result<bo
     .map_err(|error| error.to_string())
 }
 
-/// The same interruption blocks acceptance, determines standing and holds a
-/// slot. Its terminal result remains available even after acknowledgment.
+/// Whether nothing is left of the process that `run` of `agent` was sent to
+/// before it was interrupted, so what it did is over, however it ended. True
+/// where the agent has neither a process nor a launch, where a stop recorded
+/// that its process ended, where all it has comes from before the computer
+/// last started, and where another process has taken over since. A process
+/// this can't tell about may still run. A stop is also recorded of a provider
+/// that outlived its daemon with nobody left to reach it: it may finish the
+/// step it was in, but gets no new work.
+fn interrupted_process_gone(db: &Connection, agent: AgentId, run: RunId) -> Result<bool, String> {
+    let (record, launch, succeeded): (String, Option<String>, bool) = db
+        .query_row(
+            "SELECT a.record, p.source, json_extract(r.request, '$.process_gone') IS NOT NULL
+             FROM agents a JOIN agent_runs r ON r.agent = a.id
+             LEFT JOIN agent_launches p ON p.agent = a.id
+             WHERE a.id = ?1 AND r.id = ?2",
+            [agent.to_string(), run.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|error| error.to_string())?;
+    let launch = launch
+        .map(|source| decode::<HostedSession>(&source))
+        .transpose()?;
+    let bound = decode::<Agent>(&record)?
+        .session
+        .filter(|_| !succeeded)
+        .map(|session| process_ended(db, agent).map(|ended| (!ended).then_some(session)))
+        .transpose()?
+        .flatten();
+    let mut left = bound.iter().chain(&launch).peekable();
+    if left.peek().is_none() {
+        return Ok(true);
+    }
+    let Ok(boot) = crate::model::current_boot_id() else {
+        return Ok(false);
+    };
+    Ok(left.all(|session| {
+        session.has_complete_proof() && session.proof().is_some_and(|proof| proof.boot_id != boot)
+    }))
+}
+
+/// Remembers, for an interruption of `agent` that nobody has acknowledged,
+/// that the process it was in is proved gone, before another takes its place
+/// in the agent's record. It is kept beside the request, where older
+/// builds ignore it.
+fn note_interrupted_process_gone_in(tx: &Transaction<'_>, agent: AgentId) -> Result<(), String> {
+    tx.execute(
+        &format!(
+            "UPDATE agent_runs AS r SET request = json_set(request, '$.process_gone', json('true'))
+             WHERE r.agent = ?1 AND {UNACKNOWLEDGED_INTERRUPTION}"
+        ),
+        [agent.to_string()],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+/// The same interruption blocks acceptance and determines standing. It holds
+/// a slot too, unless its process is gone: see [`interrupted_process_gone`].
+/// Its terminal result remains available even after acknowledgment.
 const UNACKNOWLEDGED_INTERRUPTION: &str = "r.state = 'interrupted'
     AND NOT EXISTS(SELECT 1 FROM agent_run_continuations c WHERE c.interrupted = r.id)";
 

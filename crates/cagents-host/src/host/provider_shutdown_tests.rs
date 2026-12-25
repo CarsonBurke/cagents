@@ -305,6 +305,64 @@ fn record(session: chat::Session, handle: Handle) -> super::chat::Record {
     }
 }
 
+/// The page a window holds of `source`'s saved history, opened from a daemon
+/// started since its process ran.
+pub(super) struct HistoryPage {
+    id: TerminalId,
+    instance: Uuid,
+    handle: Handle,
+}
+
+impl HistoryPage {
+    pub(super) fn open(host: &SharedHost, source: &chat::Session) -> Self {
+        let handle = quiet_chat_transport(
+            &source.launch.recipe.working_directory,
+            TransportSpec::History,
+            None,
+        );
+        assert!(handle.is_read_only_history());
+        let mut state = host.lock().unwrap();
+        let reader = chat::Session {
+            proof: Some(HostSessionProof {
+                host_session_id: HostSessionId::new("a-later-daemon"),
+                host_incarnation: HostIncarnation::new("a-later-incarnation"),
+                ..state.proof().clone()
+            }),
+            native_continuity: chat::NativeContinuity::ReconnectOnly,
+            ..source.clone()
+        };
+        let page = record(reader, handle.clone());
+        page.stream().subscribers.insert(17, false);
+        let instance = page.execution_instance();
+        state.chats.insert(source.id, page);
+        Self {
+            id: source.id,
+            instance,
+            handle,
+        }
+    }
+
+    /// Whether the window still has the same page, open.
+    pub(super) fn is_open(&self, host: &SharedHost) -> bool {
+        !self.handle.is_completed()
+            && host
+                .lock()
+                .unwrap()
+                .chats
+                .get(&self.id)
+                .is_some_and(|record| {
+                    record.execution_instance() == self.instance
+                        && record.stream().subscribers.contains_key(&17)
+                })
+    }
+}
+
+impl Drop for HistoryPage {
+    fn drop(&mut self) {
+        let _ = self.handle.close();
+    }
+}
+
 fn publish_restart_fixture(host: &SharedHost, session: &chat::Session) {
     let handle = quiet_chat(&session.launch.recipe.working_directory);
     host.lock()

@@ -821,6 +821,7 @@ impl Cagents {
                 "its start was refused",
             ),
             (runtime.capacity_refused(), "the background service is full"),
+            (runtime.missing_cli_failed(), "its agent isn't installed"),
             (
                 runtime.auth_error().is_some(),
                 "its account needs signing in",

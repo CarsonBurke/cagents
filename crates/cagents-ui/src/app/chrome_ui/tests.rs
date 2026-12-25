@@ -3462,3 +3462,131 @@ fn new_tab_terminal_description_matches_where_the_shell_opens() {
     app.active_workspace = Some(main);
     assert_eq!(app.new_tab_terminal_description(), "Shell in repo");
 }
+
+/// The title bar separates app toolbar controls from OS window controls with a
+/// hairline divider only when trailing window controls and end actions are both
+/// rendered, and accounts for that divider in its width reservation.
+#[test]
+fn window_controls_divider_mounts_and_accounts_width_only_when_window_controls_show() {
+    fn container_bounds(
+        element: &mut Element<'_, Message>,
+        width: f32,
+    ) -> HashMap<String, iced::Rectangle> {
+        use iced::advanced::{
+            Layout, layout,
+            widget::{Operation, Tree},
+        };
+        use iced::{Rectangle, Size};
+        struct Containers(HashMap<String, Rectangle>);
+        impl Operation for Containers {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn container(&mut self, id: Option<&widget::Id>, bounds: Rectangle) {
+                if let Some(id) = id {
+                    self.0.insert(id.to_string(), bounds);
+                }
+            }
+        }
+        let renderer = super::super::tests::headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::new(width, 600.0), Size::new(width, 600.0)),
+        );
+        let mut containers = Containers(HashMap::new());
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut containers);
+        containers.0
+    }
+
+    let mut app = tab_fixture(4, 1_200.0);
+    app.core
+        .set_main_window_id(Some(cosmic::iced::window::Id::RESERVED));
+    let header_gap = f32::from(cosmic::theme::spacing().space_xxs);
+    let divider_width = Cagents::workflow_header_divider_width();
+
+    // Without an update control, `workflow_header` appends no empty spacer row.
+    assert!(!app.has_update_control());
+    assert_eq!(app.workflow_header().len(), 1);
+
+    // 1. All window controls shown: divider mounts after the app controls.
+    app.core.window.show_close = true;
+    app.core.window.show_maximize = true;
+    app.core.window.show_minimize = true;
+    let all_controls_width = app.workspace_base_header_width();
+    let (bounds, _) = mounted_header(&app, 1_200.0);
+    let divider = bounds
+        .get("chrome.window-controls-divider")
+        .expect("trailing divider mounts when window controls are shown");
+    let worktrees = bounds["worktrees.control"];
+    assert!((divider.width - divider_width).abs() < 0.1, "{divider:?}");
+    assert!(
+        divider.x >= worktrees.x + worktrees.width,
+        "divider {divider:?} should sit right of toolbar {worktrees:?}"
+    );
+
+    // 2. Window controls disabled on the header or empty `end`: no divider.
+    let mut undecorated = app.native_header(
+        widget::Space::new().into(),
+        Some(widget::Space::new().into()),
+        false,
+    );
+    assert!(
+        !container_bounds(&mut undecorated, 1_200.0).contains_key("chrome.window-controls-divider"),
+        "undecorated header must not mount a trailing divider"
+    );
+    let mut empty_end = app.native_header(widget::Space::new().into(), None, true);
+    assert!(
+        !container_bounds(&mut empty_end, 1_200.0).contains_key("chrome.window-controls-divider"),
+        "header with no end controls must not mount a trailing divider"
+    );
+    // They borrow the app, whose controls change next.
+    drop((undecorated, empty_end));
+
+    // 3. All `show_*` flags off (e.g., macOS traffic lights): no divider and
+    //    exact width delta accounting.
+    app.core.window.show_close = false;
+    app.core.window.show_maximize = false;
+    app.core.window.show_minimize = false;
+    let hidden_width = app.workspace_base_header_width();
+    let (bounds, _) = mounted_header(&app, 1_200.0);
+    assert!(
+        !bounds.contains_key("chrome.window-controls-divider"),
+        "hidden window controls must not leave a dangling divider"
+    );
+    let active_count = 1
+        + usize::from(cosmic::config::show_maximize())
+        + usize::from(cosmic::config::show_minimize());
+    let expected_all_delta = active_count as f32 * design::WINDOW_CONTROL_SIZE
+        + active_count.saturating_sub(1) as f32 * header_gap
+        + divider_width
+        + header_gap;
+    assert!(
+        ((all_controls_width - hidden_width) - expected_all_delta).abs() < 0.01,
+        "expected delta {expected_all_delta}, got {}",
+        all_controls_width - hidden_width
+    );
+
+    // 4. Single close control: mounts divider only when `on_close` attaches
+    //    (main window ID present), and reserves one button plus divider width.
+    app.core.window.show_close = true;
+    let one_control_width = app.workspace_base_header_width();
+    let expected_one_delta = design::WINDOW_CONTROL_SIZE + divider_width + header_gap;
+    assert!(
+        ((one_control_width - hidden_width) - expected_one_delta).abs() < 0.01,
+        "expected delta {expected_one_delta}, got {}",
+        one_control_width - hidden_width
+    );
+    let (bounds, _) = mounted_header(&app, 1_200.0);
+    assert!(bounds.contains_key("chrome.window-controls-divider"));
+
+    app.core.set_main_window_id(None);
+    let (bounds, _) = mounted_header(&app, 1_200.0);
+    assert!(
+        !bounds.contains_key("chrome.window-controls-divider"),
+        "no dangling divider when close has no main window ID to bind"
+    );
+}

@@ -70,6 +70,7 @@ fn view_in(runtime: &Runtime, size: iced::Size) -> Element<'_, Message> {
         None,
         true,
         None,
+        MissingCliAction::OpenAccounts,
         false,
         false,
         None,
