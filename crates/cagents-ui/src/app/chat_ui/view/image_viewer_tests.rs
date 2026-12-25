@@ -2016,7 +2016,7 @@ fn escape_on_a_request_closes_the_image_over_it_first() {
         .serial;
     let escape = |app: &mut Cagents| {
         let (messages, captured) = key_control(
-            app.chat_view(card),
+            crate::interaction::notes_input(app.chat_view(card)),
             card_answer_id(target, serial, "decline"),
             key_press(Named::Escape),
         );
@@ -2030,10 +2030,9 @@ fn escape_on_a_request_closes_the_image_over_it_first() {
     escape(&mut app);
     assert!(chat_runtime(&app, card).commands.is_idle());
 
-    app.chat_runtime_mut(target)
-        .unwrap()
-        .request_cards
-        .settle(Duration::ZERO);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.composer_rests.set(None);
+    runtime.request_cards.settle(Duration::ZERO);
     escape(&mut app);
     assert!(!chat_runtime(&app, card).commands.is_idle());
 }

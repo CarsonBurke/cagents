@@ -711,6 +711,42 @@ mod tests {
         );
     }
 
+    /// The Escape that closed Find, held down or pressed twice, isn't for the
+    /// program in the terminal. Any other key is, and the next Escape.
+    #[test]
+    fn an_escape_that_closed_find_reaches_no_program_pressed_again() {
+        use super::super::tests::{KeyPress, Keyboard, live_codex_view_app};
+        use keyboard::key::Named;
+        let (mut app, card, _directory) = live_codex_view_app();
+        drop(app.workspace.resize_viewport(1600.0));
+        // A terminal has the keyboard only in a window that does.
+        app.refresh_ui.focused = true;
+        let terminal = app.card_keyboard_focus(card);
+        let ignored = |window: &mut Keyboard<'_>, key: KeyPress| {
+            let (messages, _) = window.deliver_event(key.event());
+            messages.iter().any(|message| {
+                matches!(
+                    message,
+                    Message::ChatUi(crate::app::chat_ui::Action::RequestKeyIgnored)
+                )
+            })
+        };
+        let mut window = Keyboard::new(&mut app);
+        window.update(Message::TerminalFind(Action::Open(card)));
+        window.focus(&input_id(card));
+        window.press(Named::Escape);
+        assert!(!window.app.terminal_ui.find[&card].open);
+        assert_eq!(window.focused(), Some(terminal));
+        for repeat in [true, false] {
+            let escape = KeyPress::named(Named::Escape).repeat(repeat);
+            assert!(ignored(&mut window, escape), "held {repeat}");
+        }
+
+        for key in [KeyPress::character("x"), KeyPress::named(Named::Escape)] {
+            assert!(!ignored(&mut window, key));
+        }
+    }
+
     #[test]
     fn clear_scrollback_local_refusal_preserves_selection_and_find() {
         for (refusal, notice) in [

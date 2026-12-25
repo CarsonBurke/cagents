@@ -583,15 +583,23 @@ mod tests {
             card_control_id(self.card, "chat-composer")
         }
 
+        /// The chat's pane, noting each press before it is answered, as the
+        /// window does.
+        fn pane(&self) -> cosmic::Element<'_, Message> {
+            crate::interaction::notes_input(self.app.card_view(self.card, true, false))
+        }
+
+        /// Ends the rest that a second press falls in, as time does.
+        fn rests_no_more(&mut self) {
+            let runtime = self.runtime_mut();
+            runtime.composer_rests.set(None);
+            runtime.request_cards.settle(Duration::ZERO);
+        }
+
         /// What `event` asks for once `focus` has moved the keyboard.
         fn presses(&self, focus: Task<Message>, event: keyboard::Event) -> Vec<Action> {
             let mut renderer = crate::app::tests::headless_renderer();
-            let mut ui = UserInterface::build(
-                self.app.card_view(self.card, true, false),
-                WINDOW,
-                Cache::new(),
-                &mut renderer,
-            );
+            let mut ui = UserInterface::build(self.pane(), WINDOW, Cache::new(), &mut renderer);
             let mut moves = iced::runtime::task::into_stream(focus).expect("a focus");
             while let Some(step) = block_on(moves.next()) {
                 let iced::runtime::Action::Widget(mut walk) = step else {
@@ -640,7 +648,7 @@ mod tests {
             let mut focused = Focused::default();
             for events in batches.into_iter().chain([Vec::new()]) {
                 let mut ui = UserInterface::build(
-                    self.app.card_view(self.card, true, false),
+                    self.pane(),
                     WINDOW,
                     std::mem::take(&mut self.cache),
                     &mut renderer,
@@ -1315,12 +1323,14 @@ mod tests {
     fn an_escape_that_closed_a_links_card_refuses_nothing_pressed_again() {
         let mut chat = Chat::asked(&[approval("one")]);
         let deny = chat.answer("one", chat::DENY);
+        // The Escape is the link card's own, which isn't drawn here.
+        chat.plays(Task::none(), [keys([escape(false)])]);
         chat.does(Action::LinkCardClosed(chat.target));
         assert!(chat.runtime().composer_keys_rest());
         chat.plays(focus(deny.clone()), [keys([escape(false)])]);
         assert!(chat.sent().is_none());
 
-        chat.runtime_mut().request_cards.settle(Duration::ZERO);
+        chat.rests_no_more();
         chat.plays(focus(deny), [keys([escape(false)])]);
         assert!(chat.sent().is_some());
     }
@@ -1340,7 +1350,7 @@ mod tests {
 
         // From an answer, with a note half written: it is put away, and
         // refusing would then leave it out.
-        chat.runtime_mut().request_cards.settle(Duration::ZERO);
+        chat.rests_no_more();
         chat.does(open);
         chat.does(Action::Field(
             chat.target,
@@ -1351,13 +1361,13 @@ mod tests {
         let deny = chat.answer("one", chat::DENY);
         chat.plays(focus(deny), twice());
         assert!(chat.runtime().denial_notes.is_empty());
-        chat.runtime_mut().request_cards.settle(Duration::ZERO);
+        chat.rests_no_more();
         chat.plays(Task::none(), twice());
         assert!(chat.runtime().commands.is_idle());
 
         // Without a note it refuses again.
         chat.does(Action::DenialNote(chat.target, "one".into(), false));
-        chat.runtime_mut().request_cards.settle(Duration::ZERO);
+        chat.rests_no_more();
         let deny = chat.answer("one", chat::DENY);
         chat.plays(focus(deny), [keys([escape(false)])]);
         assert!(chat.sent().is_some());
@@ -1561,7 +1571,7 @@ mod tests {
         chat.plays(Task::none(), [keys([escape(false)]), keys([escape(false)])]);
         assert!(chat.sent().is_none());
 
-        chat.runtime_mut().request_cards.settle(Duration::ZERO);
+        chat.rests_no_more();
         chat.plays(Task::none(), [keys([escape(false)])]);
         assert!(matches!(
             chat.sent(),
@@ -1583,5 +1593,256 @@ mod tests {
             chat.sent(),
             Some(Command::Answer { action, .. }) if action == "allow"
         ));
+    }
+
+    /// Closes the palette opened over `window` with `key`, which leaves the
+    /// keyboard on `control`, where it was.
+    fn close_palette_over(window: &mut Keyboard<'_>, control: &widget::Id, key: Named) {
+        use crate::app::palette_ui;
+        window.focus(control);
+        window.update(Message::Palette(palette_ui::Action::Open));
+        // Enter on nothing found closes it, as Escape does.
+        let nothing = "zzqxv978unmatched".to_owned();
+        window.update(Message::Palette(palette_ui::Action::Query(nothing)));
+        assert!(window.app.window_overlay_open());
+        press_in_overlay(window, key);
+        assert!(!window.app.window_overlay_open());
+        assert_eq!(window.focused().as_ref(), Some(control));
+    }
+
+    /// The answer on its way from `window`'s chat.
+    fn answer_sent(window: &Keyboard<'_>, card: CardId) -> Option<String> {
+        let sent = chat_runtime(window.app, card).commands.in_flight();
+        sent.and_then(|pending| match pending.answer() {
+            Some(Command::Answer { action, .. }) => Some(action.clone()),
+            _ => None,
+        })
+    }
+
+    /// Only the key that closed the palette rests. Another key, or a click,
+    /// on "Allow once" behind it is the reader's answer.
+    #[test]
+    fn an_answer_counts_right_after_another_key_closed_the_palette() {
+        for click in [false, true] {
+            let mut chat = Chat::asked(&[approval("one")]);
+            chat.runtime_mut().request_cards.read_to_end_for_test();
+            drop(chat.app.workspace.resize_viewport(1600.0));
+            let (card, allow) = (chat.card, chat.answer("one", "allow"));
+            let mut window = Keyboard::new(&mut chat.app);
+            close_palette_over(&mut window, &allow, Named::Escape);
+            if click {
+                window.click(&allow);
+            } else {
+                window.press(Named::Enter);
+            }
+            assert_eq!(
+                answer_sent(&window, card).as_deref(),
+                Some("allow"),
+                "click {click}"
+            );
+        }
+    }
+
+    /// Pressed again, the key that closed the palette allows nothing, whatever
+    /// key came between.
+    #[test]
+    fn a_key_between_two_presses_does_not_make_the_second_an_answer() {
+        let mut chat = Chat::asked(&[approval("one")]);
+        chat.runtime_mut().request_cards.read_to_end_for_test();
+        drop(chat.app.workspace.resize_viewport(1600.0));
+        let (card, allow) = (chat.card, chat.answer("one", "allow"));
+        let mut window = Keyboard::new(&mut chat.app);
+        close_palette_over(&mut window, &allow, Named::Enter);
+        window.press(Named::Tab);
+        window.focus(&allow);
+        window.press(Named::Enter);
+        assert_eq!(answer_sent(&window, card), None);
+
+        rested(&mut window, card);
+        window.press(Named::Enter);
+        assert_eq!(answer_sent(&window, card).as_deref(), Some("allow"));
+    }
+
+    /// A card that just appeared or moved is under a pointer that was meant
+    /// for something else.
+    #[test]
+    fn a_click_on_a_card_that_just_moved_answers_nothing() {
+        let mut chat = Chat::asked(&[approval("one")]);
+        chat.runtime_mut().request_cards.read_to_end_for_test();
+        drop(chat.app.workspace.resize_viewport(1600.0));
+        let (card, allow) = (chat.card, chat.answer("one", "allow"));
+        chat.runtime_mut()
+            .request_cards
+            .settle(Duration::from_secs(60));
+        let mut window = Keyboard::new(&mut chat.app);
+        window.click(&allow);
+        assert_eq!(answer_sent(&window, card), None);
+
+        rested(&mut window, card);
+        window.click(&allow);
+        assert_eq!(answer_sent(&window, card).as_deref(), Some("allow"));
+    }
+
+    /// Escape closes the palette over the message box, and the Enter right
+    /// behind it sends.
+    #[test]
+    fn an_enter_right_after_an_escape_closed_the_palette_sends() {
+        let mut chat = Chat::asked(&[]);
+        chat.types("My next message");
+        drop(chat.app.workspace.resize_viewport(1600.0));
+        let composer = chat.composer();
+        let mut window = Keyboard::new(&mut chat.app);
+        close_palette_over(&mut window, &composer, Named::Escape);
+        let again = asks_for(&mut window, Named::Escape);
+        assert!(again.contains(&"RequestKeyIgnored"), "{again:?}");
+        let sends = asks_for(&mut window, Named::Enter);
+        assert!(sends.contains(&"Submit"), "{sends:?}");
+    }
+
+    /// A subagent at work, whose transcript can be shown and which can be
+    /// stopped.
+    fn show_a_subagent(chat: &mut Chat) {
+        let mut snapshot = (*chat.runtime().snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.capabilities.stop_subagent = true;
+        snapshot.subagents = vec![chat::Subagent {
+            id: "scout".into(),
+            kind: "Scout".into(),
+            description: "Look around".into(),
+            status: chat::ToolStatus::Running,
+            waiting: false,
+            model: None,
+            detail: String::new(),
+            background: true,
+            items: Vec::new(),
+        }];
+        show_chat_snapshot_for_test(&mut chat.app, chat.card, snapshot);
+        chat.does(Action::SelectSubagent(chat.target, Some("scout".into())));
+        assert!(chat.runtime().selected_subagent.is_some());
+    }
+
+    /// An Enter that closed the palette over Send or a Stop, pressed twice,
+    /// presses neither.
+    #[test]
+    fn an_enter_that_closed_the_palette_presses_no_send_or_stop_behind_it() {
+        type Case = (&'static str, fn(&mut Chat), fn(&Runtime) -> bool);
+        let cases: [Case; 3] = [
+            ("chat-stop", |_| {}, |runtime| !runtime.commands.is_idle()),
+            (
+                "chat-submit-0",
+                |chat| chat.types("My next message"),
+                |runtime| runtime.composer.is_empty(),
+            ),
+            (agents::HEADER_STOP_CONTROL, show_a_subagent, |runtime| {
+                !runtime.commands.is_idle()
+            }),
+        ];
+        for (control, prepare, pressed) in cases {
+            let mut chat = Chat::asked(&[]);
+            prepare(&mut chat);
+            drop(chat.app.workspace.resize_viewport(1600.0));
+            let (card, id) = (chat.card, card_control_id(chat.card, control));
+            let mut window = Keyboard::new(&mut chat.app);
+            close_palette_over(&mut window, &id, Named::Enter);
+            window.press(Named::Enter);
+            assert!(!pressed(chat_runtime(window.app, card)), "{control}");
+            assert_eq!(window.focused().as_ref(), Some(&id), "{control}");
+
+            rested(&mut window, card);
+            window.press(Named::Enter);
+            assert!(pressed(chat_runtime(window.app, card)), "{control}");
+        }
+    }
+
+    /// As over Send, for the controls of the messages that wait.
+    #[test]
+    fn an_enter_that_closed_the_palette_leaves_the_queue_as_it_was() {
+        type Case = (fn(Target) -> Action, fn(&Runtime) -> bool);
+        let taken = |runtime: &Runtime| runtime.followups.is_empty();
+        let cases: [Case; 3] = [
+            (
+                |target| Action::RemoveQueued(target, QueueEntry::Local(7)),
+                taken,
+            ),
+            (
+                |target| Action::TakeBackQueued(target, Some(QueueEntry::Local(7))),
+                taken,
+            ),
+            // With nothing left to send, it says so.
+            (Action::SendQueuedNow, |runtime| {
+                runtime.composer_note().is_some()
+            }),
+        ];
+        for (index, (press, pressed)) in cases.into_iter().enumerate() {
+            let mut chat = Chat::asked(&[]);
+            if index < 2 {
+                let waiting = Followup::new(7, "Then the docs".into(), Vec::new(), None);
+                chat.runtime_mut().followups.push(waiting);
+            }
+            drop(chat.app.workspace.resize_viewport(1600.0));
+            let (card, target, composer) = (chat.card, chat.target, chat.composer());
+            let mut window = Keyboard::new(&mut chat.app);
+            close_palette_over(&mut window, &composer, Named::Enter);
+            // The window notes the key, and the control asks for this.
+            window.deliver(Named::Enter);
+            window.update(Message::ChatUi(press(target)));
+            assert!(!pressed(chat_runtime(window.app, card)), "case {index}");
+
+            rested(&mut window, card);
+            window.deliver(Named::Enter);
+            window.update(Message::ChatUi(press(target)));
+            assert!(pressed(chat_runtime(window.app, card)), "case {index}");
+        }
+    }
+
+    /// Escape closes Find, the suggestions or a subagent's transcript first.
+    /// Pressed twice, it doesn't stop the turn as well, and any other key is
+    /// one of its own.
+    #[test]
+    fn an_escape_that_closed_something_in_the_chat_stops_nothing_pressed_again() {
+        type Case = (&'static str, fn(&mut Chat), fn(&Runtime) -> bool);
+        let cases: [Case; 3] = [
+            (
+                "chat-find",
+                |chat| chat.does(Action::Find(chat.target, "docs".into())),
+                |runtime| runtime.find.is_some(),
+            ),
+            (
+                "chat-composer",
+                |chat| chat.types("/"),
+                |runtime| runtime.completion().is_some(),
+            ),
+            ("chat-composer", show_a_subagent, |runtime| {
+                runtime.selected_subagent.is_some()
+            }),
+        ];
+        for (index, (control, open, is_open)) in cases.into_iter().enumerate() {
+            let mut chat = Chat::asked(&[]);
+            open(&mut chat);
+            assert!(is_open(chat.runtime()), "case {index}");
+            drop(chat.app.workspace.resize_viewport(1600.0));
+            let (card, composer) = (chat.card, chat.composer());
+            let mut window = Keyboard::new(&mut chat.app);
+            window.focus(&card_control_id(card, control));
+            window.press(Named::Escape);
+            assert!(!is_open(chat_runtime(window.app, card)), "case {index}");
+            assert_eq!(window.focused(), Some(composer), "case {index}");
+
+            let again = asks_for(&mut window, Named::Escape);
+            assert!(!again.contains(&"Interrupt"), "case {index}: {again:?}");
+            assert!(
+                again.contains(&"RequestKeyIgnored"),
+                "case {index}: {again:?}"
+            );
+            let enter = asks_for(&mut window, Named::Enter);
+            assert!(
+                !enter.contains(&"RequestKeyIgnored"),
+                "case {index}: {enter:?}"
+            );
+
+            rested(&mut window, card);
+            let later = asks_for(&mut window, Named::Escape);
+            assert!(later.contains(&"Interrupt"), "case {index}: {later:?}");
+        }
     }
 }
