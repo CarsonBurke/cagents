@@ -194,11 +194,17 @@ impl Cagents {
             return Task::none();
         }
         let spec = accepted.agent.spec;
+        let provider = Some(spec.provider)
+            .filter(|provider| {
+                provider.has_native_chat() && self.chat_provider_available(*provider)
+            })
+            .unwrap_or_else(|| self.preferred_chat_provider());
         // A second press goes to what the first one opened, while that is
         // neither sent nor changed.
         let standing = self.cards.iter().find_map(|(card, runtime)| match runtime {
             CardRuntime::Chat(runtime)
                 if runtime.is_draft()
+                    && runtime.session.launch.provider == provider
                     && runtime.session.launch.recipe.working_directory == spec.target.directory
                     && runtime.composer.text().trim_end() == request.prompt.trim_end() =>
             {
@@ -215,11 +221,6 @@ impl Cagents {
         let opened = if let Some(card) = standing {
             self.focus_attention_card(card)
         } else {
-            let provider = Some(spec.provider)
-                .filter(|provider| {
-                    provider.has_native_chat() && self.chat_provider_available(*provider)
-                })
-                .unwrap_or_else(|| self.preferred_chat_provider());
             self.draft_new_chat_on(provider, spec.target.directory, &request.prompt)
                 .1
         };

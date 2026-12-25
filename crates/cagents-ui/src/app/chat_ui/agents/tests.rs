@@ -1187,7 +1187,7 @@ fn an_agent_that_never_started_opens_its_prompt_in_a_new_chat() {
     assert!(app.status.take().is_none(), "it is not said to wait");
 
     let prompt = "Fix the build\n\nThen run its tests, and say what you changed.";
-    let read = || Action::UnstartedAgentRead {
+    let read = |agent: &Agent| Action::UnstartedAgentRead {
         target,
         agent: agent.id,
         read: Ok(Some(Box::new(Submitted {
@@ -1225,7 +1225,7 @@ fn an_agent_that_never_started_opens_its_prompt_in_a_new_chat() {
     assert!(notice.contains("has not started yet"), "{notice}");
     assert_eq!(app.cards.len(), cards);
 
-    drop(app.handle_chat_ui(read()));
+    drop(app.handle_chat_ui(read(&agent)));
     let opened = app.workspace.focused().expect("the new chat is shown");
     assert_ne!(opened, target.card);
     let Some(CardRuntime::Chat(draft)) = app.cards.get(&opened) else {
@@ -1237,9 +1237,30 @@ fn an_agent_that_never_started_opens_its_prompt_in_a_new_chat() {
 
     // Pressed again, that chat is shown rather than another opened.
     let cards = app.cards.len();
-    drop(app.handle_chat_ui(read()));
+    drop(app.handle_chat_ui(read(&agent)));
     assert_eq!(app.cards.len(), cards);
     assert_eq!(app.workspace.focused(), Some(opened));
+
+    // Another provider's agent, asked the same in the same folder, gets a chat
+    // of its own, and each goes back to its own.
+    let mut other = agent.clone();
+    other.id = crate::model::AgentId::new();
+    other.spec.provider = Provider::Codex;
+    drop(app.handle_chat_ui(read(&other)));
+    let beside = app.workspace.focused().expect("the new chat is shown");
+    assert_ne!(beside, opened);
+    for (agent, chat, provider) in [
+        (&agent, opened, Provider::Claude),
+        (&other, beside, Provider::Codex),
+    ] {
+        drop(app.handle_chat_ui(read(agent)));
+        assert_eq!(app.workspace.focused(), Some(chat));
+        let Some(CardRuntime::Chat(draft)) = app.cards.get(&chat) else {
+            panic!("a chat");
+        };
+        assert_eq!(draft.session.launch.provider, provider);
+    }
+    assert_eq!(app.cards.len(), cards + 1);
 }
 
 /// An agent in a terminal that finished, whose console was put away and whose
