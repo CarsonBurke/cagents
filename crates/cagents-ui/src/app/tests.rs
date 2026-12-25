@@ -1779,6 +1779,7 @@ async fn automation_draft_window_close_keeps_work_and_restarts_close_after_disca
 #[test]
 fn an_update_keeps_automation_and_command_drafts() {
     use crate::{automation_ui, command_ui as pane_ui};
+    use cosmic::widget::text_editor;
     let storage = tempfile::tempdir().unwrap();
     let prepare = |app: &mut Cagents| {
         let (response, answer) = std::sync::mpsc::sync_channel(1);
