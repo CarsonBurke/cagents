@@ -1966,7 +1966,27 @@ fn follow_ups_and_controls_take_handles_positionally() {
     assert_eq!(handles, ["1a2b", "9f8e"]);
     assert!(any && show.full);
     assert_eq!(timeout, 5.0);
-    assert!(Cli::try_parse_from(["cagents", "agent", "wait"]).is_err());
+    assert_eq!(show.tail, 400);
+    assert!(matches!(parse(&["wait"]), AgentCommand::Wait { handles, .. } if handles.is_empty()));
+    assert!(
+        matches!(parse(&["close", "1a2b", "9f8e"]), AgentCommand::Close { agents, interrupted: false } if agents == ["1a2b", "9f8e"])
+    );
+    assert!(Cli::try_parse_from(["cagents", "agent", "close"]).is_err());
+    assert!(matches!(
+        parse(&["requests"]),
+        AgentCommand::Requests {
+            agent: None,
+            all: false
+        }
+    ));
+    assert!(matches!(
+        parse(&["requests", "--all"]),
+        AgentCommand::Requests {
+            agent: None,
+            all: true
+        }
+    ));
+    assert!(Cli::try_parse_from(["cagents", "agent", "requests", "1a2b", "--all"]).is_err());
     assert!(
         Cli::try_parse_from([
             "cagents", "agent", "status", "1a2b", "--full", "--tail", "3"
@@ -2175,6 +2195,56 @@ fn summary(agent: &str, run: &str) -> Summary {
         run: run.parse().unwrap(),
         state: cagents::agent_execution::State::Running,
     }
+}
+
+#[test]
+fn a_wait_without_handles_is_for_agents_whose_run_is_unfinished() {
+    use cagents::agent_execution::State;
+    let listed = |number: u8, state| {
+        let id = format!("{number:08}-0000-4000-8000-000000000001");
+        Summary {
+            state,
+            ..summary(&id, &id)
+        }
+    };
+    let targets = unfinished(&[
+        listed(1, State::Running),
+        listed(2, State::Succeeded),
+        listed(3, State::Waiting),
+        listed(4, State::Accepted),
+        listed(5, State::Failed),
+    ]);
+    let named: Vec<_> = targets
+        .iter()
+        .map(|target| match target {
+            WaitTarget::Agent { agent, .. } => agent.to_string()[..8].to_owned(),
+            WaitTarget::Run(run) => panic!("{run} instead of its agent"),
+        })
+        .collect();
+    assert_eq!(named, ["00000001", "00000003", "00000004"]);
+}
+
+#[test]
+fn a_partial_close_names_what_closed_and_what_did_not() {
+    let one = summary(
+        "11111111-0000-4000-8000-000000000001",
+        "21111111-0000-4000-8000-000000000001",
+    );
+    let two = summary(
+        "33333333-0000-4000-8000-000000000001",
+        "43333333-0000-4000-8000-000000000001",
+    );
+    let (closed, kept) = (one.agent.id, two.agent.id);
+    let error = not_closed(
+        Handles::among(&[one, two], &[]),
+        &[closed],
+        vec![(kept, AppError::new("agent.close", "It is still working."))],
+    );
+    assert_eq!(
+        error.message,
+        "Could not close 33333333: It is still working. Closed: 11111111"
+    );
+    assert_eq!(error.details, Some(json!({"failed": [kept]})));
 }
 
 #[test]
