@@ -10648,6 +10648,7 @@ fn drop_waiting_run_atomically_records_local_and_cross_device_removal_replies() 
         created_ms: 115,
     };
     let cagents_run = queue_message(&mut registry, &cagents_msg, None, 116);
+    let gen_before = posted.generations().mail;
     let outcome = registry
         .drop_waiting_run(
             agent,
