@@ -97,6 +97,8 @@ pub(super) fn items(message: &Value, key: &str) -> Option<Vec<Item>> {
             "Summary of the branch left behind",
             text(message, "summary").trim(),
         )]),
+        // Named by `earlier`: OMP records a cleared context, but no message.
+        "resetBoundary" => Some(vec![notice(format!("{key}:0"), "Context cleared", "")]),
         "bashExecution" => Some(vec![execution(message, key, "command")]),
         "pythonExecution" => Some(vec![execution(message, key, "code")]),
         "user" if message["attribution"] == "agent" => {
