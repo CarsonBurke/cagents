@@ -6123,6 +6123,50 @@ fn a_pull_request_form_that_cannot_create_says_why_and_reads_github_again() {
     }
 }
 
+/// Someone can sign in to GitHub from a terminal beside the window, which then
+/// stays in view. Coming back reads GitHub once, and only for a form that
+/// can't create without it.
+#[test]
+fn coming_back_from_a_terminal_beside_the_window_reads_github_for_the_form() {
+    let window = window::Id::RESERVED;
+    let mut app = context_inspector_test_app(false);
+    app.core.set_main_window_id(Some(window));
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Occluded(
+        window, false,
+    ))));
+    let dialog = pull_request_test_dialog();
+    let project = dialog.project_id;
+    app.sidebar_model.projects.push(SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "repo".into(),
+        PathBuf::from("/unaccessed"),
+        Vec::new(),
+        Vec::new(),
+    ));
+    authorize_pull_request_test(&mut app, &dialog);
+    app.dialogs.pull_request = Some(dialog);
+    let leave_and_return = |app: &mut Cagents| {
+        for focused in [false, true] {
+            drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(
+                window, focused,
+            ))));
+        }
+    };
+    let before = app.repository_load.sequence;
+    leave_and_return(&mut app);
+    assert_eq!(app.repository_load.sequence, before, "it can create");
+
+    app.repository_load
+        .github_availability
+        .insert(project, GitHubAvailability::Unauthenticated);
+    leave_and_return(&mut app);
+    assert!(app.sidebar_model.project(project).unwrap().reloading);
+    assert_eq!(app.repository_load.sequence, before + 1);
+    leave_and_return(&mut app);
+    assert_eq!(app.repository_load.sequence, before + 1, "it is being read");
+}
+
 /// What a person wrote for a pull request is saved as they write it, comes
 /// back when they create one from the same branch, and goes once it exists.
 #[test]

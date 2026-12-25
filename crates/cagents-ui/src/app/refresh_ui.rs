@@ -1104,8 +1104,15 @@ impl Cagents {
         }
         if regained_watching {
             tasks.push(self.catch_up_watching());
-        } else if agents_listed {
-            tasks.push(self.accounts_watching_regained());
+        } else {
+            if agents_listed {
+                tasks.push(self.accounts_watching_regained());
+            }
+            // So may GitHub, which an open pull request form waits on. A
+            // window still out of view reads it once it is seen again.
+            if regained_focus && now_watching && !self.window_exit.update_prepared {
+                tasks.push(self.read_pull_request_project());
+            }
         }
         Task::batch(tasks)
     }
