@@ -17,26 +17,133 @@ use iced::{Event, Rectangle, Size, Vector};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// How much room a table column's text wants, in terminal columns (a CJK
-/// character counts two): its widest line set unwrapped, and its widest run
-/// that cannot wrap, such as a long word, path or URL.
+/// How much room a table column's text wants, in hundredths of an em: its
+/// widest line set unwrapped, and its widest run that cannot wrap, such as a
+/// long word, path or URL.
+///
+/// It is estimated from the characters, since shaping every cell of a long
+/// table would cost far more. The estimate errs wide, as a name set a hair
+/// too narrow is broken in the middle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Measure {
-    pub line: usize,
-    pub word: usize,
+    pub line: u32,
+    pub word: u32,
 }
+
+/// What a run of a cell's text is set in, as far as its width goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Face {
+    pub code: bool,
+    pub strong: bool,
+}
+
+/// What a letter of inline code takes: the usual monospace faces advance
+/// 0.6 em, at [`design::INLINE_CODE_RELATIVE_SIZE`].
+const CODE_ADVANCE: u32 = 55;
+/// The room at each end of inline code; see
+/// [`design::inline_code_inline_padding`].
+const CODE_PADDING: u32 = 20;
+/// The slack a column adds to its widest text, for a font wider than most.
+const SLACK: u32 = 30;
+
+impl Face {
+    /// What `character` takes, in hundredths of an em. Those of prose are
+    /// the wide end of the usual interface fonts.
+    fn advance(self, character: char) -> u32 {
+        use unicode_width::UnicodeWidthChar;
+        let cells = character.width().unwrap_or(0) as u32;
+        if self.code {
+            return CODE_ADVANCE * cells;
+        }
+        let advance = match character {
+            ' ' | '\'' | 'I' | 'i' | 'j' | 'l' => 30,
+            'f' | 'r' | 't' | '.' | ',' | ':' | ';' | '!' | '(' | ')' | '[' | ']' | '{' | '}'
+            | '-' | '/' | '\\' | '`' => 42,
+            'M' | 'W' | '@' | '%' => 100,
+            'm' => 96,
+            'w' => 80,
+            'A'..='Z' => 72,
+            _ if character.is_ascii() => 63,
+            _ => match cells {
+                0 => 0,
+                1 if character.is_uppercase() => 80,
+                1 if character.is_alphabetic() => 70,
+                1 => 100,
+                _ => 120,
+            },
+        };
+        if self.strong {
+            advance + advance / 12
+        } else {
+            advance
+        }
+    }
+}
+
 impl Measure {
     pub fn of_text(text: &str) -> Self {
-        use unicode_width::UnicodeWidthStr;
-        let line = text.lines().map(str::width).max().unwrap_or(0);
-        let mut word = 0;
-        let mut start = 0;
-        for (end, _) in unicode_linebreak::linebreaks(text) {
-            word = word.max(text[start..end].trim_end().width());
-            start = end;
-        }
-        Self { line, word }
+        Self::of_runs(text, [(text.len(), Face::default())])
     }
+
+    /// The measure of `text`, whose `runs` each end at a byte of it and are
+    /// set in a face.
+    pub fn of_runs(text: &str, runs: impl IntoIterator<Item = (usize, Face)>) -> Self {
+        let mut runs = runs.into_iter().peekable();
+        let mut breaks = unicode_linebreak::linebreaks(text)
+            .map(|(at, _)| at)
+            .peekable();
+        let mut widest = Self::default();
+        let mut line = 0_u32;
+        let mut word = 0_u32;
+        // The space after a word, which hangs unless more of it follows.
+        let mut blank = 0_u32;
+        let mut opens = true;
+        let mut joined = false;
+        for (at, character) in text.char_indices() {
+            while runs.next_if(|(end, _)| *end <= at).is_some() {
+                opens = true;
+            }
+            if breaks.next_if_eq(&at).is_some() {
+                word = 0;
+                blank = 0;
+            }
+            if character == '\n' {
+                line = 0;
+                continue;
+            }
+            let (end, face) = runs
+                .peek()
+                .copied()
+                .unwrap_or((text.len(), Face::default()));
+            // An emoji joined to the one before it, or its skin tone, is
+            // drawn as one with it.
+            let mut advance = match character {
+                '\u{1f3fb}'..='\u{1f3ff}' => 0,
+                _ if joined => 0,
+                _ => face.advance(character),
+            };
+            joined = character == '\u{200d}';
+            if face.code {
+                if opens {
+                    advance += CODE_PADDING;
+                }
+                if at + character.len_utf8() == end {
+                    advance += CODE_PADDING;
+                }
+            }
+            opens = false;
+            line = line.saturating_add(advance);
+            if character.is_whitespace() {
+                blank = blank.saturating_add(advance);
+            } else {
+                word = word.saturating_add(blank).saturating_add(advance);
+                blank = 0;
+                widest = widest.max(Self { line, word });
+            }
+        }
+        widest
+    }
+
     pub fn max(self, other: Self) -> Self {
         Self {
             line: self.line.max(other.line),
@@ -53,7 +160,7 @@ impl Measure {
 /// keeps the width of its longest unbreakable run, which a cell can't
 /// wrap, and shares the room left with the others that want more. A run too
 /// long to insist on, such as a path, first gets its whole width out of that
-/// room where the other columns keep readable lines. Only when even the least
+/// room where the other columns keep readable cells. Only when even the least
 /// widths do not fit does the table grow wider than `available`, to scroll.
 pub fn column_widths(
     measures: &[Measure],
@@ -61,18 +168,17 @@ pub fn column_widths(
     padding: f32,
     available: f32,
 ) -> Vec<f32> {
-    // A terminal column of prose averages about half an em, and of inline
-    // code, which the measures don't tell apart, six tenths.
-    let advance = text_size * 0.6;
-    // Fonts set some glyphs wider than the average a terminal column
-    // stands for; one more keeps a short cell from wrapping its last word.
-    let text = |columns: usize| advance * (columns.max(1) + 1) as f32;
-    // A path or URL wraps by glyph past this, rather than making its
-    // column, and so the table, wider than most of its text needs.
-    let longest_word = advance * 24.0;
+    let text = |wanted: u32| {
+        // An empty column is as wide as a letter.
+        let wanted = wanted.max(Face::default().advance('0'));
+        text_size * wanted.saturating_add(SLACK) as f32 / 100.0
+    };
+    // A path or URL is broken past this, rather than making its column, and
+    // so the table, wider than most of its text needs.
+    let longest_word = text_size * 14.4;
     // One longer than this is broken wherever it stands: a whole line for it
     // would leave the other columns' text in slivers.
-    let longest_whole = advance * 48.0;
+    let longest_whole = text_size * 28.8;
     let natural: Vec<f32> = measures
         .iter()
         .map(|measure| padding + text(measure.line))
@@ -92,15 +198,17 @@ pub fn column_widths(
     }
     // The room left first makes whole each name that would be broken in the
     // middle, the nearest to it first, where that leaves the other columns
-    // lines worth reading. One that can't be made whole takes no more than
-    // its share, since the text beside it would lose lines for nothing.
-    let lines = padding + text(16);
+    // cells worth reading: lines of about sixteen letters, or no more than
+    // some three lines, as a short heading or phrase reads well narrower.
+    // One that can't be made whole takes no more than its share, since the
+    // text beside it would lose lines for nothing.
+    let lines = text_size * 10.2;
     let mut widths = least.clone();
     let mut spare = available - needed;
     let readable: Vec<f32> = natural
         .iter()
         .zip(&least)
-        .map(|(natural, least)| lines.min(*natural).max(*least))
+        .map(|(natural, least)| least.max(padding + lines.min((natural - padding) / 3.0)))
         .collect();
     let kept = readable.iter().sum::<f32>() - needed;
     let mut broken: Vec<(f32, usize)> = measures
@@ -441,15 +549,21 @@ mod tests {
     use super::*;
     use cosmic::widget;
 
+    /// A column whose widest line and word are so many letters of 0.6 em.
+    fn digits(line: u32, word: u32) -> Measure {
+        Measure {
+            line: line * 60,
+            word: word * 60,
+        }
+    }
+    /// What `columns` such letters take at 10 px, in a cell padded by 20.
+    fn text(columns: f32) -> f32 {
+        20.0 + 6.0 * columns + 3.0
+    }
+
     #[test]
     fn cells_take_the_widths_fitted_to_the_room_the_table_is_given() {
-        let measures = [
-            Measure { line: 2, word: 2 },
-            Measure {
-                line: 300,
-                word: 12,
-            },
-        ];
+        let measures = [digits(2, 2), digits(300, 12)];
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         for available in [720.0, 360.0] {
             let columns = Columns::new(&measures, 14.0, 24.0);
@@ -486,10 +600,9 @@ mod tests {
 
     #[test]
     fn columns_take_what_their_text_wants_and_share_what_is_left_when_it_does_not_fit() {
-        let measure = |line, word| Measure { line, word };
+        let measure = digits;
         let short = [measure(2, 2), measure(10, 10), measure(8, 8)];
         let wide = column_widths(&short, 10.0, 20.0, 720.0);
-        let text = |columns: f32| 20.0 + 6.0 * (columns + 1.0);
         assert_eq!(
             wide,
             [text(2.0), text(10.0), text(8.0)],
@@ -530,7 +643,7 @@ mod tests {
         // Narrower than the columns' longest words, the table scrolls.
         let narrow = column_widths(&long, 10.0, 20.0, 100.0);
         assert_eq!(narrow, [text(2.0), text(6.0), text(10.0), text(12.0)]);
-        // A URL past two dozen columns wraps by glyph instead.
+        // A URL past two dozen columns is broken instead.
         assert_eq!(
             column_widths(&[measure(90, 90)], 10.0, 20.0, 100.0),
             [20.0 + 6.0 * 24.0]
@@ -539,8 +652,7 @@ mod tests {
 
     #[test]
     fn a_long_name_stays_whole_while_there_is_room_for_it() {
-        let measure = |line, word| Measure { line, word };
-        let text = |columns: f32| 20.0 + 6.0 * (columns + 1.0);
+        let measure = digits;
         // An index's name of 28 columns beside two columns of prose.
         let index = [measure(28, 28), measure(80, 10), measure(80, 10)];
         let widths = column_widths(&index, 10.0, 20.0, 480.0);
@@ -549,25 +661,94 @@ mod tests {
         assert!(widths.iter().sum::<f32>() <= 480.0);
         // Where it can't be whole, it takes no more than its share.
         let widths = column_widths(&index, 10.0, 20.0, 350.0);
-        assert_eq!(widths, [168.0, 90.0, 90.0]);
+        assert_eq!(widths, [170.0, 89.0, 89.0]);
         // Nor does it leave text that could be broken anywhere, as Chinese
         // can, in a sliver beside it.
         let beside = [measure(40, 40), measure(80, 4)];
-        assert_eq!(column_widths(&beside, 10.0, 20.0, 340.0), [227.0, 113.0]);
+        assert_eq!(column_widths(&beside, 10.0, 20.0, 340.0), [228.0, 111.0]);
         assert_eq!(
             column_widths(&beside, 10.0, 20.0, 400.0),
-            [text(40.0), 134.0]
+            [text(40.0), 137.0]
         );
         // The narrowest gets its lines before the rest is shared.
         let both = [measure(40, 40), measure(200, 4), measure(200, 16)];
         assert_eq!(
             column_widths(&both, 10.0, 20.0, 520.0),
-            [text(40.0), 127.0, 127.0]
+            [text(40.0), 128.0, 128.0]
         );
         // A URL, broken anyway, gets no more of the room than the text beside
         // it.
         let url = [measure(90, 90), measure(80, 10)];
         let widths = column_widths(&url, 10.0, 20.0, 480.0);
         assert_eq!(widths[0] - (20.0 + 6.0 * 24.0), widths[1] - text(10.0));
+    }
+
+    #[test]
+    fn a_name_in_code_takes_the_slack_of_short_columns_beside_it() {
+        let strong = Face {
+            strong: true,
+            ..Face::default()
+        };
+        let code = Face {
+            code: true,
+            ..Face::default()
+        };
+        let column = |heading: &str, cell: &str| {
+            Measure::of_runs(heading, [(heading.len(), strong)]).max(Measure::of_text(cell))
+        };
+        let index = "receipts_account_created_idx";
+        let measures = [
+            column("Page", "710"),
+            column("Rows read", "350,500"),
+            column("Rows returned", "500"),
+            column("Time", "29.6 s"),
+            column("Share of the limit", "100%"),
+            column("Outcome", "Finished, barely").max(Measure::of_text("Cancelled")),
+            Measure::of_runs("Index used", [(10, strong)])
+                .max(Measure::of_runs(index, [(index.len(), code)])),
+        ];
+        let widths = column_widths(&measures, 14.0, 16.0, 700.0);
+        assert!(widths.iter().sum::<f32>() <= 700.0, "{widths:?}");
+        // The name, its room and its cell's padding.
+        let whole = 14.0 * (28.0 * 0.6 * design::INLINE_CODE_RELATIVE_SIZE + 0.4) + 16.0;
+        assert!(widths[6] >= whole, "{widths:?}");
+        for (width, measure) in widths.iter().zip(&measures) {
+            assert!(
+                *width >= 16.0 + 14.0 * measure.word as f32 / 100.0,
+                "no other column breaks a word for it: {widths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_is_measured_in_the_face_each_run_of_it_is_set_in() {
+        assert!(CODE_ADVANCE as f32 >= 60.0 * design::INLINE_CODE_RELATIVE_SIZE);
+        assert!(CODE_PADDING as f32 >= design::inline_code_inline_padding(100.0));
+        let code = Face {
+            code: true,
+            ..Face::default()
+        };
+        // A word runs on from code into the prose after it, and the space
+        // that hangs at a wrap is none of it.
+        assert_eq!(
+            Measure::of_runs(
+                "a bc, d",
+                [(2, Face::default()), (4, code), (7, Face::default())]
+            ),
+            Measure {
+                line: 63 + 30 + 2 * 55 + 2 * 20 + 42 + 30 + 63,
+                word: 2 * 55 + 2 * 20 + 42,
+            }
+        );
+        assert_eq!(
+            Measure::of_text("one\nab"),
+            Measure {
+                line: 3 * 63,
+                word: 3 * 63
+            }
+        );
+        // One emoji, however many it is joined from.
+        assert_eq!(Measure::of_text("👩\u{200d}👩\u{200d}👧").word, 120);
+        assert_eq!(Measure::of_text(""), Measure::default());
     }
 }

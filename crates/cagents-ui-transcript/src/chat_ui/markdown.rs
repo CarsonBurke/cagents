@@ -24,6 +24,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
+use super::table_layout::{Face, Measure};
 use super::{image_preview, math, pull_request_links};
 use crate::ui_controls::ReferenceState;
 use cosmic::iced::widget::{span, text};
@@ -1510,6 +1511,17 @@ impl Text {
     /// `read` of the text, without keeping the copy [`Self::plain`] shares.
     pub fn with_str<R>(&self, read: impl FnOnce(&str) -> R) -> R {
         read(&self.spans.text)
+    }
+
+    /// How much room this text wants as a table's cell.
+    pub fn measure(&self) -> Measure {
+        Measure::of_runs(
+            &self.spans.text,
+            self.spans.runs.iter().map(|run| {
+                let Attributes { code, strong, .. } = run.attributes;
+                (run.end, Face { code, strong })
+            }),
+        )
     }
 
     /// Feeds `state` everything this text draws or copies as: its text, how

@@ -3,7 +3,11 @@
 //! written as HTML, which is the only way to give one a width.
 
 use super::{Pictures, Table, links};
-use crate::{code_fence, github::GitHubRepoKey, table_layout::Measure};
+use crate::{
+    code_fence,
+    github::GitHubRepoKey,
+    table_layout::{Face, Measure},
+};
 use cosmic::widget::markdown::{self, Bullet, Column, Item, Row, Run, Text};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use std::{borrow::Cow, collections::HashMap};
@@ -269,7 +273,7 @@ fn measures(columns: &[Column], rows: &[Row]) -> Box<[Measure]> {
         items
             .iter()
             .filter_map(|item| match item {
-                Item::Paragraph(text) => Some(Measure::of_text(&plain(text))),
+                Item::Paragraph(text) => Some(measure(text)),
                 _ => None,
             })
             .fold(Measure::default(), Measure::max)
@@ -285,6 +289,22 @@ fn measures(columns: &[Column], rows: &[Row]) -> Box<[Measure]> {
                 })
         })
         .collect()
+}
+
+fn measure(text: &Text) -> Measure {
+    let mut plain = String::new();
+    let runs: Vec<_> = text
+        .runs()
+        .map(|run| {
+            plain.push_str(&run.text);
+            let face = Face {
+                code: run.code,
+                strong: run.strong,
+            };
+            (plain.len(), face)
+        })
+        .collect();
+    Measure::of_runs(&plain, runs)
 }
 
 /// `text` with the links GitHub adds to it, and none a browser can't follow.
@@ -612,7 +632,7 @@ mod tests {
             })
             .collect();
         measured.sort();
-        assert_eq!(measured, [(false, vec![2, 2]), (true, vec![3, 11])]);
+        assert_eq!(measured, [(false, vec![126, 126]), (true, vec![189, 630])]);
     }
 
     /// Drawing recurses into what holds what.

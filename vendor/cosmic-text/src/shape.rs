@@ -245,6 +245,7 @@ fn shape_fallback(
             metadata: attrs.metadata,
             cache_key_flags: override_fake_italic(attrs.cache_key_flags, font, attrs),
             metrics_opt: attrs.metrics_opt.map(Into::into),
+            break_after: false,
         });
     }
 
@@ -620,6 +621,7 @@ fn shape_skip_glyphs(
                     metadata: attrs.metadata,
                     cache_key_flags: override_fake_italic(attrs.cache_key_flags, font, &attrs),
                     metrics_opt: attrs.metrics_opt.map(Into::into),
+                    break_after: false,
                 }
             }),
     );
@@ -656,6 +658,30 @@ pub struct ShapeGlyph {
     pub metadata: usize,
     pub cache_key_flags: CacheKeyFlags,
     pub metrics_opt: Option<Metrics>,
+    /// Whether a word too long for a line is better broken after this glyph
+    /// than in the middle of a name; see `ShapeLine::mark_code_breaks`.
+    pub break_after: bool,
+}
+
+/// Whether inline code, `line[range]`, reads well broken at `at`: after a
+/// separator, with something before it and no other separator after it.
+fn code_breaks_at(line: &str, range: &Range<usize>, at: usize) -> bool {
+    let (Some(before), Some(after)) = (
+        line.get(range.start..at),
+        line.get(at..range.end.min(line.len())),
+    ) else {
+        return false;
+    };
+    (before.ends_with(['_', '/', '.', '-']) || before.ends_with("::"))
+        && after
+            .chars()
+            .next()
+            .is_some_and(|next| !next.is_whitespace() && !"_/.-:".contains(next))
+        && before
+            .trim_end_matches(['_', '/', '.', '-', ':'])
+            .chars()
+            .next_back()
+            .is_some_and(|name| !name.is_whitespace())
 }
 
 impl ShapeGlyph {
@@ -1581,6 +1607,33 @@ impl ShapeLine {
         }
     }
 
+    /// Mark where inline code, which is what has inline padding, breaks when a
+    /// word of it is too long for a line: after the separators of its names.
+    fn mark_code_breaks(spans: &mut [ShapeSpan], line: &str, attrs_list: &AttrsList) {
+        let code = attrs_list
+            .spans_iter()
+            .filter(|(_, attrs)| attrs.inline_padding_opt.is_some())
+            .map(|(range, _)| range.clone())
+            .collect::<Vec<_>>();
+        if code.is_empty() {
+            return;
+        }
+        for word in spans.iter_mut().flat_map(|span| &mut span.words) {
+            for index in 1..word.glyphs.len() {
+                let at = word.glyphs[index].start;
+                let glyph = &mut word.glyphs[index - 1];
+                // Glyphs of one cluster stay together.
+                if glyph.end != at {
+                    continue;
+                }
+                let range = code.partition_point(|range| range.end <= at);
+                glyph.break_after = code
+                    .get(range)
+                    .is_some_and(|range| range.start < at && code_breaks_at(line, range, at));
+            }
+        }
+    }
+
     /// Lay each inline box out as one room `width` EM wide: the glyph at the box's
     /// logical start takes the whole width and every other glyph in it none, so the
     /// first glyph's box covers the room. Glyphs keep their source ranges, so hit
@@ -1813,6 +1866,7 @@ impl ShapeLine {
 
         Self::fill_inline_boxes(&mut spans, attrs_list, line.len());
         Self::pad_span_edges(&mut spans, attrs_list);
+        Self::mark_code_breaks(&mut spans, line, attrs_list);
 
         // Adjust for tabs
         if !can_remember {
@@ -3086,19 +3140,29 @@ impl ShapeLine {
                                     }
                                 }
 
-                                for (glyph_i, glyph) in word.glyphs.iter().enumerate() {
+                                let mut glyph_i = 0;
+                                // The last marked break on this line, and the
+                                // line's width up to it.
+                                let mut marked: Option<(usize, f32)> = None;
+                                while let Some(glyph) = word.glyphs.get(glyph_i) {
                                     let glyph_width = glyph.width(font_size);
                                     if current_visual_line.w + (word_range_width + glyph_width)
                                         <= width_opt.unwrap_or(f32::INFINITY)
                                     {
                                         word_range_width += glyph_width;
+                                        glyph_i += 1;
+                                        if glyph.break_after && wrap == Wrap::WordOrGlyph {
+                                            marked = Some((glyph_i, word_range_width));
+                                        }
                                     } else {
+                                        let (end, width) =
+                                            marked.take().unwrap_or((glyph_i, word_range_width));
                                         self.add_to_visual_line(
                                             &mut current_visual_line,
                                             span_index,
                                             fitting_start,
-                                            WordGlyphPos::new(i, glyph_i),
-                                            word_range_width,
+                                            WordGlyphPos::new(i, end),
+                                            width,
                                             number_of_blanks,
                                         );
                                         visual_lines.push(current_visual_line);
@@ -3106,8 +3170,16 @@ impl ShapeLine {
                                             cached_visual_lines.pop().unwrap_or_default();
 
                                         number_of_blanks = 0;
-                                        word_range_width = glyph_width;
-                                        fitting_start = WordGlyphPos::new(i, glyph_i);
+                                        // What was read past the break is
+                                        // read again on the new line.
+                                        if end < glyph_i {
+                                            word_range_width = 0.;
+                                            glyph_i = end;
+                                        } else {
+                                            word_range_width = glyph_width;
+                                            glyph_i += 1;
+                                        }
+                                        fitting_start = WordGlyphPos::new(i, end);
                                         total_line_count += 1;
                                         total_line_height += line_height;
                                         if try_ellipsize_last_line(
