@@ -1121,16 +1121,22 @@ impl Commands {
         self.iter().any(PendingCommand::changes_permissions)
     }
 
-    /// The error a change of this conversation's permissions last came to. It
-    /// stands for as long as the conversation reports it.
+    /// The error a change of this conversation's permissions, or a read of its
+    /// permission settings, last came to. It stands for as long as the
+    /// conversation reports it.
     pub(super) fn permission_error(&self) -> Option<&str> {
         self.permission_error.as_deref()
     }
 
     /// Keeps `error`, which `pending` came to, where that was a change of
-    /// permissions. The same words said of anything else are no longer of it.
+    /// permissions or a read of their settings, as Load settings asks for. The
+    /// same words said of anything else are no longer of them.
     pub(super) fn failed_with(&mut self, pending: &PendingCommand, error: &str) {
-        if pending.changes_permissions() {
+        let reads = pending
+            .repeat
+            .as_ref()
+            .is_some_and(reports_permission_settings);
+        if reads || pending.changes_permissions() {
             self.permission_error = Some(error.to_owned());
         } else {
             self.permission_error.take_if(|known| known == error);

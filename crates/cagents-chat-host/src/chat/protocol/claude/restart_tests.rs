@@ -1045,6 +1045,7 @@ fn a_policy_or_root_refuses_the_mode_without_a_restart() {
     adapter.bypass_refused_as_root = true;
     let refused = choose_bypass(&mut adapter);
     assert!(errors(&refused)[0].contains("as root"));
+    assert!(chat::failure::permission::is_reported(errors(&refused)[0]));
     assert!(adapter.take_restart().is_none());
 }
 

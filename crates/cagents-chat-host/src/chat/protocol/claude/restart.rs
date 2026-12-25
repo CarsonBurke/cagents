@@ -93,9 +93,9 @@ impl Claude {
     pub(super) fn await_bypass(&mut self, step: &mut Step) -> Result<(), String> {
         if self.bypass_refused_as_root {
             step.events.push(Event::Error {
-                message: format!(
-                    "Claude can't switch to {}: Claude Code doesn't start in that mode as root",
-                    mode_label()
+                message: chat::failure::permission::mode_not_entered(
+                    mode_label(),
+                    "Claude Code doesn't start in that mode as root",
                 ),
                 fatal: false,
             });

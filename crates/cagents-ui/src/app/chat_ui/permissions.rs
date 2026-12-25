@@ -738,9 +738,11 @@ mod tests {
             permission::change_failed("no such rule"),
             permission::read_failed("no reply"),
             permission::change_unconfirmed(),
+            permission::change_unread("settings file is busy"),
             permission::not_applied("permission rule"),
             permission::not_removed("permission rule"),
             permission::mode_refused("unavailable"),
+            permission::mode_not_entered("YOLO", "not as root"),
             permission::mode_not_saved("disk full"),
             permission::mode_unprotected("disk full"),
             setting::not_changed("Muse", setting::MODE, "onRequest", "unavailable"),
@@ -769,7 +771,8 @@ mod tests {
         });
         assert!(shows(&app, refused));
 
-        // A change nobody answered, until something else fails the same way.
+        // A change nobody answered, or a press of Load settings, until
+        // something else fails the same way.
         let unanswered = chat::failure::COMMAND_UNACKNOWLEDGED;
         let rule = Command::UpdatePermissionSettings {
             update: chat::PermissionSettingsUpdate::AddRule {
@@ -777,12 +780,14 @@ mod tests {
                 rule: "Bash(ls)".into(),
             },
         };
-        drop(app.chat_send(target, rule, false));
-        settle(&mut app, card, Err(unanswered.into()));
-        assert!(shows(&app, unanswered));
-        drop(app.chat_send(target, Command::Compact, false));
-        settle(&mut app, card, Err(unanswered.into()));
-        assert!(!shows(&app, unanswered));
+        for command in [rule, Command::RefreshPermissions] {
+            drop(app.chat_send(target, command.clone(), false));
+            settle(&mut app, card, Err(unanswered.into()));
+            assert!(shows(&app, unanswered), "{command:?}");
+            drop(app.chat_send(target, Command::Compact, false));
+            settle(&mut app, card, Err(unanswered.into()));
+            assert!(!shows(&app, unanswered), "{command:?}");
+        }
     }
 
     #[test]

@@ -234,6 +234,7 @@ pub mod permission {
     const NOT_APPLIED: &str = "Claude did not apply the";
     const NOT_REMOVED: &str = "Claude did not remove the";
     const MODE_REFUSED: &str = "Claude set_permission_mode";
+    const MODE_NOT_ENTERED: &str = "Claude can't switch to";
     const MODE_NOT_SAVED: &str = "Antigravity could not save its current permission mode";
     const MODE_UNSAFE: &str =
         "Antigravity stopped because its saved permission mode could not be updated safely";
@@ -243,7 +244,7 @@ pub mod permission {
     /// As [`mode_not_preserved`], with no account directory to start it from.
     pub const NO_ACCOUNT_DIRECTORY: &str =
         "Antigravity needs an absolute account directory to keep the chosen permission mode.";
-    const OPENINGS: [&str; 13] = [
+    const OPENINGS: [&str; 14] = [
         CHANGE_FAILED,
         READ_FAILED,
         CHANGE_UNCONFIRMED,
@@ -251,6 +252,7 @@ pub mod permission {
         NOT_APPLIED,
         NOT_REMOVED,
         MODE_REFUSED,
+        MODE_NOT_ENTERED,
         MODE_NOT_SAVED,
         MODE_UNSAFE,
         MODE_UNPROTECTED,
@@ -297,6 +299,11 @@ pub mod permission {
     /// Claude refused a mode.
     pub fn mode_refused(why: impl Display) -> String {
         format!("{MODE_REFUSED}: {why}")
+    }
+
+    /// Claude Code can't be started in `mode`, which it takes only at launch.
+    pub fn mode_not_entered(mode: &str, why: impl Display) -> String {
+        format!("{MODE_NOT_ENTERED} {mode}: {why}")
     }
 
     /// The mode an Antigravity conversation is in wasn't saved for reopening it.
@@ -1618,6 +1625,7 @@ mod tests {
             permission::not_applied("permission rule"),
             permission::not_removed("Auto context entry"),
             permission::mode_refused(why),
+            permission::mode_not_entered("YOLO", why),
             permission::mode_not_saved(why),
             permission::mode_unsafe(why),
             permission::mode_unprotected(why),

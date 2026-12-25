@@ -2294,6 +2294,7 @@ fn a_permission_change_claude_took_but_could_not_confirm_is_not_called_refused()
         failed.events.as_slice(),
         [Event::Error { message, fatal: false }]
             if message == "Claude took the permission settings change but couldn't confirm it: settings file is busy"
+                && chat::failure::permission::is_reported(message)
     ));
 
     let next = adapter.command(allow_rule("Read(./src/**)")).unwrap();
