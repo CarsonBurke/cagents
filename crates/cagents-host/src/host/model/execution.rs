@@ -3404,20 +3404,22 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        let id = run.to_string();
         let deleted = tx
             .execute(
                 "DELETE FROM agent_dispatches WHERE run = ?1
                  AND EXISTS(SELECT 1 FROM agent_runs WHERE id = ?1 AND state = 'accepted')",
-                [run.to_string()],
+                [&id],
             )
             .map_err(|error| error.to_string())?
             == 1;
         if deleted {
             tx.execute(
                 "UPDATE agent_runs
-                 SET request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+                 SET stop_asked = 0,
+                     request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
                  WHERE id = ?1",
-                [run.to_string()],
+                [&id],
             )
             .map_err(|error| error.to_string())?;
         }
@@ -3436,6 +3438,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        let id = run.to_string();
         if let Some(claim) = expected_claim {
             if !claim_matches_in(&tx, run, claim, claim.stage)? {
                 return Ok(false);
@@ -3448,7 +3451,7 @@ impl Registry {
                           OR CASE WHEN json_valid(request)
                                   THEN json_type(request, '$.pre_launch_claim') IS NULL
                                   ELSE 0 END))",
-                    [run.to_string()],
+                    [&id],
                     |row| row.get(0),
                 )
                 .map_err(|error| error.to_string())?;
@@ -3460,16 +3463,17 @@ impl Registry {
             .execute(
                 "DELETE FROM agent_dispatches WHERE run = ?1
                  AND EXISTS(SELECT 1 FROM agent_runs WHERE id = ?1 AND state = 'accepted')",
-                [run.to_string()],
+                [&id],
             )
             .map_err(|error| error.to_string())?
             == 1;
         if deleted {
             tx.execute(
                 "UPDATE agent_runs
-                 SET request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+                 SET stop_asked = 0,
+                     request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
                  WHERE id = ?1",
-                [run.to_string()],
+                [&id],
             )
             .map_err(|error| error.to_string())?;
         }

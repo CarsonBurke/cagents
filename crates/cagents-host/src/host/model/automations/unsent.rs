@@ -74,14 +74,15 @@ impl Registry {
         {
             return Ok(false);
         }
+        let id = run.id.to_string();
+        tx.execute("DELETE FROM agent_dispatches WHERE run=?1", [&id])
+            .map_err(|error| error.to_string())?;
         tx.execute(
-            "DELETE FROM agent_dispatches WHERE run=?1",
-            [run.id.to_string()],
-        )
-        .map_err(|error| error.to_string())?;
-        tx.execute(
-            "UPDATE agent_runs SET request=CASE WHEN json_valid(request) THEN json_remove(request,'$.pre_launch_claim') ELSE request END WHERE id=?1",
-            [run.id.to_string()],
+            "UPDATE agent_runs
+             SET stop_asked = 0,
+                 request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+             WHERE id = ?1",
+            [&id],
         )
         .map_err(|error| error.to_string())?;
         say(&tx, &mut firing, why)?;
