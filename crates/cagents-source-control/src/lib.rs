@@ -492,16 +492,37 @@ pub fn answer_repository(
     cancellation: &CancellationToken,
 ) -> Result<RepositoryReply, String> {
     if !cagents::device::is_remote() {
-        find_tools(&request);
-        return run(
-            request,
-            &RepositoryService::system("git").waits_for_hooks(),
-            None,
-            cancellation,
-        )
-        .map_err(|error| error.to_string());
+        return answer_here(request, cancellation);
     }
     ask_device(request, cagents::device_service::request_for_reader)
+}
+
+/// As [`answer_repository`], but tells a device's connection being lost from
+/// what the device answered.
+#[cfg(feature = "ui")]
+pub fn answer_repository_read(
+    request: RepositoryRequest,
+    cancellation: &CancellationToken,
+) -> Result<RepositoryReply, cagents::device_service::ReadFailure> {
+    if !cagents::device::is_remote() {
+        return answer_here(request, cancellation).map_err(Into::into);
+    }
+    ask_device(request, cagents::device_service::request_read)
+}
+
+#[cfg(feature = "ui")]
+fn answer_here(
+    request: RepositoryRequest,
+    cancellation: &CancellationToken,
+) -> Result<RepositoryReply, String> {
+    find_tools(&request);
+    run(
+        request,
+        &RepositoryService::system("git").waits_for_hooks(),
+        None,
+        cancellation,
+    )
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(feature = "ui")]

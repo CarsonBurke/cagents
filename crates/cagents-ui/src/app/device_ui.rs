@@ -279,7 +279,7 @@ impl State {
     }
 }
 
-/// The notice a project's read raises when it loses the connection.
+/// The notice a project's read raises when it gets no answer.
 fn lost_read_notice(project: &str, reason: &str) -> String {
     format!("Couldn’t read project {project}: {reason}")
 }
@@ -300,6 +300,9 @@ const LOST_PROBE_IDLE: Duration = Duration::from_secs(30);
 /// up to the most a failed project waits.
 const LOST_PROJECT_FIRST: Duration = Duration::from_secs(30);
 const LOST_PROJECT_CAP: Duration = Duration::from_secs(30 * 60);
+/// A project whose read ran out of time waits this long, doubling up to the
+/// same most, since each such read may keep the device busy for minutes.
+const TIMED_OUT_FIRST: Duration = Duration::from_secs(2 * 60);
 
 /// While projects have lost their connection to the device, one of them at a
 /// time is read every few seconds, in turn. Its answer means the device is
@@ -322,6 +325,19 @@ pub(super) struct LostProbe {
     /// When the device last answered after the window could not reach it.
     /// A read sent before then went out on the connection that was lost.
     returned: Option<Instant>,
+    /// Projects whose read ran out of time, by a service that is silent or
+    /// a project that takes it too long.
+    timed_out: HashMap<ProjectId, TimedOut>,
+}
+
+struct TimedOut {
+    /// How often in a row its read ran out of time, counted again only once
+    /// the device has answered something in between.
+    times: u32,
+    /// When it last did so.
+    at: Instant,
+    /// The project isn't read before this time.
+    until: Instant,
 }
 
 impl LostProbe {
@@ -372,6 +388,70 @@ impl LostProbe {
         self.at = Some(now + delay);
     }
 
+    /// A read of `project` ran out of time at `now`.
+    ///
+    /// Running out of time makes the window take the service for silent,
+    /// and its next answer to anything for a return, which reads the lost
+    /// projects at once. A project too large to be read in time would so be
+    /// read without a pause for good: it waits longer each time it runs out
+    /// again after the device answered, whether or not the device returned.
+    /// While the service is silent throughout, that counts once.
+    fn timed_out(&mut self, project: ProjectId, now: Instant) {
+        let started = self.reading.remove(&project);
+        let since = |at: Option<Instant>| {
+            started
+                .zip(at)
+                .is_some_and(|(started, answered)| started < answered)
+        };
+        let (answered, returned) = (since(self.answered), since(self.returned));
+        let last = self.answered;
+        let read = self.timed_out.entry(project).or_insert(TimedOut {
+            times: 0,
+            at: now,
+            until: now,
+        });
+        if read.times == 0 || last.is_some_and(|answered| answered > read.at) {
+            read.times = read.times.saturating_add(1);
+        }
+        read.at = now;
+        read.until = if returned && read.times == 1 {
+            now
+        } else {
+            now + TIMED_OUT_FIRST
+                .saturating_mul(1 << (read.times - 1).min(10))
+                .min(LOST_PROJECT_CAP)
+        };
+        // Other lost projects take their turn: at once if the device
+        // answers, and otherwise only now and then.
+        self.at = Some(if answered { now } else { now + LOST_PROBE_IDLE });
+    }
+
+    /// Lets a project that ran out of time once be read at `now`, since the
+    /// service may have been silent. One that did so again after it answered
+    /// keeps its wait.
+    fn excuse_silence(&mut self, now: Instant) {
+        for read in self.timed_out.values_mut() {
+            if read.times == 1 {
+                read.until = now;
+            }
+        }
+    }
+
+    /// Until when `project` waits for its own failures, if it does.
+    fn waits_until(&self, project: ProjectId) -> Option<Instant> {
+        let benched = self.benched.get(&project).map(|&(_, until)| until);
+        let timed_out = self.timed_out.get(&project).map(|read| read.until);
+        benched.max(timed_out)
+    }
+
+    /// Whether `project` isn't read again at `now` though the device is
+    /// back, since reading it keeps running out of time.
+    fn held_back(&self, project: ProjectId, now: Instant) -> bool {
+        self.timed_out
+            .get(&project)
+            .is_some_and(|read| read.until > now)
+    }
+
     /// The device answered at `now`: any project still lost is read now.
     pub(super) fn answered(&mut self, now: Instant) {
         self.failures = 0;
@@ -386,6 +466,7 @@ impl LostProbe {
         self.answered(now);
         self.returned = Some(now);
         self.benched.clear();
+        self.excuse_silence(now);
     }
 
     /// Whether the read of `project` out now was sent before the device last
@@ -401,6 +482,7 @@ impl LostProbe {
     pub(super) fn recovered(&mut self, project: ProjectId, now: Instant) {
         self.reading.remove(&project);
         self.benched.remove(&project);
+        self.timed_out.remove(&project);
         self.answered(now);
     }
 
@@ -409,6 +491,7 @@ impl LostProbe {
     pub(super) fn forget(&mut self, project: ProjectId) {
         self.reading.remove(&project);
         self.benched.remove(&project);
+        self.timed_out.remove(&project);
     }
 
     /// Someone is looking again: read a lost project now, whatever the wait.
@@ -417,6 +500,7 @@ impl LostProbe {
     /// projects that were never at fault; it costs a read each per focus.
     pub(super) fn wake(&mut self, now: Instant) {
         self.benched.clear();
+        self.excuse_silence(now);
         if self.at.is_some() {
             self.at = Some(now);
         }
@@ -424,9 +508,7 @@ impl LostProbe {
 
     /// Whether `project` may be read at `now`, or waits for its own failures.
     fn eligible(&self, project: ProjectId, now: Instant) -> bool {
-        self.benched
-            .get(&project)
-            .is_none_or(|&(_, until)| now >= until)
+        self.waits_until(project).is_none_or(|until| now >= until)
     }
 
     /// A probe of `project` started at `now`. Its result sets the next read;
@@ -440,6 +522,7 @@ impl LostProbe {
     /// Forgets what is kept for projects no longer lost.
     fn retain(&mut self, lost: &HashSet<ProjectId>) {
         self.benched.retain(|project, _| lost.contains(project));
+        self.timed_out.retain(|project, _| lost.contains(project));
         self.reading.retain(|project, _| lost.contains(project));
         if self.last.is_some_and(|project| !lost.contains(&project)) {
             self.last = None;
@@ -761,7 +844,7 @@ async fn read_device_checkouts<
     let navigation = if let Some(hint) = checkout_hint {
         match read(hint.to_owned()).await {
             Ok(navigation) if navigation.repository == repository => navigation,
-            Err(failure @ ReadFailure::Disconnected { .. }) => return Err(failure),
+            Err(failure) if failure.unanswered() => return Err(failure),
             // Older daemons echo the invocation directory as the key. A
             // cached hint may also have moved, or now name a different repo.
             _ => read(repository.to_owned()).await?,
@@ -806,7 +889,7 @@ async fn read_device_checkouts<
                 {
                     return Ok(verified);
                 }
-                Err(failure @ ReadFailure::Disconnected { .. }) => return Err(failure),
+                Err(failure) if failure.unanswered() => return Err(failure),
                 _ => {}
             }
         }
@@ -895,7 +978,10 @@ impl Cagents {
         else {
             // Every lost project waits on its own failures: the next is read
             // when the first of them may be.
-            self.device_ui.probe.at = probe.benched.values().map(|&(_, until)| until).min();
+            self.device_ui.probe.at = lost
+                .iter()
+                .filter_map(|project| probe.waits_until(project.id))
+                .min();
             return None;
         };
         let (id, repository, kind) = (project.id, project.repository.clone(), project.kind);
@@ -996,6 +1082,7 @@ impl Cagents {
         else {
             return task;
         };
+        let stale = stale && !self.device_ui.probe.held_back(project_id, Instant::now());
         let previous = &self.sidebar_model.projects[index].awaiting;
         let awaiting = if self.device_ui.disconnected.contains(&project_id) {
             self.awaited_device()
@@ -1015,10 +1102,20 @@ impl Cagents {
         self.sidebar_model
             .device
             .clone()
-            .filter(|_| self.daemon_out_of_reach())
+            .filter(|_| self.device_projects_out_of_reach())
     }
 
-    /// Shows each project whose read lost its connection as waiting on the
+    /// Whether the window's banner says why no project can be read: the
+    /// service can't be reached, or is a version this computer can't use.
+    fn device_projects_out_of_reach(&self) -> bool {
+        self.daemon_out_of_reach()
+            || matches!(
+                self.daemon_health_ui.health,
+                crate::daemon_health::State::Incompatible { .. }
+            )
+    }
+
+    /// Shows each project whose read got no answer as waiting on the
     /// device, once the window's banner says it cannot be reached.
     ///
     /// A loss while the device answers is the project's own failure, with its
@@ -1031,6 +1128,19 @@ impl Cagents {
     /// flash a failure between the banner going and its listing returning.
     pub(super) fn show_projects_awaiting_device(&mut self) {
         let Some(device) = self.awaited_device() else {
+            // A project whose read keeps running out of time isn't read as
+            // the device returns, so its row says what failed meanwhile.
+            let (probe, now) = (&self.device_ui.probe, Instant::now());
+            let held_back = |project: &SidebarProject| {
+                project.awaiting.is_some() && probe.held_back(project.id, now)
+            };
+            if self.sidebar_model.projects.iter().any(held_back) {
+                for project in self.sidebar_model.projects.iter_mut() {
+                    if held_back(project) {
+                        project.awaiting = None;
+                    }
+                }
+            }
             return;
         };
         let disconnected = &self.device_ui.disconnected;
@@ -1063,7 +1173,7 @@ impl Cagents {
         project_id: ProjectId,
         result: Result<crate::device_service::Navigation, ReadFailure>,
     ) -> Task<Message> {
-        let out_of_reach = self.daemon_out_of_reach();
+        let out_of_reach = self.device_projects_out_of_reach();
         let Some(project) = self
             .sidebar_model
             .projects
@@ -1137,6 +1247,30 @@ impl Cagents {
                                 lost_read_notice(&project.name, &reason),
                             )
                             .with_details(detail.clone())
+                        })
+                    }
+                    // The device's service answered nothing about the project,
+                    // so it is as lost as with the connection, and is
+                    // read again once the service answers.
+                    ReadFailure::Unserved { timed_out, .. } => {
+                        let newly = self.device_ui.disconnected.insert(project_id);
+                        let probe = &mut self.device_ui.probe;
+                        if *timed_out {
+                            probe.timed_out(project_id, Instant::now());
+                        } else {
+                            probe.lost(project_id, Instant::now());
+                        }
+                        tracing::debug!(
+                            project = %project.repository.display(),
+                            %reason,
+                            newly,
+                            "a device's service did not answer a project read"
+                        );
+                        ((newly && !out_of_reach) || project.reloading).then(|| {
+                            TransientNotice::warning(
+                                Raised::Background,
+                                lost_read_notice(&project.name, &reason),
+                            )
                         })
                     }
                     ReadFailure::Failed(_) => {

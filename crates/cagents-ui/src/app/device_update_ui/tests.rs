@@ -318,6 +318,51 @@ fn a_failed_update_stays_offered_for_another_try() {
     assert!(app.device_update_ui.offer.is_some());
 }
 
+/// A device too old to count its checkouts' changes is asked for them as
+/// soon as it was updated from this window, not ten minutes on.
+#[test]
+fn a_finished_update_reads_the_change_counts_it_was_too_old_for() {
+    let mut app = app();
+    let project_id = ProjectId::new();
+    let repository = PathBuf::from("/srv/device-only/demo/.git");
+    *app.sidebar_model.projects = vec![SidebarProject::new(
+        project_id,
+        RepositoryId(project_id.as_uuid()),
+        "demo".into(),
+        repository.clone(),
+        Vec::new(),
+        Vec::new(),
+    )];
+    let generation = app.repository_load.next_generation(project_id);
+    drop(app.device_project_loaded(
+        project_id,
+        generation,
+        Ok(crate::device_service::Navigation {
+            repository,
+            worktrees: vec![crate::device_service::NavigationWorktree {
+                path: "/srv/device-only/demo".into(),
+                branch: Some("refs/heads/main".into()),
+                ..Default::default()
+            }],
+        }),
+    ));
+    app.device_statuses_read(
+        project_id,
+        Err(crate::device_service::ReadFailure::Failed(format!(
+            "{}: unknown variant `Statuses`",
+            cagents_source_control::UNREADABLE_REQUEST
+        ))),
+    );
+    // The short rest after that answer is over by the time an update ends.
+    app.device_ui.statuses.wake(project_id);
+    drop(app.read_device_statuses(project_id, false));
+    assert!(!app.device_ui.statuses.reading(project_id), "too old");
+
+    running(&mut app, "rr", Need::Update(Some(208)));
+    drop(app.update_device_update(Action::Finished(Ok(success()))));
+    assert!(app.device_ui.statuses.reading(project_id), "updated");
+}
+
 #[test]
 fn a_finished_update_clears_its_offer_and_says_so() {
     let mut app = app();

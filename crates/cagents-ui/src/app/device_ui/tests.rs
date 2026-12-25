@@ -6637,6 +6637,169 @@ fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
     );
 }
 
+fn unserved(message: &str, timed_out: bool) -> ReadFailure {
+    ReadFailure::Unserved {
+        message: message.into(),
+        timed_out,
+    }
+}
+
+/// A project read while the device's service stops, or after one this
+/// computer can't talk to took its place, waits on the device as one that
+/// lost its connection does, and is read by itself once the service answers
+/// again. Its reason stays the service's own.
+#[test]
+fn a_project_its_service_did_not_answer_for_comes_back_by_itself() {
+    use crate::daemon_health::State;
+    use sidebar::StandIn;
+    const STOPPING: &str = "The background service is stopping";
+    let (mut app, ids) = device_projects(&["website"]);
+    let website = ids[0];
+    app.sidebar_model.device = Some("studio".into());
+    let away = [
+        State::Stopping {
+            since: std::time::SystemTime::now(),
+            blocked: false,
+        },
+        State::Incompatible {
+            since: std::time::SystemTime::now(),
+            actual: 1,
+        },
+    ];
+    for (index, health) in away.into_iter().enumerate() {
+        app.status = None;
+        app.repository_load
+            .generations
+            .insert(website, index as u64 + 2);
+        app.device_ui.probe.reading(website, Instant::now());
+        finish(&mut app, website, Err(unserved(STOPPING, false)));
+        let project = app.sidebar_model.project(website).unwrap();
+        assert!(matches!(
+            project.stand_in(),
+            Some(StandIn::Unreadable(STOPPING))
+        ));
+        assert_eq!(
+            app.status.as_ref().unwrap().message,
+            "Couldn’t read project website: The background service is stopping"
+        );
+        assert!(
+            app.device_ui.probe.due_at().unwrap() > Instant::now(),
+            "not read again at once"
+        );
+
+        // The banner names it instead, and nothing more is raised.
+        drop(app.update(Message::DaemonHealth(health)));
+        let project = app.sidebar_model.project(website).unwrap();
+        assert!(matches!(
+            project.stand_in(),
+            Some(StandIn::Waiting("studio"))
+        ));
+        assert!(app.status.is_none(), "{:?}", app.status);
+        let due = app.device_ui.probe.due_at().unwrap();
+        assert_eq!(probed(&mut app, due), Some(website));
+        finish(&mut app, website, Err(unserved(STOPPING, false)));
+        assert!(app.status.is_none(), "{:?}", app.status);
+
+        drop(app.update(Message::DaemonHealth(State::Responsive)));
+        assert_eq!(probed(&mut app, Instant::now()), Some(website));
+        finish(&mut app, website, Ok(()));
+        let project = app.sidebar_model.project(website).unwrap();
+        assert!(project.stand_in().is_none() && project.unreachable.is_none());
+        assert!(app.device_ui.disconnected.is_empty());
+    }
+}
+
+/// A silent service is asked about a project now and then, and at once when
+/// it answers again, however long it was silent. A project it can't read in
+/// time looks the same the first time; when it runs out again after the
+/// service answered, it waits longer each time, the service's return
+/// notwithstanding, since its own reads are what silences it.
+#[test]
+fn a_project_too_slow_to_read_is_not_read_at_every_return() {
+    let start = Instant::now();
+    let after = |seconds| start + Duration::from_secs(seconds);
+    let [slow, other] = [ProjectId::new(), ProjectId::new()];
+    let mut probe = LostProbe::default();
+
+    // Silent for an hour: it counts once.
+    for hour in 0..10 {
+        probe.reading(slow, after(hour * 360));
+        probe.timed_out(slow, after(hour * 360 + 120));
+        assert_eq!(
+            probe.due_at(),
+            Some(after(hour * 360 + 120) + LOST_PROBE_IDLE)
+        );
+        assert!(!probe.eligible(slow, after(hour * 360 + 121)));
+        assert!(probe.eligible(other, after(hour * 360 + 121)));
+    }
+    probe.returned(after(3600));
+    assert_eq!(probe.due_at(), Some(after(3600)));
+    assert!(probe.eligible(slow, after(3600)), "back");
+
+    // The service answers right after each read that ran out of time.
+    let mut at = after(3600);
+    for wait in [4, 8, 16, 30, 30].map(|minutes| Duration::from_secs(minutes * 60)) {
+        probe.reading(slow, at);
+        at += Duration::from_secs(120);
+        probe.timed_out(slow, at);
+        probe.returned(at + Duration::from_secs(1));
+        probe.wake(at + Duration::from_secs(1));
+        assert!(probe.held_back(slow, at + Duration::from_secs(1)));
+        assert_eq!(probe.waits_until(slow), Some(at + wait));
+        assert!(probe.eligible(other, at));
+        at += wait;
+    }
+    // One read in time ends it.
+    probe.recovered(slow, at);
+    assert!(probe.eligible(slow, at));
+}
+
+/// A project held back once the device answers again says why it couldn't be
+/// read, rather than that it loads once the device is back.
+#[test]
+fn a_project_held_back_after_the_device_returns_says_why() {
+    use crate::daemon_health::State;
+    let (mut app, ids) = device_projects(&["huge"]);
+    let huge = ids[0];
+    app.sidebar_model.device = Some("studio".into());
+    app.repository_load.generations.insert(huge, 2);
+    app.device_ui.probe.reading(huge, Instant::now());
+    let awaiting = |app: &Cagents| app.sidebar_model.project(huge).unwrap().awaiting.clone();
+    let silent = || State::Unresponsive {
+        since: std::time::SystemTime::now(),
+        timeout: Duration::from_secs(120),
+        disk: false,
+    };
+
+    drop(app.update(Message::DaemonHealth(silent())));
+    finish(
+        &mut app,
+        huge,
+        Err(unserved("no answer within 120 s", true)),
+    );
+    assert_eq!(awaiting(&app).as_deref(), Some("studio"));
+    drop(app.update(Message::DaemonHealth(State::Responsive)));
+    assert_eq!(awaiting(&app).as_deref(), Some("studio"), "read now");
+    assert_eq!(probed(&mut app, Instant::now()), Some(huge));
+
+    drop(app.update(Message::DaemonHealth(silent())));
+    finish(
+        &mut app,
+        huge,
+        Err(unserved("no answer within 120 s", true)),
+    );
+    assert_eq!(awaiting(&app).as_deref(), Some("studio"));
+    drop(app.update(Message::DaemonHealth(State::Responsive)));
+    assert_eq!(awaiting(&app), None);
+    let project = app.sidebar_model.project(huge).unwrap();
+    assert_eq!(
+        project.unreachable.as_deref(),
+        Some("no answer within 120 s")
+    );
+    assert_eq!(probed(&mut app, Instant::now()), None, "it waits");
+    assert!(app.device_ui.probe.due_at().unwrap() > Instant::now() + LOST_PROBE_IDLE);
+}
+
 /// Another project answering means the device is back, so a lost one is
 /// read then; a project removed or closing while lost is no longer probed.
 #[test]

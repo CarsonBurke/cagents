@@ -196,7 +196,12 @@ impl Cagents {
             release.asked = false;
             return Task::none();
         }
-        if !crate::device::is_remote() || std::mem::replace(&mut release.asked, true) {
+        if std::mem::replace(&mut release.asked, true) {
+            return Task::none();
+        }
+        // It may have been updated while it was away, or from elsewhere.
+        self.device_ui.statuses.answers_anew();
+        if !crate::device::is_remote() {
             return Task::none();
         }
         release.older = None;
@@ -305,7 +310,10 @@ impl Cagents {
                     Ok(Success { unchanged, note }) => {
                         state.release.older = None;
                         // Its new cagents may answer what the old one couldn't.
-                        let reread = self.device_updated_github();
+                        let reread = Task::batch([
+                            self.device_updated_github(),
+                            self.device_updated_statuses(),
+                        ]);
                         let summary = if unchanged {
                             format!(
                                 "{} already had a cagents this computer can use.",

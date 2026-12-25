@@ -473,7 +473,7 @@ fn send(copy: &Path, record: &Record, content: &Content, progress: impl FnMut(u6
             Ok(Reply::Directory { entries, .. }) => {
                 Some(entries.into_iter().map(|entry| entry.name).collect())
             }
-            Ok(_) | Err(ReadFailure::Failed(_)) => None,
+            Ok(_) | Err(ReadFailure::Unserved { .. } | ReadFailure::Failed(_)) => None,
             Err(ReadFailure::Disconnected { .. }) => {
                 connection = Some(None);
                 None
