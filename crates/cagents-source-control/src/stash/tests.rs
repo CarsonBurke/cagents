@@ -333,6 +333,63 @@ fn changes_to_the_same_file_come_first() {
     assert_eq!(fixture.messages(), ["mine"]);
 }
 
+/// A submodule at `sub`, committed at the first of its two commits and checked
+/// out at the second. Answers with both.
+fn submodule(fixture: &Fixture) -> [String; 2] {
+    let sub = fixture.work.join("sub");
+    fs::create_dir(&sub).unwrap();
+    git(&sub, &["init"]);
+    let commit = |message| {
+        git(&sub, &["commit", "--allow-empty", "-m", message]);
+        String::from_utf8(git_output(&sub, &["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let first = commit("first");
+    git(&fixture.work, &["add", "sub"]);
+    git(&fixture.work, &["commit", "-m", "submodule"]);
+    [first, commit("second")]
+}
+
+#[test]
+fn a_staged_submodule_comes_back() {
+    let fixture = Fixture::new();
+    submodule(&fixture);
+    git(&fixture.work, &["add", "sub"]);
+    fixture.write("tracked", "two\n");
+    let before = fixture.status();
+    assert_eq!(before, "M  sub\n M tracked\n");
+    assert!(applied(&fixture.push("submodule")));
+    // Git leaves its folder at the commit it had.
+    assert_eq!(fixture.status(), " M sub\n");
+
+    let stash = fixture.list().remove(0);
+    assert!(applied(&fixture.restore(&stash)));
+    assert_eq!(fixture.status(), before);
+    assert!(fixture.list().is_empty());
+}
+
+#[test]
+fn another_commit_staged_for_a_submodule_comes_first() {
+    let fixture = Fixture::new();
+    submodule(&fixture);
+    git(&fixture.work, &["add", "sub"]);
+    fixture.write("tracked", "two\n");
+    assert!(applied(&fixture.push("submodule")));
+    git(
+        &fixture.work.join("sub"),
+        &["commit", "--allow-empty", "-m", "third"],
+    );
+    git(&fixture.work, &["add", "sub"]);
+
+    let stash = fixture.list().remove(0);
+    let reason = refused(fixture.restore(&stash));
+    assert!(reason.contains("changes to sub"), "{reason}");
+    assert_eq!(fixture.status(), "M  sub\n");
+    assert_eq!(fixture.messages(), ["submodule"]);
+}
+
 #[test]
 fn a_file_that_became_a_folder_comes_back_as_one() {
     let fixture = Fixture::new();

@@ -740,18 +740,23 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
 
         // Whether they clash is for the person to sort out while each is
         // still whole.
-        let here = self.read(
-            &[
+        let differing_here = |only: &[&str]| {
+            let mut arguments = vec![
                 "diff",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-renames",
                 "--name-only",
                 "-z",
-                "HEAD",
-            ],
-            cancellation,
-        )?;
+            ];
+            arguments.extend(only);
+            arguments.push("HEAD");
+            self.read(&arguments, cancellation)
+        };
+        // Git leaves a submodule's folder at the commit it has, both when it
+        // stashes and when it restores. Only a staged one can clash.
+        let mut here = differing_here(&["--ignore-submodules=all"])?;
+        here.extend(differing_here(&["--cached", "--ignore-submodules=none"])?);
         let above = changes
             .iter()
             .flat_map(|change| change.as_path().ancestors())
