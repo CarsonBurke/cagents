@@ -1506,6 +1506,30 @@ pub fn opens_as_frame(text: &str) -> bool {
     text.starts_with(OPENING)
 }
 
+/// Whether `text` opens with the last line of a message cagents itself sent,
+/// which begins as a frame does.
+pub fn opens_as_footer(text: &str) -> bool {
+    text.starts_with(CAGENTS_FOOTER)
+}
+
+/// Whether `text` is frames and nothing else, as far as their last lines tell.
+/// Otherwise words that are nobody's in them may stand after one. A frame that
+/// quotes another at the start of a line isn't known to be alone either.
+pub fn is_only_frames(text: &str) -> bool {
+    let text = text.trim();
+    let opened = text
+        .match_indices(OPENING)
+        .filter(|(at, _)| {
+            (*at == 0 || text[..*at].ends_with('\n')) && !opens_as_footer(&text[*at..])
+        })
+        .count();
+    let ended = open_all(text, &SealShaped).map_or_else(
+        || usize::from(looks_like_recorded(text)),
+        |frames| frames.len(),
+    );
+    ended > 0 && ended == opened
+}
+
 #[cfg(feature = "host")]
 fn frame_text(item: &crate::chat::Item) -> Option<&str> {
     match &item.content {

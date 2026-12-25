@@ -1211,7 +1211,8 @@ impl<'a> PreparedMessage<'a> {
                     "isVisibleInTranscriptOnly",
                 ]
                 .iter()
-                .any(|key| frame[*key].as_bool() == Some(true)));
+                .any(|key| frame[*key].as_bool() == Some(true))
+                || from_another(frame));
         let value = &frame["message"]["content"];
         if context && frame["isCompactSummary"].as_bool() != Some(true) {
             match injected(value) {
@@ -2615,6 +2616,22 @@ fn route_subagent_events(events: &mut Vec<Event>, start: usize, parent: &str) {
         .collect();
     events.extend(child);
 }
+
+/// How `prompt` reads in the conversation it was sent to, where that isn't as
+/// it was sent: a record of a command is shown as what one types to run it, and
+/// Claude Code's own record of one has a single space after its name.
+pub fn shown_prompt(prompt: &str) -> Option<String> {
+    if let Some((command, ..)) = terminal_record(prompt) {
+        return command;
+    }
+    slash_command_prompt(prompt).or_else(|| {
+        let prompt = prompt.trim();
+        let (name, arguments) = prompt.split_once(char::is_whitespace)?;
+        name.starts_with('/')
+            .then(|| format!("{name} {}", arguments.trim_start()))
+    })
+}
+
 fn slash_command_prompt(content: &str) -> Option<String> {
     let (name, args, trailing) = crate::chat::claude_command_parts(content)?;
     if !trailing.trim().is_empty() {
@@ -2627,14 +2644,16 @@ fn slash_command_prompt(content: &str) -> Option<String> {
     })
 }
 
+/// Whether a user record says that someone other than the reader wrote it.
+/// Where that is one [`delivery`] can't read, the record is still not theirs.
+fn from_another(frame: &Value) -> bool {
+    let origin = &frame["origin"];
+    !origin.is_null() && origin["kind"] != "human"
+}
+
 /// Only a person's new prompt advances the scope of recent failures.
 fn actual_user_prompt(frame: &Value) -> bool {
-    if string(frame, "type") != "user"
-        || model_only(frame)
-        || frame["origin"]["kind"]
-            .as_str()
-            .is_some_and(|kind| kind != "human")
-    {
+    if string(frame, "type") != "user" || model_only(frame) || from_another(frame) {
         return false;
     }
     let content = &frame["message"]["content"];
@@ -2709,6 +2728,7 @@ fn opening_title(frame: &Value) -> Option<crate::chat::OpeningTitle> {
         if model_only_note(text)
             || text.starts_with(SKILL_DIRECTORY)
             || text.starts_with("<local-command-")
+            || text.starts_with("<bash-")
             || hook_feedback(text)
         {
             return None;
@@ -2907,6 +2927,55 @@ fn local_command_output(text: &str) -> Option<String> {
                 .strip_suffix(&format!("</{tag}>"))
         })?;
     Some(clean_permission_text(inner).trim().to_owned())
+}
+
+/// What the reader ran with `!` in Claude Code's own terminal, when `text`,
+/// whose sender `origin` names, is wholly a record of it: the command as their
+/// message, and what it printed as a note. Whatever else opens so stays as it
+/// was sent, since words of the reader's may stand in it.
+fn terminal_command(id: String, origin: &Value, text: &str) -> Option<Vec<Item>> {
+    if string(origin, "kind") == "human" {
+        return None;
+    }
+    let (command, output, errors) = terminal_record(text)?;
+    let printed = format!("{output}\n{errors}");
+    let printed = clean_permission_text(&printed).trim().to_owned();
+    let mut items = Vec::new();
+    if !printed.is_empty() {
+        let id = if command.is_none() {
+            id.clone()
+        } else {
+            format!("{id}:output")
+        };
+        items.push(text_item(id, Role::System, printed, false));
+    }
+    if let Some(command) = command {
+        items.insert(0, text_item(id, Role::User, command, false));
+    }
+    Some(items)
+}
+
+/// The command, as one types it, and what it printed and reported as errors,
+/// when `text` is wholly a record of one run with `!`.
+fn terminal_record(text: &str) -> Option<(Option<String>, &str, &str)> {
+    let mut rest = text.trim();
+    let mut taken = false;
+    let mut element = |tag: &str| {
+        let (held, after) = rest
+            .strip_prefix(&format!("<bash-{tag}>"))?
+            .split_once(&format!("</bash-{tag}>"))?;
+        rest = after.trim_start();
+        taken = true;
+        Some(held)
+    };
+    let command = element("input").unwrap_or_default().trim();
+    let output = element("stdout").unwrap_or_default().trim_end();
+    let errors = element("stderr").unwrap_or_default().trim_end();
+    if !taken || !rest.is_empty() {
+        return None;
+    }
+    let command = (!command.is_empty()).then(|| format!("! {command}"));
+    Some((command, output, errors))
 }
 
 /// The name Claude Code's context steps carry, as a call to no tool of the

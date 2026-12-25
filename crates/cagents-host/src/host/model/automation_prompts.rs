@@ -635,11 +635,20 @@ impl Registry {
         } else {
             Whose::Agents
         };
-        let start = message.sent.as_deref().unwrap_or(&message.start).trim();
+        // As it was sent, and what is left of it: an agent may have been sent
+        // either.
+        let mut starts = Vec::new();
+        for start in [&message.sent, &message.remains] {
+            let start = start.as_ref().unwrap_or(&message.start);
+            let start = start.replace("\r\n", "\n").trim().to_owned();
+            if !start.is_empty() && !starts.contains(&start) {
+                starts.push(start);
+            }
+        }
         // One with nothing before what others wrote can't be told from theirs.
-        let Some(line) = start.lines().next() else {
+        if starts.is_empty() {
             return Ok(passed_over);
-        };
+        }
         let mut statement = self
             .db
             .prepare_cached(
@@ -649,28 +658,47 @@ impl Registry {
                      AND instr(json_extract(r.request,'$.prompt'), ?1) > 0",
             )
             .map_err(|error| error.to_string())?;
-        // Pictures sent with it are named after its words.
-        let line = chat::captions::without_labels(line);
-        let mut prompts = statement.query([line]).map_err(|error| error.to_string())?;
+        // Of a message that isn't given as it was sent, only the opening is
+        // known, which the prompt may go on from.
+        let only_opens = message.left_out > 0 || message.without_context || message.sent.is_some();
         let mut whose = Whose::Persons;
-        while let Some(row) = prompts.next().map_err(|error| error.to_string())? {
-            let prompt: String = row.get(0).map_err(|error| error.to_string())?;
-            let prompt = prompt.trim();
-            // Of a message that isn't given as it was sent, only the opening is
-            // known, which the prompt may go on from.
-            let only_opens =
-                message.left_out > 0 || message.without_context || message.sent.is_some();
-            let holds = || {
-                start
-                    .strip_prefix(prompt)
-                    .is_some_and(chat::captions::names_files)
+        for start in &starts {
+            // Pictures sent with it are named after its words.
+            let line = chat::captions::without_labels(start.lines().next().unwrap_or_default());
+            // Claude shows the record of a command as what one types to run it,
+            // so only this much of the line is sure to stand in the prompt.
+            let (sought, rewritten) = match line.as_bytes().first() {
+                Some(b'!') => (line[1..].trim_start(), true),
+                Some(b'/') => (line.split_whitespace().next().unwrap_or(line), true),
+                _ => (line, false),
             };
-            if (only_opens && prompt.starts_with(start)) || holds() {
-                if ends_alike(message, prompt) {
-                    return Ok(passed_over);
+            let mut prompts = statement
+                .query([sought])
+                .map_err(|error| error.to_string())?;
+            while let Some(row) = prompts.next().map_err(|error| error.to_string())? {
+                let prompt: String = row.get(0).map_err(|error| error.to_string())?;
+                let prompt = prompt.replace("\r\n", "\n");
+                let shown = rewritten
+                    .then(|| chat::protocol::claude::shown_prompt(&prompt))
+                    .flatten();
+                for prompt in [Some(prompt), shown].into_iter().flatten() {
+                    let prompt = prompt.trim();
+                    let holds = || {
+                        start
+                            .strip_prefix(prompt)
+                            .is_some_and(chat::captions::names_files)
+                    };
+                    if prompt.contains(line)
+                        && ((only_opens && prompt.starts_with(start.as_str())) || holds())
+                    {
+                        if ends_alike(message, prompt) {
+                            return Ok(passed_over);
+                        }
+                        // The person may have added to it, or its provider
+                        // changed it.
+                        whose = Whose::Unclear;
+                    }
                 }
-                // The person may have added to it, or its provider changed it.
-                whose = Whose::Unclear;
             }
         }
         Ok(whose)

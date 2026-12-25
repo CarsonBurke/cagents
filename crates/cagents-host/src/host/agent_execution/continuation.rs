@@ -3673,16 +3673,16 @@ fn notice(
     back: Option<i64>,
     calendar: &Calendar,
 ) -> String {
-    let to = to.unwrap_or("another account");
+    let on = format!("{}{}.", chat::CONTINUED_ON, to.unwrap_or("another account"));
     let from = from.unwrap_or("The last one");
     match cause {
         Cause::Usage => {}
-        Cause::SignIn => return format!("Continued on {to}. {from} is signed out."),
+        Cause::SignIn => return format!("{on} {from} is signed out."),
         Cause::Capacity => {
-            return format!("Continued on {to}. {from} had no capacity for the model.");
+            return format!("{on} {from} had no capacity for the model.");
         }
         Cause::Connection => {
-            return format!("Continued on {to}. {from} lost its connection.");
+            return format!("{on} {from} lost its connection.");
         }
     }
     let until = back
@@ -3690,8 +3690,8 @@ fn notice(
         .and_then(|at| timestamp_ms(at.saturating_mul(1000)))
         .and_then(|at| calendar.until(at));
     match until {
-        Some(until) => format!("Continued on {to}. {from} is out until {until}."),
-        None => format!("Continued on {to}. {from} is out."),
+        Some(until) => format!("{on} {from} is out until {until}."),
+        None => format!("{on} {from} is out."),
     }
 }
 

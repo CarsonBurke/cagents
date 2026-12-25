@@ -626,7 +626,7 @@ fn said(items: &[Arc<Item>]) -> Vec<Said> {
                     }
                     continue;
                 }
-                if !asked::typed(item, text, 0) {
+                if !asked::in_their_place(item, text, 0) {
                     continue;
                 }
                 said.push(Said {
@@ -647,6 +647,7 @@ fn said(items: &[Arc<Item>]) -> Vec<Said> {
             _ => {}
         }
     }
+    said.retain(|said| !asked::sent_by_others(&said.text));
     said
 }
 
@@ -680,12 +681,10 @@ fn still(now: &QueuedMessage, before: &QueuedMessage) -> bool {
     now.attachments.len() == before.attachments.len() && same(now, before)
 }
 
-/// Whether all that was written shows in `message`.
+/// Whether all that the person wrote shows in `message`. Of what it quotes,
+/// which isn't theirs, the automation is told how much is left out.
 fn is_whole(message: &Message) -> bool {
-    message.left_out == 0
-        && message.quoted_left_out == 0
-        && !message.unread_feedback
-        && !message.without_words
+    message.left_out == 0 && !message.unread_feedback && !message.without_words
 }
 
 /// Takes `message` out of what was `fresh`ly said, with the pictures that
@@ -710,9 +709,13 @@ fn take_delivered(message: &QueuedMessage, fresh: &mut Vec<&Said>) -> bool {
 /// Whether `message` is what is kept of `text`, as the first of a
 /// conversation or a later one.
 fn shortens(message: &Message, text: &str) -> bool {
-    [FIRST_BYTES, LATER_BYTES]
-        .into_iter()
-        .any(|limit| Message::within(limit, text) == *message)
+    [FIRST_BYTES, LATER_BYTES].into_iter().any(|limit| {
+        let mut kept = Message::within(limit, text);
+        // It may say that something beside it was left out.
+        kept.without_context |= message.without_context;
+        kept.without_words |= message.without_words;
+        kept == *message
+    })
 }
 
 /// A message that stands where the person's do, of an agent's session.
@@ -727,6 +730,15 @@ fn unknown(text: &str, unread: bool) -> Mail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What an editor showed beside it isn't in its own text.
+    #[test]
+    fn a_message_that_says_more_was_left_out_is_still_known_by_its_text() {
+        let mut message = Message::new(0, "Fix it.");
+        message.mark_left_out(true);
+        assert!(shortens(&message, "Fix it."));
+        assert!(!shortens(&message, "Fix this."));
+    }
 
     fn item(id: &str, text: &str) -> Arc<Item> {
         Arc::new(Item {
@@ -820,7 +832,7 @@ mod tests {
         let now = holds(
             &[
                 chat::CONTINUE_AFTER_UPDATE,
-                "[cagents message from Lead, session 1a2b3c4d]\nPush it.",
+                "[cagents message from Lead, session 1a2b3c4d]\nPush it.\n[Reply in a shell: cagents reply 5e6f7a8b \"…\"]",
             ],
             &["first", "second"],
         );
@@ -941,7 +953,21 @@ mod tests {
         let notice = crate::prompt_data::NOTICE;
         for (text, hold) in [
             ("Don't push.".to_owned(), None),
-            (format!("{quote}\n\nDon't push."), Some(SHORTENED)),
+            // Of what is quoted, only the length is told.
+            (format!("{quote}\n\nDon't push."), None),
+            (
+                format!("{quote}\n\n{}", "Don't push. ".repeat(NEW_BYTES / 8)),
+                Some(SHORTENED),
+            ),
+            // What the editor showed has a plain end.
+            (
+                "<ide_opened_file>a.rs</ide_opened_file>Don't push.".to_owned(),
+                None,
+            ),
+            (
+                "<ide_opened_file>a.rs</ide_opened_file></ide_opened_file>Don't push.".to_owned(),
+                Some(SHORTENED),
+            ),
             (
                 "Feedback on candidate \"Parser\" (c)\n\nDon't push.".to_owned(),
                 Some(SHORTENED),

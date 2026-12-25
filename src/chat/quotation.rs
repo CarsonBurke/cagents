@@ -247,6 +247,187 @@ pub fn parts(text: &str) -> Vec<Part<'_>> {
     parts
 }
 
+/// As [`parts`], of `piece`, a slice of the message `whole`, of which `unquoted`
+/// is what [`own`] says, and whether that quoted more.
+///
+/// A piece may end inside a quotation, which nothing in it tells then. So only
+/// what isn't quoted in the piece and in the message stands as the person's.
+pub(super) fn parts_of_piece<'a>(
+    whole: &'a str,
+    unquoted: &[Range<usize>],
+    piece: &str,
+) -> (Vec<Part<'a>>, bool) {
+    let mut found: Vec<(Range<usize>, bool)> = Vec::new();
+    let mut add = |range: Range<usize>, quoted: bool| match found.last_mut() {
+        _ if range.is_empty() => {}
+        Some((last, was)) if *was == quoted && last.end == range.start => last.end = range.end,
+        _ => found.push((range, quoted)),
+    };
+    let mut cut = false;
+    let mut at = piece.as_ptr() as usize - whole.as_ptr() as usize;
+    for part in parts(piece) {
+        let end = at + part.text.len();
+        if part.quoted {
+            add(at..end, true);
+            at = end;
+            continue;
+        }
+        let first = unquoted.partition_point(|own| own.end <= at);
+        for own in unquoted[first..].iter().take_while(|own| own.start < end) {
+            let start = own.start.max(at);
+            let hidden = !whole[at..start].trim().is_empty();
+            cut |= hidden;
+            add(at..start, hidden);
+            at = own.end.min(end);
+            add(start..at, false);
+        }
+        let hidden = !whole[at..end].trim().is_empty();
+        cut |= hidden;
+        add(at..end, hidden);
+        at = end;
+    }
+    let parts = found
+        .into_iter()
+        .map(|(range, quoted)| Part {
+            text: &whole[range],
+            quoted,
+        })
+        .collect();
+    (parts, cut)
+}
+
+/// How two pieces of text go together that may be one message or two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Join {
+    /// As one text, word for word.
+    AsIs,
+    /// With a blank line between them.
+    Apart,
+    /// Nothing tells whose words come next, so all of them are to be quoted.
+    Quoted,
+}
+
+/// How `rest` goes after `before` for [`parts`] to find a quotation that `rest`
+/// opens with, or that `before` ends with. `budget` is how much text may still
+/// be read to tell.
+///
+/// No more counts as the person's than does both when the two are one message
+/// and when they are two.
+pub fn join(before: &str, rest: &str, budget: &mut usize) -> Join {
+    let unfenced = before.trim_end_matches('`');
+    let fenced = before.len() - unfenced.len() >= 3
+        && unfenced.ends_with('\n')
+        && !rest.starts_with(['\n', '\r']);
+    let opens = opens(rest);
+    if !fenced && !opens {
+        return Join::AsIs;
+    }
+    let Some(left) = budget.checked_sub(before.len() + rest.len()) else {
+        return Join::Quoted;
+    };
+    *budget = left;
+    let ends_quoted = |text: &str| parts(text).last().is_some_and(|part| part.quoted);
+    // Whether what comes on lines of its own would still be quoted.
+    let open = ends_quoted(&format!("{before}\n\n."));
+    let closed = fenced && !open && ends_quoted(before);
+    if closed && !rest.starts_with('`') {
+        // Nothing follows a closing fence on its line.
+        return Join::Apart;
+    }
+    if !closed && !opens {
+        return Join::AsIs;
+    }
+    let text = format!("{before}{rest}");
+    let at = before.len();
+    let one = own(&text, 0..0);
+    let apart = own(&format!("{before}\n\n{rest}"), at..at + 2);
+    let mut two = own(before, 0..0);
+    two.extend(
+        own(rest, 0..0)
+            .into_iter()
+            .map(|own| at + own.start..at + own.end),
+    );
+    let as_is = within(&text, &one, &two);
+    let on_a_new_line = before.ends_with('\n') || rest.starts_with(['\n', '\r']);
+    if as_is && (open || on_a_new_line) {
+        Join::AsIs
+    } else if within(&text, &apart, &one) && within(&text, &apart, &two) {
+        Join::Apart
+    } else if as_is {
+        Join::AsIs
+    } else {
+        Join::Quoted
+    }
+}
+
+/// Where `text` isn't quoted, counted as though `added` weren't in it.
+pub(super) fn own(text: &str, added: Range<usize>) -> Vec<Range<usize>> {
+    let place = |at: usize| {
+        if at <= added.start {
+            at
+        } else {
+            at.saturating_sub(added.len()).max(added.start)
+        }
+    };
+    let mut end = 0;
+    let mut own = Vec::new();
+    for part in parts(text) {
+        let start = end;
+        end += part.text.len();
+        if !part.quoted {
+            own.push(place(start)..place(end));
+        }
+    }
+    own
+}
+
+/// Whether `inner` covers nothing of `text` but blanks that `outer` doesn't.
+/// Both are in order.
+fn within(text: &str, inner: &[Range<usize>], outer: &[Range<usize>]) -> bool {
+    inner.iter().all(|range| {
+        let first = outer.partition_point(|other| other.end <= range.start);
+        let mut at = range.start;
+        for other in outer[first..]
+            .iter()
+            .take_while(|other| other.start < range.end)
+        {
+            if at < other.start && !text[at..other.start].trim().is_empty() {
+                return false;
+            }
+            at = other.end;
+        }
+        at >= range.end || text[at..range.end].trim().is_empty()
+    })
+}
+
+/// Whether [`join`] has to look at what `rest` opens with, below any blank
+/// lines. A long line may come in many pieces, so none of it is read before its
+/// first characters tell.
+fn opens(rest: &str) -> bool {
+    let rest = rest.trim_start_matches(['\n', '\r']);
+    if rest.starts_with('/') {
+        return rest
+            .find([' ', '\n'])
+            .is_some_and(|at| opening(after_blanks(&rest[at..])).is_some());
+    }
+    opening(rest).is_some()
+        || rest.trim_start().starts_with("<command-") && quotation(rest).is_some()
+}
+
+/// Whether what follows `text` may still belong to a quotation in it.
+/// `budget` is as [`join`]'s.
+pub fn goes_on(text: &str, budget: &mut usize) -> bool {
+    let Some(left) = budget.checked_sub(text.len()) else {
+        return true;
+    };
+    *budget = left;
+    let ends_quoted = |text: &str| parts(text).last().is_some_and(|part| part.quoted);
+    let line = text.rsplit('\n').next().unwrap_or_default();
+    // Nothing follows a closing fence on its line.
+    let ended = line.is_empty() || line.len() >= 3 && line.trim_matches('`').is_empty();
+    ends_quoted(&format!("{text}\n\n.")) || !ended && ends_quoted(text)
+}
+
 /// Where the quotation is that the line `rest` opens with begins, or that
 /// this line announces.
 fn quotation(rest: &str) -> Option<Range<usize>> {
@@ -266,11 +447,28 @@ fn quotation(rest: &str) -> Option<Range<usize>> {
     Some(given + found.start..given + found.end)
 }
 
-/// The same, of a line that has nothing before it.
+/// `text` from the first character of its first line that shows.
+fn after_blanks(text: &str) -> &str {
+    text.trim_start_matches(|blank: char| blank.is_whitespace() && blank != '\n')
+}
+
+/// As [`quotation`], of a line that has nothing before it.
 fn opening(rest: &str) -> Option<Range<usize>> {
+    let marked = after_blanks(rest).starts_with('>');
+    let worded = [
+        ATTACHED_FILE,
+        IMAGE_LIST.trim_start(),
+        RETRY[0],
+        CUT_OFF,
+        CRASHED,
+        ABOUT,
+    ];
+    if !marked && !worded.iter().any(|words| rest.starts_with(words)) {
+        return None;
+    }
     let line = rest.split('\n').next().unwrap_or_default();
     let next = (line.len() + 1).min(rest.len());
-    if line.trim_start().starts_with('>') || line.starts_with(ATTACHED_FILE) {
+    if marked || line.starts_with(ATTACHED_FILE) {
         return Some(0..next);
     }
     if rest.starts_with(IMAGE_LIST.trim_start()) {

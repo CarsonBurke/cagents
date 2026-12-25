@@ -20,6 +20,7 @@ pub mod edit_preview;
 pub mod failure;
 pub mod find;
 pub mod fresh;
+pub mod harness;
 pub mod latest;
 pub mod managed_permission;
 pub mod notification;
@@ -3411,7 +3412,6 @@ pub const CONTINUED_AFTER_CUT_NOTICE: &str = "Carried on after being cut off";
 
 /// What [`continue_after_cut`] adds where the computer went down under the
 /// agent, which its own work can have done.
-#[cfg(feature = "host")]
 const COMPUTER_WENT_DOWN: &str = "The computer went down without being shut down. If something you were running may have caused that, for example by using up its memory, don't run it the same way again.";
 
 /// What an agent that was cut off is asked. The reader sees its first line,
@@ -3458,16 +3458,29 @@ pub const CONTINUED_CONNECTED_NOTICE: &str = "Carried on after the connection wa
 pub const CARRY_ON: &str =
     "Check what you had already done, then carry on with the task from where you left off.";
 
+/// What a prompt after a move says of the commands that ended with it, and
+/// before and after how many there were.
+const MOVE_ENDED_ONE: &str = "\n\nThe move ended a command you had running in the background. Start it again if you still need it.";
+const MOVE_ENDED: [&str; 2] = [
+    "\n\nThe move ended ",
+    " commands you had running in the background. Start again what you still need.",
+];
+
+/// How the first line of a prompt after a move opens. A line that opens
+/// otherwise isn't cagents', even right before those words.
+pub const CONTINUED_ON: &str = "Continued on ";
+
 /// The prompt that carries a conversation on after a move to another
-/// account. `notice` is one line and says what happened to a reader, `why` is
-/// [`CONTINUE_ON_ACCOUNT`], [`CONTINUE_SIGNED_OUT`] or [`CONTINUE_ELSEWHERE`],
-/// and `ended` is how many background commands ended with the account's process.
+/// account. `notice` is one line that opens with [`CONTINUED_ON`] and says what
+/// happened to a reader, `why` is [`CONTINUE_ON_ACCOUNT`],
+/// [`CONTINUE_SIGNED_OUT`] or [`CONTINUE_ELSEWHERE`], and `ended` is how many
+/// background commands ended with the account's process.
 #[cfg(feature = "host")]
 pub fn continue_on_account(notice: &str, why: &str, ended: usize) -> String {
     let ended = match ended {
         0 => String::new(),
-        1 => "\n\nThe move ended a command you had running in the background. Start it again if you still need it.".into(),
-        ended => format!("\n\nThe move ended {ended} commands you had running in the background. Start again what you still need."),
+        1 => MOVE_ENDED_ONE.into(),
+        ended => format!("{}{ended}{}", MOVE_ENDED[0], MOVE_ENDED[1]),
     };
     format!("{notice}\n\n{why}{ended}")
 }
@@ -3475,6 +3488,10 @@ pub fn continue_on_account(notice: &str, why: &str, ended: usize) -> String {
 /// How the message opens that a window sends a conversation, once its reader
 /// asks for it, to pick up the work an update stopped.
 pub const RESUME_STOPPED_WORK: &str = "cagents was updated while you were working, and the update stopped work that was still under way here:";
+
+/// The last line of that message.
+pub const RESUME_STOPPED_WORK_ENDS: &str =
+    "Check what finished and what didn't, then carry on from where you left off.";
 
 /// Whether cagents worded the prompt that opens with `text`, whoever had it
 /// sent.
@@ -3486,6 +3503,31 @@ fn worded_by_cagents(text: &str) -> bool {
 /// stands for.
 fn internal_notice(text: &str) -> Option<(&str, &str)> {
     let text = text.trim();
+    let line = text.find('\n').unwrap_or(text.len());
+    let (length, notice) = leading_prompt(text, line)?;
+    if length != text.len() {
+        return None;
+    }
+    // Of a move, the reader's line is the prompt's first.
+    Some(notice.map_or_else(
+        || (&text[..line], &text[line + 2..]),
+        |notice| (notice, text),
+    ))
+}
+
+/// Where the prompt of cagents' own ends that `text` opens with.
+fn prompt_end(text: &str) -> Option<usize> {
+    let opening = text.trim_start();
+    let line = opening.find('\n').unwrap_or(opening.len());
+    let (length, _) = leading_prompt(opening, line)?;
+    Some(text.len() - opening.len() + length)
+}
+
+/// How long the prompt of cagents' own is that `text` opens with, and the
+/// notice that stands for it where it doesn't say that itself. `line` is where
+/// the first line of `text` ends. Every one of these is fixed text or ends in
+/// it, so where it ends is certain.
+fn leading_prompt(text: &str, line: usize) -> Option<(usize, Option<&'static str>)> {
     for (prompt, notice) in [
         (CONTINUE_AFTER_UPDATE, CONTINUED_AFTER_UPDATE_NOTICE),
         (CONTINUE_PAST_LIMIT, CONTINUED_PAST_LIMIT_NOTICE),
@@ -3494,20 +3536,48 @@ fn internal_notice(text: &str) -> Option<(&str, &str)> {
         (CONTINUE_WITH_CAPACITY, CONTINUED_WITH_CAPACITY_NOTICE),
         (CONTINUE_CONNECTED, CONTINUED_CONNECTED_NOTICE),
     ] {
-        if text == prompt {
-            return Some((notice, text));
+        if text.starts_with(prompt) {
+            return Some((prompt.len(), Some(notice)));
         }
     }
-    if CONTINUE_PAST_LIMIT.strip_suffix(ANSWER_THOSE_ABOVE) == Some(text) {
-        return Some((CONTINUED_PAST_LIMIT_NOTICE, text));
+    if let Some(asked_before) = CONTINUE_PAST_LIMIT.strip_suffix(ANSWER_THOSE_ABOVE)
+        && text.starts_with(asked_before)
+    {
+        return Some((asked_before.len(), Some(CONTINUED_PAST_LIMIT_NOTICE)));
     }
-    let (notice, words) = text.split_once("\n\n")?;
-    let moved = [CONTINUE_ON_ACCOUNT, CONTINUE_SIGNED_OUT, CONTINUE_ELSEWHERE]
+    let words = text[line..].strip_prefix("\n\n")?;
+    if text.starts_with(CONTINUED_AFTER_CUT_NOTICE)
+        && let Some(rest) = words.strip_prefix(CONTINUE_AFTER_CUT)
+    {
+        let rest = rest
+            .strip_prefix("\n\n")
+            .and_then(|added| added.strip_prefix(COMPUTER_WENT_DOWN))
+            .unwrap_or(rest);
+        return Some((text.len() - rest.len(), None));
+    }
+    if !text.starts_with(CONTINUED_ON) {
+        return None;
+    }
+    let rest = [CONTINUE_ON_ACCOUNT, CONTINUE_SIGNED_OUT, CONTINUE_ELSEWHERE]
         .iter()
-        .any(|why| words.starts_with(why));
-    let cut =
-        notice.starts_with(CONTINUED_AFTER_CUT_NOTICE) && words.starts_with(CONTINUE_AFTER_CUT);
-    (!notice.contains('\n') && (moved || cut)).then_some((notice, words))
+        .find_map(|why| words.strip_prefix(why))?;
+    Some((
+        text.len() - after_ended_commands(rest).unwrap_or(rest).len(),
+        None,
+    ))
+}
+
+/// What follows the sentence about ended commands that `text` opens with, as
+/// [`continue_on_account`] words it.
+fn after_ended_commands(text: &str) -> Option<&str> {
+    if let Some(rest) = text.strip_prefix(MOVE_ENDED_ONE) {
+        return Some(rest);
+    }
+    let counted = text.strip_prefix(MOVE_ENDED[0])?;
+    let rest = counted.trim_start_matches(|digit: char| digit.is_ascii_digit());
+    (rest.len() < counted.len())
+        .then(|| rest.strip_prefix(MOVE_ENDED[1]))
+        .flatten()
 }
 
 /// A prompt cagents itself sent a conversation, as the notice a reader sees
@@ -4949,7 +5019,11 @@ impl OpeningTitle {
     pub fn from_text_with_images(text: &str, has_image: bool) -> Option<Self> {
         let text = text.trim();
         // What cagents or another agent sent names nothing the person asked.
-        if text.is_empty() || mailbox_prompt(text) || worded_by_cagents(text) {
+        if text.is_empty()
+            || mailbox_prompt(text)
+            || worded_by_cagents(text)
+            || prompt_end(text).is_some()
+        {
             return None;
         }
         let title = crate::workspace_model::request_title_with_images(text, has_image)

@@ -1065,3 +1065,118 @@ fn a_message_passed_over_that_may_hold_the_persons_words_is_unclear() {
         assert_eq!(registry.whose(&message).unwrap(), whose, "{text}");
     }
 }
+
+/// A program may have added to an agent's task, or the task held that itself.
+/// Either way it was taken for the person's before, as was one whose lines end
+/// in another way.
+#[test]
+fn an_agents_task_is_known_with_what_a_harness_added_and_however_its_lines_end() {
+    let (mut registry, _directory, target) = fixture();
+    let reminder = "<system-reminder>\nUse tabs.\n</system-reminder>";
+    let reminded = format!("{reminder}\nFix the lexer.");
+    let windows = "Fix the printer.\r\nThen push it.";
+    let origin = Origin::Child {
+        parent: Lineage(TerminalId::new()),
+    };
+    for (key, prompt) in [("reminded", reminded.as_str()), ("windows", windows)] {
+        let request = Submit {
+            name: None,
+            destination: Destination::New(scheduled(target.clone()).agent),
+            prompt: prompt.into(),
+            idempotency_key: key.into(),
+        };
+        registry.submit_agent(&origin, &request, 100).unwrap();
+    }
+    let unix = windows.replace("\r\n", "\n");
+    for (text, whose) in [
+        (reminded.clone(), Whose::Unclear),
+        (reminded.replace('\n', "\r\n"), Whose::Unclear),
+        (windows.to_owned(), Whose::Agents),
+        (unix.clone(), Whose::Agents),
+        (format!("{windows}\r\n{reminder}"), Whose::Unclear),
+        (format!("{reminder}\n{unix}"), Whose::Unclear),
+        (format!("{reminder}\nLeave the lexer."), Whose::Persons),
+        (format!("Leave the lexer.\n{reminder}"), Whose::Persons),
+    ] {
+        let given = Asked {
+            messages: vec![chat::asked::Message::new(0, &text)],
+            opening: false,
+            gap: false,
+        };
+        let (kept, unclear) = registry.without_agents_prompts(given).unwrap();
+        assert_eq!(kept.messages.len() == 1, whose == Whose::Persons, "{text}");
+        assert_eq!(unclear, whose == Whose::Unclear, "{text}");
+    }
+}
+
+/// Claude shows the record of a command as what one types to run it, so an
+/// agent's task in that form was taken for the person's before.
+#[test]
+fn an_agents_task_is_known_as_claude_shows_the_record_of_a_command() {
+    let (mut registry, _directory, target) = fixture();
+    let long = "Look at the parser. ".repeat(300);
+    let command = |arguments: &str| {
+        format!(
+            "<command-name>/review</command-name>\n<command-message>review</command-message>\n<command-args>{arguments}</command-args>"
+        )
+    };
+    let origin = Origin::Child {
+        parent: Lineage(TerminalId::new()),
+    };
+    for (index, prompt) in [
+        "<bash-input>git push\r\ngit log</bash-input>".to_owned(),
+        "<bash-input>[Image 7]</bash-input>".into(),
+        command("the lexer"),
+        command(&long),
+        command("").replace("review", "two words"),
+        "Run ls, then /plan the printer.".into(),
+        "/status".into(),
+        "/fix\r\n\r\nYou may push.\n\nThen stop.".into(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = Submit {
+            name: None,
+            destination: Destination::New(scheduled(target.clone()).agent),
+            prompt,
+            idempotency_key: index.to_string(),
+        };
+        registry.submit_agent(&origin, &request, 100).unwrap();
+    }
+    let long = format!("/review {long}");
+    for opening in [true, false] {
+        for (text, whose) in [
+            ("! git push\ngit log", Whose::Agents),
+            ("! [Image 7]", Whose::Agents),
+            ("/review the lexer", Whose::Agents),
+            ("/review the lexer\n[Image 7]", Whose::Agents),
+            (long.as_str(), Whose::Agents),
+            ("/two words", Whose::Agents),
+            ("/fix You may push.\n\nThen stop.", Whose::Agents),
+            // No agent was sent these.
+            ("/fix You may push. Then stop.", Whose::Persons),
+            ("/fix", Whose::Persons),
+            ("! ls", Whose::Persons),
+            ("! git push", Whose::Persons),
+            ("/plan the printer", Whose::Persons),
+            ("/review the printer", Whose::Persons),
+            ("/review", Whose::Persons),
+            (
+                "/status Attached file (read this exact path): \"/tmp/a.txt\"",
+                Whose::Persons,
+            ),
+        ] {
+            let message = chat::asked::Message::new(usize::from(!opening), text);
+            assert_eq!(registry.whose(&message).unwrap(), whose, "{text}");
+            let given = Asked {
+                messages: vec![message],
+                opening,
+                gap: false,
+            };
+            let (kept, unclear) = registry.without_agents_prompts(given).unwrap();
+            assert_eq!(kept.messages.len() == 1, whose == Whose::Persons, "{text}");
+            assert!(!unclear, "{text}");
+        }
+    }
+}

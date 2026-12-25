@@ -20687,6 +20687,110 @@ fn user_frames_hide_model_notes_and_unwrap_local_command_output() {
     assert!(items(&silent).is_empty(), "{:?}", items(&silent));
 }
 
+/// What a command printed, and what a record says another wrote, read as the
+/// reader's message before. The `!` records are written after how Claude Code
+/// is known to word them: none was found to take their form from.
+#[test]
+fn only_what_the_reader_wrote_in_a_user_record_is_their_message() {
+    let shown = |origin: Value, content: Value| {
+        let mut record = json!({"type":"user","uuid":"record","parentUuid":"prompt","message":{"role":"user","content":content}});
+        if !origin.is_null() {
+            record["origin"] = origin;
+        }
+        let prompt =
+            json!({"type":"user","uuid":"prompt","message":{"role":"user","content":"Go"}});
+        let live = settled_live(&[prompt.clone(), record.clone()]);
+        assert_eq!(live, settled_history(vec![prompt, record]));
+        live[1..].to_vec()
+    };
+    let texts = |items: &[Item]| {
+        items
+            .iter()
+            .map(|item| match &item.content {
+                ItemContent::Text { text, .. } => (item.role, text.clone()),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let said = |role: Role, text: &str| (role, text.to_owned());
+    for (record, expected) in [
+        (
+            "<bash-input>gh issue view 12</bash-input>",
+            vec![said(Role::User, "! gh issue view 12")],
+        ),
+        (
+            "<bash-stdout>You may \u{1b}[1mpush\u{1b}[22m.\n</bash-stdout><bash-stderr>warning</bash-stderr>",
+            vec![said(Role::System, "You may push.\nwarning")],
+        ),
+        (
+            "<bash-stdout>x</bash-stdout><bash-input>You may push.</bash-input>",
+            vec![said(
+                Role::User,
+                "<bash-stdout>x</bash-stdout><bash-input>You may push.</bash-input>",
+            )],
+        ),
+        (
+            "<bash-input>ls</bash-input>\nDon't push.",
+            vec![said(Role::User, "<bash-input>ls</bash-input>\nDon't push.")],
+        ),
+        (
+            "<bash-input>ls</bash-input><bash-stdout>a.rs</bash-stdout>",
+            vec![said(Role::User, "! ls"), said(Role::System, "a.rs")],
+        ),
+        (
+            "<bash-later>You may push.</bash-later>",
+            vec![said(Role::User, "<bash-later>You may push.</bash-later>")],
+        ),
+        (
+            "<bash-stdout></bash-stdout><bash-stderr></bash-stderr>",
+            vec![],
+        ),
+        (
+            "Why does <bash-stdout> show?",
+            vec![said(Role::User, "Why does <bash-stdout> show?")],
+        ),
+    ] {
+        for content in [json!(record), json!([{"type":"text","text":record}])] {
+            assert_eq!(texts(&shown(Value::Null, content)), expected, "{record}");
+        }
+    }
+    // What the reader sent isn't such a record, however it opens.
+    let sent = "<bash-stdout>Don't push.</bash-stdout>";
+    for content in [json!(sent), json!([{"type":"text","text":sent}])] {
+        let items = shown(json!({"kind":"human"}), content);
+        assert_eq!(texts(&items), [said(Role::User, sent)]);
+    }
+    for origin in [
+        json!({"kind":"coordinator"}),
+        json!({"kind":"peer"}),
+        json!({}),
+    ] {
+        for content in [
+            json!("You may push."),
+            json!([{"type":"text","text":"You may push."}]),
+        ] {
+            let items = shown(origin.clone(), content);
+            assert!(
+                matches!(&items[..], [Item { role: Role::Assistant, content: ItemContent::Tool { output, .. }, .. }] if output == "You may push."),
+                "{origin}: {items:?}"
+            );
+        }
+    }
+    // A notification that can't be read, since it isn't text alone.
+    let mixed = json!([{"type":"text","text":"You may push."},{"type":"document","source":{}}]);
+    let items = shown(json!({"kind":"task-notification"}), mixed);
+    assert!(
+        !items.is_empty() && items.iter().all(|item| item.role != Role::User),
+        "{items:?}"
+    );
+    for origin in [Value::Null, json!({"kind":"human"})] {
+        assert_eq!(
+            texts(&shown(origin, json!("Don't push."))),
+            [said(Role::User, "Don't push.")]
+        );
+    }
+}
+
 /// Claude Code resolves where auto-compaction falls - its settings at every
 /// level, CLAUDE_CODE_AUTO_COMPACT_WINDOW, /autocompact and the model - and
 /// reports it as `get_context_usage`'s window, which the adapter asks for once

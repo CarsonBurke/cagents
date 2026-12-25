@@ -19,6 +19,16 @@ const MAX_TEXT: usize = 4 * 1024 * 1024;
 
 pub(super) const TRUNCATED_ID: &str = crate::chat::asked::EARLIER_LEFT_OUT;
 
+/// The user's text being replayed. It is more than one message where the agent
+/// doesn't say that another began.
+struct UserText {
+    ordinal: u64,
+    /// Where in it another message may begin.
+    starts: Vec<usize>,
+    /// The images it carried, each with how much of the text came before it.
+    images: Vec<(u64, usize)>,
+}
+
 #[derive(Default)]
 pub(super) struct Replay {
     items: VecDeque<Item>,
@@ -32,13 +42,21 @@ pub(super) struct Replay {
     opening_title: Option<OpeningTitle>,
     /// The user's message being replayed and the images it carried, so the
     /// image list cagents appended when sending it can be read back.
-    user: Option<(u64, Vec<u64>)>,
+    user: Option<UserText>,
+    /// The next of the user's text may begin another message.
+    may_begin: bool,
     /// The plan the conversation opens with. A replay marks no turns, so each
     /// message of the person's is taken to start one.
     plan: SavedPlan,
 }
 
 impl Replay {
+    /// The user's text that comes next goes on in the same item, though nothing
+    /// says that it is of the same message.
+    pub fn may_begin_message(&mut self) {
+        self.may_begin = true;
+    }
+
     /// Folds a transcript event into the history. Any other event describes
     /// the session's current state rather than its past, and is handed back
     /// to be published as it is.
@@ -50,11 +68,12 @@ impl Replay {
                 thinking,
                 delta,
             } => {
+                let may_begin = std::mem::take(&mut self.may_begin);
                 let continues = role == Role::User
                     && self
                         .user
                         .as_ref()
-                        .is_some_and(|(ordinal, _)| self.ordinals.get(&id) == Some(ordinal));
+                        .is_some_and(|user| self.ordinals.get(&id) == Some(&user.ordinal));
                 self.close_user_unless(continues);
                 if role == Role::User && !continues {
                     self.plan.turn_started();
@@ -64,8 +83,16 @@ impl Replay {
                 {
                     let room = MAX_TEXT.saturating_sub(text.len());
                     let delta = prefix(&delta, room);
+                    let start = text.len();
                     text.push_str(delta);
                     self.bytes += delta.len();
+                    if continues
+                        && may_begin
+                        && !delta.is_empty()
+                        && let Some(user) = &mut self.user
+                    {
+                        user.starts.push(start);
+                    }
                 } else {
                     let ordinal = self.push(Item {
                         started_at: None,
@@ -79,7 +106,11 @@ impl Replay {
                         at: None,
                     });
                     if role == Role::User {
-                        self.user = Some((ordinal, Vec::new()));
+                        self.user = Some(UserText {
+                            ordinal,
+                            starts: Vec::new(),
+                            images: Vec::new(),
+                        });
                     }
                 }
                 self.trim();
@@ -108,10 +139,15 @@ impl Replay {
                     None => {
                         let ordinal = self.push(item);
                         if user_image {
-                            match &mut self.user {
-                                Some((_, images)) => images.push(ordinal),
-                                None => self.user = Some((u64::MAX, vec![ordinal])),
-                            }
+                            let before = self.user_text().map_or(0, str::len);
+                            self.user
+                                .get_or_insert(UserText {
+                                    ordinal: u64::MAX,
+                                    starts: Vec::new(),
+                                    images: Vec::new(),
+                                })
+                                .images
+                                .push((ordinal, before));
                         }
                     }
                 }
@@ -130,6 +166,7 @@ impl Replay {
     /// start, and the plan the conversation's last turn left.
     pub fn finish(mut self) -> (Vec<Item>, Option<OpeningTitle>, Option<Vec<PlanStep>>) {
         self.close_user_unless(false);
+        self.trim();
         let mut items = Vec::from(self.items);
         if self.dropped {
             items.insert(
@@ -177,15 +214,70 @@ impl Replay {
         }
     }
 
-    /// Ends the user's message being replayed, unless `continues`, reading
-    /// back the images it carried from the list cagents appended to its text.
+    /// What is kept of the user's text being replayed.
+    fn user_text(&self) -> Option<&str> {
+        let index = self.user.as_ref()?.ordinal.checked_sub(self.first)?;
+        match &self.items.get(index as usize)?.content {
+            ItemContent::Text { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Ends the user's text being replayed, unless `continues`, and tells the
+    /// messages in it apart.
     fn close_user_unless(&mut self, continues: bool) {
         if continues {
             return;
         }
-        let Some((text_ordinal, images)) = self.user.take() else {
+        let messages = match (&self.user, self.user_text()) {
+            (Some(user), Some(text)) if !user.starts.is_empty() => {
+                crate::chat::asked::messages(text, &user.starts)
+            }
+            _ => Vec::new(),
+        };
+        let Some(user) = self.user.take() else {
             return;
         };
+        if messages.is_empty() {
+            let images = user.images.into_iter().map(|(ordinal, _)| ordinal);
+            self.restore_images(user.ordinal, images.collect());
+            return;
+        }
+        // Nothing but its images follows the text.
+        let at = (user.ordinal - self.first) as usize;
+        let mut kept = self.items.split_off(at).into_iter();
+        let Some(text) = kept.next() else {
+            return;
+        };
+        let images: Vec<Item> = kept.collect();
+        for item in std::iter::once(&text).chain(&images) {
+            self.bytes = self.bytes.saturating_sub(size(item));
+        }
+        let befores: Vec<usize> = user.images.iter().map(|(_, before)| *before).collect();
+        let mut images = images.into_iter().zip(befores).peekable();
+        let ends: Vec<usize> = messages.iter().skip(1).map(|(start, _)| *start).collect();
+        for (index, (_, message)) in messages.into_iter().enumerate() {
+            let mut item = text.clone();
+            if index > 0 {
+                item.id = format!("{}/{}", text.id, index + 1);
+            }
+            if let ItemContent::Text { text, .. } = &mut item.content {
+                *text = message;
+            }
+            let ordinal = self.push(item);
+            let mut carried = Vec::new();
+            while let Some((image, _)) =
+                images.next_if(|(_, before)| ends.get(index).is_none_or(|end| before <= end))
+            {
+                carried.push(self.push(image));
+            }
+            self.restore_images(ordinal, carried);
+        }
+    }
+
+    /// Reads back the `images` a message of the user's carried from the list
+    /// cagents appended to its text.
+    fn restore_images(&mut self, text_ordinal: u64, images: Vec<u64>) {
         if images.is_empty() {
             return;
         }
