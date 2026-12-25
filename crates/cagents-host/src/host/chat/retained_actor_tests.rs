@@ -4970,6 +4970,22 @@ fn abandoned_claude_actor_resumes_only_without_a_surviving_group_member() {
         "{}",
         refused.message
     );
+    // A window that comes back rejoins what runs and starts nothing. It
+    // learns that the conversation stopped once that is certain. The end of a
+    // login session takes the helper's record too.
+    use crate::daemon::holder_registry::{self as holders, Kind};
+    let record = holders::socket(&holders::directory(Kind::Native).unwrap(), confirmed.id)
+        .with_extension("json");
+    let away = root.join("holder-record");
+    fs::rename(&record, &away).unwrap();
+    let _window = successor.lock().unwrap().register_client(17);
+    let rejoin = || {
+        upgrade_resolution::resolve_existing(&successor, 17, &confirmed)
+            .expect_err("nothing hosts the conversation")
+    };
+    let unknown = rejoin();
+    assert_eq!(unknown.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(unknown.retryable);
     unsafe {
         libc::kill(pid, libc::SIGKILL);
     }
@@ -4977,6 +4993,19 @@ fn abandoned_claude_actor_resumes_only_without_a_surviving_group_member() {
         || !Path::new(&format!("/proc/{pid}")).exists(),
         "the survivor never exited",
     );
+    let stopped = rejoin();
+    assert_eq!(
+        stopped.code,
+        ProtocolErrorCode::TerminalNotFound,
+        "{}",
+        stopped.message
+    );
+    assert!(stopped.retryable);
+    assert!(
+        successor.lock().unwrap().chats.is_empty(),
+        "rejoining must not launch a provider"
+    );
+    fs::rename(&away, &record).unwrap();
     let ServerResponse::ChatResumePrepared { session } = prepare().unwrap() else {
         panic!("a proved abandoned actor must prepare its exact saved conversation");
     };

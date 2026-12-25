@@ -470,6 +470,49 @@ pub(in crate::host) fn provider_ended(host: &SharedHost, source: &Session) -> Re
     Ok(inspect_resume_retirement(host, source)?.is_classified())
 }
 
+/// Whether `source` is a saved Claude chat that nothing runs any more and
+/// nothing is about to run again, so that only the person starts it. Its
+/// computer or its login session ended, which took the agent along.
+pub(super) fn ended_saved_chat(host: &SharedHost, source: &Session) -> bool {
+    if !source.native_continuity.is_supported_retained_actor()
+        || source.terminal.is_some()
+        || source
+            .launch
+            .session_id
+            .as_deref()
+            .is_none_or(str::is_empty)
+    {
+        return false;
+    }
+    {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.chats.contains_key(&source.id)
+            || state.chat_spawning.contains_key(&source.id)
+            || state.chat_handoffs.contains_key(&source.id)
+            || state.native_closing.contains_key(&source.id)
+            || !source
+                .proof
+                .as_ref()
+                .is_some_and(|saved| saved.is_complete() && saved != state.proof())
+        {
+            return false;
+        }
+    }
+    let waits_for_the_person = || -> Result<bool, String> {
+        let registry = super::super::agent_execution::registry(host)?;
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(agent) = registry.agent_for_session(source.id)? else {
+            return Ok(true);
+        };
+        Ok(!agent.closed
+            && agent.console.is_none()
+            && registry.pending_agent_launch(agent.id)?.is_none()
+            && !registry.cut_off_sessions_going_on()?.contains(&source.id))
+    };
+    waits_for_the_person().unwrap_or(false)
+        && (super::from_earlier_boot(host, source) || provider_ended(host, source).unwrap_or(false))
+}
+
 pub(super) fn inspect_resume_retirement_for_start(
     host: &SharedHost,
     source: &Session,
