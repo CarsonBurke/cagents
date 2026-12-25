@@ -114,7 +114,6 @@ fn capture_execution_owner<'a>(
 
 /// The descriptor `persist_confirmed_identity` publishes for this attachment:
 /// its resident source with the conversation the helper itself confirmed.
-/// Read it before taking the Registry lock.
 fn confirmed_projection(handle: &Handle, source: &Session) -> Option<Session> {
     Some(projection(source, handle.confirmed_session_id()?))
 }
@@ -126,17 +125,32 @@ fn projection(source: &Session, confirmed: String) -> Session {
     projected
 }
 
+/// Locks the Registry for `require_execution_owner` and what it permits.
+fn lock_for_owner_check(
+    registry: &super::super::agent_execution::SharedRegistry,
+) -> std::sync::MutexGuard<'_, super::super::model::Registry> {
+    #[cfg(test)]
+    owner_check_fence::pass();
+    registry.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// Recheck the exact captured row under the same Registry mutex as settlement.
 /// Revocation, mutation or retirement after helper recognition cannot authorize
 /// a durable run transition or the helper ACK that follows it. The single
 /// accepted change is a concurrent identity confirmation: it keeps every
 /// authority field and publishes exactly `confirmed`, the attachment's
 /// resident source with the conversation its helper confirmed.
+///
+/// `confirmed` is read after the row, under the caller's Registry lock. The
+/// attachment learns its conversation before that is published, so a row that
+/// just gained it always finds it here. Read before the lock, it could still
+/// be missing. It takes only the attachment's own state lock, under which
+/// nothing waits for the Registry.
 fn require_execution_owner(
     registry: &super::super::model::Registry,
     captured: Option<&ExecutionOwner>,
     execution: bool,
-    confirmed: Option<&Session>,
+    confirmed: impl FnOnce() -> Option<Session>,
 ) -> Result<(), String> {
     if !execution {
         return Ok(());
@@ -146,7 +160,7 @@ fn require_execution_owner(
         .native_actor_ownership(captured.0.actor())?
         .ok_or("Retained execution lost its durable ownership registration")?;
     let current = owner == captured.0
-        || confirmed.is_some_and(|confirmed| owner == captured.0.with_source(confirmed));
+        || confirmed().is_some_and(|confirmed| owner == captured.0.with_source(&confirmed));
     if !current || owner.is_pending() {
         return Err("Retained execution ownership changed after source authentication; evidence remains unacknowledged".into());
     }
@@ -318,19 +332,19 @@ impl AnswerSync {
 
     fn require_current(&self, host: &SharedHost) -> Result<(), String> {
         self.target.require_current(host)?;
-        let confirmed = self.target.confirmed_projection();
         require_execution_owner(
-            &self.registry.lock().unwrap_or_else(|p| p.into_inner()),
+            &lock_for_owner_check(&self.registry),
             self.owner.as_ref(),
             true,
-            confirmed.as_ref(),
+            || self.target.confirmed_projection(),
         )
     }
 
     fn require_committed_through(&self, through: u64) -> Result<(), String> {
-        let confirmed = self.target.confirmed_projection();
-        let registry = self.registry.lock().unwrap_or_else(|p| p.into_inner());
-        require_execution_owner(&registry, self.owner.as_ref(), true, confirmed.as_ref())?;
+        let registry = lock_for_owner_check(&self.registry);
+        require_execution_owner(&registry, self.owner.as_ref(), true, || {
+            self.target.confirmed_projection()
+        })?;
         let committed = registry.native_actor_committed_through(
             self.target.identity.instance,
             &self.target.identity.record,
@@ -467,10 +481,10 @@ fn persist_identity(
         .map(crate::agent_execution::HostedSession::Chat)
         .collect::<Vec<_>>();
     let (changed, registered) = {
-        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let mut registry = lock_for_owner_check(registry);
         // Publication replaces exactly the authenticated row. A concurrent
         // drain or close may already have published this same projection.
-        require_execution_owner(&registry, Some(&owner), true, Some(&projected))?;
+        require_execution_owner(&registry, Some(&owner), true, || Some(projected.clone()))?;
         let changed = registry.adopt_authenticated_agent_session(
             &aliases,
             &crate::agent_execution::HostedSession::Chat(projected.clone()),
@@ -534,11 +548,12 @@ fn drain(host: &SharedHost, id: TerminalId) -> Result<bool, String> {
             execution,
             &mut execution_owner,
         )?;
-        let confirmed = target.confirmed_projection();
         let required = target.required_identity(execution, None);
         let changed = {
-            let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            require_execution_owner(&registry, owner, execution, confirmed.as_ref())?;
+            let mut registry = lock_for_owner_check(&registry);
+            require_execution_owner(&registry, owner, execution, || {
+                target.confirmed_projection()
+            })?;
             require_published_identity(&registry, identity.instance, required.as_deref())?;
             registry.commit_native_actor_loss(
                 identity.instance,
@@ -650,6 +665,37 @@ pub(in crate::host) mod drain_fence {
         let _ = reached.send(());
         // A dropped fence releases the drain; a forgotten one cannot hang it.
         let _ = release.recv_timeout(Duration::from_secs(60));
+    }
+}
+
+/// Test-only: runs an action on the thread about to lock the Registry for an
+/// owner check, so a test can publish between what came before and the lock.
+#[cfg(test)]
+mod owner_check_fence {
+    use std::cell::RefCell;
+
+    type Armed = (usize, Box<dyn FnOnce()>);
+    thread_local! {
+        static ARMED: RefCell<Option<Armed>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `action` before this thread's next owner check but `skipped`.
+    pub(super) fn arm(skipped: usize, action: impl FnOnce() + 'static) {
+        ARMED.set(Some((skipped, Box::new(action))));
+    }
+
+    /// Whether the action never ran. Either way none is armed after this.
+    pub(super) fn disarm() -> bool {
+        ARMED.take().is_some()
+    }
+
+    pub(super) fn pass() {
+        match ARMED.take() {
+            // The action may itself check an owner; it finds none armed.
+            Some((0, action)) => action(),
+            Some((skipped, action)) => ARMED.set(Some((skipped - 1, action))),
+            None => {}
+        }
     }
 }
 
@@ -847,15 +893,11 @@ fn commit_semantic_entry(
         execution_owner,
     )?;
     let authenticated = execution || execution_owner.is_some();
-    let confirmed = target.required_projection(required.as_ref());
     let (changed, automation) = {
-        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        require_execution_owner(
-            &registry,
-            execution_owner.as_ref(),
-            authenticated,
-            confirmed.as_ref(),
-        )?;
+        let mut registry = lock_for_owner_check(registry);
+        require_execution_owner(&registry, execution_owner.as_ref(), authenticated, || {
+            target.required_projection(required.as_ref())
+        })?;
         require_published_identity(&registry, target.identity.instance, required.as_deref())?;
         let changed = registry.commit_native_actor_event(
             target.identity.instance,
@@ -918,12 +960,11 @@ fn commit_semantic_entry(
         remember_failure(host, target, kind, sequence)?;
     }
     target.require_current(host)?;
-    let confirmed = target.confirmed_projection();
     require_execution_owner(
-        &registry.lock().unwrap_or_else(|p| p.into_inner()),
+        &lock_for_owner_check(registry),
         execution_owner.as_ref(),
         authenticated,
-        confirmed.as_ref(),
+        || target.confirmed_projection(),
     )?;
     target
         .handle
@@ -4327,11 +4368,12 @@ fn finish_close_inner(
             execution,
             &mut execution_owner,
         )?;
-        let confirmed = target.confirmed_projection();
         let required = target.required_identity(execution, None);
         let changed = {
-            let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            require_execution_owner(&registry, owner, execution, confirmed.as_ref())?;
+            let mut registry = lock_for_owner_check(&registry);
+            require_execution_owner(&registry, owner, execution, || {
+                target.confirmed_projection()
+            })?;
             require_published_identity(&registry, identity.instance, required.as_deref())?;
             registry.commit_native_actor_loss(
                 identity.instance,
@@ -4393,10 +4435,11 @@ fn finish_close_inner(
                 execution,
                 &mut execution_owner,
             )?;
-            let confirmed = target.required_projection(required.as_ref());
             let (changed, automation) = {
-                let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-                require_execution_owner(&registry, owner, execution, confirmed.as_ref())?;
+                let mut registry = lock_for_owner_check(&registry);
+                require_execution_owner(&registry, owner, execution, || {
+                    target.required_projection(required.as_ref())
+                })?;
                 require_published_identity(&registry, identity.instance, required.as_deref())?;
                 let changed = registry.commit_native_actor_event(
                     identity.instance,

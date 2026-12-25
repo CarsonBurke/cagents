@@ -203,11 +203,12 @@ pub(super) fn reconcile_startup_loss(
         execution,
         &mut execution_owner,
     )?;
-    let confirmed = target.confirmed_projection();
     let required = target.required_identity(execution, None);
     let changed = {
-        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        require_execution_owner(&registry, owner, execution, confirmed.as_ref())?;
+        let mut registry = lock_for_owner_check(registry);
+        require_execution_owner(&registry, owner, execution, || {
+            target.confirmed_projection()
+        })?;
         require_published_identity(&registry, identity.instance, required.as_deref())?;
         registry.commit_native_actor_loss(
             identity.instance,
