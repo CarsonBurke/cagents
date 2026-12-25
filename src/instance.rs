@@ -74,9 +74,9 @@ pub use daemon_admission::inherit_daemon_fence;
 pub(crate) use daemon_admission::{LaunchFence, daemon_launch_is_updating};
 
 pub use crate::instance_identity::{
-    APPLICATION_NAME, DEVELOPMENT_INSTANCE_ENV, IS_DEVELOPMENT, NAME, RUNTIME_SUBDIRECTORY,
-    STORAGE_NAME, daemon_lock_in, development_instance, project_dirs, runtime_subdirectory,
-    settings_path, storage_name,
+    APPLICATION_NAME, COPIED_DATA, DEVELOPMENT_INSTANCE_ENV, IS_DEVELOPMENT, NAME,
+    RUNTIME_SUBDIRECTORY, STORAGE_NAME, daemon_lock_in, development_instance, keep_to,
+    project_dirs, runtime_subdirectory, settings_path, storage_name,
 };
 #[cfg(target_os = "macos")]
 pub(crate) use crate::user_runtime::darwin_runtime_base;

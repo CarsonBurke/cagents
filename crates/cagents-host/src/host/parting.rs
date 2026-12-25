@@ -12,6 +12,7 @@
 use super::{
     delivery::{InHand, Outbound},
     state::SharedHost,
+    taking_up::is_here,
 };
 use crate::{
     daemon::{
@@ -207,7 +208,7 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
 
     // Before they hear the last word, after which they leave.
     let connected = host.client_standing().connected_pids();
-    let (deliveries, terminals, sessions) = {
+    let (deliveries, terminals, mut sessions) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let deliveries: Vec<_> = state.clients.values().cloned().collect();
         let terminals: Vec<TerminalHandle> = state
@@ -223,6 +224,10 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
         delivery.part(host.proof());
     }
     stop_reading_output();
+    if host.lifecycle().taking_up().awaiting().is_some() {
+        // It didn't get to all of them itself.
+        sessions.extend(living_sessions().into_iter().map(TerminalId::from_uuid));
+    }
 
     let deadline = Instant::now() + ARRIVING;
     let mut typing = terminals;
@@ -248,7 +253,11 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
             .filter(|pid| is_window(*pid))
             .collect(),
         unrestored: matches!(host.startup_state(), StartupState::Retained { .. }),
-        without: goes_without(host),
+        // Before that it hasn't tried to open everything.
+        without: match host.lifecycle().startup_state_for_clients() {
+            StartupState::Ready => goes_without(host),
+            _ => Vec::new(),
+        },
     };
     tracing::info!(
         closed_ms = closed.as_millis() as u64,
@@ -412,11 +421,13 @@ impl Waiting {
     }
 
     fn look(&mut self, host: &SharedHost) -> Health {
-        let startup = host.startup_state();
+        // Before that it hasn't tried to open everything.
+        let startup = host.lifecycle().startup_state_for_clients();
         {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            self.sessions
-                .retain(|id| !state.chats.contains_key(id) && !state.terminals.contains_key(id));
+            self.sessions.retain(|&id| {
+                !is_here(&state, Kind::Terminal, id) && !is_here(&state, Kind::Native, id)
+            });
         }
         // Not while the host is locked: each reads a file.
         self.sessions.retain(|id| helper_lives(*id));

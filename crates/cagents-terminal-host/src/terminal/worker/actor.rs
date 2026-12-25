@@ -774,7 +774,7 @@ impl Worker {
         }
         if let Some(recorder) = &mut self.crash_history {
             recorder.checkpoint_for_adoption(
-                &mut self.terminal,
+                &self.terminal,
                 self.applied_parser_size,
                 self.adopted_detached_len,
             );
@@ -806,7 +806,7 @@ impl Worker {
             && let Some(recorder) = &mut self.crash_history
         {
             // An adopter that could not replay starts its history here.
-            recorder.checkpoint(&mut self.terminal, self.applied_parser_size);
+            recorder.checkpoint(&self.terminal, self.applied_parser_size);
         }
         if retained.is_none()
             && let Some(start) = self.reader.as_mut().and_then(|reader| reader.start.take())
@@ -1564,7 +1564,7 @@ impl Worker {
             recorder.parsed(&bytes);
             // Format a checkpoint only once the parser has caught up.
             if self.pty_rx.is_empty() {
-                recorder.checkpoint(&mut self.terminal, self.applied_parser_size);
+                recorder.checkpoint(&self.terminal, self.applied_parser_size);
             }
         }
         if let Some(started) = parse_started {
@@ -1995,13 +1995,6 @@ impl Worker {
                             Ok(()) => {
                                 self.theme.set(theme);
                                 self.minimum_contrast = minimum_contrast;
-                                if let Some(recorder) = &mut self.crash_history {
-                                    // Replay cannot repeat a theme change; start
-                                    // again from the themed screen.
-                                    recorder.invalidate();
-                                    recorder
-                                        .checkpoint(&mut self.terminal, self.applied_parser_size);
-                                }
                                 // A palette following the app's pane changes
                                 // with the desktop's colors; only a change of
                                 // tone is news to a program that asked.
@@ -2797,8 +2790,9 @@ impl Worker {
             self.refresh_resume_hint(true);
             self.stop_reading()?;
             self.release_holds_for_handoff()?;
-            // Formatting can leave the parser in the primary screen even
-            // when the holder refuses to detach.
+            // Formatting can leave the parser in the primary screen, when an
+            // unfinished sequence rules out a copy, even if the holder then
+            // refuses to detach.
             self.viewport_cache.clear();
             let screen = carry::screen(&mut self.terminal, holder::MAX_SCREEN)?;
             if let Some(reports) = &mut self.conversation_reports {
