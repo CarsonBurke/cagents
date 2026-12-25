@@ -546,10 +546,10 @@ fn a_conversation_chosen_over_a_pull_request_form_leaves_the_form_the_keyboard()
         if open_already {
             entry.session = saved_chat(&app, chosen).unwrap();
         } else {
-            // Never started, it opens as a draft, with its input drawn.
-            entry.session.launch.session_id = None;
-            entry.session.proof = None;
-            entry.session.native_continuity = chat::NativeContinuity::ReconnectOnly;
+            // Never started, it is there for its unsent message, and opens as
+            // a draft that holds it, with its input drawn.
+            entry = never_started(directory.path());
+            closed_with(&mut app, &entry, "Plan the garden");
         }
         let form = pull_request_test_dialog();
         authorize_pull_request_test(&mut app, &form);
@@ -574,6 +574,8 @@ fn a_conversation_chosen_over_a_pull_request_form_leaves_the_form_the_keyboard()
             assert_eq!(window.app.workspace.order().count(), panes);
         } else {
             assert!(![chosen, other].contains(&shown), "a pane of its own");
+            let written = window.app.chat_composer_text(shown).unwrap();
+            assert_eq!(written.trim(), "Plan the garden");
         }
         assert!(!window.app.landed_on(shown), "it was chosen");
 
