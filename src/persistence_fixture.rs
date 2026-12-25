@@ -17,6 +17,9 @@ mod chat_terminal_handoff;
 mod damaged;
 #[path = "../crates/cagents-window-store/src/persistence/held_queue.rs"]
 mod held_queue;
+#[path = "../crates/cagents-window-store/src/persistence/keep_unknown.rs"]
+mod keep_unknown;
+use keep_unknown::*;
 #[path = "../crates/cagents-window-store/src/persistence/load.rs"]
 mod load;
 #[path = "../crates/cagents-window-store/src/persistence/project_owners.rs"]
