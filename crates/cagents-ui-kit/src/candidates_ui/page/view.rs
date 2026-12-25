@@ -601,6 +601,10 @@ impl Page {
                 widget::scrollable(widget::container(timeline).padding(
                     design::with_vertical_rail(Padding::from([space::M, space::L])),
                 ))
+                .id(widget::Id::new(format!(
+                    "candidates.timeline.{}",
+                    candidate.id
+                )))
                 .anchor_bottom()
                 .direction(iced::widget::scrollable::Direction::Vertical(
                     design::scrollbar(),
@@ -1044,18 +1048,16 @@ impl Page {
             picker,
             widget::Space::new().width(Length::Fill).into(),
         ];
-        if !self.drafts.is_empty() {
+        let review_comments = self.review_comment_count();
+        if review_comments > 0 {
             footer.push(
-                crate::ui_controls::button::secondary(format!(
-                    "Send review ({})",
-                    self.drafts.len()
-                ))
-                .on_press_maybe(
-                    (!sending)
-                        .then_some(Action::SendReview)
-                        .and_then(|action| self.gated(context, action)),
-                )
-                .into(),
+                crate::ui_controls::button::secondary(format!("Send review ({review_comments})"))
+                    .on_press_maybe(
+                        (!sending)
+                            .then_some(Action::SendReview)
+                            .and_then(|action| self.gated(context, action)),
+                    )
+                    .into(),
             );
         }
         footer.push(crate::interaction::tooltip(
@@ -1286,6 +1288,10 @@ impl Page {
                     space::L,
                 ]))),
             )
+            .id(widget::Id::new(format!(
+                "candidates.commits.{}",
+                candidate.id
+            )))
             .direction(iced::widget::scrollable::Direction::Vertical(
                 design::scrollbar(),
             ))
@@ -1383,11 +1389,11 @@ impl Page {
                 design::muted_color,
             ));
         }
-        if !self.drafts.is_empty() {
+        let review_comments = self.review_comment_count();
+        if review_comments > 0 {
             summary.push(
                 crate::ui_controls::button::primary(format!(
-                    "Send review ({}) to {}",
-                    self.drafts.len(),
+                    "Send review ({review_comments}) to {}",
                     self.destination_object(_candidate, self.destination())
                 ))
                 .on_press_maybe(

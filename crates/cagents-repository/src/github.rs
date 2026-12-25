@@ -1622,9 +1622,52 @@ pub enum GitHubError {
     Inspection(String),
 }
 
-/// Whether what `gh` or `git` said about a read of GitHub, as
-/// [`GitHubError::reported_detail`] gives it, is that this computer couldn't
-/// connect, rather than what GitHub answered.
+const DEVICE_TRANSPORT_UNAVAILABLE: &str =
+    "Lost the connection while reading GitHub. Check your connection and try again.";
+
+fn is_device_transport_failure_lower(reason: &str) -> bool {
+    const SAID: &[&str] = &[
+        "i/o error while transferring ipc frame",
+        "the daemon closed the connection before responding",
+        "the daemon did not answer within",
+        "timed out waiting for the daemon response",
+        "could not connect to the daemon",
+        "could not configure the daemon connection",
+        "the device did not answer before the read deadline",
+        "the device did not answer within",
+        "daemon disconnected",
+        "the background service closed the connection",
+        "the background service is stopping",
+        "the background service is still stopping",
+        "the daemon is already shutting down",
+        "daemon upgrade/shutdown is committed",
+        "the application update is still finishing",
+        "cagents is updating",
+        "cagents couldn't connect to its background service",
+        "device connection is closed",
+        "could not connect to device ",
+        "the selected device daemon is not running",
+        "could not be reached over ssh",
+        "can't be reached over ssh",
+        "was reached over ssh, but ",
+        "its cagents daemon did not answer within",
+        "nothing came back from cagents there within",
+        "cagents there did not answer within",
+        "check that the device is online",
+        "lost the connection to ",
+    ];
+    SAID.iter().any(|said| reason.contains(said))
+}
+
+/// Whether `reason` describes a lost connection to the daemon or remote
+/// device rather than anything GitHub or `gh` answered.
+pub fn is_device_transport_failure(reason: &str) -> bool {
+    is_device_transport_failure_lower(&reason.to_ascii_lowercase())
+}
+
+/// Whether what `gh`, `git`, or a device connection said about a read of
+/// GitHub, as [`GitHubError::reported_detail`] or a device transport error
+/// gives it, is that the connection failed before GitHub answered.
 pub fn is_connection_failure(reason: &str) -> bool {
     const SAID: &[&str] = &[
         // gh, of a name it couldn't look up.
@@ -1639,7 +1682,7 @@ pub fn is_connection_failure(reason: &str) -> bool {
         "failed to connect to ",
     ];
     let reason = reason.to_ascii_lowercase();
-    SAID.iter().any(|said| reason.contains(said))
+    is_device_transport_failure_lower(&reason) || SAID.iter().any(|said| reason.contains(said))
 }
 
 impl GitHubError {
@@ -1751,6 +1794,9 @@ impl GitHubAvailability {
             }
             Self::Loading { .. } => "Connecting to GitHub…".into(),
             Self::RateLimited { limit } => limit.to_string(),
+            Self::Failed { detail } if is_device_transport_failure(detail) => {
+                DEVICE_TRANSPORT_UNAVAILABLE.into()
+            }
             Self::Failed { detail } if is_connection_failure(detail) => {
                 format!("Could not connect to GitHub: {detail}. Check your connection and try again.")
             }
@@ -1780,6 +1826,9 @@ impl GitHubAvailability {
             }
             Self::Ready { .. } => "GitHub is up to date.",
             Self::RateLimited { .. } => "GitHub rate limit reached. Waiting until reset.",
+            Self::Failed { detail } if is_device_transport_failure(detail) => {
+                DEVICE_TRANSPORT_UNAVAILABLE
+            }
             Self::Failed { detail } if is_connection_failure(detail) => {
                 "Could not connect to GitHub. Check your connection and try again."
             }

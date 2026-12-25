@@ -69,6 +69,8 @@ pub struct Snapshot {
     repository: RepositoryInfo,
     /// As [`SidebarProject::primary`].
     primary: Option<PathBuf>,
+    /// As [`SidebarProject::default_remote`].
+    default_remote: Option<String>,
     worktrees: Vec<(WorktreeRecord, Option<StatusSnapshot>)>,
     unavailable_checkouts: BTreeSet<PathBuf>,
     status_reads: HashMap<WorktreeId, git_watch::StatusRead>,
@@ -659,6 +661,14 @@ impl State {
         }
     }
 
+    /// Records the latest preferred configured remote read by Source Control
+    /// so a subsequent local Git pass cannot overwrite it with an older value.
+    pub(super) fn note_default_remote(&mut self, project: ProjectId, remote: Option<String>) {
+        if let Some(entry) = self.entries.get_mut(&project) {
+            entry.snapshot.default_remote = remote;
+        }
+    }
+
     fn configure(&self) {
         if let Some(watch) = &self.watch {
             watch.monitor.configure(
@@ -815,6 +825,7 @@ impl State {
         }
         if change.worktrees.is_empty()
             && !change.references
+            && !change.configuration
             && !change.topology
             && !change.membership
         {
@@ -873,6 +884,8 @@ pub struct LocalRead {
     plan_retry: Option<BTreeSet<WorktreeId>>,
     error: Option<String>,
     failed_worktrees: BTreeSet<WorktreeId>,
+    /// Whether this read refreshed `snapshot.default_remote` from Git config.
+    remotes_read: bool,
 }
 
 impl Cagents {
@@ -916,6 +929,7 @@ impl Cagents {
             Snapshot {
                 repository: repository.clone(),
                 primary: loaded.primary.clone(),
+                default_remote: loaded.default_remote.clone(),
                 worktrees: loaded.worktrees.clone(),
                 unavailable_checkouts: BTreeSet::new(),
                 status_reads: HashMap::new(),
@@ -1318,6 +1332,15 @@ impl Cagents {
                 };
                 row.github_ready = availability.repository_key().is_some();
                 row.github_refusal = availability.refusal();
+                if let Some(binding) = binding.as_deref() {
+                    row.default_remote.clone_from(&binding.default_remote);
+                    if let Some(entry) = self.refresh_ui.git.entries.get_mut(&project) {
+                        entry
+                            .snapshot
+                            .default_remote
+                            .clone_from(&binding.default_remote);
+                    }
+                }
                 if let GitHubAvailability::Ready {
                     pull_requests,
                     read,
@@ -1420,6 +1443,7 @@ impl Cagents {
                         plan_retry,
                         error,
                         failed_worktrees,
+                        remotes_read,
                     }) => {
                         let mut snapshot = *snapshot;
                         if !entry.failed_worktrees.is_empty() {
@@ -1468,6 +1492,11 @@ impl Cagents {
                                     incoming.untracked_overflow = noted.untracked_overflow;
                                 }
                             }
+                        }
+                        if !remotes_read {
+                            snapshot
+                                .default_remote
+                                .clone_from(&entry.snapshot.default_remote);
                         }
                         let previous = std::mem::replace(&mut entry.snapshot, snapshot.clone());
                         let removed =
@@ -1765,6 +1794,21 @@ fn read_local_snapshot(
             .collect();
         snapshot.unavailable_checkouts = unavailable_checkouts;
     }
+    let mut remotes_read = false;
+    if change.configuration || change.topology {
+        let remote_root = snapshot
+            .worktrees
+            .iter()
+            .find(|(record, _)| !record.bare)
+            .map_or(snapshot.repository.common_dir.as_path(), |(record, _)| {
+                record.path.as_path()
+            });
+        if let Ok(remotes) = git.remotes(remote_root, &cancellation) {
+            snapshot.default_remote =
+                crate::repository::preferred_remote(&remotes).map(str::to_owned);
+            remotes_read = true;
+        }
+    }
     // A shared-ref change can only move a worktree's head or its upstream
     // comparison. One ref read for the whole repository says which, so below
     // a status re-runs only where a head actually moved; every other
@@ -1990,6 +2034,7 @@ fn read_local_snapshot(
         plan_retry,
         error,
         failed_worktrees,
+        remotes_read,
     })
 }
 
@@ -2230,6 +2275,7 @@ fn apply_local(
     // have been staged.
     let panel = panel.filter(|source| source.key.project_id == project.id);
     project.primary.clone_from(&snapshot.primary);
+    project.default_remote.clone_from(&snapshot.default_remote);
     let mut previous = std::mem::take(&mut project.worktrees)
         .into_iter()
         .map(|row| (row.id, row))

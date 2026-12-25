@@ -18,18 +18,25 @@ const STATE: &str = "state.json";
 const LIMIT: u64 = 1 << 20;
 /// Only the newest matter: older versions are not offered again anyway.
 const MAX_FAILED: usize = 16;
+/// Another computer repeats a press for days at most.
+const MAX_PRESSES: usize = 16;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     /// The version being fetched or waiting to be tried out.
     pub staged: Option<Staged>,
-    /// The version somebody asked for, before the feed offers it.
+    /// The version somebody wants this computer to run, also before the feed
+    /// offers it. It stays until that version is selected, or refused for good.
     pub wanted: Option<Wanted>,
+    /// The presses that were counted already.
+    pub presses: Vec<String>,
     /// Versions that did not work here, or that somebody went back from.
     pub failed: Vec<Failed>,
     /// Versions their publisher took back.
     pub withdrawn: Vec<Withdrawn>,
-    /// The highest number of a signed release status seen, so that an old one
+    /// The version that is offered only to those who want it early.
+    pub candidate: Option<String>,
+    /// The highest number of a signed status seen, so that an old one
     /// cannot be passed off as new.
     pub status_number: u64,
     /// The last look at the feed.
@@ -47,14 +54,22 @@ pub struct Staged {
     pub verified: bool,
     #[serde(default)]
     pub tried: bool,
+    /// Somebody asked for this very version, so it stays also if it is not
+    /// offered to everybody, or not any more.
+    #[serde(default)]
+    pub asked: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Wanted {
     pub version: String,
     /// Who asked, such as another computer's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// The one press of a button this comes from, which may arrive here
+    /// several times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub press: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,18 +120,50 @@ impl State {
     /// Whether `tree` was tried here and did not work, or its version was
     /// taken back, so that it is not offered.
     pub fn refuses(&self, tree: &str, version: &str) -> bool {
+        // One from the future was written while the clock was wrong, and says
+        // nothing about how long it has been.
+        let now = now().as_secs();
         self.failed.iter().any(|failed| {
-            failed.tree == tree && failed.retry.is_none_or(|retry| now().as_secs() < retry)
+            failed.tree == tree
+                && failed
+                    .retry
+                    .is_none_or(|retry| (failed.at..retry).contains(&now))
         }) || self.withdrawn.iter().any(|it| it.version == version)
     }
 
-    /// Somebody asks for `version`, even if it did not work here before.
-    pub fn want(&mut self, version: &str, by: Option<String>) {
-        self.failed.retain(|failed| failed.version != version);
-        self.wanted = Some(Wanted {
-            version: version.to_owned(),
-            by,
-        });
+    /// Somebody asks for a version, even if it did not work here before.
+    /// Returns false, and changes nothing, for a press that was counted
+    /// already: whatever came of it stands.
+    pub fn want(&mut self, wanted: Wanted) -> bool {
+        if let Some(press) = &wanted.press
+            && !self.count(press.clone())
+        {
+            return false;
+        }
+        self.failed
+            .retain(|failed| failed.version != wanted.version);
+        self.wanted = Some(wanted);
+        true
+    }
+
+    /// Remembers that `press` was heard. Returns false if it was before.
+    pub(crate) fn count(&mut self, press: String) -> bool {
+        let new = !self.presses.contains(&press);
+        if new {
+            self.presses.push(press);
+        }
+        new
+    }
+
+    /// `tree` is selected, also if it did not work here on another day.
+    pub(crate) fn worked(&mut self, tree: &Tree) {
+        self.settled(tree.version());
+        self.failed.retain(|failed| failed.tree != tree.name());
+    }
+
+    /// `version` is selected, or refused: nobody waits for it any more.
+    pub(crate) fn settled(&mut self, version: &str) {
+        self.wanted.take_if(|wanted| wanted.version == version);
     }
 
     fn read(bytes: &[u8]) -> Self {
@@ -124,8 +171,10 @@ impl State {
         Self {
             staged: take(&mut fields, "staged"),
             wanted: take(&mut fields, "wanted"),
+            presses: take(&mut fields, "presses").unwrap_or_default(),
             failed: take_each(&mut fields, "failed"),
             withdrawn: take_each(&mut fields, "withdrawn"),
+            candidate: take(&mut fields, "candidate"),
             status_number: take(&mut fields, "status_number").unwrap_or_default(),
             checked: take(&mut fields, "checked"),
             other: fields,
@@ -142,9 +191,12 @@ impl State {
         };
         put("staged", json(&self.staged));
         put("wanted", json(&self.wanted));
+        let old = self.presses.len().saturating_sub(MAX_PRESSES);
+        put("presses", json(&self.presses[old..]));
         let old = self.failed.len().saturating_sub(MAX_FAILED);
         put("failed", json(&self.failed[old..]));
         put("withdrawn", json(&self.withdrawn));
+        put("candidate", json(&self.candidate));
         put("status_number", json(&self.status_number));
         put("checked", json(&self.checked));
         let mut bytes = serde_json::to_vec_pretty(&fields).expect("JSON values are JSON");
@@ -202,7 +254,7 @@ impl Install {
     }
 
     /// Remembers that `tree` is not to be offered, for a while or until
-    /// somebody asks for it.
+    /// somebody asks for it. Whoever wants it already gets it after the while.
     pub fn refuse(
         &self,
         lock: &Lock,
@@ -210,14 +262,30 @@ impl Install {
         reason: &str,
         pause: Option<Duration>,
     ) -> Result<()> {
+        self.refuse_named(lock, tree.name(), tree.version(), reason, pause)
+    }
+
+    /// The same for one that is not here, or not completely: `tree` is the
+    /// name its folder would have.
+    pub fn refuse_named(
+        &self,
+        lock: &Lock,
+        tree: &str,
+        version: &str,
+        reason: &str,
+        pause: Option<Duration>,
+    ) -> Result<()> {
         self.check(lock)?;
-        let unset = self.unset_next(tree.name());
+        let unset = self.unset_next(tree);
         let at = now().as_secs();
         self.update_state(lock, |state| {
-            state.failed.retain(|failed| failed.tree != tree.name());
+            if pause.is_none() {
+                state.settled(version);
+            }
+            state.failed.retain(|failed| failed.tree != tree);
             state.failed.push(Failed {
-                tree: tree.name().to_owned(),
-                version: tree.version().to_owned(),
+                tree: tree.to_owned(),
+                version: version.to_owned(),
                 reason: reason.to_owned(),
                 at,
                 retry: pause.map(|pause| at.saturating_add(pause.as_secs())),
@@ -291,6 +359,51 @@ mod tests {
     }
 
     #[test]
+    fn everything_is_remembered() {
+        let (fixture, _) = Fixture::new(&["0.2.20"]);
+        let all = State {
+            staged: Some(Staged {
+                tree: "0.2.22-0123456789ab".into(),
+                version: "0.2.22".into(),
+                verified: true,
+                tried: true,
+                asked: true,
+            }),
+            wanted: Some(Wanted {
+                version: "0.2.22".into(),
+                by: Some("a laptop".into()),
+                press: Some("a".into()),
+            }),
+            presses: vec!["a".into()],
+            failed: vec![Failed {
+                tree: "0.2.21-0123456789ab".into(),
+                version: "0.2.21".into(),
+                reason: "it did not open".into(),
+                at: 5,
+                retry: Some(6),
+            }],
+            withdrawn: vec![Withdrawn {
+                version: "0.2.19".into(),
+                reason: "it is slow".into(),
+                go_back: true,
+            }],
+            candidate: Some("0.2.23".into()),
+            status_number: 7,
+            checked: Some(Checked {
+                at: 8,
+                version: Some("0.2.22".into()),
+                error: Some("offline".into()),
+            }),
+            other: Map::new(),
+        };
+        fixture
+            .install
+            .update_state(&fixture.lock(), |state| *state = all.clone())
+            .unwrap();
+        assert_eq!(fixture.install.state(), all);
+    }
+
+    #[test]
     fn a_file_that_cannot_be_read_just_now_is_not_forgotten() {
         let (fixture, _) = Fixture::new(&["0.2.20"]);
         let path = fixture.install.prefix().join(STATE);
@@ -351,10 +464,54 @@ mod tests {
         assert!(refused(Some(Duration::from_secs(24 * 60 * 60))));
         assert!(!refused(Some(Duration::ZERO)));
         assert!(refused(Some(Duration::MAX)));
+        // Written while the clock was a year ahead.
+        let ahead = install.update_state(&lock, |state| state.failed[0].at += 365 * 24 * 60 * 60);
+        assert!(!ahead.unwrap().refuses(trees[1].name(), "0.2.21"));
         assert!(refused(None));
         // Unless somebody asks for it.
-        let state = install.update_state(&lock, |state| state.want("0.2.21", None));
-        assert!(!state.unwrap().refuses(trees[1].name(), "0.2.21"));
+        let want = |press: Option<&str>| {
+            let mut counted = false;
+            let state = install.update_state(&lock, |state| {
+                counted = state.want(Wanted {
+                    version: "0.2.21".into(),
+                    by: None,
+                    press: press.map(Into::into),
+                });
+            });
+            let refused = state.unwrap().refuses(trees[1].name(), "0.2.21");
+            (counted, refused)
+        };
+        assert_eq!(want(None), (true, false));
+        assert!(refused(Some(Duration::from_secs(60 * 60))));
+        assert!(install.state().wanted.is_some());
+        assert!(refused(None));
+        assert_eq!(install.state().wanted, None);
+        // A press counts once, however often it arrives.
+        assert_eq!(want(Some("a")), (true, false));
+        assert!(refused(None));
+        assert_eq!(want(Some("a")), (false, true));
+        assert_eq!(install.state().wanted, None);
+        assert_eq!(want(Some("b")), (true, false));
+        install.keep(&lock, &trees[1]).unwrap();
+        assert_eq!(install.state().wanted, None);
+        assert_eq!(install.state().presses, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_version_that_is_not_here_can_be_refused() {
+        let (fixture, trees) = Fixture::new(&["0.2.20", "0.2.21"]);
+        let (install, lock) = (&fixture.install, fixture.lock());
+        install.set_next(&lock, Some(&trees[1])).unwrap();
+        let tree = "0.2.22-0123456789ab";
+        for _ in 0..2 {
+            install
+                .refuse_named(&lock, tree, "0.2.22", "it needs more space", None)
+                .unwrap();
+        }
+        assert!(install.state().refuses(tree, "0.2.22"));
+        assert_eq!(install.state().failed.len(), 1);
+        // The one that waits is another one.
+        assert!(install.next().unwrap().is_some());
     }
 
     #[test]
@@ -363,6 +520,7 @@ mod tests {
         fixture
             .install
             .update_state(&fixture.lock(), |state| {
+                state.presses = (0..40).map(|number| number.to_string()).collect();
                 state.failed = (0..40)
                     .map(|number| Failed {
                         tree: number.to_string(),
@@ -377,5 +535,8 @@ mod tests {
         let failed = fixture.install.state().failed;
         assert_eq!(failed.len(), MAX_FAILED);
         assert_eq!(failed.last().unwrap().at, 39);
+        let presses = fixture.install.state().presses;
+        assert_eq!(presses.len(), MAX_PRESSES);
+        assert_eq!(presses.last().unwrap(), "39");
     }
 }

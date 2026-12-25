@@ -1021,6 +1021,9 @@ pub struct State {
     /// Where the list of pull requests is scrolled, and how tall its view.
     browser_viewport: crate::interaction::ListScroll,
     browser_scroll_id: widget::Id,
+    /// What this pane's lists are named after, if it is the same one in every
+    /// process; see [`Self::name_lists_after_pane`].
+    lists_of: Option<String>,
     /// The pull request opened last, whose place in the list the reader keeps
     /// after it is closed, couldn't be read, or left the list.
     last_opened: Option<u64>,
@@ -1162,12 +1165,13 @@ impl State {
         {
             return;
         }
-        let restores = !self.discussion.has_local_work();
+        let restores = self.discussion.can_restore_drafts();
         self.restore_drafts(snapshot.drafts.clone(), snapshot.drafts_version.clone());
         if restores {
             self.claim_drafts(&snapshot.viewer);
         }
-        self.restore_selection = snapshot.selected.clone();
+        let cached_selection = snapshot.selected;
+        self.restore_selection = cached_selection.clone();
         self.seen = viewed::Seen::restored(&snapshot.viewer, &snapshot.viewed_at);
         // The row the review was opened from may have come without it.
         if let Some(target) = &mut self.target
@@ -1206,7 +1210,12 @@ impl State {
             .collect();
         self.rebuild_rows();
         self.load = LoadState::Ready;
+        let dirty_before_land = self.cache_dirty;
         self.land();
+        // Restoring the selection already saved in the cache does not dirty it.
+        if !dirty_before_land && self.selected == cached_selection {
+            self.cache_dirty = false;
+        }
     }
 
     /// What the cache is to hold of this review, once it is known whose it
@@ -1216,6 +1225,13 @@ impl State {
         review.drafts = self.local_drafts();
         review.drafts_basis = self.draft_cache_basis();
         Some(review)
+    }
+
+    /// Whether enough of the review is loaded to write a cache snapshot.
+    fn has_cache_snapshot(&self) -> bool {
+        self.target.is_some()
+            && self.range.is_some()
+            && (self.context.is_some() || self.cached_viewer.is_some())
     }
 
     fn snapshot_without_drafts(&self) -> Option<cache::Snapshot> {
@@ -1286,15 +1302,29 @@ impl State {
         if self.discussion.has_receipt() || !(self.cache_dirty || self.drafts_dirty) {
             return ActionTask::none();
         }
-        let review_changed = std::mem::take(&mut self.cache_dirty);
-        self.drafts_dirty = false;
-        let saved = self.saved_review.take().filter(|_| !review_changed);
-        let (Some(store), Some(review)) = (
-            self.cache.clone(),
-            saved.or_else(|| self.snapshot_without_drafts().map(Arc::new)),
-        ) else {
+        let Some(store) = self.cache.clone() else {
+            self.cache_dirty = false;
+            self.drafts_dirty = false;
+            self.saved_review = None;
             return ActionTask::none();
         };
+        let review = self
+            .saved_review
+            .as_ref()
+            .filter(|_| !self.cache_dirty)
+            .cloned()
+            .or_else(|| self.snapshot_without_drafts().map(Arc::new));
+        let Some(review) = review else {
+            // Keep dirty flags until `Cached` or `Loaded` supplies the range
+            // and viewer needed to build a cache snapshot.
+            if !self.waits_for_draft() {
+                self.drop_unsaved_notice();
+            }
+            return ActionTask::none();
+        };
+        self.cache_dirty = false;
+        self.drafts_dirty = false;
+        self.saved_review = None;
         let write_order = cache::WriteOrder::capture();
         self.forget_discarded_draft();
         if let Some(version) = self.saves.withdraw().and_then(|save| save.drafts_version) {
@@ -1327,6 +1357,14 @@ impl State {
         git: impl crate::repository::PullRequestGit + 'static,
     ) -> Self {
         Self::with_git(api, Arc::new(git))
+    }
+
+    /// Names the lists after `pane`, which no other has and which is the same
+    /// in every process, so that they [keep their
+    /// place](crate::interaction::window_places()).
+    pub fn name_lists_after_pane(&mut self, pane: String) {
+        self.browser_scroll_id = widget::Id::new(format!("{pane}.pull-requests"));
+        self.lists_of = Some(pane);
     }
 
     /// [`Self::new`] with Git chosen at run time, such as a device's.
@@ -1369,6 +1407,7 @@ impl State {
             browser_keys: BTreeMap::new(),
             browser_viewport: crate::interaction::ListScroll::default(),
             browser_scroll_id: widget::Id::unique(),
+            lists_of: None,
             last_opened: None,
             browser_filter: BrowserFilter::default(),
             browser_held_at: 0,
@@ -2160,6 +2199,9 @@ impl State {
                 // The button leaves with what it answered.
                 self.effects
                     .push(Effect::ReturnKeyboard(self.open_composer()));
+                if !self.has_cache_snapshot() {
+                    return self.refresh();
+                }
                 ActionTask::none()
             }
             Action::BrowserFenced { generation, action } => {
@@ -2394,6 +2436,7 @@ impl State {
                         }
                         if self.load == LoadState::Loading {
                             self.load = LoadState::Failed(message);
+                            self.settle_unloaded_draft_notice();
                         } else {
                             self.read_error = Some(message);
                         }
@@ -2562,6 +2605,7 @@ impl State {
                 };
                 if self.files[index].sync == ViewedSync::Unknown {
                     self.notice = Some("Viewed state is still loading. Wait for the remaining files, then try again.".into());
+                    self.pages.error = None;
                     self.pages.hydrate_all = true;
                     return ActionTask::none();
                 }
@@ -3035,6 +3079,16 @@ impl State {
             .flatten()
     }
 
+    /// The lists of a pull request that has just been opened.
+    fn name_lists_after(&mut self, number: u64) {
+        if let Some(pane) = &self.lists_of {
+            self.file_scroll_id = widget::Id::new(format!("{pane}.pull-request.{number}.files"));
+            if let Some(description) = &mut self.description {
+                description.name_after(&format!("{pane}.pull-request.{number}"));
+            }
+        }
+    }
+
     fn open(&mut self, target: ReviewTarget) -> ActionTask {
         let number = target.pull_request.number;
         if self.reviews(&target.repository, &target.worktree, number) {
@@ -3053,8 +3107,10 @@ impl State {
         }) {
             self.discussion = self.parked_discussions.swap_remove(index).1;
             self.discussion.restyle(self.syntax_theme);
+            self.cache_dirty |= self.discussion.has_unwritten_drafts();
         }
         self.target = Some(target);
+        self.name_lists_after(number);
         self.last_opened = Some(number);
         self.return_to_viewed();
         self.load = LoadState::Loading;
@@ -3218,6 +3274,7 @@ impl State {
                 self.discussion_unread(TIMED_OUT);
                 if self.load == LoadState::Loading {
                     self.load = LoadState::Failed(TIMED_OUT.into());
+                    self.settle_unloaded_draft_notice();
                 } else {
                     self.read_error = Some(TIMED_OUT.into());
                 }
@@ -3360,6 +3417,7 @@ impl State {
         self.discussion.loading = false;
         self.viewed_after_load.clear();
         self.pages.loading = false;
+        self.pages.revalidating = None;
         let generation = self.generation;
         let load = self.load_generation;
         let cancellation = self.cancellation.clone();
@@ -3403,16 +3461,7 @@ impl State {
             self.clear_answered_notice();
         }
         self.read_error = None;
-        let entries_changed = self
-            .files
-            .iter()
-            .map(|f| &f.entry)
-            .ne(loaded.entries.iter());
-        let previous: HashMap<RepoPath, (bool, ViewedSync)> = self
-            .files
-            .drain(..)
-            .map(|file| (file.entry.path, (file.viewed, file.sync)))
-            .collect();
+        let previous_files = std::mem::take(&mut self.files);
         // The open file compares against the whole basis, which the base
         // moving under the pull request changes as surely as a new head.
         let basis_changed = self
@@ -3450,6 +3499,7 @@ impl State {
             // revision. Later marks keep showing until demanded, then only
             // their own page is reread.
             self.pages.loading = false;
+            self.pages.revalidating = None;
             self.pages.revalidate.clear();
             self.pages.error = None;
         }
@@ -3466,6 +3516,31 @@ impl State {
             self.comparisons = viewed::Comparisons::default();
         }
         self.files = join_files(&loaded.entries, &loaded.files);
+        if !revision_changed && loaded.next_file_cursor.is_some() && !self.pages.origin.is_empty() {
+            for file in &loaded.files.files {
+                if let Ok(path) = RepoPath::parse(&file.path) {
+                    self.pages.origin.remove(&path);
+                }
+            }
+            if !self.pages.origin.is_empty() {
+                let listed: BTreeSet<RepoPath> = self
+                    .files
+                    .iter()
+                    .map(|file| file.entry.path.clone())
+                    .collect();
+                for file in &previous_files {
+                    if !listed.contains(&file.entry.path)
+                        && self.pages.origin.contains_key(&file.entry.path)
+                    {
+                        self.files.push(ReviewFile {
+                            entry: file.entry.clone(),
+                            viewed: false,
+                            sync: ViewedSync::Unknown,
+                        });
+                    }
+                }
+            }
+        }
         self.keep_seen_of(&loaded.context.viewer);
         self.put_back_refused();
         self.read_marks(&loaded.files.files, &loaded.range);
@@ -3483,6 +3558,10 @@ impl State {
                 }
             }
         }
+        let previous: HashMap<&RepoPath, (bool, ViewedSync)> = previous_files
+            .iter()
+            .map(|file| (&file.entry.path, (file.viewed, file.sync)))
+            .collect();
         let mut verify_later_marks = false;
         for file in &mut self.files {
             if let Some(viewed) = self.viewed.wanted(&file.entry.path) {
@@ -3521,12 +3600,7 @@ impl State {
             self.pages.error = None;
             self.pages.hydrate_all = true;
         }
-        self.cache_dirty |= authority_changed
-            || entries_changed
-            || self
-                .files
-                .iter()
-                .any(|file| previous.get(&file.entry.path) != Some(&(file.viewed, file.sync)));
+        self.cache_dirty |= authority_changed || previous_files != self.files;
         self.files_truncated = loaded.files.truncated;
         self.rebuild_rows();
         self.clear_answered_mark();
@@ -3607,6 +3681,7 @@ impl State {
         if self.files[index].sync == ViewedSync::Unknown {
             self.pages.wanted = Some(self.files[index].entry.path.clone());
             self.pages.seek_unviewed = true;
+            self.pages.error = None;
         } else {
             select(self, self.files[index].entry.path.clone());
         }
@@ -5056,16 +5131,14 @@ impl State {
             windowed,
             |offset, height| Action::BrowserViewport { offset, height },
         );
-        let mut find =
+        let find = crate::ui_controls::field::clearable(
             crate::ui_controls::field::search("Search title, #123, @author", &self.browser_query)
-                .on_input(Action::BrowserQuery);
-        if !modal_open && !self.browser_query.is_empty() {
-            find = find.trailing_icon(crate::ui_controls::field::clear(Action::BrowserQuery(
-                String::new(),
-            )));
-        }
+                .on_input(Action::BrowserQuery),
+            &self.browser_query,
+            (!modal_open).then(|| Action::BrowserQuery(String::new())),
+        );
         let controls = widget::column::with_children(vec![
-            find.into(),
+            find,
             crate::ui_controls::field::select(
                 &BrowserFilter::ALL,
                 Some(self.browser_filter as usize),
@@ -5556,6 +5629,7 @@ impl<'a> BrowserRow<'a> {
                     None => format!("Review pull request #{number} {title}"),
                 })
                 .selected(selected)
+                .current(selected)
                 .padding([space::XS, space::S])
                 .width(Length::Fill)
                 .on_press_maybe(on_press),

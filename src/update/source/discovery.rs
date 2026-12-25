@@ -496,7 +496,7 @@ mod tests {
         assert_eq!(
             super::super::super::installed_candidate_version(
                 &current,
-                &current.version_root,
+                &current,
                 Some(&previous),
                 client.protocol(),
                 Some(client.proof()),

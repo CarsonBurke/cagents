@@ -1,0 +1,54 @@
+{
+  "client": {
+    "Container": "cagents::device_service::file_upload::TerminalFilePart"
+  },
+  "server": {
+    "Container": "cagents::device_service::file_upload::StagedFile"
+  },
+  "containers": {
+    "cagents::device_service::file_upload::StagedFile": {
+      "Struct": [
+        [
+          "received",
+          "U64"
+        ],
+        [
+          "path",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::device_service::file_upload::TerminalFilePart": {
+      "Struct": [
+        [
+          "upload",
+          "Bytes"
+        ],
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "total",
+          "U64"
+        ],
+        [
+          "sha256",
+          "Str"
+        ],
+        [
+          "offset",
+          "U64"
+        ],
+        [
+          "bytes",
+          {
+            "Seq": "U8"
+          }
+        ]
+      ]
+    }
+  }
+}

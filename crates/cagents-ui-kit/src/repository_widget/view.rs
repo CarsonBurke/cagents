@@ -993,6 +993,14 @@ pub(super) fn conflict_strip<'a>(
             ),
         ]);
     }
+    let mark_resolved_action = (!runtime.deleted_on_disk()
+        && runtime.selected_staging_selection(true).is_some())
+    .then_some(RepositoryAction::StageSelected { card, stage: true });
+    let mark_resolved_description = if runtime.is_dirty() {
+        "Save your edits before marking resolved"
+    } else {
+        "Stage the file as it is now"
+    };
     if conflicts.is_empty() {
         row.push(if runtime.is_dirty() {
             button::primary("Save")
@@ -1005,13 +1013,8 @@ pub(super) fn conflict_strip<'a>(
         } else {
             button::primary("Mark resolved")
                 .compact()
-                .description("Stage the file as it is now")
-                .on_press_maybe(
-                    // Staging a file that is gone would delete it.
-                    (!runtime.deleted_on_disk()
-                        && runtime.selected_staging_selection(true).is_some())
-                    .then_some(RepositoryAction::StageSelected { card, stage: true }),
-                )
+                .description(mark_resolved_description)
+                .on_press_maybe(mark_resolved_action)
                 .into()
         });
     } else {
@@ -1023,6 +1026,24 @@ pub(super) fn conflict_strip<'a>(
                 .on_press(RepositoryAction::NextChange { card })
                 .into(),
         ]));
+        if runtime.is_dirty() {
+            row.push(
+                button::secondary("Save")
+                    .compact()
+                    .on_press_maybe(runtime.can_save().then_some(RepositoryAction::Save {
+                        card,
+                        overwrite: false,
+                    }))
+                    .into(),
+            );
+        }
+        row.push(
+            button::secondary("Mark resolved")
+                .compact()
+                .description(mark_resolved_description)
+                .on_press_maybe(mark_resolved_action)
+                .into(),
+        );
     }
     Some(
         widget::container(
@@ -2224,21 +2245,13 @@ fn disk_notice<'a>(
             .filter(|error| !document.error_from_document_watch && *error != SAVE_CONFLICT);
         // Autosave is only worth mentioning to someone who has it on.
         let (heading, detail) = match (version.origin, runtime.auto_save) {
-            (DiskVersionOrigin::Recovered, _) if document.older_than_file().is_some() => (
+            (DiskVersionOrigin::Recovered, _) => (
                 if document.error.as_deref() == Some(SAVE_CONFLICT) {
                     "Not saved: choose which version to keep"
                 } else {
                     "Recovered unsaved edits"
                 },
-                "The editor closed before these edits were saved, and the file has changed since. Compare shows how they differ. Keep mine replaces the newer file; Reload takes it, and you can undo that.",
-            ),
-            (DiskVersionOrigin::Recovered, true) => (
-                "Recovered unsaved edits",
-                "The editor closed before these edits were saved. Keep mine saves them; Reload takes the file on disk, and you can undo it.",
-            ),
-            (DiskVersionOrigin::Recovered, false) => (
-                "Recovered unsaved edits",
-                "The editor closed before these edits were saved. Keep mine leaves them for your next save; Reload takes the file on disk, and you can undo it.",
+                "The editor closed before these edits were safely saved, and the file on disk is another version. Compare shows how they differ. Keep mine replaces the file on disk; Reload takes it, and you can undo that.",
             ),
             (DiskVersionOrigin::Undone, true) => (
                 "Older than the file on disk",

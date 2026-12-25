@@ -149,9 +149,16 @@ impl PullRequest {
     /// Whether it merges into its base without conflicts: `None` while
     /// GitHub is still working that out, or where a listing did not ask.
     pub fn merges_cleanly(&self) -> Option<bool> {
-        match self.mergeable.as_ref()?.0.as_str() {
-            "MERGEABLE" => Some(true),
-            "CONFLICTING" => Some(false),
+        match self.mergeable.as_ref().map(|state| state.0.as_str()) {
+            Some("MERGEABLE") => Some(true),
+            Some("CONFLICTING") => Some(false),
+            _ if self
+                .merge_state_status
+                .as_ref()
+                .is_some_and(|state| state.0 == "DIRTY") =>
+            {
+                Some(false)
+            }
             _ => None,
         }
     }
@@ -336,6 +343,28 @@ mod tests {
                 pull_request.check_outcome(),
                 Some(outcome),
                 "{merge_state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn merges_cleanly_reads_conflicting_and_dirty_merge_states() {
+        for (mergeable, merge_state, expected) in [
+            (Some("MERGEABLE"), None, Some(true)),
+            (Some("CONFLICTING"), None, Some(false)),
+            (Some("UNKNOWN"), Some("DIRTY"), Some(false)),
+            (None, Some("DIRTY"), Some(false)),
+            (Some("UNKNOWN"), Some("CLEAN"), None),
+            (None, Some("BLOCKED"), None),
+            (None, None, None),
+        ] {
+            let mut pull_request = fixture_pull_request(7);
+            pull_request.mergeable = mergeable.map(|state| RemoteValue(state.into()));
+            pull_request.merge_state_status = merge_state.map(|state| RemoteValue(state.into()));
+            assert_eq!(
+                pull_request.merges_cleanly(),
+                expected,
+                "mergeable={mergeable:?}, merge_state={merge_state:?}"
             );
         }
     }

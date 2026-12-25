@@ -1089,6 +1089,7 @@ impl<'a> View<'a> {
                         space::L,
                     ]))),
                 )
+                .id(widget::Id::new("worktrees.list"))
                 .direction(iced::widget::scrollable::Direction::Vertical(
                     design::scrollbar(),
                 ))
@@ -2030,6 +2031,42 @@ impl<'a> View<'a> {
         .into()
     }
 
+    /// The way to start a worktree from this checkout's branch, greyed with a
+    /// reason when `HEAD` is detached or unborn.
+    fn new_worktree_from_branch_item(
+        project: &'a SidebarProject,
+        worktree: &'a SidebarWorktree,
+    ) -> Element<'a, Action> {
+        let branch = worktree.branch.as_deref().filter(|_| !worktree.detached);
+        let title = "New worktree from this branch…";
+        let press = Action::Sidebar(SidebarAction::ProjectCommand {
+            project_id: project.id,
+            worktree_id: Some(worktree.id),
+            command: ProjectCommand::NewWorktreeFromBranch,
+        });
+        let (detail, name, action) = match branch {
+            None => {
+                let reason = "Detached HEAD has no branch";
+                (reason.to_owned(), format!("{title}. {reason}"), None)
+            }
+            Some(_) if worktree.unborn => {
+                let reason =
+                    crate::sidebar::unborn_worktree_reason(project.default_remote.as_deref());
+                let name = format!("{title}. {reason}");
+                (reason, name, None)
+            }
+            Some(branch) => (
+                format!("Starting at {branch}"),
+                title.to_owned(),
+                Some(press.clone()),
+            ),
+        };
+        popover_item(Icon::WorktreeAdd.handle(), title, detail, press)
+            .name(name)
+            .on_press_maybe(action)
+            .into()
+    }
+
     /// The way to a worktree's pull request, or to creating one, which is
     /// greyed with its reason while GitHub refuses it. A pull request already
     /// known opens either way.
@@ -2146,24 +2183,7 @@ impl<'a> View<'a> {
                 .into(),
             );
             if git {
-                let (detail, action) = match branch {
-                    None => ("Detached HEAD has no branch".to_owned(), None),
-                    Some(_) if worktree.unborn => ("Commit something first".to_owned(), None),
-                    Some(branch) => (
-                        format!("Starting at {branch}"),
-                        Some(command(ProjectCommand::NewWorktreeFromBranch)),
-                    ),
-                };
-                items.push(
-                    popover_item(
-                        Icon::WorktreeAdd.handle(),
-                        "New worktree from this branch…",
-                        detail,
-                        command(ProjectCommand::NewWorktreeFromBranch),
-                    )
-                    .on_press_maybe(action)
-                    .into(),
-                );
+                items.push(Self::new_worktree_from_branch_item(project, worktree));
                 items.extend(self.pull_request_item(project, worktree));
             }
             items.push(self.reveal_item(command(ProjectCommand::Reveal)));

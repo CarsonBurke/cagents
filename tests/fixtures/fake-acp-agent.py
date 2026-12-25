@@ -9,7 +9,8 @@ copy the shapes of Antigravity 1.5.15's and Muse 1.4.23's `initialize` and
 `acp --disable-telemetry` are accepted and ignored, but for Antigravity's
 `--app-data-dir DIR`, which keeps that process's conversations apart from
 the ones it lists otherwise, as `agy` keeps them in ~/.gemini/DIR rather
-than ~/.gemini/antigravity-cli.
+than ~/.gemini/antigravity-cli, and `--cli_dir_name DIR`, the private
+settings it was started with: without them it exits at once.
 
 Each conversation is saved under the explicitly supplied FAKE_ACP_STATE
 inside a marked fixture home as the session updates it sent, so
@@ -394,16 +395,32 @@ def wait_for_pipe_marker(path, present):
     return True
 
 
+def agy_settings_path():
+    """The settings this process was started to read: the account's, or the
+    private ones `--cli_dir_name` names. What real agy does without the
+    latter is not recorded. This one stops, so that a chat whose pinned
+    settings got lost fails instead of appearing to ask as it should."""
+    name = None
+    for index, argument in enumerate(ARGS):
+        if argument == "--cli_dir_name" and index + 1 < len(ARGS):
+            name = ARGS[index + 1]
+        elif argument.startswith("--cli_dir_name="):
+            name = argument.split("=", 1)[1]
+    if name is None:
+        return AGY_DATA / "settings.json"
+    # agy cleans the joined path by its text, before any link in it counts.
+    settings = Path(os.path.normpath(AGY_DATA / name)) / "settings.json"
+    if not settings.is_file():
+        print("agy (fixture): the private settings named at launch are missing",
+              file=sys.stderr, flush=True)
+        raise SystemExit(1)
+    return settings
+
+
 def agy_proceeds_without_asking():
     if "--dangerously-skip-permissions" in ARGS:
         return True
-    cli_directory = AGY_DATA
-    for index, argument in enumerate(ARGS):
-        if argument == "--cli_dir_name" and index + 1 < len(ARGS):
-            cli_directory = AGY_DATA / ARGS[index + 1]
-        elif argument.startswith("--cli_dir_name="):
-            cli_directory = AGY_DATA / argument.split("=", 1)[1]
-    settings = require_fixture_home("HOME", cli_directory / "settings.json")
+    settings = require_fixture_home("HOME", agy_settings_path())
     try:
         return json.loads(settings.read_text()).get("toolPermission") == "always-proceed"
     except FileNotFoundError:
@@ -1894,6 +1911,8 @@ if __name__ == "__main__":
     if SHAPE == "agy" and marked("launches"):
         with open_fixture_write("FAKE_ACP_STATE", Path(MARKS) / "launches", "a") as launches:
             launches.write(json.dumps(sys.argv[1:]) + "\n")
+    if SHAPE == "agy":
+        agy_settings_path()
     try:
         Agent().run()
     except (BrokenPipeError, KeyboardInterrupt):
