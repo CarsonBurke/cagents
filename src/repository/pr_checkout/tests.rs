@@ -72,6 +72,11 @@ fn run_git(directory: &Path, args: &[&str]) -> Output {
             "init.templateDir=",
             "-c",
             "commit.gpgsign=false",
+            // Its background run would prune a worktree a test is adding.
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
         ])
         .arg("-C")
         .arg(directory)
