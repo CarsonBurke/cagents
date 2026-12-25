@@ -851,6 +851,7 @@ mod tests {
     }
 
     /// One that crashed as it opened, or lost power, is reaped like any other.
+    #[cfg(any(feature = "ui", feature = "host"))]
     #[test]
     fn the_mark_of_a_window_that_ended_early_does_not_keep_it() {
         const HOUR: Duration = Duration::from_secs(3600);
