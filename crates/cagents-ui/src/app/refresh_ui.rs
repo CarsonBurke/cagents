@@ -2277,6 +2277,99 @@ mod tests {
         assert_eq!(source.failure(), Some("Lost the connection to poll-test."));
     }
 
+    /// A pane that works in another folder than its workspace's shows that
+    /// folder without the window being bound to it, focused or not. Its
+    /// filter searches the folder once typing pauses, as the bound one does.
+    #[test]
+    fn a_filter_typed_over_another_folder_than_the_workspaces_searches_it() {
+        use super::super::context_sections::{Action as ContextAction, WorkspaceView};
+
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_filter_typed_over_another_folder_than_the_workspaces_searches_it",
+        ) {
+            return;
+        }
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let directory = app.inspected_directory(card).unwrap().to_path_buf();
+        for folder in [PathBuf::from("/remote/notes"), directory.clone()] {
+            app.sidebar_model.projects.push(
+                SidebarProject::new(
+                    ProjectId::new(),
+                    RepositoryId::new(),
+                    "Folder".into(),
+                    folder,
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .with_kind(ProjectKind::Folder),
+            );
+        }
+        app.active_workspace = Some("/remote/notes".into());
+        let _ = app.workspace.resize_viewport(1_600.0);
+        app.open_pane_inspector_now(card);
+        drop(app.handle_context_section(ContextAction::Show(WorkspaceView::Files)));
+        drop(app.rebind_source_control());
+        let bound = app.sidebar_model.source_control.as_ref().unwrap();
+        assert_eq!(bound.key.canonical_path, PathBuf::from("/remote/notes"));
+        let key = app.sidebar_model.worktree_at(&directory).unwrap();
+        let first = app.inspector_sources.entries[&key].generation;
+
+        let mut due = Instant::now();
+        for query in ["t", "to"] {
+            drop(app.update(Message::InspectorSidebar(
+                card,
+                SidebarAction::FilesQueryChanged {
+                    key: key.clone(),
+                    query: query.into(),
+                },
+            )));
+            let entry = &app.inspector_sources.entries[&key];
+            assert!(entry.cancel.is_none(), "not searched at every key");
+            assert!(entry.model.is_reloading(), "the pane says it searches");
+            let next = entry.read_at.expect("the folder is searched");
+            assert!(next >= due && next < Instant::now() + Duration::from_secs(1));
+            due = next;
+        }
+        let land = |app: &mut Cagents, request, query: &str| {
+            let found = repository_widget::RepositoryFile {
+                path: format!("{query}.md").into(),
+                ..Default::default()
+            };
+            let result = source_control_ui::folder_read(
+                key.clone(),
+                None,
+                query.into(),
+                Ok(repository_widget::FileMatches::listing(vec![found])),
+            );
+            drop(app.update(Message::SecondaryDirectoryFilesLoaded {
+                key: key.clone(),
+                request,
+                result,
+            }));
+        };
+        // The read that showing the folder began is for no filter.
+        land(&mut app, first, "");
+        let entry = &app.inspector_sources.entries[&key];
+        assert!(entry.model.folder_listing().is_none());
+        assert_eq!(entry.read_at, Some(due));
+
+        drop(app.update(Message::RefreshUi(Action::SecondarySourcesDue(due))));
+        let entry = &app.inspector_sources.entries[&key];
+        assert!(entry.cancel.is_some(), "typing paused");
+        let request = entry.generation;
+        land(&mut app, request, "to");
+        let entry = &app.inspector_sources.entries[&key];
+        assert_eq!(entry.model.folder_listing().unwrap().query, "to");
+        assert!(!entry.model.is_reloading());
+        assert_eq!(entry.read_at, None, "its results stand");
+
+        // Until the window is returned to.
+        app.device_source_activity(true);
+        let due = app.inspector_sources.read_due().expect("searched again");
+        assert!(due <= Instant::now());
+    }
+
     /// Without rows to keep, a failure is what the pane shows, and it is
     /// still tried again.
     #[test]
