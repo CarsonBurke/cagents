@@ -1051,12 +1051,14 @@ impl Cagents {
                     if matches!(
                         operation,
                         "connect to cagents daemon" | "attach hosted terminal"
-                    ) && self.has_terminal_transfer(card)
-                    {
-                        // It goes with this connection.
-                        paste_lost = true;
-                        self.notices
-                            .record(terminal_notices::paste_held_notice(card, &pane));
+                    ) {
+                        self.note_terminal_lost(card);
+                        if self.has_terminal_transfer(card) {
+                            // It goes with this connection.
+                            paste_lost = true;
+                            self.notices
+                                .record(terminal_notices::paste_held_notice(card, &pane));
+                        }
                     }
                     if operation == "connect to cagents daemon"
                         && let Some(proof) = terminal_continuity(self.card_state(card))

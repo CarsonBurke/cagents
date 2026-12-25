@@ -1400,6 +1400,7 @@ impl Cagents {
         self.terminal_close_state.hidden.remove(&card);
         self.terminal_close_state.closed_cards.remove(&card);
         self.terminal_close_state.proven_gone_cards.remove(&card);
+        self.input_focus.lost_terminals.remove(&card);
         if self.input_focus.keyboard_owed == Some(card) {
             self.input_focus.keyboard_owed = None;
         }

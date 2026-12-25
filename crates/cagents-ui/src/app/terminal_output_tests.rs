@@ -2850,8 +2850,8 @@ fn press(app: &mut Cagents, key: super::tests::KeyPress) {
     drop(app.update(key.message(false)));
 }
 
-/// `card`'s terminal is attached again, with nobody asking for it.
-fn attached_again(app: &mut Cagents, card: CardId) -> Peer {
+/// `card`'s terminal is attached again, by `intent`.
+fn attached_again(app: &mut Cagents, card: CardId, intent: TerminalStartIntent) -> Peer {
     let CardKind::Terminal(session) = app.card_state(card).unwrap().kind.clone() else {
         panic!("a terminal card")
     };
@@ -2869,7 +2869,7 @@ fn attached_again(app: &mut Cagents, card: CardId) -> Peer {
             spawned: false,
             save_failure: None,
         }),
-        Some(TerminalStartIntent::Background),
+        Some(intent),
     ));
     assert!(matches!(
         app.cards.get(&card),
@@ -2891,7 +2891,7 @@ fn typing_waits_for_a_terminal_that_is_attached_again() {
     assert_eq!(told_of_lost_typing(&app), 1);
     typing_pauses(&mut app);
 
-    let _peer = attached_again(&mut app, card);
+    let _peer = attached_again(&mut app, card, TerminalStartIntent::Background);
     assert!(
         !app.pane_takes_keys(card, true),
         "what arrived of a command must not run by Enter alone"
@@ -2899,6 +2899,20 @@ fn typing_waits_for_a_terminal_that_is_attached_again() {
     press(&mut app, KeyPress::named(Named::Enter));
     typing_pauses(&mut app);
     assert!(app.pane_takes_keys(card, true), "a new command can");
+}
+
+/// Enter on Retry has the terminal attached; the next one must not run what
+/// arrived of a command before.
+#[test]
+fn typing_pauses_for_a_terminal_the_person_had_attached_again() {
+    let (mut app, card, _lost) = lost_in_front();
+    drop(app.update(Message::Landing(keyboard_focus::LandingEvent::Pressed)));
+    assert!(!app.landed_on(card));
+
+    let _peer = attached_again(&mut app, card, TerminalStartIntent::Retry);
+    assert!(!app.pane_takes_keys(card, true));
+    typing_pauses(&mut app);
+    assert!(app.pane_takes_keys(card, true));
 }
 
 /// Someone who paused as asked and types anew loses that too, and hears of it.
