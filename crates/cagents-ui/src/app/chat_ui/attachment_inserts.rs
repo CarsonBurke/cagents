@@ -1478,14 +1478,16 @@ impl Runtime {
 }
 
 impl Cagents {
-    /// Whether a chat, shown, parked or being replaced, holds something of
-    /// this computer that its device hasn't received.
+    /// Whether a chat, shown, parked, being replaced or closed, holds
+    /// something of this computer that its device hasn't received. A closed
+    /// chat offers it again when it reopens.
     pub(in crate::app) fn chats_owe_device(&self) -> bool {
         let shown = self.cards.values().filter_map(|card| match card {
             CardRuntime::Chat(runtime) => Some(runtime),
             _ => None,
         });
         !self.chat_ui.unsent_attachments.is_empty()
+            || !self.chat_ui.kept_attachments.is_empty()
             || shown
                 .chain(self.chat_ui.parked.values())
                 .any(|runtime| runtime.attachment_inserts.owes_device())

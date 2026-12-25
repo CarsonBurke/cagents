@@ -16608,6 +16608,12 @@ fn a_device_window_holds_what_it_has_yet_to_send() {
         .insert(card, runtime.attachment_inserts.left_unsent().unwrap());
     assert!(app.holds_local_files(), "its chat is being replaced");
     app.chat_ui.unsent_attachments.clear();
+    assert!(!app.holds_local_files());
+    app.chat_ui
+        .kept_attachments
+        .insert(card, runtime.attachment_inserts.left_unsent().unwrap());
+    assert!(app.holds_local_files(), "its chat closed and can reopen");
+    app.chat_ui.kept_attachments.clear();
     app.cards.insert(card, CardRuntime::Chat(runtime));
 
     drop(app.update(Message::ChatUi(Action::CancelAttachmentTransfers(target))));
