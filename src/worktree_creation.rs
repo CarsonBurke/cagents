@@ -100,8 +100,10 @@ pub enum Request {
         worktree: PathBuf,
         plan: SetupPlan,
     },
-    /// What checking a pull request out would do. Changes no checkout, though
-    /// it adds the pull request's source as a remote where none names it.
+    /// What checking a pull request out would do. It adds the pull request's
+    /// source as a remote where none names it. If an earlier checkout of it was
+    /// interrupted, it first finishes updating that worktree's files and
+    /// unlocks it. It changes no other checkout.
     PreparePullRequest(CheckoutTarget),
     /// Brings a confirmed existing checkout to the pull request's head.
     ReconcilePullRequest(Box<ExistingPrCheckoutPlan>),
@@ -253,7 +255,7 @@ impl Request {
             | Self::Start { .. }
             | Self::Cancel { .. }
             | Self::PrepareSetup { .. }
-            // Adds the pull request's source as a remote where none names it.
+            // Adds a remote, and finishes an interrupted checkout.
             | Self::PreparePullRequest(_)
             | Self::ReconcilePullRequest(_) => true,
         }
