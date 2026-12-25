@@ -368,7 +368,6 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
         || matches!(
             message,
             Message::KeyEvent { .. }
-                | Message::Viewport { .. }
                 | Message::NewWindow
                 | Message::WindowCloseRequested(_)
                 | Message::CancelTransientWorkClose
@@ -439,6 +438,9 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::CandidatesSelection(_)
         )
         || matches!(message, Message::MergePullRequest(action) if !action.is_answer())
+        // The strip reports its width on every frame until it is kept.
+        || matches!(message, Message::Viewport { event, .. }
+            if !matches!(event, WorkspaceViewportEvent::Resized(_)))
 }
 
 pub(super) fn focused_save_in_flight(

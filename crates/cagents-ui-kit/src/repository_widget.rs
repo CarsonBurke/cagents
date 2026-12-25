@@ -1463,6 +1463,14 @@ impl RepositoryAction {
                 | Self::ReadingDue { .. }
                 | Self::MarkdownDue { .. }
                 | Self::DiagramsRendered { .. }
+                // The comparison asks for its rows' heights on every frame
+                // until it has them, and draws the next frame to ask again.
+                | Self::MeasureDiffWrap { .. }
+                | Self::DiffWrapMeasured { .. }
+                | Self::DiffAnnotations { .. }
+                // The search field reports once that the keyboard left it,
+                // as for the dialog that took it.
+                | Self::FindInputFocus { focused: false, .. }
         )
     }
 }

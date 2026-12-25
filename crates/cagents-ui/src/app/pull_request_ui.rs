@@ -216,6 +216,8 @@ impl Action {
                 | Self::MemoryLoaded(..)
                 | Self::SaveMemory
                 | Self::MemorySaved(..)
+                // A timer that fires once.
+                | Self::CopySettled { .. }
         )
     }
 }
@@ -1606,7 +1608,12 @@ pub(super) mod tests {
             at: at - Duration::from_millis(1),
         }));
         assert!(app.work_copied(chat), "an earlier copy's timer leaves it");
-        drop(app.handle_pull_request_ui(Action::CopySettled { card: chat, at }));
+        // The timer fires once, also under a dialog opened since.
+        app.settings_ui.reset_confirm = true;
+        drop(app.update(Message::PullRequestUi(Action::CopySettled {
+            card: chat,
+            at,
+        })));
         assert!(!app.work_copied(chat));
     }
 
