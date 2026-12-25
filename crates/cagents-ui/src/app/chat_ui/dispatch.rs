@@ -1192,7 +1192,6 @@ impl Cagents {
             Action::Ready(target, ready) => {
                 let task = self.handle_chat_ready(target, ready);
                 self.end_unstarted_idle_resume(target);
-                self.advance_start_line();
                 return task;
             }
             Action::ChatCloseAccepted(target, handoff) => {

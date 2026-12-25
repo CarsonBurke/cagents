@@ -179,8 +179,6 @@ pub use draft_permissions::DraftPermissionReading;
 use draft_permissions::*;
 use pull_request_labels::LabelSources;
 #[cfg(test)]
-pub(super) use start_line::{answer_for_test, take_every_slot_for_test};
-#[cfg(test)]
 pub(super) use test_helpers::*;
 mod continue_on;
 mod cut_off;
@@ -1659,6 +1657,10 @@ impl State {
                 .values_mut()
                 .map(|runtime| runtime.change_syntax_theme(theme)),
         )
+    }
+
+    pub(super) fn transition_pending(&self) -> bool {
+        !self.phases.is_empty() || !self.abandoned.is_empty() || !self.retiring.is_empty()
     }
 
     /// Whether a closed chat's conversation is still being stopped. Its pane
