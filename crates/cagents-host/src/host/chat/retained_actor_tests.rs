@@ -6553,8 +6553,16 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
             .unwrap();
     }
 
-    // Hidden, the finished chat makes room.
+    // A window that holds follow-ups for the chat would have none to send
+    // them to.
     set_visible(first, false);
+    host.held_followups().set_held(first, 9, true);
+    let refused = start(1).unwrap_err();
+    assert_eq!(refused.code, ProtocolErrorCode::ChatCapacity, "{refused:?}");
+    assert!(!first_handle.is_completed());
+    host.held_followups().set_held(first, 9, false);
+
+    // Hidden, the finished chat makes room.
     let second = start(1).unwrap();
     assert!(first_handle.is_completed() && first_handle.attachment_snapshot().exited);
     assert!(!first_handle.owns_work());

@@ -360,7 +360,24 @@ fn can_stop(state: &HostState, id: TerminalId, record: &Record) -> bool {
         && !state.native_closing.contains_key(&id)
         && !state.chat_handoffs.contains_key(&id)
         && !state.chat_close_reservations.contains_key(&id);
-    settled && untouched
+    settled && untouched && !input_waits(state, id, record)
+}
+
+/// Whether something is still to be given to the running provider: follow-ups
+/// a window holds until it can send them, a compaction, or a command the
+/// daemon has begun.
+fn input_waits(state: &HostState, id: TerminalId, record: &Record) -> bool {
+    state.held_followups.is_held(id)
+        || state
+            .services
+            .mailbox()
+            .is_some_and(|courier| courier.has_pending_compaction(id))
+        || state
+            .chat_work_instances
+            .get(&id)
+            .is_some_and(|(instance, work)| {
+                *instance == record.execution_instance() && work.has_pending()
+            })
 }
 
 /// `id`'s agent, if any, when stopping it holds up nothing the daemon owes

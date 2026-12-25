@@ -58,23 +58,11 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
     let handle = &record.handle();
     let generation = handle.resident_generation();
     let outdated_actor = is_outdated_actor(record);
-    if state.held_followups.is_held(id)
-        || state
-            .services
-            .mailbox()
-            .is_some_and(|courier| courier.has_pending_compaction(id))
-        || state
-            .chat_work_instances
-            .get(&id)
-            .is_some_and(|(instance, work)| {
-                *instance == record.execution_instance() && work.has_pending()
-            })
-        || !match record.session().launch.provider {
-            Provider::Claude | Provider::Antigravity => true,
-            Provider::Codex => cfg!(target_os = "linux") && record.session().owns_codex_listener(),
-            _ => false,
-        }
-        || !can_stop(state, id, record)
+    if !match record.session().launch.provider {
+        Provider::Claude | Provider::Antigravity => true,
+        Provider::Codex => cfg!(target_os = "linux") && record.session().owns_codex_listener(),
+        _ => false,
+    } || !can_stop(state, id, record)
         || (!outdated_actor && !handle.supports_provider_retirement())
         || handle.confirmed_session_id().is_none()
         || handle.failure().is_some()
@@ -114,17 +102,7 @@ fn exited_outdated_candidate(
         || state.native_closing.contains_key(&id)
         || state.chat_handoffs.contains_key(&id)
         || state.chat_close_reservations.contains_key(&id)
-        || state.held_followups.is_held(id)
-        || state
-            .services
-            .mailbox()
-            .is_some_and(|courier| courier.has_pending_compaction(id))
-        || state
-            .chat_work_instances
-            .get(&id)
-            .is_some_and(|(instance, work)| {
-                *instance == record.execution_instance() && work.has_pending()
-            })
+        || input_waits(state, id, record)
         || handle.confirmed_session_id().is_none()
         || handle.failure().is_some()
     {
