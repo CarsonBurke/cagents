@@ -841,10 +841,6 @@ BUNDLE_MARKER="<!-- source_commit=$SOURCE_COMMIT release-metadata.json=$BUNDLE_H
 NOTES=$WORK_DIR/release-notes.txt
 PLATFORMS='Windows and macOS builds are not provided.'
 if "$MACOS"; then PLATFORMS='Windows builds are not provided; macOS is below.'; fi
-# The release users update from. The first release after v0.2.4 carries its
-# upgrade guidance, whatever its number: v0.2.5 was tagged but never published.
-NEWEST_EARLIER=
-if ((${#EARLIER[@]})); then NEWEST_EARLIER=${EARLIER[-1]%% *}; fi
 # The signed notes lead with the summary the tagged source had. The body
 # leads with SUMMARY instead, so it takes only their changes after it.
 if [[ -n $SUMMARY ]]; then
@@ -873,27 +869,6 @@ Git 2.36 or newer. $PLATFORMS
 Installed builds verify the release signature before offering an update.
 
 EOF
-    if [[ $NEWEST_EARLIER == v0.2.4 ]]; then
-        cat <<'EOF'
-If you installed the full Linux v0.2.4 build with `install.sh`, you can
-update in the app or use the stopped terminal procedure below.
-EOF
-        if "$MACOS"; then
-            cat <<'EOF'
-If you installed v0.2.4 with `install-macos.sh`, use the stopped terminal
-update below.
-EOF
-        fi
-        cat <<'EOF'
-
-Before a stopped update, save your work, finish or close every hosted
-session, and quit all cagents windows. Run
-`cagents --no-start daemon stop --require-empty` in a system terminal and
-confirm that `cagents --no-start daemon status` reports stopped before
-installing. If you used a custom `--prefix`, pass the same path when updating.
-
-EOF
-    fi
     if "$APPIMAGE"; then
         cat <<EOF
 Download [${APPIMAGE_PAYLOADS[0]}](https://github.com/$REPOSITORY/releases/download/$TAG/${APPIMAGE_PAYLOADS[0]}).

@@ -1154,19 +1154,6 @@ class PublisherSignatures(unittest.TestCase):
         self.assertIn(f"{unpack[0]}\n./ceditor-0.2.4/bin/ceditor\n", notes)
         self.assertTrue(os.access(downloads / "ceditor-0.2.4/bin/ceditor", os.X_OK))
 
-    def test_v025_release_notes_describe_the_v024_upgrade_by_platform(self):
-        self.drafted()
-        path = self.directory / "github/releases/v0.2.5/release.json"
-        notes = json.loads(path.read_text())["body"]
-        guidance, linux_install, _ = notes.split("```sh\n", 2)
-        self.assertIn("If you installed the full Linux v0.2.4 build with `install.sh`", guidance)
-        self.assertIn("update in the app or use the stopped terminal procedure below.", guidance)
-        self.assertIn("If you installed v0.2.4 with `install-macos.sh`, use the stopped terminal\nupdate below.", guidance)
-        self.assertIn("cagents --no-start daemon stop --require-empty", guidance)
-        self.assertIn("cagents --no-start daemon status", guidance)
-        self.assertIn("If you used a custom `--prefix`, pass the same path", guidance)
-        self.assertNotIn("--restart-daemon", linux_install)
-
     def test_terminal_install_notes_stop_after_the_first_failed_transfer(self):
         self.drafted()
         path = self.directory / "github/releases/v0.2.5/release.json"
