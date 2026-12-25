@@ -1810,24 +1810,28 @@ fn an_end_no_holder_noted_is_only_an_end() {
 
 /// A holder whose daemon is lost without a Release still exits once its
 /// provider is stopped, even when it can no longer record the release:
-/// a removed runtime directory once kept one retrying for 20 hours.
+/// a removed runtime directory once kept one retrying for 20 hours. So does
+/// one with a confirmed conversation, whose close was answered as failed.
 #[test]
 fn a_lost_holder_exits_when_its_release_cannot_be_recorded() {
     const STAGE: &str = "CAGENTS_NATIVE_HOLDER_UNRECORDED_TEST";
     if std::env::var_os(STAGE).is_none() {
-        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "chat::native_holder::transport::tests::a_lost_holder_exits_when_its_release_cannot_be_recorded", "--nocapture"])
-            .env(STAGE, "1").env("XDG_RUNTIME_DIR", directory.path())
-            .env("XDG_DATA_HOME", directory.path().join("data"))
-            .output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        for stage in ["unconfirmed", "confirmed"] {
+            let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "chat::native_holder::transport::tests::a_lost_holder_exits_when_its_release_cannot_be_recorded", "--nocapture"])
+                .env(STAGE, stage).env("XDG_RUNTIME_DIR", directory.path())
+                .env("XDG_DATA_HOME", directory.path().join("data"))
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{stage}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         return;
     }
+    let confirmed = std::env::var(STAGE).unwrap() == "confirmed";
     let mut source = super::super::tests::recovery().source;
     let boot = crate::daemon::read_boot_id().unwrap();
     source.proof.as_mut().unwrap().boot_id = boot.clone();
@@ -1861,10 +1865,31 @@ fn a_lost_holder_exits_when_its_release_cannot_be_recorded() {
         "an unconfirmed server ends with its daemon"
     );
     let record = holder.identity.record.clone();
-    // Where the receipt and record would go is gone, as when a test's
-    // fixture is removed while its holder is still stopping.
-    std::fs::remove_dir_all(registry::directory(Kind::Native).unwrap()).unwrap();
-    // The daemon is lost: its control connection closes without a Release.
+    if confirmed {
+        holder
+            .confirm(
+                uuid::Uuid::new_v4().to_string(),
+                super::super::tests::server_identity(),
+                record.root.clone(),
+            )
+            .unwrap();
+        assert!(holder.is_durable());
+    }
+    // A file stands where the receipts go, so none can be written. A missing
+    // directory would only be made again.
+    let receipts = registry::directory(Kind::Native).unwrap();
+    std::fs::remove_dir_all(&receipts).unwrap();
+    std::fs::write(&receipts, b"").unwrap();
+    if confirmed {
+        let control = holder.control.as_ref().unwrap();
+        send(control, &Request::Release, TIMEOUT).unwrap();
+        assert!(matches!(
+            receive(control, CLOSE_TIMEOUT).unwrap(),
+            Some(Report::Failed(_))
+        ));
+    }
+    // The daemon is lost: its control connection closes without a Release
+    // that was recorded.
     holder.release_on_drop = false;
     drop(holder);
     let deadline = Instant::now() + Duration::from_secs(15);

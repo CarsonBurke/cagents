@@ -2,7 +2,7 @@ use super::shared_views::RetainedEditorBlocker;
 use super::*;
 use crate::{
     repository::{BranchComparison, HeadState, Oid, ValidatedRefName},
-    repository_widget::{DiffBasisRefusal, DiffStart},
+    repository_widget::{DiffBasisRefusal, DiffKeyboard, DiffStart},
     sidebar::{
         BranchChanges, BranchChangesModel, ReviewEntry, ReviewFile, ReviewPosition, ReviewScope,
     },
@@ -12,9 +12,9 @@ use std::sync::Arc;
 /// The fixed shortcut that stages or unstages, which a diff's header action
 /// answers to.
 const STAGE_SHORTCUT: &str = "Stage / unstage the open file";
-/// How soon after the last file a press is still part of the click that
-/// staged it.
-const DOUBLE_PRESS: Duration = Duration::from_millis(400);
+/// How soon after a press another is still part of the same double click, and
+/// not meant for what the first one brought up.
+pub(super) const DOUBLE_PRESS: Duration = Duration::from_millis(400);
 
 /// A "Save and stage" waiting on its save: what to stage when the save
 /// lands, and where to go next.
@@ -47,8 +47,10 @@ fn comparison_state(
     let shown = runtime.selected_diff_basis();
     if runtime.reviewed_basis() != shown {
         return Some(match shown {
-            DiffBasis::HeadToIndex => ("Staged", "This change is staged now"),
-            DiffBasis::IndexToWorktree => ("Unstaged", "This change isn’t staged any more"),
+            DiffBasis::HeadToIndex => ("Staged", "This shows the file’s staged changes now"),
+            DiffBasis::IndexToWorktree => {
+                ("Unstaged", "This shows the file’s unstaged changes now")
+            }
             _ if runtime.followed_commit_is_gone() => (
                 "Not on this branch",
                 "The commit this change was in isn’t on the branch that’s checked out",
@@ -133,6 +135,9 @@ pub enum Action {
         identity: Identity,
         result: Result<Box<BranchComparison>, String>,
     },
+    /// The comparison in this pane has nothing left to read and nothing has
+    /// the keyboard, or `None` where the person has put it somewhere.
+    DiffFinished(Option<CardId>),
 }
 
 /// Whether the checked-out branch is `base` itself, or the local branch of
@@ -358,11 +363,16 @@ impl Cagents {
     }
 
     pub(super) fn update_branch_ui(&mut self, action: Action) -> Task<Message> {
-        let Action::Loaded {
-            generation,
-            identity,
-            result,
-        } = action;
+        let (generation, identity, result) = match action {
+            Action::Loaded {
+                generation,
+                identity,
+                result,
+            } => (generation, identity, result),
+            Action::DiffFinished(card) => {
+                return card.map_or_else(Task::none, |card| self.leave_finished_diff(card));
+            }
+        };
         let current = self.branch_ui.pending.as_ref().is_some_and(|pending| {
             pending.generation == generation && pending.identity == identity
         });
@@ -690,6 +700,68 @@ impl Cagents {
         };
         (runtime.shows_diff() && runtime.selected_path() == Some(reviewed.path.as_path()))
             .then_some(reviewed.opener)
+    }
+
+    /// Moves the keyboard on once the diff's text that had it has left the
+    /// screen: back into the text where the pane shows some again, as after a
+    /// step to another file, or else to the pane. A file with nothing left to
+    /// read gives it to the row it was opened from.
+    pub(super) fn settle_diff_keyboard(&mut self) -> Task<Message> {
+        let focused = self.workspace.focused();
+        for (card, runtime) in &self.cards {
+            if focused != Some(*card)
+                && let CardRuntime::Repository(runtime) = runtime
+            {
+                runtime.release_diff_keyboard();
+            }
+        }
+        let Some(card) = focused.filter(|card| self.card_holds_keyboard(*card)) else {
+            return Task::none();
+        };
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return Task::none();
+        };
+        let text = repository_widget::diff_focus_id(card);
+        match runtime.settle_diff_keyboard() {
+            None => Task::none(),
+            Some(DiffKeyboard::Text) => {
+                workspace_widget::focus_after_loading(self.card_header_widget_id(card), text)
+                    .map(cosmic::Action::App)
+            }
+            // The person may have chosen a control while Git was answering.
+            Some(DiffKeyboard::Finished) if self.review_opener(card).is_some() => {
+                workspace_widget::offer_focus(
+                    [text.clone(), text],
+                    self.card_keyboard_focus(card),
+                    Message::BranchUi(Action::DiffFinished(Some(card))),
+                    Message::BranchUi(Action::DiffFinished(None)),
+                )
+                .map(cosmic::Action::App)
+            }
+            Some(DiffKeyboard::Finished | DiffKeyboard::Pane) => {
+                workspace_widget::focus_if_unheld(self.card_keyboard_focus(card))
+                    .map(cosmic::Action::App)
+            }
+        }
+    }
+
+    /// Goes back to the row the comparison in `card` was opened from, now
+    /// that it has nothing left to read and nothing has the keyboard.
+    fn leave_finished_diff(&mut self, card: CardId) -> Task<Message> {
+        if self.workspace.focused() != Some(card) || !self.card_holds_keyboard(card) {
+            return Task::none();
+        }
+        let shows_text = matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
+            if runtime.diff_focus_target(card).is_some());
+        let row = if shows_text {
+            None
+        } else {
+            self.return_to_review_row()
+        };
+        row.unwrap_or_else(|| {
+            workspace_widget::focus_if_unheld(self.card_keyboard_focus(card))
+                .map(cosmic::Action::App)
+        })
     }
 
     /// Gives the keyboard back to the row the focused comparison was opened
@@ -1031,7 +1103,6 @@ impl Cagents {
         // An agent that staged the file being read leaves the button as it
         // was, with nothing to do: a press meant to stage must not unstage.
         let shown = runtime.selected_diff_basis();
-        let moved = runtime.reviewed_basis() != shown;
         let offered = if shown.is_immutable() {
             shown
         } else {
@@ -1063,12 +1134,8 @@ impl Cagents {
         };
         let disabled_reason = if source.is_some_and(|source| !source.accepts_index_changes()) {
             Some("Waiting for Git to finish the last change")
-        } else if moved {
-            Some(if stage {
-                "This change is already staged"
-            } else {
-                "This change is already unstaged"
-            })
+        } else if let Some(reason) = runtime.followed_refusal() {
+            Some(reason)
         } else if runtime.is_saving() {
             Some("Waiting for the save to finish")
         } else if save_first {
@@ -1539,6 +1606,7 @@ mod tests {
             remote_heads: Vec::new(),
             operation: None,
             upstream_replaced: 0,
+            upstream_others: None,
             created_base: None,
         }
     }

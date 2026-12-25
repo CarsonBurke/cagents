@@ -104,6 +104,11 @@ pub(super) fn file_editor_id() -> widget::Id {
     widget::Id::new("device-file-editor")
 }
 
+/// The rendered Markdown shown in the editor's place.
+fn file_preview_id() -> widget::Id {
+    widget::Id::new("device-file-preview")
+}
+
 pub(super) struct State {
     pub open: bool,
     configure: bool,
@@ -140,6 +145,10 @@ pub(super) struct State {
     worktree_source: Option<WorktreeSource>,
     /// A channel's Recreate worktree that the device is carrying out.
     recreating: Option<Recreating>,
+    /// Those the device was asked for and didn't answer, as when the
+    /// connection was lost, by the worktree's path: the next listing of its
+    /// project says whether it was made.
+    unanswered_recreations: BTreeMap<PathBuf, UnansweredRecreation>,
     commit_message: String,
     commit_message_edited: bool,
     /// The folder `commit_message` was typed for.
@@ -149,7 +158,16 @@ pub(super) struct State {
     busy: bool,
     /// The device this window is switching to, until the switch settles.
     switching: Option<String>,
+    /// The device chosen for this window while leaving loses changes. The
+    /// banner asks about them before anything connects.
+    asked_switch: Option<String>,
     ready_switch: Option<OpenedSwitch>,
+    /// Keeps the notice in `ready_switch`'s window that this one is still open.
+    held_report: Option<std::sync::Arc<crate::instance::HeldWindowReport>>,
+    /// Why the last switch or opening asked for didn't go ahead.
+    switch_refusal: Option<SwitchRefusal>,
+    /// The windows that switches to this one left open, by slot.
+    held_windows: BTreeMap<String, crate::instance::HeldWindowNotice>,
     /// How loaded this window's device is, for the status bar.
     pub load: super::device_load_ui::SharedDeviceLoad,
     pub(super) load_watch: Option<super::device_load_ui::LoadWatch>,
@@ -277,11 +295,6 @@ impl State {
         self.probe.retain(&self.disconnected);
         self.statuses.forget(project);
     }
-}
-
-/// The notice a project's read raises when it loses the connection.
-fn lost_read_notice(project: &str, reason: &str) -> String {
-    format!("Couldn’t read project {project}: {reason}")
 }
 
 /// The first wait before a project that lost the connection is read again;
@@ -459,6 +472,15 @@ enum ProjectEntryKind {
     Choose,
     Browse,
     CreatedWorktree,
+    /// Asked to be deleted by a name the window did not list yet.
+    DeletedWorktree,
+}
+
+impl ProjectEntryKind {
+    /// Whether it is one worktree's own path rather than a folder in one.
+    const fn is_worktree(self) -> bool {
+        matches!(self, Self::CreatedWorktree | Self::DeletedWorktree)
+    }
 }
 
 struct ProjectEntry {
@@ -533,9 +555,107 @@ struct Recreating {
     /// the device.
     branch: Option<String>,
     path: PathBuf,
-    /// The device made it; the project is being read again to show it.
+    /// The device made it, or didn't answer; the project is being read again
+    /// to show it.
     reloading: bool,
 }
+
+impl Recreating {
+    fn name(&self) -> String {
+        self.path
+            .file_name()
+            .map_or_else(
+                || self.path.to_string_lossy(),
+                |name| name.to_string_lossy(),
+            )
+            .into_owned()
+    }
+
+    fn made_notice(&self) -> TransientNotice {
+        let name = self.name();
+        TransientNotice::success(
+            Raised::Asked,
+            match &self.branch {
+                Some(branch) => format!("Recreated the {name} worktree on {branch}."),
+                None => format!("Recreated the {name} worktree."),
+            },
+        )
+    }
+}
+
+/// A Recreate whose answer was lost, until a listing of its project shows the
+/// worktree made.
+struct UnansweredRecreation {
+    recreating: Recreating,
+    /// When a listing first found the worktree locked, which Git keeps it
+    /// while it makes it.
+    unfinished_since: Option<Instant>,
+    /// It stayed locked for so long that the window said so, and lists its
+    /// project for it no more.
+    gave_up: bool,
+    /// A listing didn't have it, so the window said it wasn't made. Git may
+    /// only not have come to it yet.
+    denied: bool,
+    /// The listing that is yet to be asked for; one at a time, however often
+    /// the project is listed meanwhile.
+    due: Option<uuid::Uuid>,
+}
+
+impl UnansweredRecreation {
+    fn new(recreating: Recreating) -> Self {
+        Self {
+            recreating,
+            unfinished_since: None,
+            gave_up: false,
+            denied: false,
+            due: None,
+        }
+    }
+
+    /// Has the project listed again after `wait`, unless that is to come.
+    fn list_again(&mut self, wait: Duration) -> Task<Message> {
+        if self.due.is_some() {
+            return Task::none();
+        }
+        let due = uuid::Uuid::new_v4();
+        self.due = Some(due);
+        let path = self.recreating.path.clone();
+        cosmic::task::future(async move {
+            tokio::time::sleep(wait).await;
+            Message::Device(Action::RecreationDue { path, due })
+        })
+    }
+}
+
+/// How a listing that has an unanswered Recreate's worktree shows it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecreationLock {
+    /// Git's own, in the words it has in English.
+    Initializing,
+    /// For another reason, which may be Git's own in another language.
+    Other,
+}
+
+/// How long an unanswered Recreate's worktree may stay locked before the
+/// window says that it wasn't finished: longer than the 30 seconds the device
+/// gives Git.
+const UNFINISHED_RECREATION_LIMIT: Duration = Duration::from_secs(35);
+
+/// How long until the project of an unanswered Recreate found locked for
+/// `waited` is listed again: soon at first, then less often. `None` once Git
+/// has had all the time it gets.
+fn unfinished_recreation_read(waited: Duration) -> Option<Duration> {
+    (waited < UNFINISHED_RECREATION_LIMIT)
+        .then(|| waited.clamp(Duration::from_secs(2), Duration::from_secs(8)))
+}
+
+/// How long after a listing without an unanswered Recreate's worktree its
+/// project is listed once more, in case Git had yet to begin.
+const DENIED_RECREATION_READ: Duration = Duration::from_secs(4);
+
+/// Why Git locks a worktree while it is making it, and leaves it locked if it
+/// is stopped partway. Git says it in its own language.
+const GIT_INITIALIZING: &str = "initializing";
 
 /// Whether a device refused to create a worktree because its starting branch
 /// is gone, in the words `device_service` gives that refusal.
@@ -627,13 +747,18 @@ impl Default for State {
             worktree_branch: String::new(),
             worktree_source: None,
             recreating: None,
+            unanswered_recreations: BTreeMap::new(),
             commit_message: String::new(),
             commit_message_edited: false,
             commit_directory: PathBuf::new(),
             saved_commits: Vec::new(),
             busy: false,
             switching: None,
+            asked_switch: None,
             ready_switch: None,
+            held_report: None,
+            switch_refusal: None,
+            held_windows: BTreeMap::new(),
             load: Default::default(),
             load_watch: None,
             disk_notice: Default::default(),
@@ -932,9 +1057,7 @@ impl Cagents {
             .device_ui
             .entering
             .as_ref()
-            .filter(|entry| {
-                entry.repository == repository && entry.kind != ProjectEntryKind::CreatedWorktree
-            })
+            .filter(|entry| entry.repository == repository && !entry.kind.is_worktree())
             .map(|entry| &entry.path)
             .or_else(|| project.and_then(|project| project.primary.as_ref()))
             .filter(|path| kind == ProjectKind::Git && **path != repository)
@@ -983,7 +1106,27 @@ impl Cagents {
         self.refresh_ui.projects.remove(&project_id);
         self.device_project_reread(project_id);
         let stale = self.device_ui.probe.predates_return(project_id);
-        let task = self.device_project_read_settled(project_id, result);
+        // Git lists a worktree before it has checked its files out.
+        let locked = result.as_ref().ok().map(|navigation| {
+            navigation
+                .worktrees
+                .iter()
+                .filter(|row| row.locked)
+                .map(|row| {
+                    let lock = if row.lock_reason.as_deref() == Some(GIT_INITIALIZING) {
+                        RecreationLock::Initializing
+                    } else {
+                        RecreationLock::Other
+                    };
+                    (row.path.clone(), lock)
+                })
+                .collect::<HashMap<_, _>>()
+        });
+        let settled = self.device_project_read_settled(project_id, result);
+        let recreations = locked.map_or_else(Task::none, |locked| {
+            self.settle_unanswered_recreations(project_id, &locked, Instant::now())
+        });
+        let task = Task::batch([settled, recreations]);
         // Whatever this read found, its row says what it waits for, or
         // stops saying so. A read sent before the device came back, on the
         // connection the outage took, leaves it waiting for the probe's next
@@ -1042,19 +1185,17 @@ impl Cagents {
         if !self.sidebar_model.projects.iter().any(newly) {
             return;
         }
+        let mut waiting = Vec::new();
         for project in self.sidebar_model.projects.iter_mut() {
             if newly(project) {
-                // A notice the read raised before the banner came says what
-                // the banner and the row now say.
-                if let Some(reason) = &project.unreachable
-                    && self.status.as_ref().is_some_and(|notice| {
-                        notice.message == lost_read_notice(&project.name, reason)
-                    })
-                {
-                    self.status = None;
-                }
                 project.awaiting = Some(device.clone());
+                waiting.push(project.id);
             }
+        }
+        // A notice the read raised before the banner came says what the
+        // banner and the row now say.
+        for project in waiting {
+            self.resolve_notice(NoticeKey::ProjectLost(project));
         }
     }
 
@@ -1134,9 +1275,10 @@ impl Cagents {
                         ((newly && !out_of_reach) || project.reloading).then(|| {
                             TransientNotice::warning(
                                 Raised::Background,
-                                lost_read_notice(&project.name, &reason),
+                                format!("Couldn’t read project {}: {reason}", project.name),
                             )
                             .with_details(detail.clone())
+                            .with_key(NoticeKey::ProjectLost(project_id))
                         })
                     }
                     ReadFailure::Failed(_) => {
@@ -1169,8 +1311,14 @@ impl Cagents {
                 crate::workspace_model::repository_display_name(&project.repository, Some(primary))
             })
             .filter(|name| name != &project.name);
-        let records = navigation
+        // A worktree whose folder the device found gone is as removed as one
+        // Git no longer lists, and its channel offers to recreate it. The
+        // record Git keeps says which branch it was on.
+        let (gone, listed) = navigation
             .worktrees
+            .into_iter()
+            .partition::<Vec<_>, _>(crate::device_service::NavigationWorktree::folder_gone);
+        let records = listed
             .into_iter()
             // A non-bare main row still naming the common directory means
             // Git had no checkout location to report. Keep its place in
@@ -1259,6 +1407,14 @@ impl Cagents {
         // The branch each worktree is on, for its channel's Recreate once it
         // is removed: the device's Git records, not this computer's, say.
         self.remember_worktree_branches(project_id);
+        for row in gone {
+            if let Some(branch) = row.branch {
+                let branch = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
+                self.channel_ui
+                    .known_branches
+                    .insert(row.path, branch.to_owned());
+            }
+        }
         let github = self.device_checkouts_listed(project_id, records, asked);
         if unread {
             self.device_ui.statuses.wake(project_id);
@@ -1309,27 +1465,37 @@ impl Cagents {
             .held_registry
             .is_some_and(|registry| registry != self.workspace_model.identity)
         {
+            let deleting = entry.kind == ProjectEntryKind::DeletedWorktree;
             self.device_ui.entering = None;
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "Your projects changed meanwhile. Open the project again.",
+                if deleting {
+                    "Your projects changed meanwhile. Delete the worktree again."
+                } else {
+                    "Your projects changed meanwhile. Open the project again."
+                },
             ));
             return Task::none();
         }
         let Some(project) = self.sidebar_model.projects.iter().find(|project| {
             project.repository == entry.repository
                 && !project.reloading
-                && (entry.kind == ProjectEntryKind::CreatedWorktree || project.primary.is_some())
+                && (entry.kind.is_worktree() || project.primary.is_some())
         }) else {
             return Task::none();
         };
-        let checkout_available = project.worktrees.iter().any(|worktree| {
-            if entry.kind == ProjectEntryKind::CreatedWorktree {
-                worktree.path == entry.path
-            } else {
-                entry.path.starts_with(&worktree.path)
-            }
-        });
+        let project_id = project.id;
+        let checkout = project
+            .worktrees
+            .iter()
+            .find(|worktree| {
+                if entry.kind.is_worktree() {
+                    worktree.path == entry.path
+                } else {
+                    entry.path.starts_with(&worktree.path)
+                }
+            })
+            .map(|worktree| worktree.id);
         if entry.kind != ProjectEntryKind::Browse && self.navigation_completion_blocked() {
             // The checkouts are listed already. Only the entry waits, so a
             // dialog opened since the choice keeps the window, and the
@@ -1354,19 +1520,32 @@ impl Cagents {
         if entry.kind == ProjectEntryKind::Browse {
             return Task::none();
         }
-        if !checkout_available {
+        let Some(checkout) = checkout else {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                if entry.kind == ProjectEntryKind::CreatedWorktree {
-                    "The device no longer lists this worktree."
-                } else {
-                    "The device could not find a checkout for the selected folder."
+                match entry.kind {
+                    ProjectEntryKind::CreatedWorktree => {
+                        "The device no longer lists this worktree."
+                    }
+                    ProjectEntryKind::DeletedWorktree => {
+                        "The device lists no worktree with this name in the project."
+                    }
+                    ProjectEntryKind::Choose | ProjectEntryKind::Browse => {
+                        "The device could not find a checkout for the selected folder."
+                    }
                 },
             ));
             return Task::none();
-        }
+        };
         if self.refuse_in_deleting_worktree(&entry.path) {
             return Task::none();
+        }
+        if entry.kind == ProjectEntryKind::DeletedWorktree {
+            return self.handle_project_action(project_ui::Action::Command {
+                project_id,
+                worktree_id: Some(checkout),
+                command: sidebar::ProjectCommand::Delete,
+            });
         }
         if entry.kind == ProjectEntryKind::CreatedWorktree {
             return self
@@ -1386,7 +1565,7 @@ impl Cagents {
         self.status = Some(worktree_operations::created_worktree_notice(
             &path, warnings,
         ));
-        self.enter_device_worktree(project_id, path)
+        self.enter_device_worktree(project_id, path, ProjectEntryKind::CreatedWorktree)
     }
 
     /// Opens a pull request's existing checkout on the device, reading the
@@ -1403,13 +1582,18 @@ impl Cagents {
         if listed {
             self.open_checkout(path, false, DurableChange::Navigation).1
         } else {
-            self.enter_device_worktree(project_id, path)
+            self.enter_device_worktree(project_id, path, ProjectEntryKind::CreatedWorktree)
         }
     }
 
-    /// Reads the project again and opens its new worktree at `path` once the
-    /// device lists it.
-    fn enter_device_worktree(&mut self, project_id: ProjectId, path: PathBuf) -> Task<Message> {
+    /// Reads the project again and, once the device lists its worktree at
+    /// `path`, opens it or asks about deleting it.
+    fn enter_device_worktree(
+        &mut self,
+        project_id: ProjectId,
+        path: PathBuf,
+        kind: ProjectEntryKind,
+    ) -> Task<Message> {
         let held_registry = self
             .workspace_write_held()
             .then_some(self.workspace_model.identity);
@@ -1421,14 +1605,14 @@ impl Cagents {
         else {
             return Task::none();
         };
-        // Its listing predates the new worktree: the entry waits for the read
+        // Its listing predates the worktree: the entry waits for the read
         // below, not for one already on its way.
         project.reloading = true;
         let repository = project.repository.clone();
         self.device_ui.entering = Some(ProjectEntry {
             repository: repository.clone(),
             path,
-            kind: ProjectEntryKind::CreatedWorktree,
+            kind,
             held_registry,
         });
         self.repository_load_task(repository, Some(project_id), false)
@@ -1496,22 +1680,52 @@ impl Cagents {
         self.enter_chosen_device_project()
     }
 
-    /// The sidebar checkout Device worktrees names `name` in the project
-    /// whose main checkout it is browsing, if the window shows one.
-    fn device_checkout_named(&self, name: &str) -> Option<(ProjectId, crate::model::WorktreeId)> {
-        let directory = &self.device_ui.directory;
-        self.sidebar_model.projects.iter().find_map(|project| {
-            if project.kind == ProjectKind::Folder
-                || worktree_ui::project_main_checkout(project) != *directory
-            {
-                return None;
-            }
-            project.worktrees.iter().find_map(|worktree| {
-                (project_ui::device_worktree_name(directory, &worktree.path).as_deref()
-                    == Some(name.trim()))
-                .then_some((project.id, worktree.id))
-            })
-        })
+    /// Asks about deleting the worktree Device worktrees names `name`, in the
+    /// dialog its row's Delete opens, which says what would be lost and closes
+    /// its panes and sessions with it. One the window doesn't list yet is read
+    /// from the device first.
+    fn delete_named_device_worktree(&mut self, name: &str) -> Task<Message> {
+        if self.refuse_workspace_write() {
+            return Task::none();
+        }
+        if self.device_ui.dirty() {
+            self.device_ui.notice =
+                Some("Save or discard the open file before deleting a worktree.".into());
+            return Task::none();
+        }
+        let name = name.trim();
+        if let Err(error) = crate::device_service::worktree_name(name) {
+            self.device_ui.notice = Some(error);
+            return Task::none();
+        }
+        let main = &self.device_ui.directory;
+        let Some(project) = self.sidebar_model.projects.iter().find(|project| {
+            project.kind != ProjectKind::Folder
+                && worktree_ui::project_main_checkout(project) == *main
+        }) else {
+            self.device_ui.notice = Some(
+                "To delete a worktree, first open its repository's main folder as a project. \
+                 cagents can then show what deleting it would lose."
+                    .into(),
+            );
+            return Task::none();
+        };
+        let project_id = project.id;
+        let path = main.join(".worktrees").join(name);
+        let listed = project
+            .worktrees
+            .iter()
+            .find(|worktree| worktree.path == path)
+            .map(|worktree| worktree.id);
+        drop(self.update_device(Action::Close));
+        match listed {
+            Some(worktree_id) => self.handle_project_action(project_ui::Action::Command {
+                project_id,
+                worktree_id: Some(worktree_id),
+                command: sidebar::ProjectCommand::Delete,
+            }),
+            None => self.enter_device_worktree(project_id, path, ProjectEntryKind::DeletedWorktree),
+        }
     }
 
     /// Opens the device's dialog for a worktree on a new branch from `source`.
@@ -1560,12 +1774,17 @@ impl Cagents {
                 branch: missing.branch.clone(),
             },
         };
-        self.device_ui.recreating = Some(Recreating {
+        let recreating = Recreating {
             project_id: project.id,
             branch: missing.branch,
             path: missing.path,
             reloading: false,
-        });
+        };
+        self.device_ui
+            .unanswered_recreations
+            .remove(&recreating.path);
+        self.resolve_notice(NoticeKey::DeviceRecreate(recreating.path.clone()));
+        self.device_ui.recreating = Some(recreating);
         self.start_device_operation(operation, DirectoryRead::default())
     }
 
@@ -1591,31 +1810,20 @@ impl Cagents {
     /// channel doesn't offer Recreate again in between. A worktree the device
     /// refused to check out where it was can still be made on a new branch
     /// in the project's managed folder, so that dialog opens, saying why. A
-    /// device that didn't answer leaves Recreate to be tried again.
+    /// device that didn't answer may have made it all the same, and Recreate
+    /// would then find its folder in the way, so its project is read again to
+    /// tell, now or once the device is back.
     fn device_worktree_recreated(
         &mut self,
         mut recreating: Recreating,
         result: Result<Reply, crate::device_service::Unanswered>,
     ) -> Task<Message> {
         use crate::device_service::Unanswered;
-        let name = recreating
-            .path
-            .file_name()
-            .map_or_else(
-                || recreating.path.to_string_lossy(),
-                |name| name.to_string_lossy(),
-            )
-            .into_owned();
+        let name = recreating.name();
         let device = crate::device::selected().map(|device| device.name.as_str());
         let error = match result {
             Ok(Reply::WorktreeCreated { .. }) => {
-                self.status = Some(TransientNotice::success(
-                    Raised::Asked,
-                    match &recreating.branch {
-                        Some(branch) => format!("Recreated the {name} worktree on {branch}."),
-                        None => format!("Recreated the {name} worktree."),
-                    },
-                ));
+                self.status = Some(recreating.made_notice());
                 let Some(project) = self.sidebar_model.project(recreating.project_id) else {
                     return Task::none();
                 };
@@ -1639,13 +1847,25 @@ impl Cagents {
                     TransientNotice::warning(
                         Raised::Asked,
                         format!(
-                            "{} didn't recreate {name}. Try again.",
+                            "{} didn't say whether it recreated {name}. This updates once it \
+                             answers.",
                             device.unwrap_or("The device")
                         ),
                     )
-                    .with_cause(error.trim()),
+                    .with_details(error.trim())
+                    .with_key(NoticeKey::DeviceRecreate(recreating.path.clone())),
                 );
-                return Task::none();
+                let Some(project) = self.sidebar_model.project(recreating.project_id) else {
+                    return Task::none();
+                };
+                let (repository, project_id) = (project.repository.clone(), project.id);
+                recreating.reloading = true;
+                self.device_ui.unanswered_recreations.insert(
+                    recreating.path.clone(),
+                    UnansweredRecreation::new(recreating.clone()),
+                );
+                self.device_ui.recreating = Some(recreating);
+                return self.repository_load_task(repository, Some(project_id), false);
             }
             Err(Unanswered::Outdated(notice)) => {
                 // It says to update the device, or make it on a new branch.
@@ -1702,6 +1922,145 @@ impl Cagents {
         {
             self.device_ui.recreating = None;
         }
+    }
+
+    /// Says how the Recreates the device didn't answer went, once it has
+    /// listed the project's worktrees again, `locked` those that are. One
+    /// listing can answer several, each with a notice of its own. The
+    /// device makes no worktree whose record was locked before, and Git
+    /// leaves no lock on one it finished, so a lock soon afterwards means
+    /// that Git is still making it, whatever language it says so in.
+    fn settle_unanswered_recreations(
+        &mut self,
+        project_id: ProjectId,
+        locked: &HashMap<PathBuf, RecreationLock>,
+        now: Instant,
+    ) -> Task<Message> {
+        let paths = self
+            .device_ui
+            .unanswered_recreations
+            .iter()
+            .filter(|(_, asked)| asked.recreating.project_id == project_id)
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
+        Task::batch(
+            paths
+                .into_iter()
+                .map(|path| self.settle_unanswered_recreation(path, locked, now)),
+        )
+    }
+
+    fn settle_unanswered_recreation(
+        &mut self,
+        path: PathBuf,
+        locked: &HashMap<PathBuf, RecreationLock>,
+        now: Instant,
+    ) -> Task<Message> {
+        let Some(asked) = self.device_ui.unanswered_recreations.get_mut(&path) else {
+            return Task::none();
+        };
+        // A project that couldn't be read leaves it open.
+        let Some(project) = self
+            .sidebar_model
+            .project(asked.recreating.project_id)
+            .filter(|project| project.unreachable.is_none())
+        else {
+            return Task::none();
+        };
+        let listed = worktree_ui::listed_worktree(project, &self.known_worktree_roots, &path)
+            .map(|listed| locked.get(listed).copied());
+        let device = crate::device::selected().map_or("The device", |device| device.name.as_str());
+        let name = asked.recreating.name();
+        let (notice, again) = match listed {
+            Some(Some(lock)) => {
+                asked.denied = false;
+                let first = asked.unfinished_since.is_none();
+                let since = *asked.unfinished_since.get_or_insert(now);
+                match unfinished_recreation_read(now.saturating_duration_since(since)) {
+                    Some(wait) => (
+                        first.then(|| {
+                            format!(
+                                "{device} is still recreating {name}. This updates once it's done."
+                            )
+                        }),
+                        asked.list_again(wait),
+                    ),
+                    None if std::mem::replace(&mut asked.gave_up, true) => (None, Task::none()),
+                    None => (
+                        Some(match lock {
+                            RecreationLock::Initializing => format!(
+                                "{device} hasn't finished recreating {name}, so files may be \
+                                 missing from it. If it stays that way, run \
+                                 `git worktree remove -f -f {}` in a terminal in the project's \
+                                 main checkout on {device}. This deletes that folder and \
+                                 everything in it, including anything added since. Then recreate \
+                                 it.",
+                                crate::process::shell_quote(&path.to_string_lossy())
+                            ),
+                            RecreationLock::Other => format!(
+                                "The {name} worktree on {device} is still locked, so it may be \
+                                 incomplete. Check its files before you use it."
+                            ),
+                        }),
+                        Task::none(),
+                    ),
+                }
+            }
+            None if !asked.denied && !asked.gave_up => {
+                asked.denied = true;
+                asked.unfinished_since = None;
+                // Git may have been about to list it.
+                (
+                    Some(format!("{device} didn't recreate {name}. Try again.")),
+                    asked.list_again(DENIED_RECREATION_READ),
+                )
+            }
+            None if asked.denied => (None, Task::none()),
+            // Finished, or removed since the window said that it wasn't.
+            Some(None) | None => {
+                let made = (listed.is_some() && !asked.denied && !asked.gave_up)
+                    .then(|| asked.recreating.made_notice());
+                self.device_ui.unanswered_recreations.remove(&path);
+                let key = NoticeKey::DeviceRecreate(path);
+                match made {
+                    Some(made) => self.report_notice(made.with_key(key)),
+                    // It takes back what the window said.
+                    None => self.resolve_notice(key),
+                }
+                return Task::none();
+            }
+        };
+        if let Some(notice) = notice {
+            self.report_notice(
+                TransientNotice::warning(Raised::Asked, notice)
+                    .with_key(NoticeKey::DeviceRecreate(path)),
+            );
+        }
+        again
+    }
+
+    /// Lists the project of the unanswered Recreate at `path` again, unless
+    /// it was settled or asked for anew since `due` was set.
+    fn unanswered_recreation_due(&mut self, path: &Path, due: uuid::Uuid) -> Task<Message> {
+        let Some(asked) = self
+            .device_ui
+            .unanswered_recreations
+            .get_mut(path)
+            .filter(|asked| asked.due == Some(due))
+        else {
+            return Task::none();
+        };
+        asked.due = None;
+        let Some(project) = self
+            .sidebar_model
+            .project(asked.recreating.project_id)
+            // One that can't be read is tried again by itself.
+            .filter(|project| project.unreachable.is_none())
+        else {
+            return Task::none();
+        };
+        let (repository, project_id) = (project.repository.clone(), project.id);
+        self.repository_load_task(repository, Some(project_id), false)
     }
 
     /// The device's new-branch worktree dialog for a removed worktree, in a
@@ -1910,12 +2269,22 @@ impl Cagents {
     }
 
     fn device_switch_blocker(&self) -> Option<&'static str> {
+        // Whether to close it all the same is asked first: a switch would
+        // close it without an answer.
+        if self.dialogs.close_save_error.is_some() {
+            return Some("The window you are leaving couldn't be saved.");
+        }
         self.window_close_transient_blocker().or_else(|| {
             self.cards
                 .values()
                 .any(CardRuntime::blocks_navigation)
                 .then_some("Finish saving or resolve your editor changes.")
         })
+    }
+
+    /// What [`Action::SwitchAnyway`] lets go of.
+    fn changes_lost_by_switch(&self) -> Option<String> {
+        self.unsent_changes_lost_by(LeavingBy::SwitchDevice)
     }
 
     pub(super) fn switch_activation_token(
@@ -1957,25 +2326,167 @@ impl Cagents {
         ])
     }
 
+    /// Closes this window for the one a switch opened, unless something here
+    /// still has to be finished or answered first.
+    fn leave_for_opened_window(
+        &mut self,
+        opened: OpenedSwitch,
+        source_token: Option<String>,
+    ) -> Task<Message> {
+        let reason = self.device_switch_blocker().or_else(|| {
+            self.changes_lost_by_switch()
+                .map(|_| "Choose there whether to switch before your changes are saved.")
+        });
+        match reason {
+            // The banner says what it waits for.
+            Some(reason) => self.hold_device_switch(opened, reason, source_token),
+            None => self.commit_application_exit(opened.placement()),
+        }
+    }
+
+    /// Keeps the switch to `opened` for the person to finish or give up, and
+    /// has its window say that this one is still open, and why.
+    fn hold_device_switch(
+        &mut self,
+        opened: OpenedSwitch,
+        reason: &'static str,
+        source_token: Option<String>,
+    ) -> Task<Message> {
+        self.device_ui.ready_switch = Some(opened);
+        let back = self.return_to_switch_source(source_token);
+        let Some((slot, held)) = self.held_window(reason) else {
+            return back;
+        };
+        let report = cosmic::task::future(async move {
+            let destination = slot.clone();
+            let report = tokio::task::spawn_blocking(move || {
+                crate::instance::report_held_window(&destination, &held)
+            })
+            .await
+            .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not tell the opened window that this one is still open");
+                None
+            })
+            .map(std::sync::Arc::new);
+            Message::Device(Action::HeldWindowReported { slot, report })
+        });
+        Task::batch([back, report])
+    }
+
+    /// What the window that a switch opened is told while this one waits for
+    /// `reason`, with that window's slot. It is told once: what this one waits
+    /// for next is on the banner here.
+    fn held_window(&self, reason: &str) -> Option<(String, crate::instance::HeldWindow)> {
+        let opened = self.device_ui.ready_switch.as_ref()?;
+        self.device_ui.held_report.is_none().then(|| {
+            (
+                opened.slot.clone(),
+                crate::instance::HeldWindow {
+                    slot: crate::instance::window_slot().to_owned(),
+                    device: selected_device(),
+                    reason: reason.to_owned(),
+                },
+            )
+        })
+    }
+
+    /// Says that a switch to this window left another open.
+    fn window_held(&mut self, held: crate::instance::HeldWindowNotice) -> Task<Message> {
+        let window = &held.window;
+        self.status = Some(
+            TransientNotice::warning(
+                Raised::Asked,
+                format!(
+                    "Your window on {} is still open: {}",
+                    window.device.as_deref().unwrap_or("this computer"),
+                    window.reason,
+                ),
+            )
+            .with_key(NoticeKey::WindowStillOpen(window.slot.clone())),
+        );
+        (self.device_ui.held_windows).insert(window.slot.clone(), held.clone());
+        cosmic::task::future(async move {
+            held.settled().await;
+            Message::Device(Action::WindowReleased(held))
+        })
+    }
+
+    fn show_window(&self, slot: String) -> Task<Message> {
+        Self::switch_activation_token(self.core.main_window_id()).then(move |token| {
+            let slot = slot.clone();
+            cosmic::task::future(async move {
+                let shown = slot.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::instance::activate_window_with_token(&shown, token.as_deref())
+                        .map_err(|error| error.to_string())
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+                Message::Device(Action::WindowShown { slot, result })
+            })
+        })
+    }
+
     /// Says why this window can't leave for another device yet, where the
     /// person who just asked it to sees it.
-    fn refuse_device_switch(&mut self, reason: &'static str) -> Task<Message> {
-        self.status = Some(
+    fn refuse_device_switch(
+        &mut self,
+        reason: impl Into<String>,
+        refusal: SwitchRefusal,
+    ) -> Task<Message> {
+        self.report_switch_refusal(
             TransientNotice::warning(Raised::Asked, "This window can't switch devices yet")
                 .with_details(reason),
+            refusal,
         );
-        self.report_status_notice();
         self.open_chrome_popup(chrome_ui::Popup::Notices)
+    }
+
+    /// Reports `notice` until what `refusal` names is over.
+    fn report_switch_refusal(&mut self, notice: TransientNotice, refusal: SwitchRefusal) {
+        self.status = Some(notice.with_key(NoticeKey::DeviceSwitch));
+        self.report_status_notice();
+        self.device_ui.switch_refusal = Some(refusal);
+    }
+
+    /// The person tries again, or what the last refusal said is over.
+    fn withdraw_switch_refusal(&mut self) {
+        if self.device_ui.switch_refusal.take().is_some() {
+            self.resolve_notice(NoticeKey::DeviceSwitch);
+        }
+    }
+
+    /// Run after every update: withdraws what no longer holds of a switch,
+    /// here and in the window it opened.
+    pub(super) fn settle_device_switch(&mut self) {
+        if self.device_ui.ready_switch.is_none() || self.window_exit.exit.is_some() {
+            self.device_ui.held_report = None;
+        }
+        let stands = match self.device_ui.switch_refusal {
+            Some(SwitchRefusal::Blocked(reason)) => self.device_switch_blocker() == Some(reason),
+            Some(SwitchRefusal::LosesChanges) => self.changes_lost_by_switch().is_some(),
+            Some(SwitchRefusal::Busy) => self.device_ui.busy,
+            Some(SwitchRefusal::Undecided) => self.device_ui.ready_switch.is_some(),
+            Some(SwitchRefusal::Failed) | None => true,
+        };
+        if !stands {
+            self.withdraw_switch_refusal();
+        }
     }
 
     fn finish_device_switch(&mut self) -> Task<Message> {
         let Some(opened) = &self.device_ui.ready_switch else {
-            return Task::none();
+            return self.start_asked_switch();
         };
         if let Some(reason) = self.device_switch_blocker() {
-            return self.refuse_device_switch(reason);
+            return self.refuse_device_switch(reason, SwitchRefusal::Blocked(reason));
+        }
+        if let Some(lost) = self.changes_lost_by_switch() {
+            return self.refuse_device_switch(lost, SwitchRefusal::LosesChanges);
         }
         let slot = opened.slot.clone();
+        self.withdraw_switch_refusal();
         let window = self.core.main_window_id();
         self.device_ui.busy = true;
         Self::switch_activation_token(window).then(move |source_token| {
@@ -2004,6 +2515,23 @@ impl Cagents {
         })
     }
 
+    /// Connects to the device the banner asked about.
+    fn start_asked_switch(&mut self) -> Task<Message> {
+        let Some(asked) = &self.device_ui.asked_switch else {
+            return Task::none();
+        };
+        if let Some(index) = self.device_ui.devices.iter().position(|name| name == asked) {
+            return self.update_device(Action::Device(index));
+        }
+        self.status = Some(TransientNotice::warning(
+            Raised::Asked,
+            format!("{} is no longer in the device list.", device_label(asked)),
+        ));
+        self.device_ui.asked_switch = None;
+        self.keep_unsent_changes(LeavingBy::SwitchDevice);
+        Task::none()
+    }
+
     pub(super) fn update_device(&mut self, action: Action) -> Task<Message> {
         if let Action::FilesScrolled { offset, height } = action {
             self.device_ui.file_list.scroll.reported(offset, height);
@@ -2022,6 +2550,47 @@ impl Cagents {
             }
             return Task::none();
         }
+        if let Action::RecreationDue { path, due } = action {
+            return self.unanswered_recreation_due(&path, due);
+        }
+        let action = match action {
+            Action::HeldWindowReported { slot, report } => {
+                // Dropped, it is withdrawn there: the switch was settled first.
+                if (self.device_ui.ready_switch.as_ref()).is_some_and(|opened| opened.slot == slot)
+                {
+                    self.device_ui.held_report = report;
+                }
+                return Task::none();
+            }
+            Action::WindowHeld(held) => return self.window_held(held),
+            Action::WindowReleased(held) => {
+                let slot = &held.window.slot;
+                if (self.device_ui.held_windows.get(slot)).is_some_and(|last| last.is(&held)) {
+                    self.device_ui.held_windows.remove(slot);
+                    self.resolve_notice(NoticeKey::WindowStillOpen(slot.clone()));
+                }
+                return Task::none();
+            }
+            Action::ShowWindow(slot) => return self.show_window(slot),
+            Action::WindowShown { slot, result } => {
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.device_ui.held_windows.remove(&slot);
+                        self.resolve_notice(NoticeKey::WindowStillOpen(slot));
+                    }
+                    Err(error) => {
+                        self.status = Some(TransientNotice::failure(
+                            Raised::Asked,
+                            "Couldn't show the other window.",
+                            error,
+                        ));
+                    }
+                }
+                return Task::none();
+            }
+            action => action,
+        };
         if let Action::Menu(open) = action {
             if !(open && self.settings.show_status_bar && !self.modal_is_open()) {
                 self.chrome_ui.close_popup(chrome_ui::Popup::Device);
@@ -2054,15 +2623,26 @@ impl Cagents {
         if self.device_ui.busy
             && matches!(
                 action,
-                Action::Device(_) | Action::OpenDeviceWindow(_) | Action::FinishSwitch
+                Action::Device(_)
+                    | Action::OpenDeviceWindow(_)
+                    | Action::FinishSwitch
+                    | Action::SwitchAnyway
             )
         {
             let reason = "Wait for the current device operation to finish, then try again.";
             if self.device_ui.open {
                 self.device_ui.notice = Some(reason.into());
             }
-            self.status = Some(TransientNotice::warning(Raised::Asked, reason));
-            return Task::none();
+            self.report_switch_refusal(
+                TransientNotice::warning(Raised::Asked, reason),
+                SwitchRefusal::Busy,
+            );
+            // An open dialog says it itself.
+            return if self.modal_is_open() {
+                Task::none()
+            } else {
+                self.open_chrome_popup(chrome_ui::Popup::Notices)
+            };
         }
         if self.device_ui.busy
             && !matches!(
@@ -2135,9 +2715,29 @@ impl Cagents {
                 unreachable!("device menu handled above")
             }
             Action::FilesScrolled { .. } => unreachable!("file viewport handled above"),
+            Action::RecreationDue { .. } => unreachable!("recreation handled above"),
+            Action::HeldWindowReported { .. }
+            | Action::WindowHeld(_)
+            | Action::WindowReleased(_)
+            | Action::ShowWindow(_)
+            | Action::WindowShown { .. } => unreachable!("held windows handled above"),
             Action::FinishSwitch => return self.finish_device_switch(),
+            Action::SwitchAnyway => {
+                let asked =
+                    self.device_ui.ready_switch.is_some() || self.device_ui.asked_switch.is_some();
+                if asked && self.device_switch_blocker().is_none() {
+                    self.give_up_unsent_changes(LeavingBy::SwitchDevice);
+                }
+                return self.finish_device_switch();
+            }
+            Action::StayOnDevice => {
+                self.device_ui.asked_switch = None;
+                return Task::none();
+            }
             Action::KeepBothWindows => {
                 self.device_ui.ready_switch = None;
+                self.withdraw_switch_refusal();
+                self.keep_unsent_changes(LeavingBy::SwitchDevice);
                 return Task::none();
             }
             Action::SwitchDestinationChecked {
@@ -2155,34 +2755,33 @@ impl Cagents {
                 self.device_ui.busy = false;
                 match result {
                     Ok(true) => {
-                        if self.device_switch_blocker().is_some() {
-                            // The banner says what it waits for.
-                            self.device_ui.ready_switch = Some(opened);
-                            return self.return_to_switch_source(source_token);
-                        }
-                        return self.commit_application_exit(opened.placement());
+                        return self.leave_for_opened_window(opened, source_token);
                     }
                     Ok(false) => {
-                        self.status = Some(TransientNotice::warning(
-                            Raised::Asked,
-                            format!(
-                                "The window on {} closed. Choose the device to start a new switch.",
-                                device_label(&opened.device),
+                        self.keep_unsent_changes(LeavingBy::SwitchDevice);
+                        self.report_switch_refusal(
+                            TransientNotice::warning(
+                                Raised::Asked,
+                                format!(
+                                    "The window on {} closed. Choose the device to start a new switch.",
+                                    device_label(&opened.device),
+                                ),
                             ),
-                        ));
+                            SwitchRefusal::Failed,
+                        );
                     }
                     Err(error) => {
                         self.device_ui.ready_switch = Some(opened);
-                        self.status = Some(
+                        self.report_switch_refusal(
                             TransientNotice::warning(
                                 Raised::Asked,
                                 "Could not reach the open device window",
                             )
                             .with_details(error),
+                            SwitchRefusal::Failed,
                         );
                     }
                 }
-                self.report_status_notice();
                 return self.open_chrome_popup(chrome_ui::Popup::Notices);
             }
             Action::Configure => {
@@ -2288,14 +2887,12 @@ impl Cagents {
                 if result.is_ok() {
                     self.device_window_opened(&device);
                 }
+                if replace && !matches!(result, Ok(Some(_))) {
+                    self.keep_unsent_changes(LeavingBy::SwitchDevice);
+                }
                 match result {
                     Ok(Some(opened)) => {
-                        if self.device_switch_blocker().is_some() {
-                            // The banner says what it waits for.
-                            self.device_ui.ready_switch = Some(opened);
-                            return self.return_to_switch_source(source_token);
-                        }
-                        return self.commit_application_exit(opened.placement());
+                        return self.leave_for_opened_window(opened, source_token);
                     }
                     Ok(None) => {}
                     Err(OpenFailure::Needs { need, blocked }) => {
@@ -2307,7 +2904,13 @@ impl Cagents {
                         });
                     }
                     Err(OpenFailure::Other(error)) => {
-                        self.status = Some(TransientNotice::warning(Raised::Asked, error))
+                        self.report_switch_refusal(
+                            TransientNotice::warning(Raised::Asked, error),
+                            SwitchRefusal::Failed,
+                        );
+                        // It comes seconds after the press, so it leaves the
+                        // keyboard where it is.
+                        self.open_chrome_popup_by_itself(chrome_ui::Popup::Notices);
                     }
                 }
                 return Task::none();
@@ -2329,20 +2932,32 @@ impl Cagents {
                     if opened.device == name {
                         return self.finish_device_switch();
                     }
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "Finish switching or keep both windows before choosing another device.",
-                    ));
-                    return Task::none();
+                    self.report_switch_refusal(
+                        TransientNotice::warning(
+                            Raised::Asked,
+                            "Finish switching or keep both windows before choosing another device.",
+                        ),
+                        SwitchRefusal::Undecided,
+                    );
+                    return self.open_chrome_popup(chrome_ui::Popup::Notices);
                 }
-                if replace && let Some(reason) = self.device_switch_blocker() {
-                    return self.refuse_device_switch(reason);
+                if replace {
+                    if let Some(reason) = self.device_switch_blocker() {
+                        return self.refuse_device_switch(reason, SwitchRefusal::Blocked(reason));
+                    }
+                    self.device_ui.asked_switch =
+                        self.changes_lost_by_switch().map(|_| name.clone());
+                    if self.device_ui.asked_switch.is_some() {
+                        self.withdraw_switch_refusal();
+                        return Task::none();
+                    }
                 }
                 let source = (name
                     == crate::device::selected()
                         .map(|device| device.name.as_str())
                         .unwrap_or("local"))
                 .then(|| crate::instance::window_slot().to_owned());
+                self.withdraw_switch_refusal();
                 self.persist();
                 self.device_ui.busy = true;
                 if replace {
@@ -2508,7 +3123,7 @@ impl Cagents {
                     saved: Some(blake3::hash(self.device_ui.original.as_bytes())),
                     unsaved: self.device_ui.dirty(),
                 };
-                return self.copy_device_file_to_system(path, Some(dialog));
+                return self.copy_device_file_to_system(path, dialog);
             }
             Action::OpenListedInSystemApp(name) => {
                 if !self.device_ui.open || self.modal_over_form_dialogs() {
@@ -2543,7 +3158,7 @@ impl Cagents {
                     saved: None,
                     unsaved: false,
                 };
-                return self.copy_device_file_to_system(path, Some(dialog));
+                return self.copy_device_file_to_system(path, dialog);
             }
             Action::Close => {
                 let was_open = self.device_ui.open;
@@ -2647,6 +3262,8 @@ impl Cagents {
                         &self.device_ui.content.text(),
                         self.settings.syntax_theme(),
                     ));
+                    return iced::widget::operation::focus(file_preview_id())
+                        .map(cosmic::Action::App);
                 }
                 return Task::none();
             }
@@ -2729,27 +3346,8 @@ impl Cagents {
                     },
                 })
             }
-            Action::Git(GitOperation::RemoveWorktree { ref name })
-                if self.device_checkout_named(name).is_some() =>
-            {
-                if self.refuse_workspace_write() {
-                    return Task::none();
-                }
-                let (project_id, worktree_id) =
-                    self.device_checkout_named(name).expect("checked above");
-                // A checkout this window shows is deleted as its row's Delete
-                // does it, so its panes and sessions close with it.
-                if self.device_ui.dirty() {
-                    self.device_ui.notice =
-                        Some("Save or discard the open file before deleting a worktree.".into());
-                    return Task::none();
-                }
-                drop(self.update_device(Action::Close));
-                return self.handle_project_action(project_ui::Action::Command {
-                    project_id,
-                    worktree_id: Some(worktree_id),
-                    command: sidebar::ProjectCommand::Delete,
-                });
+            Action::Git(GitOperation::RemoveWorktree { name }) => {
+                return self.delete_named_device_worktree(&name);
             }
             Action::Git(operation) => Some(Operation::Git {
                 root: self.device_ui.directory.clone(),
@@ -3046,7 +3644,11 @@ impl Cagents {
                             Raised::Asked,
                             "Worktree created on the device.",
                         ));
-                        let enter = self.enter_device_worktree(source.project_id, path);
+                        let enter = self.enter_device_worktree(
+                            source.project_id,
+                            path,
+                            ProjectEntryKind::CreatedWorktree,
+                        );
                         return Task::batch([focus, enter]);
                     }
                     Ok(Reply::Text(text)) => {
@@ -3064,8 +3666,7 @@ impl Cagents {
                             pending,
                             Some(Operation::Git {
                                 operation: GitOperation::Worktrees
-                                    | GitOperation::CreateWorktree { .. }
-                                    | GitOperation::RemoveWorktree { .. },
+                                    | GitOperation::CreateWorktree { .. },
                                 ..
                             })
                         ) {
@@ -3357,9 +3958,7 @@ impl Cagents {
                 self.device_ui.commit_message_edited = false;
             }
             self.device_ui.panel = match operation {
-                GitOperation::Worktrees
-                | GitOperation::CreateWorktree { .. }
-                | GitOperation::RemoveWorktree { .. } => Panel::Worktrees,
+                GitOperation::Worktrees | GitOperation::CreateWorktree { .. } => Panel::Worktrees,
                 GitOperation::CreateWorktreeFromBranch { .. }
                 | GitOperation::RecreateWorktree { .. } => self.device_ui.panel,
                 _ => Panel::Changes,
@@ -3736,8 +4335,11 @@ impl Cagents {
     }
 
     pub(super) fn device_switch_banner(&self) -> Element<'_, Message> {
-        let Some(opened) = &self.device_ui.ready_switch else {
-            return iced::widget::Space::new().height(Length::Shrink).into();
+        let opened = self.device_ui.ready_switch.is_some();
+        let device = match (&self.device_ui.ready_switch, &self.device_ui.asked_switch) {
+            (Some(opened), _) => device_label(&opened.device),
+            (None, Some(asked)) => device_label(asked),
+            (None, None) => return iced::widget::Space::new().height(Length::Shrink).into(),
         };
         let enabled = !self.device_ui.busy && !self.modal_is_open();
         // What holds the switch, for as long as it does. A switch finishing
@@ -3747,27 +4349,55 @@ impl Cagents {
         } else {
             self.device_switch_blocker()
         };
+        let lost = blocker
+            .is_none()
+            .then(|| self.changes_lost_by_switch())
+            .flatten();
         let description = widget::column::with_children(vec![
-            design::heading(format!(
-                "{} is open in another window",
-                device_label(&opened.device)
-            ))
+            design::heading(if opened {
+                format!("{device} is open in another window")
+            } else {
+                format!("Switch to {device}?")
+            })
             .into(),
-            design::body(blocker.unwrap_or("Finish switching to close this window."))
-                .wrapping(iced::widget::text::Wrapping::Word)
-                .into(),
+            design::body(match (blocker, &lost) {
+                (Some(blocker), _) => Cow::Borrowed(blocker),
+                (None, Some(lost)) => Cow::Owned(lost.clone()),
+                (None, None) if opened => Cow::Borrowed("Finish switching to close this window."),
+                (None, None) => Cow::Borrowed(
+                    "Nothing is waiting to be saved now. You can go on with the switch.",
+                ),
+            })
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .into(),
         ])
         .spacing(space::XXS)
         .width(Length::Fill);
         let controls = widget::row::with_children(vec![
-            crate::ui_controls::button::secondary("Keep both windows")
-                .on_press_maybe(enabled.then_some(Message::Device(Action::KeepBothWindows)))
-                .into(),
-            crate::ui_controls::button::primary("Finish switching")
+            if opened {
+                crate::ui_controls::button::secondary("Keep both windows")
+                    .on_press_maybe(enabled.then_some(Message::Device(Action::KeepBothWindows)))
+                    .into()
+            } else {
+                crate::ui_controls::button::secondary("Don't switch yet")
+                    .on_press_maybe(enabled.then_some(Message::Device(Action::StayOnDevice)))
+                    .into()
+            },
+            if lost.is_some() {
+                crate::ui_controls::button::destructive("Switch anyway")
+                    .on_press_maybe(enabled.then_some(Message::Device(Action::SwitchAnyway)))
+                    .into()
+            } else {
+                crate::ui_controls::button::primary(if opened {
+                    "Finish switching"
+                } else {
+                    "Switch"
+                })
                 .on_press_maybe(
                     (enabled && blocker.is_none()).then_some(Message::Device(Action::FinishSwitch)),
                 )
-                .into(),
+                .into()
+            },
         ])
         .spacing(space::S)
         .align_y(Alignment::Center);
@@ -4311,7 +4941,7 @@ impl Cagents {
                     ),
                     icon(
                         Icon::Minus,
-                        "Remove clean worktree",
+                        "Delete worktree",
                         Action::Git(GitOperation::RemoveWorktree {
                             name: state.worktree_name.clone(),
                         }),
@@ -4580,21 +5210,23 @@ impl Cagents {
                     &cosmic::theme::active(),
                     self.settings.editor_font_size(),
                 );
-                widget::container(
-                    widget::scrollable(
-                        widget::container(
-                            crate::code_fence::view(&preview.items, settings, &preview.fences)
-                                .map(|uri| Message::Device(Action::Link(uri))),
-                        )
-                        .padding(space::XL)
-                        .max_width(900),
+                let page = widget::scrollable(
+                    widget::container(
+                        crate::code_fence::view(&preview.items, settings, &preview.fences)
+                            .map(|uri| Message::Device(Action::Link(uri))),
                     )
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
-                    ))
-                    .width(Length::Fill)
-                    .height(Length::Fill),
+                    .padding(space::XL)
+                    .max_width(900),
                 )
+                .direction(iced::widget::scrollable::Direction::Vertical(
+                    design::scrollbar(),
+                ))
+                .width(Length::Fill)
+                .height(Length::Fill);
+                widget::container(crate::ui_controls::keyboard_scroll::keyboard_scroll(
+                    page,
+                    file_preview_id(),
+                ))
                 .class(design::surface(None, [design::RADIUS_S; 4], true))
                 .width(Length::Fill)
                 .height(Length::Fill)

@@ -59,6 +59,10 @@ impl Runtime {
         self.auth_error()
             .is_some_and(|error| chat::sign_in_needs_update(self.session.launch.provider, error))
     }
+    fn sign_in_lapsed(&self) -> bool {
+        self.auth_error()
+            .is_some_and(|error| chat::sign_in_lapsed(self.session.launch.provider, error))
+    }
     pub(super) fn auth_verification_detail(&self) -> Option<&str> {
         self.auth_error()
             .and_then(chat::sign_in_verification_detail)
@@ -413,11 +417,12 @@ pub(super) fn heading(runtime: &Runtime, recovery: Option<&Recovery>) -> String 
         login.summary().to_owned()
     } else if runtime.auth_needs_update() {
         format!("{provider} needs an update to sign in")
-    } else if recovery.draft {
-        // A start that failed may never have had a sign-in to lose.
-        format!("{provider} sign-in required")
-    } else {
+    } else if runtime.sign_in_lapsed() {
+        // An account that never signed in has no sign-in to lose, so only a
+        // failure that speaks of one says that it stopped working.
         format!("{provider} sign-in is no longer valid")
+    } else {
+        format!("{provider} sign-in required")
     };
     format!("{state} · {}", recovery.label)
 }

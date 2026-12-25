@@ -116,23 +116,59 @@ pub fn update_in_progress() -> bool {
         .is_err()
 }
 
+/// A window's own answer that it can't take part in an update now: something
+/// open in it would be lost, it couldn't save itself, or it was no longer
+/// preparing. Unlike a window that can't be reached or doesn't answer, it
+/// goes on working and says why, in `reason`.
+#[derive(Debug, thiserror::Error)]
+#[error("A window isn't ready. {reason}")]
+pub(crate) struct WindowRefusal {
+    pub(crate) reason: String,
+}
+
+impl WindowRefusal {
+    fn error(reason: &str) -> io::Error {
+        io::Error::other(Self {
+            reason: reason.to_owned(),
+        })
+    }
+}
+
 pub(super) fn update_window(
     runtime: &Path,
     slot: &str,
     action: &str,
     timeout: Duration,
 ) -> io::Result<()> {
+    ask_window(runtime, slot, action, timeout)?
+        .map_err(|response| io::Error::other(format!("window {slot}: {response}")))
+}
+
+/// What the window in `slot` answers to `action`: `Err` if it refuses, with
+/// why.
+fn ask_window(
+    runtime: &Path,
+    slot: &str,
+    action: &str,
+    timeout: Duration,
+) -> io::Result<Result<(), String>> {
     let mut stream = connect_activation_socket(&runtime.join(slot_socket_name(slot)))?;
     stream.set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
     stream.set_write_timeout(Some(ACTIVATION_IO_TIMEOUT))?;
     writeln!(stream, "{action}")?;
     let response = read_capped_line(&stream)?;
-    if response == "ok" {
+    Ok(if response == "ok" {
         Ok(())
     } else {
-        Err(io::Error::other(format!("window {slot}: {response}")))
-    }
+        Err(response)
+    })
 }
+
+/// How often a window that isn't ready to be saved for an update is asked again.
+const WINDOW_READY_POLL: Duration = Duration::from_millis(500);
+/// The least time a window has for its first answer, however little of the
+/// wait the windows before it left.
+const WINDOW_FIRST_ANSWER: Duration = Duration::from_secs(5);
 
 /// Holds a launch fence while a detached updater cooperatively drains windows.
 /// No signal is sent to UI processes. Preparation is reversible; a dirty editor
@@ -770,6 +806,19 @@ impl UiUpdateGuard {
     /// Flush and freeze windows while a candidate asks for destructive consent.
     /// Dropping the guard cancels preparation without closing a window.
     pub(crate) fn prepare_windows(&mut self, timeout: Duration) -> io::Result<Vec<String>> {
+        self.prepare_windows_waiting(timeout, |reason| Err(WindowRefusal::error(reason)))
+    }
+
+    /// [`Self::prepare_windows`], which asks a window that isn't ready, as
+    /// while a dialog is open in it, again until `timeout`. `waits` hears why
+    /// it isn't each time, and may end the wait. Each window has at least
+    /// [`WINDOW_FIRST_ANSWER`] for its first answer, so the wait can outlast
+    /// `timeout` by that much per window.
+    pub(crate) fn prepare_windows_waiting<E: From<io::Error>>(
+        &mut self,
+        timeout: Duration,
+        mut waits: impl FnMut(&str) -> Result<(), E>,
+    ) -> Result<Vec<String>, E> {
         let deadline = std::time::Instant::now() + timeout;
         let slots = running_window_slots(&self.runtime)?;
         #[cfg(target_os = "linux")]
@@ -781,17 +830,60 @@ impl UiUpdateGuard {
         {
             return Err(io::Error::other(
                 "The windows changed after the desktop check. Existing windows are still open.",
-            ));
+            )
+            .into());
         }
-        for slot in &slots {
+        let mut ready = Vec::with_capacity(slots.len());
+        for slot in slots {
             self.prepared.push(slot.clone());
-            update_window(
-                &self.runtime,
-                slot,
-                "update-prepare",
-                deadline.saturating_duration_since(std::time::Instant::now()),
-            )?;
+            let mut refused: Option<String> = None;
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let patience = if refused.is_none() {
+                    left.max(WINDOW_FIRST_ANSWER)
+                } else {
+                    left
+                };
+                let asked = ask_window(&self.runtime, &slot, "update-prepare", patience);
+                let failed = match asked {
+                    Ok(Ok(())) => {
+                        ready.push(slot);
+                        break;
+                    }
+                    Ok(Err(response)) => {
+                        let reason = response.strip_prefix("error: ").unwrap_or(&response);
+                        waits(reason)?;
+                        refused = Some(reason.to_owned());
+                        WindowRefusal::error(reason)
+                    }
+                    // Waited for, it may have been closed instead.
+                    Err(_)
+                        if refused.is_some()
+                            && !running_window_slots(&self.runtime)?.contains(&slot) =>
+                    {
+                        self.prepared.pop();
+                        break;
+                    }
+                    Err(error) => match &refused {
+                        // Out of time, what it last said is still why.
+                        Some(reason)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            WindowRefusal::error(reason)
+                        }
+                        _ => error,
+                    },
+                };
+                if refused.is_none() || std::time::Instant::now() + WINDOW_READY_POLL >= deadline {
+                    return Err(failed.into());
+                }
+                std::thread::sleep(WINDOW_READY_POLL);
+            }
         }
+        let slots = ready;
         // Pin each prepared process now, while its identity is reviewed. A
         // window that cannot be pinned is never forced closed later.
         match verified_window_lease_owners_in(&self.runtime, Path::new("/proc")) {
@@ -1469,9 +1561,7 @@ impl UiUpdateGuard {
     ) -> io::Result<Option<String>> {
         launch_window_at_with_device(
             executable,
-            false,
-            Some(slot),
-            None,
+            slot,
             self.restore_policy,
             device_name,
             #[cfg(target_os = "linux")]

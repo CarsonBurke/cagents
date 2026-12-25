@@ -4,6 +4,8 @@ use crate::agent::{ActivityState, Provider, background::Background};
 use crate::model::LaunchRecipe;
 use serde::{Deserialize, Serialize};
 pub mod acp_levels;
+pub mod asked;
+pub mod captions;
 pub mod claude_login;
 pub mod command_reading;
 pub mod compose;
@@ -18,6 +20,7 @@ pub mod edit_preview;
 pub mod failure;
 pub mod find;
 pub mod fresh;
+pub mod harness;
 pub mod latest;
 pub mod managed_permission;
 pub mod notification;
@@ -30,6 +33,7 @@ pub mod plan;
 pub mod presentation;
 pub mod pricing;
 pub mod prompt_cache;
+pub mod quotation;
 mod read_only;
 pub mod readable;
 mod request_answer;
@@ -96,7 +100,9 @@ pub(crate) use session_launch::{
     claude_settings_default_mode, claude_settings_sandbox,
 };
 #[cfg(feature = "host")]
-pub use session_launch::{antigravity_account_settings, managed_claude_attribution};
+pub use session_launch::{
+    antigravity_account_settings, claude_own_default_mode, managed_claude_attribution,
+};
 #[cfg(any(feature = "host", feature = "ui"))]
 pub use session_launch::{
     antigravity_configured_bypass, antigravity_names_permissions, claude_configured_default_mode,
@@ -127,8 +133,9 @@ pub const ALLOW_TOOL_IN_CHAT: &str = "accept-in-chat";
 pub const ALLOW_TOOL_ALWAYS: &str = "accept-remember";
 
 /// Whether `choice` is a decision Codex offers with terms, so it does more
-/// than answer its request. Codex's decisions are numbered, and only one with
-/// terms is described; one this version can't read has no other sign of it.
+/// than answer its request, or one this version doesn't know. Codex's
+/// decisions are numbered, and only those are described; one this version
+/// can't read has no other sign of it.
 pub fn decides_with_terms(choice: &Choice) -> bool {
     choice.id.starts_with("decision-") && !choice.description.is_empty()
 }
@@ -188,6 +195,33 @@ pub fn requires_sign_in(provider: Provider, message: &str) -> bool {
                 .any(|phrase| lower.contains(phrase)))
 }
 
+/// Whether a sign-in failure says that there was a sign-in and it no longer
+/// works. Most only say that one is needed, which is as true of an account
+/// that never had one. Claude's reports say more, see
+/// [`claude_login::ClaudeLogin`].
+pub fn sign_in_lapsed(provider: Provider, message: &str) -> bool {
+    if provider != Provider::Codex {
+        return false;
+    }
+    // What a check on this computer added isn't the provider's report.
+    let message = message
+        .split_once(SIGN_IN_VERIFICATION_MARKER)
+        .map_or(message, |(original, _)| original);
+    let lower = message.to_ascii_lowercase();
+    [
+        "expired",
+        "revoked",
+        "already been used",
+        "could not be refreshed",
+        "logged out",
+        "sign in again",
+        "signing in again",
+        "log in again",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
 /// Whether a sign-in failure comes from an agent that keeps its sign-in where
 /// the agents cagents starts can't read it while the desktop keyring is
 /// locked: an Antigravity too old to keep it in a file. Signing in again
@@ -208,6 +242,10 @@ pub const ACP_NO_ALLOWANCE_PREFIX: &str = "No usage allowance: ";
 /// What the error of a request that Codex refused starts with. A turn it
 /// refused never began, so its message isn't in the conversation.
 pub const CODEX_REFUSED_PREFIX: &str = "Codex RPC error: ";
+
+/// What stands before the last line a provider printed as an error, in the
+/// report of a run that ended because its process did.
+pub const LAST_ERROR_OUTPUT: &str = ". Its last error output: ";
 
 /// The provider's reason, when `message` is an ACP conversation's report of
 /// a login with no usage allowance: only the adapter's own words begin one.
@@ -476,7 +514,7 @@ impl Recovery {
 /// The daemon's refusal of a retained Claude conversation whose earlier
 /// process ended without recording its close. Only a later boot proves that
 /// process gone.
-pub const UNPROVEN_OWNER_REFUSAL: &str = "This conversation's earlier Claude process ended without recording its close, and cagents cannot prove that nothing else still holds the conversation, so nothing was started in its place. It can be reopened after you restart this computer.";
+pub const UNPROVEN_OWNER_REFUSAL: &str = "This conversation's earlier Claude process ended without recording its close, and cagents cannot prove that nothing else still holds the conversation, so nothing was started in its place. It can be reopened after you restart the computer it runs on.";
 
 /// How the daemon's refusal begins for a conversation whose restart after an
 /// update failed and was stopped again. Nothing of it runs and nothing was
@@ -502,7 +540,20 @@ pub fn update_restart_stopped(reason: &str) -> String {
 /// ownership begins.
 pub const STARTUP_RECOVERY_REFUSAL: &str = "Startup recovery retained original ownership";
 
+/// The daemon's refusal to attach a chat it is still bringing up, or taking
+/// down: its agent's pane may name the chat already, while whoever starts it
+/// has not let go of it yet. Attaching again is admitted once it has.
+pub const OWNERSHIP_CHANGING: &str =
+    "Native chat ownership is changing; retry its normal attach after the transition finishes";
+
 impl StartFailure {
+    /// Whether the daemon refused this only for the moment, because it is
+    /// still bringing the chat up ([`OWNERSHIP_CHANGING`]). An attach-only
+    /// attempt adds its own words after the daemon's.
+    pub fn is_ownership_changing(&self) -> bool {
+        self.recovery == Recovery::Retry && self.message.starts_with(OWNERSHIP_CHANGING)
+    }
+
     pub fn retry(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -750,20 +801,6 @@ pub enum NativeContinuity {
 impl NativeContinuity {
     /// Current retained-actor helper protocol version.
     pub const RETAINED_ACTOR_PROTOCOL: u32 = 2;
-
-    /// Returns the retained-actor continuity marker for `provider`, reusing the
-    /// frozen `RetainedClaudeActor` wire variant for all JSON-lines providers
-    /// so postcard protocol compatibility back to protocol 156 is preserved.
-    pub fn retained_actor_for(provider: Provider) -> Self {
-        match provider {
-            Provider::Claude | Provider::Omp | Provider::Antigravity | Provider::Muse => {
-                Self::RetainedClaudeActor {
-                    protocol: Self::RETAINED_ACTOR_PROTOCOL,
-                }
-            }
-            Provider::Codex => Self::ReconnectOnly,
-        }
-    }
 
     /// Returns the retained-actor protocol version if this continuity is
     /// backed by an out-of-process retained actor helper.
@@ -1395,6 +1432,13 @@ pub struct Snapshot {
     pub ready: bool,
     #[serde(default)]
     pub queued_messages: Vec<QueuedMessage>,
+    /// What was sent and not yet read that [`Self::queued_messages`] doesn't
+    /// list, which no reader is shown. Kept off every wire: the daemon asks
+    /// for it with a conversation's newest messages.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub unread_prompts: UnreadPrompts,
     /// How the provider answered recent requests to remove a queued message,
     /// oldest first. A message leaving `queued_messages` does not say whether
     /// it was removed or delivered; this does.
@@ -1469,6 +1513,14 @@ pub struct Snapshot {
         skip_serializing_if = "crate::terminal_ipc::before_background_work"
     )]
     pub left_running: crate::agent::background::Tasks,
+    /// What of `composer` the person wrote themselves, which the provider
+    /// dropped unread. It comes first there. `None` when none of it is, or an
+    /// older daemon did not say.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_returned_drafts"
+    )]
+    pub returned_draft: Option<String>,
 }
 
 impl Serialize for Snapshot {
@@ -1481,35 +1533,38 @@ impl<'de> Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use crate::terminal_ipc::{
             ACP_REASONING_OBSERVATIONS, BACKGROUND_WORK, COMPACTION_STATUS, HISTORY_EXTENTS,
-            PLAN_TURN, PROVIDER_PARKING, READER_STOP_ATTRIBUTION, SCHEDULES, SEND_QUEUED_NOW,
-            WithoutTrailing, decoding_before,
+            PLAN_TURN, PROVIDER_PARKING, READER_STOP_ATTRIBUTION, RETURNED_DRAFTS, SCHEDULES,
+            SEND_QUEUED_NOW, WithoutTrailing, decoding_before,
         };
 
         if decoding_before(SEND_QUEUED_NOW) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 9));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 10));
         }
         if decoding_before(ACP_REASONING_OBSERVATIONS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 8));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 9));
         }
         if decoding_before(HISTORY_EXTENTS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 8));
         }
         if decoding_before(SCHEDULES) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
         }
         if decoding_before(PROVIDER_PARKING) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
         }
         if decoding_before(READER_STOP_ATTRIBUTION) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
         }
         if decoding_before(COMPACTION_STATUS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
         }
         if decoding_before(PLAN_TURN) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
         }
         if decoding_before(BACKGROUND_WORK) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+        }
+        if decoding_before(RETURNED_DRAFTS) {
             return Self::deserialize(WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)
@@ -1605,6 +1660,23 @@ impl Serialize for QueueDelivery {
     }
 }
 
+/// The messages the person sent into the running turn that its provider has
+/// yet to say it read, besides those in its queue.
+#[cfg(feature = "host")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum UnreadPrompts {
+    /// Nothing says: the conversation's helper predates the question, or its
+    /// provider's adapter has no answer.
+    #[default]
+    Unsaid,
+    /// The adapter joined the turn under way, so there may be some that it
+    /// never saw.
+    Lost,
+    /// These, oldest first, with an attachment for each picture.
+    Known(Vec<QueuedMessage>),
+}
+
 /// The provider's answer to a request to remove a queued message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueRemoval {
@@ -1683,12 +1755,14 @@ impl PermissionDenial {
 impl QueuedMessage {
     pub const LIMIT: usize = 128;
     pub const PREVIEW_BYTES: usize = 16 * 1024;
+    /// What ends the text of a message that is only listed by its beginning.
+    pub const CUT: &str = "\n[Queue preview truncated]";
     pub fn new(mut id: String, mut text: String) -> Self {
         id.truncate(id.floor_char_boundary(256));
         let whole = text.len() <= Self::PREVIEW_BYTES;
         if !whole {
             text.truncate(text.floor_char_boundary(Self::PREVIEW_BYTES));
-            text.push_str("\n[Queue preview truncated]");
+            text.push_str(Self::CUT);
         }
         Self {
             id,
@@ -1697,6 +1771,11 @@ impl QueuedMessage {
             delivery: QueueDelivery::default(),
             attachments: Vec::new(),
         }
+    }
+
+    /// The beginning of the message, when that is all its text holds of it.
+    pub fn cut_text(&self) -> Option<&str> {
+        self.text.strip_suffix(Self::CUT).filter(|_| !self.editable)
     }
 }
 
@@ -1938,6 +2017,19 @@ impl Snapshot {
         self.items = Vec::new();
         for child in &mut self.subagents {
             child.items = Vec::new();
+        }
+    }
+
+    /// [`Self::evict_transcript`] for a snapshot others may hold. One without
+    /// a transcript stays shared: copying it repeats every list of models,
+    /// commands and skills.
+    #[cfg(any(
+        feature = "ui",
+        all(any(test, feature = "test-support"), feature = "host")
+    ))]
+    pub fn evict_shared_transcript(this: &mut std::sync::Arc<Self>) {
+        if !this.items.is_empty() || this.subagents.iter().any(|child| !child.items.is_empty()) {
+            std::sync::Arc::make_mut(this).evict_transcript();
         }
     }
 
@@ -2774,11 +2866,14 @@ pub struct ReviewedAnswer {
     pub expires_at_ms: u64,
 }
 
+/// Why an answer was refused: no prompt waits under the id it was read by.
+/// An id names one prompt as it was asked, so another in its place has its own.
+pub const PROMPT_GONE: &str = "That prompt is no longer waiting: it was answered, withdrawn or changed after you read it. Nothing was answered. Read what the chat asks now.";
 /// Why a [`ReviewedAnswer`] was refused: its request is no longer pending
 /// as it was read.
 pub const REVIEW_SUPERSEDED: &str = "The request was already answered or has changed";
-/// Why a [`ReviewedAnswer`] was refused: its action grants or refuses more
-/// than this one request, which only the person may do.
+/// Why an answer that isn't the person's own was refused: its action grants
+/// or refuses more than this one request, which only the person may do.
 pub const REVIEW_LASTING: &str = "Only the person can give a lasting permission";
 /// Why a [`ReviewedAnswer`] was refused: the provider reads its action the
 /// other way from [`ReviewedAnswer::declines`], so its note would mislabel
@@ -2787,6 +2882,9 @@ pub const REVIEW_DECLINES_OTHERWISE: &str = "The provider reads this answer the 
 /// Why a [`ReviewedAnswer`] was refused: it reached the session after its
 /// sender stopped waiting for it.
 pub const REVIEW_LATE: &str = "The reviewer's answer reached the session too late";
+/// Why an answer that isn't the person's own was refused: its request is
+/// theirs alone; see [`Request::only_a_person_answers`].
+pub const PERSON_ONLY: &str = "Only a person can answer this request";
 
 impl ReviewedAnswer {
     /// Whether the answer, if any, answers `expected` and nothing else.
@@ -3083,6 +3181,8 @@ pub enum ItemContent {
         /// falls back to `command`.
         label: String,
         command: String,
+        /// Where it runs, or empty where that is not known, as while the
+        /// agent still writes the command; see [`Item::being_written`].
         working_directory: String,
         action: CommandAction,
         status: ToolStatus,
@@ -3236,6 +3336,38 @@ pub fn is_trying_again(detail: &str) -> bool {
     detail.contains(TRYING_AGAIN)
 }
 
+/// How the ID of the row that tells of Codex's attempts to reach the model
+/// again starts.
+pub const CODEX_RETRY_PREFIX: &str = "codex-retry:";
+/// How the ID of the row that tells of Oh My Pi's attempts starts.
+pub const OMP_RETRY_PREFIX: &str = "retry:";
+
+/// Whether `item` is a row about reaching the model again, which is nothing
+/// the agent did for a message.
+pub fn is_retry_notice(item: &Item) -> bool {
+    matches!(
+        item.content,
+        ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            ..
+        }
+    ) && [CODEX_RETRY_PREFIX, OMP_RETRY_PREFIX]
+        .iter()
+        .any(|prefix| item.id.starts_with(prefix))
+}
+
+/// The name of the step that replaces a conversation's context with a summary.
+pub const COMPACT_CONTEXT: &str = "Compact context";
+
+/// Whether `item` is such a step that didn't get to its end.
+pub fn is_unfinished_compaction(item: &Item) -> bool {
+    matches!(
+        &item.content,
+        ItemContent::Tool { name, status, .. }
+            if name == COMPACT_CONTEXT && *status != ToolStatus::Succeeded
+    )
+}
+
 /// Where the person stopped a turn: a quiet marker in the timeline, in place
 /// of the provider's own record of the interruption, which reads as a
 /// message the person never typed or as a failure when nothing failed.
@@ -3300,8 +3432,30 @@ pub const CONTINUED_PAST_LIMIT_NOTICE: &str = "Carried on now that there is usag
 /// how far its last step got, so it looks before it does anything again.
 pub const CONTINUE_AFTER_CUT: &str = "You were cut off while working on this, because cagents or this computer stopped. It may have happened in the middle of a step. Check what you had already done, then carry on with the task from where you left off. A command, push, message or comment may have gone through even if its result isn't above, so find out before you do it again. Commands and subagents you had running may have stopped, and agents you started with cagents go on by themselves, so look at which still run before you start any again. If you had asked a question or for permission and it has no answer above, ask again.";
 
-/// The summary of the notice that stands for [`CONTINUE_AFTER_CUT`].
+/// How the notice that stands for [`CONTINUE_AFTER_CUT`] begins. One asked
+/// before [`continue_after_cut`] said more has only this.
 pub const CONTINUED_AFTER_CUT_NOTICE: &str = "Carried on after being cut off";
+
+/// What [`continue_after_cut`] adds where the computer went down under the
+/// agent, which its own work can have done.
+const COMPUTER_WENT_DOWN: &str = "The computer went down without being shut down. If something you were running may have caused that, for example by using up its memory, don't run it the same way again.";
+
+/// What an agent that was cut off is asked. The reader sees its first line,
+/// which says that nobody asked for this but cagents, at what time, as in
+/// `15:03 on 24 December`, and which of how many attempts it is.
+#[cfg(feature = "host")]
+pub fn continue_after_cut(at: &str, cut: &crate::agent_execution::CutOff) -> String {
+    let mut text = format!(
+        "{CONTINUED_AFTER_CUT_NOTICE}. cagents did this by itself at {at} (attempt {} of {}).\n\n{CONTINUE_AFTER_CUT}",
+        cut.times,
+        crate::agent_execution::MOST_CUTS,
+    );
+    if cut.went_down {
+        text.push_str("\n\n");
+        text.push_str(COMPUTER_WENT_DOWN);
+    }
+    text
+}
 
 /// What the daemon asks an automation's agent whose turn a sign-in that had
 /// ended stopped, once its account is signed in again.
@@ -3317,48 +3471,139 @@ pub const CONTINUE_WITH_CAPACITY: &str = "Your model had no capacity, and that s
 /// The summary of the notice that stands for [`CONTINUE_WITH_CAPACITY`].
 pub const CONTINUED_WITH_CAPACITY_NOTICE: &str = "Carried on after the model had no capacity";
 
+/// What the daemon asks an automation's agent whose turn ended because its
+/// provider's service could not be reached, as on a computer without a
+/// network.
+pub const CONTINUE_CONNECTED: &str = "The connection to your model was lost, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off.";
+
+/// The summary of the notice that stands for [`CONTINUE_CONNECTED`].
+pub const CONTINUED_CONNECTED_NOTICE: &str = "Carried on after the connection was lost";
+
 /// The sentence every prompt [`internal_prompt`] recognizes contains, for a
 /// search of encoded items that opens only those that may hold one.
 pub const CARRY_ON: &str =
     "Check what you had already done, then carry on with the task from where you left off.";
 
+/// What a prompt after a move says of the commands that ended with it, and
+/// before and after how many there were.
+const MOVE_ENDED_ONE: &str = "\n\nThe move ended a command you had running in the background. Start it again if you still need it.";
+const MOVE_ENDED: [&str; 2] = [
+    "\n\nThe move ended ",
+    " commands you had running in the background. Start again what you still need.",
+];
+
+/// How the first line of a prompt after a move opens. A line that opens
+/// otherwise isn't cagents', even right before those words.
+pub const CONTINUED_ON: &str = "Continued on ";
+
 /// The prompt that carries a conversation on after a move to another
-/// account. `notice` is one line and says what happened to a reader, `why` is
-/// [`CONTINUE_ON_ACCOUNT`], [`CONTINUE_SIGNED_OUT`] or [`CONTINUE_ELSEWHERE`],
-/// and `ended` is how many background commands ended with the account's process.
+/// account. `notice` is one line that opens with [`CONTINUED_ON`] and says what
+/// happened to a reader, `why` is [`CONTINUE_ON_ACCOUNT`],
+/// [`CONTINUE_SIGNED_OUT`] or [`CONTINUE_ELSEWHERE`], and `ended` is how many
+/// background commands ended with the account's process.
 #[cfg(feature = "host")]
 pub fn continue_on_account(notice: &str, why: &str, ended: usize) -> String {
     let ended = match ended {
         0 => String::new(),
-        1 => "\n\nThe move ended a command you had running in the background. Start it again if you still need it.".into(),
-        ended => format!("\n\nThe move ended {ended} commands you had running in the background. Start again what you still need."),
+        1 => MOVE_ENDED_ONE.into(),
+        ended => format!("{}{ended}{}", MOVE_ENDED[0], MOVE_ENDED[1]),
     };
     format!("{notice}\n\n{why}{ended}")
+}
+
+/// How the message opens that a window sends a conversation, once its reader
+/// asks for it, to pick up the work an update stopped.
+pub const RESUME_STOPPED_WORK: &str = "cagents was updated while you were working, and the update stopped work that was still under way here:";
+
+/// The last line of that message.
+pub const RESUME_STOPPED_WORK_ENDS: &str =
+    "Check what finished and what didn't, then carry on from where you left off.";
+
+/// Whether cagents worded the prompt that opens with `text`, whoever had it
+/// sent.
+pub fn worded_by_cagents(text: &str) -> bool {
+    internal_notice(text).is_some() || text.trim_start().starts_with(RESUME_STOPPED_WORK)
 }
 
 /// The line a reader sees for a prompt of cagents' own, and the words it
 /// stands for.
 fn internal_notice(text: &str) -> Option<(&str, &str)> {
     let text = text.trim();
+    let line = text.find('\n').unwrap_or(text.len());
+    let (length, notice) = leading_prompt(text, line)?;
+    if length != text.len() {
+        return None;
+    }
+    // Of a move, the reader's line is the prompt's first.
+    Some(notice.map_or_else(
+        || (&text[..line], &text[line + 2..]),
+        |notice| (notice, text),
+    ))
+}
+
+/// Where the prompt of cagents' own ends that `text` opens with.
+fn prompt_end(text: &str) -> Option<usize> {
+    let opening = text.trim_start();
+    let line = opening.find('\n').unwrap_or(opening.len());
+    let (length, _) = leading_prompt(opening, line)?;
+    Some(text.len() - opening.len() + length)
+}
+
+/// How long the prompt of cagents' own is that `text` opens with, and the
+/// notice that stands for it where it doesn't say that itself. `line` is where
+/// the first line of `text` ends. Every one of these is fixed text or ends in
+/// it, so where it ends is certain.
+fn leading_prompt(text: &str, line: usize) -> Option<(usize, Option<&'static str>)> {
     for (prompt, notice) in [
         (CONTINUE_AFTER_UPDATE, CONTINUED_AFTER_UPDATE_NOTICE),
         (CONTINUE_PAST_LIMIT, CONTINUED_PAST_LIMIT_NOTICE),
         (CONTINUE_AFTER_CUT, CONTINUED_AFTER_CUT_NOTICE),
         (CONTINUE_SIGNED_IN, CONTINUED_SIGNED_IN_NOTICE),
         (CONTINUE_WITH_CAPACITY, CONTINUED_WITH_CAPACITY_NOTICE),
+        (CONTINUE_CONNECTED, CONTINUED_CONNECTED_NOTICE),
     ] {
-        if text == prompt {
-            return Some((notice, text));
+        if text.starts_with(prompt) {
+            return Some((prompt.len(), Some(notice)));
         }
     }
-    if CONTINUE_PAST_LIMIT.strip_suffix(ANSWER_THOSE_ABOVE) == Some(text) {
-        return Some((CONTINUED_PAST_LIMIT_NOTICE, text));
+    if let Some(asked_before) = CONTINUE_PAST_LIMIT.strip_suffix(ANSWER_THOSE_ABOVE)
+        && text.starts_with(asked_before)
+    {
+        return Some((asked_before.len(), Some(CONTINUED_PAST_LIMIT_NOTICE)));
     }
-    let (notice, words) = text.split_once("\n\n")?;
-    let moved = [CONTINUE_ON_ACCOUNT, CONTINUE_SIGNED_OUT, CONTINUE_ELSEWHERE]
+    let words = text[line..].strip_prefix("\n\n")?;
+    if text.starts_with(CONTINUED_AFTER_CUT_NOTICE)
+        && let Some(rest) = words.strip_prefix(CONTINUE_AFTER_CUT)
+    {
+        let rest = rest
+            .strip_prefix("\n\n")
+            .and_then(|added| added.strip_prefix(COMPUTER_WENT_DOWN))
+            .unwrap_or(rest);
+        return Some((text.len() - rest.len(), None));
+    }
+    if !text.starts_with(CONTINUED_ON) {
+        return None;
+    }
+    let rest = [CONTINUE_ON_ACCOUNT, CONTINUE_SIGNED_OUT, CONTINUE_ELSEWHERE]
         .iter()
-        .any(|why| words.starts_with(why));
-    (!notice.contains('\n') && moved).then_some((notice, words))
+        .find_map(|why| words.strip_prefix(why))?;
+    Some((
+        text.len() - after_ended_commands(rest).unwrap_or(rest).len(),
+        None,
+    ))
+}
+
+/// What follows the sentence about ended commands that `text` opens with, as
+/// [`continue_on_account`] words it.
+fn after_ended_commands(text: &str) -> Option<&str> {
+    if let Some(rest) = text.strip_prefix(MOVE_ENDED_ONE) {
+        return Some(rest);
+    }
+    let counted = text.strip_prefix(MOVE_ENDED[0])?;
+    let rest = counted.trim_start_matches(|digit: char| digit.is_ascii_digit());
+    (rest.len() < counted.len())
+        .then(|| rest.strip_prefix(MOVE_ENDED[1]))
+        .flatten()
 }
 
 /// A prompt cagents itself sent a conversation, as the notice a reader sees
@@ -3436,7 +3681,7 @@ pub fn stop_explained_by(next: &Item) -> Option<&'static str> {
             ..
         } if from.is_empty() && sender.is_empty() => match summary.as_str() {
             CONTINUED_AFTER_UPDATE_NOTICE => Some(STOPPED_BY_UPDATE_NOTICE),
-            CONTINUED_AFTER_CUT_NOTICE => Some(CUT_OFF_NOTICE),
+            summary if summary.starts_with(CONTINUED_AFTER_CUT_NOTICE) => Some(CUT_OFF_NOTICE),
             _ => None,
         },
         _ => None,
@@ -3643,6 +3888,25 @@ impl Item {
                     ..
                 } | ItemContent::Image { steered: true, .. }
             )
+    }
+
+    /// Whether this is a shell command Claude is still writing, so that what
+    /// it does may yet change. Claude's adapter says where a command runs
+    /// only once it is whole. Other providers send commands whole, some
+    /// without saying where they run, so this is only to be asked of
+    /// Claude's. A daemon from before this never says a command is being
+    /// written.
+    pub fn being_written(&self) -> bool {
+        matches!(
+            &self.content,
+            ItemContent::Command {
+                action: CommandAction::Run,
+                status: ToolStatus::Running,
+                working_directory,
+                output,
+                ..
+            } if working_directory.is_empty() && output.is_empty()
+        )
     }
 
     /// Whether this is a message the reader wrote, or an image they sent
@@ -4523,8 +4787,12 @@ pub enum Event {
         detail: String,
     },
     Usage(Usage),
+    /// The text last offered was sent.
+    ComposerCleared,
     Composer {
         text: String,
+        /// What of it the person wrote; see [`Snapshot::returned_draft`].
+        returned: Option<String>,
     },
     /// Offered to the user; never opened automatically.
     OpenUrl {
@@ -4738,7 +5006,11 @@ pub fn claude_command_parts(content: &str) -> Option<(&str, &str, &str)> {
     if message.is_empty() || name.strip_prefix('/')? != message {
         return None;
     }
-    let arguments = element("<command-args>", "</command-args>")?;
+    // The last end, since the arguments may quote one.
+    let (arguments, rest) = rest
+        .trim_start()
+        .strip_prefix("<command-args>")?
+        .rsplit_once("</command-args>")?;
     Some((name, arguments, rest))
 }
 
@@ -4776,8 +5048,14 @@ impl OpeningTitle {
 
     pub fn from_text_with_images(text: &str, has_image: bool) -> Option<Self> {
         let text = text.trim();
-        // What cagents or another agent sent names nothing the person asked.
-        if text.is_empty() || mailbox_prompt(text) || internal_notice(text).is_some() {
+        // What cagents or another agent sent names nothing the person asked,
+        // nor does what stands in for a goal whose words were lost.
+        if text.is_empty()
+            || mailbox_prompt(text)
+            || worded_by_cagents(text)
+            || prompt_end(text).is_some()
+            || text == crate::agent::codex::LONG_GOAL
+        {
             return None;
         }
         let title = crate::workspace_model::request_title_with_images(text, has_image)

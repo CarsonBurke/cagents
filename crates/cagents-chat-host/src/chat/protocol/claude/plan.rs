@@ -252,6 +252,12 @@ pub(super) fn is_plan(raw: &Value) -> bool {
     string(&raw["request"], "tool_name") == TOOL && raw[OFFERED].is_array()
 }
 
+/// Whether `action` approves the plan `raw` asked about in a mode it offered.
+pub(super) fn offers(raw: &Value, action: &str) -> bool {
+    let mut modes = raw[OFFERED].as_array().into_iter().flatten();
+    chat::plan_approval_mode(action).is_some_and(|mode| modes.any(|offered| offered == mode))
+}
+
 /// Claude's response to the person's `action` on the plan `raw` asked about.
 pub(super) fn response(raw: &Value, action: &str, answers: &[Answer]) -> Result<Value, String> {
     let request = &raw["request"];
@@ -278,12 +284,7 @@ pub(super) fn response(raw: &Value, action: &str, answers: &[Answer]) -> Result<
     }
     let mode = chat::plan_approval_mode(action)
         .ok_or("Approve Claude's plan in one of the modes offered, or keep planning")?;
-    if !raw[OFFERED]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|offered| offered == mode)
-    {
+    if !offers(raw, action) {
         return Err(format!(
             "Claude's plan can't be approved in {mode} mode here"
         ));

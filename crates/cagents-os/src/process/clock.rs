@@ -9,6 +9,7 @@
 //! counting through sleep and no change of the wall clock moves it.
 
 use std::io;
+use std::time::{Duration, Instant};
 
 /// The current time on the clock the kernel dates process starts by, in the
 /// units process records and lineage launches carry start times in. It is
@@ -49,8 +50,7 @@ pub fn start_ticks_now() -> io::Result<u64> {
 /// # Errors
 ///
 /// Returns the underlying error when the clock cannot be read.
-#[cfg(any(target_os = "linux", feature = "host", feature = "ui", test))]
-pub fn since_boot() -> io::Result<std::time::Duration> {
+pub fn since_boot() -> io::Result<Duration> {
     #[cfg(target_os = "linux")]
     const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
     #[cfg(target_os = "macos")]
@@ -70,7 +70,42 @@ pub fn since_boot() -> io::Result<std::time::Duration> {
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "clock nanoseconds out of range")
         })?;
-    Ok(std::time::Duration::new(seconds, nanos))
+    Ok(Duration::new(seconds, nanos))
+}
+
+/// Notices that the computer slept, by the time [`since_boot`] counted and
+/// [`Instant`], which stops with the computer, did not. No service has to
+/// say so, and a change of the wall clock is not a sleep.
+pub struct SleepWatch {
+    at_least: Duration,
+    last: Option<(Instant, Duration)>,
+}
+
+impl SleepWatch {
+    /// Notices sleeps of `at_least` this long, from now on.
+    pub fn new(at_least: Duration) -> Self {
+        Self {
+            at_least,
+            last: Self::read(),
+        }
+    }
+
+    /// How long the computer slept since this was last asked, if it did.
+    pub fn slept(&mut self) -> Option<Duration> {
+        self.note(Self::read()?)
+    }
+
+    fn read() -> Option<(Instant, Duration)> {
+        Some((Instant::now(), since_boot().ok()?))
+    }
+
+    fn note(&mut self, now: (Instant, Duration)) -> Option<Duration> {
+        let then = self.last.replace(now)?;
+        now.1
+            .checked_sub(then.1)?
+            .checked_sub(now.0.saturating_duration_since(then.0))
+            .filter(|slept| *slept >= self.at_least)
+    }
 }
 
 /// When, by the wall clock, the process `pid` began, given the start time
@@ -84,9 +119,8 @@ pub fn started_at(pid: u32, start: u64) -> Option<std::time::SystemTime> {
     #[cfg(target_os = "linux")]
     {
         let _ = pid;
-        let started = std::time::Duration::from_secs_f64(
-            start as f64 / f64::from(clock_ticks_per_second().ok()?),
-        );
+        let started =
+            Duration::from_secs_f64(start as f64 / f64::from(clock_ticks_per_second().ok()?));
         std::time::SystemTime::now().checked_sub(since_boot().ok()?.checked_sub(started)?)
     }
     #[cfg(target_os = "macos")]
@@ -108,7 +142,6 @@ fn clock_ticks_per_second() -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     /// A child forked between two readings starts between them, by the clock
     /// the kernel dates it with, and its wall-clock start falls in the wall
@@ -142,6 +175,26 @@ mod tests {
     fn since_boot_never_goes_backwards() {
         let first = since_boot().unwrap();
         assert!(since_boot().unwrap() >= first);
+    }
+
+    #[test]
+    fn a_sleep_is_time_since_boot_that_the_monotonic_clock_did_not_count() {
+        let seconds = Duration::from_secs;
+        let (begun, boot) = (Instant::now(), seconds(1_000));
+        let mut watch = SleepWatch {
+            at_least: seconds(5),
+            last: Some((begun, boot)),
+        };
+        // A look on time, and one a busy computer took a while over.
+        assert_eq!(watch.note((begun + seconds(10), boot + seconds(10))), None);
+        assert_eq!(watch.note((begun + seconds(90), boot + seconds(91))), None);
+        // A night between two looks counts once.
+        let night = seconds(8 * 3600);
+        let woke = (begun + seconds(92), boot + seconds(93) + night);
+        assert_eq!(watch.note(woke), Some(night));
+        assert_eq!(watch.note((woke.0 + seconds(1), woke.1 + seconds(1))), None);
+        // Looking now, nobody slept.
+        assert_eq!(SleepWatch::new(seconds(5)).slept(), None);
     }
 
     #[cfg(target_os = "macos")]

@@ -321,6 +321,8 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
                         onNext = page.onNext,
                         more = page.more,
                         position = page.position,
+                        onUsage = { openUsage(vm.id) },
+                        onStart = { project, about -> newChat = NewWorkTarget.of(project, computer = vm.id, about = about) },
                     )
                 }
             }
@@ -458,7 +460,7 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
                 // Until a computer is set up there is nowhere else to go, so back
                 // from setup leaves the app.
                 val shown = if (setUp) navigator.shown else listOf(Destination.Settings)
-                CompositionLocalProvider(LocalReturnFocus provides returnFocus) {
+                CompositionLocalProvider(LocalReturnFocus provides returnFocus, LocalTopAsked provides navigator.topAsked) {
                     NavDisplay(
                         entries = shown.flatMap { entries.getValue(it) },
                         sceneStrategies = listOf(listDetail),

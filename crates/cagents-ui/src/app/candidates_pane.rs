@@ -691,19 +691,16 @@ impl Cagents {
                 },
                 move |result| page(PageAction::EarlierRead(result)),
             ),
-            PageEffect::Commits(candidate) => {
-                let branch = crate::work::branch_name(&candidate.branch)
-                    .to_string_lossy()
-                    .into_owned();
-                blocking(
-                    move || git::commits(&candidate),
-                    {
-                        let branch = branch.clone();
-                        move |result| page(PageAction::Commits(branch, result))
-                    },
-                    page(PageAction::Commits(branch, Err(GIT_FAILED.to_owned()))),
-                )
-            }
+            PageEffect::Tips(candidate) => blocking(
+                move || git::tips(&candidate),
+                move |result| page(PageAction::Tips(result)),
+                page(PageAction::Tips(Err(GIT_FAILED.to_owned()))),
+            ),
+            PageEffect::Commits(candidate) => blocking(
+                move || git::commits(&candidate),
+                move |result| page(PageAction::Commits(result)),
+                page(PageAction::Commits(Err(GIT_FAILED.to_owned()))),
+            ),
             PageEffect::Describe { project, oids } => blocking(
                 move || git::describe(&project, &oids),
                 move |described| page(PageAction::Described(described)),
@@ -856,10 +853,23 @@ impl Cagents {
         task
     }
 
-    /// Records that `candidate` became the pull request at `url`.
-    pub(super) fn promote_candidate(&mut self, id: CandidateId, url: String) -> Task<Message> {
+    /// Records that candidate `id` became the pull request at `url`: always,
+    /// or only if it was filed from the branch `only_from`.
+    pub(super) fn promote_candidate(
+        &mut self,
+        id: CandidateId,
+        url: String,
+        only_from: Option<String>,
+    ) -> Task<Message> {
         candidates_change(
             move |client, authority| {
+                if let Some(branch) = only_from {
+                    let show = Request::Show { id };
+                    let filed = candidate(client.candidates(authority.clone(), show)?)?;
+                    if filed.branch != branch {
+                        return Ok(filed);
+                    }
+                }
                 candidate(client.candidates(
                     authority,
                     Request::Promote {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::workspace_model::{CheckoutFixture, ModelProject};
+use crate::workspace_model::{ApartFixture, CheckoutFixture, ModelProject};
 use std::fs;
 
 struct Fixture {
@@ -188,6 +188,14 @@ async fn nothing_is_asked_where_trust_is_automatic_or_would_change_nothing() {
     elsewhere.app.workspace_model.projects.clear();
     elsewhere.send().await;
     assert!(elsewhere.starting(), "no project of the person's to trust");
+
+    // A no for the folder it is in is one for the project.
+    let mut around = Fixture::new(true).await;
+    let folder = around.checkout.main.parent().unwrap().to_path_buf();
+    let folder = folder.to_string_lossy().into_owned();
+    around.app.settings.project_trust.insert(folder, false);
+    around.send().await;
+    assert!(around.starting());
 }
 
 #[tokio::test]
@@ -274,6 +282,160 @@ fn what_a_project_brings_reads_as_a_list() {
         items(&["hooks", "rules", "skills"]),
         "hooks, rules and skills"
     );
+}
+
+/// What a chat of `provider` in `directory` would ask, where trust isn't
+/// automatic and `repository` is a project.
+fn question(repository: &Path, directory: &Path, provider: Provider) -> Option<Question> {
+    let home = tempfile::tempdir().unwrap();
+    let launch = chat::Launch {
+        provider,
+        session_id: None,
+        recipe: crate::model::LaunchRecipe {
+            program: "provider".into(),
+            arguments: Vec::new(),
+            working_directory: directory.into(),
+            environment: [(
+                "HOME".to_owned(),
+                home.path().to_string_lossy().into_owned(),
+            )]
+            .into(),
+            unset_environment: Default::default(),
+        },
+        draft_model: None,
+    };
+    let projects = [ModelProject {
+        repository: repository.into(),
+        name: "example".into(),
+        kind: crate::model::ProjectKind::Git,
+        ordinal: 0,
+    }];
+    let settings = AppSettings {
+        trust_projects_in_chats: false,
+        ..AppSettings::default()
+    };
+    Question::of(&launch, &projects, &settings, 0)
+}
+
+const ASKED: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Muse];
+
+fn configure(checkout: &Path) {
+    for (folder, file, text) in [
+        (
+            ".claude",
+            "settings.json",
+            r#"{"permissions":{"allow":["Bash(make test)"]}}"#,
+        ),
+        (".codex", "hooks.json", "{}"),
+        (".muse", "hooks.json", "{}"),
+    ] {
+        fs::create_dir_all(checkout.join(folder)).unwrap();
+        fs::write(checkout.join(folder).join(file), text).unwrap();
+    }
+}
+
+#[test]
+fn a_worktree_without_a_primary_checkout_asks_about_its_project() {
+    for apart in ApartFixture::all() {
+        for provider in ASKED {
+            assert!(question(&apart.repository, &apart.linked, provider).is_none());
+        }
+        configure(&apart.linked);
+        for (provider, brought) in ASKED
+            .into_iter()
+            .zip(["1 permission rule", "hooks", "hooks"])
+        {
+            let question = question(&apart.repository, &apart.linked, provider).unwrap();
+            assert_eq!(question.project, apart.repository);
+            let asks = question.asks();
+            assert!(
+                asks.starts_with(&format!("It brings {brought}, ")),
+                "{asks}"
+            );
+            assert!(!question.explains().contains("can’t confirm"));
+        }
+    }
+}
+
+/// The answer is then for the folder alone, not for the project.
+#[test]
+fn a_checkout_that_cannot_be_confirmed_asks_for_itself_and_says_so() {
+    for apart in ApartFixture::all() {
+        let Some(main) = &apart.main else { continue };
+        configure(main);
+        for provider in ASKED {
+            let question = question(&apart.repository, main, provider).unwrap();
+            assert_eq!(&question.project, main);
+            assert!(question.explains().contains("can’t confirm"));
+        }
+    }
+}
+
+#[test]
+fn what_could_not_be_read_is_asked_about() {
+    for apart in ApartFixture::all() {
+        let Some(_locked) = apart.lock_worktrees() else {
+            return;
+        };
+        for provider in ASKED {
+            let question = question(&apart.repository, &apart.linked, provider).unwrap();
+            assert_eq!(question.project, apart.linked);
+            let asks = question.asks();
+            let marker = apart.linked.join(".git");
+            assert!(asks.contains(marker.to_str().unwrap()), "{asks}");
+        }
+    }
+}
+
+/// An answer can be changed where the others are, whatever it is for.
+#[tokio::test]
+async fn the_settings_list_the_projects_and_every_other_folder_answered_for() {
+    let mut fixture = Fixture::new(false).await;
+    let answers = &mut fixture.app.settings.project_trust;
+    answers.insert("/work/part".into(), true);
+    // Its main folder is somewhere Git's own files don't say, if anywhere.
+    fixture.app.workspace_model.projects.push(ModelProject {
+        repository: "/work/bare.git".into(),
+        name: "bare".into(),
+        kind: crate::model::ProjectKind::Git,
+        ordinal: 1,
+    });
+    let listed = |app: &Cagents| -> Vec<_> {
+        listed_projects(&app.workspace_model.projects, &app.settings)
+            .into_iter()
+            .map(|answer| (answer.name, answer.trusted, answer.off_with))
+            .collect()
+    };
+    assert_eq!(
+        listed(&fixture.app),
+        [
+            ("/work/part".to_owned(), true, None),
+            ("bare (worktrees only)".to_owned(), false, None),
+            ("example".to_owned(), false, None)
+        ]
+    );
+    // One in a folder that is off is off with it, unless it has its own yes.
+    let repository = fixture.app.workspace_model.projects[0].repository.clone();
+    let folder = crate::workspace_model::primary_checkout(&repository)
+        .parent()
+        .unwrap();
+    let answers = &mut fixture.app.settings.project_trust;
+    answers.insert(folder.to_string_lossy().into_owned(), false);
+    let example = |app: &Cagents| {
+        let mut listed = listed(app).into_iter();
+        listed.find(|(name, _, _)| name == "example").unwrap()
+    };
+    assert_eq!(
+        example(&fixture.app),
+        (
+            "example".to_owned(),
+            false,
+            Some(project_trust::shown(folder))
+        )
+    );
+    let answers = &mut fixture.app.settings.project_trust;
+    answers.insert(repository.to_string_lossy().into_owned(), true);
+    assert_eq!(example(&fixture.app), ("example".to_owned(), true, None));
 }
 
 /// From the message box the keyboard goes to the answer that allows nothing,

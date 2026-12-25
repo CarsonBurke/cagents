@@ -58,23 +58,11 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
     let handle = &record.handle();
     let generation = handle.resident_generation();
     let outdated_actor = is_outdated_actor(record);
-    if state.held_followups.is_held(id)
-        || state
-            .services
-            .mailbox()
-            .is_some_and(|courier| courier.has_pending_compaction(id))
-        || state
-            .chat_work_instances
-            .get(&id)
-            .is_some_and(|(instance, work)| {
-                *instance == record.execution_instance() && work.has_pending()
-            })
-        || !match record.session().launch.provider {
-            Provider::Claude | Provider::Antigravity => true,
-            Provider::Codex => cfg!(target_os = "linux") && record.session().owns_codex_listener(),
-            _ => false,
-        }
-        || !can_stop(state, id, record)
+    if !match record.session().launch.provider {
+        Provider::Claude | Provider::Antigravity => true,
+        Provider::Codex => cfg!(target_os = "linux") && record.session().owns_codex_listener(),
+        _ => false,
+    } || !can_stop(state, id, record)
         || (!outdated_actor && !handle.supports_provider_retirement())
         || handle.confirmed_session_id().is_none()
         || handle.failure().is_some()
@@ -114,17 +102,7 @@ fn exited_outdated_candidate(
         || state.native_closing.contains_key(&id)
         || state.chat_handoffs.contains_key(&id)
         || state.chat_close_reservations.contains_key(&id)
-        || state.held_followups.is_held(id)
-        || state
-            .services
-            .mailbox()
-            .is_some_and(|courier| courier.has_pending_compaction(id))
-        || state
-            .chat_work_instances
-            .get(&id)
-            .is_some_and(|(instance, work)| {
-                *instance == record.execution_instance() && work.has_pending()
-            })
+        || input_waits(state, id, record)
         || handle.confirmed_session_id().is_none()
         || handle.failure().is_some()
     {
@@ -379,30 +357,14 @@ impl Retirement {
                 return false;
             }
         };
-        let supports_retirement = self.candidate.handle.supports_provider_retirement() && {
-            #[cfg(test)]
-            {
-                !super::outdated_test_override::forces_legacy_stop(id)
-            }
-            #[cfg(not(test))]
-            {
-                true
-            }
-        };
-        let handle = &self.candidate.handle;
-        let retired = super::ask_while_idle(handle, self.candidate.generation, |generation| {
-            if supports_retirement {
-                handle.try_retire_idle_provider(generation, detached)
-            } else {
-                // Older retained helpers (such as 0.2.9) predate
-                // `try_retire_idle_provider` but support `try_stop_if_idle`,
-                // which enforces all helper-side `IdleClose::Capacity` safety
-                // checks (background tasks, scheduled work, queued messages,
-                // pending inputs). Never fall back to `try_close_if_idle`,
-                // which skips them.
-                handle.try_stop_if_idle(generation, detached)
-            }
-        });
+        let retired = super::stop_while_idle(
+            id,
+            &self.candidate.handle,
+            self.candidate.generation,
+            true,
+            detached,
+        )
+        .map_err(chat::runtime::RetirementUnconfirmed::wait);
         if retired.is_err() {
             stopping.defer_until_settled();
         } else {
@@ -952,6 +914,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             );
         }
         let session = if replace_daemon {
+            use crate::{
+                host::chat::codex_reconnect::CONFIRMING,
+                upgrade::handoff::CODEX_RECONNECT_CONFIRMATION,
+            };
             let prepare = || -> chat::Session {
                 let ServerResponse::ChatResumePrepared { session } = crate::host::chat::process(
                     &host,
@@ -965,7 +931,24 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
                 };
                 session
             };
+            // A long conversation: Codex is asked for the thread, and has not
+            // answered after the whole wait an update allows it.
+            let hold = home.join("fixture-hold-thread-resume");
+            std::fs::write(&hold, "").unwrap();
+            CONFIRMING.set(Some(Box::new(move |patience: Duration| {
+                assert_eq!(patience, crate::host::chat::OPENING_SAVED);
+                agent_execution::tests::eventually(
+                    || std::fs::read_to_string(&hold).unwrap() == format!("{thread}\n"),
+                    "Codex was not asked for its original thread",
+                );
+                std::fs::remove_file(&hold).unwrap();
+                patience.saturating_sub(CODEX_RECONNECT_CONFIRMATION)
+            })));
             let reopened = prepare();
+            assert!(
+                CONFIRMING.take().is_none(),
+                "the reopening never waited for Codex"
+            );
             assert_ne!(reopened.proof, source.proof);
             assert_eq!(
                 prepare(),
@@ -1667,8 +1650,13 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             let key = uuid::Uuid::new_v4();
             let message = MessageId::from_uuid(key);
             assert_eq!(
-                agent_execution::candidates::deliver_author(&host, &author, key, text.into())
-                    .unwrap(),
+                agent_execution::candidates::deliver_author(
+                    &host,
+                    &author,
+                    key,
+                    &agent_execution::candidates::FeedbackText::plain(text),
+                )
+                .unwrap(),
                 FeedbackDelivery::Sent { message },
             );
             message

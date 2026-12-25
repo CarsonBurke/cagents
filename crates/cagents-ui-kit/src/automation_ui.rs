@@ -1686,7 +1686,7 @@ fn held_reason(
             // It has no session to close, and only a restart proves that a
             // command nobody heard from again has ended.
             Some(crate::automations::LifecycleCause::PrecheckInterrupted) => {
-                "cagents can't tell whether its first command has ended. Restarting the computer clears this"
+                "cagents can't tell whether its first command has ended. Restarting the computer it runs on clears this"
             }
             _ => "See to the run it is stopped at first",
         })
@@ -4862,7 +4862,9 @@ impl State {
                                         )
                                         .into(),
                                         crate::design::caption(crate::ui_controls::display_path(
-                                            &proposal.repository,
+                                            crate::workspace_model::primary_checkout(
+                                                &proposal.repository,
+                                            ),
                                         ))
                                         .into(),
                                     ])

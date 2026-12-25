@@ -16,6 +16,25 @@ pub fn peer_requires_session_authority(socket: &UnixStream, peer: PeerCredential
     !matches!(hosted_peer(socket, peer), Ok(false))
 }
 
+/// The local socket peer by its identity, read while it is pinned, so that a
+/// process given its PID later cannot stand in for it.
+///
+/// # Errors
+///
+/// Returns `NotFound` when the peer has exited, and the underlying error when
+/// it cannot be pinned or read.
+pub fn peer_process(
+    socket: &UnixStream,
+    peer: PeerCredentials,
+) -> io::Result<super::holder_registry::Process> {
+    let process = PinnedProcess::socket_peer(socket, peer.pid)?;
+    let identity = super::holder_registry::Process::read(process.pid() as i32)?;
+    if process.exited()? {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok(identity)
+}
+
 enum Ancestor {
     Pinned(PinnedProcess),
     #[cfg(target_os = "macos")]
@@ -160,7 +179,8 @@ pub fn hosted_ancestry(socket: &UnixStream, peer: PeerCredentials) -> io::Result
     Err(io::Error::other("the peer's ancestry is too deep"))
 }
 
-fn is_host(process: &PinnedProcess) -> io::Result<bool> {
+/// Whether `process` runs as a daemon or as a holder of one of its sessions.
+pub(super) fn is_host(process: &PinnedProcess) -> io::Result<bool> {
     // The ancestor can be a retained holder launched by an earlier daemon.
     // A normal login ancestor such as sshd can deny executable lookup, so
     // also recognize the dedicated daemon and holder kernel process names.

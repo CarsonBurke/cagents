@@ -147,6 +147,70 @@ fn the_keyboard_returns_to_the_terminal_it_came_from() {
     opens_and_returns(app, card);
 }
 
+/// What `event` asks the chats for in `window`, without it being done.
+fn asks_for(window: &mut Window<'_>, event: keyboard::Event) -> Vec<&'static str> {
+    let (messages, _) = window.deliver_event(event);
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::ChatUi(action) => Some(action.name()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Enter sends from the box and Escape closes it. Pressed twice, neither sends
+/// the draft in the chat the keyboard went back to, nor stops its turn.
+#[test]
+fn a_key_that_closed_the_box_does_nothing_in_the_chat_pressed_again() {
+    for key in [Named::Enter, Named::Escape] {
+        let (mut app, _, card) = in_a_chat();
+        app.settings.chat_enter_sends = true;
+        chat_runtime_mut(&mut app, card)
+            .replace_draft(text_editor::Content::with_text("Half a message"));
+        let pane = card_control_id(card, "chat-composer");
+        let mut window = Window::new(&mut app);
+        window.focus(&pane);
+        press(&mut window, [shortcut()]);
+        write(&mut window, "hello");
+        press(&mut window, [named(key)]);
+        assert!(!window.app.quick_chat.is_shown());
+        assert_eq!(window.focused().as_ref(), Some(&pane));
+
+        let again = asks_for(&mut window, named(key));
+        assert!(again.contains(&"RequestKeyIgnored"), "{key:?}: {again:?}");
+        assert!(!again.contains(&"Submit"), "{key:?}: {again:?}");
+
+        chat_runtime(window.app, card).composer_rests.set(None);
+        let later = asks_for(&mut window, named(Named::Enter));
+        assert!(later.contains(&"Submit"), "{key:?}: {later:?}");
+    }
+}
+
+/// The Escape that closed the box, pressed twice or held down, isn't for the
+/// program in the terminal behind it. Any other key is, and the next Escape.
+#[test]
+fn an_escape_that_closed_the_box_reaches_no_terminal_pressed_again() {
+    let (mut app, card, _directory) = in_a_terminal();
+    add_project(&mut app, "acme-api", API);
+    let terminal = app.card_keyboard_focus(card);
+    let mut window = Window::new(&mut app);
+    window.focus(&terminal);
+    press(&mut window, [shortcut(), named(Named::Escape)]);
+    assert!(!window.app.quick_chat.is_shown());
+    assert_eq!(window.focused(), Some(terminal));
+    for repeat in [true, false] {
+        let escape = KeyPress::named(Named::Escape).repeat(repeat).event();
+        let again = asks_for(&mut window, escape);
+        assert!(again.contains(&"RequestKeyIgnored"), "{repeat}: {again:?}");
+    }
+
+    for key in [typed('x'), named(Named::Escape)] {
+        let taken = asks_for(&mut window, key.clone());
+        assert!(!taken.contains(&"RequestKeyIgnored"), "{key:?}: {taken:?}");
+    }
+}
+
 #[test]
 fn the_keyboard_returns_to_the_editor_it_came_from() {
     let (mut app, card) = editing_repository_app();
@@ -339,6 +403,37 @@ fn a_clipboard_picture_is_put_in_once() {
     });
 }
 
+/// A message sent while an earlier one still waits for the clipboard leaves
+/// that one its picture, and its start.
+#[test]
+fn a_second_message_leaves_the_first_its_wait_for_the_clipboard() {
+    let _admission = attachment_draft::test_admission();
+    let storage = tempfile::tempdir().unwrap();
+    chat::attachment_assets::with_test_image(|_| {
+        let (mut app, [_, shop], _) = in_a_chat();
+        open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+        let before = chats_in(&app, shop).len();
+        let [first, second] = ["Fix the checkout", "Another"].map(|words| {
+            drop(app.open_quick_chat());
+            let target = shown(&app).target;
+            chat_runtime_mut(&mut app, target.card)
+                .replace_draft(text_editor::Content::with_text(words));
+            drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+            assert!(!app.quick_chat.is_shown());
+            target
+        });
+        assert_eq!(chats_in(&app, shop).len(), before + 2);
+        let waiting = app.quick_chat.reading.as_ref().unwrap();
+        let waiting = waiting.send.as_ref().unwrap().submission_target();
+        assert_eq!(waiting, Some(first), "the second went at once");
+
+        settle_clipboard(&mut app, Some(picture("first")));
+        assert!(app.quick_chat.reading.is_none());
+        let pictures = |card| chat_runtime(&app, card).attachment_inserts.count();
+        assert_eq!((pictures(first.card), pictures(second.card)), (1, 0));
+    });
+}
+
 fn staged_picture() -> Attachment {
     numbered_picture(1)
 }
@@ -415,6 +510,30 @@ fn pictures_stand_above_the_message_in_the_box_and_in_it_in_a_pane() {
     assert_eq!(prompt.attachments, [numbered_picture(2)]);
     // An agent is sent only the images its message names.
     assert_eq!(prompt.text().trim_end(), "[Image 2]\nIn the box");
+}
+
+/// The key that closed a dialog over the box, pressed twice, sends nothing
+/// from it.
+#[test]
+fn a_key_that_closes_a_dialog_over_the_box_twice_sends_no_draft() {
+    let storage = tempfile::tempdir().unwrap();
+    let (mut app, _, card) = in_a_chat();
+    open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+    let origin = app.card_keyboard_focus(card);
+    let mut window = Window::new(&mut app);
+    window.focus(&origin);
+    press(&mut window, [shortcut()]);
+    settle_clipboard(window.app, None);
+    write(&mut window, "Half a message");
+    let back = window.app.focus_after_dialog();
+    window.run(back);
+    assert_eq!(window.focused(), Some(composer(window.app)));
+    press(&mut window, [named(Named::Enter)]);
+    assert_eq!(text(window.app), "Half a message");
+
+    shown(window.app).composer_rests.set(None);
+    press(&mut window, [named(Named::Enter)]);
+    assert!(!window.app.quick_chat.is_shown(), "it is sent");
 }
 
 #[test]
@@ -682,6 +801,13 @@ fn a_chat_refused_for_want_of_an_account_comes_back_to_the_box() {
     let (mut app, ..) = in_a_chat_with(Provider::Codex);
     let _ = app.account_ui.add_managed_fixture(Provider::Codex, 105);
     open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+    drop(app.open_quick_chat());
+    let target = shown(&app).target;
+    drop(app.update(Message::ChatUi(Action::PermissionMode(
+        target,
+        "readOnly".into(),
+    ))));
+    assert!(shown(&app).draft_mode_chosen);
     let (card, _) = send(&mut app);
     let target = chat_runtime(&app, card).target;
     let receipt = app.chat_ui.capacity_routes[&target].receipt.clone();
@@ -694,6 +820,10 @@ fn a_chat_refused_for_want_of_an_account_comes_back_to_the_box() {
         },
     ))));
     comes_back(&mut app, card, "No account has usage left.");
+    assert!(
+        shown(&app).draft_mode_chosen,
+        "with the permissions picked for it"
+    );
 }
 
 #[test]

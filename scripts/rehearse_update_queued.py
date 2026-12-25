@@ -26,7 +26,7 @@ WORK = 'queued-work.json'
 TURNS = 'home/.claude/fixture-turns.jsonl'
 TURN_SECONDS = 'home/.claude/fixture-turn-seconds'
 # The most prompts and messages the daemon holds behind one run.
-MAX_QUEUED = 8
+MAX_QUEUED = 64
 # The daemon's refusal once an update saves windows and installs: it then
 # accepts no new work, and says to send again afterwards.
 FENCED = 'An update is in progress'

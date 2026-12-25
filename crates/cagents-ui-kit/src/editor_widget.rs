@@ -4111,6 +4111,10 @@ impl<Message> Update<Message> {
                     text: text.clone(),
                     status,
                     repeat: *repeat,
+                    composing: state
+                        .preedit
+                        .as_ref()
+                        .is_some_and(|preedit| !preedit.content.is_empty()),
                 };
 
                 if let Some(key_binding) = key_binding {

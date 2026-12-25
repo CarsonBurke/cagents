@@ -1,5 +1,6 @@
-//! Find's bar above the transcript: the text, which match the reader is at
-//! of how many, and, where a search leaves something out, a line saying so.
+//! Find's bar above the transcript: the text, which match the reader is at in
+//! a message and which message that is, of how many, and, where a search
+//! leaves something out, a line saying so.
 //! The matches are listed under it, newest first, so that down is always to
 //! an older one.
 use super::*;
@@ -8,8 +9,11 @@ use find_navigation::{
     whole::{Held, Missing},
 };
 
+/// Below this width of the pane the bar gives the count in figures only.
+const ROOMY: f32 = 560.0;
+
 impl Runtime {
-    pub(super) fn find_bar(&self) -> Option<Element<'_, Message>> {
+    pub(super) fn find_bar(&self, width: f32) -> Option<Element<'_, Message>> {
         let query = self.find.as_ref()?;
         let target = self.target;
         // Enter and Escape are answered by the field that holds the keyboard,
@@ -43,35 +47,33 @@ impl Runtime {
                 _ => return None,
             }))
         });
-        let count = self.find_count();
-        // Wide enough for most counts, so the buttons stay put as it changes.
-        let width = design::caption_width_bound("000 of 000").max(if count.is_empty() {
-            0.0
+        let roomy = width >= ROOMY;
+        let count = self.find_counted(roomy);
+        // Wide enough for most counts, so that the field stays as wide as it
+        // is from one match to the next.
+        let usual = if roomy {
+            "00 of 00 in message 000 of 000"
         } else {
-            design::caption_width_bound(&count)
-        });
+            "00/00 · 000/000"
+        };
+        let width = design::caption_width_bound(usual).max(design::caption_width_bound(&count));
         let count = crate::interaction::tooltip(
             design::caption(count)
                 .width(Length::Fixed(width))
                 .align_x(Alignment::End),
-            match self.find_navigation.whole.apart() {
-                (_, 0) => "Messages that contain this text".to_owned(),
-                (said, steps) => {
-                    format!("{said} in messages, {steps} in commands and their output")
-                }
-            },
+            self.find_count_tip(),
         );
         let bar = widget::row::with_children(vec![
             field,
             count,
             small_icon(
                 Icon::ChevronUp,
-                crate::interaction::find_tips::newer(),
+                crate::interaction::find_tips::up(),
                 Action::FindNext(target, true),
             ),
             small_icon(
                 Icon::ChevronDown,
-                crate::interaction::find_tips::older(),
+                crate::interaction::find_tips::down(),
                 Action::FindNext(target, false),
             ),
             small_icon(
@@ -101,20 +103,75 @@ impl Runtime {
         )
     }
 
-    /// Which match the reader is at, of how many in the whole conversation.
+    /// Which match the reader is at in a message or step that holds several, and
+    /// which of those that hold the text it is, of how many in the whole
+    /// conversation.
+    #[cfg(test)]
     pub(in crate::app::chat_ui) fn find_count(&self) -> String {
+        self.find_counted(true)
+    }
+    /// The same, in figures only where the pane isn't `roomy`.
+    pub(in crate::app::chat_ui) fn find_counted(&self, roomy: bool) -> String {
         let whole = &self.find_navigation.whole;
         if self.find.as_ref().is_none_or(|query| query.is_empty()) || self.find_error().is_some() {
             return String::new();
         }
-        match whole.count() {
-            None => "Searching…".to_owned(),
-            Some((_, 0)) if whole.more().is_some() => "No messages".to_owned(),
-            Some((_, 0)) => "No matches".to_owned(),
-            Some((Some(rank), len)) => format!("{rank} of {len}"),
-            Some((None, 1)) => "1 match".to_owned(),
-            Some((None, len)) => format!("{len} matches"),
+        // Commands and steps are no messages.
+        let row = if whole.apart().1 > 0 && whole.more().is_none() {
+            "result"
+        } else {
+            "message"
+        };
+        let (rank, len) = match whole.count() {
+            None => return "Searching…".to_owned(),
+            Some((_, 0)) if whole.more().is_some() => return "No messages".to_owned(),
+            Some((_, 0)) => return "No matches".to_owned(),
+            Some((None, 1)) => return format!("1 {row}"),
+            Some((None, len)) => return format!("{len} {row}s"),
+            Some((Some(rank), len)) => (rank, len),
+        };
+        match (self.find_here(), roomy) {
+            (Some((at, of)), true) => format!("{at} of {of} in {row} {rank} of {len}"),
+            (Some((at, of)), false) => format!("{at}/{of} · {rank}/{len}"),
+            (None, true) => format!("{row} {rank} of {len}"),
+            (None, false) => format!("{rank}/{len}"),
         }
+    }
+    /// The count in full, as its tooltip says it.
+    pub(in crate::app::chat_ui) fn find_count_tip(&self) -> String {
+        let whole = &self.find_navigation.whole;
+        let (said, steps) = whole.apart();
+        if whole.count().is_none() || said + steps == 0 {
+            return "Messages that contain this text".to_owned();
+        }
+        let counted = |count: usize, one: &str| match count {
+            1 => format!("1 {one}"),
+            _ => format!("{count} {one}s"),
+        };
+        let held = match (said, steps) {
+            (said, 0) => counted(said, "message"),
+            (0, steps) => counted(steps, "step"),
+            _ => format!(
+                "{} and {}",
+                counted(said, "message"),
+                counted(steps, "step")
+            ),
+        };
+        let held = if said + steps == 1 {
+            format!("{held} contains this text.")
+        } else {
+            format!("{held} contain this text, newest first.")
+        };
+        let Some((at, of)) = self.find_here() else {
+            return held;
+        };
+        let of = (of.strip_suffix('+')).map_or_else(|| of.clone(), |of| format!("{of} or more"));
+        let row = if whole.current().is_none_or(|hit| hit.said()) {
+            "message"
+        } else {
+            "step"
+        };
+        format!("Match {at} of {of} in this {row}. {held}")
     }
 
     /// What is said of the search once it has come to something: the count,
