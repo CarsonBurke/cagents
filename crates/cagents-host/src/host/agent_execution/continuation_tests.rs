@@ -13602,8 +13602,8 @@ fn a_claude_prompt_held_by_a_reader_stop_does_not_auto_send_across_a_limit() {
 }
 
 /// If Account B refuses to start after Account A closed, the carried Claude
-/// queue is restored to both the closed original handle and the host archive
-/// so [P1, P2] are never silently lost.
+/// queue remains durably recoverable in the host archive (with the stale
+/// local RAM copy cleared) so [P1, P2] are never silently lost.
 #[test]
 fn a_failed_account_move_keeps_the_limit_held_claude_queue_recoverable() {
     if isolated(
