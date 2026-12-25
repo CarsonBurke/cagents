@@ -78,6 +78,9 @@ pub(super) struct PendingCommand {
     /// What that request asked as this command answered it. Another can have
     /// its ID by the time the outcome is known.
     pub(super) asked: Vec<AskedField>,
+    /// That request as the reader answered it, which has to be the one open
+    /// when this command goes.
+    pub(super) answered: Option<Box<chat::Request>>,
     /// The first user prompt, used to name a new channel once locally queued.
     pub(super) first_prompt: Option<(String, bool)>,
     /// The provider conversation and storage selected for the prompt.
@@ -145,6 +148,7 @@ impl PendingCommand {
             id,
             request: command.answered_request().map(str::to_owned),
             asked: Vec::new(),
+            answered: None,
             first_prompt,
             prompt_source: None,
             choice: Choice::of(command),
@@ -1140,6 +1144,30 @@ impl Commands {
             )
         });
         self.waiting.extend(later);
+        withdrawn
+    }
+
+    /// Withdraws the waiting answers whose request's ID is another's among
+    /// `requests`, those open now. One whose request is gone still goes, and
+    /// the provider says so.
+    pub(super) fn withdraw_misdirected(
+        &mut self,
+        requests: &[chat::Request],
+    ) -> Vec<PendingCommand> {
+        let mut withdrawn = Vec::new();
+        for (pending, command) in std::mem::take(&mut self.waiting) {
+            let misdirected = pending.answered.as_ref().is_some_and(|read| {
+                requests
+                    .iter()
+                    .find(|open| open.id == read.id)
+                    .is_some_and(|open| !unsent_answers::takes_answer(read, open, &command))
+            });
+            if misdirected {
+                withdrawn.push(pending);
+            } else {
+                self.waiting.push_back((pending, command));
+            }
+        }
         withdrawn
     }
 

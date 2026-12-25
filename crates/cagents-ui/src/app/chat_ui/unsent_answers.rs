@@ -50,10 +50,9 @@ impl AskedField {
     }
 }
 
-/// Whether `now` asks what `before`, a request with the same ID, did, and takes
-/// the same answers. It goes by what [`asked`] does, and by what decides
-/// whether an answer to one can stand in the other.
-fn asks_the_same(before: &chat::Request, now: &chat::Request) -> bool {
+/// Whether `now` asks in the words of `before`, a request with the same ID, for
+/// answers as secret. It goes by what [`asked`] does.
+fn in_same_words(before: &chat::Request, now: &chat::Request) -> bool {
     before.title == now.title
         && before.description == now.description
         && before.fields.len() == now.fields.len()
@@ -62,7 +61,50 @@ fn asks_the_same(before: &chat::Request, now: &chat::Request) -> bool {
                 && before.label == now.label
                 && before.description == now.description
                 && before.secret == now.secret
-                && (!now.choices_only || before.choices_only && before.choices == now.choices)
+        })
+}
+
+/// Whether every answer to `before` can stand in `now`, a request with the
+/// same ID.
+fn asks_the_same(before: &chat::Request, now: &chat::Request) -> bool {
+    in_same_words(before, now)
+        && before.fields.iter().zip(&now.fields).all(|(before, now)| {
+            !now.choices_only || before.choices_only && before.choices == now.choices
+        })
+}
+
+/// Whether `command`, given as an answer to `read`, answers `open`, the
+/// request that has its ID as the command goes. What `open` offers besides
+/// what was chosen, or says of itself only now, doesn't matter.
+pub(super) fn takes_answer(read: &chat::Request, open: &chat::Request, command: &Command) -> bool {
+    // A request that came without its parts says the same in its words.
+    let parts = read.subject.as_ref().zip(open.subject.as_ref());
+    let same_parts = parts
+        .is_none_or(|(read, open)| read.literal == open.literal && read.changes == open.changes);
+    let same_request = read.kind == open.kind && in_same_words(read, open) && same_parts;
+    let Command::Answer {
+        action, answers, ..
+    } = command
+    else {
+        return same_request;
+    };
+    let chosen = |request: &chat::Request| {
+        let mut actions = request.actions.iter();
+        actions.find(|choice| choice.id == *action).cloned()
+    };
+    same_request
+        && chosen(read) == chosen(open)
+        && read.fields.iter().zip(&open.fields).all(|(read, open)| {
+            answers
+                .iter()
+                .filter(|answer| answer.field == read.id)
+                .flat_map(|answer| &answer.values)
+                .all(
+                    |value| match read.choices.iter().find(|choice| choice.id == *value) {
+                        Some(picked) => open.choices.contains(picked),
+                        None => !open.choices_only || open.choices.is_empty(),
+                    },
+                )
         })
 }
 
@@ -73,6 +115,11 @@ const QUESTION_GONE: &str =
 /// Said instead when an answer to it was sent and may have arrived.
 const QUESTION_GONE_IN_DOUBT: &str = "The question you answered is no longer open, and your \
      answer may have reached the agent. What you typed is here.";
+
+/// Said when an answer that waited to be sent was to a question the agent no
+/// longer asks.
+pub(super) const ANSWER_NOT_SENT: &str =
+    "The agent asked something else before your answer could be sent, so it wasn't sent.";
 
 /// The answer a field starts with.
 pub(super) fn initial(field: &chat::Field) -> Vec<String> {
@@ -306,6 +353,11 @@ impl Runtime {
             let offered = |value: &String| field.choices.iter().any(|choice| choice.id == *value);
             if field.choices_only && !field.choices.is_empty() && !saved.values.iter().all(offered)
             {
+                // A pick that isn't offered means nothing here. Words wait
+                // until the question goes, for the message box.
+                if saved.typed.is_some() {
+                    self.saved_answers.push(saved);
+                }
                 continue;
             }
             let values = self
@@ -1188,6 +1240,178 @@ pub(super) mod tests {
             assert_eq!(answer(&app, card, "report"), picked);
             assert_eq!(answer(&app, card, "why"), ["It has the trace"]);
         }
+
+        // Words have no place among options, and wait for the message box.
+        publish(&mut app, &|fields| {
+            fields[1] = chat::Field {
+                choices_only: true,
+                ..field("why", &["trace", "size"], false)
+            };
+        });
+        assert!(answer(&app, card, "why").is_empty());
+        assert_eq!(begun_values(&app), values(&[("It has the trace", false)]));
+        end_question(&mut app, card);
+        assert_eq!(
+            chat_runtime(&app, card).unsent_text().trim_end(),
+            "It has the trace\nThen tidy up"
+        );
+        assert_eq!(chat_composer_note_for_test(&app, card), Some(QUESTION_GONE));
+    }
+
+    /// The agent goes idle without the question.
+    fn end_question(app: &mut Cagents, card: CardId) {
+        let mut snapshot = (*chat_runtime(app, card).snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.busy = false;
+        snapshot.requests.clear();
+        show_chat_snapshot_for_test(app, card, snapshot);
+    }
+
+    /// Answers the request shown with what was given to it, behind a command
+    /// still on its way, and has another command wait behind the answer.
+    fn queue_answer(app: &mut Cagents, card: CardId, action: &str) {
+        let runtime = chat_runtime(app, card);
+        let target = runtime.target;
+        let answers = runtime.answers_with(&runtime.snapshot.requests[0], action);
+        let answer = Command::Answer {
+            request_id: "1".into(),
+            action: action.into(),
+            answers,
+        };
+        for command in [Command::RefreshPermissions, answer, Command::Refresh] {
+            let sent = app.enqueue_chat_command(
+                target,
+                command,
+                Carrying::Nothing,
+                None,
+                LatestReader::Follow,
+            );
+            assert!(sent.is_some());
+        }
+        let commands = &chat_runtime(app, card).commands;
+        assert!(commands.in_flight().unwrap().answer().is_none());
+        assert!(commands.answering("1"));
+    }
+
+    /// Whether the answer [`queue_answer`] left waiting goes once the command
+    /// ahead of it is answered. If not, the one behind it does.
+    fn queued_answer_goes(app: &mut Cagents, card: CardId) -> bool {
+        settle(app, card, Ok(()));
+        let commands = &chat_runtime(app, card).commands;
+        let next = commands.in_flight().expect("nothing is stuck");
+        let goes = next.answer().is_some();
+        assert_eq!(next.page.is_none(), goes);
+        assert_eq!(commands.answering("1"), goes);
+        goes
+    }
+
+    /// An answer that waited its turn isn't sent to another question that took
+    /// the ID meanwhile. What was typed was never sent, and goes where it does
+    /// for a question that is gone.
+    #[test]
+    fn a_queued_answer_is_not_sent_to_another_question() {
+        let (mut app, card) = begun();
+        type_secret(&mut app, card);
+        queue_answer(&mut app, card, "submit");
+        ask(&mut app, card, "Another question", "Two reports");
+
+        assert!(!queued_answer_goes(&mut app, card));
+        for field in ["report", "why", "token"] {
+            assert!(answer(&app, card, field).is_empty(), "{field}");
+        }
+        assert_eq!(
+            begun_values(&app),
+            values(&[("It has the trace", false), ("second", false)])
+        );
+        assert_eq!(
+            chat_composer_note_for_test(&app, card),
+            Some(ANSWER_NOT_SENT)
+        );
+        assert_secret_is_nowhere(&app);
+
+        end_question(&mut app, card);
+        assert_eq!(
+            chat_runtime(&app, card).unsent_text().trim_end(),
+            "It has the trace\nThen tidy up"
+        );
+        assert_eq!(chat_composer_note_for_test(&app, card), Some(QUESTION_GONE));
+    }
+
+    /// A choice made on one approval never answers another, also where only
+    /// what the choice does is different. The same request goes on being
+    /// answered when it says more of itself.
+    #[test]
+    fn a_queued_choice_answers_only_the_request_it_was_made_on() {
+        let command = |literal: &str| {
+            Some(Box::new(chat::Subject {
+                literal: literal.into(),
+                ..chat::Subject::default()
+            }))
+        };
+        let choice = |id: &str, description: &str| chat::Choice {
+            id: id.into(),
+            label: id.into(),
+            description: description.into(),
+        };
+        let read = chat::Request {
+            kind: chat::RequestKind::Approval,
+            id: "1".into(),
+            title: "Command approval".into(),
+            description: "ls".into(),
+            fields: Vec::new(),
+            actions: vec![choice("allow", ""), choice(chat::DENY, "")],
+            subject: None,
+        };
+        let another = chat::Request {
+            description: "rm -r build".into(),
+            ..read.clone()
+        };
+        let other_choice = chat::Request {
+            actions: vec![choice("allow", "Until this chat closes")],
+            ..read.clone()
+        };
+        let says_more = chat::Request {
+            actions: [read.actions.clone(), vec![choice("cancel", "")]].concat(),
+            subject: command("ls"),
+            ..read.clone()
+        };
+        let other_parts = chat::Request {
+            subject: command("rm -r build"),
+            ..read.clone()
+        };
+        for (read, open, goes) in [
+            (&read, &read, true),
+            (&read, &says_more, true),
+            (&read, &another, false),
+            (&read, &other_choice, false),
+            (&says_more, &other_parts, false),
+        ] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat_for_provider(&mut app, Provider::Codex, Some("asks"));
+            let publish = |app: &mut Cagents, request: &chat::Request| {
+                let mut snapshot = (*chat_runtime(app, card).snapshot).clone();
+                snapshot.generation += 1;
+                snapshot.busy = true;
+                snapshot.requests = vec![request.clone()];
+                show_chat_snapshot_for_test(app, card, snapshot);
+            };
+            publish(&mut app, read);
+            queue_answer(&mut app, card, "allow");
+            publish(&mut app, open);
+            assert_eq!(queued_answer_goes(&mut app, card), goes, "{open:?}");
+        }
+    }
+
+    /// Options that come later leave a queued answer to its question.
+    #[test]
+    fn a_queued_answer_goes_to_its_question_with_more_options() {
+        let (mut app, card) = begun();
+        queue_answer(&mut app, card, "submit");
+        let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.requests[0].fields[0] = field("report", &["first", "second", "third"], false);
+        show_chat_snapshot_for_test(&mut app, card, snapshot);
+        assert!(queued_answer_goes(&mut app, card));
     }
 
     /// The note begun for one refusal is neither open nor written for another
