@@ -15,6 +15,8 @@ pub use crate::pinned_process::PinnedProcess;
 pub use crate::pinned_process::{PeerCredentials, peer_credentials};
 #[cfg(any(feature = "host", feature = "ui"))]
 pub mod codex_temp;
+#[cfg(target_os = "linux")]
+pub mod for_good;
 pub mod holder_registry;
 #[cfg(feature = "host")]
 pub mod hosted_work;
@@ -35,6 +37,8 @@ pub mod process_scope;
 pub mod restart;
 #[doc(hidden)]
 pub mod standby;
+#[cfg(feature = "host")]
+pub mod supervision;
 
 use std::{
     env,
@@ -75,6 +79,11 @@ use crate::{instance, terminal_ipc::SOCKET_FILE_NAME};
 /// How the daemon exits when only a newer release can use the saved projects and
 /// chats. Its reason goes to a standard error nobody reads.
 pub const NEWER_STORE_EXIT: u8 = 3;
+/// The process that starts the daemon again when it ends unasked, as its name
+/// and its first argument. Tools find the daemon by its process name, so this
+/// has another one. It stays the same in every version, since an update finds
+/// the supervisor of an older or newer one by it.
+pub const SUPERVISOR_NAME: &std::ffi::CStr = c"cagents-keeper";
 
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
 const PRIVATE_FILE_MODE: u32 = 0o600;
@@ -356,6 +365,20 @@ impl Drop for RecoveryLease {
     }
 }
 
+/// Who hands a starting daemon a lease that is already held.
+#[cfg(any(feature = "host", feature = "test-support"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeaseGiver {
+    Updater,
+    Supervisor,
+}
+
+#[cfg(any(feature = "host", feature = "test-support"))]
+struct InheritedLease {
+    lock: File,
+    from: LeaseGiver,
+}
+
 /// The daemon's exclusive lease on its instance, released when dropped.
 #[doc(hidden)]
 pub struct HostLease {
@@ -387,6 +410,33 @@ impl HostLease {
         Self::acquire_before_owner_write(paths, proof, inherited, |_, _| Ok(()))
     }
 
+    /// Takes the lease a supervisor kept from a daemon that has ended. It kept
+    /// the daemon's listener too, so clients can connect to the socket already.
+    #[cfg(any(feature = "host", feature = "test-support"))]
+    pub fn acquire_again(
+        paths: &RuntimePaths,
+        proof: &HostSessionProof,
+        kept: File,
+    ) -> Result<Self, PlatformError> {
+        Self::acquire_with_copy_observation(
+            paths,
+            proof,
+            Some(InheritedLease {
+                lock: kept,
+                from: LeaseGiver::Supervisor,
+            }),
+            |_, _| Ok(()),
+            lease_taker_exited,
+            |_| std::thread::sleep(PREDECESSOR_COPY_POLL),
+        )
+    }
+
+    /// Another descriptor of this lease, for the supervisor to keep.
+    #[cfg(feature = "host")]
+    pub fn copy(&self) -> io::Result<File> {
+        self.lock.try_clone()
+    }
+
     #[cfg(any(feature = "host", feature = "test-support"))]
     pub(crate) fn acquire_before_owner_write(
         paths: &RuntimePaths,
@@ -397,7 +447,10 @@ impl HostLease {
         Self::acquire_with_copy_observation(
             paths,
             proof,
-            inherited,
+            inherited.map(|lock| InheritedLease {
+                lock,
+                from: LeaseGiver::Updater,
+            }),
             before_write,
             lease_taker_exited,
             |_| std::thread::sleep(PREDECESSOR_COPY_POLL),
@@ -408,14 +461,14 @@ impl HostLease {
     fn acquire_with_copy_observation(
         paths: &RuntimePaths,
         proof: &HostSessionProof,
-        inherited: Option<File>,
+        inherited: Option<InheritedLease>,
         before_write: impl FnOnce(&File, &[u8]) -> io::Result<()>,
         taker_exited: impl Fn(&File) -> bool,
         mut wait: impl FnMut(LeaseWait),
     ) -> Result<Self, PlatformError> {
         prepare_runtime_directory(&paths.directory)?;
-        let shared_handoff = inherited.is_some();
-        let mut inherited = inherited;
+        let giver = inherited.as_ref().map(|lease| lease.from);
+        let mut inherited = inherited.map(|lease| lease.lock);
         // A daemon that crashed can leave its lease and listener held for a
         // moment by a child it had forked and not yet execed: the child holds
         // a copy of every descriptor until exec closes them. Once the process
@@ -460,7 +513,7 @@ impl HostLease {
             }
             lock.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
             let waiting = match try_inventory_lease(&lock, || {
-                !shared_handoff && copies_closing(&lock, false)
+                giver.is_none() && copies_closing(&lock, false)
             })? {
                 InventoryLeaseAttempt::Acquired => break (lock, maintenance),
                 InventoryLeaseAttempt::WaitForCopies => LeaseWait::InheritedLock,
@@ -482,19 +535,23 @@ impl HostLease {
             wait(waiting);
         };
         // Holding the lease, only the predecessor's copies can still listen.
-        loop {
+        // The supervisor's is the one this daemon goes on with.
+        while giver != Some(LeaseGiver::Supervisor) {
             match recover_stale_socket(&paths.socket) {
                 Err(PlatformError::AlreadyRunning { .. }) if copies_closing(&lock, true) => {
                     wait(LeaseWait::InheritedListener);
                 }
-                result => break result?,
+                result => {
+                    result?;
+                    break;
+                }
             }
         }
         let turn = next_turn(&lock, &proof.boot_id);
         let record = lock_owner_bytes(std::process::id(), proof, turn)?;
         before_write(&lock, &record)?;
         #[cfg(all(feature = "host", any(test, target_os = "macos")))]
-        if !shared_handoff
+        if giver.is_none()
             && let Some(runtime) = previous_boot_runtime(paths, &lock, &proof.boot_id)
         {
             holder_registry::retire_previous_boot(&runtime);
@@ -503,7 +560,7 @@ impl HostLease {
         Ok(Self {
             socket_path: paths.socket.clone(),
             lock,
-            shared_handoff,
+            shared_handoff: giver == Some(LeaseGiver::Updater),
             turn: Some(turn),
             _store_maintenance: None,
         })
@@ -867,6 +924,11 @@ fn recorded_daemon_exited(pid: u32) -> io::Result<bool> {
 
 impl Drop for HostLease {
     fn drop(&mut self) {
+        // The next daemon goes on with this lease and listener.
+        #[cfg(feature = "host")]
+        if supervision::SERVICE.restarts() {
+            return;
+        }
         match fs::remove_file(&self.socket_path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -924,6 +986,21 @@ fn next_turn(lock: &File, boot: &BootId) -> DaemonTurn {
         .and_then(|record| serde_json::from_slice::<Previous>(&record).ok())
         .filter(|previous| previous.proof.is_complete() && previous.proof.boot_id == *boot)
         .map_or(DaemonTurn::FIRST, |previous| previous.turn.next())
+}
+
+/// Names this process in the record of a lease it keeps for the next daemon, so
+/// that whoever stops the daemon in between finds this one instead. The proof
+/// and the turn stay those of the daemon that ended, which the next one counts
+/// on from.
+#[cfg(feature = "host")]
+pub fn stand_in_for_daemon(lock: &File) -> io::Result<()> {
+    #[derive(Deserialize)]
+    struct Ended {
+        proof: HostSessionProof,
+        turn: DaemonTurn,
+    }
+    let Ended { proof, turn } = serde_json::from_slice(&lease_handoff::read_owner_bytes(lock)?)?;
+    write_lock_owner_bytes(lock, &lock_owner_bytes(std::process::id(), &proof, turn)?)
 }
 
 /// Keep the inode and the single JSON record legacy readers expect. If the
@@ -1681,6 +1758,8 @@ fn kernel_boot_id() -> io::Result<String> {
 
 #[cfg(feature = "host")]
 extern "C" fn request_termination(_signal: c_int) {
+    // Before anything that lets the daemon end.
+    supervision::SERVICE.leave();
     TERMINATION_REQUESTED.store(true, Ordering::Release);
     TERMINATION_EDGE.store(true, Ordering::Release);
     let fd = WAKEUP_FD.load(Ordering::Acquire);
@@ -1715,8 +1794,8 @@ pub fn install_signal_handlers() -> io::Result<()> {
     wakeup()?;
     // SAFETY: zero initialization plus an empty mask forms a valid sigaction.
     // request_termination is async-signal-safe because it only stores into
-    // lock-free atomics and writes a byte to a descriptor that outlives the
-    // process, and both constants are valid POSIX signals.
+    // lock-free atomics and writes to descriptors that outlive the process,
+    // and the constants are valid POSIX signals.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         libc::sigemptyset(&mut action.sa_mask);
@@ -1725,7 +1804,15 @@ pub fn install_signal_handlers() -> io::Result<()> {
         // Darwin. The wait is woken by the wakeup byte, whether or not the
         // signal also interrupts it.
         action.sa_flags = libc::SA_RESTART;
-        for signal in [libc::SIGINT, libc::SIGTERM] {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let mut current: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &mut current) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            // One started to outlive its terminal goes on ignoring that it closed.
+            if signal == libc::SIGHUP && current.sa_sigaction == libc::SIG_IGN {
+                continue;
+            }
             if libc::sigaction(signal, &action, std::ptr::null_mut()) == -1 {
                 return Err(io::Error::last_os_error());
             }

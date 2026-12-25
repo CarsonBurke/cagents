@@ -1,0 +1,512 @@
+//! Another version of the daemon takes the place of a running one. Nobody is
+//! turned away meanwhile, what runs goes on, and a version that doesn't do
+//! leaves the one from before in its place.
+
+use crate::comes_back_contract::{SOON, Service, identity, kill_and_see_it_gone};
+use cagents::{
+    control::ControlClient,
+    daemon::supervision::TRIAL_ENV,
+    model::{LaunchRecipe, TerminalContinuity, TerminalId, TerminalSession},
+    terminal_ipc::any_version::{self, Answer, Ask, Hello, STATUS, STOP, Status, UPDATE},
+};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::{
+        fs::{PermissionsExt, symlink},
+        net::UnixStream,
+    },
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const LOOK_AGAIN: Duration = Duration::from_millis(20);
+
+/// A version that waits in an installation where another one is selected. It is
+/// beside the program under test so that a link to that is enough. Darwin tells
+/// a process only one of its program's names, so there each version has a file
+/// of its own.
+struct Version {
+    installation: tempfile::TempDir,
+    tree: PathBuf,
+}
+
+impl Version {
+    fn new(fill: impl FnOnce(&Path)) -> Self {
+        let beside = crate::cli::cagentsd().parent().unwrap();
+        let installation = tempfile::Builder::new()
+            .prefix("switch-contract-")
+            .tempdir_in(beside.canonicalize().unwrap())
+            .unwrap();
+        let root = installation.path();
+        fs::write(root.join(".cagents-install-root"), "cagents install root\n").unwrap();
+        for program in [
+            "versions/one/bin/cagents",
+            "versions/one/bin/cagentsd",
+            "versions/two/bin/cagents",
+        ] {
+            let program = root.join(program);
+            fs::create_dir_all(program.parent().unwrap()).unwrap();
+            fs::write(&program, "").unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::set_permissions(root.join("versions"), fs::Permissions::from_mode(0o700)).unwrap();
+        symlink("versions/one", root.join("current")).unwrap();
+        let tree = root.join("versions/two");
+        fill(&tree.join("bin/cagentsd"));
+        Self { installation, tree }
+    }
+
+    /// What `link` in the installation leads to.
+    fn linked(&self, link: &str) -> Option<PathBuf> {
+        fs::read_link(self.installation.path().join(link)).ok()
+    }
+
+    fn that_works() -> Self {
+        Self::new(place_built)
+    }
+
+    /// It starts only while there is no file `hold`.
+    fn that_waits_for(hold: &Path) -> Self {
+        Self::new(|program| {
+            place_built(&program.with_file_name("cagentsd-itself"));
+            let text = program.with_extension("text");
+            let script = format!(
+                "#!/bin/sh\nwhile [ -e '{}' ]; do sleep 0.05; done\nexec \"${{0%/*}}/cagentsd-itself\" \"$@\"\n",
+                hold.display()
+            );
+            fs::write(&text, script).unwrap();
+            fs::set_permissions(&text, fs::Permissions::from_mode(0o755)).unwrap();
+            // Written by another process, or a test beside this one that starts
+            // a process in this moment would have it open for writing.
+            let copied = Command::new("cp").arg(&text).arg(program).status().unwrap();
+            assert!(copied.success());
+        })
+    }
+
+    fn that_ends_at_once() -> Self {
+        Self::new(|program| {
+            fs::write(program, "#!/bin/sh\nexit 1\n").unwrap();
+            fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
+        })
+    }
+
+    fn tree(&self) -> &Path {
+        &self.tree
+    }
+}
+
+fn place_built(program: &Path) {
+    let built = crate::cli::cagentsd().canonicalize().unwrap();
+    if cfg!(target_os = "macos") {
+        fs::copy(built, program).unwrap();
+    } else {
+        fs::hard_link(built, program).unwrap();
+    }
+}
+
+impl Service {
+    fn ask(&self, ask: &Ask) -> Result<Answer, any_version::AskError> {
+        any_version::ask(&self.socket(), ask, Instant::now() + SOON)
+    }
+
+    /// Asks until there is an answer: a service that lets go closes the
+    /// connection on a question.
+    fn answer(&self, ask: &Ask) -> Answer {
+        self.eventually("an answer", || self.ask(ask).ok())
+    }
+
+    fn status(&self) -> Status {
+        self.answer(&Ask::new(STATUS)).status.unwrap()
+    }
+
+    fn hello(&self) -> Hello {
+        self.eventually("a greeting", || {
+            any_version::hello(&self.socket(), Instant::now() + SOON).ok()
+        })
+    }
+
+    fn update(&self, tree: &Path) {
+        let answer = self.answer(&Ask {
+            to: Some(tree.to_owned()),
+            ..Ask::new(UPDATE)
+        });
+        assert!(
+            answer
+                .update
+                .as_ref()
+                .is_some_and(|accepted| accepted.accepted),
+            "{answer:?}: {}",
+            self.log()
+        );
+    }
+
+    /// Has the saved projects and chats say that they are of layout `number`,
+    /// and returns what they said before.
+    fn change_layout(&self, number: u32) -> u32 {
+        let store = self
+            .fixture
+            .root
+            .path()
+            .join("data")
+            .join(cagents::instance::STORAGE_NAME)
+            .join("workspace-model.sqlite3");
+        let store = rusqlite::Connection::open(store).unwrap();
+        store.busy_timeout(SOON).unwrap();
+        let before = store
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        store.pragma_update(None, "user_version", number).unwrap();
+        before
+    }
+
+    fn eventually<T>(&self, what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + SOON;
+        loop {
+            if let Some(found) = look() {
+                return found;
+            }
+            assert!(Instant::now() < deadline, "no {what}: {}", self.log());
+            thread::sleep(LOOK_AGAIN);
+        }
+    }
+
+    /// Why the last version that was asked for isn't used.
+    fn failure(&self, tree: &Path) -> String {
+        let failed = self.eventually("word of the update", || self.status().update_failed);
+        assert_eq!(failed.to.as_deref(), Some(tree));
+        failed.why
+    }
+}
+
+/// A terminal that says back what it hears.
+struct Echo(TerminalId);
+
+impl Echo {
+    fn start(service: &Service) -> Self {
+        let directory = service.fixture.root.path().join("project");
+        let recipe = LaunchRecipe {
+            program: "/bin/sh".into(),
+            arguments: vec![
+                "-c".into(),
+                r#"while IFS= read -r line; do printf '%s heard %s\n' "$$" "$line"; done"#.into(),
+            ],
+            working_directory: directory,
+            environment: BTreeMap::new(),
+            unset_environment: Default::default(),
+        };
+        let session = TerminalSession {
+            id: TerminalId::new(),
+            launch: recipe.clone(),
+            owned_codex_listener: None,
+            predecessor: None,
+            recovery_origin: None,
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe,
+                last_exit: None,
+            },
+        };
+        let id = session.id;
+        ControlClient::connect(&service.socket())
+            .unwrap()
+            .spawn(session, Default::default())
+            .unwrap();
+        Self(id)
+    }
+
+    fn says_back(&self, service: &Service, word: &str) {
+        let mut control = service.eventually("connection", || {
+            let mut control = ControlClient::connect(&service.socket()).ok()?;
+            control
+                .write(self.0, format!("{word}\n").into_bytes())
+                .ok()?;
+            Some(control)
+        });
+        control
+            .wait_for_text(self.0, &format!("heard {word}"), SOON)
+            .unwrap_or_else(|error| panic!("{word}: {error}: {}", service.log()));
+    }
+
+    /// What it has said so far, as whoever looks at it now sees it.
+    fn shows(&self, service: &Service, text: &str) {
+        ControlClient::connect(&service.socket())
+            .unwrap()
+            .wait_for_text(self.0, text, SOON)
+            .unwrap_or_else(|error| panic!("{text}: {error}: {}", service.log()));
+    }
+}
+
+/// Connects again and again, as windows and commands do.
+struct Callers {
+    done: Arc<AtomicBool>,
+    calling: thread::JoinHandle<Result<Duration, String>>,
+}
+
+impl Callers {
+    fn start(socket: PathBuf) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let calling = thread::spawn({
+            let done = Arc::clone(&done);
+            move || {
+                let (mut longest, mut answered) = (Duration::ZERO, Instant::now());
+                while !done.load(Ordering::Relaxed) {
+                    let mut connection = UnixStream::connect(&socket)
+                        .map_err(|error| format!("a caller was turned away: {error}"))?;
+                    let deadline = Instant::now() + SOON;
+                    if any_version::ask_on(&mut connection, &Ask::new(STATUS), deadline).is_ok() {
+                        longest = longest.max(answered.elapsed());
+                        answered = Instant::now();
+                    }
+                    thread::sleep(LOOK_AGAIN);
+                }
+                Ok(longest)
+            }
+        });
+        Self { done, calling }
+    }
+
+    /// The longest that nobody got an answer.
+    fn stop(self) -> Duration {
+        self.done.store(true, Ordering::Relaxed);
+        self.calling.join().unwrap().unwrap()
+    }
+}
+
+#[test]
+fn another_version_takes_the_place_of_a_running_one() {
+    let service = Service::start_with(|daemon| {
+        daemon.env(TRIAL_ENV, "10");
+    });
+    let first = service.first.id();
+    let supervisor = service.supervisor();
+    let socket = identity(&service.socket());
+    assert_eq!(service.hello().tree, None);
+    let echo = Echo::start(&service);
+    echo.says_back(&service, "before");
+    let version = Version::that_works();
+    let callers = Callers::start(service.socket());
+
+    // Whoever is connected hears what goes on, until this one lets go.
+    let mut connection = UnixStream::connect(service.socket()).unwrap();
+    service.update(version.tree());
+    if let Ok(answer) =
+        any_version::ask_on(&mut connection, &Ask::new(STATUS), Instant::now() + SOON)
+    {
+        assert_eq!(
+            answer.status.unwrap().updating.as_deref(),
+            Some(version.tree())
+        );
+    }
+    let second = service.served_by_another_than(first);
+
+    let hello = service.hello();
+    assert_eq!(hello.pid, second);
+    assert_eq!(hello.tree.as_deref(), Some(version.tree()));
+    assert_eq!(identity(&service.socket()), socket);
+    echo.says_back(&service, "after");
+    echo.shows(&service, "heard before");
+    let longest = callers.stop();
+    eprintln!("nobody got an answer for {longest:?}: {}", service.log());
+    let status = service.status();
+    assert_eq!((status.updating, status.update_failed), (None, None));
+
+    // Once it is kept, it is what starts from now on, and has a supervisor of
+    // its own version, which brings that version back.
+    let own = service.eventually("supervisor of its own", || {
+        Some(service.supervisor()).filter(|now| *now != supervisor)
+    });
+    assert_eq!(service.hello().pid, second);
+    assert_eq!(version.linked("current"), Some("versions/two".into()));
+    assert_eq!(version.linked("previous"), Some("versions/one".into()));
+    kill_and_see_it_gone(second);
+    service.served_by_another_than(second);
+    assert_eq!(service.hello().tree.as_deref(), Some(version.tree()));
+    assert_eq!(service.supervisor(), own);
+    echo.says_back(&service, "again");
+}
+
+#[test]
+fn a_version_that_ends_in_its_trial_leaves_the_one_before() {
+    let service = Service::start();
+    let socket = identity(&service.socket());
+    let echo = Echo::start(&service);
+    echo.says_back(&service, "before");
+    let version = Version::that_works();
+
+    service.update(version.tree());
+    let second = service.served_by_another_than(service.first.id());
+    assert_eq!(service.hello().tree.as_deref(), Some(version.tree()));
+    kill_and_see_it_gone(second);
+    service.served_by_another_than(second);
+
+    assert_eq!(service.hello().tree, None);
+    let why = service.failure(version.tree());
+    assert!(why.starts_with("it ended"), "{why}");
+    assert_eq!(version.linked("current"), Some("versions/one".into()));
+    assert_eq!(identity(&service.socket()), socket);
+    echo.says_back(&service, "after");
+    echo.shows(&service, "heard before");
+}
+
+/// Ends a version in its trial while `spoil` keeps the one from before from
+/// going on, and returns the service once that version serves again. What
+/// `spoil` did is undone by `mend` before that.
+fn goes_on_without_the_one_before<T>(
+    spoil: impl FnOnce(&Service) -> T,
+    mend: impl FnOnce(&Service, T),
+) -> (Service, Version) {
+    let service = Service::start_with(|daemon| {
+        daemon.env(TRIAL_ENV, "5");
+    });
+    let hold = service.fixture.root.path().join("hold");
+    let version = Version::that_waits_for(&hold);
+    service.update(version.tree());
+    let second = service.served_by_another_than(service.first.id());
+
+    fs::write(&hold, "").unwrap();
+    let spoilt = spoil(&service);
+    kill_and_see_it_gone(second);
+    service.eventually("way on without the one from before", || {
+        service.log().contains("can't go on").then_some(())
+    });
+    mend(&service, spoilt);
+    fs::remove_file(&hold).unwrap();
+
+    service.served_by_another_than(second);
+    assert_eq!(service.hello().tree.as_deref(), Some(version.tree()));
+    let trouble = service.status().trouble.unwrap();
+    assert!(
+        trouble.starts_with("This version goes on although it ended"),
+        "{trouble}"
+    );
+    (service, version)
+}
+
+#[test]
+fn a_version_stays_when_the_one_before_it_cannot_use_what_is_saved() {
+    // For the one from before, the store is a newer version's by now. The one
+    // on trial can use it, which here takes the test putting it back.
+    let (service, version) = goes_on_without_the_one_before(
+        |service| service.change_layout(1_000_000),
+        |service, known| {
+            service.change_layout(known);
+        },
+    );
+    // Not before it has lived as long as in a trial.
+    assert_eq!(version.linked("current"), Some("versions/one".into()));
+    let supervisor = service.supervisor();
+    service.eventually("selected version", || {
+        (version.linked("current") == Some("versions/two".into())).then_some(())
+    });
+    // From now on it is an ordinary service, which comes back as itself.
+    service.eventually("supervisor of its own", || {
+        Some(service.supervisor()).filter(|now| *now != supervisor)
+    });
+    let third = service.hello().pid;
+    kill_and_see_it_gone(third);
+    service.served_by_another_than(third);
+    assert_eq!(service.hello().tree.as_deref(), Some(version.tree()));
+    assert_eq!(service.status().trouble, None);
+}
+
+#[test]
+fn a_version_goes_on_but_is_not_selected_when_the_one_before_it_does_not_start() {
+    let data = |service: &Service| {
+        service
+            .fixture
+            .root
+            .path()
+            .join("data")
+            .join(cagents::instance::STORAGE_NAME)
+    };
+    let allow = |folder: &Path, mode| {
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let (service, version) = goes_on_without_the_one_before(
+        |service| allow(&data(service), 0o000),
+        |service, ()| allow(&data(service), 0o700),
+    );
+    // What was in the way may pass, so the next ordinary start tries the one
+    // from before. Until then this one comes back as itself.
+    let third = service.hello().pid;
+    kill_and_see_it_gone(third);
+    service.served_by_another_than(third);
+    assert_eq!(service.hello().tree.as_deref(), Some(version.tree()));
+    thread::sleep(Duration::from_secs(6));
+    assert_eq!(version.linked("current"), Some("versions/one".into()));
+}
+
+#[test]
+fn a_trial_goes_on_when_its_supervisor_is_killed() {
+    let service = Service::start_with(|daemon| {
+        daemon.env(TRIAL_ENV, "20");
+    });
+    let supervisor = service.supervisor();
+    let echo = Echo::start(&service);
+    echo.says_back(&service, "before");
+    let version = Version::that_works();
+
+    service.update(version.tree());
+    let second = service.served_by_another_than(service.first.id());
+    kill_and_see_it_gone(supervisor);
+    // The next one is of the version on trial, and still brings the one from
+    // before back.
+    service.eventually("another supervisor", || {
+        Some(service.supervisor()).filter(|now| *now != supervisor)
+    });
+    kill_and_see_it_gone(second);
+    service.served_by_another_than(second);
+
+    assert_eq!(service.hello().tree, None);
+    let why = service.failure(version.tree());
+    assert!(why.starts_with("it ended"), "{why}");
+    echo.says_back(&service, "after");
+}
+
+#[test]
+fn a_version_that_does_not_start_changes_nothing() {
+    let service = Service::start();
+    let first = service.first.id();
+    let nowhere = service.answer(&Ask {
+        to: Some(service.fixture.root.path().join("nowhere")),
+        ..Ask::new(UPDATE)
+    });
+    assert!(nowhere.refused.is_some(), "{nowhere:?}");
+
+    let version = Version::that_ends_at_once();
+    service.update(version.tree());
+    let why = service.failure(version.tree());
+    // A test beside this one that starts a process in this moment still has
+    // the script open for writing.
+    assert!(
+        why.starts_with("it ended before it was ready") || why.starts_with("it can't be started"),
+        "{why}"
+    );
+    assert_eq!(service.hello().pid, first);
+    assert_eq!(service.status().updating, None);
+}
+
+#[test]
+fn a_service_that_is_told_to_stop_during_an_update_stays_away() {
+    let mut service = Service::start();
+    let version = Version::that_works();
+    service.update(version.tree());
+    service.eventually("stop", || {
+        service
+            .ask(&Ask {
+                anyway: true,
+                ..Ask::new(STOP)
+            })
+            .ok()?
+            .stop
+    });
+    service.assert_stays_away();
+}

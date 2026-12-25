@@ -593,6 +593,40 @@ lease.
 
 ### When the daemon stops without an upgrade
 
+On Linux, a daemon that crashes or is killed is started again at once. Once it
+serves, it starts a small supervisor process, `cagents-keeper`, and hands it
+copies of its listening socket and its lease. They outlast the daemon, so
+clients that connect meanwhile wait for the next daemon instead of being
+refused, and no other daemon can take the place. The supervisor starts the same
+program again, waiting longer each time daemons in a row end within a minute of
+their start, up to a minute, or five seconds once a client waits. From the third
+in a row, the next daemon says so in its answer to `status`. The supervisor gives
+up after three in a row that ended before they served, and whoever starts the
+next daemon then learns why it fails. Between two daemons the
+lease names the supervisor, so `SIGTERM` to the process it names and `cagents
+daemon stop-for-rebuild` then stop the supervisor instead, and none comes back.
+`cagents daemon stop` asks a daemon that serves, so it works again with the next
+one. If the supervisor ends while a daemon serves, the daemon starts another.
+
+The supervisor also puts another version in the place of a running daemon, when
+a client sends it the `update` question with that version's folder. It starts the
+new version beside the old one, which goes on serving until the new one is
+ready, then answers the requests it has in hand, lets go and ends. The new one is
+on trial for a minute: everything the old one had in hand has to go on, and every
+window that still runs has to connect again. Only then does the installation
+select it. If it ends, or something doesn't go on, the supervisor starts the old
+version again, and `status` says why in `update_failed`. If the old version can't
+go on either, the new one does after all, and `status` says so in `trouble`. With
+a store that only the new one can use, the installation selects it once it has
+run for a minute. If the old one just ended three times before it served, the
+next ordinary start tries it again.
+
+A daemon that is meant to stop says so to its supervisor first: from the signal
+handler on `SIGTERM`, `SIGINT` and `SIGHUP`, before an update takes over, and
+when a client asks it to stop. The supervisor then lets go of the lease and the
+socket and ends. `CAGENTS_DAEMON_SUPERVISOR=off` starts a daemon without a
+supervisor, for a test that kills it and looks at what is left.
+
 A daemon that crashes or is killed first restores authenticated same-boot
 holders as described above. After a reboot, or for older sessions without a
 surviving holder, the application recovers each terminal card from its saved
