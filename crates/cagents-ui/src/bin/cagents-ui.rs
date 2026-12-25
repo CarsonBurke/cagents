@@ -138,7 +138,7 @@ impl StartupTrouble {
                 "An update was interrupted",
                 "cagents stopped while an update was reopening your chats. Your projects and chats are kept.".to_owned(),
                 vec![
-                    "Open cagents starts without reopening them for you. Open a chat to continue it. Terminals that were running may need to be started again.",
+                    "You find your chats under Resume chat. Terminals that were running may need to be started again.",
                 ],
             ),
             Self::UpdateFromAnotherBoot => (
@@ -146,10 +146,12 @@ impl StartupTrouble {
                 "This happened before this computer last restarted, or on another computer that uses the same cagents data folder. Your projects and chats are kept.".to_owned(),
                 vec![
                     "If another computer uses that folder, close cagents there first. It may still be updating.",
-                    "Open cagents starts without reopening your chats for you. Open a chat to continue it. Terminals that were running need to be started again.",
-                    // Any provider's agent does after a restart. In the same boot
-                    // some wait for proof that their old program has ended.
-                    "Agents that were cut off carry on by themselves.",
+                    "You find your chats under Resume chat. Terminals that were running need to be started again.",
+                    // The rest, such as one that was cut off again and again,
+                    // wait for the person, and not every chat says so. In the
+                    // same boot more wait: for proof that their old program has
+                    // ended.
+                    "Most agents that were cut off carry on by themselves.",
                 ],
             ),
         }
@@ -1309,8 +1311,8 @@ fn startup_error_height(message: &str) -> f32 {
 fn startup_dialog_height(trouble: StartupTrouble, message: &str) -> f32 {
     match trouble {
         // Room for what "Open cagents" says when it refuses.
-        StartupTrouble::UpdateInterrupted => 540.0,
-        StartupTrouble::UpdateFromAnotherBoot => 620.0,
+        StartupTrouble::UpdateInterrupted => 520.0,
+        StartupTrouble::UpdateFromAnotherBoot => 600.0,
         _ => startup_error_height(message),
     }
 }
@@ -1530,8 +1532,8 @@ mod startup_trouble_tests {
                 "This happened before this computer last restarted, or on another computer that uses the same cagents data folder. Your projects and chats are kept.".to_owned(),
                 vec![
                     "If another computer uses that folder, close cagents there first. It may still be updating.",
-                    "Open cagents starts without reopening your chats for you. Open a chat to continue it. Terminals that were running need to be started again.",
-                    "Agents that were cut off carry on by themselves.",
+                    "You find your chats under Resume chat. Terminals that were running need to be started again.",
+                    "Most agents that were cut off carry on by themselves.",
                 ],
             )
         );
