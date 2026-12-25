@@ -765,11 +765,18 @@ pub enum DaemonCommand {
         #[arg(long)]
         no_relaunch_agents: bool,
     },
-    /// Archive an interrupted upgrade checkpoint without resuming its processes.
+    /// Set an interrupted update aside, so that cagents starts without it.
+    ///
+    /// Its checkpoint is archived, and opening a chat continues it. Changes nothing
+    /// while an agent left running in a chat is found, and names it.
     AbandonUpgrade {
-        /// Require explicit manual recovery of chats in the archived checkpoint.
+        /// Confirm that the update's chats and terminals aren't reopened for you.
         #[arg(long)]
         yes: bool,
+        /// Go on while agents from before are still running. Two agents can then
+        /// work in one chat.
+        #[arg(long)]
+        ignore_running_agents: bool,
     },
     /// Print this executable's wire protocol version.
     #[command(after_help = "Contacts no background service.")]

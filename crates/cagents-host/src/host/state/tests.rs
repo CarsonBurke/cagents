@@ -2183,8 +2183,10 @@ pub(in crate::host) fn upgrade_fixture_in_fresh_process() -> bool {
             crate::secure_file::prepare_private_directory(&runtime).unwrap();
             let stdout_path = output.path().join("stdout");
             let stderr_path = output.path().join("stderr");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            crate::test_fixture::isolate_update(&mut command, output.path()).unwrap();
             let mut child = OriginalChild(
-                std::process::Command::new(std::env::current_exe().unwrap())
+                command
                     .args([
                         "--exact",
                         selector,

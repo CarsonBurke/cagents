@@ -1149,20 +1149,25 @@ fn a_daemon_that_ends_over_an_interrupted_update_is_named_for_it() {
         path: "daemon.sock".into(),
         timeout: Duration::from_secs(5),
     };
-    let named = |error| {
-        matches!(
-            name_interrupted_update(error, || store.holds_interrupted_update()),
-            HostedTerminalStartError::UpdateInterrupted
-        )
+    let named = |error| match name_interrupted_update(error, || update_in_the_way(&store)) {
+        HostedTerminalStartError::UpdateInterrupted => Some("interrupted"),
+        HostedTerminalStartError::UpdateFromAnotherBoot => Some("another boot's"),
+        _ => None,
     };
-    assert!(
-        !named(exited()) && !named(closed()),
-        "no update was running"
-    );
-    for (phase, interrupted) in [("Prepared", true), ("Ready", false), ("Restoring", true)] {
+    assert_eq!(named(exited()), None, "no update was running");
+    assert_eq!(named(closed()), None, "no update was running");
+    let here = crate::daemon::read_boot_id().unwrap();
+    for (boot, phase, expected) in [
+        ("boot", "Prepared", Some("another boot's")),
+        ("boot", "Ready", Some("another boot's")),
+        ("boot", "Restoring", Some("another boot's")),
+        (here.as_str(), "Prepared", Some("interrupted")),
+        (here.as_str(), "Ready", None),
+        (here.as_str(), "Restoring", Some("interrupted")),
+    ] {
         let checkpoint = serde_json::json!({
             "version": 5,
-            "proof": {"host_session_id": "host", "boot_id": "boot", "host_incarnation": "daemon"},
+            "proof": {"host_session_id": "host", "boot_id": boot, "host_incarnation": "daemon"},
             "phase": phase,
         });
         let mut file = std::fs::OpenOptions::new()
@@ -1173,12 +1178,12 @@ fn a_daemon_that_ends_over_an_interrupted_update_is_named_for_it() {
             .open(&store.path)
             .unwrap();
         serde_json::to_writer(&mut file, &checkpoint).unwrap();
-        assert_eq!(named(exited()), interrupted, "{phase}");
-        assert_eq!(named(closed()), interrupted, "{phase}");
-        assert!(!named(slow()), "{phase}");
+        assert_eq!(named(exited()), expected, "{boot} {phase}");
+        assert_eq!(named(closed()), expected, "{boot} {phase}");
+        assert_eq!(named(slow()), None, "{boot} {phase}");
     }
     std::fs::write(&store.path, "damaged").unwrap();
-    assert!(!named(exited()));
+    assert_eq!(named(exited()), None);
 }
 
 fn scope_fixture_lease(root: &Path) -> crate::daemon::lease_handoff::LeaseHandoff {
@@ -1519,4 +1524,18 @@ fn startup_lease_release_does_not_wait_for_concurrent_pre_exec() {
         matches!(result, Err(HostedTerminalStartError::HostExited { .. })),
         "{result:?}"
     );
+}
+
+#[test]
+fn a_refused_update_of_another_boot_says_when_and_how_to_go_on_without_it() {
+    let told = HostedTerminalStartError::UpdateFromAnotherBoot.to_string();
+    let safe = told
+        .find("no other computer that uses this data is running or updating Cagents")
+        .unwrap();
+    let command = format!(
+        "`{} daemon abandon-upgrade --yes`",
+        crate::upgrade::this_command()
+    );
+    let command = told.find(&command).unwrap();
+    assert!(safe < command, "{told}");
 }

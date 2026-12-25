@@ -592,6 +592,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
     }
     let mut checkpoint = Checkpoint::new(proof, saved, carried, chats);
     checkpoint.preserve_carried = require_continuity;
+    checkpoint.saved_at_ms = Some(store.next_saved_at_ms());
     let counts = (
         (checkpoint.terminals.len() + checkpoint.carried.len()) as u64,
         checkpoint.chats.len() as u64,
@@ -816,6 +817,45 @@ pub(super) fn holder_directory() -> Result<std::path::PathBuf, String> {
 
 pub(super) fn holder_socket(holders: &std::path::Path, terminal: TerminalId) -> std::path::PathBuf {
     crate::terminal::holder::socket(holders, terminal)
+}
+
+/// Whether replaying `checkpoint` must fail because a terminal it carried is
+/// gone. Restore finds that out only after it has restarted conversations. Ask
+/// this only of a checkpoint from an earlier boot: within its own, a holder
+/// that doesn't answer can still be running.
+///
+/// Such a terminal can only be adopted from a holder that runs now. Restore
+/// goes on without one where it may start the terminal again, keeps an
+/// interrupted worktree setup for review, and lets a retained agent reopen its
+/// console.
+pub(in crate::host) fn loses_carried_terminal(
+    checkpoint: &crate::upgrade::handoff::Checkpoint,
+) -> bool {
+    use crate::daemon::holder_registry::{self as registry, Kind};
+
+    if !checkpoint.preserve_carried {
+        return false;
+    }
+    let holders = holder_directory().ok();
+    let held = |id| {
+        holders.as_deref().is_some_and(|holders| {
+            let socket = holder_socket(holders, id);
+            match registry::recovery_candidate(&socket, Kind::Terminal) {
+                Ok(Some(_)) => true,
+                Ok(None) => registry::connect(&socket).is_ok(),
+                // Adoption refuses such a record, too.
+                Err(_) => false,
+            }
+        })
+    };
+    checkpoint.carried.iter().any(|terminal| {
+        let id = terminal.source.id;
+        !crate::upgrade::is_worktree_setup_recipe(&terminal.source.launch)
+            && !checkpoint.chats.iter().any(|chat| {
+                chat.source.id == id && chat.source.native_continuity.is_supported_retained_actor()
+            })
+            && !held(id)
+    })
 }
 
 /// Provider close must succeed before Ready can authorize another writer.
@@ -2156,8 +2196,9 @@ pub(super) fn restore_upgrade_checkpoint(
         .any(|chat| ChatRestore::of(chat) != ChatRestore::Retained)
     {
         checkpoint.require_ready().map_err(|error| format!(
-            "{error}. Evidence: {}. After inspecting the exact provider conversations, `cagents daemon abandon-upgrade --yes` archives this checkpoint and permits an empty daemon start; native sessions then require explicit manual recovery",
-            store.path.display()
+            "{error}. Evidence: {}. After inspecting the exact provider conversations and stopping any agent still running in them, `{} daemon abandon-upgrade --yes` archives this checkpoint, so that the daemon starts without reopening its chats; opening a chat continues it. If the command finds agents still running in chats, it names them and changes nothing",
+            store.path.display(),
+            crate::upgrade::this_command()
         ))?;
     }
     for terminal in &checkpoint.terminals {

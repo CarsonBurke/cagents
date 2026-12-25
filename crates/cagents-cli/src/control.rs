@@ -1207,6 +1207,9 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
                     // Its own start routes to the owner; an older owner's
                     // CLI has no verb for the rest.
                     | DaemonCommand::Restart { .. }
+                    // An older owner's CLI looks for no running agents. This
+                    // one can archive a checkpoint that it can't decode.
+                    | DaemonCommand::AbandonUpgrade { .. }
                     | DaemonCommand::Upgrade { .. }
                     | DaemonCommand::StoreSchema
                     | DaemonCommand::DowngradeStore { .. }
@@ -1710,7 +1713,7 @@ fn describe_unattached(
         ),
         (
             UnattachedDisposition::Stopped,
-            "chat{s} could not be restarted after the background service update. Each restart was stopped and nothing was resent; open each in cagents to reopen it.",
+            "chat{s} could not be restarted after the background service update. The update left none of them running and resent nothing; open each in cagents to reopen it, unless its line below names another way.",
         ),
     ] {
         let group = conversations
@@ -2226,17 +2229,25 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 ),
             })
         }
-        DaemonCommand::AbandonUpgrade { yes } => {
+        DaemonCommand::AbandonUpgrade {
+            yes,
+            ignore_running_agents,
+        } => {
             if !yes {
                 return Err(AppError::new(
                     "confirmation_required",
-                    "pass --yes to archive the interrupted checkpoint; its chats will require explicit manual recovery",
+                    "pass --yes to set the interrupted update aside; its chats and terminals are then not reopened for you",
                 ));
             }
-            let abandoned = cagents::upgrade::abandon()
+            let agents = if ignore_running_agents {
+                cagents::upgrade::RunningAgents::Ignore
+            } else {
+                cagents::upgrade::RunningAgents::Refuse
+            };
+            let abandoned = cagents::upgrade::abandon(agents)
                 .map_err(|error| AppError::new("upgrade_recovery", error))?;
             let mut human = format!(
-                "Archived checkpoint at {}; no processes resumed. Recover exact chats manually after checking their existing writers",
+                "Set the interrupted update aside. Its checkpoint is archived at {}. Start cagents and open a chat to continue it. Terminals that were running need to be started again",
                 abandoned.archive.display()
             );
             match &abandoned.checkpoint_only {

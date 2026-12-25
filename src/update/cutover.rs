@@ -1049,8 +1049,13 @@ impl PendingRestart {
         &self,
         store: &Store,
     ) -> Result<Vec<crate::upgrade::handoff::Chat>, UpdateError> {
-        let recovered = store.recovered_chats().map_err(invalid)?;
-        Ok(recovered.reconnectable_codex(&self.original.chats, &self.intent.successor))
+        store
+            .reconnectable_codex(
+                &self.intent.job,
+                &self.original.chats,
+                &self.intent.successor,
+            )
+            .map_err(invalid)
     }
 
     fn startup_allowance(&self) -> Result<Duration, UpdateError> {

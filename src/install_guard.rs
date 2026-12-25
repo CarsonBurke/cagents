@@ -236,6 +236,10 @@ pub(crate) fn verify_darwin_publication(file: &File) -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn darwin_publication_path() -> io::Result<std::path::PathBuf> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(path) = std::env::var_os(crate::test_fixture::DARWIN_PUBLICATION_LOCK) {
+        return Ok(path.into());
+    }
     // XDG_RUNTIME_DIR may name the parent of the default runtime. Keep this
     // inode beside the whole runtime tree so neither spelling can purge it.
     Ok(crate::instance::darwin_runtime_base()?.with_file_name("cagents.install-publication.lock"))

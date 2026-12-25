@@ -126,6 +126,15 @@ fn orphan_outcome_source(directory: &Path, hash: &str) -> Option<HostSessionProo
     (outcome.checkpoint_hash == hash && outcome.source.is_complete()).then_some(outcome.source)
 }
 
+/// Reported once per daemon, as every pass meets the archive again.
+fn warn_once_unidentified(name: &str, error: &str) {
+    static WARNED: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+    let mut warned = WARNED.lock().unwrap_or_else(|p| p.into_inner());
+    if warned.insert(name.to_owned()) {
+        tracing::warn!(archive = name, %error, "cannot tell which update an archived checkpoint belongs to; cleanup removes no update captures while it exists");
+    }
+}
+
 pub(super) fn collect_at(
     checkpoint: &Path,
     serving: &HostSessionProof,
@@ -153,6 +162,7 @@ pub(super) fn collect_at(
     let mut protected_checkpoints = BTreeSet::new();
     let mut active_checkpoint = None;
     let mut protected_retirements = Vec::new();
+    let mut unidentified = false;
     if let Some((retired, proof, _)) = load_retirement(checkpoint, None)? {
         let Some(bytes) = read_checkpoint(&proof.archive_path)? else {
             return Ok(0);
@@ -177,13 +187,23 @@ pub(super) fn collect_at(
     {
         let bytes = read_checkpoint(&directory.join(name))?
             .ok_or("Exceptional checkpoint disappeared during retention")?;
-        let owner: CheckpointOwner =
-            serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-        if !owner.proof.is_complete() {
-            return Err("Exceptional checkpoint has no complete source proof".into());
-        }
         protected_checkpoints.insert(digest(&bytes));
-        protected_sources.push(owner.proof);
+        let owner = serde_json::from_slice::<CheckpointOwner>(&bytes)
+            .map_err(|error| error.to_string())
+            .and_then(|owner| {
+                owner
+                    .proof
+                    .is_complete()
+                    .then_some(owner.proof)
+                    .ok_or_else(|| "it names no complete source".to_owned())
+            });
+        match owner {
+            Ok(source) => protected_sources.push(source),
+            Err(error) => {
+                unidentified = true;
+                warn_once_unidentified(name, &error);
+            }
+        }
     }
 
     let mut bundles: BTreeMap<String, Bundle<'_>> = BTreeMap::new();
@@ -291,6 +311,10 @@ pub(super) fn collect_at(
     }
     for name in superseded_metadata {
         removed += usize::from(remove_expired(&root, name, now)?);
+    }
+    if unidentified {
+        // Any capture may be of the update that archive belongs to.
+        captures.clear();
     }
     for name in captures {
         if !fs_safety::metadata_beneath(&root, Path::new(name))

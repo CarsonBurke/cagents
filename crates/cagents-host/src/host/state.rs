@@ -25,9 +25,9 @@ pub(in crate::host) use upgrade::restore_upgrade_with_process_fixture;
 use upgrade::*;
 pub(super) use upgrade::{
     DeliberateClose, PairedCodex, RestoredUpgrade, confirmed_preparation_refusal, finish_upgrade,
-    forget_deliberate_close, forget_deliberate_close_for_reopened, prepare_preserving_upgrade,
-    prepare_upgrade, preservation_directory_refusal, restore_orphaned_holders,
-    restore_orphaned_holders_preserving, restore_upgrade_with_digest,
+    forget_deliberate_close, forget_deliberate_close_for_reopened, loses_carried_terminal,
+    prepare_preserving_upgrade, prepare_upgrade, preservation_directory_refusal,
+    restore_orphaned_holders, restore_orphaned_holders_preserving, restore_upgrade_with_digest,
     retire_recovered_upgrade_chat, retire_stopped_upgrade_chat, retire_unattached_upgrade_chat,
     stopped_upgrade_reason, terminal_checkpoint, terminal_input_busy, unresolved_checkpoint,
 };
@@ -1985,6 +1985,9 @@ pub(crate) struct HostState {
     /// well as its Store handle. This is live custody, not a durable retry or
     /// permission to replay any recipe.
     retained_startup_checkpoint: Option<crate::upgrade::handoff::Checkpoint>,
+    /// Whose checkpoint this start set aside because its boot had ended, until
+    /// what only that checkpoint records is saved.
+    pub(super) update_ended_by_reboot: Option<HostSessionProof>,
     /// What this daemon started while startup recovery held original
     /// ownership, which that hold therefore does not cover.
     pub(super) recovery_independence: super::recovery_admission::Independence,
@@ -2338,6 +2341,7 @@ impl HostState {
             paused_update_terminals: BTreeSet::new(),
             startup_recovery: None,
             retained_startup_checkpoint: None,
+            update_ended_by_reboot: None,
             recovery_independence: Default::default(),
             #[cfg(test)]
             test_fail_startup_commit: None,
