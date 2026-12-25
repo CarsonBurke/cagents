@@ -411,7 +411,11 @@ impl Cagents {
                         runtime.doubt_recalls();
                         waiting.clear();
                     }
-                    let kept_place = runtime.place_to_keep(session.id).filter(|_| visible);
+                    // An ended conversation goes on under a chat ID of its own.
+                    let read_as = resumed_source
+                        .as_ref()
+                        .map_or(session.id, |source| source.id);
+                    let kept_place = runtime.place_to_keep(read_as).filter(|_| visible);
                     keeps_place = kept_place.is_some();
                     runtime.preparation.clear();
                     runtime.forget_local_presentations();
