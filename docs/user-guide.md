@@ -261,7 +261,7 @@ last column.
 | Previous / next message you sent, in a chat | `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` | `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` |
 | Find in the focused pane | `Ctrl+F` (in a terminal, `Ctrl+Shift+F`) | `Cmd+F` |
 | Copy / paste in a terminal | `Ctrl+Shift+C` / `Ctrl+Shift+V` | `Cmd+C` / `Cmd+V` |
-| Bigger / smaller / normal text in an editor or terminal | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | `Cmd+=` / `Cmd+-` / `Cmd+0` |
+| Bigger / smaller / normal text in an editor, diff, or terminal | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | `Cmd+=` / `Cmd+-` / `Cmd+0` |
 | Search projects | `Ctrl+Shift+F` (outside a terminal) | `Cmd+Shift+F` |
 | Choose the chat's account | `Ctrl+E` | `Cmd+E` |
 | Choose the chat's model | `Ctrl+M` | `Cmd+Shift+M` |
@@ -287,7 +287,7 @@ last column.
 | Next / previous review file | `Alt+Down` / `Alt+Up` | `Cmd+Option+Down` / `Cmd+Option+Up` |
 | Next / previous pull request, in the list the open one was opened from | `Alt+PageDown` / `Alt+PageUp` | `Cmd+Option+Shift+PageDown` / `Cmd+Option+Shift+PageUp` |
 | Next unviewed review file | `Alt+Shift+Down` | `Cmd+Option+Shift+Down` |
-| Next / previous change in a diff, going on to the next file's | `Alt+J` / `Alt+K` | `Cmd+Option+J` / `Cmd+Option+K` |
+| Next / previous change in a diff, going on to the next file's | `Alt+J` / `Alt+K`, or `F7` / `Shift+F7` | `Cmd+Option+J` / `Cmd+Option+K`, or `F7` / `Shift+F7` |
 | Stage / unstage the open file | `Ctrl+Shift+S` | `Cmd+Shift+S` |
 | Save file | `Ctrl+S` | `Cmd+S` |
 | Make Tab move focus out of file editors, or indent again | `Ctrl+Shift+M` | `Cmd+Ctrl+M` |
@@ -519,9 +519,9 @@ you keep one side's lines or both for the conflict the caret is in, and `Alt+J` 
 `Alt+K` go to the next and previous one. Each choice is an ordinary edit, so Undo
 takes it back. When no conflict is left, choose **Save** and then **Mark resolved**.
 
-`Alt+J` and `Alt+K` go to the next and previous change, and past a file's last or
-first change to the file after or before it. With no file open, `Alt+Down` opens
-the first one there is to review.
+`Alt+J` and `Alt+K` (or `F7` and `Shift+F7`) go to the next and previous change,
+and past a file's last or first change to the file after or before it. With no file
+open, `Alt+Down` opens the first one there is to review.
 
 What you are reading stays where it is while agents work. If one stages or
 commits the change, its diff goes on as **Staged** or **Committed**, on the line
@@ -670,9 +670,9 @@ or submit a review until GitHub answers again.
   it says so and shows all of its changes, as it does for a file renamed since.
   Comments go on the new lines there.
 - **Alt+V** marks the open file viewed and goes to the next one that isn't; **Alt+Down** and
-  **Alt+Up** step through files. **Alt+J** and **Alt+K** go to the next and
-  previous change, and past a file's last or first change to the file after or
-  before it. A comment you are still writing stays with its file, and **Go to it**
+  **Alt+Up** step through files. **Alt+J** and **Alt+K** (or **F7** and **Shift+F7**)
+  go to the next and previous change, and past a file's last or first change to the
+  file after or before it. A comment you are still writing stays with its file, and **Go to it**
   beneath the files leads back.
 - In the list, the up and down arrow keys move between files. **Enter** opens one
   and goes to its diff, and **Escape** there comes back to its row.
@@ -1770,7 +1770,8 @@ When an automation is paused because of its folder, `show` says so, and with
 `cagents automation enable` then turns it on.
 
 Read both revisions from `show`. Use the same request UUID when you retry a run
-whose answer was lost; a new one means a new run.
+whose answer was lost; a new one means a new run. `run-now` exits 4 if the run
+fails, is cancelled, or its outcome is unknown.
 [Automations for scripts](agent-execution.md#automations) has the definition file,
 pages and JSON.
 
@@ -2141,7 +2142,7 @@ the moment an alert is sent can lose or repeat it.
   you turn off **Wrap Markdown and text**. Editor and terminal text default to 14
   logical pixels; a terminal font size you already saved is kept.
 - Editor settings can override the terminal font family and size. **Ctrl+=**,
-  **Ctrl+-**, and **Ctrl+0** zoom or reset the focused editor or terminal.
+  **Ctrl+-**, and **Ctrl+0** zoom or reset the focused editor, diff, or terminal.
 
 ### Typing
 

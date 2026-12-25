@@ -864,6 +864,11 @@ fn lineage_members_in(db: &Connection, lineage: Lineage) -> Result<Vec<TerminalI
     .collect()
 }
 
+/// The only open agent bound to a session of the lineage `session` is in.
+pub(super) fn open_agent_in(db: &Connection, session: TerminalId) -> Result<Option<Agent>, String> {
+    lineage_agent_in(db, lineage_in(db, session)?.unwrap_or(Lineage(session)))
+}
+
 fn lineage_agent_in(db: &Connection, lineage: Lineage) -> Result<Option<Agent>, String> {
     let mut members = lineage_members_in(db, lineage)?;
     if !members.contains(&lineage.0) {
