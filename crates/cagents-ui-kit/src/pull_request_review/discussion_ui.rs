@@ -1143,13 +1143,24 @@ impl State {
                                 file.leading.push(index);
                             }
                         }
+                        // Most reads bring back the same comments, whose text
+                        // is parsed already.
+                        let read = (self.discussion.conversation.iter())
+                            .flat_map(|earlier| &earlier.threads)
+                            .flat_map(|thread| &thread.comments)
+                            .filter_map(|comment| Some((comment.id.as_ref()?, &comment.body)))
+                            .collect::<HashMap<_, _>>();
                         self.discussion.markdown = conversation
                             .threads
                             .iter()
                             .flat_map(|t| &t.comments)
                             .filter_map(|c| {
-                                c.id.as_ref()
-                                    .map(|id| (id.clone(), crate::code_fence::parse(&c.body)))
+                                let id = c.id.as_ref()?;
+                                let items = (self.discussion.markdown.get(id))
+                                    .filter(|_| read.get(id) == Some(&&c.body))
+                                    .cloned()
+                                    .unwrap_or_else(|| crate::code_fence::parse(&c.body));
+                                Some((id.clone(), items))
                             })
                             .collect();
                         self.discussion

@@ -1470,6 +1470,30 @@ fn read_discussion(state: &mut State, conversation: PullRequestConversation) {
     }));
 }
 
+/// A read that brings back the comments of the last one parses only those whose
+/// text is new.
+#[test]
+fn a_comment_is_parsed_once_for_its_text() {
+    let mut state = ready();
+    let mut conversation = pending_comment();
+    let mut other = conversation.threads[0].comments[0].clone();
+    other.id = Some("other".into());
+    conversation.threads[0].comments.push(other);
+    read_discussion(&mut state, conversation.clone());
+    let first = state.discussion.markdown.clone();
+
+    conversation.threads[0].comments[1].body = "Rename that".into();
+    read_discussion(&mut state, conversation);
+    let second = &state.discussion.markdown;
+    assert!(Arc::ptr_eq(&first["comment"], &second["comment"]));
+    assert!(!Arc::ptr_eq(&first["other"], &second["other"]));
+    let [markdown::Item::Paragraph(text)] = &*second["other"] else {
+        panic!("one paragraph");
+    };
+    let text: String = text.runs().map(|run| run.text).collect();
+    assert_eq!(text, "Rename that");
+}
+
 fn write_draft(state: &mut State, text: &str) {
     drop(
         state.update_discussion(Action::Composer(text_editor::Action::Edit(
