@@ -292,10 +292,33 @@ fn touch_device_identity_file(runtime: &Path, slot: &str) {
 
 const DEAD_DEVICE_FILE_GRACE: Duration = Duration::from_secs(60);
 
+/// Removes what closed device windows left, except those in `reopening`.
+fn clean_up_device_windows(runtime: &Path, reopening: &[String]) {
+    if let Err(error) = sweep_dead_device_files_in(runtime, DEAD_DEVICE_FILE_GRACE, reopening) {
+        tracing::debug!(%error, "could not sweep stale device runtime files");
+    }
+    if let Some(dirs) = project_dirs()
+        && let Err(error) = crate::device::window_retirement::reap_stale_device_windows(
+            dirs.data_dir(),
+            runtime,
+            DEAD_DEVICE_FILE_GRACE,
+            Duration::from_secs(3600),
+            reopening,
+        )
+    {
+        tracing::debug!(%error, "could not reap stale device window directories");
+    }
+}
+
 /// Sweep stale `{ACTIVATION_SOCKET_FILE}.{slot}.device` files whose slot lock
 /// is unheld, whose window no screen waits to open, and whose modification
-/// time is older than `min_age`.
-fn sweep_dead_device_files_in(runtime: &Path, min_age: Duration) -> io::Result<usize> {
+/// time is older than `min_age`. A failed update can still open those in
+/// `reopening`, whose device only this file names.
+fn sweep_dead_device_files_in(
+    runtime: &Path,
+    min_age: Duration,
+    reopening: &[String],
+) -> io::Result<usize> {
     require_owned_runtime_directory(runtime)?;
     let prefix = format!("{ACTIVATION_SOCKET_FILE}.");
     let suffix = ".device";
@@ -314,7 +337,7 @@ fn sweep_dead_device_files_in(runtime: &Path, min_age: Duration) -> io::Result<u
         else {
             continue;
         };
-        if validate_window_slot(slot).is_err() {
+        if validate_window_slot(slot).is_err() || reopening.iter().any(|name| name == slot) {
             continue;
         }
         let path = entry.path();
@@ -620,18 +643,11 @@ impl WindowLease {
             private_lock_is_held(&daemon_admission::fence_path_in(&runtime)),
             Ok(false)
         ) {
-            if let Err(error) = sweep_dead_device_files_in(&runtime, DEAD_DEVICE_FILE_GRACE) {
-                tracing::debug!(%error, "could not sweep stale device runtime files");
-            }
-            if let Some(dirs) = project_dirs()
-                && let Err(error) = crate::device::window_retirement::reap_stale_device_windows(
-                    dirs.data_dir(),
-                    &runtime,
-                    DEAD_DEVICE_FILE_GRACE,
-                    Duration::from_secs(3600),
-                )
-            {
-                tracing::debug!(%error, "could not reap stale device window directories");
+            match crate::update::slots_to_reopen() {
+                Ok(reopening) => clean_up_device_windows(&runtime, &reopening),
+                Err(error) => {
+                    tracing::debug!(%error, "could not tell which windows an update may reopen");
+                }
             }
         }
         crate::worktree_cleanup::register_display_protection();
@@ -3653,7 +3669,7 @@ printf 'ready\n'
         fs::write(&dead_device, b"old-host").unwrap();
 
         assert_eq!(
-            sweep_dead_device_files_in(runtime.path(), Duration::ZERO).unwrap(),
+            sweep_dead_device_files_in(runtime.path(), Duration::ZERO, &[]).unwrap(),
             1
         );
         assert!(!dead_device.exists());
@@ -3691,12 +3707,30 @@ printf 'ready\n'
             libc::LOCK_EX | libc::LOCK_NB,
         )
         .unwrap();
-        let sweep = || sweep_dead_device_files_in(runtime.path(), Duration::ZERO).unwrap();
+        let sweep = || sweep_dead_device_files_in(runtime.path(), Duration::ZERO, &[]).unwrap();
         assert_eq!(sweep(), 0);
         assert!(device.exists());
 
         drop(screen);
         assert_eq!(sweep(), 1);
+        assert!(!device.exists());
+    }
+
+    /// `cagents daemon reopen-update-windows` finds their devices by it.
+    #[test]
+    fn a_window_an_update_may_reopen_keeps_its_device_file() {
+        let runtime = tempfile::tempdir().unwrap();
+        fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let slot = "device-0123456789abcdef";
+        let device = runtime.path().join(device_identity_file_name(slot));
+        fs::write(&device, b"build-host").unwrap();
+        let sweep = |reopening: &[String]| {
+            sweep_dead_device_files_in(runtime.path(), Duration::ZERO, reopening).unwrap()
+        };
+        assert_eq!(sweep(&[slot.to_owned()]), 0);
+        assert!(device.exists());
+
+        assert_eq!(sweep(&[]), 1);
         assert!(!device.exists());
     }
 

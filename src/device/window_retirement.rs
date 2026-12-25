@@ -226,14 +226,16 @@ const KNOWN_WINDOW_DB_FILES: &[&str] = &[
 /// Safely reap empty `device-*` window directories and stale, closed fresh
 /// (`device-w*`) window directories that are unheld and older than their
 /// respective grace periods. Never touches active windows, windows a screen
-/// waits to open again, named device windows that still hold a database,
-/// windows that hold text the person did not send, symlinks, foreign-owned
-/// entries, or directories containing unexpected files.
+/// waits to open again or a failed update still can (`reopening`), named
+/// device windows that still hold a database, windows that hold text the
+/// person did not send, symlinks, foreign-owned entries, or directories
+/// containing unexpected files.
 pub(crate) fn reap_stale_device_windows(
     data_dir: &Path,
     runtime_dir: &Path,
     empty_min_age: Duration,
     fresh_min_age: Duration,
+    reopening: &[String],
 ) -> io::Result<usize> {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
@@ -260,7 +262,10 @@ pub(crate) fn reap_stale_device_windows(
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
         let Some(slot) = name.to_str() else { continue };
-        if !slot.starts_with("device-") || crate::instance::validate_window_slot(slot).is_err() {
+        if !slot.starts_with("device-")
+            || crate::instance::validate_window_slot(slot).is_err()
+            || reopening.iter().any(|name| name == slot)
+        {
             continue;
         }
         let path = entry.path();
@@ -657,8 +662,14 @@ mod tests {
         let (here, here_screen) = wait_in(runtime.path());
         let (elsewhere, elsewhere_screen) = wait_in(other_session.path());
         let reap = || {
-            reap_stale_device_windows(data.path(), runtime.path(), Duration::ZERO, Duration::ZERO)
-                .unwrap()
+            reap_stale_device_windows(
+                data.path(),
+                runtime.path(),
+                Duration::ZERO,
+                Duration::ZERO,
+                &[],
+            )
+            .unwrap()
         };
         assert_eq!(reap(), 0);
         assert!(here.join(WINDOW_DB_FILE).is_file());
@@ -668,6 +679,33 @@ mod tests {
         assert_eq!(reap(), 2);
         assert!(!here.exists());
         assert!(!elsewhere.exists());
+    }
+
+    /// `cagents daemon reopen-update-windows` opens it whenever it is run.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_window_an_update_may_reopen_is_not_reaped() {
+        let data = private_tempdir();
+        let runtime = private_tempdir();
+        let slot = super::super::fresh_window_slot();
+        seed(data.path(), &slot);
+        let directory = data.path().join("windows").join(&slot);
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let reap = |reopening: &[String]| {
+            reap_stale_device_windows(
+                data.path(),
+                runtime.path(),
+                Duration::ZERO,
+                Duration::ZERO,
+                reopening,
+            )
+            .unwrap()
+        };
+        assert_eq!(reap(std::slice::from_ref(&slot)), 0);
+        assert!(directory.join(WINDOW_DB_FILE).is_file());
+
+        assert_eq!(reap(&[]), 1);
+        assert!(!directory.exists());
     }
 
     /// It holds no lock until its device has answered, and trying one then
@@ -697,7 +735,8 @@ mod tests {
                 .set_modified(long_ago)
                 .unwrap()
         };
-        let reap = || reap_stale_device_windows(data.path(), runtime.path(), HOUR, HOUR).unwrap();
+        let reap =
+            || reap_stale_device_windows(data.path(), runtime.path(), HOUR, HOUR, &[]).unwrap();
         closed();
         crate::instance::mark_window_opening_at(&directory.join(WINDOW_DB_FILE)).unwrap();
         assert_eq!(reap(), 0);
@@ -770,9 +809,14 @@ mod tests {
         );
         let newer = store(r#"{"feedback":"kept in a way this build can't read"}"#);
         let empty = store(&serde_json::to_string(&crate::model::UnsentText::default()).unwrap());
-        let reaped =
-            reap_stale_device_windows(data.path(), runtime.path(), Duration::ZERO, Duration::ZERO)
-                .unwrap();
+        let reaped = reap_stale_device_windows(
+            data.path(),
+            runtime.path(),
+            Duration::ZERO,
+            Duration::ZERO,
+            &[],
+        )
+        .unwrap();
         assert_eq!(reaped, 1);
         assert!(written.join(WINDOW_DB_FILE).is_file());
         assert!(newer.join(WINDOW_DB_FILE).is_file());
@@ -835,9 +879,14 @@ mod tests {
         .unwrap();
         fs::write(windows.join(&fresh_extra).join("notes.txt"), b"keep").unwrap();
 
-        let reaped =
-            reap_stale_device_windows(data.path(), runtime.path(), Duration::ZERO, Duration::ZERO)
-                .unwrap();
+        let reaped = reap_stale_device_windows(
+            data.path(),
+            runtime.path(),
+            Duration::ZERO,
+            Duration::ZERO,
+            &[],
+        )
+        .unwrap();
         assert_eq!(reaped, 2);
         assert!(!empty_dir.exists());
         assert!(!windows.join(&fresh_stale).exists());
