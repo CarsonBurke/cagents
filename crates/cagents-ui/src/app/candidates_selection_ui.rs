@@ -43,7 +43,8 @@ struct Member {
     title: String,
     /// The project and branch, which tell sibling attempts apart.
     detail: String,
-    /// The worktree this window lists for it, which can be deleted with it.
+    /// The worktree this window lists for it, which can be deleted with it
+    /// unless its project can't be read.
     worktree: Option<Listed>,
 }
 
@@ -95,6 +96,7 @@ impl Cagents {
                 let worktree = (!candidate.worktree_gone)
                     .then(|| self.listed_worktree(&candidate.worktree))
                     .flatten()
+                    .filter(|(project, _)| self.unreadable_deletion_blocker(*project).is_none())
                     .map(|(project, worktree)| (project, worktree, candidate.worktree.clone()));
                 Member {
                     id: candidate.id,
@@ -371,7 +373,10 @@ impl Cagents {
                     }
                 )
             } else {
-                format!("Also delete the {} this window lists", worktrees(deletable))
+                format!(
+                    "Also delete the {} that can be deleted",
+                    worktrees(deletable)
+                )
             };
             rows.push(
                 crate::ui_controls::field::checkbox(dialog.delete_worktrees)

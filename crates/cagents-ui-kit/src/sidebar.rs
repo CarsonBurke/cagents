@@ -545,6 +545,8 @@ impl SidebarModel {
             editors: &self.external_editors,
             device: self.device.as_deref(),
             primary: false,
+            unreadable: false,
+            selected_undeletable: 0,
             known_pull_request: false,
             steward: self.steward_queue,
         }
@@ -2345,6 +2347,28 @@ impl SidebarWorktree {
         }
     }
 
+    /// Its row's name while its project can't be read. The changes and pull
+    /// request it had then may be long out of date, so it states neither.
+    fn unavailable_name(&self, has_panes: bool) -> String {
+        let branch = self.branch.as_deref().unwrap_or("Detached HEAD");
+        let name = format!("Open worktree {}, {branch}, unavailable", self.chrome.label);
+        if has_panes {
+            name
+        } else {
+            paneless_name(&name).into_string()
+        }
+    }
+
+    /// Its row's tooltip meanwhile, as [`Self::unavailable_name`] is its name.
+    fn unavailable_tooltip(&self) -> String {
+        format!(
+            "{}\nBranch: {}\n{}",
+            self.chrome.label,
+            self.branch.as_deref().unwrap_or("Detached HEAD"),
+            self.path.display()
+        )
+    }
+
     fn refresh_status_chrome(&mut self) {
         let label = worktree_display_name(&self.path, self.branch.as_deref(), self.detached);
         if label != self.chrome.label.as_ref() {
@@ -3807,18 +3831,51 @@ impl NavigationListState {
         self.worktree_display(project).shows_checkouts()
     }
 
-    /// What the list draws under `project`'s heading besides its channels,
-    /// and so whether pressing the heading has anything to fold. A
-    /// repository's open pane always has a row there, its own or its
-    /// checkout's. A folder's has one only where the Attention list names it.
+    /// What the list draws under `project`'s heading, and so whether pressing
+    /// the heading has anything to fold.
     fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
-        navigation::Listed {
-            search: self.has_search_query(),
-            checkouts: self.shows_checkouts(project.id),
-            panes: project.kind == ProjectKind::Git
-                || (self.filter == SidebarFilter::Attention
-                    && project.panes.iter().any(|card| self.lists_card(card))),
+        match self.filter {
+            // A repository's open pane has a row there, its own or its
+            // checkout's, unless its checkouts were never read. A folder's
+            // has none.
+            SidebarFilter::All => {
+                let checkouts = self.shows_checkouts(project.id);
+                navigation::Listed {
+                    search: self.has_search_query(),
+                    channels: true,
+                    checkouts,
+                    panes: self.lists_panes(project)
+                        || (project.kind == ProjectKind::Git
+                            && checkouts
+                            && !project.worktrees.is_empty()),
+                }
+            }
+            // It names the channels and panes that need the person, and keeps
+            // those at work apart from the heading, under Working.
+            SidebarFilter::Attention => navigation::Listed {
+                search: self.has_search_query(),
+                channels: project
+                    .channels
+                    .iter()
+                    .any(|channel| self.lists_channel(channel)),
+                checkouts: false,
+                panes: project.panes.iter().any(|card| self.lists_card(card)),
+            },
         }
+    }
+
+    /// How many selected checkouts a deletion of the selection leaves out: a
+    /// project's main one, and every one of a project that could not be read.
+    fn selected_undeletable(&self, projects: &[SidebarProject]) -> usize {
+        self.rows.worktrees_where(|id, worktree| {
+            projects
+                .iter()
+                .find(|project| project.id == id)
+                .is_some_and(|project| {
+                    project.read_failure().is_some()
+                        || primary_worktree_id(project) == Some(worktree)
+                })
+        })
     }
 
     /// Whether any project's pane rows may be drawn, and so which of them

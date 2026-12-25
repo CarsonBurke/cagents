@@ -57,7 +57,7 @@ fn a_checkout_stops_announcing_its_pull_request_state_once_it_lapses() {
     let announced = |project: &SidebarProject| {
         let tree = &project.worktrees[0];
         let indicators = crate::sidebar::worktree_indicators(tree);
-        row_name(tree, false, false, &indicators, 0)
+        row_name(tree, false, false, &indicators, 0, false)
     };
     let read = Some(1_000);
     let lapse = WorktreePullRequestState::Open.holds_until(read);
@@ -102,7 +102,7 @@ fn worktree_labels(state: &State, projects: &[SidebarProject]) -> Vec<String> {
             } => projects[project].worktrees[worktree].label().to_owned(),
             Entry::Operation { .. } => "operation".to_owned(),
             Entry::Folder { .. } => "folder".to_owned(),
-            Entry::Empty { .. } => "empty".to_owned(),
+            Entry::Note { .. } => "note".to_owned(),
         })
         .collect()
 }
@@ -1155,7 +1155,75 @@ fn a_folder_projects_root_is_a_row_that_opens_it() {
     notes.unreachable = Some("Missing folder".into());
     let projects = vec![notes];
     state.refresh(2, &projects);
-    assert_eq!(worktree_labels(&state, &projects), ["# notes", "empty"]);
+    assert_eq!(worktree_labels(&state, &projects), ["# notes", "note"]);
+}
+
+/// A Git project that could not be read says why over the checkouts it last
+/// listed, which stay as the way to the panes in them. Neither it nor they
+/// offer what needs the folder (#1114).
+#[test]
+fn an_unreadable_project_says_why_over_its_checkouts_and_offers_only_what_can_work() {
+    let mut cagents = project(
+        "cagents",
+        vec![
+            worktree("/src/cagents", "main", 0),
+            worktree("/src/topic", "topic", 1),
+        ],
+    );
+    cagents.github_ready = true;
+    let offered = |project: &SidebarProject| {
+        let state = State {
+            steward_queue: true,
+            ..State::default()
+        };
+        let view = View {
+            state: &state,
+            projects: std::slice::from_ref(project),
+            editors: &[],
+            device: None,
+            current: None,
+            focused: true,
+            modal_open: false,
+            shortcuts: &crate::settings::KeyboardShortcuts::default(),
+        };
+        // A button's own name, not the words drawn in it.
+        let items = |items: Vec<Element<'_, Action>>| -> Vec<String> {
+            items
+                .into_iter()
+                .filter_map(|item| names(item).into_iter().next())
+                .collect()
+        };
+        (
+            items(view.project_items(project)),
+            items(view.worktree_items(project, &project.worktrees[1], false)),
+            names(view.worktree(project, &project.worktrees[1])),
+        )
+    };
+    let (project_items, worktree_items, row) = offered(&cagents);
+    assert!(project_items.contains(&"Show in file manager".to_owned()));
+    for item in ["New terminal here", "Delete worktree…"] {
+        assert!(worktree_items.contains(&item.to_owned()), "{item}");
+    }
+    assert_eq!(row.first().map(String::as_str), Some("Open topic"));
+    assert!(heading_names(&cagents).contains(&"New worktree…".to_owned()));
+
+    cagents.unreachable = Some("No folder found at /src/cagents".into());
+    let (project_items, worktree_items, row) = offered(&cagents);
+    assert_eq!(project_items, ["Copy path", "Remove project…"]);
+    assert_eq!(worktree_items, ["Open", "Copy branch", "Copy path"]);
+    assert_eq!(
+        row.first().map(String::as_str),
+        Some("Open topic, unavailable")
+    );
+    assert!(!heading_names(&cagents).contains(&"New worktree…".to_owned()));
+
+    let projects = [cagents];
+    let mut state = State::default();
+    state.refresh(1, &projects);
+    assert_eq!(
+        worktree_labels(&state, &projects),
+        ["# cagents", "note", "main", "topic"]
+    );
 }
 
 /// Escape returns the keyboard to what opened a row's menu: its actions

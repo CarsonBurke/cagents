@@ -1530,7 +1530,7 @@ impl Application for Cagents {
         reconcile_restored_projects(&mut projects, &mut worktrees, &durable.project_order);
         let browser_agents =
             browser_agents::State::beside(session.as_ref().map(|session| session.database_path()));
-        let mut retired = worktree_ui::retire_missing_worktrees(&mut worktrees);
+        let mut retired = worktree_ui::retire_missing_worktrees(&projects, &mut worktrees);
         retired.extend(worktree_ui::retire_key_rows(&projects, &mut worktrees));
         let scope_project = durable.active_worktree.as_ref().and_then(|scope| {
             worktrees

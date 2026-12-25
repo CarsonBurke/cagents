@@ -20,6 +20,13 @@ const MAX_PROJECT_BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// State reconciliation that has no completion event gets a bounded retry,
 /// but never keeps a permanent application clock alive.
 const RECONCILIATION_RETRY: Duration = Duration::from_secs(10);
+/// A folder that came back but can't be read yet, as while a checkout is
+/// copied into place or a disk is mounted, waits twice as long after each
+/// failed read, up to this.
+const MAX_RETURN_BACKOFF: Duration = Duration::from_secs(5 * 60);
+/// How often the folders of folder projects are looked for. Git's reads find
+/// out that a Git project's is gone; nothing else reads a plain folder.
+const FOLDER_LOOK_INTERVAL: Duration = Duration::from_secs(60);
 /// How long after a watched change to the Changes panel's checkout the panel
 /// reads it again, and the least time between one such read ending and the
 /// next beginning. An agent's edits come in bursts, and every change of one
@@ -145,10 +152,19 @@ pub(super) struct State {
     pub(super) device_source_poll: source_control_ui::DeviceSourcePoll,
     pub(super) device_source_watch: device_source_watch::DeviceSourceWatch,
     pub(super) projects: HashMap<ProjectId, CancellationToken>,
-    /// This computer's unreadable projects whose folder is not there, each
-    /// with whether a look for it is out. Nothing else reads them until it is
-    /// back, or until someone presses Try again.
-    pub(super) gone: HashMap<ProjectId, bool>,
+    /// This computer's unreadable projects, whether or not their folder was
+    /// there, until a read of it succeeds again. Nothing else reads them
+    /// meanwhile, unless someone presses Try again.
+    pub(super) gone: HashMap<ProjectId, Gone>,
+    /// The selected project as of the last update, so that selecting one of
+    /// those reads it without the rest of its wait.
+    selected: Option<ProjectId>,
+    /// When the readable folder projects are next looked for; see
+    /// [`FOLDER_LOOK_INTERVAL`].
+    folder_look_due: Option<Instant>,
+    /// Those with a look out. One on a disk that doesn't answer is not asked
+    /// about again until it does.
+    folder_looks: HashSet<ProjectId>,
     /// The next retry for consumers which have no completion-driven wake.
     /// This is state, rather than a fresh `now + interval` in
     /// `subscription()`, so unrelated messages preserve the timer identity.
@@ -394,10 +410,54 @@ impl ProjectSchedule {
     }
 }
 
+/// The wait for a project's folder to be there and be read.
+#[derive(Debug, Default)]
+pub(super) struct Gone {
+    /// The folder was there when the wait began, so only the reading failed.
+    /// The Changes panel goes on reading it; the project itself is read again
+    /// only once the wait is over.
+    present: bool,
+    /// A look for the folder is out.
+    looking: bool,
+    /// The read under way began by itself.
+    automatic: bool,
+    /// The reads that failed since the folder was last missing.
+    failures: u32,
+    /// When the folder is next looked for after such a failure. Selecting the
+    /// project, or coming back to the window, doesn't wait for it.
+    retry_at: Option<Instant>,
+}
+
+impl Gone {
+    fn waits(&self, now: Instant) -> bool {
+        self.retry_at.is_some_and(|due| now < due)
+    }
+
+    fn read_failed(&mut self, now: Instant) {
+        // Past the shift's bound the wait has long reached its own.
+        let wait = RECONCILIATION_RETRY * (1_u32 << self.failures.min(8));
+        self.retry_at = Some(now + wait.min(MAX_RETURN_BACKOFF));
+        self.failures = self.failures.saturating_add(1);
+    }
+}
+
 impl State {
+    /// A read of `project` failed. `None` unless its folder is being waited
+    /// for, which then goes on; otherwise whether that read began by itself.
+    pub(super) fn returning_read_failed(
+        &mut self,
+        project: ProjectId,
+        now: Instant,
+    ) -> Option<bool> {
+        let gone = self.gone.get_mut(&project)?;
+        gone.read_failed(now);
+        Some(gone.automatic)
+    }
+
     pub(super) fn forget_project(&mut self, project: ProjectId) {
         self.schedule.forget(project);
         self.gone.remove(&project);
+        self.folder_looks.remove(&project);
     }
 
     /// Request a one-shot reconciliation wake. Hooks which run outside the
@@ -498,18 +558,32 @@ pub enum Action {
     /// A pull request link's state stopped holding. Every update relabels
     /// what its time says; this one only makes an idle window have one.
     LabelsLapsed,
-    /// Whether the folder of a project that could not be read is there.
+    /// Whether the folder a project is registered by is there.
     RootChecked {
         project: ProjectId,
         present: bool,
     },
 }
 
-/// Looks for the folder an unreadable project is registered by.
-fn root_check_task(project: ProjectId, repository: PathBuf) -> Task<Message> {
+/// The main checkout of `row` where that is kept apart from the folder it is
+/// registered by. Linked worktrees outlive such a checkout, so a project that
+/// has them is still there without it, and this is `None`.
+fn sole_checkout(row: &SidebarProject) -> Option<PathBuf> {
+    row.primary.clone().filter(|primary| {
+        row.worktrees
+            .iter()
+            .all(|worktree| worktree.path == *primary)
+    })
+}
+
+/// Looks for the folder `row` is registered by, and for its
+/// [`sole_checkout`].
+fn root_check_task(row: &SidebarProject) -> Task<Message> {
+    let (project, repository) = (row.id, row.repository.clone());
+    let checkout = sole_checkout(row);
     cosmic::task::future(async move {
         let present = tokio::task::spawn_blocking(move || {
-            repository_load::missing_root(&repository).is_none()
+            repository_load::missing_root(&repository, checkout.as_deref()).is_none()
         })
         .await
         .unwrap_or(true);
@@ -587,10 +661,9 @@ impl Cagents {
         self.refresh_ui.schedule.next(
             selected.filter(|id| {
                 self.sidebar_model.project(*id).is_some_and(|project| {
-                    // The selected row is also the recovery path for an
-                    // unreadable checkout.  It must remain eligible after a
-                    // mount or device reconnects.  One whose folder is gone
-                    // is read once that is back.
+                    // The selected row is also a recovery path for an
+                    // unreadable checkout. One in `gone` has its own, which
+                    // selecting it hurries.
                     project.kind == ProjectKind::Git && self.github_project_polling_ready(*id)
                 }) && !self.project_elsewhere(*id)
                     && !self.refresh_ui.gone.contains_key(id)
@@ -794,6 +867,7 @@ impl Cagents {
 
         include(self.refresh_ui.git.fallback_refresh_deadline(now));
         include(self.shared_project_recovery.retry_deadline());
+        include(self.refresh_ui.folder_look_due);
 
         include(self.project_refresh_deadline(now, false));
         deadline
@@ -832,62 +906,128 @@ impl Cagents {
     /// Whether the Changes panel keeps itself current by reading again: not
     /// while it is at work, nor while its project's folder is gone.
     fn source_control_reloads(&self, source: &sidebar::SourceControlModel) -> bool {
-        !source.busy() && !self.refresh_ui.gone.contains_key(&source.key.project_id)
+        !source.busy()
+            && self
+                .refresh_ui
+                .gone
+                .get(&source.key.project_id)
+                .is_none_or(|gone| gone.present)
     }
 
     /// Looks whether a project whose read just failed is one whose folder is
-    /// gone, which then comes back by itself.
+    /// gone. Either way it is read again by itself: once the folder is back,
+    /// or after a wait where it is there.
     pub(super) fn look_for_unread_project(&self, project: ProjectId) -> Task<Message> {
         if crate::device::is_remote() || self.project_elsewhere(project) {
             return Task::none();
         }
         self.sidebar_model
             .project(project)
-            .map_or_else(Task::none, |row| {
-                root_check_task(project, row.repository.clone())
-            })
+            .map_or_else(Task::none, root_check_task)
     }
 
-    /// Looks for the folder of every project known to have lost its own.
+    /// Looks for the folder of every project known to have lost its own,
+    /// except where a read has just failed and waits its turn.
     fn look_for_gone_projects(&mut self) -> Task<Message> {
+        let now = Instant::now();
         let model = &self.sidebar_model;
         let mut looks = Vec::new();
-        self.refresh_ui.gone.retain(|&id, looking| {
+        self.refresh_ui.gone.retain(|&id, gone| {
             let Some(row) = model
                 .project(id)
                 .filter(|project| project.unreachable.is_some())
             else {
                 return false;
             };
-            if !std::mem::replace(looking, true) {
-                looks.push(root_check_task(id, row.repository.clone()));
+            if !row.reloading && !gone.looking && !gone.waits(now) {
+                gone.looking = true;
+                looks.push(root_check_task(row));
             }
             true
         });
         Task::batch(looks)
     }
 
+    /// This computer's folder projects, but for those already known to be
+    /// unreadable.
+    fn readable_folders(&self) -> impl Iterator<Item = &SidebarProject> {
+        self.sidebar_model.projects.iter().filter(|project| {
+            project.kind == ProjectKind::Folder
+                && project.unreachable.is_none()
+                && !self.project_elsewhere(project.id)
+        })
+    }
+
+    /// Looks whether the readable folder projects are still there, when that
+    /// is due.
+    fn look_for_folders(&mut self, now: Instant) -> Task<Message> {
+        if self.refresh_ui.folder_look_due.is_none_or(|due| now < due) {
+            return Task::none();
+        }
+        // The next is due an interval after this update.
+        self.refresh_ui.folder_look_due = None;
+        let (projects, looks): (Vec<_>, Vec<_>) = self
+            .readable_folders()
+            .filter(|project| !self.refresh_ui.folder_looks.contains(&project.id))
+            .map(|project| (project.id, root_check_task(project)))
+            .unzip();
+        self.refresh_ui.folder_looks.extend(projects);
+        Task::batch(looks)
+    }
+
     fn project_root_checked(&mut self, project: ProjectId, present: bool) -> Task<Message> {
-        let was_gone = self.refresh_ui.gone.remove(&project).is_some();
-        // A read under way, or one that has succeeded since, settles it.
+        if let Some(gone) = self.refresh_ui.gone.get_mut(&project) {
+            gone.looking = false;
+        }
+        self.refresh_ui.folder_looks.remove(&project);
+        // A read under way settles it.
         let Some(row) = self
             .sidebar_model
             .project(project)
-            .filter(|row| row.unreachable.is_some() && !row.reloading)
+            .filter(|row| !row.reloading)
         else {
             return Task::none();
         };
+        if row.unreachable.is_none() {
+            // A Git project's own reads say when its folder is gone.
+            if present || row.kind != ProjectKind::Folder {
+                return Task::none();
+            }
+            let reason = project_path_error(
+                &row.repository,
+                Some(row.kind),
+                std::io::ErrorKind::NotFound.into(),
+            );
+            return self.project_root_gone(project, reason);
+        }
         if !present {
-            self.refresh_ui.gone.insert(project, false);
+            self.refresh_ui.gone.insert(project, Gone::default());
             return Task::none();
         }
-        if !was_gone {
-            // The folder was there all along, so the read failed for a reason
-            // that reading it again at once would only meet again.
+        let now = Instant::now();
+        let Some(gone) = self.refresh_ui.gone.get(&project) else {
+            // The folder was there all along. What kept it from being read may
+            // pass, as a busy disk does, but reading it at once would likely
+            // only meet it again.
+            let mut wait = Gone {
+                present: true,
+                ..Gone::default()
+            };
+            wait.read_failed(now);
+            self.refresh_ui.gone.insert(project, wait);
+            return Task::none();
+        };
+        // One that came back is read, unless a read failed since this look
+        // began.
+        if gone.waits(now) {
             return Task::none();
         }
         let (repository, kind) = (row.repository.clone(), row.kind);
-        self.project_load_task(repository, Some(project), false, Some(kind))
+        let read = self.project_load_task(repository, Some(project), false, Some(kind));
+        if let Some(gone) = self.refresh_ui.gone.get_mut(&project) {
+            gone.automatic = true;
+        }
+        read
     }
 
     pub(super) fn sync_refresh_reconciliation_deadline(&mut self) {
@@ -914,8 +1054,24 @@ impl Cagents {
             wall_now,
             now,
         );
+        let selected = sidebar::selected_project(&self.sidebar_model, &self.sidebar_state)
+            .map(|project| project.id);
+        if std::mem::replace(&mut self.refresh_ui.selected, selected) != selected
+            && let Some(gone) = selected.and_then(|id| self.refresh_ui.gone.get_mut(&id))
+            && gone.retry_at.take().is_some()
+        {
+            // The next tick looks for its folder.
+            self.refresh_ui.reconciliation_due = Some(now);
+        }
         let needed = self.reconciliation_refresh_needed();
         self.refresh_ui.reconcile_deadline(needed);
+        if self.readable_folders().next().is_some() {
+            self.refresh_ui
+                .folder_look_due
+                .get_or_insert(now + FOLDER_LOOK_INTERVAL);
+        } else {
+            self.refresh_ui.folder_look_due = None;
+        }
         self.refresh_ui.pull_requests_due = if self.refresh_ui.watching()
             && !self.modal_is_open()
             && !self.window_exit.update_prepared
@@ -1329,7 +1485,15 @@ impl Cagents {
         }
         let now = Instant::now();
         let mut tasks = vec![self.retry_shared_checkouts(now, regained_focus)];
+        if regained_focus {
+            // Someone is back, perhaps from putting right what kept these from
+            // being read.
+            for gone in self.refresh_ui.gone.values_mut() {
+                gone.retry_at = None;
+            }
+        }
         tasks.push(self.look_for_gone_projects());
+        tasks.push(self.look_for_folders(now));
         tasks.push(self.git_fallback_tick());
         tasks.push(self.commit_terminal_handoffs());
         for (&card, runtime) in &mut self.cards {
@@ -1435,7 +1599,10 @@ impl Cagents {
         }
         self.refresh_ui.schedule.started(project_id, Instant::now());
         self.refresh_ui.git.forget(project_id);
-        self.refresh_ui.gone.remove(&project_id);
+        // Only a read that succeeds ends the wait for its folder.
+        if let Some(gone) = self.refresh_ui.gone.get_mut(&project_id) {
+            gone.automatic = false;
+        }
         let cancellation = CancellationToken::default();
         if let Some(previous) = self
             .refresh_ui
@@ -1465,23 +1632,42 @@ impl Cagents {
             .map(|request| (path.clone(), request));
         // A main checkout kept apart from its Git directory may be named by
         // nothing there, so a read of the project starts from the one known.
-        let checkout = self
+        let relocated = self
             .sidebar_model
             .project(project_id)
-            .filter(|project| project.is_relocated() && project.repository == path)
-            .and_then(|project| project.primary.clone());
+            .filter(|project| project.is_relocated() && project.repository == path);
+        let checkout = relocated.and_then(|project| project.primary.clone());
+        let sole = relocated.and_then(sole_checkout);
+        // What is read may turn out to be the project of another row, whose
+        // main checkout may have moved here.
+        let others: Vec<_> = self
+            .sidebar_model
+            .projects
+            .iter()
+            .filter(|project| project.id != project_id && project.is_relocated())
+            .filter_map(|project| Some((project.repository.clone(), project.primary.clone()?)))
+            .collect();
         // Shared adoption publishes the local checkout even when GitHub is
         // slow. The ordinary focused refresh reads its pull requests later.
         let read_github = shared.is_none();
         cosmic::task::future(async move {
             let read_cancel = cancellation.clone();
             let read = move || {
+                // The Git directory reads well without its checkout, and would
+                // pass for the main checkout itself where there is no other.
+                if sole.is_some()
+                    && let Some((missing, error)) =
+                        repository_load::missing_root(&path, sole.as_deref())
+                    && !repository_load::outlives_checkout(&path, &read_cancel)
+                {
+                    return Err(project_path_error(missing, Some(ProjectKind::Git), error));
+                }
                 let path = checkout
                     .filter(|checkout| {
                         crate::project_location::is_primary_checkout(checkout, &path)
                     })
                     .unwrap_or(path);
-                load_project(
+                let mut loaded = load_project(
                     &path,
                     Some(project_id),
                     read_cancel,
@@ -1493,7 +1679,15 @@ impl Cagents {
                                 .then_some(kind)
                         })
                     },
-                )
+                )?;
+                loaded.missing_checkout = others
+                    .into_iter()
+                    .find(|(repository, checkout)| {
+                        *repository == loaded.project.repository
+                            && repository_load::missing_root(checkout, None).is_some()
+                    })
+                    .map(|(_, checkout)| checkout);
+                Ok(loaded)
             };
             let result = if let Some((path, request)) = shared {
                 request.run(path, kind, cancellation, read).await
@@ -2307,15 +2501,415 @@ mod tests {
         std::fs::create_dir(&repository).unwrap();
         let look = app.look_for_gone_projects();
         deliver(&mut app, look);
-        assert!(app.refresh_ui.gone.is_empty());
         assert!(app.sidebar_model.project(project).unwrap().reloading);
         assert!(app.repository_load.generations.contains_key(&project));
+        assert_eq!(
+            app.look_for_gone_projects().units(),
+            0,
+            "looked for while it is read"
+        );
     }
 
-    /// A folder that is there and could not be read waits for Try again, as
-    /// it did, rather than being read over and over.
+    /// A checkout being copied back has its `.git` before the `HEAD` in it.
+    /// The reads that fail meanwhile are made again, further and further
+    /// apart and without a notice each, until one succeeds.
     #[test]
-    fn an_unreadable_project_whose_folder_is_there_is_not_taken_for_gone() {
+    fn a_folder_that_returns_half_copied_is_read_until_it_loads() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkout = directory.path().canonicalize().unwrap().join("repo");
+        let repository = checkout.join(".git");
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.refresh_ui.focused = true;
+        let project = ProjectId::new();
+        let mut row = SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "Copied".into(),
+            repository.clone(),
+            Vec::new(),
+            Vec::new(),
+        );
+        row.unreachable = Some("No folder found".into());
+        app.sidebar_model.projects.push(row);
+        app.refresh_ui.gone.insert(project, Gone::default());
+        // One look finds the folder and starts a read, whose answer is what
+        // the disk holds.
+        let read = |app: &mut Cagents| {
+            let look = app.look_for_gone_projects();
+            let Message::RefreshUi(action) = super::super::tests::task_app_message(look) else {
+                panic!("expected a look for the folder");
+            };
+            drop(app.update_refresh(action));
+            assert!(app.sidebar_model.project(project).unwrap().reloading);
+            let generation = app.repository_load.generations[&project];
+            let result =
+                load_repository_checkout(&repository, Some(project), &CancellationToken::default());
+            drop(app.update(Message::RepositoryLoaded {
+                open_cards: false,
+                project_id: project,
+                generation,
+                result: result.map(Box::new),
+            }));
+        };
+
+        std::fs::create_dir_all(&repository).unwrap();
+        let mut waited = Duration::ZERO;
+        for failures in 1..=3 {
+            let began = Instant::now();
+            read(&mut app);
+            let row = app.sidebar_model.project(project).unwrap();
+            assert!(row.unreachable.is_some() && !row.reloading);
+            assert!(app.status.is_none(), "a notice repeats the row");
+            assert_eq!(app.look_for_gone_projects().units(), 0, "it does not wait");
+            assert!(app.reconciliation_refresh_needed(), "no tick looks for it");
+            let gone = app.refresh_ui.gone.get_mut(&project).unwrap();
+            assert_eq!(gone.failures, failures);
+            // Time passes.
+            let wait = gone.retry_at.take().unwrap() - began;
+            assert!(wait > waited, "{wait:?} after {waited:?}");
+            waited = wait;
+        }
+
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&checkout)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ])
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "--template="]);
+        git(&["commit", "--allow-empty", "-m", "initial"]);
+        read(&mut app);
+        let row = app.sidebar_model.project(project).unwrap();
+        assert_eq!(row.unreachable, None);
+        assert_eq!(row.worktrees.len(), 1);
+        assert!(app.refresh_ui.gone.is_empty());
+    }
+
+    /// Nothing reads a plain folder, so it is looked for now and then while
+    /// the window is in view, and its row says when it is gone.
+    #[test]
+    fn a_folder_project_that_goes_says_so_on_its_row() {
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().join("notes");
+        std::fs::create_dir(&folder).unwrap();
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let [notes, away, checkout] = projects();
+        for (project, path, kind) in [
+            (notes, folder.clone(), ProjectKind::Folder),
+            (away, folder.clone(), ProjectKind::Folder),
+            (checkout, directory.path().join("moved"), ProjectKind::Git),
+        ] {
+            app.sidebar_model.projects.push(
+                SidebarProject::new(
+                    project,
+                    RepositoryId::new(),
+                    "Project".into(),
+                    path,
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .with_kind(kind),
+            );
+        }
+        // Another device's folder is not on this computer's disk.
+        app.project_devices.assign(
+            away,
+            crate::device::DeviceKey::Device(uuid::Uuid::new_v4().to_string().parse().unwrap()),
+        );
+        app.sync_refresh_reconciliation_deadline();
+        let due = app.refresh_ui.folder_look_due.unwrap();
+        assert!(due > Instant::now() + FOLDER_LOOK_INTERVAL / 2);
+        assert!(
+            app.refresh_deadline(Instant::now())
+                .is_some_and(|deadline| deadline <= due)
+        );
+        assert_eq!(app.look_for_folders(Instant::now()).units(), 0, "not due");
+
+        // Out of view, it is only owed.
+        app.refresh_ui.folder_look_due = Some(Instant::now());
+        app.refresh_ui.focused = false;
+        assert_eq!(app.refresh(false).units(), 0);
+        assert!(app.refresh_ui.folder_look_due.is_some());
+
+        let look = |app: &mut Cagents| {
+            app.refresh_ui.folder_look_due = Some(Instant::now());
+            let look = app.look_for_folders(Instant::now());
+            assert_eq!(look.units(), 1, "only this computer's folder");
+            app.refresh_ui.folder_look_due = Some(Instant::now());
+            let again = app.look_for_folders(Instant::now());
+            assert_eq!(again.units(), 0, "one look at a time");
+            let Message::RefreshUi(action) = super::super::tests::task_app_message(look) else {
+                panic!("expected a look for the folder");
+            };
+            drop(app.update_refresh(action));
+        };
+        look(&mut app);
+        assert_eq!(app.sidebar_model.project(notes).unwrap().unreachable, None);
+
+        std::fs::remove_dir(&folder).unwrap();
+        look(&mut app);
+        let row = app.sidebar_model.project(notes).unwrap();
+        let reason = row.unreachable.as_deref().unwrap();
+        assert!(reason.contains(" isn't there. "), "{reason}");
+        assert!(app.refresh_ui.gone.contains_key(&notes));
+        app.sync_refresh_reconciliation_deadline();
+        assert_eq!(app.refresh_ui.folder_look_due, None, "nothing left to miss");
+    }
+
+    /// Selecting an unreadable project, or coming back to the window, reads it
+    /// without the rest of its wait, and still without a notice.
+    #[test]
+    fn a_waiting_project_is_read_once_selected_or_returned_to() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = directory.path().to_path_buf();
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.refresh_ui.focused = true;
+        let project = ProjectId::new();
+        let mut row = SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "Broken".into(),
+            repository.clone(),
+            Vec::new(),
+            Vec::new(),
+        );
+        row.unreachable = Some("Could not read Git metadata".into());
+        app.sidebar_model.projects.push(row);
+        let wait = || Gone {
+            present: true,
+            failures: 5,
+            retry_at: Some(Instant::now() + MAX_RETURN_BACKOFF),
+            ..Gone::default()
+        };
+        app.refresh_ui.gone.insert(project, wait());
+        app.sync_refresh_reconciliation_deadline();
+        assert_eq!(app.look_for_gone_projects().units(), 0, "it does not wait");
+
+        app.sidebar_state
+            .apply(&sidebar::SidebarAction::OpenRepository {
+                project_id: project,
+                repository,
+            });
+        app.sync_refresh_reconciliation_deadline();
+        let due = app.refresh_ui.reconciliation_due;
+        assert!(due.is_some_and(|due| due <= Instant::now()));
+        let look = app.look_for_gone_projects();
+        let Message::RefreshUi(action) = super::super::tests::task_app_message(look) else {
+            panic!("expected a look for the folder");
+        };
+        drop(app.update_refresh(action));
+        assert!(app.sidebar_model.project(project).unwrap().reloading);
+        assert_eq!(
+            app.refresh_ui
+                .returning_read_failed(project, Instant::now()),
+            Some(true),
+            "a notice repeats the row"
+        );
+
+        // Staying selected doesn't cut the next wait short; coming back does.
+        app.sidebar_model.projects[0].reloading = false;
+        app.refresh_ui.gone.insert(project, wait());
+        app.sync_refresh_reconciliation_deadline();
+        drop(app.refresh(false));
+        assert!(!app.refresh_ui.gone[&project].looking);
+        drop(app.refresh(true));
+        assert!(app.refresh_ui.gone[&project].looking);
+    }
+
+    fn git(directory: &Path, arguments: &[&str]) {
+        let output = std::process::Command::new("git")
+            .current_dir(directory)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// A checkout `repo` in `root` whose Git directory is `metadata`.
+    fn separate_repository(root: &Path) {
+        let create = [
+            "init",
+            "--template=",
+            "--separate-git-dir",
+            "metadata",
+            "repo",
+        ];
+        git(root, &create);
+        let checkout = root.join("repo");
+        git(&checkout, &["commit", "--allow-empty", "-m", "initial"]);
+    }
+
+    /// Try again on a project whose separate checkout is missing says so,
+    /// rather than reading the Git directory that stayed as if it were it.
+    #[test]
+    fn a_missing_separate_checkout_is_not_read_as_its_git_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let [checkout, metadata] = ["repo", "metadata"].map(|name| root.join(name));
+        separate_repository(&root);
+        std::fs::rename(&checkout, root.join("moved")).unwrap();
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let project = ProjectId::new();
+        let mut row = SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "repo".into(),
+            metadata.clone(),
+            Vec::new(),
+            Vec::new(),
+        );
+        row.primary = Some(checkout);
+        app.sidebar_model.projects.push(row);
+
+        let mut refusal = || {
+            let kind = Some(ProjectKind::Git);
+            let read = app.project_read_task(metadata.clone(), project, 1, false, kind);
+            let Message::RepositoryLoaded { result, .. } =
+                super::super::tests::task_app_message(read)
+            else {
+                panic!("expected the project's read");
+            };
+            result.err()
+        };
+        let reason = refusal();
+        assert!(
+            reason
+                .as_ref()
+                .is_some_and(|reason| reason.contains("repo isn't there. ")),
+            "{reason:?}"
+        );
+        // It goes on through a worktree added since, while that is there, or
+        // as a bare repository.
+        git(&metadata, &["worktree", "add", "--detach", "../linked"]);
+        assert_eq!(refusal(), None);
+        std::fs::remove_dir_all(root.join("linked")).unwrap();
+        assert!(refusal().is_some());
+        git(&metadata, &["config", "core.bare", "true"]);
+        assert_eq!(refusal(), None);
+    }
+
+    /// Opening another folder of a project whose main checkout is kept apart
+    /// makes it the main checkout only where that is missing, and the missing
+    /// one's row goes. Until then the other folder is saved closed, so that no
+    /// start reads the project from it.
+    #[test]
+    fn a_copied_checkout_replaces_only_a_missing_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let [checkout, metadata, copy] = ["repo", "metadata", "copy"].map(|name| root.join(name));
+        separate_repository(&root);
+        std::fs::create_dir(&copy).unwrap();
+        std::fs::copy(checkout.join(".git"), copy.join(".git")).unwrap();
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let project = ProjectId::new();
+        let mut row = SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "repo".into(),
+            metadata.clone(),
+            vec![SidebarWorktree::from_durable(
+                crate::repository::stable_worktree_id(&checkout),
+                checkout.clone(),
+                None,
+            )],
+            Vec::new(),
+        );
+        row.primary = Some(checkout.clone());
+        app.sidebar_model.projects.push(row);
+        let (session, _) = SessionRuntime::open(
+            root.join("window.sqlite3"),
+            crate::model::BootId::new("copied-checkout"),
+        )
+        .unwrap();
+        let store = session.operation_store();
+        session.save_project(ProjectState {
+            id: project,
+            generation: 0,
+            name: "repo".into(),
+            repository: metadata,
+            kind: ProjectKind::Git,
+            existence: Existence::Open,
+        });
+        session.save_worktrees([WorktreeState {
+            id: crate::repository::stable_worktree_id(&checkout),
+            project_id: project,
+            generation: 0,
+            path: checkout.clone(),
+            branch: None,
+            existence: Existence::Open,
+        }]);
+        app.session = Some(session);
+        let saved_open = |app: &Cagents| {
+            let session = app.session.as_ref().unwrap();
+            session.flush(Duration::from_secs(5)).unwrap();
+            [&checkout, &copy].map(|path| {
+                let id = crate::repository::stable_worktree_id(path);
+                let row = store.load_worktree(id).unwrap().unwrap();
+                row.existence.is_open()
+            })
+        };
+        let open_copy = |app: &mut Cagents| {
+            // A read of it failed, as one may while its disk is busy.
+            app.sidebar_model.projects[0].unreachable = Some("Could not read it".into());
+            let opened = ProjectId::new();
+            app.repository_load.generations.insert(opened, 1);
+            let kind = Some(ProjectKind::Git);
+            let read = app.project_read_task(copy.clone(), opened, 1, false, kind);
+            drop(app.update(super::super::tests::task_app_message(read)));
+            assert_eq!(app.sidebar_model.projects.len(), 1);
+            let row = &app.sidebar_model.projects[0];
+            assert_eq!(row.unreachable, None);
+            let listed = row.worktrees.iter().any(|row| row.path == checkout);
+            (row.primary.clone(), listed)
+        };
+        assert_eq!(open_copy(&mut app), (Some(checkout.clone()), true));
+        assert_eq!(saved_open(&app), [true, false]);
+        std::fs::rename(&checkout, root.join("away")).unwrap();
+        assert_eq!(open_copy(&mut app), (Some(copy.clone()), false));
+        // The project is read again from the checkout just found.
+        assert!(app.sidebar_model.projects[0].reloading);
+        assert_eq!(saved_open(&app), [false, true]);
+    }
+
+    #[test]
+    fn the_wait_for_a_returned_folder_is_bounded() {
+        let now = Instant::now();
+        let mut gone = Gone::default();
+        for seconds in [10, 20, 40, 80, 160, 300, 300] {
+            gone.read_failed(now);
+            assert_eq!(gone.retry_at, Some(now + Duration::from_secs(seconds)));
+        }
+        gone.failures = u32::MAX;
+        gone.read_failed(now);
+        assert_eq!(gone.retry_at, Some(now + MAX_RETURN_BACKOFF));
+    }
+
+    /// One failed read of a folder that is there doesn't leave its project
+    /// unreadable for good: it is read again after a wait, not at once.
+    #[test]
+    fn an_unreadable_project_whose_folder_is_there_is_read_again_after_a_wait() {
         let directory = tempfile::tempdir().unwrap();
         let mut app = super::super::tests::context_inspector_test_app(false);
         let project = ProjectId::new();
@@ -2329,13 +2923,35 @@ mod tests {
         );
         row.unreachable = Some("Could not read Git metadata".into());
         app.sidebar_model.projects.push(row);
-        let look = app.look_for_unread_project(project);
-        let Message::RefreshUi(action) = super::super::tests::task_app_message(look) else {
-            panic!("expected a look for the folder");
+        let deliver = |app: &mut Cagents, look: Task<Message>| {
+            let Message::RefreshUi(action) = super::super::tests::task_app_message(look) else {
+                panic!("expected a look for the folder");
+            };
+            drop(app.update_refresh(action));
         };
-        drop(app.update_refresh(action));
-        assert!(app.refresh_ui.gone.is_empty());
+        let look = app.look_for_unread_project(project);
+        deliver(&mut app, look);
         assert!(!app.sidebar_model.project(project).unwrap().reloading);
+        assert!(app.refresh_ui.gone[&project].present);
+        assert_eq!(app.look_for_gone_projects().units(), 0, "it does not wait");
+        assert!(
+            app.reconciliation_refresh_needed(),
+            "no tick reads it again"
+        );
+
+        // Time passes.
+        let gone = app.refresh_ui.gone.get_mut(&project).unwrap();
+        assert!(gone.retry_at.take().is_some());
+        let look = app.look_for_gone_projects();
+        deliver(&mut app, look);
+        assert!(app.sidebar_model.project(project).unwrap().reloading);
+        // Failing again only lengthens the wait, without a notice.
+        assert_eq!(
+            app.refresh_ui
+                .returning_read_failed(project, Instant::now()),
+            Some(true)
+        );
+        assert_eq!(app.refresh_ui.gone[&project].failures, 2);
     }
 
     #[test]
@@ -2667,6 +3283,7 @@ mod tests {
                 },
                 repository: None,
                 primary: None,
+                missing_checkout: None,
                 worktrees: Vec::new(),
                 canonical_paths: HashMap::new(),
                 github: availability(),

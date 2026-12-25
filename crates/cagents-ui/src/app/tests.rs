@@ -10387,6 +10387,7 @@ fn one_unreadable_project_keeps_every_other_project_listed() {
             is_bare: false,
         }),
         primary: None,
+        missing_checkout: None,
         worktrees: Vec::new(),
         canonical_paths: HashMap::new(),
         github: GitHubAvailability::NotAssociated,

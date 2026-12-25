@@ -966,10 +966,13 @@ pub(super) fn worktree_state(
 /// until that was found elsewhere and got a row of its own. The record stays,
 /// so the panes that name the key still belong to this project.
 pub(super) fn retired_key_row(project: &SidebarProject) -> Option<WorktreeState> {
-    let row = project
-        .worktrees
-        .iter()
-        .find(|row| row.path == project.repository)?;
+    retired_main_row(project, &project.repository)
+}
+
+/// As [`retired_key_row`], for the row at `path`, where the main checkout no
+/// longer is.
+pub(super) fn retired_main_row(project: &SidebarProject, path: &Path) -> Option<WorktreeState> {
+    let row = project.worktrees.iter().find(|row| row.path == path)?;
     Some(WorktreeState {
         id: row.id,
         project_id: project.id,
@@ -984,6 +987,21 @@ fn main_checkout_found() -> Existence {
     project_ui::removed_existence("main checkout found in its own folder")
 }
 
+/// `project`'s main checkout as [`repository_load::saved_primary`] finds it
+/// among the restored records still open.
+pub(super) fn restored_primary(
+    project: &ProjectState,
+    worktrees: &[WorktreeState],
+) -> Option<PathBuf> {
+    repository_load::saved_primary(
+        project,
+        worktrees
+            .iter()
+            .filter(|row| row.project_id == project.id && row.existence.is_open())
+            .map(|row| row.path.as_path()),
+    )
+}
+
 /// As [`retired_key_row`], for the restored records of projects whose main
 /// checkout already has a row, returning the ones that changed so they can be
 /// saved.
@@ -995,18 +1013,12 @@ pub(super) fn retire_key_rows(
         .iter()
         .filter(|project| project.existence.is_open())
         .filter_map(|project| {
-            let open =
-                |row: &WorktreeState| row.project_id == project.id && row.existence.is_open();
-            repository_load::saved_primary(
-                project,
-                worktrees
-                    .iter()
-                    .filter(|row| open(row))
-                    .map(|row| row.path.as_path()),
-            )?;
-            let row = worktrees
-                .iter_mut()
-                .find(|row| open(row) && row.path == project.repository)?;
+            restored_primary(project, worktrees)?;
+            let row = worktrees.iter_mut().find(|row| {
+                row.project_id == project.id
+                    && row.existence.is_open()
+                    && row.path == project.repository
+            })?;
             row.existence = main_checkout_found();
             Some(row.clone())
         })
@@ -1025,11 +1037,36 @@ pub(super) fn removed_outside() -> Existence {
 /// indefinitely, and every start looks for each of them on disk again. The
 /// closed records still seed ownership boundaries: a session that survives
 /// its worktree must not fall into the repository that contained it.
-pub(super) fn retire_missing_worktrees(worktrees: &mut [WorktreeState]) -> Vec<WorktreeState> {
+///
+/// Of a project whose main checkout is kept apart from its Git directory, the
+/// records close only beside one that is there for the main checkout, or for the
+/// Git directory in its place. Without one, any of them may be the main
+/// checkout's, which nothing else names, and a read of the project settles it.
+pub(super) fn retire_missing_worktrees(
+    projects: &[ProjectState],
+    worktrees: &mut [WorktreeState],
+) -> Vec<WorktreeState> {
+    let unsettled: Vec<_> = projects
+        .iter()
+        .filter(|project| {
+            let repository = project.repository.as_path();
+            project.existence.is_open()
+                && repository_load::keeps_git_directory_apart(project)
+                && !worktrees.iter().any(|row| {
+                    row.project_id == project.id
+                        && row.existence.is_open()
+                        && ((row.path == repository && worktree_directory_available(repository))
+                            || crate::project_location::is_primary_checkout(&row.path, repository))
+                })
+        })
+        .map(|project| project.id)
+        .collect();
     worktrees
         .iter_mut()
         .filter(|worktree| {
-            worktree.existence.is_open() && !worktree_directory_available(&worktree.path)
+            worktree.existence.is_open()
+                && !worktree_directory_available(&worktree.path)
+                && !unsettled.contains(&worktree.project_id)
         })
         .map(|worktree| {
             worktree.existence = removed_outside();

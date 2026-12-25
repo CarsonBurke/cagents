@@ -6047,13 +6047,14 @@ fn worktree_pane_occupancy_is_keyed_by_project_and_worktree() {
 fn a_paneless_worktree_says_so_to_assistive_technology() {
     let row = worktree(1, "feature", false);
     assert!(
-        worktree_accessible_name(&row, &WorktreeRowState::default()).ends_with(", no open panes")
+        worktree_accessible_name(&row, false, &WorktreeRowState::default())
+            .ends_with(", no open panes")
     );
     let with_panes = WorktreeRowState {
         has_panes: true,
         ..WorktreeRowState::default()
     };
-    assert!(!worktree_accessible_name(&row, &with_panes).contains("no open panes"));
+    assert!(!worktree_accessible_name(&row, false, &with_panes).contains("no open panes"));
 }
 
 /// A worktree row's name counts every agent in it by what it is doing, in
@@ -6073,7 +6074,7 @@ fn a_worktree_name_counts_each_agent_by_what_it_is_doing() {
             unfinished: None,
             background: None,
         };
-        let name = worktree_accessible_name(&row, &state).into_owned();
+        let name = worktree_accessible_name(&row, false, &state).into_owned();
         assert_eq!(
             name.strip_prefix(&*row.chrome.accessible_name),
             Some(format!(", {}", attention.description()).as_str()),
@@ -6378,9 +6379,10 @@ fn a_scheduled_worktree_shows_its_loop_mark_below_attention() {
         ..WorktreeRowState::default()
     };
     assert!(
-        worktree_accessible_name(&row, &quiet).ends_with(&format!(", Scheduled: {scheduled}")),
+        worktree_accessible_name(&row, false, &quiet)
+            .ends_with(&format!(", Scheduled: {scheduled}")),
         "{}",
-        worktree_accessible_name(&row, &quiet)
+        worktree_accessible_name(&row, false, &quiet)
     );
     let status = worktree_status(&quiet).expect("a scheduled worktree shows its mark");
     assert_eq!(status.width_bound, ROW_STATUS_WIDTH);
@@ -9041,7 +9043,7 @@ fn a_device_file_menu_offers_its_own_browser_rather_than_this_computers_file_man
     );
 }
 
-/// The main checkout can't be deleted, alone; a selection says why instead.
+/// The main checkout can't be deleted; a selection deletes its other rows.
 #[test]
 fn the_main_checkout_offers_no_deletion() {
     let deletes = |primary, selected| {
@@ -9062,6 +9064,222 @@ fn the_main_checkout_offers_no_deletion() {
     assert!(deletes(false, 1));
     assert!(!deletes(true, 1));
     assert!(deletes(true, 2));
+}
+
+/// A checkout of a project that could not be read offers only what needs
+/// neither the checkout nor its repository.
+#[test]
+fn an_unreadable_projects_checkout_offers_only_what_can_work() {
+    let editors = [SidebarEditor {
+        id: "code".into(),
+        name: "Code".into(),
+        icon: "code".into(),
+    }];
+    let offered = |selected, selected_undeletable| {
+        project_menu_commands(
+            project_id(1),
+            Some(WorktreeId::from_uuid(Uuid::from_u128(2))),
+            true,
+            GitHubOffer::Ready,
+            ProjectMenus {
+                editors: &editors,
+                device: None,
+                primary: false,
+                unreadable: true,
+                selected_undeletable,
+                known_pull_request: false,
+                steward: true,
+            },
+            Some(selected),
+        )
+        .into_iter()
+        .map(|(label, _, command)| (label, command))
+        .collect::<Vec<_>>()
+    };
+    for selected_undeletable in [0, 1] {
+        assert_eq!(
+            offered(1, selected_undeletable),
+            [
+                ("Copy path".to_owned(), ProjectCommand::CopyPath),
+                ("Copy branch".to_owned(), ProjectCommand::CopyBranch),
+            ]
+        );
+    }
+    // A selection deletes those of its rows that can go, and counts no other.
+    for (selected, label) in [(2, "Delete 1 worktree…"), (3, "Delete 2 worktrees…")] {
+        assert_eq!(
+            offered(selected, 1),
+            [(label.to_owned(), ProjectCommand::Delete)]
+        );
+    }
+    assert!(offered(2, 2).is_empty());
+}
+
+/// A selection's checkouts count as staying only while their own project
+/// can't be read or as its main one, and a selection with nothing to delete
+/// opens no menu.
+#[test]
+fn a_selection_counts_the_checkouts_that_stay() {
+    let mut healthy = project();
+    healthy.worktrees[0].path = healthy.primary_worktree().to_path_buf();
+    let mut gone = SidebarProject::new(
+        project_id(2),
+        RepositoryId(Uuid::from_u128(11)),
+        "Gone".into(),
+        "/repo/gone".into(),
+        vec![worktree(4, "one", false), worktree(5, "two", false)],
+        Vec::new(),
+    );
+    gone.unreachable = Some("No folder found at /repo/gone".into());
+    // An open pane keeps what it last read listed.
+    gone.panes.push(SidebarCard::new(
+        CardId::from_uuid(Uuid::from_u128(93)),
+        "Fix login".into(),
+        false,
+        None,
+        AttentionSummary::default(),
+    ));
+    let row = |project: &SidebarProject, index: usize| {
+        SelectionRow::Worktree(project.id, project.worktrees[index].id)
+    };
+    let (mixed, all_gone, with_main) = (
+        [row(&healthy, 1), row(&gone, 0)],
+        [row(&gone, 0), row(&gone, 1)],
+        [row(&healthy, 0), row(&healthy, 1)],
+    );
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![healthy, gone.clone()]);
+    for (rows, undeletable, deletes) in
+        [(mixed, 1, true), (all_gone, 2, false), (with_main, 1, true)]
+    {
+        let mut state = expanded_worktree_state();
+        for row in rows {
+            state.select_rows(row, SelectionIntent::Toggle, &rows);
+        }
+        let listed = filtered_projects(&model, &state, false);
+        for project in &listed {
+            assert_eq!(project.menus.selected_undeletable, undeletable);
+        }
+        let menu = || {
+            context_controls(
+                widget::Space::new().width(900).height(900),
+                gone.id,
+                Some(gone.worktrees[0].id),
+                false,
+                true,
+                true,
+                GitHubOffer::Ready,
+                ProjectMenus {
+                    unreadable: true,
+                    ..listed[0].menus
+                },
+                state.nav.rows.group_size(rows[1]),
+                RowOffers::default(),
+            )
+        };
+        let label = "Delete 1 worktree…";
+        assert_eq!(
+            chosen_in_menu(menu(), label).and_then(|sent| sent.last().cloned()),
+            deletes.then_some(SidebarAction::DeleteSelectedRows),
+        );
+    }
+}
+
+/// What the last read found of a checkout is not said as current once its
+/// project can't be read, on its row or for the rail's chip.
+#[test]
+fn an_unreadable_projects_checkout_states_no_old_changes_or_pull_request() {
+    let renderer = headless_renderer();
+    let mut entry = project();
+    let dirty = entry.worktrees[1].chrome.dirty_badge.clone();
+    let dirty = dirty.expect("the checkout had changes").into_string();
+    let chip = |entry: &SidebarProject| {
+        let nav = SidebarState::default().nav;
+        accessible_names(
+            &renderer,
+            compact_project_identity(entry, false, false, &nav, None, None),
+        )
+        .join("\n")
+    };
+    let row = &entry.worktrees[1];
+    let state = WorktreeRowState {
+        attention: AttentionSummary {
+            working: 1,
+            ..AttentionSummary::default()
+        },
+        ..WorktreeRowState::default()
+    };
+    let read = worktree_accessible_name(row, false, &state);
+    for old in [dirty.as_str(), "pull request #42"] {
+        assert!(read.contains(old), "{read}");
+        assert!(row.chrome.tooltip.contains(old), "{}", row.chrome.tooltip);
+    }
+    assert!(chip(&entry).contains(&dirty));
+
+    let news = state.attention.description();
+    assert_eq!(
+        worktree_accessible_name(row, true, &state),
+        format!("Open worktree fix-sidebar, fix-sidebar, unavailable, no open panes, {news}")
+    );
+    assert_eq!(
+        row.unavailable_tooltip(),
+        format!("fix-sidebar\nBranch: fix-sidebar\n{}", row.path.display())
+    );
+    entry.unreachable = Some("No folder found at /repo/cagents".into());
+    let chip = chip(&entry);
+    assert!(chip.contains("fix-sidebar"), "{chip}");
+    for old in [dirty.as_str(), "no changes"] {
+        assert!(!chip.contains(old), "{chip}");
+    }
+}
+
+/// Its row says it is unavailable and offers no deletion, but still opens the
+/// panes in it.
+#[test]
+fn an_unreadable_projects_checkout_row_only_opens() {
+    let renderer = headless_renderer();
+    let mut entry = project();
+    let mut merged = entry.pull_requests[0].clone();
+    merged.state = Some(WorktreePullRequestState::Merged);
+    entry.worktrees[1].set_pull_request(merged);
+    let row = |entry: &SidebarProject, compact| {
+        worktree_view(
+            entry,
+            &entry.worktrees[1],
+            false,
+            None,
+            false,
+            GitHubOffer::Ready,
+            ProjectMenus::default(),
+            WorktreeRowState::default(),
+            compact,
+            Some(1),
+            "",
+            true,
+        )
+    };
+    let delete = SidebarAction::ProjectCommand {
+        project_id: entry.id,
+        worktree_id: Some(entry.worktrees[1].id),
+        command: ProjectCommand::Delete,
+    };
+    let open = row_open(navigation::Current::Worktree(&entry, &entry.worktrees[1]));
+    let says_so = |entry: &SidebarProject| {
+        accessible_names(&renderer, row(entry, false))
+            .iter()
+            .any(|name| name.contains(", unavailable"))
+    };
+    assert!(frame_enter_presses(&renderer, row(&entry, false)).contains(&delete));
+    assert!(!says_so(&entry));
+
+    entry.unreachable = Some("No folder found at /repo/cagents".into());
+    assert!(says_so(&entry));
+    for compact in [false, true] {
+        assert_eq!(
+            frame_enter_presses(&renderer, row(&entry, compact)),
+            [open.clone()],
+            "compact {compact}"
+        );
+    }
 }
 
 #[test]
@@ -9132,6 +9350,8 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 editors: &editors,
                 device,
                 primary: false,
+                unreadable: false,
+                selected_undeletable: 0,
                 known_pull_request: false,
                 steward: false,
             },
@@ -15892,6 +16112,85 @@ fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
             "compact {compact}: no accessible name reports the failure: {names:?}"
         );
     }
+}
+
+/// Pressing the header of a project that could not be read folds the rows
+/// under it, or reads it again when no row is drawn there.
+#[test]
+fn an_unreadable_projects_header_retries_where_there_is_nothing_to_fold() {
+    use crate::settings::SidebarWorktrees::{Expanded, Hidden};
+    let mut entry = project();
+    entry.unreachable = Some("No folder found at /repo/cagents".into());
+    entry.channels.clear();
+    entry.worktrees.clear();
+    entry.panes = vec![SidebarCard::new(
+        CardId::from_uuid(Uuid::from_u128(93)),
+        "Fix login".into(),
+        false,
+        None,
+        AttentionSummary::default(),
+    )];
+    assert_eq!(entry.stand_in(), None);
+    let presses = |entry: &SidebarProject, checkouts, filter| {
+        let mut state = SidebarState::default();
+        state.set_sidebar_worktrees(checkouts);
+        state.apply(&SidebarAction::SetFilter(filter));
+        navigation::Activation::project_heading(entry, state.listed_under(entry)).map(|heading| {
+            heading
+                .heading_action(&navigation::Current::Project(entry))
+                .expect("a heading acts")
+        })
+    };
+    let retry = SidebarAction::RefreshProject {
+        project_id: entry.id,
+        repository: entry.repository.clone(),
+    };
+    let fold = SidebarAction::ToggleProject(entry.id);
+    let all = SidebarFilter::All;
+    assert_eq!(presses(&entry, Expanded, all), Some(retry.clone()));
+    // Hidden checkouts give the panes rows, but a folder has none to hide.
+    assert_eq!(presses(&entry, Hidden, all), Some(fold.clone()));
+    let folder = entry.clone().with_kind(ProjectKind::Folder);
+    for checkouts in [Expanded, Hidden] {
+        assert_eq!(presses(&folder, checkouts, all), Some(retry.clone()));
+    }
+
+    let mut listed = entry.clone();
+    listed.worktrees = project().worktrees;
+    assert_eq!(presses(&listed, Expanded, all), Some(fold.clone()));
+
+    // The Attention list names the panes that need the person, whatever the
+    // project's kind and however its checkouts show.
+    let attention = SidebarFilter::Attention;
+    for project in [&entry, &folder] {
+        for checkouts in [Expanded, Hidden] {
+            assert_eq!(
+                presses(project, checkouts, attention),
+                Some(retry.clone()),
+                "a quiet pane has no row there"
+            );
+            let mut waiting = project.clone();
+            waiting.panes[0].attention.waiting = 1;
+            assert_eq!(presses(&waiting, checkouts, attention), Some(fold.clone()));
+        }
+    }
+    // It lists no checkouts, and only the channels that need the person.
+    assert_eq!(presses(&listed, Expanded, attention), Some(retry.clone()));
+    let mut quiet = entry.clone();
+    quiet.channels = display_project().channels;
+    quiet.channels.truncate(1);
+    assert!(!quiet.channels[0].needs_attention());
+    assert_eq!(presses(&quiet, Expanded, all), Some(fold.clone()));
+    assert_eq!(presses(&quiet, Expanded, attention), Some(retry.clone()));
+    quiet.channels[0].attention.waiting = 1;
+    assert_eq!(presses(&quiet, Expanded, attention), Some(fold.clone()));
+
+    entry.reloading = true;
+    assert_eq!(
+        presses(&entry, Expanded, all),
+        None,
+        "it is being read already"
+    );
 }
 
 /// The first folder a person picks has no row to carry its failure, and

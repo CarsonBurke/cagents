@@ -70,6 +70,9 @@ pub struct LoadedRepository {
     ///
     /// [`SidebarProject::primary`]: crate::sidebar::SidebarProject::primary
     pub(super) primary: Option<PathBuf>,
+    /// The main checkout another row of this window knows for the repository,
+    /// when it wasn't there as this was read.
+    pub(super) missing_checkout: Option<PathBuf>,
     pub(super) worktrees: Vec<(WorktreeRecord, Option<StatusSnapshot>)>,
     pub(super) canonical_paths: HashMap<PathBuf, Option<PathBuf>>,
     pub(super) github: GitHubAvailability,

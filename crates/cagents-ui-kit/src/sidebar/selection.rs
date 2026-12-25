@@ -89,6 +89,15 @@ impl Selection {
             .all(|other| std::mem::discriminant(other) == std::mem::discriminant(&row))
             .then_some(self.rows.len())
     }
+    /// How many selected rows are worktrees `picked` picks.
+    pub(super) fn worktrees_where(&self, picked: impl Fn(ProjectId, WorktreeId) -> bool) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| {
+                matches!(row, Row::Worktree(project, worktree) if picked(*project, *worktree))
+            })
+            .count()
+    }
     pub(super) fn contains(&self, row: Row) -> bool {
         self.rows.contains(&row)
     }

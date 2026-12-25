@@ -100,8 +100,8 @@ impl SidebarState {
         self.nav.lists_panes(project)
     }
 
-    /// What the list draws under `project`'s heading besides its channels,
-    /// and so whether pressing the heading has anything to fold.
+    /// What the list draws under `project`'s heading, and so whether pressing
+    /// the heading has anything to fold.
     pub fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
         self.nav.listed_under(project)
     }

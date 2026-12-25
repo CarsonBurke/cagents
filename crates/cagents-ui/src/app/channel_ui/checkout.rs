@@ -1695,7 +1695,7 @@ mod tests {
                 fixture.main.path(),
                 &["worktree", "remove", linked.to_str().unwrap()],
             );
-            super::super::super::worktree_ui::retire_missing_worktrees(&mut worktrees);
+            super::super::super::worktree_ui::retire_missing_worktrees(&[], &mut worktrees);
             fixture.app.channel_ui = super::super::State::with_saved_worktrees(&worktrees);
             fixture.app.sidebar_model.projects[0]
                 .worktrees
