@@ -1462,6 +1462,68 @@ fn stop_kept(registry: &Registry, run: RunId) -> u8 {
         .unwrap()
 }
 
+/// A run already dispatched to its provider before `Started` arrives is marked
+/// asked to stop, while a follow-up still queued unsent behind it is left alone.
+#[test]
+fn ask_agent_to_stop_marks_dispatched_accepted_run_without_touching_unsent_queue() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (first, _source) = agent_in_a_turn(&mut registry, &spawn);
+    report(
+        &mut registry,
+        first.run.id,
+        State::Succeeded,
+        Default::default(),
+        3,
+    );
+    let chat = chat(&registry, first.run.id);
+    let dispatched = registry
+        .submit_agent(&Origin::User, &follow_up(first.agent.id, "dispatched"), 4)
+        .unwrap()
+        .run
+        .id;
+    let queued = registry
+        .submit_agent(&Origin::User, &follow_up(first.agent.id, "queued"), 5)
+        .unwrap()
+        .run
+        .id;
+    assert!(claim(&mut registry, dispatched, 6));
+    assert_eq!(
+        registry.agent_run(dispatched).unwrap().state,
+        State::Accepted
+    );
+    assert_eq!(registry.agent_run(queued).unwrap().state, State::Accepted);
+
+    registry.ask_agent_to_stop(chat, true).unwrap();
+    assert_eq!(stop_kept(&registry, dispatched), 1);
+    assert_eq!(stop_kept(&registry, queued), 0);
+
+    // Refusing the stop clears it on the dispatched run too.
+    registry.ask_agent_to_stop(chat, false).unwrap();
+    assert_eq!(stop_kept(&registry, dispatched), 0);
+    assert_eq!(stop_kept(&registry, queued), 0);
+
+    // Returning a claimed run unsent to the queue clears stale `stop_asked`.
+    registry.ask_agent_to_stop(chat, true).unwrap();
+    assert_eq!(stop_kept(&registry, dispatched), 1);
+    assert!(registry.release_agent_dispatch(dispatched).unwrap());
+    assert_eq!(stop_kept(&registry, dispatched), 0);
+    assert!(claim(&mut registry, dispatched, 7));
+
+    // A stop kept before `Started` survives into the running turn and keeps it
+    // from auto-continuing if the daemon dies.
+    registry.ask_agent_to_stop(chat, true).unwrap();
+    assert_eq!(stop_kept(&registry, dispatched), 1);
+    start(&mut registry, dispatched, 8);
+    registry.interrupt_unproven_agent_runs(9).unwrap();
+    assert!(!registry.agent_run_was_cut_off(dispatched).unwrap());
+    assert_eq!(
+        registry.agent_run(dispatched).unwrap().state,
+        State::Interrupted
+    );
+    assert_eq!(registry.agent_run(queued).unwrap().state, State::Accepted);
+    assert_eq!(stop_kept(&registry, queued), 0);
+}
+
 /// An older daemon kept no stop and no permission mode, so what was under way
 /// there doesn't go on by itself. What starts afterwards does.
 #[test]

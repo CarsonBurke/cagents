@@ -73,8 +73,8 @@ pub(in crate::host) struct Unanswered {
     answer: chat::runtime::Unanswered,
     sending: Option<Sending>,
     tried: bool,
-    /// Where the message lifted a Stop, which is on disk before it is answered.
-    lifted: Option<unfinished::Handle>,
+    /// Where the message writes to the chat, to lift a Stop once accepted.
+    wrote: Option<(SharedHost, TerminalId, unfinished::Stops)>,
 }
 
 impl Unanswered {
@@ -82,26 +82,26 @@ impl Unanswered {
     pub(in crate::host) fn settle(self) -> Result<ServerResponse, ProtocolError> {
         // It was given only once every earlier sending under its key was
         // refused, or is that sending, so its refusal is of them all.
-        let settled = self.answer.settle();
-        if let Some(record) = &self.lifted {
-            record.keep();
-        }
-        settled
-            .map(|()| {
+        match self.answer.settle() {
+            Ok(()) => {
+                if let Some((host, chat_id, stops)) = self.wrote {
+                    unfinished::wrote(&host, chat_id, unfinished::Who::Person, stops);
+                }
                 torture_fault::hit_if(
                     self.tried,
                     torture_fault::CHAT_DELIVER_AFTER_SETTLE_BEFORE_REPLY,
                 );
-                ServerResponse::Accepted
-            })
-            .map_err(|rejection| {
+                Ok(ServerResponse::Accepted)
+            }
+            Err(rejection) => {
                 if let (chat::runtime::Rejection::Refused(_), Some(sending)) =
                     (&rejection, self.sending)
                 {
                     sending.withdraw();
                 }
-                command_failure(rejection, true, true)
-            })
+                Err(command_failure(rejection, true, true))
+            }
+        }
     }
 
     /// The reply where nothing can wait for the provider's answer.
@@ -329,7 +329,7 @@ pub(super) fn begin_chat_command(
             })
         }) {
             chat::runtime::Delivery::Unanswered(unanswered) if aside => {
-                let lifted = unfinished::lift_stop(host, chat_id, unfinished::Who::Person, stops);
+                let wrote = writes.then(|| (Arc::clone(host), chat_id, stops));
                 // One already sent under its key was noted then.
                 if let Some(again) = sending.take_if(|_| !tried.get()) {
                     again.withdraw();
@@ -338,7 +338,7 @@ pub(super) fn begin_chat_command(
                     answer: unanswered,
                     sending,
                     tried: tried.get(),
-                    lifted,
+                    wrote,
                 }));
             }
             delivery => delivery.settle(),

@@ -878,7 +878,7 @@ fn restore_authenticated(
     if retired.is_some() {
         state.chat_presentation.announce_changed(id);
     }
-    state.chat_added(id);
+    state.chat_reattached(id);
     if let Some(context) = execution_context {
         context.installed();
     }

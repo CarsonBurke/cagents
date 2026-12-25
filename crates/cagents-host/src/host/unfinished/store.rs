@@ -114,6 +114,16 @@ impl Store {
             tx.execute_batch("ALTER TABLE halted ADD COLUMN by_owner INTEGER NOT NULL DEFAULT 0;")
                 .map_err(failed)?;
         }
+        // Nor does this table. It keeps the turn each chat was asked to stop
+        // in so a daemon that starts while it winds down or right after still
+        // treats that exact turn as stopped.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS stopped (
+                 session TEXT PRIMARY KEY NOT NULL,
+                 turn INTEGER NOT NULL
+             ) WITHOUT ROWID;",
+        )
+        .map_err(failed)?;
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(failed)?;
@@ -219,6 +229,23 @@ impl Store {
             .map_err(failed)
     }
 
+    /// The turn each chat was in when last asked to stop.
+    pub(super) fn load_stopped(&mut self) -> Result<BTreeMap<TerminalId, u64>, String> {
+        let mut statement = self
+            .0
+            .prepare("SELECT session, turn FROM stopped")
+            .map_err(failed)?;
+        let rows = statement
+            .query_map([], |row| {
+                let turn = u64::try_from(row.get::<_, i64>(1)?).ok();
+                Ok(row.get::<_, String>(0)?.parse().ok().zip(turn))
+            })
+            .map_err(failed)?;
+        rows.filter_map(Result::transpose)
+            .collect::<rusqlite::Result<_>>()
+            .map_err(failed)
+    }
+
     /// What each chat was last asked and last said.
     pub(super) fn load_latest(&mut self, now: u64) -> Result<Vec<(TerminalId, Latest)>, String> {
         self.0
@@ -260,12 +287,14 @@ impl Store {
         Ok(all)
     }
 
-    /// Remembers each chat as given, or forgets it, and who stopped each of
-    /// `halts`, if anyone did.
+    /// Remembers each chat as given, or forgets it, who stopped each of
+    /// `halts`, if anyone did, and which turn each of `stopped` was asked to
+    /// stop in.
     pub(super) fn write(
         &mut self,
         changes: &[(TerminalId, Option<Entry>)],
         halts: &[(TerminalId, Option<Who>)],
+        stopped: &[(TerminalId, Option<u64>)],
         latest: &[(TerminalId, Option<Latest>)],
         now: u64,
     ) -> Result<(), String> {
@@ -278,6 +307,17 @@ impl Store {
                     params![session, *who == Who::Owner],
                 ),
                 None => tx.execute("DELETE FROM halted WHERE session = ?1", [session]),
+            }
+            .map_err(failed)?;
+        }
+        for (session, turn) in stopped {
+            let session = session.to_string();
+            match turn {
+                Some(turn) => tx.execute(
+                    "INSERT OR REPLACE INTO stopped (session, turn) VALUES (?1, ?2)",
+                    params![session, stored(*turn)],
+                ),
+                None => tx.execute("DELETE FROM stopped WHERE session = ?1", [session]),
             }
             .map_err(failed)?;
         }

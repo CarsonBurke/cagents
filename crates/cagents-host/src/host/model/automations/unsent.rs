@@ -62,9 +62,12 @@ impl Registry {
         {
             return Ok(false);
         }
+        let id = run.id.to_string();
+        tx.execute("DELETE FROM agent_dispatches WHERE run=?1", [&id])
+            .map_err(|error| error.to_string())?;
         tx.execute(
-            "DELETE FROM agent_dispatches WHERE run=?1",
-            [run.id.to_string()],
+            "UPDATE agent_runs SET stop_asked = 0 WHERE id = ?1 AND stop_asked != 0",
+            [&id],
         )
         .map_err(|error| error.to_string())?;
         say(&tx, &mut firing, why)?;

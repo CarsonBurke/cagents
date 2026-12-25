@@ -2335,6 +2335,16 @@ impl HostState {
 
     /// Publishes metadata from the chat `id`, just put in `chats`.
     pub(super) fn chat_added(&mut self, id: TerminalId) {
+        self.publish_chat_added(id, false);
+    }
+
+    /// As [`Self::chat_added`], when `id` reattached to a provider that
+    /// survived an earlier daemon.
+    pub(super) fn chat_reattached(&mut self, id: TerminalId) {
+        self.publish_chat_added(id, true);
+    }
+
+    fn publish_chat_added(&mut self, id: TerminalId, reattached: bool) {
         self.stopped_automation_chats.remove(&id);
         self.services.sandbox_approvals().remove_chat(id);
         self.native_actor_outcomes.forget(id);
@@ -2342,7 +2352,7 @@ impl HostState {
         if let (Some(work), Some(record)) = (self.services.work(), self.chats.get(&id)) {
             work.chat_added(id, record.session().launch.provider);
         }
-        super::unfinished::hosted(self, id);
+        super::unfinished::hosted(self, id, reattached);
         if let Some(titles) = self.services.channel_titles() {
             titles.offer(super::workspace::titles::Target::Chat(id));
         }
