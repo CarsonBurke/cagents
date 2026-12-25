@@ -589,10 +589,17 @@ impl Editor {
             .runtime
             .navigation()
             .and_then(|navigation| navigation.editor);
-        tab.carried_text = tab
-            .runtime
-            .take_unsaved_text()
-            .map(|unsaved| (path.clone(), unsaved));
+        if let Some(unsaved) = tab.runtime.take_unsaved_text() {
+            tab.carried_text = Some((path.clone(), unsaved));
+        } else if tab.pending_file.is_none()
+            && let Some((carried, _)) = &mut tab.carried_text
+            && tab.runtime.selected_path() == Some(carried.as_path())
+        {
+            // The file is still loading from an earlier rename, so the edits
+            // it carries go on with it. Any others stay out of this file, and
+            // open in a note once it has loaded.
+            carried.clone_from(&path);
+        }
         let task = repository_task(
             tab.runtime
                 .update(RepositoryAction::BackToFiles { card: tab.id }),

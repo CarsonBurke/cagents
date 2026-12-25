@@ -7222,6 +7222,124 @@ fn edits_older_than_a_renamed_file_still_have_to_be_chosen() {
     );
 }
 
+/// Confirms the open file dialog with `name`, answering the messages that
+/// bring the reopened file's text rather than delivering them, as while it
+/// loads from a slow disk.
+fn rename_without_loading(app: &mut Editor, name: &str) -> Vec<Message> {
+    use cosmic::iced::futures::StreamExt;
+    drop(app.update(Message::FileNameChanged(name.into())));
+    let mut pending = vec![app.update(Message::SubmitFileOperation)];
+    let mut loads = Vec::new();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            while let Some(task) = pending.pop() {
+                let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                    continue;
+                };
+                while let Some(action) = stream.next().await {
+                    match action {
+                        iced::runtime::Action::Output(cosmic::Action::App(
+                            load @ Message::Repository(
+                                RepositoryAction::FileLoaded { .. }
+                                | RepositoryAction::FileLoadedAt { .. },
+                            ),
+                        )) => loads.push(load),
+                        iced::runtime::Action::Output(cosmic::Action::App(message)) => {
+                            pending.push(app.update(message));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+    loads
+}
+
+#[test]
+fn edits_follow_a_file_renamed_again_before_it_loads() {
+    let (_directory, root) = plain_folder();
+    let configuration = tempfile::tempdir().unwrap();
+    let mut app = configured(&configuration);
+    let id = open_real_folder(&mut app, &root, Some("sub/b.txt"));
+    paste(&mut app, id, "unsaved ");
+    let mut stale = Vec::new();
+    // Another name, back to the first one, then the folder's name.
+    for (path, name, renamed) in [
+        ("sub/b.txt", "c.txt", "sub/c.txt"),
+        ("sub/c.txt", "b.txt", "sub/b.txt"),
+        ("sub", "moved", "moved/b.txt"),
+    ] {
+        file_command(&mut app, id, path, FileCommand::Rename);
+        let loads = rename_without_loading(&mut app, name);
+        assert!(!loads.is_empty(), "{renamed} never began to load");
+        let tab = app.tab(id).unwrap();
+        assert_eq!(tab.runtime.selected_path(), Some(Path::new(renamed)));
+        assert!(tab.runtime.editor_text().is_none());
+        assert_eq!(
+            tab.carried_text.as_ref().unwrap().0,
+            Path::new(renamed),
+            "the edits go where the file goes"
+        );
+        if name != "moved" {
+            stale.extend(loads);
+        }
+    }
+    // What the first two names began to read arrives late.
+    for load in stale {
+        let task = app.update(load);
+        run_tasks(&mut app, task);
+    }
+    assert!(app.tab(id).unwrap().carried_text.is_some());
+
+    file_command(&mut app, id, "moved/b.txt", FileCommand::Rename);
+    submit_file_dialog(&mut app, Some("d.txt"));
+    let tab = app.tab(id).unwrap();
+    assert_eq!(
+        tab.runtime.editor_text().as_deref(),
+        Some("unsaved inner\n")
+    );
+    assert!(tab.runtime.is_dirty() && tab.carried_text.is_none());
+    assert_eq!(app.tabs.len(), 1, "no note took the edits");
+    assert_eq!(
+        std::fs::read_to_string(root.join("moved/d.txt")).unwrap(),
+        "inner\n"
+    );
+}
+
+#[test]
+fn closing_a_renamed_file_before_it_loads_keeps_its_edits_in_a_note() {
+    for window in [false, true] {
+        let (_directory, root) = plain_folder();
+        let configuration = tempfile::tempdir().unwrap();
+        let mut app = configured(&configuration);
+        let id = open_real_folder(&mut app, &root, Some("a.txt"));
+        paste(&mut app, id, "unsaved ");
+        file_command(&mut app, id, "a.txt", FileCommand::Rename);
+        drop(rename_without_loading(&mut app, "b.txt"));
+        assert!(app.tab(id).unwrap().carried_text.is_some());
+
+        let close = app.update(if window {
+            Message::CloseWindow
+        } else {
+            Message::CloseTab(id)
+        });
+        run_tasks(&mut app, close);
+        assert!(!app.exiting, "the window stays open to show the note");
+        let note = app
+            .tabs
+            .iter()
+            .find(|tab| app.tab_is_untitled(tab))
+            .expect("the edits open in a note");
+        assert_eq!(
+            std::fs::read_to_string(note.owned_file.as_ref().unwrap()).unwrap(),
+            "unsaved saved\n"
+        );
+    }
+}
+
 #[test]
 fn closing_waits_for_a_renamed_file_to_take_its_carried_edits() {
     let (_directory, root) = plain_folder();

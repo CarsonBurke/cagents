@@ -1303,7 +1303,9 @@ impl Application for Editor {
                         }
                         tasks.push(self.save_settings(false));
                     }
-                    if file_loaded {
+                    // A read the file has since been renamed under says nothing
+                    // of whether it can take its edits back.
+                    if file_loaded && accepted_selected {
                         tasks.push(self.apply_carried_text(id));
                     }
                     if accepted_file_list
