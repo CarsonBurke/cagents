@@ -90,13 +90,29 @@ struct ListedSource {
     lineage: Lineage,
 }
 
+/// Who acts on `cagents resume` for `authority`: the caller's origin, except
+/// when the person is typing in a shell they opened — then they act as the
+/// person (`Origin::User`), matching commands run outside cagents, while an
+/// agent CLI inside that shell still acts as its session. Returns both the
+/// resume origin and the raw caller origin (which still governs retrying an
+/// unnamed sign-in prompt under `authority`).
+fn resume_caller(host: &SharedHost, authority: &Authority) -> Result<(Origin, Origin), String> {
+    let (caller_origin, session) = caller(host, authority)?;
+    let origin = if session.is_some_and(|id| super::presenter::person_in(authority, id)) {
+        Origin::User
+    } else {
+        caller_origin.clone()
+    };
+    Ok((origin, caller_origin))
+}
+
 fn listed(
     host: &SharedHost,
     authority: &Authority,
     scope: Scope,
     purpose: ListingPurpose,
 ) -> Result<Listing, String> {
-    let (origin, _) = caller(host, authority)?;
+    let (origin, _) = resume_caller(host, authority)?;
     let wanted = match scope {
         Scope::Sessions(scope) => directory::Wanted::Scope(scope),
         Scope::Channel(channel) => directory::Wanted::Channel(channel),
@@ -247,23 +263,32 @@ fn listed(
     // placed in, when its session is still the one its lineage last
     // continued and nothing of that lineage runs.
     let in_scope = placed_in(&registry, &listing.served)?;
-    let hosted: BTreeSet<TerminalId> = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chats
-        .keys()
-        .copied()
-        .collect();
+    let (hosted, exited_hosted) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let mut hosted = BTreeSet::new();
+        let mut exited = std::collections::HashMap::new();
+        for (&id, record) in &state.chats {
+            if state.chat_availability(id) != crate::host::chat::Availability::Exited {
+                hosted.insert(id);
+            } else if !record.handle().is_read_only_history() {
+                exited.insert(id, (record.current_session(), record.handle().failure()));
+            }
+        }
+        (hosted, exited)
+    };
     for agent in &agents {
         let Some(HostedSession::Chat(session)) = &agent.session else {
             continue;
         };
         if hosted.contains(&session.id)
             || !in_scope(&agent.placement, &agent.spec.target.repository)
-            || !resumable(host, session)
-            || needs_saved_console(host, session, agent)
             || !may_resume(&origin, Some(agent))
         {
+            continue;
+        }
+        let exited = exited_hosted.get(&session.id);
+        let source = exited.map_or(session, |(current, _)| current);
+        if !resumable(host, source) || needs_saved_console(host, source, agent) {
             continue;
         }
         let lineage = registry
@@ -277,19 +302,23 @@ fn listed(
         {
             continue;
         }
+        let failure = exited
+            .and_then(|(_, failure)| failure.as_deref())
+            .map(|failure| chat::failure::summary(source.launch.provider, failure).into_owned())
+            .or_else(|| unfinished.as_ref().and_then(|record| record.lost(source)));
         sources.insert(
             session.id,
             ListedSource {
-                session: session.clone(),
+                session: source.clone(),
                 lineage,
             },
         );
         found.sessions.push(Stopped {
             id: session.id,
-            provider: session.launch.provider,
+            provider: source.launch.provider,
             title: agent.name.clone(),
             agent: Some(agent.id),
-            failure: unfinished.as_ref().and_then(|record| record.lost(session)),
+            failure,
         });
     }
     Ok(Listing {
@@ -299,6 +328,25 @@ fn listed(
         unreadable,
         in_app,
     })
+}
+
+/// Whether `id` still runs or is in flight on this daemon now.
+///
+/// Unlike [`crate::host::state::HostState::is_live`], a completed chat whose
+/// provider exited with a failure is no longer running even while its record
+/// stays hosted to own that failure until closed or resumed.
+fn session_runs(state: &crate::host::state::HostState, id: &TerminalId) -> bool {
+    state.chat_spawning.contains_key(id)
+        || state.terminal_is_live(id)
+        || state.chat_availability(*id) != crate::host::chat::Availability::Exited
+        || state
+            .chats
+            .get(id)
+            .is_some_and(|record| record.returning_terminal())
+        || state.chat_handoffs.contains_key(id)
+        || state.native_actor_startups.contains_key(id)
+        || state.native_closing.contains_key(id)
+        || state.historical_chat_retirements.contains_key(id)
 }
 
 /// Each lineage's sessions, latest first, read once per listing.
@@ -330,9 +378,8 @@ impl Successions {
     /// Whether any read session of `lineage` runs on this daemon now.
     fn runs(&self, host: &SharedHost, lineage: Lineage) -> bool {
         self.0.get(&lineage).is_some_and(|sessions| {
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .any_live(sessions)
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            sessions.iter().any(|id| session_runs(&state, id))
         })
     }
 }
@@ -483,7 +530,7 @@ pub(super) fn resume(
     authority: &Authority,
     handle: &str,
 ) -> Result<Resumed, String> {
-    let (origin, _) = caller(host, authority)?;
+    let (origin, caller_origin) = resume_caller(host, authority)?;
     let listing = directory::list(
         host,
         authority,
@@ -493,7 +540,7 @@ pub(super) fn resume(
     )?;
     let registry = registry(host)?;
     let retry_initial = |mut resumed: Resumed| {
-        if retry_refused_initial_prompt(host, &registry, authority, &origin, resumed.session)
+        if retry_refused_initial_prompt(host, &registry, authority, &caller_origin, resumed.session)
             .is_err()
         {
             resumed.note = Some(
@@ -1256,6 +1303,11 @@ fn reopen_at(
         // Keep the original pane and agent binding until both views attach
         // so a temporary terminal failure can reuse this same provider.
         super::super::chat::start_for_paired_resume(host, EXECUTION_CLIENT, start)
+            .map_err(|error| error.message)?
+    } else if !prepare && ended_here {
+        // A completed local provider that exited with a failure stays hosted
+        // to own that failure until closed or replaced.
+        super::super::chat::start_replacing_completed(host, EXECUTION_CLIENT, start)
             .map_err(|error| error.message)?
     } else {
         request(ClientRequest::ChatStart {

@@ -1439,3 +1439,133 @@ fn claude_terminals_follow_live_transcript_mode_and_stay_within_starter_ceiling(
         );
     }
 }
+
+/// The person typing in an interactive shell they opened lists and resumes
+/// their own stopped chats as `Origin::User`, while an agent CLI inside that
+/// same shell (or an unpresented / mismatched-terminal presenter) remains
+/// bound to the shell's session origin and cannot list or resume user chats.
+#[test]
+fn the_person_lists_and_resumes_stopped_chats_from_their_shell_while_agents_are_refused() {
+    use crate::agent_execution::{directory::Scope as Sessions, resume::Scope as ResumeScope};
+    if isolated("host::agent_execution::tests::person_shell::the_person_lists_and_resumes_stopped_chats_from_their_shell_while_agents_are_refused").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let project = path.parent().unwrap().join("project");
+    request.name = Some("reviewer".into());
+    let accepted = submit(&host, &Authority::default(), request).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    resume::show_in_a_channel(&host, &path, &accepted);
+    let before = resume::session_of(&host, accepted.agent.id);
+    crate::host::finish_chat_shutdown(&host).unwrap();
+    drop(host);
+
+    // Restart the daemon on the same boot so the chat stays stopped.
+    let mut state = HostState::new(HostSessionProof {
+        host_session_id: HostSessionId::new("restarted-person-shell-resume"),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: HostIncarnation::new("restarted-person-shell-resume"),
+    });
+    state.install_model(Registry::at(&path).unwrap());
+    let host = Arc::new(crate::host::state::HostLock::new(state));
+
+    let shell = LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "/bin/sh".into(),
+        arguments: vec![],
+        working_directory: project,
+        environment: Default::default(),
+    };
+    host.lock().unwrap().register_client(USER);
+    let mine = match process_request(
+        &host,
+        USER,
+        ClientRequest::Spawn {
+            session: TerminalSession {
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+                id: TerminalId::new(),
+                launch: shell.clone(),
+                transcript_path: None,
+                resume_hint: None,
+                continuity: TerminalContinuity::RelaunchAvailable {
+                    recipe: shell,
+                    last_exit: None,
+                },
+            },
+            options: TerminalSpawnOptions::default(),
+        },
+    ) {
+        Ok((ServerResponse::Spawned { terminal }, _, _)) => terminal.session.id,
+        other => panic!("unexpected spawn reply {other:?}"),
+    };
+
+    let unpresented = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(mine)
+        .unwrap();
+    let presented = |terminal, person| {
+        let mut authority = unpresented.clone();
+        authority.presented_by(Arc::new(Presenter {
+            terminal,
+            agents: vec![],
+            root_is_agent: false,
+            person,
+        }));
+        authority
+    };
+    let agent_in_shell = presented(mine, false);
+    let wrong_terminal = presented(TerminalId::new(), true);
+    let person = presented(mine, true);
+
+    let list = |authority: &Authority| match process(
+        &host,
+        authority.clone(),
+        Operation::Stopped(ResumeScope::Sessions(Sessions::All)),
+    )
+    .unwrap()
+    {
+        Reply::Stopped(found) => found.sessions,
+        other => panic!("unexpected stopped reply {other:?}"),
+    };
+
+    // An agent CLI in the terminal, an unpresented token, and a presenter
+    // naming another terminal see no stopped user chats and cannot resume them.
+    for denied in [&agent_in_shell, &unpresented, &wrong_terminal] {
+        assert!(
+            list(denied).is_empty(),
+            "non-person caller must not list user-owned stopped chats"
+        );
+        for handle in [before.id.to_string(), "reviewer".to_owned()] {
+            let error = process(&host, denied.clone(), Operation::Resume(handle)).unwrap_err();
+            assert!(error.contains("is not yours to resume"), "{error}");
+        }
+    }
+
+    // The verified person in their shell sees the stopped chat and can resume it by name.
+    let found = list(&person);
+    assert_eq!(
+        found.iter().map(|stopped| stopped.id).collect::<Vec<_>>(),
+        [before.id],
+        "{found:?}"
+    );
+    let Reply::Resumed(resumed) =
+        process(&host, person, Operation::Resume("REVIEWER".into())).unwrap()
+    else {
+        panic!("expected person in shell to resume stopped chat");
+    };
+    assert_eq!(resumed.stopped, before.id);
+    assert_eq!(resumed.session, before.id);
+    assert!(!resumed.already_running);
+    assert_eq!(resumed.agent, Some(accepted.agent.id));
+
+    let _ = process_request(
+        &host,
+        USER,
+        ClientRequest::ShutdownTerminal { terminal_id: mine },
+    );
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}

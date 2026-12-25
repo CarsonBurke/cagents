@@ -2407,3 +2407,120 @@ fn a_window_resuming_an_agent_under_a_new_id_keeps_its_browser_panes() {
     );
     assert_eq!(browser_control(&host, page), BrowserControl::Agent);
 }
+
+/// A headless agent whose provider crashed with a failure stays hosted to
+/// report its exit, so `cagents resume --list` and `resume --all` must still
+/// offer it while leaving live running agents out, and resuming it must
+/// reopen its conversation cleanly.
+#[test]
+fn a_crashed_headless_agent_stays_listed_and_resumes_while_live_agents_do_not() {
+    if in_child("a_crashed_headless_agent_stays_listed_and_resumes_while_live_agents_do_not") {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let project = path.parent().unwrap().join("project");
+
+    request.name = Some("crashed".into());
+    request.idempotency_key = "crashed-headless".into();
+    let crashed = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, crashed.run.id).state, State::Succeeded);
+    let crashed_session = session_of(&host, crashed.agent.id).id;
+    let confirmed = host.lock().unwrap().chats[&crashed_session]
+        .handle()
+        .confirmed_session_id()
+        .expect("the fixture provider confirmed its conversation");
+    save_confirmed_claude_history(&path, &confirmed, "Read the owned fixture");
+
+    request.name = Some("live".into());
+    request.idempotency_key = "live-headless".into();
+    let live = submit(&host, &Authority::default(), request).unwrap();
+    assert_eq!(settled(&host, live.run.id).state, State::Succeeded);
+    let live_session = session_of(&host, live.agent.id).id;
+
+    // Neither live running agent appears in `resume --list`.
+    assert!(
+        stopped_in(&host, Scope::Sessions(Sessions::All))
+            .sessions
+            .is_empty()
+    );
+
+    // Crash the first headless agent with exit code 3; its hosted record stays
+    // in `host.chats` owning the failure while its provider is no longer running.
+    let crashed_handle = host.lock().unwrap().chats[&crashed_session].handle();
+    let exiting = submit(
+        &host,
+        &Authority::default(),
+        Submit {
+            name: None,
+            destination: Destination::Existing(crashed.agent.id),
+            prompt: "EXIT_NOW".into(),
+            idempotency_key: "crash-exit-3".into(),
+        },
+    )
+    .unwrap();
+    let _ = settled(&host, exiting.run.id);
+    crate::test_timing::eventually("the crashed provider to exit with failure", || {
+        crashed_handle.is_completed() && crashed_handle.failure().is_some()
+    });
+    assert!(crashed_handle.owns_work());
+    assert!(
+        !host.lock().unwrap().chats[&crashed_session].provider_running(),
+        "the crashed provider must no longer be running"
+    );
+
+    // `resume --list` (both `--all` and project scope) offers the crashed
+    // headless agent with its failure and leaves the live agent out.
+    for scope in [
+        Scope::Sessions(Sessions::All),
+        Scope::Sessions(Sessions::Project(project)),
+    ] {
+        let found = stopped_in(&host, scope);
+        assert_eq!(found.in_app_only, 0, "{found:?}");
+        assert_eq!(
+            found.sessions.iter().map(|s| s.id).collect::<Vec<_>>(),
+            [crashed_session],
+            "{found:?}"
+        );
+        assert_eq!(found.sessions[0].agent, Some(crashed.agent.id));
+        assert!(
+            found.sessions[0]
+                .title
+                .as_deref()
+                .is_some_and(|title| title.contains("crashed")),
+            "{:?}",
+            found.sessions[0]
+        );
+        assert!(
+            found.sessions[0]
+                .failure
+                .as_deref()
+                .is_some_and(|failure| failure.contains("code 3")),
+            "{:?}",
+            found.sessions[0]
+        );
+    }
+
+    // Resuming the crashed agent succeeds, clears it from `resume --list`,
+    // and keeps the live agent running and unlisted.
+    let resumed = resume(&host, crashed_session.to_string()).unwrap();
+    assert_eq!(resumed.stopped, crashed_session);
+    assert_eq!(resumed.session, crashed_session);
+    assert!(!resumed.already_running, "{resumed:?}");
+    assert!(resumed.note.is_none(), "{resumed:?}");
+    assert_eq!(resumed.agent, Some(crashed.agent.id));
+    assert!(
+        host.lock().unwrap().chats[&crashed_session].provider_running(),
+        "the resumed provider must be running"
+    );
+    assert!(
+        host.lock().unwrap().chats[&live_session].provider_running(),
+        "the untouched live provider must still be running"
+    );
+    assert!(
+        stopped_in(&host, Scope::Sessions(Sessions::All))
+            .sessions
+            .is_empty()
+    );
+
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}

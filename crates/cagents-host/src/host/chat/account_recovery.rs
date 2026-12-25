@@ -794,6 +794,7 @@ pub(in crate::host) fn resume_direct(
         None,
         None,
         Some((&ended, &resume, retry_origin)),
+        None,
     )?
     .into_response(host)?;
     drop(published);

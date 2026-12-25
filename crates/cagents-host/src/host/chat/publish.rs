@@ -35,6 +35,7 @@ pub(super) fn start_with_execution(
         pane,
         None,
         None,
+        None,
     )?;
     // Keep the startup reservation while clearing its receipt. A provider can
     // exit immediately after attachment, and the pane may then be replaced.
@@ -84,6 +85,7 @@ pub(super) fn start_publishing(
     pane: Option<crate::terminal_ipc::PaneChatStart>,
     reconnect: Option<&codex_reconnect::Reconnect>,
     direct_resume: Option<(&CloseTarget, &DirectResume, Option<&Origin>)>,
+    replacing_completed: Option<&CloseTarget>,
 ) -> Result<StartPublication, ProtocolError> {
     // Only a window from before this marker sends such a draft: it shows the
     // placeholder folder as if it were the chat's project.
@@ -95,8 +97,9 @@ pub(super) fn start_publishing(
     let parked_resume =
         direct_resume.is_some_and(|(_, resume, _)| resume.parked_settings.is_some());
     let parked_codex_direct = parked_resume && session.launch.provider == Provider::Codex;
-    let replacing_login =
-        direct_resume.and_then(|(owner, resume, _)| resume.login_refusal.then_some(owner));
+    let replacing_completed = direct_resume
+        .and_then(|(owner, resume, _)| resume.login_refusal.then_some(owner))
+        .or(replacing_completed);
     if let Some((original, _, _)) = direct_resume {
         original.require_current(host)?;
         direct_resume_account(&original.handle)?;
@@ -192,7 +195,7 @@ pub(super) fn start_publishing(
         &session,
         source.as_ref(),
         retrying,
-        replacing_login,
+        replacing_completed,
         reconnect.is_some(),
     )?;
     if let Some(pane) = reconnect.and_then(|reconnect| reconnect.pane.as_ref()) {
@@ -878,7 +881,7 @@ pub(super) fn start_publishing(
                 ));
             }
             if record.handle().owns_work()
-                && !replacing_login.is_some_and(|owner| owner.replaces_completed(record))
+                && !replacing_completed.is_some_and(|owner| owner.replaces_completed(record))
             {
                 if record.session().launch.provider != session.launch.provider
                     || record.session().launch.recipe != session.launch.recipe
@@ -928,7 +931,7 @@ pub(super) fn start_publishing(
             launch.session_id = record.handle().session_id();
             if same_conversation(&launch, &session.launch)
                 && record.handle().owns_work()
-                && !replacing_login.is_some_and(|owner| owner.replaces_completed(record))
+                && !replacing_completed.is_some_and(|owner| owner.replaces_completed(record))
             {
                 return Err(retryable_unavailable(
                     "This exact conversation already has a daemon writer or unconfirmed backend work; attach to its existing chat",
@@ -1646,7 +1649,7 @@ pub(super) fn start_publishing(
             &proof,
             reservation_id,
             &reservation,
-            replacing_login,
+            replacing_completed,
         ) {
             let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
             drop(state);
