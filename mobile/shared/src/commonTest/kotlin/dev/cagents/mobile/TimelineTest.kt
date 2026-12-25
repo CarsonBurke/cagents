@@ -11,6 +11,8 @@ import dev.cagents.mobile.client.stepLine
 import dev.cagents.mobile.client.timeline
 import dev.cagents.mobile.protocol.ChangeKind
 import dev.cagents.mobile.protocol.CommandAction
+import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.DeliveryKind
 import dev.cagents.mobile.protocol.FileChange
@@ -154,6 +156,18 @@ class TimelineTest {
         assertTrue(spinning.none { it is TimelineRow.Working })
         val plan = ConversationState(busy = true, plan = listOf(PlanStep("x", PlanStatus.Active)))
         assertEquals(listOf("Prompt", "Working"), conversationTimeline(rows(user("Go"), tool("TodoWrite")), plan).map { it::class.simpleName })
+    }
+
+    @Test
+    fun aTurnThatStopsOrWaitsForTheBackgroundSaysThat() {
+        val said = rows(user("Go"), said("So far"))
+        val stopping = ConversationState(activity = Activity.Working, busy = true, standing = AgentStanding.Stopping)
+        assertEquals(TimelineRow.Working("Stopping"), conversationTimeline(said, stopping).last())
+        val waits = ConversationState(activity = Activity.Working, busy = true, standing = AgentStanding.Background, background = "Running cargo test")
+        assertEquals(TimelineRow.Working("Running cargo test"), conversationTimeline(said, waits).last())
+        // Nothing of its turn goes on.
+        val left = waits.copy(activity = Activity.Idle, busy = false, standing = AgentStanding.LeftRunning)
+        assertTrue(conversationTimeline(said, left).none { it is TimelineRow.Working })
     }
 
     @Test

@@ -4931,6 +4931,22 @@ fn prelaunch_failure_and_unavailable_project_queue_only_actual_no_run_pause_rece
                 why_paused(&registry, created.id).as_deref(),
                 LifecycleCause::StartPaused.why_paused(None)
             );
+            // Unless it was over its folder, which its diagnostic still says.
+            registry
+                .db
+                .execute(
+                    "UPDATE automation_firings SET record=json_set(record,'$.diagnostic',?2)
+                     WHERE id=?1",
+                    [
+                        firing.id.to_string(),
+                        "Automation target was replaced; review and save its target again before running".into(),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(
+                why_paused(&registry, created.id).as_deref(),
+                Some(StartProblem::FolderUnconfirmed.why_paused())
+            );
             // What it runs now isn't what couldn't start.
             let current = registry.automation(created.id).unwrap();
             let mut changed = current.definition.clone();

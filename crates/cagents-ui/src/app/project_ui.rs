@@ -1392,7 +1392,7 @@ impl Cagents {
                     },
                     |worktree| worktree.path.clone(),
                 );
-                self.select_worktree(path, false)
+                self.unasked(|app| app.select_worktree(path, false))
             } else {
                 Arc::make_mut(&mut self.durable).active_channel = None;
                 self.active_workspace = None;
@@ -2327,7 +2327,9 @@ impl Cagents {
                         // window into the project.
                         let select =
                             match (self.durable.active_channel, self.active_workspace.clone()) {
-                                (Some(channel), _) => self.select_channel(channel),
+                                (Some(channel), _) => {
+                                    self.unasked(|app| app.select_channel(channel))
+                                }
                                 (None, None) => Task::none(),
                                 (None, Some(active)) => {
                                     let scope = if active.starts_with(&target.path) {
@@ -2335,7 +2337,7 @@ impl Cagents {
                                     } else {
                                         active
                                     };
-                                    self.select_worktree(scope, false)
+                                    self.unasked(|app| app.select_worktree(scope, false))
                                 }
                             };
                         self.persist();

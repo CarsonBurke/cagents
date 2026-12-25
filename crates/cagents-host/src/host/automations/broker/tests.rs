@@ -400,7 +400,9 @@ fn a_schedule_that_no_longer_resolves_pauses_only_its_own_automation() {
 /// approved one still waits for the person's review.
 #[test]
 fn a_replaced_directory_pauses_an_automation_whose_channel_is_gone() {
-    use crate::{model::ChannelId, model::ProjectKind, workspace_model::ModelEdit};
+    use crate::{
+        automations::StartProblem, model::ChannelId, model::ProjectKind, workspace_model::ModelEdit,
+    };
 
     let (directory, host, handle, automation) = manual_precheck_fixture();
     let target = directory.path().canonicalize().unwrap().join("target");
@@ -478,8 +480,9 @@ fn a_replaced_directory_pauses_an_automation_whose_channel_is_gone() {
     assert_eq!(firing.state, FiringState::Failed);
     assert_eq!(
         firing.diagnostic.as_deref(),
-        Some("Automation target was replaced; review and save its target again before running")
+        Some(StartProblem::FolderDifferent.why_paused())
     );
+    assert_eq!(firing.stopped_by, Some(StartProblem::FolderDifferent));
     assert_eq!(
         registry.agent_run(run).unwrap().state,
         crate::agent_execution::State::Failed

@@ -1011,7 +1011,20 @@ impl Application for Editor {
                         return self.stage(id, stage);
                     }
                     if let RepositoryAction::StageHunk { hunk, stage, .. } = &action {
-                        return self.stage_hunk(id, hunk, *stage);
+                        let staging = self
+                            .tab(id)
+                            .and_then(|tab| tab.runtime.hunk_staging(hunk, *stage));
+                        return self.stage_part(id, staging, *stage);
+                    }
+                    if let RepositoryAction::StageLines { lines, stage, .. } = &action {
+                        let staging = self
+                            .tab(id)
+                            .and_then(|tab| tab.runtime.line_staging(lines, *stage));
+                        return self.stage_part(id, staging, *stage);
+                    }
+                    if let RepositoryAction::LinesRefused { reason, .. } = action {
+                        self.notice = Some(format!("{reason}."));
+                        return Task::none();
                     }
                     if let RepositoryAction::RefreshFiles { .. } = action {
                         return self.refresh(id);

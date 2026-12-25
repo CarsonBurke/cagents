@@ -104,3 +104,9 @@ closed at such a height. It now stops at the first line without a layout, which
 nothing draws, and forgets the cached caret afterwards, since its last layout
 may scroll. Covered by `every_pane_height_draws_at_a_fractional_line_height`
 in cagents-ui-kit.
+
+# A lost graphics device
+
+`SurfaceError::DeviceLost` tells the shell that the compositor, and every
+surface and renderer it created, must be replaced. See
+"A lost graphics device closes no window" in `vendor/iced-winit/README.cagents.md`.
