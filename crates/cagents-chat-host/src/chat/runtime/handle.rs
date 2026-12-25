@@ -550,6 +550,11 @@ impl Handle {
             Owner::Remote(remote) => remote.already_taken(names),
         }
     }
+    /// Whether a retained helper tracks message names and answers
+    /// [`Self::already_taken`].
+    pub fn takes_once(&self) -> bool {
+        matches!(&self.0, Owner::Remote(remote) if remote.state().takes_once)
+    }
     pub fn accepts_mailbox_evidence(&self) -> bool {
         match &self.0 {
             Owner::Local(_) => true,
