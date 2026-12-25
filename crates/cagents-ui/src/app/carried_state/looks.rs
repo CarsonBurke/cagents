@@ -2,12 +2,14 @@
 //! and dialogs, and the window itself.
 
 use super::*;
-use chat_ui::carried_look::Owed;
+use chat_ui::carried_look::{Owed, Told};
 
 /// A chat's `Places`, handed over as its transcript is drawn.
 pub(super) const PLACES: &str = "chat.places";
 /// A chat's `Look`.
 pub(super) const LOOK: &str = "chat.look";
+/// The messages a chat's reader has before them: its `Rows`.
+pub(super) const ROWS: &str = "chat.rows";
 
 #[derive(Default)]
 pub(super) struct Looks {
@@ -15,6 +17,7 @@ pub(super) struct Looks {
     owed: HashMap<CardId, Owed>,
     /// The stamp each chat's look was last handed over at.
     chats: HashMap<CardId, u64>,
+    rows: HashMap<CardId, Told>,
     /// How many panes there were when `chats` was last gone through.
     cards: usize,
 }
@@ -33,11 +36,15 @@ impl Cagents {
             if !runtime.has_a_look() || looks.owed.contains_key(&card) {
                 continue;
             }
+            let key = CarriedKey::Card(card);
+            runtime.tell_rows(looks.rows.entry(card).or_default(), |rows| match rows {
+                Some(rows) => store.keep(key, ROWS, rows),
+                None => store.forget(key, ROWS),
+            });
             let stamp = runtime.look_stamp();
             if looks.chats.insert(card, stamp) == Some(stamp) {
                 continue;
             }
-            let key = CarriedKey::Card(card);
             match runtime.look() {
                 Some(look) => store.keep(key, LOOK, &look),
                 None => store.forget(key, LOOK),
@@ -70,6 +77,7 @@ impl Cagents {
             .collect();
         for card in closed {
             self.carried.looks.chats.remove(&card);
+            self.carried.looks.rows.remove(&card);
             self.carried.looks.owed.remove(&card);
             self.carried.forget_look(card);
         }
@@ -78,7 +86,7 @@ impl Cagents {
     /// Takes over how the chats looked as the process before this one ended.
     pub(in crate::app) fn restore_looks(&mut self) {
         let found = &self.carried.found;
-        let chats: HashSet<_> = [PLACES, LOOK]
+        let chats: HashSet<_> = [PLACES, LOOK, ROWS]
             .into_iter()
             .flat_map(|facet| found.cards(facet))
             .collect();
@@ -88,9 +96,11 @@ impl Cagents {
             // reader left it.
             let places = self.carried.found.take(key, PLACES);
             let look = self.carried.found.take(key, LOOK);
+            let rows = self.carried.found.take(key, ROWS);
             let owed = Owed::new(
                 places.and_then(|(places, missed)| (!missed).then_some(places)),
                 look.and_then(|(look, missed)| (!missed).then_some(look)),
+                rows.and_then(|(rows, missed)| (!missed).then_some(rows)),
             );
             match owed.filter(|_| self.card_state(card).is_some()) {
                 Some(owed) => {
@@ -128,7 +138,7 @@ impl Cagents {
 
 impl State {
     fn forget_look(&self, card: CardId) {
-        for facet in [PLACES, LOOK] {
+        for facet in [PLACES, LOOK, ROWS] {
             self.set::<()>(CarriedKey::Card(card), facet, None);
         }
     }

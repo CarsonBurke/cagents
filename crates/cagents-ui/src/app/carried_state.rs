@@ -25,6 +25,7 @@ const FACETS: &[&str] = &[
     typed::UNSENT_ASIDE,
     looks::PLACES,
     looks::LOOK,
+    looks::ROWS,
 ];
 
 /// Those of them that hold what a person typed and hasn't sent.

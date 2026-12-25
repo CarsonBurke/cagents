@@ -9,11 +9,16 @@
 //! Rows are known by their items' IDs. Those stay with a Codex or a Claude
 //! conversation; for any other agent they hold only as long as the background
 //! service does, as another one counts them anew.
+
+mod rows;
+
 use super::*;
 use crate::model::TerminalId;
 use find_navigation::canonical;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+pub(in crate::app) use rows::{Rows, Told};
 
 /// Which conversation a look belongs to.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -127,6 +132,9 @@ pub(in crate::app) struct Look {
 pub(in crate::app) struct Owed {
     places: Places,
     look: Look,
+    rows: Option<Rows>,
+    /// What `rows` had, and whether they went on to the conversation's end.
+    page: Option<(Arc<Snapshot>, bool)>,
     /// How often the reader had moved when the conversation was last given
     /// some of it.
     begun: Option<u64>,
@@ -134,10 +142,16 @@ pub(in crate::app) struct Owed {
 
 impl Owed {
     /// `None` where nothing was carried.
-    pub(in crate::app) fn new(places: Option<Places>, look: Option<Look>) -> Option<Self> {
+    pub(in crate::app) fn new(
+        places: Option<Places>,
+        look: Option<Look>,
+        rows: Option<Rows>,
+    ) -> Option<Self> {
         (places.is_some() || look.is_some()).then(|| Self {
             places: places.unwrap_or_default(),
             look: look.unwrap_or_default(),
+            rows,
+            page: None,
             begun: None,
         })
     }
@@ -173,6 +187,16 @@ fn add(ids: &mut Revised<HashSet<String>>, more: Vec<String>) {
     }
 }
 
+/// What became of the reader's place in the conversation's own transcript.
+enum OwnPlace {
+    /// They are there, or won't be.
+    Settled,
+    /// It may still load.
+    Comes,
+    /// They see it as it was carried, while it is looked for.
+    Sought,
+}
+
 impl Runtime {
     pub(in crate::app) fn conversation(&self) -> Conversation {
         Conversation {
@@ -194,8 +218,8 @@ impl Runtime {
         self.is_visible() && !self.presentation_evicted && !self.snapshot.items.is_empty()
     }
 
-    /// Changes whenever [`Self::look`] may have, or whose it is.
-    pub(in crate::app) fn look_stamp(&self) -> u64 {
+    /// Changes whenever [`Self::conversation`] does.
+    fn conversation_stamp(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut stamp = crate::fingerprint::hasher();
         self.target.generation.hash(&mut stamp);
@@ -204,6 +228,14 @@ impl Runtime {
         if let Some(proof) = &self.session.proof {
             proof.host_incarnation.as_str().hash(&mut stamp);
         }
+        stamp.finish()
+    }
+
+    /// Changes whenever [`Self::look`] may have, or whose it is.
+    pub(in crate::app) fn look_stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut stamp = crate::fingerprint::hasher();
+        self.conversation_stamp().hash(&mut stamp);
         self.selected_subagent.hash(&mut stamp);
         self.find.hash(&mut stamp);
         self.find_navigation.lists_matches().hash(&mut stamp);
@@ -392,40 +424,75 @@ impl Runtime {
         self.prepare_again();
     }
 
+    /// The loaded item that `spot` is at. One that the agent named anew may
+    /// say something else than the same one of `carried`.
+    fn item_at(&self, spot: &scroll::Spot, carried: Option<&Snapshot>) -> Option<usize> {
+        spot.rows().find_map(|row| {
+            let row = canonical(row);
+            let is_row = |item: &&Arc<chat::Item>| canonical(&item.id) == row;
+            let index = (self.snapshot.items.iter()).position(|item| is_row(&item))?;
+            carried
+                .and_then(|carried| carried.items.iter().find(is_row))
+                .is_none_or(|old| self.is_still(old, &self.snapshot.items[index]))
+                .then_some(index)
+        })
+    }
+
     /// Brings the reader back to their place in the conversation's own
-    /// transcript, once that is loaded. Says whether it may still come.
-    fn take_up_own_place(&mut self, owed: &mut Owed) -> bool {
+    /// transcript.
+    fn take_up_own_place(&mut self, owed: &mut Owed) -> OwnPlace {
         let spots = &mut owed.places.spots;
         let Some(own) = spots.iter().position(|spot| spot.agent().is_none()) else {
-            return false;
+            return OwnPlace::Settled;
         };
-        let items = &self.snapshot.items;
-        let Some(index) = spots[own].rows().find_map(|row| {
-            let row = canonical(row);
-            items.iter().position(|item| canonical(&item.id) == row)
-        }) else {
-            let comes = self.snapshot.history_loading || !self.connected();
-            if !comes {
-                spots.swap_remove(own);
+        let behind = (owed.look.agent.as_deref()).is_some_and(|agent| self.lists_agent(agent));
+        let carried = owed.page.as_ref().map(|(page, _)| page.as_ref());
+        let Some(index) = self.item_at(&spots[own], carried) else {
+            let has_it = carried.is_some_and(|page| {
+                let mut rows = spots[own].rows().map(canonical);
+                rows.any(|row| page.items.iter().any(|item| canonical(&item.id) == row))
+            });
+            if has_it
+                && !spots[own].at_end()
+                && let Some((page, reached_end)) = owed.page.take()
+            {
+                let spot = spots.swap_remove(own);
+                self.scroll_memory.take_up(spot.clone(), !behind);
+                self.keep_carried_place(page, reached_end);
+                self.show_row_of(&spot);
+                return match self.kept_place {
+                    Some(_) => OwnPlace::Sought,
+                    None => OwnPlace::Settled,
+                };
             }
-            return comes;
+            if self.snapshot.history_loading || !self.connected() {
+                return OwnPlace::Comes;
+            }
+            spots.swap_remove(own);
+            return OwnPlace::Settled;
         };
         let spot = spots.swap_remove(own);
         // At the end they had read all there was, but what was said since
         // opens as it always does.
         if spot.at_end() && self.says_more_after(index) {
-            return false;
+            return OwnPlace::Settled;
         }
-        let behind = (owed.look.agent.as_deref()).is_some_and(|agent| self.lists_agent(agent));
         if !spot.at_end() {
-            let row = items[index].id.clone();
-            self.open_fold_holding(&row);
+            self.show_row_of(&spot);
             if !self.window_held {
                 self.defer_history_hold();
             }
         }
         self.scroll_memory.take_up(spot, !behind);
-        false
+        OwnPlace::Settled
+    }
+
+    /// Unfolds what holds the first row of `spot`, which was in view.
+    fn show_row_of(&mut self, spot: &scroll::Spot) {
+        if let Some(index) = self.item_at(spot, None) {
+            let row = self.snapshot.items[index].id.clone();
+            self.open_fold_holding(&row);
+        }
     }
 
     /// The same for the subagents. Says whether some may still be listed.
@@ -520,6 +587,9 @@ impl Cagents {
                 if !owed.look.conversation.continues_as(&now, provider) {
                     owed.look = Look::default();
                 }
+                owed.page = (owed.rows.take())
+                    .filter(|rows| rows.conversation.continues_as(&now, provider))
+                    .map(|rows| (Arc::new(rows.page(&runtime.snapshot)), rows.reached_end()));
                 if runtime.goes_somewhere() {
                     owed.let_them_stay();
                 }
@@ -528,12 +598,15 @@ impl Cagents {
             Some(before) if before != moves => owed.let_them_stay(),
             Some(_) => {}
         }
-        let place_comes = runtime.take_up_own_place(owed);
+        let mut tasks = Vec::new();
+        let place = runtime.take_up_own_place(owed);
+        if matches!(place, OwnPlace::Sought) {
+            tasks.push(Self::await_kept_place(target));
+        }
         if runtime.take_up_agents(owed) {
-            return (false, Task::none());
+            return (false, Task::batch(tasks));
         }
         let look = std::mem::take(&mut owed.look);
-        let mut tasks = Vec::new();
         if let Some(agent) = look.agent.filter(|agent| runtime.lists_agent(agent)) {
             let spot =
                 (owed.places.spots.iter()).position(|spot| spot.agent() == Some(agent.as_str()));
@@ -561,7 +634,8 @@ impl Cagents {
         }
         // What was just shown is no move of theirs.
         owed.begun = (self.chat_runtime(target)).map(|runtime| runtime.find_navigation.moves());
-        (!place_comes, Task::batch(tasks))
+        let settled = !matches!(place, OwnPlace::Comes);
+        (settled, Task::batch(tasks))
     }
 }
 

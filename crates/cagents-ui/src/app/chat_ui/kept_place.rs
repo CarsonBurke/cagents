@@ -1,5 +1,7 @@
 //! A reader far back in a conversation stays there while its background
 //! service is replaced, or while a chat they read from its saved page connects.
+//! So does one whose window was replaced as well, at the rows that it
+//! [carried](super::carried_look).
 //!
 //! A new connection begins at the conversation's newest page, and Codex and
 //! Claude hand older ones over a few at a time, so what the reader had on
@@ -71,6 +73,22 @@ pub(super) struct KeptPlace {
 }
 
 impl KeptPlace {
+    fn new(page: Arc<Snapshot>, reached_end: bool) -> Self {
+        let opens = Instant::now() + OPENING;
+        Self {
+            page,
+            reached_end,
+            shown: None,
+            asked: None,
+            from: Start::Newest,
+            told: None,
+            gone: HashSet::new(),
+            held: false,
+            until: opens,
+            limit: opens + LIMIT,
+        }
+    }
+
     /// The search has come further, and may go on for as long again.
     fn has_come_further(&mut self, now: Instant) {
         self.until = (now + PATIENCE).min(self.limit);
@@ -209,41 +227,43 @@ impl Runtime {
     }
 
     /// Whether `new`, under the ID of `old`, is what that was.
-    fn is_still(&self, old: &chat::Item, new: &chat::Item) -> bool {
+    pub(super) fn is_still(&self, old: &chat::Item, new: &chat::Item) -> bool {
         !self.numbers_items_by_turn() || same_item(old, new)
+    }
+
+    /// What is shown as the daemon sent it, before a long message's parts are
+    /// joined.
+    pub(super) fn page_as_sent(&self) -> Arc<Snapshot> {
+        (self.logical_prose.raw()).unwrap_or_else(|| self.snapshot.clone())
+    }
+
+    /// Whether the reader is away from the end, at rows that can be found
+    /// again in a conversation that no longer has them loaded.
+    pub(super) fn may_keep_rows(&self) -> bool {
+        let provider = self.session.launch.provider;
+        matches!(provider, Provider::Codex | Provider::Claude)
+            && self.is_visible()
+            && !self.presentation_evicted
+            && !self.retains_source_body()
+            && !self.scroll_memory.follows_end()
     }
 
     /// The rows to keep while the chat shown as `session` goes over to a new
     /// connection: those of a reader who is away from the end.
     pub(super) fn place_to_keep(&self, session: TerminalId) -> Option<KeptPlace> {
-        let page = self
-            .logical_prose
-            .raw()
-            .unwrap_or_else(|| self.snapshot.clone());
-        let provider = self.session.launch.provider;
-        let reads = matches!(provider, Provider::Codex | Provider::Claude)
-            && self.session.id == session
-            && self.is_visible()
-            && !self.presentation_evicted
-            && !self.retains_source_body()
-            && !page.items.is_empty()
-            && !self.scroll_memory.follows_end();
+        let page = self.page_as_sent();
+        let reads = self.may_keep_rows() && self.session.id == session && !page.items.is_empty();
         // Rows kept once already are shown as if more came after them.
         let reached_end =
             (self.kept_place.as_ref()).map_or(!page.has_later, |kept| kept.reached_end);
-        let opens = Instant::now() + OPENING;
-        reads.then(|| KeptPlace {
-            page,
-            reached_end,
-            shown: None,
-            asked: None,
-            from: Start::Newest,
-            told: None,
-            gone: HashSet::new(),
-            held: false,
-            until: opens,
-            limit: opens + LIMIT,
-        })
+        reads.then(|| KeptPlace::new(page, reached_end))
+    }
+
+    /// Shows `page`, which the window's last process had, until the reader's
+    /// place in it is loaded here. They are on the way to that place already.
+    pub(super) fn keep_carried_place(&mut self, page: Arc<Snapshot>, reached_end: bool) {
+        self.kept_place = Some(KeptPlace::new(page, reached_end));
+        self.refresh();
     }
 
     /// `read` as this shows it: with the kept rows, if it does.
@@ -562,11 +582,12 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        let reaches = runtime.reaches_history();
         let Some(kept) = &mut runtime.kept_place else {
             return self.resume_history_navigation(target);
         };
         // The next connection takes the place over.
-        if runtime.disconnected {
+        if !reaches {
             return Task::none();
         }
         let now = Instant::now();
@@ -674,7 +695,7 @@ impl Cagents {
         let Some(sought) = runtime.sought_place() else {
             return self.kept_place_is_gone(target);
         };
-        let Some(handle) = runtime.handle().cloned() else {
+        let Some(handle) = runtime.reader().cloned() else {
             return Task::none();
         };
         let Some(kept) = &mut runtime.kept_place else {
