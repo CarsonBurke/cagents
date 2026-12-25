@@ -1611,9 +1611,12 @@ class InstalledProof(Proof):
         if self.has_desktop:
             self.picture(f"before-{leg['leg']}", leg["leg"])
             self.windows = Windows(self.root)
-            if titles := self.windows.now():  # else the switch before this one lost it, and said so
+            if titles := self.windows.now():
                 self.shown = titles[0]
                 self.windows.start()
+            else:
+                self.record_failure("window_missing", "windows", "none is left before this switch",
+                                    kill_index=leg["leg"])
 
     def picture(self, name, kill_index):
         try:

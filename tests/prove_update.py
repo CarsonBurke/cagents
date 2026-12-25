@@ -245,8 +245,9 @@ class Ending(unittest.TestCase):
         self.assertEqual(self.after_a_switch(says=unread), [("window_unread", 1), ("window_unread", None)])
         self.assertEqual(self.after_a_switch(no_picture=True), [("window_unread", 1)])
 
-    def test_a_switch_that_begins_without_a_window_is_not_watched(self):
-        run = object.__new__(proof.InstalledProof)
+    def test_a_switch_that_begins_without_a_window_is_a_failure_and_not_watched(self):
+        run, failures = object.__new__(proof.InstalledProof), []
+        run.record_failure = lambda kind, area, detail, kill_index=None: failures.append((kind, kill_index))
         run.has_desktop, run.root, run.shown, run.rehearse = True, Path("/"), None, lambda *_: ""
         for titles, watched in (([], False), (["a chat"], True)):
             started = []
@@ -254,6 +255,7 @@ class Ending(unittest.TestCase):
             with patch.object(proof, "Windows", return_value=window):
                 run.watch_windows({"leg": 2})
             self.assertEqual((run.shown, bool(started)), ("a chat" if watched else None, watched))
+        self.assertEqual(failures, [("window_missing", 2)])
 
     def test_a_chat_is_opened_although_the_list_changes_before_the_click(self):
         def opened(*chats):
