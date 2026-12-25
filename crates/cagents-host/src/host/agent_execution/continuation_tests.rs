@@ -2289,6 +2289,94 @@ fn start_goes_ahead_of_what_the_person_wrote_since_the_limit() {
     chat.assert_goes_on_where_it_is();
 }
 
+/// The person can press Start again just as a wait ends. What is known of the
+/// old one is forgotten before that can save another, so it isn't lost.
+#[test]
+fn no_start_is_saved_until_the_wait_before_it_is_forgotten() {
+    if isolated("host::agent_execution::continuation::tests::no_start_is_saved_until_the_wait_before_it_is_forgotten").is_some() {
+        return;
+    }
+    let mut chat = Limited::waiting();
+    let (host, id) = (Arc::clone(&chat.host), chat.chat.id);
+    let courier = chat.continuations();
+    chat.courier = None;
+    let continuations = courier.continuations();
+    let registry = registry(&host).unwrap();
+    // Whether `act` keeps the registry while it can't get at what is known.
+    let keeps_the_registry = |act: &(dyn Fn() + Sync)| {
+        std::thread::scope(|scope| {
+            let state = continuations.state();
+            let acting = scope.spawn(act);
+            let mut kept: Option<Instant> = None;
+            eventually("the registry being kept", || {
+                if registry.try_lock().is_ok() {
+                    kept = None;
+                    return false;
+                }
+                kept.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(200)
+            });
+            drop(state);
+            acting.join().unwrap();
+        });
+    };
+    let lineage = lineage_of(&host, id).unwrap();
+    let turn = Turn::of(&host, id).unwrap();
+    keeps_the_registry(&|| {
+        continuations
+            .over(&courier, &host, lineage, Some((id, turn)))
+            .unwrap();
+    });
+    assert!(chat.wait().is_none());
+    assert!(continuations.has_ended(id, &turn));
+    keeps_the_registry(&|| {
+        continuations.step_waits(&courier, &host, &BTreeMap::new(), &BTreeMap::new(), now());
+    });
+}
+
+/// A look that found that the person wrote can end the wait only as it read
+/// it. They pressed Start before it did, so that stands.
+#[test]
+fn a_look_from_before_start_does_not_end_the_wait() {
+    if isolated("host::agent_execution::continuation::tests::a_look_from_before_start_does_not_end_the_wait").is_some() {
+        return;
+    }
+    let chat = Limited::waiting();
+    chat.keep_here(true);
+    let (id, courier) = (chat.chat.id, chat.continuations());
+    let turn = Turn::of(&chat.host, id).unwrap();
+    let judged = chat.wait().unwrap();
+    chat.plan(Some(LimitWaitChange::Start));
+    let continuations = courier.continuations();
+    let over = continuations.over_as_judged(&courier, &chat.host, &judged, Some((id, turn)));
+    assert_eq!(over, Ok(false));
+    assert!(chat.wait().is_some());
+    assert!(continuations.pressed(judged.lineage));
+    assert!(!continuations.has_ended(id, &turn));
+    chat.keep_here(false);
+    chat.assert_goes_on_where_it_is();
+}
+
+/// The wait ends for what the person wrote just after their Start read it.
+#[test]
+fn start_goes_ahead_where_the_wait_it_read_has_ended() {
+    if isolated("host::agent_execution::continuation::tests::start_goes_ahead_where_the_wait_it_read_has_ended").is_some() {
+        return;
+    }
+    let chat = Limited::waiting();
+    let (id, courier) = (chat.chat.id, chat.continuations());
+    let turn = Turn::of(&chat.host, id).unwrap();
+    let read = chat.wait().unwrap();
+    let lineage = read.lineage;
+    courier
+        .continuations()
+        .over(&courier, &chat.host, lineage, Some((id, turn)))
+        .unwrap();
+    assert!(chat.wait().is_none());
+    let start = LimitWaitChange::Start;
+    waits::wait_again(&courier, &chat.host, id, lineage, start, Some(read)).unwrap();
+    chat.assert_goes_on_where_it_is();
+}
+
 /// A message that is sent, rather than held, takes a Start back.
 #[test]
 fn a_message_sent_after_start_comes_instead_of_the_old_task() {
