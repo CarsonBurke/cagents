@@ -583,7 +583,12 @@ not the whole file. The request and reply shapes do not change.
 ## Retiring closed device windows
 
 A fresh device window has its own saved layout on the computer showing the
-window. Retire a slot only after you have closed it and no longer need its
+window. Opening a window removes the layout of one closed over an hour ago. It
+keeps those of windows that wait to reconnect, that a failed update can still
+open again or that hold text typed outside chats and not sent, and for 30 days
+those that hold unsent chat text.
+
+Retire a slot only after you have closed it and no longer need its
 layout, drafts, or saved pane references. This operation archives the entire
 layout beside the data, outside the saved-window inventory.
 

@@ -6,14 +6,8 @@ fn slot_wait_hold(
     registry: &mut Registry,
     definition: &Definition,
 ) -> crate::agent_execution::Accepted {
-    use crate::agent_execution::{
-        Destination, Origin, Submit,
-        concurrency::{Limits, Setting},
-    };
-    registry.use_concurrency(Setting::fixed(Limits {
-        per_caller: 1,
-        total: 1,
-    }));
+    use crate::agent_execution::{Destination, Origin, Submit, concurrency::Setting};
+    registry.use_concurrency(Setting::fixed(1));
     registry
         .submit_agent(
             &Origin::User,
@@ -599,25 +593,16 @@ fn a_run_answering_prompts_does_not_wait_for_an_account() {
 }
 
 #[test]
-fn a_waiting_firing_says_which_limit_it_waits_on() {
-    use crate::agent_execution::concurrency::{LimitReached, Scope};
-    let refusal = |scope| LimitReached {
-        scope,
+fn a_waiting_firing_says_how_many_runs_hold_the_slots() {
+    let refusal = crate::agent_execution::concurrency::LimitReached {
         running: 2,
         limit: 2,
         yours: 2,
         holders: Vec::new(),
     };
-    assert!(
-        slot_wait_diagnostic(&refusal(Scope::Caller)).starts_with(
-            "Waiting for an agent slot: 2 of the 2 agent runs this automation may have at once are active or unconfirmed."
-        )
-    );
-    assert!(
-        slot_wait_diagnostic(&refusal(Scope::Global)).starts_with(
-            "Waiting for an agent slot: 2 of the 2 agent runs allowed at once are active or unconfirmed."
-        )
-    );
+    assert!(slot_wait_diagnostic(&refusal).starts_with(
+        "Waiting for an agent slot: 2 of the 2 agent runs allowed at once are active or unconfirmed."
+    ));
 }
 
 /// A trigger that refuses each new run with `why`.

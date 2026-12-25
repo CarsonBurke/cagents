@@ -365,8 +365,7 @@ impl RepositoryRuntime {
             }
             _ => return Task::none(),
         };
-        // A change being written by another pane is waited out by the worker.
-        let operation = match crate::operation_recovery::queue_operation(
+        let operation = match crate::operation_recovery::begin_operation(
             &window,
             self.descriptor.worktree.clone(),
             root.clone(),
@@ -407,114 +406,110 @@ impl RepositoryRuntime {
         }
         let saved_text = text.clone();
         cosmic::task::future(async move {
-            let save = async move {
-                let operation = operation
-                    .turn()
-                    .await
-                    .map_err(crate::editor::retained_save::RetainedSaveError::Io)?;
-                tokio::task::spawn_blocking(move || {
-                    operation.start();
-                    // The file may be there after all: come back, or never gone,
-                    // where only a link to it broke. An ordinary save takes it,
-                    // held to the text last read, and creating it anew refuses
-                    // to replace one nobody has been shown.
-                    if recreate
-                        && (!attested
-                            || (overwrite && !linked)
-                            || crate::editor::retained_save::target_is_missing(&root, &destination))
-                    {
-                        let result = crate::editor::retained_save::recreate_file_at(
+            // Another file of this worktree may still be being written.
+            let turn = operation.turn().await;
+            let result = tokio::task::spawn_blocking(move || {
+                turn.map_err(crate::editor::retained_save::RetainedSaveError::Io)?;
+                operation.start();
+                // The file may be there after all: come back, or never gone,
+                // where only a link to it broke. An ordinary save takes it,
+                // held to the text last read, and creating it anew refuses
+                // to replace one nobody has been shown.
+                if recreate
+                    && (!attested
+                        || (overwrite && !linked)
+                        || crate::editor::retained_save::target_is_missing(&root, &destination))
+                {
+                    let result = crate::editor::retained_save::recreate_file_at(
+                        &root,
+                        &destination,
+                        &text,
+                        executable,
+                    );
+                    operation.finish(None);
+                    return result;
+                }
+                if ask_first
+                    && crate::editor::retained_save::write_protected(&root, &destination)
+                {
+                    operation.finish(None);
+                    return Err(crate::editor::retained_save::RetainedSaveError::WriteProtected);
+                }
+                let result =
+                    crate::filesystem_recovery_context::FilesystemRecoveryContext::acquire_for_save(
+                        &root, &destination, &known,
+                    )
+                    .map_err(|error| {
+                        #[cfg(any(test, feature = "test-support"))]
+                        {
+                            use std::io::Write as _;
+                            let _ = writeln!(
+                                std::io::stderr().lock(),
+                                "[save-worker-diagnostic] stage=acquire_for_save boundary=Err fd_role=original_source source={:?} destination={:?} raw_errno=not_retained error={}",
+                                root.path(),
+                                destination,
+                                error,
+                            );
+                        }
+                        match error.authority {
+                            Some(authority) => {
+                                crate::editor::retained_save::RetainedSaveError::Recovery {
+                                    message: error.message,
+                                    authority,
+                                }
+                            }
+                            None => crate::editor::retained_save::RetainedSaveError::Io(error.message),
+                        }
+                    })
+                    .and_then(|context| {
+                        let result = write(
                             &root,
                             &destination,
                             &text,
-                            executable,
+                            disk_hash,
+                            overwrite,
+                            &context,
                         );
-                        operation.finish(None);
-                        return result;
-                    }
-                    if ask_first
-                        && crate::editor::retained_save::write_protected(&root, &destination)
-                    {
-                        operation.finish(None);
-                        return Err(crate::editor::retained_save::RetainedSaveError::WriteProtected);
-                    }
-                    let result =
-                        crate::filesystem_recovery_context::FilesystemRecoveryContext::acquire_for_save(
-                            &root, &destination, &known,
-                        )
-                        .map_err(|error| {
-                            #[cfg(any(test, feature = "test-support"))]
-                            {
-                                use std::io::Write as _;
-                                let _ = writeln!(
-                                    std::io::stderr().lock(),
-                                    "[save-worker-diagnostic] stage=acquire_for_save boundary=Err fd_role=original_source source={:?} destination={:?} raw_errno=not_retained error={}",
-                                    root.path(),
-                                    destination,
-                                    error,
-                                );
-                            }
-                            match error.authority {
-                                Some(authority) => {
-                                    crate::editor::retained_save::RetainedSaveError::Recovery {
-                                        message: error.message,
-                                        authority,
-                                    }
-                                }
-                                None => crate::editor::retained_save::RetainedSaveError::Io(error.message),
-                            }
-                        })
-                        .and_then(|context| {
-                            let result = write(
+                        #[cfg(any(test, feature = "test-support"))]
+                        if let Err(error) = &result {
+                            use std::io::Write as _;
+                            let _ = writeln!(
+                                std::io::stderr().lock(),
+                                "[save-worker-diagnostic] stage=write boundary=Err fd_roles=original_source,recovery_placement source={:?} destination={:?} placement={:?} raw_errno=not_retained error={}",
+                                root.path(),
+                                destination,
+                                context.placement().directory().path(),
+                                error,
+                            );
+                        }
+                        crate::editor::retained_save::finish_context(&context, result)
+                    })
+                    .map_err(|error| match error {
+                        crate::editor::retained_save::RetainedSaveError::Io(message)
+                            if crate::editor::retained_save::target_is_missing(
                                 &root,
                                 &destination,
-                                &text,
-                                disk_hash,
-                                overwrite,
-                                &context,
-                            );
-                            #[cfg(any(test, feature = "test-support"))]
-                            if let Err(error) = &result {
-                                use std::io::Write as _;
-                                let _ = writeln!(
-                                    std::io::stderr().lock(),
-                                    "[save-worker-diagnostic] stage=write boundary=Err fd_roles=original_source,recovery_placement source={:?} destination={:?} placement={:?} raw_errno=not_retained error={}",
-                                    root.path(),
-                                    destination,
-                                    context.placement().directory().path(),
-                                    error,
-                                );
-                            }
-                            crate::editor::retained_save::finish_context(&context, result)
-                        })
-                        .map_err(|error| match error {
-                            crate::editor::retained_save::RetainedSaveError::Io(message)
-                                if crate::editor::retained_save::target_is_missing(
-                                    &root,
-                                    &destination,
-                                ) =>
-                            {
-                                crate::editor::retained_save::RetainedSaveError::Missing(message)
-                            }
-                            error => error,
-                        });
-                    let authority = match &result {
-                        Ok(outcome) => outcome.recovery_authority(),
-                        Err(error) => error.recovery_authority(),
-                    }
-                    .cloned();
-                    operation.finish(authority);
-                    result
-                })
-                .await
-                .map_err(|error| {
-                    crate::editor::retained_save::RetainedSaveError::Io(format!(
-                        "save worker failed: {error}"
-                    ))
-                })
-                .and_then(|result| result)
-            };
-            let result = save.await;
+                            ) =>
+                        {
+                            crate::editor::retained_save::RetainedSaveError::Missing(message)
+                        }
+                        error => error,
+                    });
+                let authority = match &result {
+                    Ok(outcome) => outcome.recovery_authority(),
+                    Err(error) => error.recovery_authority(),
+                }
+                .cloned();
+                operation.finish(authority);
+                result
+            })
+            .await
+            .map_err(|error| {
+                crate::editor::retained_save::RetainedSaveError::Io(format!(
+                    "save worker failed: {error}"
+                ))
+            })
+            .and_then(|result| result);
             RepositoryAction::RetainedSaveFinished {
                 identity,
                 ticket: ticket.id,

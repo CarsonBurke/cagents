@@ -16,6 +16,7 @@
 //! the device would.
 
 use super::*;
+use crate::chat_pictures::{CommittedPicture, Unread};
 use crate::github::polling::RateLimit;
 use crate::github::{
     AddReviewThreadRequest, GitHubError, GitHubReviewApi, ListPullRequestsRequest, PendingReview,
@@ -244,7 +245,14 @@ pub enum ReviewOperation {
         pull_request_id: String,
         body: String,
     },
+    /// A picture a pull request's text shows, from the commit it names in the
+    /// checkout's repository. Appended.
+    Picture(CommittedPicture),
 }
+
+/// A picture's file, as base64 text in JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PictureBytes(#[serde(with = "super::editor_file::base64_bytes")] pub Vec<u8>);
 
 /// What a [`ReviewOperation`] returned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +279,8 @@ pub enum ReviewAnswer {
     Done(ReviewMutationOutcome<()>),
     Viewed(Vec<(String, Result<ReviewMutationOutcome<()>, ReviewFailure>)>),
     MatchedRemote(Option<String>),
+    /// Appended.
+    Picture(Result<PictureBytes, Unread>),
 }
 
 /// Why a [`ReviewOperation`] has no answer, keeping what the review tells
@@ -299,6 +309,9 @@ const MAX_NUMBERS: usize = 10_000;
 const MAX_LISTED: u16 = crate::github::SIDEBAR_PULL_REQUEST_LIMIT;
 /// The most files one viewed change marks, as one batch does.
 const MAX_VIEWED_PATHS: usize = crate::github::VIEWED_BATCH_SIZE;
+/// The largest picture a device sends: as much as one part of a file, which
+/// stays well inside one device reply.
+const MAX_PICTURE_BYTES: usize = super::editor_file::FILE_PART_BYTES;
 
 fn refused(reason: impl std::fmt::Display) -> ReviewFailure {
     ReviewFailure::Refused(format!(
@@ -334,7 +347,8 @@ impl ReviewOperation {
             Self::Remotes
             | Self::FetchRange(_)
             | Self::RangeEntries { .. }
-            | Self::PruneRefs { .. } => None,
+            | Self::PruneRefs { .. }
+            | Self::Picture(_) => None,
             Self::Context(key)
             | Self::Refresh(key)
             | Self::Files(key)
@@ -393,6 +407,12 @@ impl ReviewOperation {
                 }
                 if *number == 0 {
                     return Err(refused("it names no pull request"));
+                }
+                Ok(())
+            }
+            Self::Picture(picture) => {
+                if !picture.is_valid() {
+                    return Err(refused("it names no picture at a commit"));
                 }
                 Ok(())
             }
@@ -556,6 +576,11 @@ impl ReviewOperation {
                 |number| retain.contains(&number),
                 c,
             )?),
+            Self::Picture(picture) => ReviewAnswer::Picture(
+                picture
+                    .read_with(git, worktree, MAX_PICTURE_BYTES, c)
+                    .map(PictureBytes),
+            ),
             Self::Context(key) => ReviewAnswer::Context(api.review_context(&key, c)?),
             Self::Refresh(key) => ReviewAnswer::Refresh(Box::new(api.review_refresh(&key, c)?)),
             Self::MergeBase { key, base, head } => {

@@ -883,7 +883,7 @@ impl RepositoryRuntime {
             return refused(change, "These files can't be changed safely right now.");
         };
         let worktree = self.descriptor.worktree.clone();
-        let operation = match crate::operation_recovery::queue_operation(
+        let operation = match crate::operation_recovery::begin_operation(
             &window,
             worktree.clone(),
             Arc::clone(&change.others.root),
@@ -912,7 +912,7 @@ impl RepositoryRuntime {
         });
         let written = cosmic::task::future(async move {
             let write = async move {
-                let operation = operation.turn().await?;
+                operation.turn().await?;
                 tokio::task::spawn_blocking(move || {
                     operation.start();
                     let paths = writer.files.changes.iter().map(|file| &file.path);
