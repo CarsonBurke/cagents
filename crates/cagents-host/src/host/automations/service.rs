@@ -273,7 +273,7 @@ fn process_user(
         registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .explain_pause(automation);
+            .show_automation(automation)?;
     }
     super::wake(host);
     Ok(response)

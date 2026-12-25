@@ -5578,3 +5578,166 @@ fn an_answer_is_not_given_to_another_question() {
     assert_eq!(answered.definition.prompt, "Delete old");
     assert!(!answered.enabled);
 }
+
+/// Has the enabled automation `id` start the run it is due next.
+fn run_by_schedule(registry: &mut Registry, id: Uuid) -> Claimed {
+    let automation = registry.automation(id).unwrap();
+    let occurrence = automation.next.clone().unwrap();
+    let now_ms = occurrence.due_ms;
+    registry
+        .claim_automation(
+            id,
+            automation.execution_revision,
+            Some(&occurrence),
+            crate::automations::Trigger::Scheduled {
+                occurrence: occurrence.clone(),
+            },
+            Some(Occurrence {
+                due_ms: now_ms + 60_000,
+                local: "the fixture minute after".into(),
+            }),
+            false,
+            None,
+            now_ms,
+        )
+        .unwrap()
+}
+
+/// Nobody starts a scheduled run, so it only follows a command as someone
+/// agreed to it. Changed since, the run says so and its automation pauses
+/// until the change is agreed to too.
+#[test]
+fn a_scheduled_run_does_not_follow_a_change_nobody_agreed_to() {
+    let (mut registry, _directory, definition) = fixture();
+    let (automation, command) = runs_a_command(
+        &mut registry,
+        definition,
+        saved_command("Tidy up", None),
+        None,
+    );
+    let changed = registry
+        .edit_command(
+            Uuid::new_v4(),
+            command.id,
+            command.revision,
+            saved_command("Rewrite everything", None),
+        )
+        .unwrap();
+
+    // Saving something else about the automation doesn't agree to it.
+    let mut renamed = automation.definition.clone();
+    renamed.name = "Tidy daily".into();
+    let renamed = registry
+        .edit_automation(
+            automation.id,
+            automation.revision,
+            renamed,
+            200,
+            test_identity(),
+        )
+        .unwrap();
+    assert!(renamed.enabled);
+    assert_eq!(renamed.definition.prompt, "Tidy up");
+    assert_eq!(renamed.definition.command, automation.definition.command);
+
+    let claim = run_by_schedule(&mut registry, automation.id);
+    assert!(claim.accepted.is_none());
+    let firing = registry.automation_firing(claim.firing.id).unwrap();
+    assert_eq!(firing.state, FiringState::Failed);
+    assert_eq!((firing.agent, firing.run), (None, None));
+    assert_eq!(firing.stopped_by, Some(StartProblem::Command));
+    let why = firing.diagnostic.unwrap();
+    assert!(
+        why.contains("\"Tidy up\" was changed since this automation was agreed to"),
+        "{why}"
+    );
+    let paused = registry.automation(automation.id).unwrap();
+    assert!(!paused.enabled);
+    assert_eq!(
+        why_paused(&registry, automation.id).as_deref(),
+        LifecycleCause::StartPaused.why_paused(Some(StartProblem::Command))
+    );
+
+    registry
+        .require_shown_command(automation.id, Some(changed.revision))
+        .unwrap();
+    enable_fixture(&mut registry, &paused);
+    let claim = run_by_schedule(&mut registry, automation.id);
+    assert!(claim.accepted.is_some());
+    let detail = registry.automation_run_detail(claim.firing.id).unwrap();
+    assert_eq!(detail.prompt.as_deref(), Some("Rewrite everything"));
+}
+
+/// Enabling an automation that is on already, as whoever changes its command
+/// has it done, agrees to the change and leaves the rest as it was.
+#[test]
+fn an_enabled_automation_goes_on_with_a_change_once_agreed_to() {
+    let (mut registry, _directory, definition) = fixture();
+    let (automation, command) = runs_a_command(
+        &mut registry,
+        definition,
+        saved_command("Tidy up", None),
+        None,
+    );
+    let changed = registry
+        .edit_command(
+            Uuid::new_v4(),
+            command.id,
+            command.revision,
+            saved_command("Rewrite everything", None),
+        )
+        .unwrap();
+    let stale = registry
+        .require_shown_command(automation.id, Some(command.revision))
+        .unwrap_err();
+    assert!(stale.contains("was changed"), "{stale}");
+    registry
+        .require_shown_command(automation.id, Some(changed.revision))
+        .unwrap();
+    let following = enable_fixture(&mut registry, &automation);
+    assert_eq!(following.definition.agent, automation.definition.agent);
+    assert_eq!(following.execution_revision, automation.execution_revision);
+
+    let claim = run_by_schedule(&mut registry, automation.id);
+    assert!(claim.accepted.is_some());
+    let detail = registry.automation_run_detail(claim.firing.id).unwrap();
+    assert_eq!(detail.prompt.as_deref(), Some("Rewrite everything"));
+}
+
+/// What was agreed to is the text a run is told. A new name, or other
+/// settings for the chats the command starts by itself, change none of it.
+#[test]
+fn a_scheduled_run_goes_on_where_its_instructions_are_unchanged() {
+    let renamed = |command: &mut crate::commands::Definition| {
+        command.name = "Clean up".into();
+        command.description = "Tidies the project".into();
+    };
+    let retuned = |command: &mut crate::commands::Definition| {
+        command.variants[0].permission_mode = Some("bypassPermissions".into());
+        command.variants[0].model = Some("another-model".into());
+    };
+    type Change = fn(&mut crate::commands::Definition);
+    for change in [renamed as Change, retuned as Change] {
+        let (mut registry, _directory, definition) = fixture();
+        let (automation, command) = runs_a_command(
+            &mut registry,
+            definition,
+            saved_command("Tidy the {{input}}", Some("Part")),
+            Some("parser"),
+        );
+        let mut changed = command.definition.clone();
+        change(&mut changed);
+        let name = changed.name.clone();
+        registry
+            .edit_command(Uuid::new_v4(), command.id, command.revision, changed)
+            .unwrap();
+        let claim = run_by_schedule(&mut registry, automation.id);
+        let accepted = claim.accepted.expect("it starts");
+        assert_eq!(claim.firing.command, Some(name));
+        let agreed = &automation.definition.agent;
+        assert_eq!(accepted.agent.spec.permission_mode, agreed.permission_mode);
+        assert_eq!(accepted.agent.spec.model, agreed.model);
+        let detail = registry.automation_run_detail(claim.firing.id).unwrap();
+        assert_eq!(detail.prompt.as_deref(), Some("Tidy the parser"));
+    }
+}

@@ -146,7 +146,7 @@ pub(super) fn launch_description<'a>(
         facts.push((
             "Command",
             format!(
-                "{}{}\nA run follows its instructions as they are when it starts. They now read as below.",
+                "{}{}\nIts instructions now read as below. If they change without you agreeing to it, scheduled runs stop until you do.",
                 command.name,
                 command
                     .input

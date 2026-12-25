@@ -254,8 +254,8 @@ pub enum StartProblem {
     Permission,
     Schedule,
     Request,
-    /// The saved command it runs was removed, or asks for something the
-    /// automation has no value for.
+    /// The saved command it runs was changed since the automation was agreed
+    /// to, was removed, or asks for something the automation has no value for.
     Command,
     /// One a newer version records.
     #[serde(other)]
@@ -321,7 +321,7 @@ impl StartProblem {
                 "cagents couldn't send its instructions. Its last run says why. Change them under Edit, then enable the automation again."
             }
             Self::Command => {
-                "Its saved command was removed, or now needs something this automation doesn't give it. Its last run says which. Change the command under Edit, then enable the automation again."
+                "Its saved command was changed since you agreed to it, was removed, or needs something this automation doesn't give it. Its last run says which. Check its instructions, or choose another command under Edit, then enable the automation again."
             }
             Self::Other => {
                 "Its last run couldn't start. Open that run to see why, then enable the automation again."
@@ -921,10 +921,11 @@ pub struct Definition {
     /// Carried only as JSON, as [`Self::reuse_minutes`] is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub account_chosen: bool,
-    /// The saved command whose instructions its runs follow, as the command
-    /// is when each starts. Only its instructions: the agent, its account and
-    /// what it may do stay the ones agreed to here, whatever the command
-    /// says. [`Self::prompt`] then holds them as they were at the last save.
+    /// The saved command whose instructions its runs follow. Only its
+    /// instructions: the agent, its account and what it may do stay the ones
+    /// agreed to here, whatever the command says. [`Self::prompt`] then holds
+    /// them as they were agreed to, and a run nobody starts by hand doesn't
+    /// start once the command says anything else.
     ///
     /// Carried only as JSON, as [`Self::reuse_minutes`] is: a peer from before
     /// it, or cagents gone back a release, runs what `prompt` has.
@@ -969,8 +970,8 @@ impl Definition {
             } == *saved
     }
 
-    /// A saved command's instructions are followed as they are when a run
-    /// starts, so a copy of them taken at another time is no change.
+    /// What a saved command says is agreed to apart from the definition, so a
+    /// copy of it taken at another time is no change.
     fn same_instructions_as(&self, other: &Self) -> bool {
         match (&self.command, &other.command) {
             (Some(command), Some(others)) => command.same_run_as(others),
