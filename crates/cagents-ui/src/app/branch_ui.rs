@@ -316,12 +316,6 @@ fn comparison_refused(
 }
 
 impl Cagents {
-    /// Cancels any in-flight branch comparison for `key`, leaving other open
-    /// inspectors' comparisons running.
-    pub(super) fn cancel_branch_changes_for(&mut self, key: &ActiveWorktreeKey) {
-        self.branch_ui.cancel_for(key);
-    }
-
     /// Local files/status are already published before this independent task
     /// starts. The per-worktree cache retains immutable presentation rows
     /// across ordinary status refreshes without cloning the file list.

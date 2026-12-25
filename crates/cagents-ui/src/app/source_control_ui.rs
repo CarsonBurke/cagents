@@ -1641,7 +1641,7 @@ mod tests {
         let (request, read) = reload_reply(app.reload_source_control(&key), &key).await;
         assert_eq!(changed_rows(&read), 1);
         drop(app.source_control_loaded(key.clone(), request, Ok(read)));
-        app.cancel_branch_changes_for(&key);
+        app.branch_ui.retain_only(&HashSet::new());
 
         let model = app.sidebar_model.source_control.as_mut().unwrap();
         // Without a kept digest, the worker has to compare the actual read
