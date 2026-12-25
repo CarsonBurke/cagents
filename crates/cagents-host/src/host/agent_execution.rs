@@ -855,11 +855,13 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
             ));
         }
     }
-    ensure_spawn_open(host)?;
+    // A repeated request is answered even while an update installs. Whoever
+    // lost the first answer would otherwise start another agent later.
     let mut execution_registry = registry(host).map_err(invalid)?;
     if let Some(previous) = previous_spawn(&execution_registry, &owner, request)? {
         return Ok(previous.into());
     }
+    ensure_spawn_open(host)?;
 
     let SpawnSpec {
         spec: mut selected,
@@ -911,11 +913,11 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
                 "The issuing agent changed during the usage check".into(),
             ));
         }
-        ensure_spawn_open(host)?;
         execution_registry = registry(host).map_err(invalid)?;
         if let Some(previous) = previous_spawn(&execution_registry, &owner, request)? {
             return Ok(previous.into());
         }
+        ensure_spawn_open(host)?;
         let current = spawn_spec(
             host,
             &execution_registry,
@@ -1107,10 +1109,10 @@ fn accept_with_acknowledgment(
     let stops = super::unfinished::stops(host);
     request.idempotency_key = follow_up_key(asker, login_retry.is_some(), request.idempotency_key);
     // While a confirmed update holds new turns, a prompt for an existing
-    // agent waits for it like any queued prompt. Once it installs, refuse it.
-    if mailbox::refuses_for_update(host) {
-        return Err(AcceptanceError::UpdateInProgress);
-    }
+    // agent waits for it like any queued prompt. Once it installs, refuse it,
+    // but not one accepted before: whoever lost the first answer would
+    // otherwise send it again as a new one.
+    let refuses_new = mailbox::refuses_for_update(host);
     let registry = registry(host)?;
     // A sign-in retry repeats the agent's first task, which no interrupted run
     // comes before.
@@ -1121,6 +1123,9 @@ fn accept_with_acknowledgment(
             Some(run) => store.previous_agent_continuation(&origin, &request, run)?,
             None => store.previous_agent_acceptance(&origin, &request)?,
         };
+        if refuses_new && previous.is_none() {
+            return Err(AcceptanceError::UpdateInProgress);
+        }
         let acknowledge_interrupted = if goes_on && previous.is_none() {
             store.unacknowledged_interruption(agent)?
         } else {
