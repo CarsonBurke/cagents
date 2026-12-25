@@ -1353,6 +1353,7 @@ fn a_command_is_offered_only_while_it_would_do_something() {
         "Reopen closed pane",
         "Next agent to look at",
         "Previous agent to look at",
+        "Next failed chat",
         "Mark all as read",
         "Choose chat model",
         "Choose chat account",
@@ -1400,11 +1401,79 @@ fn a_command_is_offered_only_while_it_would_do_something() {
         "Cycle pane width",
         "Commit changes",
         "Next channel or worktree",
+        "Next failed chat",
         "Show projects needing attention",
     ] {
         assert!(!offers(&empty, idle), "{idle}: nothing is open");
     }
     assert!(offers(&empty, "Open project folder"));
+}
+
+#[test]
+fn palette_hides_worktrees_toggle_without_git_projects_and_next_failed_without_failures() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    super::super::tests::offer_sidebar_checkouts(&mut app);
+
+    let offers = |app: &Cagents, wanted: &str| {
+        app.palette_entries()
+            .iter()
+            .any(|(label, ..)| label.as_str() == wanted)
+    };
+
+    // Fresh launch with 0 projects and 0 failed chats.
+    assert!(!offers(&app, "Show or hide worktrees"));
+    assert!(!offers(&app, "Next failed chat"));
+    let initial_worktrees_mode = app.settings.sidebar_worktrees;
+    drop(app.update(Message::RunCommand(Command::ToggleCheckouts)));
+    assert_eq!(app.settings.sidebar_worktrees, initial_worktrees_mode);
+
+    // Non-Git folder project only: attention filter applies, worktree toggle does not.
+    app.sidebar_model.projects.push(
+        SidebarProject::new(
+            ProjectId::new(),
+            RepositoryId::new(),
+            "Notes".into(),
+            PathBuf::from("/tmp/palette-folder-only"),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_kind(ProjectKind::Folder),
+    );
+    assert!(offers(&app, "Show projects needing attention"));
+    assert!(!offers(&app, "Show or hide worktrees"));
+    drop(app.update(Message::RunCommand(Command::ToggleCheckouts)));
+    assert_eq!(app.settings.sidebar_worktrees, initial_worktrees_mode);
+
+    // Adding a Git project enables the worktree toggle.
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        RepositoryId::new(),
+        "Repo".into(),
+        PathBuf::from("/tmp/palette-git-project"),
+        Vec::new(),
+        Vec::new(),
+    ));
+    assert!(offers(&app, "Show or hide worktrees"));
+
+    // Next failed chat appears only while at least one chat has failed.
+    app.sidebar_state.set_decisions(sidebar::DecisionSummary {
+        pending: 0,
+        needs_refresh: 0,
+        failed: 1,
+    });
+    assert!(
+        app.palette_entries()
+            .iter()
+            .any(|(label, detail, message)| {
+                label == "Next failed chat"
+                    && detail == "1 chat failed"
+                    && matches!(message, Message::Sidebar(SidebarAction::NextFailed))
+            })
+    );
+
+    app.sidebar_state
+        .set_decisions(sidebar::DecisionSummary::default());
+    assert!(!offers(&app, "Next failed chat"));
 }
 
 /// A page of Settings opens on the page, whichever was shown last.

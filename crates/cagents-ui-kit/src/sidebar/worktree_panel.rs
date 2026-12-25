@@ -223,8 +223,9 @@ impl WorktreePanel {
         }
     }
 
-    pub(super) fn description(self) -> &'static str {
+    pub(super) fn description(self, folder: bool) -> &'static str {
         match self {
+            Self::Files if folder => "Files in this folder",
             Self::Files => "Files in this worktree",
             Self::Changes => "Uncommitted changes in this worktree",
             Self::PullRequests => "Pull requests for this repository",
@@ -388,13 +389,13 @@ fn unbound_placeholder<'a>(
             design::heading(match (loading, folder) {
                 (true, true) => "Loading folder",
                 (true, false) => "Loading worktree",
-                (false, _) => "No worktree selected",
+                (false, _) => "No project selected",
             })
             .into(),
             design::caption(match (loading, folder) {
                 (true, true) => "Reading its files.",
                 (true, false) => "Reading files, working-tree changes, and branch history.",
-                (false, _) => "Choose a worktree in Projects, or open a repository.",
+                (false, _) => "Choose a folder or worktree in Projects, or open a folder.",
             })
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .width(Length::Fill)
@@ -1562,7 +1563,7 @@ fn panel_navigation<'a>(
                 .into_iter()
                 .map(|panel| crate::ui_controls::ViewTab {
                     label: Cow::Borrowed(panel.label(narrow)),
-                    description: Cow::Borrowed(panel.description()),
+                    description: Cow::Borrowed(panel.description(source.folder)),
                     count: match panel {
                         WorktreePanel::Changes => {
                             source.change_count_label.as_deref().map(|count| {
