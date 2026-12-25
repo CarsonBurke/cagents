@@ -757,7 +757,7 @@ impl Cagents {
             .shown
             .as_ref()
             .filter(|shown| shown.surface == surface && self.shows_open(shown.shows));
-        match shown {
+        let content = match shown {
             Some(Shown {
                 shows: Shows::Popup(popup),
                 ui_scale,
@@ -795,7 +795,8 @@ impl Cagents {
                     .unwrap_or_else(|| iced::widget::Space::new().into()),
             ),
             None => iced::widget::Space::new().into(),
-        }
+        };
+        self.carried.watching_places(content)
     }
 
     /// After an update's `task`, takes the shown surface down once what it

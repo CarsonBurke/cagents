@@ -568,10 +568,10 @@ impl Cagents {
         let dialog = self.open_dialog_view()?;
         // Nothing beneath a dialog is read, so what can't wait for it to
         // close is said beside it.
-        Some(crate::interaction::layer(
+        Some(self.carried.watching_places(crate::interaction::layer(
             dialog,
             crate::interaction::said(widget::Id::new("dialog.phone.said"), self.phone_asks()),
-        ))
+        )))
     }
 
     fn open_dialog_view(&self) -> Option<Element<'_, Message>> {
