@@ -177,7 +177,7 @@ pub(super) enum NoticeKey {
     /// Saved panes that still need attention after the window opens.
     StartupPaneRecovery,
     ClipboardRead,
-    /// Copying something that took a moment to prepare. The next such copy
+    /// What became of a copy, once the clipboard answered. The next such copy
     /// replaces this, or withdraws it.
     ClipboardWrite,
     /// A slot the workspace has no room for, past Panes side by side.

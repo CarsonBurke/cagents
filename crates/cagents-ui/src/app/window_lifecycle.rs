@@ -737,8 +737,7 @@ impl Cagents {
                 self.save_settings_task(false)
             }
             InspectorAction::CopyLspDiagnostic(diagnostic) => {
-                chat_ui::invalidate_copy_intent();
-                iced::clipboard::write(diagnostic.copy_text()).map(cosmic::Action::App)
+                chat_ui::copy_saying(diagnostic.copy_text(), "Copied diagnostic")
             }
             action @ (InspectorAction::RestartLanguageServer(_)
             | InspectorAction::ToggleLanguageServerDetails(_)
