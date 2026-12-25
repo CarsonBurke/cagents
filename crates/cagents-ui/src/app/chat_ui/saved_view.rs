@@ -1541,9 +1541,16 @@ mod tests {
             snapshot.items = page("The shed was sold.").items;
         });
         answer_start(&mut app, attempt, Ok(handle));
-        assert!(chat_runtime(&app, card).connected());
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.connected());
         assert!(drawn(&app, "ask"));
+        assert!(Arc::ptr_eq(
+            runtime.cache["ask"].item.as_ref().unwrap(),
+            &runtime.snapshot.items[0]
+        ));
         assert!(!drawn(&app, "answer"));
+        preparation::drain_fixture(chat_runtime_mut(&mut app, card));
+        assert!(drawn(&app, "ask") && drawn(&app, "answer"));
     }
 
     /// A file being chosen when the agent has come up still gets into the

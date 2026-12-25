@@ -4755,6 +4755,7 @@ impl Runtime {
                     .collect(),
             );
         let aliases_changed = resume.is_none() && (had_aliases || !aliases.is_empty());
+        let mut carried = HashSet::new();
         if (context_changed || aliases_changed) && !cache.is_empty() {
             if is_parent {
                 dirty_parent_all = true;
@@ -4762,8 +4763,8 @@ impl Runtime {
             entries_changed = true;
             // Reused rows must belong to the exact source in this context, at
             // their current key. A duplicate ID's alias may have disappeared.
-            // A new connection reads what was on screen again, and what says
-            // the same there stays until it is prepared anew.
+            // A new connection reads what was on screen again, and a message
+            // that says the same goes on as it was prepared.
             let current: HashSet<_> = items.iter().map(Arc::as_ptr).collect();
             let read_again: HashMap<&str, &Arc<chat::Item>> = if context_changed {
                 items
@@ -4774,21 +4775,26 @@ impl Runtime {
                 HashMap::new()
             };
             cache.retain(|key, cached| {
-                let Some(item) = cached.item.as_ref() else {
-                    return false;
-                };
-                let listed = current.contains(&Arc::as_ptr(item));
-                let said_again = || {
-                    read_again
-                        .get(key.as_str())
-                        .is_some_and(|read| says_the_same(item, read))
-                };
+                let listed = cached
+                    .item
+                    .as_ref()
+                    .is_some_and(|item| current.contains(&Arc::as_ptr(item)));
                 if context_changed
-                    && (cached.reader_context != context || !(listed || said_again()))
+                    && !listed
+                    && cached.reader_context == context
+                    && let Some(&read) = read_again.get(key.as_str())
+                    && !failure::diagnostic_item(provider, read)
+                    && cached.take_up(read)
                 {
+                    carried.insert(key.clone());
+                    return true;
+                }
+                if context_changed && (cached.reader_context != context || !listed) {
                     return false;
                 }
-                key == row_cache_key(aliases, item) && (key == &item.id || listed)
+                cached.item.as_ref().is_some_and(|item| {
+                    key == row_cache_key(aliases, item) && (key == &item.id || listed)
+                })
             });
         }
         presentation_changed |= context_changed;
@@ -5044,13 +5050,14 @@ impl Runtime {
                     // A presentation that reaches further into the same
                     // revision of a long message is not an append when its
                     // window starts elsewhere, but what is shown stays true
-                    // of it until the worker finishes.
+                    // of it until the worker finishes. So it is where only
+                    // the definitions of its links are read again.
                     let superseded = current
                         .filter(|cached| !cached.placeholder)
                         .and_then(|cached| cached.item.as_ref())
-                        .is_some_and(|previous| {
-                            self.logical_prose.supersedes(previous, item)
-                                || says_the_same(previous, item)
+                        .is_some_and(|previous| self.logical_prose.supersedes(previous, item))
+                        || current.is_some_and(|cached| {
+                            carried.contains(key) && cached.prose_start == prose_start
                         });
                     if replaced && !exact && !proven_from_cache && !superseded {
                         let replacement = CachedItem::preparing_replacement(

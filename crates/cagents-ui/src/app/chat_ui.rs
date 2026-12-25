@@ -2647,6 +2647,24 @@ impl CachedItem {
                     .any(|content| !content.images().is_empty())
             })
     }
+    /// Goes on as the presentation of `read`, the same message as a new
+    /// connection has read it, and says whether it can: it is prepared, and
+    /// not a word has changed.
+    fn take_up(&mut self, read: &Arc<chat::Item>) -> bool {
+        let same = !self.placeholder
+            && !self.preparing
+            && !self.diagnostic
+            && self.item.as_ref().is_some_and(|item| {
+                item.id == read.id && item.role == read.role && item.content == read.content
+            });
+        if same {
+            self.item = Some(Arc::clone(read));
+            // What was built from it acts on the connection before.
+            self.revision = Self::next_revision();
+            self.presentation = Self::next_revision();
+        }
+        same
+    }
     /// Marks this message to be prepared again with the current labels, and
     /// says whether its preparation can be restarted. What is shown stays
     /// until the worker returns the relabelled text.
@@ -5154,12 +5172,6 @@ fn known_append(
 ) -> bool {
     handle.is_some_and(|handle| handle.known_append(previous, current))
         || prose.proves(previous, current)
-}
-
-/// Whether what `previous` was prepared as is true of `current` too, as when
-/// a new connection has read a message again.
-fn says_the_same(previous: &chat::Item, current: &chat::Item) -> bool {
-    previous.role == current.role && previous.content == current.content
 }
 
 fn observed_launch(session: &TerminalSession) -> Option<LaunchRecipe> {
