@@ -51,7 +51,13 @@ impl Proxy {
 fn settled(proxy: &Proxy) {
     let deadline = Instant::now() + TIMEOUT;
     while proxy.reads.load(Ordering::Acquire) < 1 {
-        assert!(Instant::now() < deadline, "observer did not initialize");
+        assert!(
+            Instant::now() < deadline,
+            "observer did not initialize: reads={} error={:?} exited={}",
+            proxy.reads.load(Ordering::Acquire),
+            proxy.actor.attachment_snapshot().error,
+            proxy.actor.attachment_snapshot().exited,
+        );
         thread::yield_now();
     }
 }
@@ -755,4 +761,37 @@ fn semantic_metadata_wakes_after_confirmation_without_hidden_body_ticks() {
     );
     assert!(received.try_recv().is_err());
     handle.close().unwrap();
+}
+
+#[test]
+fn repeated_watch_registrations_deliver_live_readiness_descriptors() {
+    use std::io::Read;
+    isolated("CAGENTS_RETAINED_REPEATED_WATCH_TEST", || {
+        let mut proof = RemoteActor::fixture().0.proof.clone();
+        let _lease = leased_proof(&mut proof);
+        let proxy = Proxy::start(&proof, |_| {});
+        settled(&proxy);
+        for round in 0..30 {
+            let watch = proxy
+                .actor
+                .watch()
+                .unwrap_or_else(|error| panic!("round {round} watch failed: {error}"))
+                .expect("helper must return a readiness socket");
+            let mut byte = [0_u8; 1];
+            watch
+                .set_nonblocking(false)
+                .expect("watch must accept blocking mode");
+            watch
+                .set_read_timeout(Some(TIMEOUT))
+                .expect("watch must accept read timeout");
+            let read = (&watch)
+                .read(&mut byte)
+                .unwrap_or_else(|error| panic!("round {round} watch read failed: {error}"));
+            assert_eq!(
+                read, 1,
+                "round {round} readiness socket arrived hung up instead of delivering its initial wake byte"
+            );
+            assert_eq!(byte, [1]);
+        }
+    });
 }
