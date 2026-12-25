@@ -621,6 +621,39 @@ fn the_record_outlives_the_daemon() {
     assert_eq!(handle.serve(&host, Request::Read), reply);
 }
 
+/// A disk full for a moment, and a chat that changes nothing afterwards.
+#[test]
+fn a_change_that_could_not_be_written_is_written_later() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("chats.sqlite3");
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER refused BEFORE INSERT ON unfinished
+             BEGIN SELECT RAISE(ABORT, 'no space'); END;",
+        )
+        .unwrap();
+    let _ = handle.observe(&session(Some("conversation")), Some(true), None);
+    // Long enough for the writer to be refused at least once.
+    std::thread::sleep(WRITE_AGAIN * 3);
+    let written = || -> i64 {
+        other
+            .query_row("SELECT count(*) FROM unfinished", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(written(), 0);
+    other
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    other.execute_batch("DROP TRIGGER refused;").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while written() == 0 {
+        assert!(std::time::Instant::now() < deadline, "never written again");
+        std::thread::sleep(WRITE_AGAIN);
+    }
+}
+
 #[test]
 fn what_nobody_went_back_to_is_forgotten_after_a_month() {
     let directory = tempfile::tempdir().unwrap();

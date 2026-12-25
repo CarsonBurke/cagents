@@ -71,6 +71,13 @@ const PERSIST_RETRY_INITIAL: Duration = Duration::from_millis(100);
 const PERSIST_RETRY_MAX: Duration = Duration::from_secs(2);
 const PERSIST_MAX_AUTOMATIC_ATTEMPTS: u32 = 4;
 
+/// How long the lane waits between attempts once it has reported that it
+/// cannot save, while the cause is one that can clear without the reader.
+///
+/// A disk that was full for a moment, or a mount that came back, otherwise
+/// left the window unsaved until someone pressed Retry.
+const PERSIST_RETRY_EXHAUSTED: Duration = Duration::from_secs(10);
+
 /// How many times one batch may be rebased onto freshly read generations.
 ///
 /// One. A base that fell behind needs a single fresh read, because the window
@@ -211,6 +218,24 @@ impl SaveFailureCategory {
             Self::Io | Self::Database => {
                 "Check the database directory and system storage, then retry."
             }
+        }
+    }
+
+    /// Whether the cause can clear while the window stays as it is, so the
+    /// lane goes on trying after it has reported the failure.
+    ///
+    /// Damaged data, a conflict a fresh read did not resolve and content
+    /// storage cannot take stay as they are until someone acts.
+    pub fn clears_by_itself(self) -> bool {
+        match self {
+            Self::Busy
+            | Self::ReadOnly
+            | Self::DiskFull
+            | Self::PermissionDenied
+            | Self::StorageUnavailable
+            | Self::Io
+            | Self::Database => true,
+            Self::Corrupt | Self::Conflict | Self::Serialization | Self::InvalidData => false,
         }
     }
 
@@ -383,6 +408,7 @@ struct PersistenceConfig {
     retry_initial: Duration,
     retry_max: Duration,
     max_automatic_attempts: u32,
+    exhausted_retry: Duration,
     shutdown_flush_budget: Duration,
 }
 
@@ -394,6 +420,7 @@ impl Default for PersistenceConfig {
             retry_initial: PERSIST_RETRY_INITIAL,
             retry_max: PERSIST_RETRY_MAX,
             max_automatic_attempts: PERSIST_MAX_AUTOMATIC_ATTEMPTS,
+            exhausted_retry: PERSIST_RETRY_EXHAUSTED,
             shutdown_flush_budget: SHUTDOWN_FLUSH_BUDGET,
         }
     }
@@ -3282,6 +3309,7 @@ fn persistence_loop(
     let mut retry_delay = config.retry_initial;
     let mut attempts_this_cycle = 0_u32;
     let mut retry_exhausted = false;
+    let mut reported: Option<SaveFailureCategory> = None;
     let mut rebases_remaining = PERSIST_REBASES_PER_BATCH;
 
     loop {
@@ -3406,29 +3434,45 @@ fn persistence_loop(
                 rebases_remaining = PERSIST_REBASES_PER_BATCH;
                 retry_exhausted = false;
             } else {
+                let category = select_failure_category(&errors);
+                // The reader already knows of this failure, and an attempt
+                // nobody asked for that ends the same way tells them nothing.
+                let repeated = retry_exhausted
+                    && reported == Some(category)
+                    && checkpoints.is_empty()
+                    && !shutdown;
                 attempts_this_cycle = attempts_this_cycle.saturating_add(1);
                 retry_exhausted = attempts_this_cycle >= config.max_automatic_attempts;
-                failure = Some(select_failure_category(&errors));
+                failure = Some(category);
+                reported = failure;
                 // A failing write lane used to be entirely silent: the error
                 // reached `last_error` for the UI alone, so a window that had
                 // stopped saving left nothing in the log to explain it after
                 // the fact. One line per attempt would be a flood, so only the
-                // first failure of a cycle and the attempt that gives up are
+                // first failure of a cycle and the attempt that reports it are
                 // recorded.
-                if attempts_this_cycle == 1 || retry_exhausted {
+                if attempts_this_cycle == 1 || (retry_exhausted && !repeated) {
                     crate::diagnostics::record(crate::diagnostics::Event::PersistenceFailed {
-                        category: failure.unwrap_or(SaveFailureCategory::Database).into(),
+                        category: category.into(),
                         exhausted: retry_exhausted,
                     });
                     tracing::warn!(
                         attempts = attempts_this_cycle,
                         exhausted = retry_exhausted,
-                        category = failure.map(SaveFailureCategory::label),
+                        category = category.label(),
                         "a cagents workspace write could not be stored"
                     );
                 }
-                health.failed(&errors, retry_exhausted);
-                due = (!retry_exhausted).then(|| Instant::now() + retry_delay);
+                if !repeated {
+                    health.failed(&errors, retry_exhausted);
+                }
+                due = if !retry_exhausted {
+                    Some(Instant::now() + retry_delay)
+                } else if category.clears_by_itself() {
+                    Some(Instant::now() + config.exhausted_retry)
+                } else {
+                    None
+                };
                 retry_delay = retry_delay.saturating_mul(2).min(config.retry_max);
             }
         }
