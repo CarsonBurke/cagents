@@ -112,9 +112,9 @@ impl X11HiddenState {
         self.wm_state_hidden || self.unmapped
     }
 
-    /// Whether `_NET_WM_STATE`'s atom list contains `hidden_atom`.
-    pub fn property_contains_hidden(atoms: &[u32], hidden_atom: u32) -> bool {
-        atoms.contains(&hidden_atom)
+    /// Whether `_NET_WM_STATE`'s atom list contains `atom`.
+    pub fn property_contains(atoms: &[u32], atom: u32) -> bool {
+        atoms.contains(&atom)
     }
 }
 

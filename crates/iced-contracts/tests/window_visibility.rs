@@ -157,11 +157,11 @@ fn x11_hidden_state_combines_ewmh_hidden_and_unmap_signals() {
     const MAX_HORZ: u32 = 310;
     const MAX_VERT: u32 = 311;
 
-    assert!(!X11HiddenState::property_contains_hidden(
+    assert!(!X11HiddenState::property_contains(
         &[MAX_HORZ, MAX_VERT],
         HIDDEN_ATOM
     ));
-    assert!(X11HiddenState::property_contains_hidden(
+    assert!(X11HiddenState::property_contains(
         &[MAX_HORZ, HIDDEN_ATOM, MAX_VERT],
         HIDDEN_ATOM
     ));
