@@ -9,7 +9,10 @@
 //! the client that a request wasn't taken, so that it can ask the next daemon
 //! the same. Whatever doesn't finish in time is left as a crash leaves it.
 
-use super::{delivery::InHand, state::SharedHost};
+use super::{
+    delivery::{InHand, Outbound},
+    state::SharedHost,
+};
 use crate::{
     daemon::{
         holder_registry::{self, Kind, holding_process},
@@ -19,7 +22,7 @@ use crate::{
     model::{HostSessionProof, TerminalId},
     supervisor::{Expected, LetGo, Line, Note, Unwell},
     terminal::{TerminalHandle, stop_reading_output},
-    terminal_ipc::{PROTOCOL_VERSION, ServerEnvelope, ServerMessage, StartupState},
+    terminal_ipc::{PROTOCOL_VERSION, ServerEnvelope, ServerMessage, StartupState, named::Leaving},
 };
 use std::{
     cell::RefCell,
@@ -28,7 +31,10 @@ use std::{
     marker::PhantomData,
     mem,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -117,14 +123,50 @@ pub(super) fn shut_out() -> ! {
     }
 }
 
-/// What a client hears last. From a daemon that lets go it means that whatever
-/// this one hasn't answered, it hasn't done.
-pub(super) fn last_word(proof: &HostSessionProof) -> ServerEnvelope {
+/// What a client hears last: whatever this daemon hasn't answered, it hasn't
+/// done. One that doesn't know the name for that hears that the daemon ends,
+/// which earlier daemons also said with work still in hand.
+pub(super) fn last_word(proof: HostSessionProof, by_name: bool) -> Outbound {
+    if by_name {
+        match Leaving::envelope(proof.clone()) {
+            Ok(leaving) => return Outbound::named(leaving),
+            Err(error) => tracing::warn!(%error, "can't name the last word to a client"),
+        }
+    }
     ServerEnvelope {
         version: PROTOCOL_VERSION,
         request_id: None,
-        proof: proof.clone(),
+        proof,
         message: ServerMessage::HostShuttingDown,
+    }
+    .into()
+}
+
+/// The launch fence is this daemon's own.
+static FENCE_IS_OURS: AtomicBool = AtomicBool::new(false);
+
+/// Whether this daemon itself holds the launch fence, to let another take its
+/// place. Nothing is being installed then, and it goes on taking work.
+pub(super) fn holds_launch_fence() -> bool {
+    FENCE_IS_OURS.load(Ordering::Relaxed)
+}
+
+/// Keeps everybody else from starting a daemon, until the exit once this one
+/// has let go.
+struct OwnFence {
+    _held: AdmissionFence,
+}
+
+impl OwnFence {
+    fn new(fence: AdmissionFence) -> Self {
+        FENCE_IS_OURS.store(true, Ordering::Relaxed);
+        Self { _held: fence }
+    }
+}
+
+impl Drop for OwnFence {
+    fn drop(&mut self) {
+        FENCE_IS_OURS.store(false, Ordering::Relaxed);
     }
 }
 
@@ -138,7 +180,7 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
     let patience = Instant::now() + FENCED;
     let fence = loop {
         match AdmissionFence::acquire() {
-            Ok(fence) => break fence,
+            Ok(fence) => break OwnFence::new(fence),
             Err(_) if stopping() => return LetGo::Stopping,
             Err(error) if error.kind() != io::ErrorKind::WouldBlock => {
                 return LetGo::Cant(format!("the launch fence can't be held ({error})"));
@@ -178,7 +220,7 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
         (deliveries, terminals, sessions)
     };
     for delivery in &deliveries {
-        delivery.part(last_word(host.proof()));
+        delivery.part(host.proof());
     }
     stop_reading_output();
 
@@ -467,6 +509,10 @@ mod tests {
     use crate::{
         host::{control_gate::ControlGate, delivery::DeliveryQueue},
         model::{BootId, HostIncarnation, HostSessionId},
+        terminal_ipc::{
+            FrameCodec, MAX_FRAME_BYTES,
+            named::{Frame, read_response},
+        },
     };
     use std::sync::mpsc;
 
@@ -474,12 +520,20 @@ mod tests {
         Arc::new(DeliveryQueue::new(1, 8))
     }
 
-    fn word() -> ServerEnvelope {
-        last_word(&HostSessionProof {
+    fn proof() -> HostSessionProof {
+        HostSessionProof {
             host_session_id: HostSessionId::new("session"),
             boot_id: BootId::new("boot"),
             host_incarnation: HostIncarnation::new("incarnation"),
-        })
+        }
+    }
+
+    /// What a client that is told `word` reads.
+    fn read(word: &Outbound) -> Frame<ServerEnvelope> {
+        let mut wire = Vec::new();
+        word.write(&mut FrameCodec::new(MAX_FRAME_BYTES), &mut wire)
+            .unwrap();
+        read_response(&mut wire.as_slice()).unwrap().unwrap()
     }
 
     /// Has a thread carry out a request that `act`s at a closed gate, and says
@@ -501,7 +555,7 @@ mod tests {
         arrived.recv().unwrap();
         assert!(gate.close(Instant::now(), Instant::now(), || false));
         close.send(()).unwrap();
-        queue.part(word());
+        queue.part(&proof());
         // The thread never answers, so this waits for its place in the queue.
         let deadline = Instant::now() + Duration::from_millis(200);
         while !queue.is_closed() && Instant::now() < deadline {
@@ -524,22 +578,39 @@ mod tests {
     fn the_last_word_follows_the_answer_in_hand_and_ends_the_connection() {
         let queue = queue();
         let request = queue.take().unwrap();
-        queue.part(word());
+        queue.part(&proof());
         assert!(!queue.is_closed());
         assert!(queue.take().is_none(), "nothing more is taken in hand");
         queue
             .push(ServerEnvelope {
+                version: PROTOCOL_VERSION,
                 request_id: Some(7),
+                proof: proof(),
                 message: ServerMessage::CandidatesChanged,
-                ..word()
             })
             .unwrap();
         drop(request);
 
         assert_eq!(queue.pop().unwrap().wire().request_id, Some(7));
         assert!(matches!(
-            queue.pop().unwrap().into_message(),
-            ServerMessage::HostShuttingDown
+            read(&queue.pop().unwrap()),
+            Frame::Baseline(word) if matches!(word.message, ServerMessage::HostShuttingDown)
+        ));
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn a_client_that_knows_the_last_word_hears_it_by_name() {
+        let queue = queue();
+        // It is in the middle of its greeting, and its offer is read last.
+        let greeting = queue.take().unwrap();
+        queue.part(&proof());
+        queue.knows_last_word();
+        drop(greeting);
+
+        assert!(matches!(
+            read(&queue.pop().unwrap()),
+            Frame::Named(word) if Leaving::is_said_by(&word)
         ));
         assert!(queue.pop().is_none());
     }

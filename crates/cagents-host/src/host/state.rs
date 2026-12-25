@@ -2563,7 +2563,7 @@ impl HostState {
         }
         // Whoever comes too late for this daemon asks the next one.
         if self.control_gate.is_closed() {
-            delivery.part(super::parting::last_word(self.proof()));
+            delivery.part(self.proof());
             return delivery;
         }
         self.clients.insert(client_id, Arc::clone(&delivery));

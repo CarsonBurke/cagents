@@ -722,6 +722,9 @@ fn serve_connection_inner<R: Into<Answer>>(
             }
             host.client_standing().admit(client_id);
             negotiated = answer.map(|answer| answer.capabilities).unwrap_or_default();
+            if negotiated.contains(Capability::DaemonLeaving) {
+                delivery.knows_last_word();
+            }
             for message in replay {
                 let message = ServerEnvelope {
                     version: PROTOCOL_VERSION,

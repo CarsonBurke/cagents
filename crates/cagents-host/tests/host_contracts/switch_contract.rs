@@ -587,8 +587,8 @@ fn a_version_that_does_not_start_changes_nothing() {
 fn a_service_lets_nobody_take_its_place_while_an_installer_works() {
     let service = Service::start();
     let first = service.first.id();
-    let folder = service.socket().parent().unwrap().to_owned();
-    let fence = fs::read_dir(&folder)
+    let runtime = service.socket().ancestors().nth(2).unwrap().to_owned();
+    let fence = fs::read_dir(&runtime)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .find(|path| path.extension().is_some_and(|end| end == "update"))

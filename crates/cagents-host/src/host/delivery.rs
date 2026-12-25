@@ -594,8 +594,10 @@ struct QueueState {
     in_hand: usize,
     /// No further request is read: another daemon takes this one's place.
     parted: bool,
-    /// What the client is told once no request is in hand.
-    last_word: Option<Outbound>,
+    /// The client knows the name of the last word.
+    knows_last_word: bool,
+    /// Who says the last word once no request is in hand.
+    last_word: Option<HostSessionProof>,
     /// The writer has written all it ever will.
     written: bool,
 }
@@ -908,10 +910,15 @@ impl DeliveryQueue {
         Some(InHand(Arc::clone(self)))
     }
 
-    /// Reads no further request, and closes the connection with `last_word`
+    /// The client offered to hear the last word by its name.
+    pub(crate) fn knows_last_word(&self) {
+        self.lock().knows_last_word = true;
+    }
+
+    /// Reads no further request, and closes the connection with the last word
     /// once no request is in hand. A client that hears it knows that this
     /// daemon did nothing of what it hadn't answered before.
-    pub(crate) fn part(&self, last_word: impl Into<Outbound>) {
+    pub(crate) fn part(&self, proof: &HostSessionProof) {
         let mut state = self.lock();
         if state.aborted || state.close_after_drain {
             return;
@@ -924,15 +931,16 @@ impl DeliveryQueue {
             self.available.notify_all();
             return;
         }
-        state.last_word = Some(last_word.into());
+        state.last_word = Some(proof.clone());
         self.say_last_word(&mut state);
     }
 
     fn say_last_word(&self, state: &mut QueueState) {
         if state.in_hand == 0
             && !state.close_after_drain
-            && let Some(last_word) = state.last_word.take()
+            && let Some(proof) = state.last_word.take()
         {
+            let last_word = super::parting::last_word(proof, state.knows_last_word);
             state.ready.enqueue(last_word);
             state.close_after_drain = true;
             self.available.notify_all();

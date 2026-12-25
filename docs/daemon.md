@@ -622,6 +622,11 @@ a store that only the new one can use, the installation selects it once it has
 run for a minute. If the old one just ended three times before it served, the
 next ordinary start tries it again.
 
+While an installation or another update is at work, no daemon takes another's
+place. `update` then answers that it can be asked again, and an update that was
+already preparing is dropped: the old daemon goes on, `updating` and
+`update_failed` are both empty, and nothing is held against that version.
+
 A daemon that is meant to stop says so to its supervisor first: from the signal
 handler on `SIGTERM`, `SIGINT` and `SIGHUP`, before an update takes over, and
 when a client asks it to stop. The supervisor then lets go of the lease and the

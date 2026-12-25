@@ -3015,7 +3015,7 @@ fn close_shutdown_deliveries(host: &SharedHost, deliveries: &[Arc<delivery::Deli
     for delivery in deliveries {
         // A client with a request still in hand doesn't hear that it was left
         // undone.
-        delivery.part(parting::last_word(host.proof()));
+        delivery.part(host.proof());
         delivery.close_after_drain();
     }
 }
