@@ -40,6 +40,9 @@ pub(super) struct State {
     pub(super) save_lane: Arc<std::sync::Mutex<Option<SettingsSaved>>>,
     pub(super) window_view_save_lane: Arc<std::sync::Mutex<u64>>,
     pub(super) window_view_save_pending: bool,
+    /// What the view this window opened with held that only another version
+    /// of cagents knows.
+    pub(super) unknown_view: Option<Arc<serde_json::Value>>,
     pub(super) merged_worktree_reload_generation: Option<u64>,
     /// Terminal cards that refused the last theme pass when several did,
     /// backing the shared [`NoticeKey::TerminalThemes`] summary until each
@@ -66,6 +69,7 @@ impl State {
             save_lane: Arc::new(std::sync::Mutex::new(None)),
             window_view_save_lane: Default::default(),
             window_view_save_pending: false,
+            unknown_view: None,
             merged_worktree_reload_generation: None,
             refused_terminal_themes: HashSet::new(),
         }
@@ -334,7 +338,20 @@ impl Cagents {
     }
 
     pub(super) fn capture_window_view(&self) -> WindowView {
-        let mut view = WindowView {
+        let mut view = self.capture_view_but_strip();
+        // The workspace's camera is not the scope's under it.
+        view.scroll_strip(
+            self.slots_ui.installed,
+            self.durable.active_channel,
+            self.active_workspace.as_deref(),
+            self.workspace.camera().offset(),
+        );
+        view
+    }
+
+    /// The window's view, but for how far the strip it shows is scrolled now.
+    pub(super) fn capture_view_but_strip(&self) -> WindowView {
+        let view = WindowView {
             user_titles: (*self.chrome_ui.user_titles).clone(),
             published_titles: self.chrome_ui.published_titles.clone(),
             titles_separated: self.chrome_ui.forgotten_titles.is_empty(),
@@ -365,20 +382,72 @@ impl Cagents {
             slots: self.slots_ui.slots.clone(),
             put_away: self.put_away.cards().collect(),
             frame: self.window_geometry.frame(),
+            slots_offset: None,
+            unknown: self.settings_persistence.unknown_view.clone(),
         };
-        // The workspace's camera is not the scope's under it.
-        if !self.slots_ui.installed {
-            if let Some(channel) = self.durable.active_channel {
-                view.channel_offsets
-                    .insert(channel, self.workspace.camera().offset());
-            } else if let Some(path) = &self.active_workspace {
-                view.worktree_offsets
-                    .insert(path.clone(), self.workspace.camera().offset());
-            }
-        }
         #[cfg(test)]
         terminal_output_tests::record_captured_view(&view.sidebar);
         view
+    }
+
+    /// What [`Self::capture_view_but_strip`] would find now, and the place it
+    /// shows, as a number that stays the same while none of it changes. Asked
+    /// after every update, so it copies nothing.
+    pub(super) fn window_view_stamp(&self) -> u64 {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let mut stamp = foldhash::fast::FixedState::default().build_hasher();
+        crate::revision::Revisioned::revision(&self.chrome_ui.user_titles).hash(&mut stamp);
+        for card in &self.chrome_ui.published_titles {
+            card.hash(&mut stamp);
+        }
+        self.chrome_ui.forgotten_titles.is_empty().hash(&mut stamp);
+        self.chrome_ui.projects_collapsed.hash(&mut stamp);
+        self.settings.sidebar_width.to_bits().hash(&mut stamp);
+        self.settings.inspector_width.to_bits().hash(&mut stamp);
+        let fit = self.settings.inspector_fit;
+        for width in [
+            fit.narrow_width,
+            fit.medium_width,
+            fit.wide_width,
+            fit.wider_width,
+            fit.floating_width,
+        ] {
+            width.map(f32::to_bits).hash(&mut stamp);
+        }
+        let focused = self.workspace.focused();
+        focused.hash(&mut stamp);
+        focused
+            .is_some_and(|card| self.pane_inspectors.is_open(card))
+            .hash(&mut stamp);
+        self.inspector_choices_stamp().hash(&mut stamp);
+        self.context_sections.hash(&mut stamp);
+        self.sidebar_state.hash_saved_view(&mut stamp);
+        self.sidebar_state.active_worktree().hash(&mut stamp);
+        for (path, offset) in &self.worktree_offsets {
+            // The bytes: hashing a path takes it apart first.
+            path.as_os_str().hash(&mut stamp);
+            offset.to_bits().hash(&mut stamp);
+        }
+        for (channel, offset) in &self.channel_offsets {
+            channel.hash(&mut stamp);
+            offset.to_bits().hash(&mut stamp);
+        }
+        self.settings_ui.category.hash(&mut stamp);
+        self.settings_ui.search.hash(&mut stamp);
+        self.project_ui
+            .acknowledged_merged_worktree_notices
+            .hash(&mut stamp);
+        self.device_ui.disk_notice.seen.hash(&mut stamp);
+        self.slots_ui.slots.hash_saved(&mut stamp);
+        for card in self.put_away.cards() {
+            card.hash(&mut stamp);
+        }
+        self.window_geometry.frame().hash(&mut stamp);
+        self.slots_ui.installed.hash(&mut stamp);
+        self.durable.active_channel.hash(&mut stamp);
+        self.active_workspace.hash(&mut stamp);
+        self.remembered_focus().hash(&mut stamp);
+        stamp.finish()
     }
 
     /// The window's view as it is now, to be written off the event loop.

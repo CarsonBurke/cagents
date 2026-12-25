@@ -1,0 +1,293 @@
+//! The window's own view and the place it shows. The window's store has them
+//! too, but only after a second or so, and in two separate saves.
+
+use super::*;
+use crate::model::ChannelId;
+
+/// A [`Carry`].
+pub(super) const VIEW: &str = "window.view";
+/// A [`Strip`]. Apart from the view, as it moves with every frame of a scroll.
+pub(super) const STRIP: &str = "window.strip";
+
+#[derive(Serialize)]
+struct Carry<'a> {
+    view: Whole<'a>,
+    place: Place,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Found {
+    view: Option<serde_json::Value>,
+    place: Place,
+}
+
+/// How far the strip that the window shows is scrolled.
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Strip {
+    offset: Option<f32>,
+    /// It is the workspace's, and not the channel's or worktree's.
+    slots: bool,
+}
+
+/// Which strip the window shows, and the panes focused in it.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Place {
+    channel: Option<ChannelId>,
+    worktree: Option<PathBuf>,
+    /// The focused pane, in the workspace's strip or in the channel's or
+    /// worktree's.
+    focused: Option<CardId>,
+    /// The pane the channel or worktree goes back to.
+    returns_to: Option<CardId>,
+}
+
+impl Place {
+    /// Has `workspace` open here.
+    fn show(self, workspace: &mut WorkspaceState) {
+        let Self {
+            channel,
+            worktree,
+            focused,
+            returns_to,
+        } = self;
+        // One made in the last moments may never have reached the store.
+        if channel.is_some_and(|channel| !workspace.channels.iter().any(|kept| kept.id == channel))
+        {
+            return;
+        }
+        let is_open = |card: &CardId| {
+            (workspace.cards.iter()).any(|kept| kept.id == *card && kept.existence.is_open())
+        };
+        let focused = focused.filter(is_open);
+        let returns_to = returns_to.filter(is_open);
+        match (channel, &worktree) {
+            (Some(channel), _) => {
+                for kept in &mut workspace.channels {
+                    if kept.id == channel {
+                        kept.focused = returns_to;
+                    }
+                }
+            }
+            (None, Some(worktree)) => match returns_to {
+                Some(card) => {
+                    workspace.worktree_focus.insert(worktree.clone(), card);
+                }
+                None => {
+                    workspace.worktree_focus.remove(worktree);
+                }
+            },
+            (None, None) => {}
+        }
+        workspace.active_channel = channel;
+        workspace.active_worktree = worktree;
+        workspace.focused = focused;
+    }
+}
+
+impl State {
+    /// The view the window had last, which has `workspace` open at the place
+    /// it showed.
+    pub(in crate::app) fn take_view(
+        &mut self,
+        workspace: &mut WorkspaceState,
+    ) -> Option<WindowView> {
+        let (found, missed): (Found, bool) = self.found.take(CarriedKey::Window, VIEW)?;
+        if missed {
+            return None;
+        }
+        let mut view = WindowView::read(found.view?)
+            .inspect_err(|error| {
+                // Its words would quote the view.
+                let (line, column) = (error.line(), error.column());
+                tracing::warn!(line, column, "could not read a carried window view");
+            })
+            .ok()?;
+        if let Some((strip, false)) = self.found.take::<Strip>(CarriedKey::Window, STRIP)
+            && let Some(offset) = strip.offset
+        {
+            let Place {
+                channel, worktree, ..
+            } = &found.place;
+            view.scroll_strip(strip.slots, *channel, worktree.as_deref(), offset);
+        }
+        found.place.show(workspace);
+        Some(view)
+    }
+}
+
+impl Cagents {
+    pub(super) fn carry_view(&mut self) {
+        let strip = Strip {
+            offset: Some(self.workspace.camera().offset()),
+            slots: self.slots_ui.installed,
+        };
+        if self.carried.strip.replace(strip) != Some(strip) {
+            self.carried.set(CarriedKey::Window, STRIP, Some(&strip));
+        }
+        let stamp = self.window_view_stamp();
+        let same = self.carried.view.replace(stamp) == Some(stamp);
+        if same && cfg!(not(test)) {
+            return;
+        }
+        let view = self.capture_view_but_strip();
+        let carry = Carry {
+            view: Whole(&view),
+            place: self.shown_place(),
+        };
+        // Whatever a view gains has to move the stamp as well.
+        #[cfg(test)]
+        {
+            let now = serde_json::to_value(&carry).unwrap();
+            let before = self.carried.last_view.replace(now);
+            if same {
+                assert_eq!(self.carried.last_view, before);
+                return;
+            }
+        }
+        self.carried.set(CarriedKey::Window, VIEW, Some(&carry));
+    }
+
+    fn shown_place(&self) -> Place {
+        let own_strip = !self.slots_ui.installed;
+        Place {
+            channel: self.durable.active_channel,
+            worktree: self.active_workspace.clone(),
+            focused: self.workspace.focused(),
+            returns_to: if own_strip {
+                self.remembered_focus()
+            } else {
+                match (self.durable.active_channel, &self.active_workspace) {
+                    (Some(id), _) => (self.durable.channels.iter())
+                        .find(|channel| channel.id == id)
+                        .and_then(|channel| channel.focused),
+                    (None, Some(path)) => self.worktree_focus.get(path).copied(),
+                    (None, None) => None,
+                }
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::tests::alt_tab_test_app;
+    use super::*;
+    use crate::model::BootId;
+    use crate::workspace_widget::WorkspaceViewportEvent;
+
+    /// An update that changes nothing, which hands over what did before it.
+    fn settle(app: &mut Cagents) {
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Resized(1_600.0),
+        }));
+    }
+
+    /// The window is killed, and another process reads what it had on disk.
+    fn killed(app: &mut Cagents, store: &StateStore) -> State {
+        settle(app);
+        assert!(app.carried.flush());
+        std::mem::forget(std::mem::take(&mut app.carried));
+        State::open(store, app.durable.id)
+    }
+
+    fn store() -> (tempfile::TempDir, StateStore) {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("sessions.sqlite3");
+        let store = StateStore::open(database, BootId::new("test")).unwrap();
+        (directory, store)
+    }
+
+    #[test]
+    fn a_killed_window_opens_on_what_it_showed_rather_than_what_it_last_saved() {
+        let (_directory, store) = store();
+        let (mut app, channel) = alt_tab_test_app();
+        settle(&mut app);
+        let saved = app.durable.as_ref().clone();
+        let in_channel = saved.channels[0].cards[0];
+        let in_feature = saved.cards[1].id;
+        app.carried = State::open(&store, app.durable.id);
+
+        drop(app.navigate_to_channel(channel));
+        app.settings.sidebar_width = 301.0;
+        app.settings_ui.search = "theme".into();
+        let mut next = killed(&mut app, &store);
+        let mut workspace = saved.clone();
+        let view = next.take_view(&mut workspace).unwrap();
+        assert_eq!(view.sidebar_width.to_bits(), 301.0_f32.to_bits());
+        assert_eq!(view.settings_search, "theme");
+        assert_eq!(workspace.active_channel, Some(channel));
+        assert_eq!(workspace.focused, Some(in_channel));
+        assert_eq!(
+            view.channel_offsets.get(&channel),
+            Some(&app.workspace.camera().offset())
+        );
+
+        // The store has the channel by now, and the window goes on to a
+        // worktree.
+        let saved = workspace;
+        app.carried = next;
+        drop(app.select_worktree("/repo/feature".into(), false));
+        let mut workspace = saved;
+        killed(&mut app, &store).take_view(&mut workspace);
+        assert_eq!(workspace.active_channel, None);
+        assert_eq!(
+            workspace.active_worktree.as_deref(),
+            Some(Path::new("/repo/feature"))
+        );
+        assert_eq!(workspace.focused, Some(in_feature));
+        assert_eq!(
+            workspace.worktree_focus.get(Path::new("/repo/feature")),
+            Some(&in_feature)
+        );
+    }
+
+    #[test]
+    fn a_place_the_store_never_heard_of_leaves_the_one_it_has() {
+        let (app, channel) = alt_tab_test_app();
+        let mut workspace = app.durable.as_ref().clone();
+        workspace.active_channel = Some(channel);
+        let saved = workspace.clone();
+        Place {
+            channel: Some(ChannelId::new()),
+            ..Place::default()
+        }
+        .show(&mut workspace);
+        assert_eq!(workspace, saved);
+    }
+
+    #[test]
+    fn a_view_that_another_version_had_open_since_is_left() {
+        let (_directory, store) = store();
+        let (mut app, channel) = alt_tab_test_app();
+        settle(&mut app);
+        let mut workspace = app.durable.as_ref().clone();
+        let saved = workspace.clone();
+        app.carried = State::open(&store, app.durable.id);
+        drop(app.navigate_to_channel(channel));
+        drop(killed(&mut app, &store));
+        drop(Carried::open(&store, workspace.id, &[]).0.unwrap());
+        let mut next = State::open(&store, workspace.id);
+        assert!(next.take_view(&mut workspace).is_none());
+        assert_eq!(workspace, saved);
+    }
+
+    #[test]
+    fn a_view_keeps_what_only_another_version_knows_of_it() {
+        let (mut app, _) = alt_tab_test_app();
+        app.settings_ui.search = "before".into();
+        let mut saved = serde_json::to_value(Whole(&app.capture_window_view())).unwrap();
+        saved["later"] = serde_json::json!({"nested": [1, 2]});
+        saved["sidebar"]["later"] = serde_json::json!("kept");
+        let view = WindowView::read(saved).unwrap();
+        drop(app.restore_window_view(Some(view), None));
+        app.settings_ui.search = "after".into();
+        let again = serde_json::to_value(Whole(&app.capture_window_view())).unwrap();
+        assert_eq!(again["later"], serde_json::json!({"nested": [1, 2]}));
+        assert_eq!(again["sidebar"]["later"], "kept");
+        assert_eq!(again["settings_search"], "after");
+    }
+}

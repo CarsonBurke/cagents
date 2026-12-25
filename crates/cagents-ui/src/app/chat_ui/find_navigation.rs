@@ -139,6 +139,10 @@ enum List {
     Taken,
 }
 impl State {
+    /// Whether Find is open with the list of its matches.
+    pub(super) fn lists_matches(&self) -> bool {
+        self.list == List::Open
+    }
     #[cfg(test)]
     pub(super) fn pending(&self) -> bool {
         self.pending.is_some()
@@ -1173,6 +1177,25 @@ impl Cagents {
         runtime.search_for(last);
         runtime.find_navigation.whole.stay();
         self.find_wanted(target)
+    }
+    /// Opens Find with `query` as another process of the window left it, with
+    /// its list if that was `listed`. `None` where it is open already.
+    pub(super) fn reopen_find(
+        &mut self,
+        target: Target,
+        query: String,
+        listed: bool,
+    ) -> Option<Task<Message>> {
+        let runtime = self.chat_runtime_mut(target)?;
+        if runtime.find.is_some() {
+            return None;
+        }
+        runtime.find_navigation.last = query;
+        let opened = self.open_find(target);
+        if !listed && let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.find_navigation.list = List::Taken;
+        }
+        Some(opened)
     }
     /// Finds `query` and goes to its first match, as opening Find, typing it
     /// and pressing Enter does. The keyboard stays where it is.

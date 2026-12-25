@@ -1011,6 +1011,9 @@ pub struct State {
     /// Where the list of pull requests is scrolled, and how tall its view.
     browser_viewport: crate::interaction::ListScroll,
     browser_scroll_id: widget::Id,
+    /// What this pane's lists are named after, if it is the same one in every
+    /// process; see [`Self::name_lists_after_pane`].
+    lists_of: Option<String>,
     /// The pull request opened last, whose place in the list the reader keeps
     /// after it is closed, couldn't be read, or left the list.
     last_opened: Option<u64>,
@@ -1340,6 +1343,14 @@ impl State {
         Self::with_git(api, Arc::new(git))
     }
 
+    /// Names the lists after `pane`, which no other has and which is the same
+    /// in every process, so that they [keep their
+    /// place](crate::interaction::window_places()).
+    pub fn name_lists_after_pane(&mut self, pane: String) {
+        self.browser_scroll_id = widget::Id::new(format!("{pane}.pull-requests"));
+        self.lists_of = Some(pane);
+    }
+
     /// [`Self::new`] with Git chosen at run time, such as a device's.
     pub fn with_git(api: Arc<dyn GitHubReviewApi>, git: ReviewGit) -> Self {
         Self {
@@ -1380,6 +1391,7 @@ impl State {
             browser_keys: BTreeMap::new(),
             browser_viewport: crate::interaction::ListScroll::default(),
             browser_scroll_id: widget::Id::unique(),
+            lists_of: None,
             last_opened: None,
             browser_filter: BrowserFilter::default(),
             browser_held_at: 0,
@@ -3051,6 +3063,16 @@ impl State {
             .flatten()
     }
 
+    /// The lists of a pull request that has just been opened.
+    fn name_lists_after(&mut self, number: u64) {
+        if let Some(pane) = &self.lists_of {
+            self.file_scroll_id = widget::Id::new(format!("{pane}.pull-request.{number}.files"));
+            if let Some(description) = &mut self.description {
+                description.name_after(&format!("{pane}.pull-request.{number}"));
+            }
+        }
+    }
+
     fn open(&mut self, target: ReviewTarget) -> ActionTask {
         let number = target.pull_request.number;
         if self.reviews(&target.repository, &target.worktree, number) {
@@ -3072,6 +3094,7 @@ impl State {
             self.cache_dirty |= self.discussion.has_unwritten_drafts();
         }
         self.target = Some(target);
+        self.name_lists_after(number);
         self.last_opened = Some(number);
         self.return_to_viewed();
         self.load = LoadState::Loading;

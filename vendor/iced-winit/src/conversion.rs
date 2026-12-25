@@ -605,29 +605,37 @@ pub fn monitor_bounds(
     ))
 }
 
-/// Where a window opens, and how large, so that all of it can be reached: as
+/// `settings` for a window all of which can be reached: where and as large as
 /// asked while `monitors` show its corners, or else on the one that shows most
 /// of it, by default the first. A place from an earlier run can be on a monitor
 /// that is gone, or that has fewer pixels now.
 pub fn within(
     monitors: &[Rectangle],
-    position: window::Position,
-    size: Size,
-) -> (window::Position, Size) {
+    settings: window::Settings,
+) -> window::Settings {
     let Some(first) = monitors.first() else {
-        return (position, size);
+        return settings;
     };
+    // Its smallest size would undo the fit where the monitor has less.
     let fitting = |monitor: &Rectangle| {
-        Size::new(
-            size.width.min(monitor.width),
-            size.height.min(monitor.height),
-        )
+        let fit = |size: Size| {
+            Size::new(
+                size.width.min(monitor.width),
+                size.height.min(monitor.height),
+            )
+        };
+        (fit(settings.size), settings.min_size.map(fit))
     };
-    let window::Position::Specific(corner) = position else {
-        return (position, fitting(first));
+    let window::Position::Specific(corner) = settings.position else {
+        let (size, min_size) = fitting(first);
+        return window::Settings {
+            size,
+            min_size,
+            ..settings
+        };
     };
 
-    let window = Rectangle::new(corner, size);
+    let window = Rectangle::new(corner, settings.size);
     let right = window.x + (window.width - 1.0).max(0.0);
     let bottom = window.y + (window.height - 1.0).max(0.0);
     let shows_all = [
@@ -639,7 +647,7 @@ pub fn within(
     .into_iter()
     .all(|corner| monitors.iter().any(|monitor| monitor.contains(corner)));
     if shows_all {
-        return (position, size);
+        return settings;
     }
 
     let shown = |monitor: &Rectangle| {
@@ -654,7 +662,7 @@ pub fn within(
             most
         }
     });
-    let size = fitting(monitor);
+    let (size, min_size) = fitting(monitor);
     let along = |start: f32, length: f32, from: f32, room: f32| {
         start.min(from + room - length).max(from)
     };
@@ -662,7 +670,12 @@ pub fn within(
         along(window.x, size.width, monitor.x, monitor.width),
         along(window.y, size.height, monitor.y, monitor.height),
     );
-    (window::Position::Specific(corner), size)
+    window::Settings {
+        position: window::Position::Specific(corner),
+        size,
+        min_size,
+        ..settings
+    }
 }
 
 /// Converts a [`window::Mode`] into a [`winit`] fullscreen mode.

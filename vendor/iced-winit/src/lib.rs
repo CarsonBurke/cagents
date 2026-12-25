@@ -507,12 +507,8 @@ where
                                         .iter()
                                         .filter_map(conversion::monitor_bounds)
                                         .collect();
-                                    (settings.position, settings.size) =
-                                        conversion::within(
-                                            &monitors,
-                                            settings.position,
-                                            settings.size,
-                                        );
+                                    settings =
+                                        conversion::within(&monitors, settings);
                                 }
 
                                 let exit_on_close_request =
@@ -3122,13 +3118,15 @@ where
             }
             window::Action::GetMode(id, channel) => {
                 if let Some(window) = window_manager.get_mut(id) {
-                    let mode = if window.raw.is_visible().unwrap_or(true) {
-                        conversion::mode(window.raw.fullscreen())
+                    if window.raw.is_visible().unwrap_or(true) {
+                        x11_visibility.answer_mode(
+                            id,
+                            conversion::mode(window.raw.fullscreen()),
+                            channel,
+                        );
                     } else {
-                        core::window::Mode::Hidden
-                    };
-
-                    let _ = channel.send(mode);
+                        let _ = channel.send(core::window::Mode::Hidden);
+                    }
                 }
             }
             window::Action::ToggleMaximize(id) => {

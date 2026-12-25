@@ -52,7 +52,9 @@ pub enum Section {
 }
 
 /// What the workspace section shows of the active worktree.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum WorkspaceView {
     /// Source control: what is uncommitted, what the branch changes, and its
     /// history.
@@ -152,7 +154,7 @@ impl Section {
 /// workspace section's when that follows it, and holds the inspector's
 /// toggle, which stays where the closed inspector's toggle floats rather than
 /// moving or scrolling away.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Order([Section; Section::ALL.len()]);
 
 impl Default for Order {
@@ -268,7 +270,7 @@ impl<'de> serde::Deserialize<'de> for Order {
 /// Which sections are expanded, the order they stack in, and the workspace
 /// section's view. Kept with the window, so the inspector reopens as it was
 /// left.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Sections {
     /// Whether the Environment section lists the project, folder and
