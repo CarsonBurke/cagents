@@ -160,12 +160,12 @@ fn a_close_asks_when_the_file_changed_under_it() {
 }
 
 /// The save the close waited for has only the text of when it was asked for.
-/// Once autosave has the rest there is nothing left to ask, but the person
-/// went on working in the pane, so it stays.
+/// The person went on working in the pane, so it stays, and no question opens
+/// under their fingers.
 #[test]
-fn typing_on_after_closing_asks_and_never_closes_by_itself() {
+fn typing_on_after_closing_keeps_the_pane_open_without_a_question() {
     if isolated_test(
-        "app::tests::close_saves::typing_on_after_closing_asks_and_never_closes_by_itself",
+        "app::tests::close_saves::typing_on_after_closing_keeps_the_pane_open_without_a_question",
     ) {
         return;
     }
@@ -180,7 +180,14 @@ fn typing_on_after_closing_asks_and_never_closes_by_itself() {
     assert!(text.contains("typed") && text.contains("more"), "{text:?}");
     let finished = message_of(&executor, save, is_finished);
     drop(app.update(finished));
-    assert!(asks(&app));
+    assert!(!app.modal_is_open());
+    assert!(app.dialogs.dirty_repository_close.is_none());
+    assert!(!is_closing(&app, card));
+    assert!(says(&app, "stays open because you went on typing."));
+    assert_eq!(
+        repository_runtime(&app, card).editor_text().as_deref(),
+        Some(text.as_str())
+    );
 
     let later = repository_task(repository_runtime_mut(&mut app, card).auto_save_now(card));
     let due = message_of(&executor, later, is_due);
@@ -188,8 +195,63 @@ fn typing_on_after_closing_asks_and_never_closes_by_itself() {
     let finished = message_of(&executor, save, is_finished);
     drop(app.update(finished));
     assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), text);
-    assert!(app.dialogs.dirty_repository_close.is_none());
     assert!(!is_closing(&app, card));
+}
+
+/// The pane tells of the failure, and still nothing opens over the typing.
+#[test]
+fn typing_on_while_the_save_fails_keeps_the_pane_and_its_text() {
+    if isolated_test(
+        "app::tests::close_saves::typing_on_while_the_save_fails_keeps_the_pane_and_its_text",
+    ) {
+        return;
+    }
+    let executor = current_thread_runtime();
+    let _entered = executor.enter();
+    let (mut app, card, fixture) = just_typed();
+    let close = app.update(Message::CloseCard(card));
+    let due = message_of(&executor, close, is_due);
+    let save = app.update(due);
+    type_text(&mut app, card, "more\n");
+    std::fs::remove_file(&fixture.path).unwrap();
+    let finished = message_of(&executor, save, is_finished);
+    drop(app.update(finished));
+    assert!(!app.modal_is_open());
+    assert!(!is_closing(&app, card));
+    let runtime = repository_runtime(&app, card);
+    assert!(runtime.is_dirty() && runtime.save_error().is_some());
+    assert!(runtime.editor_text().unwrap().contains("more"));
+}
+
+/// A pane with nothing unsaved is reserved at once and removed a moment
+/// later. What was typed in between is settled before it goes.
+#[test]
+fn text_typed_before_a_close_is_committed_is_not_lost() {
+    if isolated_test("app::tests::close_saves::text_typed_before_a_close_is_committed_is_not_lost")
+    {
+        return;
+    }
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let _fixture = CloseSaveFixture::install(&mut app, card);
+    drop(app.update(Message::CloseCard(card)));
+    assert_eq!(
+        app.workspace
+            .pending_close()
+            .map(|pending| pending.unmounting),
+        Some(card)
+    );
+    CloseSaveFixture::edit(&mut app, card, "typed\n");
+    drop(app.update(Message::CommitClose(card)));
+
+    // Autosave is off here, so it is asked about.
+    assert!(asks(&app));
+    assert!(app.workspace.pending_close().is_none());
+    assert!(!is_closing(&app, card));
+    assert_eq!(
+        repository_runtime(&app, card).editor_text().as_deref(),
+        Some("typed\n")
+    );
 }
 
 #[test]
@@ -282,9 +344,19 @@ fn quitting_just_after_typing_saves_the_text_first() {
         CloseSaveFixture::assert_saving(&app, card);
         assert!(!app.modal_is_open(), "already running: {running}");
         assert!(app.window_exit.window_close_save.is_none());
-        // Pressed again, it goes on as it was.
-        drop(app.update(Message::WindowCloseRequested(window)));
-        assert!(!app.modal_is_open(), "already running: {running}");
+        // Pressed again, it goes on as it was, and says what it waits for
+        // each time, also once that was put away.
+        for _ in 0..2 {
+            drop(app.update(Message::WindowCloseRequested(window)));
+            assert!(!app.modal_is_open(), "already running: {running}");
+            let told = app
+                .notices
+                .answers()
+                .find(|entry| entry.notice.message.contains("The window closes once"))
+                .map(|entry| entry.id);
+            app.notices
+                .put_away(told.expect("the wait is told on each press"));
+        }
 
         let finished = message_of(&executor, save, is_finished);
         drop(app.update(finished));
@@ -298,11 +370,12 @@ fn quitting_just_after_typing_saves_the_text_first() {
 }
 
 /// The window goes on while a group's first editor is saved, so one that had
-/// nothing unsaved when the group was closed may have by then.
+/// nothing unsaved when the group was closed may have by then. The person is
+/// typing there, so the group stays and no question opens.
 #[test]
-fn a_group_asks_about_text_typed_while_another_of_its_panes_was_saved() {
+fn a_group_stays_for_text_typed_while_another_of_its_panes_was_saved() {
     if isolated_test(
-        "app::tests::close_saves::a_group_asks_about_text_typed_while_another_of_its_panes_was_saved",
+        "app::tests::close_saves::a_group_stays_for_text_typed_while_another_of_its_panes_was_saved",
     ) {
         return;
     }
@@ -334,10 +407,9 @@ fn a_group_asks_about_text_typed_while_another_of_its_panes_was_saved() {
     let finished = message_of(&executor, save, is_finished);
     drop(app.update(finished));
 
-    assert!(asks(&app));
-    assert_eq!(
-        app.dialogs.dirty_close_question().map(|close| close.card),
-        Some(second)
-    );
-    assert!(app.card_state(first).unwrap().existence.is_open());
+    assert!(!app.modal_is_open());
+    assert!(app.dialogs.dirty_repository_close.is_none());
+    assert!(app.chrome_ui.closing_group.is_empty());
+    assert!(says(&app, "stays open because you went on typing."));
+    assert!(!is_closing(&app, first) && !is_closing(&app, second));
 }

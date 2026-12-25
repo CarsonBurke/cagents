@@ -508,11 +508,7 @@ pub(super) enum DirtyCloseStage {
         attempt: u64,
     },
     /// A dialog asks what to do with the text.
-    Asking {
-        /// The person went on typing after asking for the close, so once
-        /// autosave has the text the pane stays.
-        typed_on: bool,
-    },
+    Asking,
 }
 
 pub(super) struct DirtyRepositoryClose {

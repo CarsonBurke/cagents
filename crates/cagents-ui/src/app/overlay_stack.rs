@@ -1287,7 +1287,7 @@ mod tests {
             intent: DirtyCloseIntent::PaneGroup,
             restore_card: None,
             focused: DirtyCloseControl::Cancel,
-            stage: DirtyCloseStage::Asking { typed_on: false },
+            stage: DirtyCloseStage::Asking,
         });
         assert_eq!(app.top_modal(), Some(ModalLayer::DirtyRepositoryClose));
         assert!(app.dismiss_top_modal_on_escape(false).is_some());

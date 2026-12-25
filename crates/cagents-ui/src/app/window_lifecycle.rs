@@ -911,10 +911,11 @@ impl Cagents {
         }
         // A file autosave is writing now is waited for like one it has still to
         // write. Whatever else holds the window is asked about after that.
-        if let Some(saving) = self.dirty_window_editors().find(|card| {
+        let saving = self.dirty_window_editors().find(|card| {
             matches!(self.cards.get(card),
                 Some(CardRuntime::Repository(runtime)) if runtime.saving_all_text())
-        }) {
+        });
+        if let Some(saving) = saving {
             let mut dirty: VecDeque<_> = self.dirty_window_editors().collect();
             dirty.retain(|card| *card != saving);
             dirty.push_front(saving);
@@ -1401,14 +1402,13 @@ impl Cagents {
             intent,
             focused: DirtyCloseControl::Cancel,
             restore_card,
-            stage: DirtyCloseStage::Asking { typed_on: false },
+            stage: DirtyCloseStage::Asking,
         })
     }
 
     /// Lets autosave write the text of the editor `close` has come to, where
     /// that is all it needs, and otherwise asks what to do with it.
     fn save_or_ask(&mut self, mut close: DirtyRepositoryClose) -> Task<Message> {
-        close.stage = DirtyCloseStage::Asking { typed_on: false };
         let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&close.card) else {
             return self.ask_dirty_close(close);
         };
@@ -1431,6 +1431,7 @@ impl Cagents {
 
     /// Opens the question about the editor `close` has come to, on Cancel.
     fn ask_dirty_close(&mut self, mut close: DirtyRepositoryClose) -> Task<Message> {
+        close.stage = DirtyCloseStage::Asking;
         close.focused = DirtyCloseControl::Cancel;
         let focus = dirty_close_control_id(close.card, close.focused);
         self.dialogs.dirty_repository_close = Some(close);
@@ -1441,7 +1442,8 @@ impl Cagents {
     /// `ended` says that a save of it is over, or did not start.
     ///
     /// Nothing closes over text the person typed after asking for the close,
-    /// saved or not: they are asked, or the pane stays.
+    /// saved or not. Nor are they asked about it: a dialog opening under their
+    /// fingers would take the next keys, and those can press Discard.
     pub(super) fn settle_dirty_close(&mut self, ended: bool) -> Task<Message> {
         let Some((card, stage)) = self
             .dialogs
@@ -1451,9 +1453,6 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let (saving, unresolved) = self.cards.get(&card).map_or((false, false), |runtime| {
-            (runtime.is_saving(), runtime.blocks_navigation())
-        });
         match stage {
             DirtyCloseStage::Saving { revision, .. } => {
                 let typed_on = match self.cards.get(&card) {
@@ -1462,27 +1461,47 @@ impl Cagents {
                         .is_some_and(|current| Some(current) != revision),
                     _ => false,
                 };
-                if saving || !(ended || typed_on) {
+                if self.cards.get(&card).is_some_and(CardRuntime::is_saving) || !(ended || typed_on)
+                {
                     return Task::none();
                 }
-                if typed_on && !unresolved {
-                    // They are in the pane already, so the keyboard stays.
+                if typed_on {
                     if let Some(close) = self.dialogs.dirty_repository_close.take() {
-                        self.forget_dirty_close(close.intent);
+                        self.keep_for_typing(close.intent, card);
                     }
                     return Task::none();
                 }
-                if let Some(close) = self.dialogs.dirty_repository_close.as_mut() {
-                    close.stage = DirtyCloseStage::Asking { typed_on };
-                }
                 self.advance_dirty_close()
             }
-            DirtyCloseStage::Asking { typed_on: true } if ended && !unresolved => {
-                self.cancel_dirty_close()
-            }
-            DirtyCloseStage::Asking { .. } if ended => self.advance_dirty_close(),
-            DirtyCloseStage::Asking { .. } => Task::none(),
+            DirtyCloseStage::Asking if ended => self.advance_dirty_close(),
+            DirtyCloseStage::Asking => Task::none(),
         }
+    }
+
+    /// Gives up what `intent` had still to do because the person went on
+    /// typing in `card`, and says so. The keyboard stays where they type, and
+    /// a save that failed is told in the pane.
+    fn keep_for_typing(&mut self, intent: DirtyCloseIntent, card: CardId) {
+        self.forget_dirty_close(intent);
+        let message = match intent {
+            DirtyCloseIntent::Card(_) | DirtyCloseIntent::PaneGroup => {
+                let subject = self.notice_pane_subject(card);
+                format!("{subject} stays open because you went on typing.")
+            }
+            DirtyCloseIntent::Application(_) => {
+                let name = self.pane_name(card);
+                format!("The window stays open because you went on typing in {name}.")
+            }
+            DirtyCloseIntent::Channel(_) => {
+                let name = self.pane_name(card);
+                format!("The channel was kept because you went on typing in {name}.")
+            }
+            DirtyCloseIntent::SelectedChannels => {
+                let name = self.pane_name(card);
+                format!("The channels were kept because you went on typing in {name}.")
+            }
+        };
+        self.report_notice(TransientNotice::warning(Raised::Asked, message));
     }
 
     /// Says what is held up once a save takes long enough to wonder about, or
@@ -1503,6 +1522,12 @@ impl Cagents {
         if !self.cards.get(&card).is_some_and(CardRuntime::is_saving) {
             return self.settle_dirty_close(true);
         }
+        self.report_close_saves(card, intent);
+        Task::none()
+    }
+
+    /// Says what happens once `card` has been saved.
+    fn report_close_saves(&mut self, card: CardId, intent: DirtyCloseIntent) {
         let name = self.pane_name(card);
         let message = match intent {
             DirtyCloseIntent::Card(_) | DirtyCloseIntent::PaneGroup => {
@@ -1522,12 +1547,11 @@ impl Cagents {
             Wait::Save(card),
             TransientNotice::new(Raised::Asked, NoticeSeverity::Progress, message),
         );
-        Task::none()
     }
 
     /// Turns away something that needs the pending close out of the way while
-    /// that waits for a save, and says so. The window closing already needs no
-    /// saying again.
+    /// that waits for a save, and says so. While the window waits to close,
+    /// each further try says what it waits for, even once put away.
     pub(super) fn refuse_while_close_saves(&mut self) -> bool {
         let Some((card, intent)) = self
             .dialogs
@@ -1536,7 +1560,10 @@ impl Cagents {
         else {
             return false;
         };
-        if !matches!(intent, DirtyCloseIntent::Application(_)) {
+        if matches!(intent, DirtyCloseIntent::Application(_)) {
+            self.resolve_notice(NoticeKey::Wait(Wait::Save(card)));
+            self.report_close_saves(card, intent);
+        } else {
             let name = self.pane_name(card);
             self.report_wait(
                 Wait::Save(card),
@@ -1593,6 +1620,16 @@ impl Cagents {
             && !self.terminal_close_state.closed_cards.contains(&id)
         {
             return self.begin_card_close(id);
+        }
+        // Typed in between the close and its commit: the text is settled
+        // first, like any other the close would lose.
+        if self
+            .cards
+            .get(&id)
+            .is_some_and(CardRuntime::blocks_navigation)
+        {
+            self.abandon_removal(id);
+            return self.dispatch(Message::CloseCard(id));
         }
         match self.commit_card_removal(id, None) {
             Some(task) => task,
@@ -1662,6 +1699,7 @@ impl Cagents {
         let Some(mut close) = self.dialogs.dirty_repository_close.take() else {
             return Task::none();
         };
+        let window_went_on = close.is_saving_first();
         // Every close resolution is revalidated at this boundary. In
         // particular, discarding an editor buffer cannot clear an unresolved
         // post-persist durability warning, and no stale control message may
@@ -1681,8 +1719,9 @@ impl Cagents {
         if close.next_unresolved(unresolved).is_some() {
             return self.save_or_ask(close);
         }
-        // The window went on while a save ran, so a pane of the group that had
-        // nothing unsaved then may have now.
+        // A pane of the group that had nothing unsaved when the group was
+        // closed may have now, if the window went on while a save ran. The
+        // person is typing there, so it isn't asked about either.
         if close.intent == DirtyCloseIntent::PaneGroup
             && let Some(card) = self
                 .chrome_ui
@@ -1691,6 +1730,10 @@ impl Cagents {
                 .copied()
                 .find(|card| unresolved(*card))
         {
+            if window_went_on {
+                self.keep_for_typing(close.intent, card);
+                return Task::none();
+            }
             close.card = card;
             return self.save_or_ask(close);
         }

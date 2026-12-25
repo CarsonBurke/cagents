@@ -1881,7 +1881,8 @@ the moment an alert is sent can lose or repeat it.
 - Files save automatically after a pause. Conflicts, save errors, and
   durability warnings stop autosave and stay visible; autosave never silently
   overwrites external changes. Closing a pane or the window just after typing
-  saves first, and asks only if that fails or you go on typing. Turn off
+  saves first, and asks only if that fails. If you go on typing, it stays
+  open. Turn off
   **Save files automatically** in Settings to save manually.
 - Unsaved edits are kept in a private file on this computer while you type. If
   the app or the computer goes down, opening the file again brings them back

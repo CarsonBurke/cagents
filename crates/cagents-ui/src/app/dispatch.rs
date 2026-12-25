@@ -1908,10 +1908,6 @@ impl Cagents {
                 if !self.prepare_editor_save(id) {
                     return Task::none();
                 }
-                // Answered, so the close goes on once this save lands.
-                if let Some(close) = self.dialogs.dirty_repository_close.as_mut() {
-                    close.stage = DirtyCloseStage::Asking { typed_on: false };
-                }
                 match self.cards.get_mut(&id) {
                     Some(CardRuntime::Repository(runtime)) => repository_task(runtime.request_save(id, matches!(action, Message::OverwriteAndCloseRepository(_)))),
                     _ => Task::none(),
