@@ -1242,7 +1242,7 @@ mod tests {
         let (mut app, card, attempt, target) = resumed_to_page(Provider::Claude);
         assert!(
             chat_runtime(&app, card)
-                .composer_action_rows(false)
+                .composer_action_rows(false, false)
                 .contains(&(ComposerRow::Attach, true)),
             "attaching is offered meanwhile"
         );
