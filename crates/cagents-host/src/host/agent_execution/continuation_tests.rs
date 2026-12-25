@@ -1523,6 +1523,132 @@ fn a_question_leaves_the_wait_as_it_was() {
     chat.assert_goes_on_where_it_is();
 }
 
+/// The person stopped it, and asking for the goal takes nothing of that back.
+#[test]
+fn a_question_leaves_a_stop_as_it_was() {
+    if isolated("host::agent_execution::continuation::tests::a_question_leaves_a_stop_as_it_was")
+        .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting_in_codex();
+    let id = chat.chat.id;
+    let (chats, _writer) = unfinished::Handle::at(&chat.root.join("chats.sqlite3")).unwrap();
+    chat.host.services().set_unfinished(Some(chats));
+    let halted = || {
+        with_registry(&chat.host, |registry| {
+            unfinished::is_halted(&chat.host, registry, id)
+        })
+    };
+    chat.plan(Some(LimitWaitChange::Stop));
+    assert_eq!(halted(), Ok(Some(true)));
+    chat.command(
+        id,
+        Command::Slash {
+            command: "/goal".into(),
+        },
+    );
+    chat.prompt(id, "/goal");
+    assert_eq!(halted(), Ok(Some(true)));
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Ended));
+    chat.account_is_back();
+    chat.assert_rests();
+
+    // Telling it something does.
+    chat.prompt(id, "/goal clear");
+    assert_eq!(halted(), Ok(Some(false)));
+}
+
+/// Only a command that directs the agent takes it over from its owner.
+#[test]
+fn a_question_leaves_an_agent_to_its_owner() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_question_leaves_an_agent_to_its_owner",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (sockets, host, mut request, path) = fixture_with_codex_listener();
+    let root = path.parent().unwrap().to_owned();
+    let accounts = Limited::open_for(&host, Provider::Codex);
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    serve_codex(&root, accounts.default.resolved_home().unwrap());
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Codex;
+    spec.account = Some(accounts.default.id());
+    let courier = Some(Courier::start(&host).unwrap());
+    let run = submitted(&host, request);
+    assert_eq!(run_ended(&host, run.id).state, RunState::Succeeded);
+    let id = session(&host, run.agent);
+    let shown = {
+        let mut state = host.lock().unwrap();
+        let record = state.chats.get_mut(&id).unwrap();
+        record.stream().subscribers.insert(WINDOW, false);
+        record.current_session()
+    };
+    let chat = Limited {
+        host,
+        root,
+        accounts,
+        chat: shown,
+        conversation: OnceLock::new(),
+        courier,
+        sockets: Some(sockets),
+    };
+    let taken = || {
+        with_registry(&chat.host, |registry| {
+            registry.agent_is_interactive(run.agent)
+        })
+    };
+    chat.prompt(id, "/goal");
+    assert_eq!(taken(), Ok(false));
+    chat.prompt(id, "/goal clear");
+    assert_eq!(taken(), Ok(true));
+}
+
+/// A message takes a move back that the daemon began. A question doesn't, so
+/// it is told to come again instead.
+#[test]
+fn a_question_during_a_move_is_refused_and_leaves_the_move() {
+    if isolated("host::agent_execution::continuation::tests::a_question_during_a_move_is_refused_and_leaves_the_move").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_in_codex();
+    let id = chat.chat.id;
+    let courier = chat.continuations();
+    courier.continuations().state().moving = Some(Moving {
+        source: id,
+        turn: Turn::of(&chat.host, id),
+        successor: None,
+        ..moving_to(id)
+    });
+    chat.host
+        .lock()
+        .unwrap()
+        .account_moves
+        .insert(id, TerminalId::new());
+    let refused = process_request(
+        &chat.host,
+        WINDOW,
+        ClientRequest::ChatCommand {
+            chat_id: id,
+            command: Command::Slash {
+                command: "/goal".into(),
+            },
+        },
+    )
+    .map(drop)
+    .unwrap_err();
+    assert_eq!(refused.message, super::super::CHANGING_ACCOUNTS);
+    let moving = courier.continuations().state().moving.take().unwrap();
+    assert!(!moving.wrote);
+    chat.host.lock().unwrap().account_moves.remove(&id);
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+}
+
 #[test]
 fn clearing_the_goal_ends_the_wait() {
     if isolated("host::agent_execution::continuation::tests::clearing_the_goal_ends_the_wait")
