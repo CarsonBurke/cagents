@@ -3713,9 +3713,27 @@ impl Cagents {
         });
     }
 
+    /// Files and shows what an update that owes no projection said: a gate's
+    /// refusal, or a handler's reason for returning early. Nothing else would
+    /// before the next update that projects, and until then a later notice
+    /// could replace it. It settles the notices alone, as they are drawn from
+    /// their log rather than from anything projected.
+    fn show_unprojected_notice(&mut self, notice_control: Option<NoticeSeverity>) -> Task<Message> {
+        self.report_status_notice();
+        self.resolve_card_notices();
+        self.settle_notice_row();
+        self.settle_notice_details();
+        self.sync_notice_countdown();
+        // In this order, as after a projection.
+        let control = self.retire_notice_control(notice_control);
+        Task::batch([control, self.reconcile_notice_popup()])
+    }
+
     /// Projects, once, what this update's message and those its handlers
     /// dispatched within it owe, then settles what every update leaves
     /// behind: notices, the close queue, attention and keyboard focus.
+    /// A message refused, or left by its handler, before it owed a projection
+    /// gets none; what it said is still filed and shown.
     pub(super) fn finish_update(
         &mut self,
         task: Task<Message>,
@@ -3733,7 +3751,10 @@ impl Cagents {
         #[rustfmt::skip]
         let task = (|| {
         let Some(OwedProjection { mut projection, mut camera_only, reconcile_row_selection, model_update, save_view }) = self.owed_projection.take() else {
-            return task;
+            if self.status.is_none() {
+                return task;
+            }
+            return Task::batch([task, self.show_unprojected_notice(notice_control)]);
         };
         let scoped_source = matches!(projection, Projection::ScopedChrome(_))
             .then(|| Arc::downgrade(&self.durable));
@@ -3907,6 +3928,7 @@ impl Cagents {
             projection_stage!("chat_limit_accounts", self.refresh_chat_limit_accounts());
         let signed_in = projection_stage!("chat_sign_ins", self.check_signed_in_chats());
         let saved_views = projection_stage!("chat_saved_views", self.open_saved_views());
+        let arrived = projection_stage!("resume_arrival", self.arrive_from_resume());
         // After everything above that may open, end or close a terminal or
         // change the accounts, so the frame looks the sign-ins up.
         let sign_ins = projection_stage!("sign_ins", self.sync_sign_ins());
@@ -3935,6 +3957,7 @@ impl Cagents {
             sign_in_return,
             settled_sign_ins,
             saved_views,
+            arrived,
             installs,
             start_page,
         ])

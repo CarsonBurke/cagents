@@ -318,6 +318,7 @@ pub(super) fn refusal(
     };
     if let Some(agent) = pane_agent(db, pane)?
         && !current_agent_process(&agent, pane)
+        && !reads_ended_run(db, &agent, pane)?
     {
         return Ok(Some(
             "The agent pane changed process; refresh before moving it".into(),
@@ -383,6 +384,24 @@ fn current_agent_process(
             .console
             .as_ref()
             .is_some_and(|console| HostedSession::Terminal(console.clone()).same_process(&source))
+}
+
+/// Whether `pane` shows the saved transcript of `agent`'s ended run. It names
+/// the daemon that opened it, while the agent keeps the one that ran it.
+fn reads_ended_run(
+    db: &Connection,
+    agent: &crate::agent_execution::Agent,
+    pane: &crate::workspace_model::views::Pane,
+) -> Result<bool, String> {
+    use crate::agent_execution::{HostedSession, Origin};
+    let (crate::model::CardKind::Chat(reader), Some(HostedSession::Chat(source))) =
+        (&pane.kind, &agent.session)
+    else {
+        return Ok(false);
+    };
+    Ok(matches!(agent.origin, Origin::Automation { .. })
+        && reader.is_saved_history_projection_of(source)
+        && super::execution::process_ended(db, agent.id)?)
 }
 
 /// Publish the exact bound surface with the shared view's ordinary insertion
@@ -590,7 +609,7 @@ fn transfer_agent(
     recorder: &mut Recorder,
 ) -> Result<(), String> {
     if let Some(mut agent) = pane_agent(db, pane)? {
-        if !current_agent_process(&agent, pane) {
+        if !current_agent_process(&agent, pane) && !reads_ended_run(db, &agent, pane)? {
             return Err("The agent pane changed process; refresh before moving it".into());
         }
         // A native agent can also own a separately saved console pane. Its
@@ -733,7 +752,7 @@ fn agent_retirement_view(
     agent: &crate::agent_execution::Agent,
 ) -> Result<Option<View>, String> {
     use crate::{
-        agent_execution::{HostedSession, Origin},
+        agent_execution::HostedSession,
         model::{CardId, CardKind},
     };
     let id = CardId::from_uuid(agent.id.as_uuid());
@@ -757,14 +776,8 @@ fn agent_retirement_view(
             .console
             .as_ref()
             .is_some_and(|source| HostedSession::Terminal(source.clone()).same_process(&current));
-    let retained = if retained {
+    let retained = if retained || reads_ended_run(db, agent, pane)? {
         true
-    } else if let (CardKind::Chat(reader), Some(HostedSession::Chat(source))) =
-        (&pane.kind, &agent.session)
-    {
-        matches!(agent.origin, Origin::Automation { .. })
-            && reader.is_saved_history_projection_of(source)
-            && super::execution::process_ended(db, agent.id)?
     } else if let CardKind::Terminal(ended) = &pane.kind {
         let original = agent
             .session
@@ -1616,7 +1629,7 @@ fn adopt_authenticated_pane(
             if retained.contains(&HostedSession::Chat(current.clone()))
                 && (crate::chat::is_upgrade_recovery(current, next)
                     || crate::chat::is_upgrade_identity_learning(current, next)
-                    || super::execution::confirmed_identity_update(current, next)) =>
+                    || super::execution::checkpoint_identity_update(current, next)) =>
         {
             CardKind::Chat(next.clone())
         }

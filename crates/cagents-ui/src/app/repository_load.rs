@@ -310,6 +310,12 @@ pub(super) fn discover_checkout_error(
     if let DiscoverError::GitDiscoveryFailed { diagnostic, .. } = &error
         && let Some(command) = trusting_command(path, diagnostic)
     {
+        if command.contains('*') {
+            // Not a command for exactly one folder. The cause repeats it.
+            return RepositoryLoadError::plain(format!(
+                "Another user owns {shown}, so Git won't read it. Open a copy that you own instead."
+            ));
+        }
         return RepositoryLoadError::with_cause(
             format!(
                 "Another user owns {shown}, so Git won't read it. If you trust it, run {command} in a terminal, then try again."
