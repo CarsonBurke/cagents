@@ -1,4 +1,4 @@
-//! Bringing back worktrees whose deletion saved unsaved work, from the notice
+//! Bringing back worktrees whose deletion saved what they held, from the notice
 //! that said so. `cagents work restore` does the same from a terminal.
 use super::notice_row::NoticeAction;
 use super::worktree_deletion::{self, Saved};
@@ -6,7 +6,7 @@ use super::*;
 use crate::device_service::WorktreeDeletionError as Unrestored;
 use crate::work::{Restore, Restored};
 
-/// A deleted worktree that can be made again with its unsaved work.
+/// A deleted worktree that can be made again with what it held.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Deleted {
     pub(super) project: ProjectId,
@@ -49,7 +49,7 @@ fn restore_each(
                     project: deleted.repository.clone(),
                     snapshot: snapshot.clone(),
                 })
-                .and_then(|restored| restored.ok_or_else(|| Unrestored::Refused(OUTDATED.into()))),
+                .and_then(|restored| restored.ok_or_else(|| Unrestored::Refused(outdated()))),
                 None => Err(Unrestored::Refused(
                     "The name of its snapshot was lost with the connection".into(),
                 )),
@@ -59,13 +59,23 @@ fn restore_each(
         .collect()
 }
 
-const OUTDATED: &str = "cagents' background service is older than this window. Restart it, then \
-     try again";
+fn outdated() -> String {
+    crate::device_service::selected_outdated("can't restore worktrees")
+}
 
 fn named(deleted: &[Deleted]) -> String {
     match deleted {
         [one] => one.label.clone(),
         several => format!("{} worktrees", several.len()),
+    }
+}
+
+/// Says that unsaved work comes back too, where any was saved.
+fn with_work(deleted: &[Deleted]) -> &'static str {
+    if deleted.iter().any(|deleted| deleted.saved.unsaved()) {
+        " with the unsaved work"
+    } else {
+        ""
     }
 }
 
@@ -79,6 +89,15 @@ fn report(results: &[(Deleted, Result<Restored, Unrestored>)]) -> TransientNotic
                 back.push(deleted.clone());
                 let note = restored.note.as_ref();
                 notes.extend(note.map(|note| format!("{}: {note}.", deleted.label)));
+                // Said of one that is alone in the message itself.
+                if results.len() > 1
+                    && let Some(ignored) = &deleted.saved.ignored
+                {
+                    notes.push(format!(
+                        "{}: its ignored files didn't come back: {ignored}.",
+                        deleted.label
+                    ));
+                }
                 continue;
             }
             Err(Unrestored::Unanswered(error)) => {
@@ -92,14 +111,34 @@ fn report(results: &[(Deleted, Result<Restored, Unrestored>)]) -> TransientNotic
         }
     }
     if reasons.is_empty() {
-        let notice = TransientNotice::success(
+        // No snapshot has them, so they are to be made or copied again.
+        let left_out = match &back[..] {
+            [one] => one
+                .saved
+                .ignored
+                .as_ref()
+                .map(|ignored| format!(", but not its ignored files: {ignored}")),
+            several => several
+                .iter()
+                .any(|deleted| deleted.saved.ignored.is_some())
+                .then(|| ", but not their ignored files".to_owned()),
+        };
+        let mut notice = TransientNotice::success(
             Raised::Asked,
-            format!("Restored {} with the unsaved work.", named(&back)),
+            format!(
+                "Restored {}{}{}.",
+                named(&back),
+                with_work(&back),
+                left_out.as_deref().unwrap_or_default()
+            ),
         );
+        if left_out.is_some() || !notes.is_empty() {
+            notice = notice.until_dismissed();
+        }
         return if notes.is_empty() {
             notice
         } else {
-            notice.with_details(notes.join("\n")).until_dismissed()
+            notice.with_details(notes.join("\n"))
         };
     }
     let mut message = match (&back[..], &failed[..]) {
@@ -175,44 +214,66 @@ impl Cagents {
             } else {
                 "Restore"
             },
-            format!("Restore {} with the unsaved work", named(deleted)),
+            format!("Restore {}{}", named(deleted), with_work(deleted)),
             id,
             Message::WorktreeRestore(Action::Restore(offer)),
         ))
     }
 
+    /// Starts what the notice of `offer` was pressed for. Apart from it, where
+    /// the keyboard goes as that button does.
+    fn restore_offered(&mut self, offer: uuid::Uuid) -> (Task<Message>, Task<Message>) {
+        // Out of reach until it is answered, so it runs once. Nor does
+        // a deletion that ends meanwhile offer these again.
+        let Some(deleted) = self.project_ui.restorable.remove(&offer) else {
+            return (Task::none(), Task::none());
+        };
+        self.project_ui
+            .saved_work
+            .retain(|saved| !deleted.contains(saved));
+        self.project_ui.deleted.retain(|gone| {
+            !deleted.iter().any(|deleted| {
+                deleted.project == gone.project
+                    && deleted.label == gone.label
+                    && deleted.saved.refname == gone.snapshot
+            })
+        });
+        self.status = Some(TransientNotice::progress(
+            Raised::Asked,
+            NoticeKey::WorktreeRestore(offer),
+            format!("Restoring {}…", named(&deleted)),
+        ));
+        // Its button is gone from the status bar. In Notices the list
+        // is still there to go on in.
+        let keyboard = if crate::interaction::pointer_pressed_last()
+            || self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices)
+        {
+            Task::none()
+        } else {
+            self.keyboard_after_answer()
+        };
+        let restored = cosmic::task::future(async move {
+            let asked = deleted.clone();
+            let results = tokio::task::spawn_blocking(move || {
+                restore_each(asked, crate::device_service::request_worktree_restore)
+            })
+            .await
+            .unwrap_or_else(|error| {
+                deleted
+                    .into_iter()
+                    .map(|deleted| (deleted, Err(Unrestored::Unanswered(error.to_string()))))
+                    .collect()
+            });
+            Message::WorktreeRestore(Action::Finished { offer, results })
+        });
+        (keyboard, restored)
+    }
+
     pub(super) fn update_worktree_restore(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Restore(offer) => {
-                // Out of reach until it is answered, so it runs once. Nor does
-                // a deletion that ends meanwhile offer these again.
-                let Some(deleted) = self.project_ui.restorable.remove(&offer) else {
-                    return Task::none();
-                };
-                self.project_ui
-                    .saved_work
-                    .retain(|saved| !deleted.contains(saved));
-                self.status = Some(TransientNotice::progress(
-                    Raised::Asked,
-                    NoticeKey::WorktreeRestore(offer),
-                    format!("Restoring {}…", named(&deleted)),
-                ));
-                cosmic::task::future(async move {
-                    let asked = deleted.clone();
-                    let results = tokio::task::spawn_blocking(move || {
-                        restore_each(asked, crate::device_service::request_worktree_restore)
-                    })
-                    .await
-                    .unwrap_or_else(|error| {
-                        deleted
-                            .into_iter()
-                            .map(|deleted| {
-                                (deleted, Err(Unrestored::Unanswered(error.to_string())))
-                            })
-                            .collect()
-                    });
-                    Message::WorktreeRestore(Action::Finished { offer, results })
-                })
+                let (keyboard, restored) = self.restore_offered(offer);
+                Task::batch([keyboard, restored])
             }
             Action::Finished { offer, results } => {
                 self.status = Some(report(&results).with_key(NoticeKey::WorktreeRestore(offer)));

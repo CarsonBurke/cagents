@@ -1071,12 +1071,15 @@ pub struct CardViewContext {
     pub focused: bool,
 }
 
+/// What the ids of panes begin with; the pane follows.
+pub(crate) const CARD_ID: &str = "cagents-workspace-card-";
+
 pub fn card_widget_id(id: CardId) -> widget::Id {
-    widget::Id::new(format!("cagents-workspace-card-{id}"))
+    widget::Id::new(format!("{CARD_ID}{id}"))
 }
 
 pub fn card_focus_id(id: CardId) -> widget::Id {
-    widget::Id::new(format!("cagents-workspace-card-{id}-focus"))
+    widget::Id::new(format!("{CARD_ID}{id}-focus"))
 }
 
 pub fn animation_frames<Message, F>(app_window: window::Id, map: F) -> Subscription<Message>

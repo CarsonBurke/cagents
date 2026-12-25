@@ -25,9 +25,9 @@ pub(in crate::host) use upgrade::restore_upgrade_with_process_fixture;
 use upgrade::*;
 pub(super) use upgrade::{
     DeliberateClose, PairedCodex, RestoredUpgrade, confirmed_preparation_refusal, finish_upgrade,
-    forget_deliberate_close, forget_deliberate_close_for_reopened, prepare_preserving_upgrade,
-    prepare_upgrade, preservation_directory_refusal, restore_orphaned_holders,
-    restore_orphaned_holders_preserving, restore_upgrade_with_digest,
+    forget_deliberate_close, forget_deliberate_close_for_reopened, loses_carried_terminal,
+    prepare_preserving_upgrade, prepare_upgrade, preservation_directory_refusal,
+    restore_orphaned_holders, restore_orphaned_holders_preserving, restore_upgrade_with_digest,
     retire_recovered_upgrade_chat, retire_stopped_upgrade_chat, retire_unattached_upgrade_chat,
     stopped_upgrade_reason, terminal_checkpoint, terminal_input_busy, unresolved_checkpoint,
 };
@@ -43,6 +43,7 @@ mod retention;
 pub(super) mod services;
 pub(super) use retention::{Retirement, TerminalRetirements};
 mod setup_restore;
+mod side_by_side;
 mod subscriptions;
 mod transcript;
 pub(in crate::host) mod watchers;
@@ -1697,6 +1698,9 @@ enum PublicationSource {
 
 pub(in crate::host) struct ClientPeer {
     pid: Option<u32>,
+    /// That process by its identity, for a peer in one of the daemon's
+    /// terminals or providers.
+    process: Option<crate::daemon::holder_registry::Process>,
     requires_session_authority: bool,
     /// Whether the kernel proved this peer runs outside OS confinement on Linux.
     unconfined: bool,
@@ -1710,6 +1714,8 @@ pub(in crate::host) struct ClientStanding {
     pub(in crate::host) agent_clients: BTreeMap<ClientId, crate::agent_execution::Lineage>,
     pub(in crate::host) agent_client_authorities:
         BTreeMap<ClientId, crate::agent_execution::Authority>,
+    /// The chat each update connection closes next, for the person to resume.
+    reopening: BTreeMap<ClientId, TerminalId>,
 }
 
 impl ClientStanding {
@@ -1748,6 +1754,7 @@ impl SharedClientStanding {
         &self,
         client: ClientId,
         pid: Option<u32>,
+        process: Option<crate::daemon::holder_registry::Process>,
         requires_session_authority: bool,
         unconfined: bool,
         presenter: Option<std::sync::Arc<crate::agent_execution::Presenter>>,
@@ -1756,6 +1763,7 @@ impl SharedClientStanding {
             client,
             ClientPeer {
                 pid,
+                process,
                 requires_session_authority,
                 unconfined,
                 presenter,
@@ -1768,6 +1776,15 @@ impl SharedClientStanding {
         standing.peers.remove(&client);
         standing.agent_clients.remove(&client);
         standing.agent_client_authorities.remove(&client);
+        standing.reopening.remove(&client);
+    }
+
+    pub(in crate::host) fn reopens(&self, client: ClientId, chat: TerminalId) {
+        self.lock().reopening.insert(client, chat);
+    }
+
+    pub(in crate::host) fn is_reopening(&self, client: ClientId, chat: TerminalId) -> bool {
+        self.lock().reopening.get(&client) == Some(&chat)
     }
 
     pub(in crate::host) fn presenter(
@@ -1791,6 +1808,16 @@ impl SharedClientStanding {
 
     pub(in crate::host) fn peer_pid(&self, client: ClientId) -> Option<u32> {
         self.lock().peers.get(&client).and_then(|peer| peer.pid)
+    }
+
+    pub(in crate::host) fn peer_process(
+        &self,
+        client: ClientId,
+    ) -> Option<crate::daemon::holder_registry::Process> {
+        self.lock()
+            .peers
+            .get(&client)
+            .and_then(|peer| peer.process.clone())
     }
 
     pub(in crate::host) fn requires_session_authority(&self, client: ClientId) -> bool {
@@ -1817,6 +1844,7 @@ impl SharedClientStanding {
                 client,
                 ClientPeer {
                     pid: None,
+                    process: None,
                     requires_session_authority: false,
                     unconfined,
                     presenter: None,
@@ -1985,6 +2013,9 @@ pub(crate) struct HostState {
     /// well as its Store handle. This is live custody, not a durable retry or
     /// permission to replay any recipe.
     retained_startup_checkpoint: Option<crate::upgrade::handoff::Checkpoint>,
+    /// Whose checkpoint this start set aside because its boot had ended, until
+    /// what only that checkpoint records is saved.
+    pub(super) update_ended_by_reboot: Option<HostSessionProof>,
     /// What this daemon started while startup recovery held original
     /// ownership, which that hold therefore does not cover.
     pub(super) recovery_independence: super::recovery_admission::Independence,
@@ -2296,8 +2327,12 @@ impl HostState {
     pub(crate) fn new(proof: HostSessionProof) -> Self {
         let leaf_watch = super::lock::LeafWatchSet::new();
         let proof = Arc::new(proof);
-        let watchers_state =
-            watchers::SharedWatchers::new(Arc::clone(&proof), Arc::clone(&leaf_watch));
+        let mail_posted = Arc::<super::model::MailPosted>::default();
+        let watchers_state = watchers::SharedWatchers::new(
+            Arc::clone(&proof),
+            Arc::clone(&leaf_watch),
+            Arc::clone(&mail_posted),
+        );
         let presentation = presentation::SharedPresentation::new(
             Arc::clone(&proof),
             watchers_state.clone(),
@@ -2338,6 +2373,7 @@ impl HostState {
             paused_update_terminals: BTreeSet::new(),
             startup_recovery: None,
             retained_startup_checkpoint: None,
+            update_ended_by_reboot: None,
             recovery_independence: Default::default(),
             #[cfg(test)]
             test_fail_startup_commit: None,
@@ -2360,7 +2396,7 @@ impl HostState {
             services: services::ServiceHandles::default(),
             rollouts: Arc::default(),
             device_stats: Default::default(),
-            mail_posted: Arc::default(),
+            mail_posted,
             execution: execution::ExecutionCoordination::default(),
             idle_adoptions: BTreeMap::new(),
             chat_work_instances: BTreeMap::new(),
@@ -2466,6 +2502,7 @@ impl HostState {
             self.client_standing.record_peer(
                 client,
                 pid,
+                None,
                 requires_session_authority,
                 false,
                 presenter,
@@ -3968,87 +4005,6 @@ impl HostState {
         let mut replay: Vec<_> = title.chain(cwd).chain(events).collect();
         replay.sort_by_key(|(sequence, _)| *sequence);
         Ok(replay)
-    }
-
-    /// Called with exclusive control admission and window-launch fences held.
-    /// Existing processes can change cwd without asking the daemon, so automatic
-    /// cleanup waits for global process quiescence, not a cached cwd match.
-    pub(super) fn allow_automatic_worktree_cleanup(
-        &mut self,
-        client: ClientId,
-        windows: &[crate::instance::VerifiedWindow],
-    ) -> Result<(), String> {
-        // Account probes/creation now retain a physical reservation instead
-        // of the global writer. They can still own operands inside this tree.
-        if !self
-            .account_lifecycle
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_empty()
-        {
-            return Err("An account operation is still using its credential directories".into());
-        }
-        let verified = |id: &ClientId| {
-            self.client_standing
-                .peer_pid(*id)
-                .is_some_and(|pid| windows.iter().any(|window| window.pid() == pid))
-        };
-        if !verified(&client) || self.watchers_state.any_model_watcher(|id| !verified(&id)) {
-            return Err("A window has not established directory protection".into());
-        }
-        if self.shutting_down()
-            || self.upgrade.is_some()
-            || self.inventory_count() != 0
-            // An original Child can remain ours after its hosted record is
-            // detached or removed, including before holder discovery exists.
-            || crate::daemon::child_reaper::has_outstanding_ownership()
-            || !self.browser_logins_spawning.is_empty()
-            || !self.execution_startups.is_empty()
-            || !self.chat_bindings.is_empty()
-            || !self.chat_handoffs.is_empty()
-            || !self.native_closing.is_empty()
-            || !self.native_adoption_failures.is_empty()
-        {
-            return Err("Hosted process ownership has not settled".into());
-        }
-        let registry = self
-            .model
-            .as_ref()
-            .ok_or("The session registry is unavailable")?;
-        if !registry.cleanup_execution_is_quiescent()?
-            || !registry.active_automation_firings()?.is_empty()
-        {
-            return Err("Accepted or uncertain background work has not settled".into());
-        }
-        if let Some(store) = self.upgrade_evidence.get()
-            && store.load()?.is_some_and(|checkpoint| {
-                !checkpoint.terminals.is_empty()
-                    || !checkpoint.carried.is_empty()
-                    || !checkpoint.chats.is_empty()
-            })
-        {
-            return Err("Retained upgrade ownership has not settled".into());
-        }
-        // Recovery discovery is intentionally tolerant of unrelated records;
-        // cleanup instead preserves every remaining record it cannot disprove.
-        let boot = crate::daemon::read_boot_id().map_err(|error| error.to_string())?;
-        for kind in [
-            crate::daemon::holder_registry::Kind::Terminal,
-            crate::daemon::holder_registry::Kind::Native,
-        ] {
-            let directory = crate::daemon::holder_registry::directory(kind)?;
-            crate::daemon::holder_registry::discover(&directory, &boot, kind)?;
-            for entry in std::fs::read_dir(&directory).map_err(|error| error.to_string())? {
-                let path = entry.map_err(|error| error.to_string())?.path();
-                if path
-                    .extension()
-                    .is_some_and(|extension| extension == "json")
-                {
-                    return Err("Detached or uncertain holder ownership remains".into());
-                }
-            }
-        }
-        Ok(())
     }
 
     fn inventory_count(&mut self) -> u64 {

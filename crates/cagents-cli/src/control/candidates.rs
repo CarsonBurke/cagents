@@ -10,7 +10,10 @@ use cagents::{
         FeedbackReceipt, ListPage, MAX_TEXT_BYTES, Request, Response, SessionStatus, State,
         StewardMode, TimelinePage,
     },
-    control::grammar::candidates::{CandidateCommand, Description, FeedbackArgs},
+    control::{
+        ControlError,
+        grammar::candidates::{CandidateCommand, Description, FeedbackArgs},
+    },
 };
 use serde_json::json;
 use std::fmt::Write as _;
@@ -24,6 +27,22 @@ pub(super) fn execute(
     command: CandidateCommand,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
+    // The command that reads the page before this one, but for its cursor.
+    let mut again = format!("{} candidates", format::program());
+    match &command {
+        CandidateCommand::List { project, page } => {
+            again.push_str(" list");
+            if let Some(project) = project {
+                let project = format::shell_word(&project.to_string_lossy());
+                let _ = write!(again, " --project {project}");
+            }
+            let _ = write!(again, " --limit {}", page.limit);
+        }
+        CandidateCommand::Show { id, page } => {
+            let _ = write!(again, " show {id} --limit {}", page.limit);
+        }
+        _ => {}
+    }
     let (name, request) = match command {
         CandidateCommand::Create {
             id,
@@ -33,15 +52,17 @@ pub(super) fn execute(
             base_branch,
         } => {
             let directory = match directory {
-                // A scoped agent runs on the daemon's device, and the work it
-                // files is where it runs the command, not where it launched.
-                None if context.scoped() => std::env::current_dir().ok(),
+                // This computer's directory names nothing on another device,
+                // whoever asks.
                 None if cagents::device::is_remote() => {
                     return Err(AppError::new(
                         "candidate_directory",
                         "Give --directory with an absolute path on the selected device",
                     ));
                 }
+                // The work an agent files is where it runs the command, not
+                // where it launched.
+                None if context.scoped() => std::env::current_dir().ok(),
                 directory => Some(absolute_path(directory)?),
             };
             (
@@ -98,7 +119,7 @@ pub(super) fn execute(
                 return Err(unexpected());
             };
             let human = if human_output() {
-                show_human(&candidate, &timeline)
+                show_human(&candidate, &timeline, &again)
             } else {
                 String::new()
             };
@@ -136,17 +157,7 @@ pub(super) fn execute(
     let response = context
         .connect()?
         .candidates(authority.clone(), request)
-        .map_err(|error| {
-            let mut error = protocol_error(error);
-            if let Some((option, id)) = retry
-                && matches!(error.kind, "timeout" | "connection")
-            {
-                error.message.push_str(&format!(
-                    ". If you retry, use {option} {id} with the same arguments"
-                ));
-            }
-            error
-        })?;
+        .map_err(|error| unanswered(error, retry))?;
     let (data, human) = match response {
         Response::Candidate(candidate) => {
             let human = format!(
@@ -159,7 +170,7 @@ pub(super) fn execute(
         }
         Response::List(list) => {
             let human = if human_output() {
-                list_human(&list)
+                list_human(&list, &again)
             } else {
                 String::new()
             };
@@ -176,6 +187,23 @@ pub(super) fn execute(
         data,
         human,
     })
+}
+
+/// A failed request. One without an answer may still have been carried out,
+/// and repeating it under the ID it had, which `retry` names with its option,
+/// doesn't file the candidate or start an agent on the feedback twice.
+fn unanswered(error: ControlError, retry: Option<(&str, Uuid)>) -> AppError {
+    let uncertain = error.may_have_been_carried_out();
+    let mut error = protocol_error(error);
+    if let Some((option, id)) = retry
+        && uncertain
+    {
+        error.message.push_str(&format!(
+            ". The request may have been carried out all the same. To try again without doing it twice, run the same command with {option} {id}"
+        ));
+        error.details = Some(json!({ "retry": { "option": option, "id": id } }));
+    }
+    error
 }
 
 fn absolute_path(path: Option<PathBuf>) -> Result<PathBuf, AppError> {
@@ -265,7 +293,12 @@ fn availability(candidate: &Candidate) -> String {
     .join(", ")
 }
 
-fn list_human(page: &ListPage) -> String {
+/// The hint that reads the page before `earlier` with the command `again`.
+fn earlier_hint(again: &str, earlier: i64, what: &str) -> String {
+    format::hint(&[(format!("{again} --before {earlier}"), what)])
+}
+
+fn list_human(page: &ListPage, again: &str) -> String {
     let mut human = format::sparse_table(
         ["CANDIDATE", "STATE", "BRANCH", "AVAILABILITY", "TITLE"],
         page.candidates
@@ -283,12 +316,13 @@ fn list_human(page: &ListPage) -> String {
         "No candidates",
     );
     if let Some(earlier) = page.earlier {
-        human.push_str(&format!("\nContinue with --before {earlier}"));
+        human.push('\n');
+        human.push_str(&earlier_hint(again, earlier, "lists older ones"));
     }
     human
 }
 
-fn show_human(candidate: &Candidate, timeline: &TimelinePage) -> String {
+fn show_human(candidate: &Candidate, timeline: &TimelinePage, again: &str) -> String {
     let mut human = format!(
         "{}\n{}  {}\nProject     {}\nWorktree    {}\nBranch      {} → {}\n",
         format::visible(&candidate.title),
@@ -328,7 +362,7 @@ fn show_human(candidate: &Candidate, timeline: &TimelinePage) -> String {
         }
     }
     if let Some(earlier) = timeline.earlier {
-        let _ = writeln!(human, "Continue with --before {earlier}");
+        human.push_str(&earlier_hint(again, earlier, "shows earlier events"));
     }
     human.trim_end().to_owned()
 }
@@ -463,7 +497,9 @@ fn feedback_human(receipt: &FeedbackReceipt, id: Option<Uuid>) -> (&'static str,
             session: None,
         } => (
             "succeeded",
-            format!("Feedback accepted as the first message for agent {agent}"),
+            format!(
+                "Feedback accepted as the first message for agent {agent}, which hasn’t started yet"
+            ),
         ),
         FeedbackDelivery::Pending => (
             "pending",
@@ -611,6 +647,39 @@ mod tests {
     }
 
     #[test]
+    fn an_unanswered_request_names_the_id_that_makes_a_retry_safe() {
+        use cagents::terminal_ipc::FrameError;
+        let id: Uuid = FEEDBACK_ID.parse().unwrap();
+        let timeout = || ControlError::ReplyTimeout {
+            timeout: std::time::Duration::from_secs(30),
+            error: FrameError::Io(std::io::ErrorKind::TimedOut.into()),
+        };
+        for lost in [timeout(), ControlError::ConnectionClosed] {
+            let error = unanswered(lost, Some(("--feedback-id", id)));
+            assert!(
+                error
+                    .message
+                    .ends_with(&format!("the same command with --feedback-id {id}")),
+                "{}",
+                error.message
+            );
+            assert_eq!(error.details.unwrap()["retry"]["id"], FEEDBACK_ID);
+        }
+        let error = unanswered(timeout(), Some(("--id", id)));
+        assert!(error.message.contains(&format!("--id {id}")));
+
+        // Nothing was sent, so there is nothing to do twice; and what has no
+        // ID can't be told to use one.
+        let refused = ControlError::Connect(std::io::ErrorKind::ConnectionRefused.into());
+        assert!(
+            !unanswered(refused, Some(("--id", id)))
+                .message
+                .contains("--id")
+        );
+        assert!(!unanswered(timeout(), None).message.contains("same command"));
+    }
+
+    #[test]
     fn list_and_show_leave_a_gone_candidate_readable() {
         let session = cagents::model::TerminalId::new();
         let candidate = Candidate {
@@ -636,12 +705,19 @@ mod tests {
             worktree_gone: true,
             session_ended: true,
         };
-        let list = list_human(&ListPage {
-            candidates: vec![candidate.clone()],
-            earlier: Some(2),
-        });
+        let list = list_human(
+            &ListPage {
+                candidates: vec![candidate.clone()],
+                earlier: Some(2),
+            },
+            "cagents candidates list --limit 1",
+        );
         assert!(list.contains("Prepared change") && list.contains("Worktree gone, Chat ended"));
-        assert!(list.ends_with("Continue with --before 2"));
+        assert!(
+            list.ends_with(
+                "\nhint: `cagents candidates list --limit 1 --before 2` lists older ones"
+            )
+        );
         let timeline = TimelinePage {
             through_ms: None,
             earlier: Some(3),
@@ -654,10 +730,16 @@ mod tests {
                 },
             }],
         };
-        let show = show_human(&candidate, &timeline);
+        let show = show_human(
+            &candidate,
+            &timeline,
+            "cagents candidates show ID --limit 1",
+        );
         assert!(show.contains(&session.to_string()));
         assert!(show.contains(&candidate.description));
         assert!(show.contains("Reviewed against the fixture"));
-        assert!(show.ends_with("Continue with --before 3"));
+        assert!(show.ends_with(
+            "\nhint: `cagents candidates show ID --limit 1 --before 3` shows earlier events"
+        ));
     }
 }

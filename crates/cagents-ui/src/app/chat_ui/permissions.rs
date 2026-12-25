@@ -41,10 +41,7 @@ fn source_label(source: &str) -> &str {
 
 pub(super) fn retry_draft(denial: &chat::PermissionDenial) -> Option<String> {
     let input = denial.tool_input.as_ref()?;
-    Some(format!(
-        "I authorize retrying this exact {} action with the following input:\n{}\nRetry this action; if a permission rule or safety check still blocks it, explain which one.",
-        denial.tool_name, input,
-    ))
+    Some(chat::quotation::retry(&denial.tool_name, input))
 }
 
 /// What the agent was blocked from, for the footer. A permission it asks for
@@ -191,6 +188,8 @@ impl Runtime {
             // count pill when approvals or blocks need attention) so opening
             // permissions never shows a `Blocked` tab over `Permission mode`.
             let mode_count = (blocked_count > 0).then(|| Cow::Owned(blocked_count.to_string()));
+            // Told to assistive technology rather than in tooltips, which
+            // would be drawn over the choices beneath the tabs.
             content.push(crate::ui_controls::segmented_full_width(
                 [
                     (
@@ -212,7 +211,7 @@ impl Runtime {
                     let selected = self.permissions_form.page == page;
                     crate::ui_controls::Segment::new(label, selected)
                         .count_maybe(count)
-                        .tooltip(description)
+                        .description(description)
                         .id(page_control_id(target.card, page))
                         .on_press(action(Action::PermissionPage(target, page)))
                 })
@@ -231,22 +230,29 @@ impl Runtime {
             .collect();
         for request in approvals {
             content.push(
-                view::RequestCard {
-                    card: self.request_cards.get(&request.id),
-                    available: enabled,
-                    settling: self.request_cards.settling(),
-                    surface: view::RequestSurface::Permissions,
-                    prompt_answering: prompt_answering
-                        .as_ref()
-                        .and_then(|review| review.note(&request.id)),
-                    directory: self.working_directory(),
-                    files: self.patch_place(),
-                    width,
-                    ceiling: view::REQUEST_CEILING,
-                    theme: self.syntax_theme,
-                    ..view::RequestCard::new(target, self.answer_context(), request, &self.answers)
-                }
-                .view(),
+                self.with_keys_resting(
+                    view::RequestCard {
+                        card: self.request_cards.get(&request.id),
+                        available: enabled,
+                        settling: self.request_cards.settling(),
+                        surface: view::RequestSurface::Permissions,
+                        prompt_answering: prompt_answering
+                            .as_ref()
+                            .and_then(|review| review.note(&request.id)),
+                        directory: self.working_directory(),
+                        files: self.patch_place(),
+                        width,
+                        ceiling: view::REQUEST_CEILING,
+                        theme: self.syntax_theme,
+                        ..view::RequestCard::new(
+                            target,
+                            self.answer_context(),
+                            request,
+                            &self.answers,
+                        )
+                    }
+                    .view(),
+                ),
             );
         }
         self.denial_inputs.borrow_mut().retain(|id, _| {
@@ -413,9 +419,47 @@ impl Runtime {
             .clone()
     }
 
+    /// What stands in the permission settings' place while Claude hasn't
+    /// reported them. Opening the picker asks a running chat for them, but
+    /// starts no chat that rests: that is for the person to press.
+    fn unloaded_permission_settings(&self, enabled: bool) -> Vec<Element<'_, Message>> {
+        let target = self.target;
+        let loading = self.commands.permission_settings_coming()
+            || matches!(
+                &self.idle_resume,
+                Some((_, IdleResumeAction::Command(command)))
+                    if commands::reports_permission_settings(command)
+            );
+        let loadable = loading || (enabled && self.snapshot.read_only_reason.is_none());
+        let state = if !loadable {
+            "Permission settings can be loaded once this chat is running."
+        } else if self.provider_stopped() {
+            "Permission settings aren't loaded. Loading them starts Claude again, as a message would."
+        } else {
+            "Permission settings aren't loaded."
+        };
+        let mut content = vec![design::caption(state).width(Length::Fill).into()];
+        if loadable {
+            content.push(
+                crate::ui_controls::button::secondary("Load settings")
+                    .instead("Loading…", loading)
+                    .id(card_control_id(target.card, "chat-permission-load"))
+                    .on_press_maybe(
+                        (!loading)
+                            .then(|| action(Action::Command(target, Command::RefreshPermissions))),
+                    )
+                    .into(),
+            );
+        }
+        content
+    }
+
     fn permission_settings_view(&self, enabled: bool) -> Vec<Element<'_, Message>> {
         let target = self.target;
         let form = &self.permissions_form;
+        let Some(settings) = &self.snapshot.permissions else {
+            return self.unloaded_permission_settings(enabled);
+        };
         // Read again whenever the picker opens and whenever the window is
         // returned to while it is open, as after editing a settings file.
         let mut content = vec![
@@ -423,10 +467,6 @@ impl Runtime {
                 .width(Length::Fill)
                 .into(),
         ];
-        let Some(settings) = &self.snapshot.permissions else {
-            content.push(design::caption("Permission settings have not loaded.").into());
-            return content;
-        };
         if form.page == Page::Rules {
             content.push(design::caption("Rules request Allow, Ask or Deny for matching tools. Deny and Ask take precedence; Auto may still review shell commands.").into());
             content.push(crate::ui_controls::segmented_compact(
@@ -635,7 +675,6 @@ fn permissions_surface(
         440.0,
         space::XXS,
     ))
-    .id(card_control_id(card, "chat-permissions-surface"))
     .width(crate::ui_controls::scrolling_width(
         width.clamp(1.0, design::PERMISSIONS_POPOVER_WIDTH),
     ))
@@ -663,6 +702,11 @@ mod tests {
         let draft = retry_draft(&blocked).unwrap();
         assert!(draft.contains("git push origin topic"));
         assert!(draft.starts_with("I authorize retrying this exact Bash action"));
+        assert!(
+            chat::asked::Message::new(0, &draft)
+                .quoted
+                .contains("git push")
+        );
         blocked.tool_input = None;
         assert_eq!(retry_draft(&blocked), None);
     }
