@@ -17,6 +17,8 @@ pub(super) enum Landing {
 pub(super) struct Description {
     article: Article,
     scroll: widget::Id,
+    /// The page as what the keyboard scrolls.
+    page: widget::Id,
     /// The box beneath it, where the pull request is answered.
     answer: widget::Id,
 }
@@ -41,6 +43,7 @@ impl State {
         self.description = Some(Description {
             article: Article::new(self.syntax_theme, open),
             scroll: widget::Id::unique(),
+            page: widget::Id::unique(),
             answer: widget::Id::unique(),
         });
         self
@@ -239,6 +242,11 @@ impl State {
         .class(cosmic::style::iced::Scrollable::Minimal)
         .width(Length::Fill)
         .height(Length::Fill);
+        let page = crate::ui_controls::keyboard_scroll::keyboard_page(
+            page,
+            description.page.clone(),
+            "Description",
+        );
         widget::column::with_capacity(2)
             .push(page)
             .push_maybe(answer)
@@ -598,6 +606,116 @@ mod tests {
             state.take_effects().as_slice(),
             [Effect::OpenUrl(url)] if url.as_str() == "https://example.com/a"
         ));
+    }
+
+    #[test]
+    fn a_description_scrolls_by_key_from_a_link_in_it_or_else_from_itself() {
+        use crate::ui_controls::accessibility_probe::headless_renderer;
+        use cosmic::iced::advanced::{
+            clipboard, mouse,
+            widget::{Operation, operation},
+        };
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{
+            Event, Rectangle, Size, Vector,
+            keyboard::{self, key::Named},
+        };
+
+        /// Moves the keyboard to the first thing that Tab stops on, and keeps
+        /// its ID.
+        #[derive(Default)]
+        struct FocusFirst(Option<widget::Id>);
+        impl Operation for FocusFirst {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&widget::Id>,
+                _bounds: Rectangle,
+                state: &mut dyn operation::Focusable,
+            ) {
+                if state.is_focus_stop() && self.0.is_none() {
+                    self.0 = id.cloned();
+                    state.focus();
+                }
+            }
+        }
+        /// How far down the scrollable with this ID is.
+        struct Offset(widget::Id, Option<f32>);
+        impl Operation for Offset {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn scrollable(
+                &mut self,
+                id: Option<&widget::Id>,
+                bounds: Rectangle,
+                content: Rectangle,
+                _translation: Vector,
+                state: &mut dyn operation::Scrollable,
+            ) {
+                if id == Some(&self.0) {
+                    self.1 = state
+                        .absolute_offset(bounds, content)
+                        .map(|offset| offset.y);
+                }
+            }
+        }
+
+        let mut state = opened();
+        let paragraphs = "Reads it once.\n\n".repeat(60);
+        let mut renderer = headless_renderer();
+        // Whether Tab stops on the page itself, and how far down it is after
+        // each of `keys`.
+        let mut scrolled = |text: &str, keys: &[Named]| {
+            state.describe_now(text);
+            let description = state.description.as_ref().unwrap();
+            let (page, scroll) = (description.page.clone(), description.scroll.clone());
+            let mut ui = UserInterface::build(
+                state.description_page(None, 900.0),
+                Size::new(900.0, 400.0),
+                Cache::default(),
+                &mut renderer,
+            );
+            let mut first = FocusFirst::default();
+            ui.operate(&renderer, &mut first);
+            let offsets: Vec<_> = keys
+                .iter()
+                .map(|key| {
+                    let key = keyboard::Key::Named(*key);
+                    let _ = ui.update(
+                        &[Event::Keyboard(keyboard::Event::KeyPressed {
+                            modified_key: key.clone(),
+                            key,
+                            physical_key: keyboard::key::Physical::Unidentified(
+                                keyboard::key::NativeCode::Unidentified,
+                            ),
+                            location: keyboard::Location::Standard,
+                            modifiers: keyboard::Modifiers::empty(),
+                            text: None,
+                            repeat: false,
+                        })],
+                        mouse::Cursor::Unavailable,
+                        &mut renderer,
+                        &mut clipboard::Null,
+                        &mut Vec::new(),
+                    );
+                    let mut offset = Offset(scroll.clone(), None);
+                    ui.operate(&renderer, &mut offset);
+                    offset.1.expect("the page scrolls")
+                })
+                .collect();
+            (first.0.as_ref() == Some(&page), offsets)
+        };
+        let linked = format!("See [the notes](https://example.com/a).\n\n{paragraphs}");
+        for (text, itself) in [(&linked, false), (&paragraphs, true)] {
+            let (page, offsets) = scrolled(text, &[Named::End, Named::Home]);
+            assert_eq!(page, itself, "Tab stops on the page only without a link");
+            assert!(offsets[0] > 0.0 && offsets[1] < f32::EPSILON, "{offsets:?}");
+        }
+        let (page, _) = scrolled("Reads it once.", &[]);
+        assert!(!page, "all of it shows");
     }
 
     #[test]
