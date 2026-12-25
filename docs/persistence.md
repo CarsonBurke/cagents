@@ -881,9 +881,9 @@ stores, so an old copy can never feed a later upgrade or seed.
   the run's result says so.
 - Schema 73 changes nothing the store has. It says that tables may stand beside
   the ones a daemon knows. The 73 → 72 step drops all of those, whichever release
-  added them, and ends what `holds` keeps waiting, with what waits behind it in
-  the same agent's queue: a prompt not yet sent as cancelled, with the reason and
-  its text, and a run waiting to go on after an update as interrupted.
+  added them, and ends what `holds` keeps waiting, with everything else that the
+  same agent has yet to begin: a prompt not yet sent as cancelled, with the
+  reason and its text, and a run waiting to go on after an update as interrupted.
 - An added field needs no step: a reader skips it. An automation's
   `account_chosen`, whether someone chose the account it names, is absent from
   definitions saved before it was kept, and an older daemon drops it from those

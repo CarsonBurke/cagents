@@ -364,6 +364,13 @@ impl Continuations {
                 // Whoever ended it, or took the agent over, decides what is next.
                 _ => return Ok(Look::Over(wait.into(), None)),
             }
+        } else if with_registry(host, |registry| {
+            match registry.lineage_agent(wait.lineage)? {
+                Some(agent) => registry.agent_waits_for_newer(agent.id),
+                None => Ok(false),
+            }
+        })? {
+            return Ok(Look::At(None));
         }
         let live = match hosted(host, &wait)? {
             Some((_, Availability::Retiring, _)) => {

@@ -2,6 +2,7 @@ use super::super::tests::{agent_in_a_turn, fixture};
 use super::*;
 use crate::{
     agent_execution::{AcceptanceError, Accepted, Destination, Origin, State, Submit},
+    chat::waiting_work::For,
     host::model::{ADDITIONS_SCHEMA, Registry, SCHEMA_VERSION, schema},
 };
 
@@ -57,7 +58,12 @@ fn what_a_later_version_marked_waits_for_it() {
         assert!(!registry.claim_agent_dispatch(held, 2).unwrap());
         assert!(registry.agent_run_is_queued(held.run.id).unwrap());
         assert!(registry.agent_run_waits_for_newer(held.run.id).unwrap());
+        let waiting = registry.waiting_agent_runs(held.agent.id).unwrap();
+        assert!(waiting.iter().all(|run| run.waits == For::Newer));
+        assert_eq!(waiting.len(), 1);
     }
+    let marked = |agent| registry.agent_waits_for_newer(agent).unwrap();
+    assert!(marked(by_agent.agent.id) && !marked(by_run.agent.id));
 
     // The version that marked them takes the marks away, or knows the feature.
     registry
