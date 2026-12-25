@@ -767,7 +767,7 @@ fn a_crash_is_no_lost_connection() {
 }
 
 /// What was sent to carry a run on may have reached its provider, so the next
-/// daemon asks the agent to look at what it did instead of sending it again.
+/// daemon settles it as interrupted instead of sending it again.
 #[test]
 fn a_daemon_lost_after_sending_a_run_on_does_not_send_it_twice() {
     let (mut registry, _directory, spawn) = fixture();
@@ -777,7 +777,38 @@ fn a_daemon_lost_after_sending_a_run_on_does_not_send_it_twice() {
     assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
     assert!(claim(&mut registry, run, 6));
     registry.interrupt_unproven_agent_runs(7).unwrap();
-    assert_cut(&registry, run, queued);
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Interrupted);
+    assert!(!registry.agent_run_was_cut_off(run).unwrap());
+    assert!(!registry.agent_run_is_held(run).unwrap());
+    assert_eq!(ended.result.text, "partial");
+    assert!(registry.agent_has_unverified_run(ended.agent).unwrap());
+    assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
+}
+
+/// A claimed cut continuation still carries the previous turn's `provider_key`
+/// while in `State::Accepted`; if the daemon is lost before the provider
+/// confirms the continuation started, it must settle as interrupted instead of
+/// being cut off again.
+#[test]
+fn a_claimed_cut_continuation_with_stale_provider_key_is_not_cut_again() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, queued) = at_work(&mut registry, &spawn);
+    cut_and_read(&mut registry, run, 5, Some(said("Read the code.", 100, 10)));
+    assert!(claim(&mut registry, run, 6));
+    let claimed = registry.agent_run(run).unwrap();
+    assert_eq!(claimed.state, State::Accepted);
+    assert!(claimed.provider_key.is_some());
+
+    registry.interrupt_unproven_agent_runs(7).unwrap();
+
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Interrupted);
+    assert!(!registry.agent_run_was_cut_off(run).unwrap());
+    assert_eq!(registry.held_run_prompt(run).unwrap(), None);
+    assert_eq!(ended.result.text, "Read the code.");
+    assert!(registry.agent_has_unverified_run(ended.agent).unwrap());
+    assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
 }
 
 /// `run` was cut off, and is asked to look at what it did before going on.
@@ -934,11 +965,6 @@ fn a_run_cut_off_reports_all_of_its_work() {
     cut_and_read(&mut registry, run, 5, Some(first.clone()));
     let waiting = stopped(&registry.db, run).unwrap().unwrap().result;
     assert_eq!(waiting.diagnostic, Some(format!("{CUT_OFF}.")));
-    // Lost again after it was sent on but before its provider began: the
-    // transcript has nothing more of it.
-    assert!(claim(&mut registry, run, 6));
-    registry.interrupt_unproven_agent_runs(7).unwrap();
-    assert_eq!(registry.uncounted_cut_turn(run).unwrap(), None);
 
     assert!(claim(&mut registry, run, 8));
     start(&mut registry, run, 9);
@@ -951,29 +977,12 @@ fn a_run_cut_off_reports_all_of_its_work() {
         ..said("", 200, 20)
     };
     report(&mut registry, run, State::Failed, limited, 10);
-    // What stopped at a limit was reported, also where the run was cut off
-    // before it went on.
-    let chat = chat(&registry, run);
-    assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
-    assert!(claim(&mut registry, run, 11));
-    // A day later, so that the cuts before no longer count.
-    let day = CUT_AGAIN_WITHIN_MS;
-    registry.interrupt_unproven_agent_runs(day + 12).unwrap();
-    assert!(registry.agent_run_was_cut_off(run).unwrap());
-    assert_eq!(registry.uncounted_cut_turn(run).unwrap(), None);
-
-    assert!(claim(&mut registry, run, day + 13));
-    start(&mut registry, run, day + 14);
-    cut_and_read(
-        &mut registry,
-        run,
-        day + 15,
-        Some(said("Tested it.", 300, 30)),
-    );
-    assert!(claim(&mut registry, run, day + 16));
-    start(&mut registry, run, day + 17);
+    go_on(&mut registry, run, 11);
+    cut_and_read(&mut registry, run, 15, Some(said("Tested it.", 300, 30)));
+    assert!(claim(&mut registry, run, 16));
+    start(&mut registry, run, 17);
     let last = said("Wrote the rest.", 400, 40);
-    report(&mut registry, run, State::Succeeded, last, day + 18);
+    report(&mut registry, run, State::Succeeded, last, 18);
 
     let result = registry.agent_run(run).unwrap().result;
     assert_eq!(
@@ -1230,7 +1239,8 @@ fn only_a_start_since_the_run_last_went_on_is_the_computer_going_down() {
     assert!(!down(&registry));
 }
 
-/// Lost again before it went on, which its work can't have done.
+/// Lost again before it went on, which its work can't have done: it settles as
+/// interrupted instead of being cut off a second time.
 #[test]
 fn a_run_that_has_yet_to_go_on_did_not_take_the_computer_down() {
     let (mut registry, _directory, spawn) = fixture();
@@ -1238,16 +1248,15 @@ fn a_run_that_has_yet_to_go_on_did_not_take_the_computer_down() {
     WENT_DOWN.set(true);
     registry.interrupt_unproven_agent_runs(5).unwrap();
     assert!(claim(&mut registry, run, 6));
+    let claimed = registry.agent_run(run).unwrap();
+    assert!(!went_down(&registry.db, &claimed, 7).unwrap());
     registry.interrupt_unproven_agent_runs(7).unwrap();
     WENT_DOWN.set(false);
-    assert_eq!(
-        registry.agent_run_cut(run).unwrap(),
-        Some(CutOff {
-            times: 2,
-            went_on_ms: None,
-            went_down: true,
-        })
-    );
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Interrupted);
+    assert_eq!(registry.agent_run_cut(run).unwrap(), None);
+    let why = ended.result.diagnostic.unwrap();
+    assert!(!why.contains("the computer went down twice"), "{why}");
 }
 
 /// The process a run was cut off in is listed while the run waits to go on or

@@ -1375,6 +1375,108 @@ fn a_conversation_that_may_have_been_asked_is_left_to_the_person() {
     chat.assert_goes_on_where_it_is();
 }
 
+/// A later daemon seeing the same or an earlier stop must not overwrite
+/// `WaitPhase::Asking` back to `WaitPhase::Waiting` even when `point` does not
+/// match or is absent.
+#[test]
+fn follow_stop_preserves_asking_phase() {
+    if isolated("host::agent_execution::continuation::tests::follow_stop_preserves_asking_phase")
+        .is_some()
+    {
+        return;
+    }
+    let mut chat = Limited::waiting();
+    chat.courier = None;
+    chat.change_wait(|wait| {
+        wait.phase = WaitPhase::Asking;
+        wait.point = None;
+    });
+    let before = chat.wait().unwrap();
+    assert_eq!(before.phase, WaitPhase::Asking);
+    let turn = Turn::of(&chat.host, chat.chat.id).unwrap();
+    let fresh = Continuations::default();
+    let earlier = before.stopped_ms.saturating_sub(1);
+    fresh
+        .follow_stop(
+            &chat.host,
+            chat.chat.id,
+            Stop::new(turn, earlier),
+            None,
+            now(),
+        )
+        .unwrap();
+    let after = chat.wait().unwrap();
+    assert_eq!(after.phase, WaitPhase::Asking);
+    assert_eq!(after.stopped_ms, before.stopped_ms);
+
+    // A genuinely newer stop still replaces the wait as Waiting.
+    let later = before.stopped_ms + 1;
+    fresh
+        .follow_stop(
+            &chat.host,
+            chat.chat.id,
+            Stop::new(turn, later),
+            None,
+            now(),
+        )
+        .unwrap();
+    let replaced = chat.wait().unwrap();
+    assert_eq!(replaced.phase, WaitPhase::Waiting);
+    assert_eq!(replaced.stopped_ms, later);
+}
+
+#[test]
+fn ask_outcome_treats_already_taken_as_asked_without_reverting() {
+    let chat = TerminalId::new();
+    let lineage = Lineage(chat);
+    assert_eq!(
+        limit_wait_prompt_name(lineage, 12_345),
+        format!("limit-wait:{lineage}:12345")
+    );
+
+    let mut reverted = false;
+    let taken = ask_outcome(
+        chat,
+        Err(runtime::Rejection::Refused(runtime::ALREADY_TAKEN.into())),
+        || {
+            reverted = true;
+            Ok(())
+        },
+    );
+    assert_eq!(taken, Ok(Some(After::Asked)));
+    assert!(!reverted);
+
+    let refused = ask_outcome(
+        chat,
+        Err(runtime::Rejection::Refused("busy".into())),
+        || {
+            reverted = true;
+            Ok(())
+        },
+    );
+    assert_eq!(refused, Err("busy".into()));
+    assert!(reverted);
+
+    reverted = false;
+    let unsure = ask_outcome(
+        chat,
+        Err(runtime::Rejection::Unacknowledged("timed out".into())),
+        || {
+            reverted = true;
+            Ok(())
+        },
+    );
+    assert_eq!(unsure, Ok(Some(After::Unsure)));
+    assert!(!reverted);
+
+    let sent = ask_outcome(chat, Ok(()), || {
+        reverted = true;
+        Ok(())
+    });
+    assert_eq!(sent, Ok(None));
+    assert!(!reverted);
+}
+
 /// An account that refuses the work again just after it was back is waited for
 /// until its new reset, not asked over and over.
 #[test]
@@ -4365,6 +4467,146 @@ fn a_codex_run_that_finishes_after_a_person_took_over_keeps_its_answer() {
     let ended = with_registry(&host, |registry| registry.agent_run(run)).unwrap();
     assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
     assert_eq!(ended.result.text, "Done.");
+}
+
+/// When a cut-off Codex run's rollout cannot be read, settling returns an error
+/// without marking the turn counted so the run retries and finishes with its
+/// saved answer once the rollout is readable instead of repeating the turn.
+#[test]
+fn codex_rollout_read_error_retries_cut_turn() {
+    if isolated(
+        "host::agent_execution::continuation::tests::codex_rollout_read_error_retries_cut_turn",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, session, run, rollout) = cut_off_codex_run();
+    append(&rollout, &codex_finished());
+    let away = rollout.with_extension("away");
+    std::fs::rename(&rollout, &away).unwrap();
+
+    let registry = registry(&host).unwrap();
+    let settled =
+        super::super::settle_cut_turn(&host, &registry, run, &session, super::super::CutTurn::Over);
+    assert!(settled.is_err(), "{settled:?}");
+    let uncounted = registry.lock().unwrap().uncounted_cut_turn(run).unwrap();
+    assert_eq!(uncounted.as_deref(), Some("codex:run"));
+
+    let accepted = {
+        let store = registry.lock().unwrap();
+        let run = store.agent_run(run).unwrap();
+        Accepted {
+            agent: store.agent(run.agent).unwrap(),
+            run,
+            created: true,
+        }
+    };
+    let before = now();
+    let started = super::super::start(&host, &accepted).unwrap();
+    assert_eq!(started, Start::Queued { behind: None });
+    let execution = host.execution();
+    assert!(execution.reopening_waits(accepted.agent.id, run, before));
+    {
+        let store = registry.lock().unwrap();
+        assert!(store.agent_run_is_queued(run).unwrap());
+        assert_eq!(
+            store.uncounted_cut_turn(run).unwrap().as_deref(),
+            Some("codex:run")
+        );
+        assert_eq!(store.agent_run(run).unwrap().state, RunState::Accepted);
+    }
+
+    // Once the rollout is readable again, the next retry finishes with its
+    // saved answer without reopening Codex or sending a duplicate prompt.
+    std::fs::rename(&away, &rollout).unwrap();
+    host.execution().reopening_ended(accepted.agent.id);
+    let retried = super::super::start(&host, &accepted).unwrap();
+    assert_eq!(retried, Start::Sent { resumed: false });
+    let ended = registry.lock().unwrap().agent_run(run).unwrap();
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    assert_eq!(ended.result.text, "Done.");
+    assert_eq!(
+        registry.lock().unwrap().uncounted_cut_turn(run).unwrap(),
+        None
+    );
+}
+
+/// If a reopened helper dies before the dispatcher submits a prompt, `lost`
+/// puts the continuation back in the queue instead of interrupting it. Once
+/// submission begins, a helper death before `Started` settles as `Interrupted`.
+#[test]
+fn lost_helper_requeues_undelivered_cut_continuation() {
+    if isolated(
+        "host::agent_execution::continuation::tests::lost_helper_requeues_undelivered_cut_continuation",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, session, run, _rollout) = cut_off_codex_run();
+    let registry = registry(&host).unwrap();
+    let accepted = {
+        let store = registry.lock().unwrap();
+        let run = store.agent_run(run).unwrap();
+        Accepted {
+            agent: store.agent(run.agent).unwrap(),
+            run,
+            created: true,
+        }
+    };
+
+    // Case 1: Helper dies while `dispatch` is still waiting for readiness.
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .claim_agent_dispatch(&accepted, now())
+            .unwrap()
+    );
+    let token = host.execution().begin_starting_run(run, Some(session.id));
+    let control = host.lock().unwrap().control_gate.clone();
+    let gate = super::super::agent_gate(&host, accepted.agent.id);
+    *gate.lock().unwrap() = Some(super::super::Undelivered {
+        run,
+        admission: Some(control.shared().retain(Arc::clone(&control))),
+    });
+    let before = now();
+    super::super::lost(&host, &session).unwrap();
+    assert!(host.execution().is_starting_run_requeued(token));
+    assert!(gate.lock().unwrap().is_none());
+    let execution = host.execution();
+    assert!(execution.reopening_waits(accepted.agent.id, run, before));
+    assert!(host.execution().finish_starting_run(token));
+    {
+        let store = registry.lock().unwrap();
+        assert_eq!(store.agent_run(run).unwrap().state, RunState::Accepted);
+        assert!(store.agent_run_is_queued(run).unwrap());
+        assert!(store.agent_run_was_cut_off(run).unwrap());
+    }
+
+    // Case 2: Helper dies after prompt submission has begun (no starting-run
+    // token remains), before `Started` is recorded -> settles as `Interrupted`.
+    let claimed_again = {
+        let store = registry.lock().unwrap();
+        let run = store.agent_run(run).unwrap();
+        Accepted {
+            agent: store.agent(run.agent).unwrap(),
+            run,
+            created: true,
+        }
+    };
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .claim_agent_dispatch(&claimed_again, now())
+            .unwrap()
+    );
+    super::super::lost(&host, &session).unwrap();
+    let store = registry.lock().unwrap();
+    assert_eq!(store.agent_run(run).unwrap().state, RunState::Interrupted);
+    assert!(!store.agent_run_was_cut_off(run).unwrap());
 }
 
 /// Whatever a person chose about the update that was interrupted, nothing goes
