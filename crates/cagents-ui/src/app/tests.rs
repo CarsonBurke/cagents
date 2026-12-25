@@ -11609,6 +11609,39 @@ mod repository_clone_navigation {
         }
     }
 
+    /// They are watched for as soon as such a diff is scrolled into view,
+    /// though moving the workspace projects nothing.
+    #[tokio::test]
+    async fn an_untracked_files_diff_scrolled_into_view_has_new_ones_watched_for() {
+        let fixture = Fixture::new().await;
+        let (mut app, card) = fixture.app(false, false).await;
+        app.workspace.resize_viewport(2400.0);
+        let key = bind_sidebar(&mut app, &fixture, card);
+        std::fs::write(fixture.root.join("new.txt"), "untracked\n").unwrap();
+        read_again(&mut app, &fixture, &key, card).await;
+        let task = open_change(&mut app, &key, "new.txt", ChangeArea::Untracked);
+        settle(&mut app, task).await;
+        let watched = |app: &Cagents| {
+            let work = &app.refresh_ui.git.work;
+            work.get(&(key.project_id, key.worktree_id))
+                == Some(&crate::git_watch::Interest::Inspected)
+        };
+
+        for _ in 0..3 {
+            drop(app.new_native_chat(crate::agent::Provider::Codex, Some(fixture.root.clone())));
+        }
+        app.workspace.resize_viewport(600.0);
+        app.workspace.native_scroll(100_000.0, 600.0);
+        drop(app.catch_up_shown_changes());
+        drop(app.refresh_git_interest());
+        assert!(!watched(&app));
+
+        app.workspace.resize_viewport(2400.0);
+        app.workspace.native_scroll(0.0, 2400.0);
+        assert!(app.catch_up_shown_changes().is_some(), "it is shown again");
+        assert!(watched(&app));
+    }
+
     /// Two browsers on the fixture: the first editing current.txt without
     /// saving and focused, the second clean. other.txt is modified and
     /// new.txt untracked on disk, and Source Control shows both.
