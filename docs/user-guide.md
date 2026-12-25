@@ -514,8 +514,8 @@ The Source control, Files and Search views:
   A running Git command keeps its progress and blocks another command in that
   worktree until it finishes, including after leaving and returning. Files you
   stage or unstage during a push or fetch, or while others are being staged,
-  wait their turn instead. **Cancel** stops a commit, push or fetch, though not
-  yet in a worktree on another device. Cancelling a pull stops its fetch; once
+  wait their turn instead. **Cancel** stops a commit, push, pull or fetch, though
+  not yet in a worktree on another device. Cancelling a pull stops its fetch; once
   the commits have arrived, Git has ten seconds to finish joining them. After
   that it is stopped, and a rebase or merge left half done is undone, unless
   tracked files changed during a rebase, which undoing would reset. If only a

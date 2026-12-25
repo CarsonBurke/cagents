@@ -111,8 +111,9 @@ A file opened in this computer's app, whether text, an image, a document or
 anything larger, saves back to the device over the version it was opened from; a
 file changed there meanwhile asks which version to keep. A device on an older
 cagents takes back only UTF-8 text up to 512 KiB.
-Edits not yet sent when a window closes are picked up by the next window on
-that device. A SQLite database can't be saved back this way.
+Edits not yet sent when a window closes are picked up by another window on that
+device, open now or later. A SQLite database can't be saved back this way; your
+edits stay in this computer's copy.
 
 **New worktree** and **New worktree from this branch** open the same dialog as on
 this computer. The device checks the branch, base and destination, puts the
@@ -152,12 +153,13 @@ when it left something out. A device whose cagents predates this says so under
 an open file, has **Changes** and **Files** read again every few seconds
 instead, and has a filter search at most its first 500 folders.
 
-If a file changed on the device since you opened it, the editor asks whether to
-reload it or keep yours. If the replacement is published but syncing its directory fails, the
-editor reports that the file was saved with unconfirmed durability. The new
-content becomes the saved baseline; the warning means crash durability could
-not be confirmed. File operations refuse symlink traversal outside their chosen
-directory.
+If a file changes on the device while you have unsaved edits, its editor tab
+offers **Reload**, **Compare** and **Keep mine**. **Browse device files…**
+refuses the save instead, and you reload the file first. If the replacement is
+published but syncing its directory fails, the editor reports that the file was
+saved with unconfirmed durability. The new content becomes the saved baseline;
+the warning means crash durability could not be confirmed. File operations
+refuse symlink traversal outside their chosen directory.
 Git subprocesses have output bounds and time limits: 90 seconds for a push,
 because its hooks or its size can take a while, and 30 seconds for most others.
 A save waits only for another save of the same file, not for a commit or push.
@@ -234,9 +236,9 @@ connects separately under your own configuration, as before.
 
 Closing the window leaves the device's jobs running. When the connection is
 lost, as when this computer sleeps or changes network, a banner says so, and
-open terminals and chats reconnect by themselves once the device answers. They
-rejoin only what still runs there; otherwise a chat keeps **Reconnect** and a
-terminal **Retry**. Startup failures identify the selected device and include
+open terminals and chats reconnect by themselves once the device answers. Chats
+and terminals rejoin only what still runs there; otherwise a chat keeps
+**Reconnect** and a terminal **Retry**. Startup failures identify the selected device and include
 SSH diagnostics. When SSH itself cannot reach the device (no answer within its
 15-second connect timeout, a name that does not resolve, a refused login), the
 window or command says so after that one attempt, with SSH's reason. A device
@@ -343,10 +345,11 @@ without changing the device.
 A device this computer can already use is updated too when it runs an older
 release; a different build of the same release stays as it is. Its window
 offers that update above the workspace, and works without it. If the device runs a newer protocol,
-update the desktop before reconnecting. The desktop must run an installed
-build, an x86-64 Linux one to update a Linux device, and a cagents already on
-a Linux device must have come from `install.sh`. Linux on other processors and
-Intel Macs can't be updated from here. A profile using the default `cagents`
+update the desktop before reconnecting. Updating needs an installed cagents on
+this computer: x86-64 Linux to update a Linux device, or either that or an
+Apple Silicon Mac to update an Apple Silicon Mac. A cagents already on a Linux
+device must have been installed with `install.sh`. Linux on other processors
+and Intel Macs can't be updated from here. A profile using the default `cagents`
 command looks on the device's SSH PATH first, then tries
 `~/.local/bin/cagents`. Set an explicit path to use a particular installation.
 
@@ -356,23 +359,26 @@ and checks as a local window does, and **Open or create pull request…**
 creates one with the device's `gh`. Reviewing one reads it with the device's
 `gh` and Git. A device whose cagents predates this says to update it. Every
 checkout's row shows its changes and its commits ahead and behind. They are
-read again with the project, less often when the device takes long to read them. Language
-servers are not remote services yet. Saved chats on the device are listed and
-resumed as in a local window. **Search** in the inspector doesn't work there
-yet, and a commit, push or fetch can't be cancelled once it has started; see
-[#688](https://github.com/CarsonBurke/cagents/issues/688). Accounts, native provider sign-in, and managed account
-creation, linking, registration, and removal belong to the selected device.
+read again with the project, less often when the device takes long to read them.
+Language servers are not remote services yet. Saved chats on the device are
+listed and resumed as in a local window. The inspector has no **Search** there
+yet, and a commit, push, pull or fetch can't be cancelled once it has started;
+see [#688](https://github.com/CarsonBurke/cagents/issues/688). Accounts, native
+provider sign-in, and managed account creation, linking, registration, and
+removal belong to the selected device.
 Codex uses device authentication so its callback need not be forwarded.
 Per-pane device switching is tracked separately in [#687](https://github.com/CarsonBurke/cagents/issues/687).
 
-Images and files you paste, drop or attach in a device window come from this
-computer. The window sends each one to the device, showing **Sending to
-DEVICE… N%** with **Cancel** beside the composer. If one doesn't arrive, your
-message and the file are kept, with **Retry** and **Discard**. A file can be
-any size the device's disk has room for; images have the same limits as in a
-local chat. The device keeps sent files for 30 days. Folders and empty files
-can't be sent. A file dropped on a terminal is sent the same way, and its path
-on the device is pasted. A device running an older cagents can't receive
+Images you paste, and images and files you drop or attach, in a device window
+come from this computer. The window sends each one to the device, showing
+**Sending to DEVICE… N%** with **Cancel** beside the composer. If you cancel, or
+the connection fails, your message and the file are kept: **Retry** sends the
+file again, or **Send again** when your message was waiting for it, and
+**Discard** lets the file go. A file can be any size the device's disk has room
+for; images have the same limits as in a local chat. The device keeps a sent
+file for 30 days; images in a chat stay until you remove them. Folders and empty
+files can't be sent. Files you paste or drop into a terminal are sent the same
+way, and their paths on the device are pasted. A device running an older cagents can't receive
 files; the window says so and names the update that fixes it.
 
 Choose a device from the bottom-right device menu to switch the current window.
