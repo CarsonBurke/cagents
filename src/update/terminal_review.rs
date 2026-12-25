@@ -284,7 +284,8 @@ pub(super) fn drive_terminal_review_with(
     policy: impact::Policy,
     terminal: &mut impl TerminalReview,
 ) -> Result<UpdateJob, UpdateError> {
-    // The policy asked for, until the first review shows which it uses.
+    // The policy asked for, until the first review that shows which it uses.
+    // One without a background service to replace shows none.
     let mut choose_policy = Some(policy);
     let mut submitted = std::collections::BTreeSet::new();
     let mut waiting = None;
@@ -357,7 +358,9 @@ pub(super) fn drive_terminal_review_with(
             }
         } else if let Some(confirmation) = job.active_confirmation() {
             if job.phase == UpdatePhase::WaitingForIdle {
-                choose_policy = None;
+                if confirmation.preview.daemon.is_some() {
+                    choose_policy = None;
+                }
                 let labels = confirmation.preview.waiting_for_idle();
                 if let Some(progress) = idle_wait_progress(waiting.as_ref(), &labels) {
                     write!(terminal, "{progress}")?;
