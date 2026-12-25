@@ -2054,32 +2054,38 @@ pub(super) fn publish_authenticated_source_for_start(
         super::console_relaunch::checkpoint("pair").map_err(SetupError::Unavailable)?;
     }
     if install && !publication.workspace_reopening() {
+        let prepared = super::super::model::PreparedNativeActorOwnership::prepare_installed(
+            identity.instance,
+            &identity.record,
+            &source,
+            handle.launch_account_scope(),
+        )
+        .map_err(SetupError::Unavailable)?;
         let registry =
             super::super::agent_execution::registry(host).map_err(SetupError::Unavailable)?;
-        let successor = crate::agent_execution::HostedSession::Chat(source.clone());
-        let adopted = {
-            let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            match publication {
-                // The checkpoint owns agent lineage. Bind it only once the
-                // replacement confirms its thread and restore keeps the actor.
-                Publication::UpgradeRestart | Publication::TerminalHandoff => false,
-                Publication::Console(intent) => registry
-                    .adopt_authenticated_console_session(retained, &successor, intent)
-                    .map_err(SetupError::Unavailable)?,
-                _ => {
-                    let released = console_released
-                        && registry
-                            .drop_released_console(retained, &source)
-                            .map_err(SetupError::Unavailable)?;
-                    registry
-                        .adopt_authenticated_agent_session(retained, &successor)
-                        .map_err(SetupError::Unavailable)?
-                        || released
-                }
-            }
-        };
         // Census promotion follows the exact helper ACK and precedes input.
-        register_ownership(host, handle, &source).map_err(SetupError::Unavailable)?;
+        let adopted = match publication {
+            // The checkpoint owns agent lineage. Bind it only once the
+            // replacement confirms its thread and restore keeps the actor.
+            Publication::UpgradeRestart | Publication::TerminalHandoff => {
+                registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .register_prepared_native_actor_ownership(&prepared)
+                    .map_err(SetupError::Unavailable)?;
+                false
+            }
+            Publication::Console(intent) => registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .adopt_and_register_native_actor(retained, false, Some(intent), &prepared)
+                .map_err(SetupError::Unavailable)?,
+            _ => registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .adopt_and_register_native_actor(retained, console_released, None, &prepared)
+                .map_err(SetupError::Unavailable)?,
+        };
         // The agent's record, and possibly its pane, now name the registered
         // successor; watching windows learn it from the edge.
         if adopted {
@@ -4627,6 +4633,7 @@ fn require_retirement_matches(
 
 /// No global state lock is held across the durable census publication. A
 /// failed publication leaves the exact helper owned, without exposing input.
+#[cfg(test)]
 pub(super) fn register_ownership(
     host: &SharedHost,
     handle: &Handle,
@@ -4698,13 +4705,19 @@ pub(super) fn publish_reopened_authority(
     if handle.is_completed() || !handle.owns_work() {
         return Err("The helper stopped before the workspace reopened".into());
     }
+    let prepared = super::super::model::PreparedNativeActorOwnership::prepare_installed(
+        identity.instance,
+        &identity.record,
+        source,
+        scope,
+    )?;
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     if registry.native_actor_ownership(identity.instance)?.as_ref() != Some(&registered) {
         return Err("The installed workspace ownership changed before publication".into());
     }
     // Update the census under its original physical account before moving the
     // agent binding. Any disagreement preserves the old issuing authority.
-    registry.register_native_actor_ownership(identity.instance, &identity.record, source, scope)?;
+    registry.register_prepared_native_actor_ownership(&prepared)?;
     registry.adopt_authenticated_agent_session(&retained, &HostedSession::Chat(source.clone()))
 }
 

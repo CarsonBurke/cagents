@@ -3463,7 +3463,7 @@ impl HostState {
                 last_exit: record
                     .last_exit
                     .as_ref()
-                    .or_else(|| record.handle.completed_without_status())
+                    .or_else(|| record.handle.completed_exit())
                     .cloned(),
             }
         };
@@ -3891,8 +3891,10 @@ impl HostState {
                 false,
             ));
         }
-        session.resume_hint =
-            crate::model::agent_recovery::observed_hint_from_launch(&session.launch);
+        if !handle.was_adopted() {
+            session.resume_hint =
+                crate::model::agent_recovery::observed_hint_from_launch(&session.launch);
+        }
         self.inventory_changed();
         self.retired_terminals.remove(&terminal_id);
         self.terminal_completions.watch(terminal_id, &handle);
@@ -4787,6 +4789,14 @@ impl HostState {
             return true;
         }
         !self.startup_custody.is_empty() || self.recovery_owns_work()
+    }
+
+    /// Somebody asked for the stop that follows, so the daemon doesn't come
+    /// back by itself, whatever ends it from now on.
+    pub(crate) fn stay_away(&self) {
+        if !self.startup_blocks_shutdown() {
+            crate::daemon::supervision::SERVICE.leave();
+        }
     }
 
     pub(crate) fn request_shutdown(&mut self) {

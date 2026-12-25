@@ -8528,3 +8528,391 @@ fn an_agent_whose_first_launch_failed_still_goes_on_with_its_conversation() {
         .reserve_agent_launch(accepted.agent.id, &source())
         .unwrap();
 }
+
+#[test]
+fn needs_stop_chat_process_matches_stop_agent_process_conditions() {
+    use crate::{
+        chat::NativeContinuity,
+        model::{CardId, CardKind, HostIncarnation},
+        workspace_model::views::Pane,
+    };
+
+    let (mut registry, _directory, request) = fixture();
+    let HostedSession::Chat(chat) = source() else {
+        unreachable!();
+    };
+
+    // Unrelated chat with no authority, launch, or agent is already a no-op.
+    assert!(!registry.needs_stop_chat_process(&chat).unwrap());
+
+    // An agent_authorities row requires stop_agent_process until cleared.
+    registry
+        .fresh_agent_authority(&HostedSession::Chat(chat.clone()))
+        .unwrap();
+    assert!(registry.needs_stop_chat_process(&chat).unwrap());
+    assert!(
+        !registry
+            .stop_agent_process(&HostedSession::Chat(chat.clone()), 1)
+            .unwrap()
+    );
+    assert!(!registry.needs_stop_chat_process(&chat).unwrap());
+
+    // A pending agent_launches reservation requires stop_agent_process.
+    let accepted = registry.submit_agent(&Origin::User, &request, 2).unwrap();
+    registry
+        .reserve_agent_launch(accepted.agent.id, &HostedSession::Chat(chat.clone()))
+        .unwrap();
+    assert!(registry.needs_stop_chat_process(&chat).unwrap());
+
+    // Bound open agent without $.process_end requires stop_agent_process.
+    registry
+        .bind_agent(accepted.agent.id, None, HostedSession::Chat(chat.clone()))
+        .unwrap();
+    assert!(registry.needs_stop_chat_process(&chat).unwrap());
+
+    // A superseded or different process proof for the same ID is a no-op.
+    let mut superseded = chat.clone();
+    superseded.proof.as_mut().unwrap().host_incarnation = HostIncarnation::new("superseded");
+    assert!(!registry.needs_stop_chat_process(&superseded).unwrap());
+
+    // Once stopped with no active runs and no pane missing identity, it is a no-op.
+    registry
+        .update_agent_run(
+            accepted.run.id,
+            accepted.run.revision,
+            Update::Started {
+                provider_key: "turn-1".into(),
+            },
+            3,
+        )
+        .unwrap();
+    assert!(
+        registry
+            .stop_agent_process(&HostedSession::Chat(chat.clone()), 4)
+            .unwrap()
+    );
+    assert!(!registry.needs_stop_chat_process(&chat).unwrap());
+    assert!(
+        !registry
+            .stop_agent_process(&HostedSession::Chat(chat.clone()), 5)
+            .unwrap()
+    );
+
+    // A closed agent is a no-op.
+    registry
+        .close_agent(&Origin::User, accepted.agent.id)
+        .unwrap();
+    assert!(!registry.needs_stop_chat_process(&chat).unwrap());
+
+    // If a saved automation pane still lacks provider_session while bound has one,
+    // stop still needs to run even after $.process_end is already recorded.
+    let auto_origin = Origin::Automation {
+        id: uuid::Uuid::new_v4(),
+    };
+    let auto_request = Submit {
+        idempotency_key: "auto-request".into(),
+        ..request.clone()
+    };
+    let auto = registry
+        .submit_agent(&auto_origin, &auto_request, 6)
+        .unwrap();
+    let HostedSession::Chat(mut auto_chat) = source() else {
+        unreachable!();
+    };
+    auto_chat.native_continuity = NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    registry
+        .bind_agent(auto.agent.id, None, HostedSession::Chat(auto_chat.clone()))
+        .unwrap();
+    let auto_running = registry
+        .update_agent_run(
+            auto.run.id,
+            auto.run.revision,
+            Update::Started {
+                provider_key: "auto-turn".into(),
+            },
+            7,
+        )
+        .unwrap();
+    registry
+        .update_agent_run(
+            auto.run.id,
+            auto_running.revision,
+            Update::Finished {
+                state: State::Succeeded,
+                result: ResultSummary::default(),
+            },
+            8,
+        )
+        .unwrap();
+    // Seed the unnamed pane before $.process_end is set so keep_confirmed_chat_identities
+    // leaves provider_session NULL.
+    let mut unnamed = auto_chat.clone();
+    unnamed.launch.session_id = None;
+    let pane_id = CardId::from_uuid(auto.agent.id.as_uuid());
+    registry
+        .apply(&ModelEdit::SeedView {
+            scope: auto.agent.placement.clone(),
+            panes: vec![Pane {
+                id: pane_id,
+                title: "Automation".into(),
+                user_title: None,
+                agent_title: None,
+                pending_terminal_start: false,
+                width_fraction: 0.5,
+                scope: None,
+                kind: CardKind::Chat(unnamed),
+            }],
+            closed: vec![],
+        })
+        .unwrap();
+    registry
+        .db
+        .execute(
+            "UPDATE agents SET record = json_set(record, '$.process_end', ?2) WHERE id = ?1",
+            params![auto.agent.id.to_string(), auto_chat.id.to_string()],
+        )
+        .unwrap();
+    assert!(registry.needs_stop_chat_process(&auto_chat).unwrap());
+    assert!(
+        registry
+            .stop_agent_process(&HostedSession::Chat(auto_chat.clone()), 9)
+            .unwrap()
+    );
+    assert!(!registry.needs_stop_chat_process(&auto_chat).unwrap());
+
+    // Even when $.process_end is already set, an unsettled active run still requires stopping.
+    let second_request = Submit {
+        idempotency_key: "second-request".into(),
+        ..request
+    };
+    let second = registry
+        .submit_agent(&Origin::User, &second_request, 10)
+        .unwrap();
+    let HostedSession::Chat(second_chat) = source() else {
+        unreachable!();
+    };
+    registry
+        .bind_agent(
+            second.agent.id,
+            None,
+            HostedSession::Chat(second_chat.clone()),
+        )
+        .unwrap();
+    let running = registry
+        .update_agent_run(
+            second.run.id,
+            second.run.revision,
+            Update::Started {
+                provider_key: "turn-2".into(),
+            },
+            11,
+        )
+        .unwrap();
+    registry
+        .db
+        .execute(
+            "UPDATE agents SET record = json_set(record, '$.process_end', ?2) WHERE id = ?1",
+            params![second.agent.id.to_string(), second_chat.id.to_string()],
+        )
+        .unwrap();
+    assert!(registry.needs_stop_chat_process(&second_chat).unwrap());
+    registry
+        .update_agent_run(
+            second.run.id,
+            running.revision,
+            Update::Finished {
+                state: State::Succeeded,
+                result: ResultSummary::default(),
+            },
+            12,
+        )
+        .unwrap();
+    assert!(!registry.needs_stop_chat_process(&second_chat).unwrap());
+}
+
+#[test]
+fn adopt_and_register_native_actor_commits_atomically_and_rolls_back_on_ownership_trigger() {
+    use crate::{
+        account::scope::LaunchAccountScope,
+        chat::NativeContinuity,
+        daemon::holder_registry::{Kind, Process, Record},
+        model::{CardId, CardKind, HostIncarnation, HostSessionId, HostSessionProof},
+        workspace_model::views::Pane,
+    };
+    use std::os::unix::fs::MetadataExt;
+
+    let (mut registry, directory, request) = fixture();
+    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    let HostedSession::Chat(mut old_chat) = source() else {
+        unreachable!();
+    };
+    old_chat.native_continuity = NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    let old_proof = old_chat.proof.clone().unwrap();
+    let old_hosted = HostedSession::Chat(old_chat.clone());
+    registry.fresh_agent_authority(&old_hosted).unwrap();
+    registry
+        .bind_agent(accepted.agent.id, None, old_hosted.clone())
+        .unwrap();
+    let pane_id = CardId::from_uuid(accepted.agent.id.as_uuid());
+    registry
+        .apply(&ModelEdit::SeedView {
+            scope: accepted.agent.placement.clone(),
+            panes: vec![Pane {
+                id: pane_id,
+                title: "Chat".into(),
+                user_title: None,
+                agent_title: None,
+                pending_terminal_start: false,
+                width_fraction: 0.5,
+                scope: None,
+                kind: CardKind::Chat(old_chat.clone()),
+            }],
+            closed: vec![],
+        })
+        .unwrap();
+
+    let actor = uuid::Uuid::new_v4();
+    let owner = Record {
+        version: 4,
+        build: None,
+        kind: Kind::Native,
+        application: crate::instance::APPLICATION_ID.into(),
+        boot: old_proof.boot_id.clone(),
+        terminal: old_chat.id,
+        holder: Process { pid: 42, start: 1 },
+        root: Process { pid: 43, start: 2 },
+    };
+    let canonical_home = directory.path().canonicalize().unwrap();
+    let metadata = std::fs::metadata(&canonical_home).unwrap();
+    let scope = LaunchAccountScope {
+        provider: Provider::Claude,
+        canonical_home,
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        registered_id: None,
+        purge_ids: Vec::new(),
+    };
+    registry
+        .register_pending_native_actor_ownership(actor, &owner, &old_chat, Ok(&scope))
+        .unwrap();
+
+    let mut next_chat = old_chat.clone();
+    next_chat.proof = Some(HostSessionProof {
+        host_session_id: HostSessionId::new("next-host"),
+        boot_id: old_proof.boot_id,
+        host_incarnation: HostIncarnation::new("next-incarnation"),
+    });
+    let next_hosted = HostedSession::Chat(next_chat.clone());
+    let prepared = super::super::PreparedNativeActorOwnership::prepare_installed(
+        actor,
+        &owner,
+        &next_chat,
+        Ok(&scope),
+    )
+    .unwrap();
+    let seq_before: i64 = registry
+        .db
+        .query_row("SELECT sequence FROM metadata WHERE key = 0", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+
+    // A failure during native_actor_ownerships promotion must roll back
+    // agents, agent_authorities, panes, and metadata.sequence atomically.
+    registry
+        .db
+        .execute_batch(
+            "CREATE TRIGGER reject_ownership_promotion BEFORE UPDATE ON native_actor_ownerships
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected ownership promotion failure');
+             END;",
+        )
+        .unwrap();
+    let error = registry
+        .adopt_and_register_native_actor(std::slice::from_ref(&old_hosted), false, None, &prepared)
+        .unwrap_err();
+    assert!(
+        error.contains("injected ownership promotion failure"),
+        "{error}"
+    );
+    assert_eq!(
+        registry.agent(accepted.agent.id).unwrap().session,
+        Some(old_hosted.clone())
+    );
+    assert_eq!(
+        registry
+            .retained_agent_authority_source(old_chat.id)
+            .unwrap(),
+        Some(old_hosted.clone())
+    );
+    assert_eq!(
+        registry
+            .pane_view(pane_id)
+            .unwrap()
+            .unwrap()
+            .panes
+            .into_iter()
+            .find(|pane| pane.id == pane_id)
+            .unwrap()
+            .kind,
+        CardKind::Chat(old_chat.clone())
+    );
+    let pending = registry.native_actor_ownership(actor).unwrap().unwrap();
+    assert!(pending.is_pending());
+    assert_eq!(pending.source(), &old_chat);
+    let seq_after_rollback: i64 = registry
+        .db
+        .query_row("SELECT sequence FROM metadata WHERE key = 0", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(seq_after_rollback, seq_before);
+
+    // Dropping the trigger lets all four tables commit together in one transaction.
+    registry
+        .db
+        .execute_batch("DROP TRIGGER reject_ownership_promotion;")
+        .unwrap();
+    assert!(
+        registry
+            .adopt_and_register_native_actor(
+                std::slice::from_ref(&old_hosted),
+                false,
+                None,
+                &prepared,
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        registry.agent(accepted.agent.id).unwrap().session,
+        Some(next_hosted.clone())
+    );
+    assert_eq!(
+        registry
+            .retained_agent_authority_source(old_chat.id)
+            .unwrap(),
+        Some(next_hosted)
+    );
+    assert_eq!(
+        registry
+            .pane_view(pane_id)
+            .unwrap()
+            .unwrap()
+            .panes
+            .into_iter()
+            .find(|pane| pane.id == pane_id)
+            .unwrap()
+            .kind,
+        CardKind::Chat(next_chat.clone())
+    );
+    let installed = registry.native_actor_ownership(actor).unwrap().unwrap();
+    assert!(!installed.is_pending());
+    assert_eq!(installed.source(), &next_chat);
+    let seq_after_commit: i64 = registry
+        .db
+        .query_row("SELECT sequence FROM metadata WHERE key = 0", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(seq_after_commit, seq_before + 1);
+}
