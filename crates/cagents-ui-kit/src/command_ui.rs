@@ -1157,9 +1157,7 @@ pub fn account_label<'a>(
 fn run_state(state: crate::agent_execution::State) -> &'static str {
     use crate::agent_execution::State;
     match state {
-        // An open page doesn't read its runs again as they go on, so this
-        // stays true of a run that has begun since.
-        State::Accepted => "Launch accepted",
+        State::Accepted => "Starting",
         State::Running => "Running",
         State::Waiting => "Waiting for input",
         State::Succeeded => "Finished",
