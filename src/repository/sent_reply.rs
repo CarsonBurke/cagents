@@ -1,20 +1,29 @@
 //! What of a [`RepositoryReply`] or a worktree's creation goes to a window
 //! on another computer: what a program printed goes as the window would show
-//! it.
+//! it, and a remote's address without what signs in there.
 //!
 //! Each `match` names every variant, so that a new one says which it is.
 
 use super::*;
-use crate::github::PullRequestCreationOutcome;
+use crate::github::{PullRequestCreationOutcome, address_without_credentials};
 
 fn each<T>(failures: Vec<T>, sent: fn(T) -> T) -> Vec<T> {
     failures.into_iter().map(sent).collect()
 }
 
 impl RepositoryReply {
-    /// The reply with each [`ProcessFailure::without_credentials`].
+    /// The reply with each [`ProcessFailure::without_credentials`] and each
+    /// [`address_without_credentials`].
     pub fn without_credentials(self) -> Self {
         match self {
+            Self::Snapshot(read) => Self::Snapshot(read.without_credentials()),
+            Self::BrowsingSnapshot { read, ignored } => Self::BrowsingSnapshot {
+                read: read.without_credentials(),
+                ignored,
+            },
+            // It names a remote, or is an address itself.
+            Self::PushRemote(remote) => Self::PushRemote(remote.map(address_without_credentials)),
+            Self::PushPreview(preview) => Self::PushPreview(preview.without_credentials()),
             Self::Mutation(outcome) => Self::Mutation(outcome.without_credentials()),
             Self::Commit(outcome) => Self::Commit(outcome.without_credentials()),
             Self::Push(outcome) => Self::Push(outcome.without_credentials()),
@@ -30,9 +39,7 @@ impl RepositoryReply {
                     .map(ReviewAnswer::without_credentials)
                     .map_err(ReviewFailure::without_credentials),
             ),
-            reply @ (Self::Snapshot(_)
-            | Self::BrowsingSnapshot { .. }
-            | Self::History(_)
+            reply @ (Self::History(_)
             | Self::Files(_)
             | Self::BranchComparison(_)
             | Self::Diff(_)
@@ -44,10 +51,40 @@ impl RepositoryReply {
             | Self::WorkRange(_)
             | Self::SavedDiscards(_)
             | Self::CommitMessage(_)
-            | Self::PushRemote(_)
-            | Self::PushPreview(_)
             | Self::Stashes(_)
             | Self::Statuses(_)) => reply,
+        }
+    }
+}
+
+impl SnapshotRead {
+    fn without_credentials(self) -> Self {
+        match self {
+            Self::Unchanged => Self::Unchanged,
+            Self::Changed {
+                mut snapshot,
+                digest,
+            } => {
+                snapshot.remotes = each(snapshot.remotes, RemoteRecord::without_credentials);
+                Self::Changed { snapshot, digest }
+            }
+        }
+    }
+}
+
+impl PushPreview {
+    fn without_credentials(self) -> Self {
+        let Self {
+            address,
+            elsewhere,
+            branch,
+            unpushed_submodules,
+        } = self;
+        Self {
+            address: address.map(address_without_credentials),
+            elsewhere,
+            branch,
+            unpushed_submodules,
         }
     }
 }
@@ -137,8 +174,10 @@ impl ReviewAnswer {
                     .map_err(ReviewFailure::without_credentials);
                 (path, outcome)
             })),
-            answer @ (Self::Remotes(_)
-            | Self::Range(_)
+            Self::Remotes(remotes) => {
+                Self::Remotes(each(remotes, RemoteRecord::without_credentials))
+            }
+            answer @ (Self::Range(_)
             | Self::Entries(_)
             | Self::Pruned(_)
             | Self::Context(_)
@@ -326,6 +365,86 @@ mod tests {
         for (printed, shown) in replies(&printed).into_iter().zip(replies(&shown)) {
             assert_eq!(printed.without_credentials(), shown);
         }
+    }
+
+    /// Every reply that carries a remote's address, each place it can be.
+    fn addressed(address: &str) -> Vec<RepositoryReply> {
+        let remotes = || {
+            vec![
+                RemoteRecord {
+                    name: "origin".into(),
+                    fetch_url: Some(address.into()),
+                    push_url: None,
+                    gh_resolved: Some("base".into()),
+                },
+                RemoteRecord {
+                    name: "me@work".into(),
+                    fetch_url: None,
+                    push_url: Some(address.into()),
+                    gh_resolved: None,
+                },
+            ]
+        };
+        let read = || SnapshotRead::Changed {
+            snapshot: Box::new(RepositorySnapshot {
+                status: StatusSnapshot::default(),
+                files: WorkingFiles::default(),
+                remotes: remotes(),
+                local_refs: Vec::new(),
+                remote_refs: Vec::new(),
+                remote_heads: Vec::new(),
+                operation: None,
+                upstream_replaced: 0,
+                created_base: None,
+            }),
+            digest: Some(SnapshotDigest([7; 32])),
+        };
+        vec![
+            RepositoryReply::Snapshot(read()),
+            RepositoryReply::BrowsingSnapshot {
+                read: read(),
+                ignored: WorkingFiles::default(),
+            },
+            RepositoryReply::Review(Ok(ReviewAnswer::Remotes(remotes()))),
+            RepositoryReply::PushRemote(Some(address.into())),
+            RepositoryReply::PushPreview(PushPreview {
+                address: Some(address.into()),
+                elsewhere: true,
+                branch: RemoteBranch::Absent,
+                unpushed_submodules: vec!["me@lib".into()],
+            }),
+        ]
+    }
+
+    #[test]
+    fn every_reply_names_a_remote_without_what_signs_in_there() {
+        let configured = addressed("https://user:made-up@example.invalid/acme/shop.git");
+        let sent = addressed("https://example.invalid/acme/shop.git");
+        for (configured, sent) in configured.into_iter().zip(sent) {
+            assert_eq!(configured.without_credentials(), sent);
+        }
+    }
+
+    #[test]
+    fn every_reply_keeps_an_ordinary_address_as_it_is_written() {
+        for address in [
+            "https://example.invalid/acme/shop.git",
+            "git@example.invalid:acme/shop.git",
+            "ssh://git@example.invalid:2222/acme/shop.git",
+            "work:acme/shop",
+            "/srv/git/me@shop:1.git",
+            "file:///srv/git/me@shop.git",
+            "origin",
+            "me@work",
+        ] {
+            for reply in addressed(address) {
+                assert_eq!(reply.clone().without_credentials(), reply);
+            }
+        }
+        let unset = RepositoryReply::PushRemote(None);
+        assert_eq!(unset.clone().without_credentials(), unset);
+        let unchanged = RepositoryReply::Snapshot(SnapshotRead::Unchanged);
+        assert_eq!(unchanged.clone().without_credentials(), unchanged);
     }
 
     #[test]
