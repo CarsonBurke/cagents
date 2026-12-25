@@ -32,7 +32,7 @@ impl PublishingConfig {
         let named = |name: &str| self.remotes.iter().find(|remote| remote.name == name);
         match selected {
             Some(name) => named(name),
-            None => named("origin").or_else(|| match self.remotes.as_slice() {
+            None => named("origin").or(match self.remotes.as_slice() {
                 [only] => Some(only),
                 _ => None,
             }),
