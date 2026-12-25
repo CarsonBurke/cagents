@@ -140,7 +140,7 @@ impl Service {
     /// Why the last version that was asked for isn't used.
     fn failure(&self, tree: &Path) -> String {
         let failed = self.eventually("word of the update", || self.status().update_failed);
-        assert_eq!(failed.to, tree);
+        assert_eq!(failed.to.as_deref(), Some(tree));
         failed.why
     }
 }
