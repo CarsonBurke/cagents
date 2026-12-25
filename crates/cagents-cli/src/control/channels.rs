@@ -70,10 +70,7 @@ fn find_pane<'a>(
 ) -> Result<(&'a View, &'a Pane), AppError> {
     let target = target.trim().to_ascii_lowercase();
     if target.is_empty() {
-        return Err(AppError::new(
-            "not_found",
-            "A pane or agent handle is empty",
-        ));
+        return Err(AppError::new("not_found", "Name a pane, session or agent"));
     }
     let open = model
         .agents
@@ -104,7 +101,14 @@ fn find_pane<'a>(
     if agents.len() > 1 {
         return Err(AppError::new(
             "ambiguous",
-            "The agent handle is ambiguous; use its full ID",
+            format!(
+                "{target:?} matches agents {}; use one of those IDs",
+                agents
+                    .iter()
+                    .map(|agent| agent.id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         ));
     }
     // An agent spelling identifies only its authenticated canonical display.
@@ -123,16 +127,45 @@ fn find_pane<'a>(
             matches.then_some((view, pane))
         })
     });
-    let found = matches
-        .next()
-        .ok_or_else(|| AppError::new("not_found", format!("No shared pane matches {target:?}")))?;
-    if matches.next().is_some() {
+    let found = matches.next().ok_or_else(|| {
+        AppError::new(
+            "not_found",
+            format!(
+                "No open pane matches {target:?}; `{} ls --all` lists the sessions",
+                format::program()
+            ),
+        )
+    })?;
+    if let Some((_, another)) = matches.next() {
         return Err(AppError::new(
             "ambiguous",
-            "More than one pane matches; use the pane's full ID",
+            format!(
+                "{target:?} is in more than one pane, such as {} and {}; use one of those IDs",
+                found.1.id, another.id
+            ),
         ));
     }
     Ok(found)
+}
+
+/// The pane `target` names, as [`find_pane`] finds it or by the start of its
+/// session's ID, as `sessions` prints it.
+fn open_pane(
+    client: &mut ControlClient,
+    model: &WorkspaceModel,
+    target: &str,
+) -> Result<CardId, AppError> {
+    let found = match find_pane(model, target) {
+        Err(error) if error.kind == "not_found" && !target.trim().is_empty() => {
+            let session = match live_chat(client, target)? {
+                None => live_terminal(client, target)?.ok_or(error)?,
+                Some(session) => session,
+            };
+            find_pane(model, &session.to_string())
+        }
+        found => found,
+    };
+    found.map(|(_, pane)| pane.id)
 }
 
 /// Moves the named pane, or with no name the calling agent session's own,
@@ -219,7 +252,7 @@ pub(super) fn execute_pane(
             match (agent_name, pane) {
                 (true, Some(pane)) => {
                     let model = client.read_workspace_model().map_err(protocol_error)?;
-                    let pane = find_pane(&model, &pane)?.1.id;
+                    let pane = open_pane(&mut client, &model, &pane)?;
                     remove_agent_name(&mut client, RemoveAgentName::Pane(pane))
                 }
                 (_, pane) => rename_pane(&mut client, pane.as_deref(), &name.unwrap_or_default()),
@@ -234,9 +267,9 @@ pub(super) fn execute_pane(
         } => {
             let mut client = context.connect(true)?;
             let model = client.read_workspace_model().map_err(protocol_error)?;
-            let id = |handle: &str| find_pane(&model, handle).map(|(_, pane)| pane.id);
+            let mut id = |handle: &str| open_pane(&mut client, &model, handle);
             let own = pane.is_none();
-            let pane = pane.as_deref().map(id).transpose()?;
+            let pane = pane.as_deref().map(&mut id).transpose()?;
             let place = place(before, after, first)
                 .map(|anchor| id(&anchor))
                 .transpose()?;
@@ -248,7 +281,7 @@ pub(super) fn execute_pane(
             let pane = match pane {
                 Some(handle) => {
                     let model = client.read_workspace_model().map_err(protocol_error)?;
-                    Some(find_pane(&model, &handle)?.1.id)
+                    Some(open_pane(&mut client, &model, &handle)?)
                 }
                 None => None,
             };
@@ -479,7 +512,7 @@ fn rename_pane(
     let pane = match target {
         Some(target) => {
             let model = client.read_workspace_model().map_err(protocol_error)?;
-            Some(find_pane(&model, target)?.1.id)
+            Some(open_pane(client, &model, target)?)
         }
         None => None,
     };

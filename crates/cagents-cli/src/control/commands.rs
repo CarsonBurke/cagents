@@ -442,7 +442,10 @@ fn command_details(
     {
         return Err(AppError {
             kind: "command_unavailable",
-            message: format!("Command {reference:?} is unavailable"),
+            message: format!(
+                "No saved command is named {reference:?}; `{} command list` lists them",
+                format::program()
+            ),
             details: Some(json!({ "name": reference })),
         });
     }

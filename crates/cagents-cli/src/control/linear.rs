@@ -152,7 +152,7 @@ fn target(target: Target, workspace: Option<String>) -> Result<(String, Option<S
                 target
                     .id
                     .as_deref()
-                    .ok_or_else(|| error("Specify an issue or --current"))?,
+                    .ok_or_else(|| error("Name an issue, such as ENG-123, or use --current for the one linked to this worktree"))?,
             )
             .map_err(convert)?,
             workspace,
@@ -281,7 +281,7 @@ fn resolve_references(
                 .enumerate()
                 .map(|(i, r)| match &explicit[i] {
                     Some(id) => Ok(id.clone()),
-                    None => unique(std::mem::take(&mut matches[i]), r),
+                    None => unique(std::mem::take(&mut matches[i]), r, field),
                 })
                 .collect();
         }
@@ -409,15 +409,31 @@ fn resolve_labels(
         |node| label_eligible(node, &teams),
     )
 }
-fn unique(mut ids: Vec<String>, reference: &str) -> Result<String, AppError> {
+
+/// The one ID among `ids`, the matches for `reference` in the metadata
+/// `field`, or how to find the right one.
+fn unique(mut ids: Vec<String>, reference: &str, field: &str) -> Result<String, AppError> {
     ids.sort();
     ids.dedup();
     match ids.len() {
         1 => Ok(ids.remove(0)),
-        0 => Err(error(format!(
-            "No exact match for {reference:?}; use a UUID"
+        0 => {
+            let (what, listing) = match field {
+                "teams" => ("team", "team list"),
+                "workflowStates" => ("workflow state", "team states TEAM"),
+                "issueLabels" => ("label", "team labels TEAM"),
+                "users" => ("user", "team members TEAM"),
+                _ => ("project", "project list"),
+            };
+            Err(error(format!(
+                "No Linear {what} is named {reference:?}; `{} linear {listing}` lists them",
+                super::format::program()
+            )))
+        }
+        _ => Err(error(format!(
+            "{reference:?} matches {}; use one of those IDs",
+            ids.join(", ")
         ))),
-        _ => Err(error(format!("Ambiguous name {reference:?}; use a UUID"))),
     }
 }
 fn team(client: &Client, name: &str) -> Result<String, AppError> {
@@ -479,13 +495,8 @@ fn field_value(
             },
         ),
         Field::Priority => {
-            let p = value
-                .parse::<u8>()
-                .map_err(|_| error("Priority must be 0 through 4"))?;
-            if p > 4 {
-                return Err(error("Priority must be 0 through 4"));
-            }
-            ("priority", json!(p))
+            let priority = priority(value).map_err(error)?;
+            ("priority", json!(priority))
         }
         Field::Estimate => (
             "estimate",
@@ -1063,7 +1074,10 @@ fn save_issue(save: Save, mut workspace: Option<String>) -> Result<Value, AppErr
     } else if let Some(i) = &current {
         string(&i["team"], "id")?
     } else {
-        return Err(error("Creating an issue requires --team"));
+        return Err(error(format!(
+            "Creating an issue requires --team; `{} linear team list` lists them",
+            super::format::program()
+        )));
     };
     let mut input = json!({});
     if let Some(title) = save.title {
@@ -1308,10 +1322,44 @@ mod tests {
         assert!(visit_label_team(&mut teams, "too-deep").is_err());
     }
     #[test]
+    fn a_priority_goes_by_its_name_or_number() {
+        for (given, expected) in [
+            ("Urgent", 1),
+            ("high", 2),
+            ("medium", 3),
+            ("0", 0),
+            ("4", 4),
+        ] {
+            assert_eq!(priority(given).unwrap(), expected);
+        }
+        for wrong in ["5", "-1", "asap", ""] {
+            assert!(priority(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
     fn names_require_unique_ids() {
-        assert_eq!(unique(vec!["a".into(), "a".into()], "x").unwrap(), "a");
-        assert!(unique(vec![], "x").is_err());
-        assert!(unique(vec!["a".into(), "b".into()], "x").is_err());
+        assert_eq!(
+            unique(vec!["a".into(), "a".into()], "x", "teams").unwrap(),
+            "a"
+        );
+        let missing = unique(vec![], "Doing", "workflowStates").unwrap_err();
+        assert!(
+            missing
+                .message
+                .starts_with("No Linear workflow state is named \"Doing\"; `")
+                && missing
+                    .message
+                    .ends_with(" linear team states TEAM` lists them"),
+            "{}",
+            missing.message
+        );
+        assert_eq!(
+            unique(vec!["b".into(), "a".into()], "x", "teams")
+                .unwrap_err()
+                .message,
+            "\"x\" matches a, b; use one of those IDs"
+        );
     }
     #[test]
     fn false_mutations_are_errors() {
