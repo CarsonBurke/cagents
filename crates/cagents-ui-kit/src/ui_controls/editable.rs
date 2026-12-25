@@ -374,6 +374,9 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
     }
     fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, _cursor: mouse::Cursor) -> A11yTree {
         use widget::text_input::cursor;
+        let menu = self
+            .inner
+            .open_menu_nodes(&tree.children[0], Vector::ZERO - layout.virtual_offset());
         let own = tree.state.downcast_ref::<State>();
         let state = tree.children[0]
             .state
@@ -406,7 +409,8 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
             }
         }
         if self.private {
-            return A11yTree::leaf(node, own.id.clone());
+            let field = A11yTree::leaf(node, own.id.clone());
+            return A11yTree::join([field, menu].into_iter());
         }
         let text = state.tracked_value.to_string();
         let (anchor, focus) = match state.cursor().state(&state.tracked_value) {
@@ -445,10 +449,11 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
         run.set_value(exposed.clone());
         run.set_character_lengths(character_lengths(&exposed));
         run.set_bounds(bounds(layout.bounds() - layout.virtual_offset()));
-        A11yTree::node_with_child_tree(
+        let field = A11yTree::node_with_child_tree(
             A11yNode::new(node, own.id.clone()),
             A11yTree::leaf(run, own.run_id.clone()),
-        )
+        );
+        A11yTree::join([field, menu].into_iter())
     }
     fn update(
         &mut self,
