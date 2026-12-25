@@ -97,37 +97,70 @@ pub(super) fn archive(
         ));
     }
     let mut client = control_daemon_client()?;
-    let value = request(
-        &mut client,
-        Lifecycle::Archive {
+    client
+        .authenticate(effective_authority())
+        .map_err(protocol_error)?;
+    let value = match client.device_operation(Operation::AccountLifecycle {
+        operation: Lifecycle::Archive {
             id: account.id.clone(),
             move_to: move_to.as_ref().map(|target| target.id.clone()),
         },
-        "account_archive",
-    )?;
-    let Archived { revision, moved } = serde_json::from_value(value).map_err(|error| {
+    }) {
+        Ok(Reply::AccountLifecycle(value)) => value,
+        Ok(_) => {
+            return Err(AppError::new(
+                "account_archive",
+                "Unexpected account lifecycle response. Inspect account list before retrying.",
+            ));
+        }
+        Err(error @ ControlError::ReplyTimeout { .. }) => {
+            return Err(AppError::new(
+                "account_archive",
+                format!(
+                    "Timed out waiting for {} to finish archiving; the background service may still be running it. Check `cagents account list` before retrying. ({error})",
+                    account.shown
+                ),
+            ));
+        }
+        Err(error) => return Err(protocol_error(error)),
+    };
+    let archived: Archived = serde_json::from_value(value).map_err(|error| {
         AppError::new(
             "account_archive",
             format!("Invalid archive response: {error}. Inspect account list before retrying."),
         )
     })?;
-    let human = match &move_to {
+    let mut human = match &move_to {
         Some(target) => format!(
-            "Copied {moved} chats to {} and archived {}.",
-            target.shown, account.shown
+            "Copied {} chats to {} and archived {}.",
+            archived.moved, target.shown, account.shown
         ),
         None => format!("Archived {} and kept its chat history.", account.shown),
     };
+    if let Some(left_out) = archived.left_out_summary() {
+        human.push(' ');
+        human.push_str(&left_out);
+    }
+    let mut data = json!({
+        "account": account.id,
+        "archived": true,
+        "moved": archived.moved,
+        "move_to": move_to.map(|target| target.id),
+        "revision": archived.revision,
+    });
+    if !archived.left_out.is_empty() || archived.left_out_more > 0 {
+        let object = data
+            .as_object_mut()
+            .expect("archive output is a JSON object");
+        object.insert("left_out".into(), json!(archived.left_out));
+        if archived.left_out_more > 0 {
+            object.insert("left_out_more".into(), json!(archived.left_out_more));
+        }
+    }
     Ok(CommandOutput {
         command: "account.archive",
         human,
-        data: json!({
-            "account": account.id,
-            "archived": true,
-            "moved": moved,
-            "move_to": move_to.map(|target| target.id),
-            "revision": revision,
-        }),
+        data,
     })
 }
 

@@ -179,7 +179,7 @@ impl Application for DaemonStop {
                         self.detail = shutdown_outcome_summary(&outcome);
                         StopReport::Finished { outcome }
                     }
-                    Err(RequestError::Failed(error)) => {
+                    Err(RequestError::TimedOut(error) | RequestError::Failed(error)) => {
                         self.failed.store(true, Ordering::Release);
                         self.detail = format!(
                             "Couldn't stop the background service. Refresh the count to try again.\n\n{error}"
@@ -211,7 +211,7 @@ impl Application for DaemonStop {
                         let earlier = before.strip_suffix(&refused).unwrap_or(&before);
                         self.detail = format!("{earlier}{refused}");
                     }
-                    Err(RequestError::Failed(error)) => {
+                    Err(RequestError::TimedOut(error) | RequestError::Failed(error)) => {
                         self.settled = true;
                         self.failed.store(true, Ordering::Release);
                         self.detail = format!(
