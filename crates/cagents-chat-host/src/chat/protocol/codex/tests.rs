@@ -5519,7 +5519,7 @@ fn an_edited_message_gets_a_thread_that_ends_with_the_turn_before_it() {
                 "deferGoalContinuation":true,
                 "model":"gpt-chosen",
                 "serviceTier":null,
-                "config":{
+                "config":{"thread_unload_delay_secs":0,
                     "projects":{"/work":{"trust_level":"trusted"}},
                     "model_reasoning_effort":"high",
                 },

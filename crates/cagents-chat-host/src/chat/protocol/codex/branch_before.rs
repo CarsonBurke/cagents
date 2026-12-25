@@ -235,7 +235,7 @@ impl Codex {
     }
 
     /// Asks for the copy, on the model and effort chosen here: by itself it
-    /// takes those of its last turn. The permissions are this thread's own,
+    /// takes the account's defaults. The permissions are this thread's own,
     /// where Codex is told of the folder's trust as this thread was.
     fn copy_before(
         &mut self,
@@ -245,6 +245,10 @@ impl Codex {
         step: &mut Step,
     ) -> Result<(), String> {
         let mut config = serde_json::Map::new();
+        // Let go of the copy at once when this connection does. Codex would
+        // hold it for a minute, and the new chat's own Codex can't open it
+        // while it does.
+        config.insert("thread_unload_delay_secs".into(), json!(0));
         if let Some(projects) = &self.projects {
             config.insert("projects".into(), projects.clone());
         }
