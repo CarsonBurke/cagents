@@ -1245,6 +1245,7 @@ dependencies = [
  "cagents-os",
  "ed25519-dalek",
  "libc",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
