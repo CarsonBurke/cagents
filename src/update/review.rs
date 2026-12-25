@@ -28,6 +28,8 @@ struct Item {
 enum Outcome {
     KeepsRunning,
     Resumes,
+    /// A chat whose provider stopped before the update.
+    AlreadyStopped,
     Working,
     /// A terminal whose input has yet to reach its program.
     Delivering,
@@ -104,6 +106,7 @@ fn items(preview: &Preview) -> Vec<Item> {
                         Outcome::Delivering
                     }
                     Disposition::Continues => Outcome::KeepsRunning,
+                    Disposition::Resumes if session.already_stopped => Outcome::AlreadyStopped,
                     Disposition::Resumes => Outcome::Resumes,
                     Disposition::WaitsForIdle => Outcome::Working,
                     Disposition::Interrupted => Outcome::Interrupted,
@@ -122,7 +125,7 @@ fn items(preview: &Preview) -> Vec<Item> {
                 pane.outcome == SavedOutcome::KeepsRunning && !pane.detail.is_empty()
             }) && matches!(
                 outcome,
-                Outcome::Resumes | Outcome::Paused | Outcome::Unchanged
+                Outcome::Resumes | Outcome::AlreadyStopped | Outcome::Paused | Outcome::Unchanged
             ) {
                 outcome = Outcome::KeepsRunning;
             }
@@ -357,6 +360,11 @@ pub fn render_review(preview: &Preview) -> String {
             "restart on their recorded chat".into(),
         ),
         (
+            Outcome::AlreadyStopped,
+            "Already stopped",
+            "their saved chats are kept".into(),
+        ),
+        (
             Outcome::Unchanged,
             "Unchanged",
             "ended chats, drafts and inactive panes stay as they are".into(),
@@ -508,6 +516,7 @@ pub(super) fn render_review_changes(previous: &Preview, current: &Preview) -> St
             match item.outcome {
                 Outcome::KeepsRunning => "keeps working",
                 Outcome::Resumes => "restarts on its recorded chat",
+                Outcome::AlreadyStopped => "already stopped; its saved chat is kept",
                 Outcome::Working => "finishing its turn; the update waits",
                 Outcome::Delivering => {
                     "input sent to it has yet to reach its program; the update waits"
@@ -1368,6 +1377,44 @@ mod tests {
             assert!(before.preserves_consent(&preview));
             assert!(preview.covers(&before));
         }
+    }
+
+    /// A chat whose provider crashed is counted apart from those the update
+    /// restarts. The update ends nothing of it, so names no command.
+    #[test]
+    fn a_chat_whose_provider_already_stopped_is_counted_apart() {
+        let mut preview = preview();
+        let idle = session("idle · alpha", Disposition::Resumes, "");
+        let mut ended = session("crashed · alpha", Disposition::Resumes, "");
+        let id = ended.id;
+        preview
+            .daemon
+            .as_mut()
+            .unwrap()
+            .sessions
+            .extend([idle, ended.clone()]);
+        let before = preview.clone();
+        ended.reason = crate::update::impact::SessionCause::ProviderEnded;
+        preview.daemon.as_mut().unwrap().sessions[1] = ended;
+        preview
+            .labels
+            .running_commands
+            .insert(id, vec!["npm run dev".into()]);
+        let review = render_review(&preview);
+        assert!(
+            review.contains("  Resumes (1)             restart on their recorded chat\n"),
+            "{review}"
+        );
+        assert!(
+            review.contains("  Already stopped (1)     their saved chats are kept\n"),
+            "{review}"
+        );
+        assert!(!review.contains("npm run dev"), "{review}");
+        let changes = render_review_changes(&before, &preview);
+        assert!(
+            changes.contains("crashed · alpha: already stopped; its saved chat is kept"),
+            "{changes}"
+        );
     }
 
     /// A wait for background tasks the update cannot stop names them, and

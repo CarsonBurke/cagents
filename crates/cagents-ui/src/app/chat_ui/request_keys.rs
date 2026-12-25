@@ -99,14 +99,35 @@ impl Runtime {
     /// arrives.
     pub(in crate::app) fn rest_composer_keys(&self) {
         if !crate::interaction::pointer_pressed_last() {
-            self.composer_rests.set(Some(Instant::now() + SECOND_PRESS));
+            self.rest_composer();
         }
     }
 
-    /// Whether they are ignored still. That ends with a message rather than
-    /// at a time: keys pressed while the window hangs are heard before it.
+    /// As [`Self::rest_composer_keys`], once a control has left the keyboard
+    /// to the composer. If it left by itself, the next key may be meant for it
+    /// though a click put the keyboard there.
+    pub(super) fn rest_composer_after(&self, left_by_itself: bool) {
+        if left_by_itself {
+            self.rest_composer();
+        } else {
+            self.rest_composer_keys();
+        }
+    }
+
+    fn rest_composer(&self) {
+        self.composer_rests.set(Some((
+            Instant::now() + SECOND_PRESS,
+            crate::interaction::pointer_presses(),
+        )));
+    }
+
+    /// Whether they are ignored still. That ends with a press of the mouse,
+    /// such as one in the composer, or with a message rather than at a time:
+    /// keys pressed while the window hangs are heard before it.
     pub(super) fn composer_keys_rest(&self) -> bool {
-        self.composer_rests.get().is_some()
+        self.composer_rests
+            .get()
+            .is_some_and(|(_, presses)| presses == crate::interaction::pointer_presses())
     }
 
     /// Notes that the composer takes every key again, once it is time.
@@ -114,7 +135,7 @@ impl Runtime {
         if self
             .composer_rests
             .get()
-            .is_some_and(|until| until <= Instant::now())
+            .is_some_and(|(until, _)| until <= Instant::now())
         {
             self.composer_rests.set(None);
         }
@@ -124,7 +145,7 @@ impl Runtime {
     pub(super) fn composer_rest_subscription(&self) -> Option<Subscription<Message>> {
         self.composer_rests
             .get()
-            .map(|until| request_card::settles(self.target, until))
+            .map(|(until, _)| request_card::settles(self.target, until))
     }
 
     /// Has a second press of the key that just closed something do nothing,
@@ -1025,6 +1046,52 @@ mod tests {
         assert_eq!(chat.runtime().snapshot.requests.len(), 1);
     }
 
+    /// The box is drawn again after each key, from what the answer became.
+    #[test]
+    fn an_answer_typed_past_an_option_keeps_every_letter() {
+        for multiple in [false, true] {
+            let mut asked = question("one");
+            asked.fields[0].choices[0].id = "No".into();
+            asked.fields[0].choices[1].id = "Not".into();
+            asked.fields[0].multiple = multiple;
+            let mut second = asked.fields[0].clone();
+            second.id = "second".into();
+            asked.fields.push(second);
+            let mut chat = Chat::asked(std::slice::from_ref(&asked));
+            let sent = |chat: &Chat| -> Vec<Vec<String>> {
+                chat.runtime()
+                    .answers_with(&asked, "allow")
+                    .into_iter()
+                    .map(|answer| answer.values)
+                    .collect()
+            };
+
+            let first = view::question_text_id(chat.target, &asked, 0);
+            let typed = ["N", "o", "t", " ", "y", "e", "t"].map(|key| keys([letter(key)]));
+            chat.plays(focus(first), typed);
+            assert_eq!(
+                sent(&chat),
+                [vec!["Not yet"], vec![]],
+                "several: {multiple}"
+            );
+            let erase = keys([key(Named::Backspace, Code::Backspace, false)]);
+            chat.plays(Task::none(), vec![erase; 5]);
+            assert_eq!(sent(&chat), [vec!["No"], vec![]], "several: {multiple}");
+            chat.plays(Task::none(), [keys([letter("w")])]);
+
+            let second = view::question_text_id(chat.target, &asked, 1);
+            chat.plays(focus(second), ["N", "o"].map(|key| keys([letter(key)])));
+            assert_eq!(sent(&chat), [["Now"], ["No"]], "several: {multiple}");
+            let runtime = chat.runtime();
+            assert!(
+                runtime
+                    .answers
+                    .values()
+                    .all(|value| value.chosen.is_empty())
+            );
+        }
+    }
+
     /// An agent writes a question's answers, and may write one twice or leave
     /// it empty. Each is still a control of its own.
     #[test]
@@ -1121,6 +1188,61 @@ mod tests {
         assert_eq!(chat.written(), "My next message");
     }
 
+    /// The mouse put the keyboard in a box on the card, and nothing was typed
+    /// there when it was answered elsewhere.
+    #[test]
+    fn a_box_reached_with_a_click_that_leaves_by_itself_sends_no_draft() {
+        use crate::app::tests::Keyboard;
+        let mut asked = question("one");
+        asked.fields[0].choices.clear();
+        for (request, note) in [(asked, false), (approval("one"), true)] {
+            let mut chat = Chat::asked(std::slice::from_ref(&request));
+            drop(chat.app.workspace.resize_viewport(1600.0));
+            chat.types("My next message");
+            let (card, target, composer) = (chat.card, chat.target, chat.composer());
+            let written_in = if note {
+                view::denial_note_id(target, &request.id)
+            } else {
+                view::question_start_id(target, &request, &chat.runtime().answers).unwrap()
+            };
+            let mut window = Keyboard::new(&mut chat.app);
+            if note {
+                // The button that opens the box gives it the keyboard.
+                window.click(&composer);
+                window.update(Message::ChatUi(Action::DenialNote(
+                    target,
+                    request.id.clone(),
+                    true,
+                )));
+            } else {
+                window.click(&written_in);
+                window.click(&written_in);
+            }
+            assert_eq!(window.focused(), Some(written_in));
+
+            let mut snapshot = (*chat_runtime(window.app, card).snapshot).clone();
+            snapshot.generation += 1;
+            snapshot.requests.clear();
+            show_chat_snapshot_for_test(window.app, card, snapshot);
+            assert_eq!(window.focused(), Some(composer.clone()));
+            let entered = |window: &mut Keyboard<'_>| {
+                let (messages, _) = window.deliver(Named::Enter);
+                messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        Message::ChatUi(action) if !says_where(action) => Some(action.name()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(entered(&mut window), ["RequestKeyIgnored"], "note: {note}");
+
+            // One pressed after a click in the message box is its own.
+            window.click(&composer);
+            assert_eq!(entered(&mut window), ["Submit"], "note: {note}");
+        }
+    }
+
     #[test]
     fn a_key_pressed_twice_on_a_card_does_nothing_in_the_composer() {
         for (key, answers, then) in [
@@ -1167,7 +1289,8 @@ mod tests {
         assert!(runtime.composer_keys_rest(), "for an earlier press");
         assert!(runtime.composer_rest_subscription().is_some());
 
-        runtime.composer_rests.set(Some(Instant::now()));
+        let (_, presses) = runtime.composer_rests.get().unwrap();
+        runtime.composer_rests.set(Some((Instant::now(), presses)));
         assert!(runtime.composer_keys_rest());
         runtime.composer_rested();
         assert!(!runtime.composer_keys_rest());
