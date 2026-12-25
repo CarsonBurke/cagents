@@ -7,6 +7,7 @@ import json
 import os
 import pty
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -533,31 +534,33 @@ class PruneWorktreesTest(unittest.TestCase):
         return script_loader.load_script("prune_worktrees_mod", SCRIPT)
 
     def test_the_record_of_a_missing_worktree_stays_with_what_was_staged_there(self) -> None:
-        removed, theirs, locked, bare = (self.merged_worktree(name) for name in ("done", "theirs", "it's", "bare"))
+        removed, theirs, locked, bare = (self.merged_worktree(name) for name in ("done", "it's", "locked", "bare"))
         (theirs / "staged.txt").write_text("the only copy\n")
         git(theirs, "add", "staged.txt")
-        git(self.repo, "worktree", "lock", str(locked))
+        # As a Git told not to quote such characters gives them.
+        git(self.repo, "config", "core.quotePath", "false")
+        git(self.repo, "worktree", "lock", "--reason", "the disk is\u2028away\u009b2J", str(locked))
         shutil.rmtree(theirs)
         shutil.rmtree(locked)
         (bare / ".git").unlink()
         for apply in ([], ["--apply"]):
             result = run_prune(self.repo, *apply, "--min-age-seconds", "0")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(f"Keep worktree: {theirs} (feat/theirs) [its folder is gone; "
-                          f"`git worktree remove --force {theirs}` drops", result.stdout)
-            self.assertIn("[its folder is gone and it is locked; `git worktree remove --force --force ", result.stdout)
+            self.assertIn(f"Keep worktree: {theirs} (feat/it's) [its folder is gone; "
+                          f"`git worktree remove --force {shlex.quote(str(theirs))}` drops", result.stdout)
+            self.assertIn("[its folder is gone and it is locked: the disk is?away?2J]\n", result.stdout)
             self.assertIn("[its .git file is gone; `git worktree repair` makes it again]", result.stdout)
         self.assertFalse(removed.exists())
-        self.assertIn("staged.txt", git(self.repo, "--git-dir", str(self.repo / ".git/worktrees/theirs"),
+        self.assertIn("staged.txt", git(self.repo, "--git-dir", str(self.repo / ".git/worktrees/it's"),
                                         "ls-files").stdout)
-        self.assertIn("feat/theirs", git(self.repo, "branch", "--list", "feat/theirs").stdout)
+        self.assertIn("feat/it's", git(self.repo, "branch", "--list", "feat/it's").stdout)
         # Each command named does what it says.
         reasons = {item["path"]: item["reason"] for item in json.loads(run_prune(self.repo, "--json").stdout)["worktrees"]}
-        for path in (theirs, locked, bare):
+        for path in (theirs, bare):
             subprocess.run(reasons[str(path)].split("`")[1], shell=True, cwd=self.repo, check=True, capture_output=True)
         listed = git(self.repo, "worktree", "list", "--porcelain").stdout
         self.assertNotIn(str(theirs), listed)
-        self.assertNotIn(str(locked), listed)
+        self.assertIn(str(locked), listed)
         self.assertTrue((bare / ".git").exists())
 
     def test_a_worktree_deleted_by_hand_after_planning_is_not_called_removed(self) -> None:

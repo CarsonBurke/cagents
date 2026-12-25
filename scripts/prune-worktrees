@@ -7,7 +7,8 @@ worktrees and branches.
 
 Git's record of a worktree whose folder is gone stays, and is listed: it holds
 the only trace of what was staged there. Drop one with
-`git worktree remove --force PATH`, never all of them with `git worktree prune`.
+`git worktree remove --force PATH`, never all of them with `git worktree prune`,
+and never one that is locked: whoever locked it still needs it.
 
 A linked worktree is eligible for removal only when ALL of the following hold:
 - it is not the primary checkout, the current working tree, or listed with
@@ -114,6 +115,7 @@ class WorktreeRecord:
     bare: bool
     locked: bool
     prunable: bool
+    lock_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -204,11 +206,12 @@ def parse_worktrees(repo: Path) -> list[WorktreeRecord]:
                 bare=bool(current.get("bare", False)),
                 locked=bool(current.get("locked", False)),
                 prunable=bool(current.get("prunable", False)),
+                lock_reason=str(current.get("lock_reason", "")),
             )
         )
         current.clear()
 
-    for line in out.splitlines():
+    for line in out.split("\n"):
         if not line:
             flush()
             continue
@@ -222,6 +225,7 @@ def parse_worktrees(repo: Path) -> list[WorktreeRecord]:
             current["bare"] = True
         elif line == "locked" or line.startswith("locked "):
             current["locked"] = True
+            current["lock_reason"] = line.removeprefix("locked").strip()
         elif line == "prunable" or line.startswith("prunable "):
             current["prunable"] = True
     flush()
@@ -234,9 +238,11 @@ GONE = ("its folder is gone", "its .git file is gone")
 def gone(record: WorktreeRecord) -> str | None:
     """Why a worktree that isn't there is kept, and what drops its record, or None for one that is there."""
     if not record.path.exists():
-        path = shlex.quote(str(record.path))
-        force = "--force --force" if record.locked else "--force"
-        return (f"{GONE[0]}{' and it is locked' if record.locked else ''}; `git worktree remove {force} {path}` "
+        if record.locked:
+            # No command: its disk may be unmounted, or its recovery need the record.
+            reason = "".join(char if char.isprintable() else "?" for char in record.lock_reason)
+            return f"{GONE[0]} and it is locked{': ' if reason else ''}{reason}"
+        return (f"{GONE[0]}; `git worktree remove --force {shlex.quote(str(record.path))}` "
                 "drops Git's record of it, with anything staged there")
     if record.prunable:
         return f"{GONE[1]}; `git worktree repair` makes it again"
