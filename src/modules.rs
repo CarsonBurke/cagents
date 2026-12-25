@@ -134,6 +134,7 @@ pub mod project_catalog;
 pub mod project_location;
 pub mod project_sessions;
 pub mod project_trust;
+pub mod prompt_data;
 pub mod proposals;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod pull_request_checkout;

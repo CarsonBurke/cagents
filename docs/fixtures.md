@@ -959,8 +959,8 @@ scripts/native-evidence cli project open '{fixture}/home/project'
 Open **Pull requests in project** from the Worktrees pane and select
 **Key the response cache by locale**. The review opens on its description, whose
 sections hold a list, a table and code, and should load its two changed files
-from a fresh fetch and show the review controls. **Check out pull request**
-offers the existing `.worktrees/cache-key` checkout. Use the regular cached
+from a fresh fetch and show the review controls. **Check out pull request**,
+in the header's **…** menu, offers the existing `.worktrees/cache-key` checkout. Use the regular cached
 fixture below for a read-only review with a draft. The forge enables fresh
 review reads per pull request through its `fixtureReviewFiles` array. To supply
 canonical casing for another repository, put its `OWNER/NAME` in
@@ -2367,6 +2367,7 @@ These variables add failures:
 | --- | --- |
 | `FAKE_ACP_AUTH=initialize`, `new`, `load`, `list` or `prompt` | that request answers that sign-in is required |
 | `FAKE_ACP_LIST_PAGE=N` | `session/list` answers `N` conversations a page, each with the `nextCursor` of the next |
+| `FAKE_ACP_LIST_ORDER=oldest` | `session/list` answers the oldest conversation first instead of the newest |
 | `FAKE_ACP_NO_LOAD=1` | the agent does not offer to load a session |
 | `FAKE_ACP_NOISE=1` | a banner line that is not JSON comes before the first reply |
 | `FAKE_ACP_REPLAY=N` | loading a session first replays `N` invented exchanges |

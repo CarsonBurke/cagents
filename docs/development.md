@@ -4516,8 +4516,8 @@ first. `scale-seed.json` records the counts and seeding time.
 Use `--queue-behind N` to rehearse work waiting behind a running turn. Once
 the seed is verified, it sends `chat-alpha`, whose first turn is still running,
 N prompts with `agent send` and, after the first of them, one message with
-`send`. Each holds a unique token. The daemon holds at most eight prompts and
-messages behind a run, so N is at most 7, or 6 with `--send-while-draining`. `--send-while-draining` also sends
+`send`. Each holds a unique token. The daemon holds at most 64 prompts and
+messages behind a run, so N is at most 63, or 62 with `--send-while-draining`. `--send-while-draining` also sends
 one prompt the first time the confirmed update waits for turns to finish,
 which the update must hold for NEW. The update waits only for conversations it
 replaces, not for the carried Claude chat, so give it one to wait for, such as
@@ -4581,6 +4581,26 @@ two things:
   interrupted, and the same run is still running after the update.
 
 All three options record what they found in `records/after/carried.json`.
+
+Four options change a person's work while the confirmed update is under way.
+Each opens its own chats and terminals after the baseline record, so the
+comparison ignores them, and what they found is in `during-update.json`:
+
+- `--close-while-waiting` closes a listed chat and terminal and renames another
+  chat while the update waits for turns to finish. It must not ask again. It
+  needs `--upgrade-arg=--wait-for-idle` and a Codex turn that lasts, such as
+  `--codex-pause 90`.
+- `--terminals-in-handover` has a terminal exit by itself as the daemon is
+  handed over, and opens another as soon as a daemon accepts it. The update
+  must still be verified.
+- `--kill-holder-in-handover` kills a terminal's holder, and so its program, at
+  that moment. The update must be recorded unverified and name the terminal.
+  Such an update has failed, so the run reports `Outcome: FAIL`; the Notes say
+  that it was recorded as it must be.
+- `--confirm-twice` replaces the private holder directory with a file once the
+  confirmed inventory is saved, as `--uncarryable` does, and restores it when
+  the update asks again. Confirmed again, the same update must complete. It
+  rehearses NEW's worker, so it can't be combined with `--feed`.
 
 `--unsent-text` types a sentence into the seeded Claude chat in the main window
 and another into the seeded Codex chat in the second one, and sends neither.
@@ -4714,7 +4734,10 @@ once the windows are ready.
 A failed Prepared update retains its original census and selected target.
 Use the exact `daemon recover-update --checkpoint ... --yes` command printed by
 that target; an old `current` executable cannot recover Prepared. A retry must
-resolve the retained job before capturing a fresh source inventory.
+resolve the retained job before capturing a fresh source inventory. The daemon
+that recovered starts no courier, schedules, automations or Work board, so that
+nothing begins a turn before the recovery is verified; `cagents daemon restart`
+afterwards starts them, as the recovery's report says.
 
 A partial recovery claim with no settled outcome is intentionally not retryable.
 The claim may have transferred owner custody before the process exited; it is

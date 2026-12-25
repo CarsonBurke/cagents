@@ -186,6 +186,7 @@ mod disclosure;
 mod edits;
 mod failed_reply;
 mod failure;
+mod field_menu;
 mod field_value;
 mod file_suggestions;
 mod filed_turn;
@@ -195,6 +196,7 @@ mod flow_layout;
 mod frozen_source_tests;
 pub(super) mod images;
 mod kept_draft;
+mod kept_place;
 pub(in crate::app) mod limit_wait;
 mod reported_reset;
 use field_value::FieldValue;
@@ -224,6 +226,7 @@ mod permissions;
 mod plan_changes;
 mod preparation;
 mod project_trust;
+pub(in crate::app) use project_trust::Answers as TrustAnswers;
 mod prompt;
 mod prose;
 #[cfg(test)]
@@ -4535,8 +4538,11 @@ pub(super) struct Runtime {
     composer_actions: bool,
     /// The `+` menu's search, cleared each time the menu opens.
     composer_actions_query: String,
+    /// The control of the row the arrows marked in the `+` menu's search.
+    /// Until they do, its first row that can be pressed is the marked one.
+    composer_marked: Option<widget::Id>,
     /// Whether the `+` menu's search has the keyboard, so Enter there takes
-    /// the menu's first row and that row shows the key.
+    /// the marked row and that row shows the key.
     composer_search_focused: bool,
     /// The permission mode plan mode replaced, which leaving it restores.
     mode_before_plan: Option<String>,
@@ -4558,6 +4564,12 @@ pub(super) struct Runtime {
     logical_prose: logical_prose::State,
     fork_requested: bool,
     fork_seen: Option<String>,
+    /// The message the person chose, here, to go back to before, until that is
+    /// done or refused.
+    going_back: Option<runtime::GoingBack>,
+    /// The provider's draft with its hidden characters written out, when it
+    /// holds any.
+    revealed_draft: Option<String>,
     snapshot: Arc<Snapshot>,
     prose_layout: Arc<logical_prose::Layout>,
     provider_queue: std::cell::RefCell<prompt::ProviderQueue>,
@@ -4695,6 +4707,9 @@ pub(super) struct Runtime {
     settled_folds: HashSet<String>,
     /// The turn `settled_folds` was recorded for, by its generation.
     settled_generation: u64,
+    /// When the turn under way was asked for, in the daemon's time, where
+    /// this window knows which message asked for it.
+    turn_began: Option<u64>,
     /// The live previews the reader opened a row in, by group key, each as
     /// the id of the item naming the first row it shows.
     ///
@@ -4759,8 +4774,8 @@ pub(super) struct Runtime {
     answers: view::Answers,
     /// Answers a window saved, whose question hasn't come back.
     saved_answers: Vec<crate::model::UnsentAnswer>,
-    /// The requests whose answer was sent and may have arrived.
-    doubtful_answers: HashSet<String>,
+    /// The questions whose answer was sent and may have arrived.
+    doubtful_answers: HashSet<unsent_answers::AskedField>,
     /// The pending requests whose refusal the reader is writing a note for.
     denial_notes: HashSet<String>,
     /// The card of each pending request.
@@ -4795,6 +4810,9 @@ pub(super) struct Runtime {
     /// Why something tried in this pane didn't happen, told at the
     /// composer rather than as a failure; see [`composer_note`].
     composer_notes: composer_note::Notes,
+    /// The provider's suggested draft this window has put in the composer,
+    /// until the reader sends what they made of it.
+    placed_offer: Option<String>,
     /// A Send was turned away because another window started the
     /// conversation, which says so again once this composer gives way to it.
     /// Unlike the note, it outlives what changes the draft, such as a paste.
@@ -4862,6 +4880,7 @@ pub(super) struct Runtime {
     selection_bookmarks: std::cell::RefCell<
         HashMap<Option<String>, std::rc::Rc<std::cell::RefCell<selection::Bookmark>>>,
     >,
+    selection_menu_link: selection::MenuLink,
     selection_document: std::cell::RefCell<view::SelectionDocument>,
     /// Blocked calls' inputs as the permissions card reads them, by tool use
     /// id, so a view parses each input once rather than on every frame.
@@ -4872,6 +4891,8 @@ pub(super) struct Runtime {
     /// The conversation index the window was last moved to, while the
     /// reader is still in the unloaded history around it.
     sought: Option<u64>,
+    /// The rows a reader far back keeps while a new connection loads them.
+    kept_place: Option<kept_place::KeptPlace>,
     /// The message of their own the reader is on the way to.
     own_message: Option<own_messages::Going>,
     /// The conversation's window was last told to stay with the reader
@@ -4974,6 +4995,10 @@ pub(super) const PERMISSION_RESOLVE_CONTROL: &str = "chat-permission-resolve";
 pub(super) const COMPOSER_SEARCH: &str = "chat-actions-search";
 /// What the open `+` menu, or its fork chooser, holds.
 const COMPOSER_MENU: &str = "chat-actions-menu";
+/// The `+` menu's rows, which scroll beneath its search.
+const COMPOSER_ROWS: &str = "chat-actions-rows";
+/// Those rows as the list box its search controls.
+const COMPOSER_OPTIONS: &str = "chat-actions-options";
 /// The way from the fork chooser back to the `+` menu.
 const FORK_BACK_CONTROL: &str = "chat-fork-back";
 /// The permission mode in which a provider plans before it changes anything.
@@ -4984,6 +5009,11 @@ const UNSENT_ATTACHMENT_BLOCKER: &str =
     "An attachment hasn't reached its chat's device. Retry or discard it in that chat first.";
 /// The same of a chat without a connection, whose pane offers neither.
 const UNCONNECTED_ATTACHMENT_BLOCKER: &str = "An attachment hasn't reached its chat's device, and that chat isn't connected. Close that chat first, or reconnect it to send the attachment.";
+/// The same of an answer begun to a question that asks for a secret.
+const SECRET_ANSWER_BLOCKER: &str =
+    "Submit or clear the secret answer you started first. Secrets aren't saved.";
+/// The same where the question is behind the chat's terminal.
+const PARKED_SECRET_ANSWER_BLOCKER: &str = "Switch the chat back from its terminal, then submit or clear the secret answer you started. Secrets aren't saved.";
 pub(super) use chat::compose::{COMPACT_COMMAND, PERMISSIONS_COMMAND, permissions_available};
 use chat::compose::{SlashInvocation, slash_invocation};
 

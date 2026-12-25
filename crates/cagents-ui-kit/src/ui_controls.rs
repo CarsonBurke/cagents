@@ -38,6 +38,8 @@ mod list_row;
 mod menu_focus;
 pub use menu_focus::pointer_moves_focus;
 pub mod listbox;
+mod option_mark;
+pub use option_mark::option_mark;
 pub mod option_row;
 mod owned;
 mod pane_toolbar;
@@ -59,7 +61,7 @@ mod split_line;
 pub use split_line::{SplitLine, split_line};
 mod tabs;
 mod trailing;
-pub use trailing::{trailing, trailing_keeping};
+pub use trailing::{trailing, trailing_apart, trailing_keeping};
 mod usage_chart;
 pub use usage_chart::{UsageChartData, usage_chart};
 mod yielding;
@@ -83,11 +85,12 @@ pub use icon::{
 };
 pub use icon_button::{
     FOCUS_RING_REACH, IconButton, activity_button, control_style, counted, floating_control_style,
-    focus_ring, focus_ring_within, hover_fill, icon_button, outlined_control_style, pressed_fill,
-    ring_clip, segmented_controls, selected_fill, sunken_control_style, toolbar_actions,
+    focus_ring, focus_ring_within, hover_fill, icon_button, inline_segmented_controls,
+    outlined_control_style, pressed_fill, ring_clip, segmented_controls, selected_fill,
+    sunken_control_style, toolbar_actions,
 };
 pub use labeled_controls::labeled_controls;
-pub use labelled::labelled;
+pub use labelled::{labelled, spoken};
 pub use leading::{empty_icon_slot, icon_slot, leading, leading_first_line, on_label_column};
 pub use list_row::{ListRow, list_row, row_label};
 pub use option_row::{OptionRow, inline_tag, option_check, option_row, option_row_style};
@@ -103,8 +106,8 @@ pub use popover::{
     Close, FocusStep, InWindow, MenuItem, SCROLLING_FRAME, Steer, choice_mark, dialog_in_window,
     enter_popover, escape_dismisses, focus_and_reveal, focus_from, focus_within, focused_control,
     keep_keyboard, menu_anchor, menu_choice, menu_divider, menu_frame, menu_frame_size, menu_item,
-    menu_rows, overlay_surface, popover, popover_choice, popover_item, popover_menu,
-    popover_scroll, popover_surface, return_focus, reveal_at_top, reveal_near_top,
+    menu_rows, overlay_surface, popover, popover_choice, popover_item, popover_item_unavailable,
+    popover_menu, popover_scroll, popover_surface, return_focus, reveal_at_top, reveal_near_top,
     scrolling_popover, scrolling_popover_surface, scrolling_width, surface_overlay_anchor,
     surface_popover, take_left,
 };
@@ -117,7 +120,7 @@ pub use pull_request_state::{
     unpulled_glyph, unpushed_glyph,
 };
 pub use reserved::{reserved, reserving, reserving_width};
-pub use responsive::responsive;
+pub use responsive::{responsive, responsive_reading};
 pub use segmented::{
     Segment, segment_button_style, segmented_compact, segmented_full_width, segmented_tabs,
     segmented_track_style,

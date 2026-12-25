@@ -502,7 +502,7 @@ pub(in crate::host) fn recover_account(
         })?;
     let carried = switch
         .keeps_settings
-        .then(|| Carried::take(host, &source, &moving.original.handle))
+        .then(|| Carried::take(host, &source, &moving.original.handle, &replacement.launch))
         .transpose()?;
     if let Err(failure) = moving.close(host, &source, switch.generation, history) {
         // After any other failure the original may have closed, and what

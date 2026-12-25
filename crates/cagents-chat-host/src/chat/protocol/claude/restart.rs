@@ -105,6 +105,17 @@ impl Claude {
         if self.activity.is_busy() {
             step.events.push(self.turn_status());
         }
+        // The new process is given what Claude confirmed, so a change it may
+        // have made without saying so has to be known first.
+        if !self.unconfirmed_permissions.is_empty()
+            && !self.controls.values().any(permission_control)
+        {
+            let Ok(read) = self.ask_permissions(json!({"subtype":"get_settings"})) else {
+                self.withdraw_unconfirmed(step);
+                return Ok(());
+            };
+            step.writes.extend(read.writes);
+        }
         self.queue_for_restart(step)
     }
 
@@ -364,12 +375,19 @@ impl Claude {
         self.stay_in_mode(step);
     }
 
+    /// Whether the answer to `request` tells if Claude has made a change to
+    /// the permission settings: the one it carries, or an earlier one.
+    fn settles_change(&self, request: &Value) -> bool {
+        changes_permissions(request)
+            || (permission_control(request) && !self.unconfirmed_permissions.is_empty())
+    }
+
     /// When the switch is taken back for a permission settings change Claude
     /// hasn't confirmed.
     pub(super) fn change_given_up_at(&self) -> Option<Instant> {
         self.controls
             .values()
-            .any(permission_change)
+            .any(|request| self.settles_change(request))
             .then_some(self.permissions_asked)
             .flatten()
             .map(|at| at + PERMISSION_READ_GRACE)
@@ -400,7 +418,7 @@ impl Claude {
     /// the next such request would find. `None` for one that counts until it
     /// comes, as a change does.
     fn given_up_at(&self, request: &Value) -> Option<Instant> {
-        if permission_change(request) {
+        if self.settles_change(request) {
             None
         } else if permission_control(request) {
             self.permissions_asked.map(|at| at + PERMISSION_READ_GRACE)
@@ -477,11 +495,19 @@ impl Claude {
         let mut add = vec![session_argument(saved, &session)];
         add.extend(bypass_arguments());
 
-        let mut confirmed = self.settings.clone();
+        // What a project that is off forbids goes to the new process as well,
+        // but isn't the chat's own to keep.
+        let mut confirmed = self.settings.without(
+            &self.limits,
+            self.prepared_identity
+                .as_ref()
+                .map(|launched| &launched.settings),
+            &self.added_rules,
+        );
         if let Some(mode) = &self.reported_permission_mode {
             confirmed.permission_mode = Some(mode.clone());
         }
-        let mut chosen = confirmed.clone();
+        let mut chosen = confirmed.restricted(&self.limits);
         chosen.permission_mode = Some(BYPASS.into());
 
         let mut events = vec![
@@ -590,6 +616,10 @@ impl Claude {
             keep: [
                 session_id,
                 prepared_identity,
+                limits,
+                added_rules,
+                permissions_wanted,
+                unconfirmed_permissions,
                 titles,
                 resumed,
                 cwd,

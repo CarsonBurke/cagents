@@ -630,6 +630,7 @@ fn a_mode_chosen_while_the_new_process_starts_is_the_one_it_runs_in() {
         };
         assert!(answered.writes.is_empty(), "{:?}", answered.writes);
         assert!(adapter.initialization_pending());
+        assert!(adapter.command(deny_rule()).is_err(), "still starting");
         let taken = answer(adapter, &plan.writes[0], json!({}));
         assert_eq!(modes(&taken), ["plan"]);
         assert_eq!(written(&taken), ["first"]);
@@ -659,7 +660,7 @@ fn a_rule_cannot_be_changed_while_the_new_process_starts() {
     let mut restart = restarted(&mut adapter);
     assert_eq!(
         restart.adapter.command(deny_rule()).unwrap_err(),
-        "Claude hasn't reported its permission settings yet"
+        "Claude is still starting, so the permission settings weren't changed. Make the change again once it's ready."
     );
     // Nor is it attached to a read made meanwhile.
     restart
@@ -718,6 +719,94 @@ fn a_rule_claude_does_not_confirm_withdraws_the_switch() {
     choose_bypass(&mut adapter);
     let step = refuse(&mut adapter, &change.writes[0], "policy", "Not allowed");
     withdrawn(&mut adapter, &step);
+}
+
+/// Claude may have made a change it never confirmed. The new process is given
+/// it once a read shows it, and isn't started while nobody knows.
+#[test]
+fn a_change_left_unconfirmed_is_read_before_the_switch() {
+    let unconfirmed = || {
+        let mut adapter = at_rest();
+        adapter.permissions = Some(reported_settings());
+        adapter.command(deny_rule()).unwrap();
+        adapter.retire_permission_requests(&mut Step::default());
+        assert_eq!(adapter.unconfirmed_permissions.len(), 1);
+        adapter
+    };
+
+    let mut adapter = unconfirmed();
+    let refused = choose_bypass(&mut adapter);
+    assert_eq!(written(&refused), ["get_settings"]);
+    assert!(adapter.take_restart().is_none());
+    let rules = json!({"deny":["Read(.env)"]});
+    answer(
+        &mut adapter,
+        &refused.writes[0],
+        json!({"effective":{},"sources":[
+            {"source":"flagSettings","settings":{"permissions":rules}}
+        ]}),
+    );
+    let restart = restarted(&mut adapter);
+    let kept = restart
+        .adapter
+        .stopped_continuity()
+        .claude_settings()
+        .unwrap();
+    assert_eq!(kept.flags["permissions"]["deny"], json!(["Read(.env)"]));
+
+    // A read that fails or goes unanswered leaves it unknown.
+    let mut adapter = unconfirmed();
+    let refused = choose_bypass(&mut adapter);
+    let step = refuse(&mut adapter, &refused.writes[0], "busy", "Try again");
+    assert_eq!(notices(&step), ["Claude did not switch to YOLO"]);
+    assert!(!adapter.mode_pending());
+
+    let mut adapter = unconfirmed();
+    choose_bypass(&mut adapter);
+    adapter.permissions_asked =
+        Some(Instant::now() - PERMISSION_READ_GRACE - Duration::from_millis(1));
+    assert!(adapter.take_restart().is_none());
+    let step = adapter.expire_outcome(Instant::now()).unwrap();
+    assert_eq!(notices(&step), ["Claude did not switch to YOLO"]);
+    assert!(!adapter.mode_pending());
+}
+
+/// The new process is kept to what a project that is off forbids, which still
+/// isn't saved as the chat's own.
+#[test]
+fn a_project_that_is_off_limits_the_new_process_too() {
+    let mut adapter = at_rest();
+    let limits = json!({"permissions":{"deny":["Bash(curl:*)"]}});
+    adapter.restrict(limits.as_object().unwrap());
+    adapter.settings.flags = json!({"permissions":{"deny":["Bash(rm:*)","Bash(curl:*)"]}})
+        .as_object()
+        .unwrap()
+        .clone();
+    choose_bypass(&mut adapter);
+    let mut restart = restarted(&mut adapter);
+    let own = json!({"permissions":{"deny":["Bash(rm:*)"]}});
+    let kept = |restart: &ProviderRestart| {
+        let settings = restart.adapter.stopped_continuity().claude_settings();
+        Value::Object(settings.unwrap().flags)
+    };
+    assert_eq!(kept(&restart), own);
+
+    let start = restart.initial.writes[0].clone();
+    let step = answer(
+        restart.adapter.as_mut(),
+        &start,
+        json!({"claude_code_version":"2.1.325","current_permission_mode":BYPASS}),
+    );
+    assert_eq!(written(&step), ["apply_flag_settings"]);
+    assert_eq!(
+        step.writes[0]["request"]["settings"],
+        json!({"permissions":{"deny":["Bash(rm:*)","Bash(curl:*)"]}})
+    );
+    let mode = answer(restart.adapter.as_mut(), &step.writes[0], json!({}));
+    assert_eq!(written(&mode), ["set_permission_mode"]);
+    answer(restart.adapter.as_mut(), &mode.writes[0], json!({}));
+    assert!(!restart.adapter.initialization_pending());
+    assert_eq!(kept(&restart), own);
 }
 
 /// An answer that never comes holds the switch no longer than the next

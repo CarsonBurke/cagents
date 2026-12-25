@@ -700,11 +700,33 @@ pub(super) fn permission_control(request: &Value) -> bool {
         || request["_cagents_permissions"].as_bool() == Some(true)
 }
 
-/// Whether `request` carries a change to the permission settings that is
-/// still to be confirmed.
-pub(super) fn permission_change(request: &Value) -> bool {
+/// A request that carries a change to the permission settings Claude has yet
+/// to confirm: one to make once a read is answered, one sent, or the read
+/// that confirms it.
+pub(super) fn changes_permissions(request: &Value) -> bool {
     request.get("_cagents_permission_update").is_some()
         || request.get("_cagents_deferred_update").is_some()
+}
+
+/// The change `request` was sent to make or to confirm. One that still waits
+/// for a read isn't among them: Claude has not seen it.
+pub(super) fn sent_permission_change(request: &Value) -> Option<chat::PermissionSettingsUpdate> {
+    let update = request.get("_cagents_permission_update")?;
+    serde_json::from_value(update.clone()).ok()
+}
+
+/// What a failed answer to a [`permission_control`] request means.
+pub(super) fn permission_failure(request: &Value) -> &'static str {
+    if !changes_permissions(request) {
+        "Claude couldn't report its permission settings"
+    } else if string(request, "subtype") == "get_settings"
+        && request.get("_cagents_permission_update").is_some()
+    {
+        // Claude had taken the change, and only the read after it failed.
+        "Claude took the permission settings change but couldn't confirm it"
+    } else {
+        "Claude couldn't change its permission settings"
+    }
 }
 
 pub(super) fn interrupt_generation(request: &Value) -> Option<u64> {
