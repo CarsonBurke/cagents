@@ -978,12 +978,13 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             }
             self.ensure_creation_destination_ignored(&journal.request, cancellation)?;
             self.ignore_legacy_managed_worktrees(&journal.request.repository, cancellation)?;
-            // A missing worktree's folder was in there. Making it anew could
-            // hide that its disk isn't mounted.
-            if !journal.request.replaces_missing {
-                fs::create_dir_all(&journal.request.managed_root)
-                    .map_err(|e| ValidationError::Io(e.to_string()))?;
+            if journal.request.replaces_missing && !journal.request.managed_root.is_dir() {
+                // Once the folder is made, nothing tells any more that the
+                // missing worktree's disk may have gone since.
+                self.replaced_worktree(&journal, cancellation)?;
             }
+            fs::create_dir_all(&journal.request.managed_root)
+                .map_err(|e| ValidationError::Io(e.to_string()))?;
             let plan = self.plan_worktree_creation(&journal.request)?;
             self.run_checked(&plan.validate_branch, cancellation)?;
             let branch = self.run(&plan.check_branch_absent, cancellation)?;

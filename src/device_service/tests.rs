@@ -1396,13 +1396,13 @@ fn recreating_a_missing_worktree_keeps_its_staged_changes() {
     assert_eq!(recreate(), Ok(Reply::WorktreeCreated { path }));
 }
 
-/// It may be on a disk that isn't mounted, and Git's record is what finds it
-/// again.
+/// Outside the project it may be on a disk that isn't connected, and Git's
+/// record is what finds it again. Inside, somebody deleted the folder.
 #[test]
-fn recreating_keeps_the_record_of_a_worktree_whose_parent_folder_is_missing() {
+fn recreating_tells_a_deleted_parent_folder_from_a_disk_that_is_away() {
     let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
         module_path!(),
-        "::recreating_keeps_the_record_of_a_worktree_whose_parent_folder_is_missing"
+        "::recreating_tells_a_deleted_parent_folder_from_a_disk_that_is_away"
     )) else {
         return;
     };
@@ -1412,23 +1412,38 @@ fn recreating_keeps_the_record_of_a_worktree_whose_parent_folder_is_missing() {
     git_output(root, &["config", "user.name", "Test"]);
     git_output(root, &["config", "user.email", "test@example.invalid"]);
     git_output(root, &["commit", "--allow-empty", "-m", "initial"]);
-    git_output(root, &["worktree", "add", "-b", "feature", "disk/feature"]);
-    let disk = root.join("disk");
-    std::fs::rename(&disk, root.join("unmounted")).unwrap();
-    let error = execute(Operation::Git {
-        root: root.clone(),
-        operation: GitOperation::RecreateWorktree {
-            repository: root.join(".git"),
-            path: disk.join("feature"),
-            branch: Some("feature".into()),
-        },
-    })
-    .unwrap_err();
+    let recreate = |path: &std::path::Path, branch: &str| {
+        execute(Operation::Git {
+            root: root.clone(),
+            operation: GitOperation::RecreateWorktree {
+                repository: root.join(".git"),
+                path: path.to_path_buf(),
+                branch: Some(branch.into()),
+            },
+        })
+    };
+    let elsewhere = crate::repository::retained_managed_fixture_directory();
+    let elsewhere = elsewhere.path().canonicalize().unwrap();
+    let disk = elsewhere.join("disk");
+    let path = disk.join("feature");
+    let add = ["worktree", "add", "-b", "feature", path.to_str().unwrap()];
+    git_output(root, &add);
+    std::fs::rename(&disk, elsewhere.join("away")).unwrap();
+    let error = recreate(&path, "feature").unwrap_err();
     assert!(error.contains("a disk that isn't connected"), "{error}");
     assert!(!disk.exists());
+    std::fs::rename(elsewhere.join("away"), &disk).unwrap();
+    git_output(&path, &["status"]);
 
-    std::fs::rename(root.join("unmounted"), &disk).unwrap();
-    git_output(&disk.join("feature"), &["status"]);
+    for folder in [".worktrees", "trees"] {
+        let branch = folder.trim_start_matches('.');
+        let path = root.join(folder).join(branch);
+        let add = ["worktree", "add", "-b", branch, path.to_str().unwrap()];
+        git_output(root, &add);
+        std::fs::remove_dir_all(root.join(folder)).unwrap();
+        let created = Ok(Reply::WorktreeCreated { path: path.clone() });
+        assert_eq!(recreate(&path, branch), created);
+    }
 }
 
 #[test]

@@ -87,6 +87,35 @@ pub fn record_loss(
     Ok(staged.then(|| "staged changes".into()))
 }
 
+/// Whether `folder` is there, or was deleted rather than being on a disk that
+/// isn't connected: what is left of its path ends inside the folder that holds
+/// the repository `common`, which is there.
+///
+/// A disk mounted inside that folder leaves its mount point behind, so its
+/// worktrees pass for deleted. Only a mount table names a disk that isn't
+/// mounted, and not every one. What Git's record alone holds is still checked.
+fn is_there_or_deleted(folder: &Path, common: &Path) -> bool {
+    if folder.is_dir() {
+        return true;
+    }
+    // A link to nowhere is still there, and leads elsewhere.
+    let nearest = folder.ancestors().find(|ancestor| {
+        !matches!(
+            ancestor.symlink_metadata(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+    });
+    let Some(nearest) = nearest.and_then(|nearest| nearest.canonicalize().ok()) else {
+        return false;
+    };
+    common.canonicalize().is_ok_and(|common| {
+        common.ends_with(".git")
+            && common
+                .parent()
+                .is_some_and(|checkout| nearest.is_dir() && nearest.starts_with(checkout))
+    })
+}
+
 /// A worktree whose folder is gone, and what would go with Git's record of it
 /// but for a snapshot.
 #[derive(Debug)]
@@ -106,7 +135,7 @@ impl MissingWorktree {
     /// that. `common` is the Git directory of `repository`.
     ///
     /// Without the folder that held it, the worktree may be on a disk that
-    /// isn't mounted, and not be gone at all.
+    /// isn't connected, and not be gone at all.
     pub fn check(
         service: &RepositoryService<impl ProcessExecutor>,
         repository: &Path,
@@ -116,7 +145,9 @@ impl MissingWorktree {
         cancellation: &CancellationToken,
     ) -> Result<Self, String> {
         let path = record.path.display();
-        if let Some(parent) = record.path.parent().filter(|parent| !parent.is_dir()) {
+        if let Some(parent) = record.path.parent()
+            && !is_there_or_deleted(parent, common)
+        {
             return Err(format!(
                 "The folder {parent}, which held the worktree at {path}, can't be found. If it is \
                  on a disk that isn't connected, the worktree is still there: connect the disk \

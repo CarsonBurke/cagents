@@ -608,11 +608,62 @@ fn a_creation_replaces_no_missing_worktree_whose_commits_are_on_no_branch() {
     assert!(admin.exists());
 }
 
-/// A worktree on a disk that isn't mounted is not a deleted one.
+/// `rm -rf` of the folder that worktrees go in deletes them like any other.
 #[test]
-fn a_creation_replaces_no_worktree_whose_parent_folder_is_missing() {
+fn a_worktree_is_made_again_where_the_folder_it_was_in_is_deleted() {
     let mut fixture = Fixture::new();
     let (destination, admin) = missing_worktree(&mut fixture, |_, _| {});
+    fs::remove_dir_all(destination.parent().unwrap()).unwrap();
+    fs::write(admin.join("MERGE_HEAD"), "").unwrap();
+    let error = fixture
+        .service
+        .resolve_worktree_request(
+            &input_at(&fixture, "foo", &destination),
+            &CancellationToken::new(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("an unfinished merge"), "{error}");
+    fs::remove_file(admin.join("MERGE_HEAD")).unwrap();
+
+    fixture.resolve(input_at(&fixture, "foo", &destination));
+    assert!(fixture.request.replaces_missing);
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    assert!(destination.join("tracked.txt").is_file());
+}
+
+/// It leads to where the worktree may still be.
+#[test]
+fn a_creation_replaces_no_worktree_behind_a_link_to_nowhere() {
+    let mut fixture = Fixture::new();
+    let (destination, admin) = missing_worktree(&mut fixture, |_, _| {});
+    let folder = destination.parent().unwrap();
+    fs::remove_dir_all(folder).unwrap();
+    std::os::unix::fs::symlink(fixture.directory.path().join("disk"), folder).unwrap();
+    let error = fixture
+        .service
+        .resolve_worktree_request(
+            &input_at(&fixture, "foo", &destination),
+            &CancellationToken::new(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("a disk that isn't connected"), "{error}");
+    assert!(admin.exists() && folder.is_symlink());
+}
+
+/// A worktree on a disk that isn't connected is not a deleted one.
+#[test]
+fn a_creation_replaces_no_worktree_whose_folder_outside_the_project_is_missing() {
+    let mut fixture = Fixture::new();
+    let outside = fixture.directory.path().join("disk/foo");
+    fixture.resolve(input_at(&fixture, "foo", &outside));
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    let destination = fixture.request.destination.clone();
+    let admin = fixture.removal(&destination).admin_dir;
+    fs::remove_dir_all(&destination).unwrap();
     let original = fixture.request.operation_id;
     let disk = destination.parent().unwrap().to_path_buf();
     let unmounted = disk.with_file_name("unmounted");
