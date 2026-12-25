@@ -3444,13 +3444,19 @@ fn a_person_takes_over_a_cut_off_agent_whose_transcript_is_gone() {
     assert_eq!(waits.state, RunState::Accepted, "{waits:?}");
 }
 
-/// Codex saved that it had finished the turn, so its owner has the answer, as
-/// they would have had if nobody had taken the agent over.
-#[test]
-fn a_person_who_takes_over_leaves_a_finished_codex_run_its_answer() {
-    if isolated("host::agent_execution::continuation::tests::a_person_who_takes_over_leaves_a_finished_codex_run_its_answer").is_some() {
-        return;
-    }
+/// One row of an event as Codex saves it.
+fn codex_event(payload: serde_json::Value) -> String {
+    let row = serde_json::json!({"type": "event_msg", "payload": payload});
+    format!("{row}\n")
+}
+
+fn codex_finished() -> String {
+    codex_event(serde_json::json!({"type": "task_complete", "last_agent_message": "Done."}))
+}
+
+/// A Codex agent's run that was cut off after it said "Done.", and the file
+/// its conversation is saved in, which doesn't have the turn's end yet.
+fn cut_off_codex_run() -> (SharedHost, chat::Session, RunId, PathBuf) {
     let (host, mut request, path) = fixture();
     host.lock().unwrap().register_client(WINDOW);
     let Destination::New(spec) = &mut request.destination else {
@@ -3486,30 +3492,70 @@ fn a_person_who_takes_over_leaves_a_finished_codex_run_its_answer() {
     let home = Provider::Codex.session_root(&session.launch.recipe);
     let day = home.unwrap().join("sessions/2026/11/06");
     std::fs::create_dir_all(&day).unwrap();
-    let event = |payload: serde_json::Value| {
-        let row = serde_json::json!({"type": "event_msg", "payload": payload});
-        format!("{row}\n")
-    };
-    let said = |id: &str, text: &str| {
-        let row = serde_json::json!({"type": "response_item", "payload": {
-            "type": "message", "id": id, "role": "assistant",
-            "content": [{"type": "output_text", "text": text}],
-        }});
-        format!("{row}\n")
-    };
+    let said = serde_json::json!({"type": "response_item", "payload": {
+        "type": "message", "id": "a", "role": "assistant",
+        "content": [{"type": "output_text", "text": "Done."}],
+    }});
     let saved = [
-        event(serde_json::json!({"type": "task_started"})),
-        event(serde_json::json!({"type": "item_completed", "item": {
+        codex_event(serde_json::json!({"type": "task_started"})),
+        codex_event(serde_json::json!({"type": "item_completed", "item": {
             "type": "UserMessage", "id": "item", "client_id": "run", "content": [],
         }})),
-        said("a", "Done."),
-        event(serde_json::json!({"type": "task_complete", "last_agent_message": "Done."})),
+        format!("{said}\n"),
     ]
     .concat();
     let rollout = day.join(format!("rollout-2026-11-06T12-00-00-{conversation}.jsonl"));
-    std::fs::write(rollout, saved).unwrap();
+    std::fs::write(&rollout, saved).unwrap();
+    (host, session, run, rollout)
+}
+
+fn append(path: &Path, rows: &str) {
+    let mut saved = std::fs::read_to_string(path).unwrap();
+    saved.push_str(rows);
+    std::fs::write(path, saved).unwrap();
+}
+
+/// Codex saved that it had finished the turn, so its owner has the answer, as
+/// they would have had if nobody had taken the agent over.
+#[test]
+fn a_person_who_takes_over_leaves_a_finished_codex_run_its_answer() {
+    if isolated("host::agent_execution::continuation::tests::a_person_who_takes_over_leaves_a_finished_codex_run_its_answer").is_some() {
+        return;
+    }
+    let (host, session, run, rollout) = cut_off_codex_run();
+    append(&rollout, &codex_finished());
 
     super::super::take_over(&host, WINDOW, session.id).unwrap();
+    let ended = with_registry(&host, |registry| registry.agent_run(run)).unwrap();
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    assert_eq!(ended.result.text, "Done.");
+}
+
+/// A Codex process that outlived the daemon may finish the turn after the
+/// person took over, and its owner has that answer too.
+#[test]
+fn a_codex_run_that_finishes_after_a_person_took_over_keeps_its_answer() {
+    if isolated("host::agent_execution::continuation::tests::a_codex_run_that_finishes_after_a_person_took_over_keeps_its_answer").is_some() {
+        return;
+    }
+    let (host, session, run, rollout) = cut_off_codex_run();
+
+    super::super::take_over(&host, WINDOW, session.id).unwrap();
+    let accepted = with_registry(&host, |registry| {
+        let run = registry.agent_run(run)?;
+        Ok(Accepted {
+            agent: registry.agent(run.agent)?,
+            run,
+            created: true,
+        })
+    })
+    .unwrap();
+    assert_eq!(accepted.run.state, RunState::Accepted);
+    assert_eq!(accepted.run.result.text, "");
+
+    append(&rollout, &codex_finished());
+    let why = "a person took this agent over";
+    super::super::fail_dispatch(&host, &accepted, RunState::Interrupted, why.into());
     let ended = with_registry(&host, |registry| registry.agent_run(run)).unwrap();
     assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
     assert_eq!(ended.result.text, "Done.");

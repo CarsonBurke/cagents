@@ -238,8 +238,9 @@ pub(in crate::host) fn take_over(
 ///
 /// A run that waits to go on after it was cut off won't any more. What its
 /// turn did is read now, before what the person does: Claude's transcript
-/// doesn't say where the run's turn ends and theirs begins. Where it can't be
-/// read, the person takes over all the same.
+/// doesn't say where the run's turn ends and theirs begins. Codex's does, so a
+/// turn its process is still at is left to be read once it is over. Where it
+/// can't be read, the person takes over all the same.
 pub(in crate::host) fn claim_from_owner(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -252,7 +253,11 @@ pub(in crate::host) fn claim_from_owner(
     match cut {
         Ok(Some(run)) => {
             if let Some(chat) = hosted_chat(agent) {
-                settle_cut_turn(host, registry, run, chat, CutTurn::Over);
+                let turn = match chat.launch.provider {
+                    crate::agent::Provider::Codex => CutTurn::MayGoOn,
+                    _ => CutTurn::Over,
+                };
+                settle_cut_turn(host, registry, run, chat, turn);
             }
         }
         Ok(None) => {}
