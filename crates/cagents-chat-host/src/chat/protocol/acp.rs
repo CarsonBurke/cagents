@@ -1335,13 +1335,30 @@ impl Acp {
         })
     }
 
+    /// Before the agent is asked for `requested`, has the conversation reopen
+    /// asking until that is confirmed, so that a crash or a failed write after
+    /// the setter cannot revive a broader mode. One that opens in the mode it is
+    /// saved in keeps that, however its process ends.
     fn guard_antigravity_mode_change(&mut self, requested: &str) -> std::io::Result<()> {
+        if self.stage != Stage::Ready
+            && let Some((records, session)) =
+                self.antigravity_records.as_ref().zip(self.session.as_ref())
+            && records.permission_mode(session).as_deref()
+                == Some(self.profile.mode_meaning(requested))
+        {
+            return Ok(());
+        }
+        self.save_asking_mode(requested)
+    }
+
+    /// Has the conversation reopen in a mode that asks, as the agent doesn't
+    /// have `requested`.
+    fn save_asking_mode(&mut self, requested: &str) -> std::io::Result<()> {
         let Some((records, session)) = self.antigravity_records.as_ref().zip(self.session.as_ref())
         else {
             return Ok(());
         };
-        // A crash or failed write after the setter cannot revive a broader
-        // mode. Keep Plan if the request or either known prior choice needs it.
+        // Keep Plan if the request or either known prior choice needs it.
         let fallback = if requested == "plan"
             || self.config.current_mode() == Some("plan")
             || self.last_saved_antigravity_mode.as_deref() == Some("plan")
@@ -1612,12 +1629,12 @@ impl Acp {
     }
 
     fn setting_failed(&mut self, setting: &Setting, mut message: String, step: &mut Step) {
+        let by_account = message.starts_with(chat::ACP_SIGN_IN_PREFIX)
+            || message.starts_with(chat::ACP_NO_ALLOWANCE_PREFIX);
         let required = match setting {
             // The switch still approves what it can on its own.
             Setting::Mode(_) if self.bypass => {
-                if !message.starts_with(chat::ACP_SIGN_IN_PREFIX)
-                    && !message.starts_with(chat::ACP_NO_ALLOWANCE_PREFIX)
-                {
+                if !by_account {
                     let end = message.trim_end().trim_end_matches('.').len();
                     message.truncate(end);
                     message.push_str(". It may still ask before it edits files.");
@@ -1628,6 +1645,15 @@ impl Acp {
             _ => self.choosing_first_model(),
         };
         if required {
+            // A saved mode the agent no longer takes would fail every process
+            // the conversation is opened in.
+            if let Setting::Mode(mode) = setting
+                && self.resume.is_some()
+                && !by_account
+                && let Err(error) = self.save_asking_mode(mode)
+            {
+                tracing::warn!(%error, "Cannot save that a conversation asks when it reopens");
+            }
             self.fail_settings(message, step);
         } else {
             step.events.push(Event::Error {

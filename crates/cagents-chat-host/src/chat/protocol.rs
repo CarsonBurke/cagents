@@ -20,12 +20,14 @@ mod file_references;
 mod image_references;
 pub mod omp;
 mod protobuf;
+mod recorded_mode;
 mod saved;
 mod saved_plan;
 mod spill;
 mod terminal_output;
 
 pub use acp::AntigravityTranscriptHome;
+pub use recorded_mode::{RecordedMode, recorded_mode};
 
 #[derive(Default)]
 pub struct HostedTranscriptSessions {
