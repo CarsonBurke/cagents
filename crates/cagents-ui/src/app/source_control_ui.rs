@@ -2918,6 +2918,7 @@ mod tests {
             name_from_checkout: false,
             repository: Some(repository),
             primary: None,
+            missing_checkout: None,
             worktrees,
             canonical_paths: HashMap::new(),
             github: GitHubAvailability::NotAssociated,
