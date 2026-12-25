@@ -154,7 +154,7 @@ impl Cagents {
             return Task::none();
         }
         if let Some(chat) = to.filter(|_| read_on) {
-            return self.quote_out_of_the_way(chat, quote);
+            return self.quote_out_of_the_way(card, chat, quote);
         }
         let Some((chat, session)) = chat else {
             if let Some(device) = self.card_elsewhere_device(card) {
@@ -164,17 +164,11 @@ impl Cagents {
             let (chat, opened) = self.draft_new_chat_at(target.worktree, &quote);
             if let Some(chat) = chat {
                 self.remember_pull_request_chat(key, chat);
-                if !waiting {
-                    self.say_where_quoted(chat, &quote, "a new chat".to_owned());
-                }
+                self.say_where_quoted(card, chat, &quote, "a new chat".to_owned());
             }
             return opened;
         };
-        let quoted = self.quote_in_open_chat(chat, &session, quote.clone());
-        if !found && !waiting {
-            self.say_where_quoted(chat, &quote, self.pane_name(chat));
-        }
-        quoted
+        self.quote_in_open_chat(chat, &session, quote, (!found).then_some(card))
     }
 
     /// The open chat to route a pull request's questions or quoted lines to:
@@ -1204,15 +1198,17 @@ mod tests {
             app.notice_stands(NoticeKey::AskedLines(card)),
             "the second lookup is still in flight"
         );
+        let said = |app: &Cagents| {
+            let notice = app.status.as_ref().expect("a notice");
+            notice.message.starts_with("The lines are in")
+        };
+        assert!(!said(&app), "nothing hides that the second is on its way");
 
         // The first lookup focused the new draft; the second lookup still
         // routes into it because `to` includes the remembered draft chat.
         drop(app.put_lines_in_agents_chat(card, Some(card), SECOND.into(), ask.target, &[]));
-        assert!(!app.notice_stands(NoticeKey::AskedLines(card)));
         assert!(
-            app.status
-                .as_ref()
-                .is_some_and(|notice| notice.message.starts_with("The lines are in")),
+            said(&app),
             "the second quote is not discarded with a left-PR warning"
         );
         let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
@@ -1226,6 +1222,10 @@ mod tests {
         assert_eq!(runtime.composer.quotes().len(), 2);
         let written = runtime.composer.text();
         assert!(written.contains("a.rs:6") && written.contains("a.rs:12"));
+
+        app.workspace.focus(card).unwrap();
+        drop(app.ask_about_lines(card, FIRST.into()));
+        assert!(!said(&app), "it isn't about the next one");
     }
 
     /// Remembered PR chats match repository spelling case-insensitively and
