@@ -324,13 +324,22 @@ impl Cagents {
     /// way Files appears, a read builds its tree and "Loading files…" is
     /// never left standing with nothing loading. A Files read always builds
     /// the tree, so this asks once.
+    ///
+    /// On this computer it also reads a folder project whose rows are for
+    /// another filter, which a pane that shares it changed. From a device
+    /// that waits out the typing.
     pub(super) fn load_deferred_files(&mut self) -> Task<Message> {
+        let query = self.sidebar_state.files_query();
         if self.refresh_ui.source_cancel.is_none()
             && let Some(key) = self
                 .sidebar_model
                 .source_control
                 .as_ref()
-                .filter(|source| !source.files_built() && self.worktree_shows_files(&source.key))
+                .filter(|source| {
+                    (!source.files_built()
+                        || !crate::device::is_remote() && filtered_otherwise(source, query))
+                        && self.worktree_shows_files(&source.key)
+                })
                 .map(|source| source.key.clone())
         {
             return self.reload_source_control(&key);
@@ -842,6 +851,17 @@ impl Cagents {
                 {
                     self.settle_device_folder_search(&key);
                 }
+            } else if self
+                .inspector_sources
+                .entries
+                .get(&key)
+                .is_some_and(|entry| {
+                    entry.cancel.is_none()
+                        && filtered_otherwise(&entry.model, self.sidebar_state.files_query())
+                })
+            {
+                // As above, without the wait for typing to pause.
+                tasks.push(self.reload_secondary_source_control(&key));
             }
         }
         Task::batch(tasks)

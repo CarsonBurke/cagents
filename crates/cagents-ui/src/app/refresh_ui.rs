@@ -2192,6 +2192,57 @@ mod tests {
         }
     }
 
+    /// As [`a_filter_cleared_in_one_pane_is_cleared_in_the_other`], for
+    /// folders on this computer, which are read at once and only once.
+    #[test]
+    fn a_filter_changed_in_one_pane_reads_the_others_local_folder() {
+        for in_the_first in [true, false] {
+            let (mut app, card, bound, other) = showing_two_device_folders();
+            let reads = |app: &Cagents| {
+                (
+                    app.refresh_ui.source_cancel.is_some(),
+                    app.inspector_sources.entries[&other].cancel.is_some(),
+                )
+            };
+            let land = |app: &mut Cagents, query: &str| {
+                drop(app.update(Message::DirectoryFilesLoaded {
+                    key: bound.clone(),
+                    request: app.refresh_ui.source_generation,
+                    result: folder_found(&bound, query),
+                }));
+                drop(app.update(Message::SecondaryDirectoryFilesLoaded {
+                    key: other.clone(),
+                    request: app.inspector_sources.entries[&other].generation,
+                    result: folder_found(&other, query),
+                }));
+            };
+            land(&mut app, "");
+            assert_eq!(reads(&app), (false, false));
+
+            let key = if in_the_first { &bound } else { &other };
+            drop(app.update(Message::InspectorSidebar(
+                card,
+                SidebarAction::FilesQueryChanged {
+                    key: key.clone(),
+                    query: "to".into(),
+                },
+            )));
+            assert_eq!(reads(&app), (true, true), "both are searched");
+            land(&mut app, "to");
+            assert_eq!(reads(&app), (false, false), "results stand");
+
+            drop(
+                app.update(Message::Sidebar(SidebarAction::ToggleFilesFilter {
+                    key: key.clone(),
+                })),
+            );
+            assert_eq!(app.sidebar_state.files_query(), "");
+            assert_eq!(reads(&app), (true, true), "both list the whole folder");
+            land(&mut app, "");
+            assert_eq!(reads(&app), (false, false));
+        }
+    }
+
     /// What `card`'s inspector says above the changes in `source`.
     fn said_above_changes(app: &Cagents, card: CardId, source: &SourceControlModel) -> Vec<String> {
         use super::super::{chat_ui::test_support::texts, context_sections::WorkspaceView};
