@@ -230,8 +230,8 @@ impl Store {
     }
 
     /// The permission modes somebody picked, without any this version cannot
-    /// read: nothing is permitted for lack of one, and the other chats keep
-    /// theirs.
+    /// read. Such a chat counts as one nobody picked a mode for, and the other
+    /// chats keep theirs.
     pub(super) fn load_picks(&mut self) -> Result<BTreeMap<String, Pick>, String> {
         let mut statement = self
             .0
