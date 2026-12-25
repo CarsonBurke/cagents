@@ -1367,12 +1367,12 @@ mod tests {
             &mut shell,
             &viewport,
         );
-        assert!(messages.is_empty());
         assert!(shell.is_layout_invalid());
         assert_eq!(
             shell.redraw_request(),
             window::RedrawRequest::At(t_5s + Duration::from_secs(1))
         );
+        assert!(messages.is_empty());
         node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits)
