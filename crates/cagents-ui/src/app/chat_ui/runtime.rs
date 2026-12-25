@@ -2185,6 +2185,7 @@ impl Runtime {
             picker_opener: None,
             history: Default::default(),
             selection_bookmarks: Default::default(),
+            selection_menu_link: Default::default(),
             selection_document: Default::default(),
             denial_inputs: Default::default(),
             scroll: view::Scroll::default(),

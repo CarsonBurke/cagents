@@ -645,6 +645,14 @@ impl State {
         })
     }
 
+    /// The link that has the keyboard, with the bounds of its first line in
+    /// the text's frame.
+    pub(super) fn keyed_link(&self) -> Option<(Rectangle, (Target, markdown::Uri))> {
+        let index = self.focused_link?;
+        let line = *self.stop_lines().get(index)?.first()?;
+        Some((line, (self.target?, self.stops.get(index)?.link.clone())))
+    }
+
     /// Whether a key opened the card that shows.
     fn card_is_keyed(&self) -> bool {
         self.link.as_ref().is_some_and(|link| link.card.is_keyed())
@@ -1349,9 +1357,9 @@ impl Selectable {
     }
 
     /// What `key` does on the link `index`, which has the keyboard: Enter
-    /// opens it, and Space or a menu key opens a pull request's card. Space on
-    /// any other link is left to the window, which has it press whatever has
-    /// the keyboard as Enter does.
+    /// opens it, and Space opens a pull request's card. Space on any other
+    /// link is left to the window, which has it press whatever has the
+    /// keyboard as Enter does, and a menu key to the menu over the text.
     fn press_link(
         &self,
         state: &mut State,
@@ -1372,9 +1380,7 @@ impl Selectable {
             .is_some_and(|stop| stop.tip.is_some());
         let enter = !shift && *key == keyboard::Key::Named(Named::Enter);
         let space = !shift && matches!(key.as_ref(), keyboard::Key::Character(" "));
-        let menu = *key == keyboard::Key::Named(Named::ContextMenu)
-            || (shift && *key == keyboard::Key::Named(Named::F10));
-        if !(enter || (has_card && (space || menu))) {
+        if !(enter || (has_card && space)) {
             return;
         }
         // Taken while it is held down too, when it does nothing more.

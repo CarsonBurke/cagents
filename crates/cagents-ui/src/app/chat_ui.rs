@@ -4783,6 +4783,7 @@ pub(super) struct Runtime {
     selection_bookmarks: std::cell::RefCell<
         HashMap<Option<String>, std::rc::Rc<std::cell::RefCell<selection::Bookmark>>>,
     >,
+    selection_menu_link: selection::MenuLink,
     selection_document: std::cell::RefCell<view::SelectionDocument>,
     /// Blocked calls' inputs as the permissions card reads them, by tool use
     /// id, so a view parses each input once rather than on every frame.

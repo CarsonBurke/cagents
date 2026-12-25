@@ -4224,6 +4224,20 @@ impl Cagents {
                     .chat_runtime(target)
                     .map_or_else(Task::none, |runtime| runtime.take_selection(purpose));
             }
+            Action::CopyLink(target, link) => {
+                let Some(runtime) = self.chat_runtime(target) else {
+                    return Task::none();
+                };
+                let document = runtime.document_link_origin();
+                let (copied, text) =
+                    match crate::app::file_ui::link_path(document.as_deref(), &link) {
+                        Some(path) => ("Copied path", path),
+                        None => ("Copied link", link.to_string()),
+                    };
+                text_copy::invalidate();
+                self.status = Some(TransientNotice::success(Raised::Asked, copied));
+                return iced::clipboard::write(text).map(cosmic::Action::App);
+            }
             Action::QuoteWords(target, words) => {
                 return self.quote_words_in_draft(target, &words);
             }

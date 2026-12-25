@@ -2994,7 +2994,11 @@ and path so the producer can supply a concrete supported image.
   searched.
 - Right-click the text of a chat to **Copy** it or to **Quote in your message**,
   which puts it there as a quotation to write under. The menu is for what is
-  selected, or for the paragraph you clicked where nothing is.
+  selected, or for the paragraph you clicked where nothing is. On a link it
+  starts with **Open link** and **Copy link**, or for a file **Open file** and
+  **Copy path**, which copies the full path without the line. The **Menu** key
+  and `Shift+F10` open the same menu for the link that has the keyboard, or else
+  for the text you selected, even once you have scrolled away from it.
 - **Home** and **End** go to the start and end of the chat while the
   message field is empty; with a draft they move the cursor, and `Ctrl+Home`
   and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS) move the chat.
@@ -3017,8 +3021,8 @@ and path so the producer can supply a concrete supported image.
   Links such as `src/main.rs:42:5` open the editor at that line and column.
 - **Tab** and **Shift+Tab** also move through links in messages, and in plans,
   side answers, comments and previewed files. **Enter** opens the focused link.
-  On a pull request in a message, **Space** or the **Menu** key shows its card
-  and moves to the card's buttons; **Escape** closes it and returns to the link.
+  On a pull request in a message, **Space** shows its card and moves to the
+  card's buttons; **Escape** closes it and returns to the link.
   **Space** opens any other link. In a previewed file and in a pull request's
   description, the arrow keys, **Page Up**, **Page Down**, **Home** and **End**
   still scroll while a link has the keyboard. Tab stops on a description itself

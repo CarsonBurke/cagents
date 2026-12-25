@@ -50,6 +50,53 @@ fn file_in_home(relative: &str, home: Option<&Path>, remote: bool) -> Result<Doc
     document_link::resolve(&home.join(".link"), relative)
 }
 
+/// What the link `target` names. Chat paths use the conversation's working
+/// directory; document paths use the open file's directory. Explicit file URLs
+/// work in both. The line a path ends with, as in `src/lib.rs:42`, is its
+/// fragment.
+fn resolve_link(document: Option<&Path>, target: &str) -> Result<DocumentLink, String> {
+    let (target, position) = document_link::file_position(target);
+    let resolved = if let Some(relative) = target.strip_prefix("~/") {
+        home_file(relative)
+    } else if document.is_none()
+        && !Path::new(target).is_absolute()
+        && !Url::parse(target).is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "file"))
+    {
+        Err(format!(
+            "Can't open {target:?}: this chat doesn't say which folder it's in. Ask the agent for the file's full path."
+        ))
+    } else {
+        document_link::resolve(document.unwrap_or(Path::new("/")), target)
+    };
+    Ok(match resolved? {
+        DocumentLink::Local { path, fragment } => DocumentLink::Local {
+            path,
+            fragment: position.or(fragment),
+        },
+        link => link,
+    })
+}
+
+/// Whether the link `target` is to a file, wherever the file is.
+pub(super) fn names_file(target: &str) -> bool {
+    let (path, _) = document_link::file_position(target);
+    !path.starts_with('#')
+        && matches!(
+            document_link::resolve(Path::new("/"), path),
+            Ok(DocumentLink::Local { .. })
+        )
+}
+
+/// The path to copy of the file the link `target` is to, without the line in
+/// it: the full one, or the one the link has where its folder isn't known.
+/// `None` where it is to something else.
+pub(super) fn link_path(document: Option<&Path>, target: &str) -> Option<String> {
+    names_file(target).then(|| match resolve_link(document, target) {
+        Ok(DocumentLink::Local { path, .. }) => path.to_string_lossy().into_owned(),
+        _ => document_link::file_position(target).0.to_owned(),
+    })
+}
+
 /// A device file being copied here to open in this computer's app.
 pub(super) struct DeviceFileOpen {
     pub(super) source: DeviceFileSource,
@@ -264,24 +311,8 @@ impl Cagents {
         if source.is_some_and(|card| self.refuse_card_elsewhere(card)) {
             return Task::none();
         }
-        // Chat paths use the conversation's working directory; document
-        // paths use the open file's directory. Explicit file URLs work in both.
-        let (target, position) = document_link::file_position(target);
-        let resolved = if let Some(relative) = target.strip_prefix("~/") {
-            home_file(relative)
-        } else if document.is_none()
-            && !Path::new(target).is_absolute()
-            && !Url::parse(target)
-                .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "file"))
-        {
-            Err(format!(
-                "Can't open {target:?}: this chat doesn't say which folder it's in. Ask the agent for the file's full path."
-            ))
-        } else {
-            document_link::resolve(document.unwrap_or(Path::new("/")), target)
-        };
         let remote = crate::device::is_remote();
-        match resolved {
+        match resolve_link(document, target) {
             Ok(DocumentLink::Local { path, .. }) if opener == FileOpener::System => {
                 self.open_in_system(path)
             }
@@ -291,7 +322,7 @@ impl Cagents {
                 if remote && path.as_os_str().as_encoded_bytes().ends_with(b"/") {
                     self.update_device(super::device_ui::Action::OpenAt(path))
                 } else {
-                    self.open_file_in_pane(source, path, position.or(fragment))
+                    self.open_file_in_pane(source, path, fragment)
                 }
             }
             Ok(DocumentLink::External(url)) => self.open_clicked_link_from(source, url),
@@ -1001,6 +1032,36 @@ mod tests {
             system_open(true, Path::new("/var/tmp/")),
             SystemOpen::DeviceFolder
         );
+    }
+
+    /// A file's path is copied whole and without the line a link gives, and
+    /// what isn't a file has none.
+    #[test]
+    fn a_link_to_a_file_gives_the_files_path() {
+        let chat = Some(Path::new("/work/app/.chat"));
+        for (link, path) in [
+            ("src/lib.rs", "/work/app/src/lib.rs"),
+            ("src/lib.rs:42:7", "/work/app/src/lib.rs"),
+            ("src/lib.rs#L42", "/work/app/src/lib.rs"),
+            ("/etc/hosts:3", "/etc/hosts"),
+            ("file:///work/my%20plan.md", "/work/my plan.md"),
+        ] {
+            assert_eq!(link_path(chat, link).as_deref(), Some(path), "{link}");
+        }
+        // A subagent's chat doesn't say which folder it is in.
+        assert_eq!(
+            link_path(None, "src/lib.rs:42").as_deref(),
+            Some("src/lib.rs")
+        );
+        for link in [
+            "https://example.com/a.rs",
+            "mailto:person@example.com",
+            "javascript:alert(1)",
+            "#heading",
+        ] {
+            assert_eq!(link_path(chat, link), None, "{link}");
+        }
+        assert!(names_file("~/notes/plan.md"));
     }
 
     /// A run's result names files as an agent writes them. One under the

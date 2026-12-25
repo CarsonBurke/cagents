@@ -430,6 +430,7 @@ fn only_selecting_text_catalogs_the_transcript() {
             building: false,
         }),
         Default::default(),
+        MenuLink::default(),
     );
     let mut tree = Tree::new(&element);
     let limits = layout::Limits::new(Size::ZERO, Size::new(300.0, 200.0));
@@ -547,6 +548,7 @@ fn menu_opened_at<const N: usize>(
             building: false,
         }),
         bookmark.clone(),
+        MenuLink::default(),
     );
     let mut tree = Tree::new(&element);
     let limits = layout::Limits::new(Size::ZERO, Size::new(300.0, 200.0));
@@ -1643,6 +1645,7 @@ fn surface<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message>
         request: None,
         requested: std::cell::Cell::new(false),
         bookmark: None,
+        menu_link: None,
         content: content.into(),
         context: None,
         click_clock: iced::time::Instant::now,

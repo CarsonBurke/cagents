@@ -35,6 +35,7 @@ pub(super) fn transcript<'a>(
         request: None,
         requested: std::cell::Cell::new(false),
         bookmark: None,
+        menu_link: None,
         content: content.into(),
         context: Some((target, subagent.map(Cow::Borrowed))),
         click_clock: iced::time::Instant::now,
@@ -136,41 +137,64 @@ impl CopyRequest {
     }
 }
 
+/// The link the menu over a conversation's text was opened on, if any.
+pub(super) type MenuLink = Rc<RefCell<Option<(Target, markdown::Uri)>>>;
+
 /// An entry of the menu over a conversation's text.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct MenuEntry(Target, Purpose);
+enum MenuEntry<'a> {
+    Open(&'a (Target, markdown::Uri)),
+    CopyLink(&'a (Target, markdown::Uri)),
+    Take(Target, Purpose),
+}
 
-impl widget::menu::Action for MenuEntry {
+impl widget::menu::Action for MenuEntry<'_> {
     type Message = Message;
 
     fn message(&self) -> Message {
-        action(Action::TakeSelection(self.0, self.1))
+        action(match *self {
+            // What a click on the link sends, so it is checked and opened alike.
+            Self::Open((target, link)) => Action::OpenSharedDocument(*target, link.clone()),
+            Self::CopyLink((target, link)) => Action::CopyLink(*target, link.clone()),
+            Self::Take(target, purpose) => Action::TakeSelection(target, purpose),
+        })
     }
 }
 
-/// `transcript`, with a menu for what is selected in it, or for the paragraph
-/// it is opened on.
+/// `transcript`, with a menu for the link it is opened on, and for what is
+/// selected in it or the paragraph it is opened on.
 pub(super) fn with_menu<'a>(
     transcript: Element<'a, Message>,
     target: Target,
     bookmark: Rc<RefCell<Bookmark>>,
+    link: MenuLink,
 ) -> Element<'a, Message> {
     crate::interaction::context_menu_beneath(transcript, move || {
         use widget::menu::Item;
-        if bookmark.borrow().range().is_none() {
-            return Vec::new();
+        let link = link.borrow();
+        let mut entries = Vec::new();
+        if let Some(link) = link.as_ref() {
+            let (open, copy) = if crate::app::file_ui::names_file(&link.1) {
+                ("Open file", "Copy path")
+            } else {
+                ("Open link", "Copy link")
+            };
+            entries.push(Item::Button(open, None, MenuEntry::Open(link)));
+            entries.push(Item::Button(copy, None, MenuEntry::CopyLink(link)));
         }
-        widget::menu::items(
-            &HashMap::new(),
-            vec![
-                Item::Button("Copy", None, MenuEntry(target, Purpose::Copy)),
-                Item::Button(
-                    "Quote in your message",
-                    None,
-                    MenuEntry(target, Purpose::Quote),
-                ),
-            ],
-        )
+        if bookmark.borrow().range().is_some() {
+            if !entries.is_empty() {
+                entries.push(Item::Divider);
+            }
+            let take = |purpose| MenuEntry::Take(target, purpose);
+            entries.push(Item::Button("Copy", None, take(Purpose::Copy)));
+            entries.push(Item::Button(
+                "Quote in your message",
+                None,
+                take(Purpose::Quote),
+            ));
+        }
+        widget::menu::items(&HashMap::new(), entries)
     })
 }
 
@@ -183,6 +207,7 @@ pub(super) fn transcript_virtualized<'a>(
     catalog: Option<Arc<Catalog>>,
     request: Option<RequestContext>,
     bookmark: Rc<RefCell<Bookmark>>,
+    menu_link: MenuLink,
 ) -> Element<'a, Message> {
     Element::new(Selection {
         content: content.into(),
@@ -191,6 +216,7 @@ pub(super) fn transcript_virtualized<'a>(
         request,
         requested: std::cell::Cell::new(false),
         bookmark: Some(bookmark),
+        menu_link: Some(menu_link),
         click_clock: iced::time::Instant::now,
     })
 }
@@ -211,6 +237,7 @@ pub(super) fn transcript_catalogued<'a>(
         Some(catalog),
         None,
         bookmark,
+        MenuLink::default(),
     )
 }
 
@@ -219,6 +246,8 @@ struct Selection<'a> {
     request: Option<RequestContext>,
     requested: std::cell::Cell<bool>,
     bookmark: Option<Rc<RefCell<Bookmark>>>,
+    /// Where the menu over this finds the link it is opened on.
+    menu_link: Option<MenuLink>,
     content: Element<'a, Message>,
     context: Option<(Target, Option<Cow<'a, str>>)>,
     click_clock: fn() -> iced::time::Instant,
@@ -260,33 +289,56 @@ impl Selection<'_> {
         }
     }
 
-    /// Where the last of what is selected is on screen.
-    fn selected_on_screen(
+    /// The menu a key opens: on the link that has the keyboard, or else on the
+    /// last of what is selected with it.
+    fn menu_at_keyboard(
         &mut self,
         tree: &mut Tree,
         layout: Layout<'_>,
         renderer: &cosmic::Renderer,
-    ) -> Option<Point> {
+    ) -> Option<KeyedMenu> {
         let mut read = self.read(None, true);
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut read);
-        let ranges = tree.state.downcast_ref::<State>().ranges(&read)?;
-        read.blocks
-            .iter()
-            .zip(ranges.iter())
-            .rev()
-            .filter(|(block, range)| {
-                range.start < range.end.min(block.start + block.plain.len())
-                    && block.start < range.end
-            })
-            .find_map(|(block, _)| block.visible)
-            .map(|visible| visible.center())
+        if let Some((at, link)) = read.keyed_link.take() {
+            return Some(KeyedMenu {
+                at,
+                link: Some(link),
+            });
+        }
+        let state = tree.state.downcast_ref::<State>();
+        if !state.focused || (state.pending.is_none() && state.anchor == state.end) {
+            return None;
+        }
+        let on_screen = state.ranges(&read).and_then(|ranges| {
+            read.blocks
+                .iter()
+                .zip(ranges.iter())
+                .rev()
+                .filter(|(block, range)| {
+                    range.start < range.end.min(block.start + block.plain.len())
+                        && block.start < range.end
+                })
+                .find_map(|(block, _)| block.visible)
+        });
+        Some(KeyedMenu {
+            // Scrolled out of view, it is still what the menu is for.
+            at: on_screen.unwrap_or_else(|| layout.bounds()).center(),
+            link: None,
+        })
+    }
+
+    /// Has the menu about to open offer `link`.
+    fn offer_link(&self, link: Option<(Target, markdown::Uri)>) {
+        if let Some(offered) = &self.menu_link {
+            *offered.borrow_mut() = link;
+        }
     }
 
     /// Selects what a menu opened at `cursor` is about: what is selected, if
     /// it was opened on that, or else the paragraph there. Opened beside the
-    /// text it is for what is selected.
+    /// text it is for what is selected. It also offers the link there.
     fn select_for_menu(
         &mut self,
         tree: &mut Tree,
@@ -296,8 +348,9 @@ impl Selection<'_> {
         shell: &mut Shell<'_, Message>,
         visible: Rectangle,
     ) {
+        self.offer_link(None);
         let state = tree.state.downcast_mut::<State>();
-        if state.dragging || state.pending.is_some() {
+        if state.dragging {
             return;
         }
         let mut read = self.read(cursor.position(), true);
@@ -308,6 +361,10 @@ impl Selection<'_> {
         let Some(block) = read.endpoint(true) else {
             return;
         };
+        self.offer_link(block.link.clone());
+        if state.pending.is_some() {
+            return;
+        }
         let hit = block.start + block.hit;
         let identity = block.identity;
         // The far half of the last letter selected, and the space after it,
@@ -387,8 +444,15 @@ struct State {
     unit: Unit,
     initial: Option<(Endpoint, Endpoint)>,
     next_scroll: Option<iced::time::Instant>,
-    /// The menu is opening by a key, for what is selected.
-    menu_by_key: bool,
+    /// The menu a key is opening.
+    menu_by_key: Option<KeyedMenu>,
+}
+
+/// A menu opened by a key.
+struct KeyedMenu {
+    at: Point,
+    /// The link it is for, or else it is for what is selected.
+    link: Option<(Target, markdown::Uri)>,
 }
 
 #[derive(Clone, Copy)]
@@ -522,7 +586,7 @@ impl Default for State {
             unit: Unit::Character,
             initial: None,
             next_scroll: None,
-            menu_by_key: false,
+            menu_by_key: None,
         }
     }
 }
@@ -723,6 +787,8 @@ struct Read {
     mounted_logical: bool,
     blocks: Vec<Block>,
     pointer: Option<Point>,
+    /// The link that has the keyboard, and where it is on screen.
+    keyed_link: Option<(Point, (Target, markdown::Uri))>,
     // Only an active drag supplies raw boundary intent. Ordinary hit testing
     // and endpoint candidate choice keep their clipped pointer.
     drag_pointer: Option<Point>,
@@ -745,6 +811,7 @@ impl Read {
             mounted_logical: false,
             blocks: Vec::new(),
             pointer,
+            keyed_link: None,
             drag_pointer: None,
             translation: Vector::ZERO,
             pending: None,
@@ -1193,6 +1260,14 @@ impl Operation for Read {
         let (identity, start, plain, block, copies, hit, link, mounted, empty_caret) =
             if let Some(prose) = state.downcast_mut::<Prose>() {
                 prose.managed = true;
+                if let Some((line, link)) = prose.keyed_link() {
+                    let at = bounds.position() + (line.center() - Point::ORIGIN);
+                    let at = self
+                        .clip
+                        .and_then(|clip| clipped_pointer(Some(at), clip))
+                        .unwrap_or(at);
+                    self.keyed_link = Some((at, link));
+                }
                 prose.logical_active =
                     (self.catalog.is_some() || self.mounted_logical) && prose.logical.is_some();
                 let logical = prose.logical.as_ref().filter(|_| prose.logical_active);
@@ -1636,14 +1711,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
     ) {
         let state = tree.state.downcast_mut::<State>();
         operation.focusable(None, layout.bounds(), state);
-        if state.focused && (state.pending.is_some() || state.anchor != state.end) {
-            let mut menu = crate::interaction::MenuPlace::default();
+        let mut menu = crate::interaction::MenuPlace::default();
+        operation.custom(None, layout.bounds(), &mut menu);
+        if menu.wanted {
+            let keyed = self.menu_at_keyboard(tree, layout, renderer);
+            menu.at = keyed.as_ref().map(|keyed| keyed.at);
+            tree.state.downcast_mut::<State>().menu_by_key = keyed;
             operation.custom(None, layout.bounds(), &mut menu);
-            if menu.wanted {
-                menu.at = self.selected_on_screen(tree, layout, renderer);
-                tree.state.downcast_mut::<State>().menu_by_key = menu.at.is_some();
-                operation.custom(None, layout.bounds(), &mut menu);
-            }
         }
         self.content
             .as_widget_mut()
@@ -1661,6 +1735,24 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_mut::<State>();
+        // The right click a key makes to open the menu is for what has the
+        // keyboard. Nothing under it hears it: a press would take the keyboard
+        // from the link, and a picture there would open a menu of its own.
+        if let Some(menu) = state.menu_by_key.take()
+            && cursor.position() == Some(menu.at)
+        {
+            match event {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                    state.menu_by_key = Some(menu);
+                    return;
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)) => {
+                    self.offer_link(menu.link);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) = event {
             state.modifiers = *modifiers;
         }
@@ -1978,7 +2070,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
         let menu_opens = matches!(
             event,
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right))
-        ) && !std::mem::take(&mut tree.state.downcast_mut::<State>().menu_by_key);
+        );
         // Let changed prose invalidate its retained exchange through its own
         // shell before consuming the event at the transcript boundary.
         self.content.as_widget_mut().update(
@@ -2109,5 +2201,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
     }
 }
 
+#[cfg(test)]
+mod menu_tests;
 #[cfg(test)]
 pub(in crate::app) mod tests;

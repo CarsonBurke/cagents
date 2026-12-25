@@ -648,6 +648,8 @@ pub enum Action {
     SelectionPrepared(Target, selection::Prepared),
     /// Copies what is selected in the transcript, or quotes it in the message.
     TakeSelection(Target, selection::Purpose),
+    /// Copies a link's address, or the full path of the file it names.
+    CopyLink(Target, markdown::Uri),
     /// Puts words of the conversation in the message, to write about.
     QuoteWords(Target, String),
     FindResume(Target, find_navigation::Intent),
@@ -1228,6 +1230,7 @@ impl Action {
             Self::SelectionRequested(..) => "SelectionRequested",
             Self::SelectionPrepared(..) => "SelectionPrepared",
             Self::TakeSelection(..) => "TakeSelection",
+            Self::CopyLink(..) => "CopyLink",
             Self::QuoteWords(..) => "QuoteWords",
             Self::FindResume(..) => "FindResume",
             Self::FindExpired(..) => "FindExpired",
