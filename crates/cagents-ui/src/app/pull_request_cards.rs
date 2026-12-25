@@ -744,7 +744,13 @@ impl Cagents {
         durable.cards.insert(durable_index, card);
         durable.focused = Some(card_id);
         self.set_presence(card_id, Exposure::Visible, Residency::Hot);
-        self.register_channel_card(card_id);
+        let slots_opener = opener.filter(|opener| {
+            self.slots_shown() && *opener != card_id && self.workspace.card(*opener).is_some()
+        });
+        match slots_opener {
+            Some(opener) => self.file_beside(card_id, opener),
+            None => self.register_channel_card(card_id),
+        }
         let load = self.attach_repository_pane(card_id, view);
         let update = self
             .workspace
