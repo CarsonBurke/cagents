@@ -67,7 +67,7 @@ fn review_discovery_and_auth_pause_before_launching_gh_on_a_limited_remote() {
         },
     );
     assert!(matches!(
-        service.has_associated_remote(&remotes, &cancellation),
+        service.has_associated_remote(Path::new("/association"), &remotes, &cancellation),
         Err(GitHubError::RateLimited { .. })
     ));
     assert!(matches!(
@@ -282,7 +282,11 @@ fn discovery_rate_limits_are_published_only_for_an_unambiguous_authority() {
                 if association {
                     assert!(
                         service
-                            .has_associated_remote(&remotes, &CancellationToken::new())
+                            .has_associated_remote(
+                                Path::new("/association"),
+                                &remotes,
+                                &CancellationToken::new()
+                            )
                             .is_err()
                     );
                 } else {
@@ -448,6 +452,7 @@ fn remote_association_requires_public_github_or_a_known_enterprise_host() {
     assert!(
         service
             .has_associated_remote(
+                Path::new("/association"),
                 &[remote("git@github.com:owner/repo.git")],
                 &CancellationToken::new()
             )
@@ -455,19 +460,25 @@ fn remote_association_requires_public_github_or_a_known_enterprise_host() {
     );
     assert!(
         !service
-            .has_associated_remote(&[remote("/local/repository")], &CancellationToken::new())
+            .has_associated_remote(
+                Path::new("/association"),
+                &[remote("/local/repository")],
+                &CancellationToken::new()
+            )
             .unwrap()
     );
     let service = GitHubService::new(
         "gh",
         Arc::new(FakeExecutor::with_outputs(vec![
             success(br#"{"hosts":{}}"#),
+            success(b"hostname enterprise.example\n"),
             success(br#"{"hosts":{"enterprise.example":[]}}"#),
         ])),
     );
     assert!(
         !service
             .has_associated_remote(
+                Path::new("/association"),
                 &[remote("https://git.example.com/owner/repo")],
                 &CancellationToken::new()
             )
@@ -476,6 +487,7 @@ fn remote_association_requires_public_github_or_a_known_enterprise_host() {
     assert!(
         service
             .has_associated_remote(
+                Path::new("/association"),
                 &[remote("ssh://git@enterprise.example/owner/repo.git")],
                 &CancellationToken::new()
             )
@@ -491,12 +503,68 @@ fn remote_association_requires_public_github_or_a_known_enterprise_host() {
     ] {
         assert!(
             !service
-                .has_associated_remote(&[remote(url)], &CancellationToken::new())
+                .has_associated_remote(
+                    Path::new("/association"),
+                    &[remote(url)],
+                    &CancellationToken::new()
+                )
                 .unwrap(),
             "{url}"
         );
     }
     assert!(fake.commands.lock().unwrap().is_empty());
+}
+
+/// An SSH address says how Git gets to the host, not which host it is.
+#[test]
+fn a_remote_through_an_ssh_alias_or_port_is_of_the_host_it_reaches() {
+    let checkout = Path::new("/association/ssh");
+    let cancellation = CancellationToken::new();
+    let associated = |url: &str, outputs| {
+        let fake = Arc::new(FakeExecutor::with_outputs(outputs));
+        let service = GitHubService::new("gh", fake.clone());
+        let found = service
+            .has_associated_remote(checkout, &[remote("origin", url)], &cancellation)
+            .unwrap();
+        assert!(fake.outputs.lock().unwrap().is_empty(), "{url}");
+        found
+    };
+    assert!(associated(
+        "git@github-work:owner/repo.git",
+        vec![success(b"user git\nhostname github.com\n")]
+    ));
+    assert!(associated(
+        "ssh://git@ssh.github.com:443/owner/repo.git",
+        vec![success(b"hostname ssh.github.com\n")]
+    ));
+    assert!(associated(
+        "ssh://git@ssh-port.example:2222/owner/repo.git",
+        vec![
+            success(b"hostname ssh-port.example\n"),
+            success(br#"{"hosts":{"ssh-port.example":[]}}"#),
+        ]
+    ));
+    assert!(!associated(
+        "git@elsewhere:owner/repo.git",
+        vec![
+            success(b"hostname git.example.com\n"),
+            success(br#"{"hosts":{}}"#),
+        ]
+    ));
+
+    let service = GitHubService::new("gh", Arc::new(FakeExecutor::default()));
+    // Answered from what was read above.
+    assert_eq!(
+        service.remote_repository(checkout, "git@github-work:owner/repo.git", &cancellation),
+        Some(repository())
+    );
+    // A port in a web address is part of which host it is.
+    assert_eq!(
+        service
+            .remote_repository(checkout, "https://ssh-port.example:8443/o/r", &cancellation)
+            .and_then(|key| key.port),
+        Some(8443)
+    );
 }
 
 #[test]
@@ -587,6 +655,7 @@ fn enterprise_remote_probe_reports_unsupported_auth_json() {
     );
     let error = service
         .has_associated_remote(
+            Path::new("/association"),
             &[remote("origin", "https://enterprise.example/owner/repo")],
             &CancellationToken::new(),
         )
@@ -625,6 +694,7 @@ fn auth_json_capability_diagnosis_preserves_other_failures_and_valid_json() {
     assert!(
         service
             .has_associated_remote(
+                Path::new("/association"),
                 &[remote("origin", "https://enterprise.example/owner/repo")],
                 &CancellationToken::new(),
             )

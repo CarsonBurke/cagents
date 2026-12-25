@@ -136,7 +136,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let mut resolved = None;
         let availability = (|| {
             if !self
-                .has_associated_remote(remotes, cancellation)
+                .has_associated_remote(checkout, remotes, cancellation)
                 .map_err(GitHubAvailability::from_error)?
             {
                 return Err(GitHubAvailability::NotAssociated);
@@ -223,6 +223,31 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let resolved =
             self.resolve_with_cache(checkout, remotes, ssh_hosts, true, true, cancellation)?;
         Ok(matching.filter(|_| resolved.same_repository(key)))
+    }
+
+    /// The repository `remote` names, on the host GitHub knows it by. Over SSH
+    /// an address may name an alias, `ssh.github.com` or a port, which say only
+    /// how Git gets there.
+    pub fn remote_repository(
+        &self,
+        checkout: &Path,
+        remote: &str,
+        cancellation: &CancellationToken,
+    ) -> Option<GitHubRepoKey> {
+        let url = remote_url(remote)?;
+        let key = repository_key_from_url(&url)?;
+        if url.scheme() != "ssh" {
+            return Some(key);
+        }
+        let key = GitHubRepoKey { port: None, ..key };
+        if key.host == "github.com" || OTHER_FORGES.contains(&key.host.as_str()) {
+            return Some(key);
+        }
+        self.ssh_hostname(checkout, &key.host, None, None, true, cancellation)
+            .and_then(|hostname| {
+                GitHubRepoKey::new(hostname, None, key.owner.as_str(), key.name.as_str()).ok()
+            })
+            .or(Some(key))
     }
 
     /// Read the effective hostnames the same way gh does. Using these in

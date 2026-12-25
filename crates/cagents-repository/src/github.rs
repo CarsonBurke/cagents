@@ -1857,16 +1857,18 @@ impl<E: ProcessExecutor> GitHubService<E> {
 
     /// Public GitHub or an enterprise host already known to gh. Arbitrary HTTPS
     /// remotes are not evidence that a repository belongs to GitHub, and one on
-    /// a public host of another kind doesn't need gh to say so.
+    /// a public host of another kind doesn't need gh to say so. An SSH remote
+    /// is of the host `checkout`'s SSH configuration takes it to.
     pub fn has_associated_remote(
         &self,
+        checkout: &Path,
         remotes: &[crate::git::RemoteRecord],
         cancellation: &CancellationToken,
     ) -> Result<bool, GitHubError> {
         let keys: Vec<_> = remotes
             .iter()
             .filter_map(|remote| remote.fetch_url.as_deref())
-            .filter_map(remote_repository_key)
+            .filter_map(|url| self.remote_repository(checkout, url, cancellation))
             .filter(|key| !OTHER_FORGES.contains(&key.host.as_str()))
             .collect();
         let Some(host) = keys.first().map(|key| key.authority()) else {
@@ -1876,13 +1878,16 @@ impl<E: ProcessExecutor> GitHubService<E> {
             if keys.iter().any(|key| key.host == "github.com") {
                 return Ok(true);
             }
-            if keys.is_empty() {
-                return Ok(false);
+            // One host's rate limit can't refuse a question about several.
+            let authority = keys
+                .iter()
+                .all(|key| key.authority() == host)
+                .then_some(&host);
+            if let Some(limit) = authority.and_then(|authority| polling::rate_limit(authority)) {
+                return Err(GitHubError::RateLimited { limit });
             }
-            Self::check_remote_rate_limits(remotes)?;
-            let authority = unambiguous_remote_authority(remotes);
             let mut command = self.gh_command(["auth", "status", "--json", "hosts"]);
-            if let Some(authority) = &authority {
+            if let Some(authority) = authority {
                 command
                     .arguments
                     .extend(["--hostname".into(), authority.into()]);
@@ -1899,7 +1904,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 )
             {
                 let error = GitHubError::RateLimited { limit };
-                if let Some(authority) = &authority {
+                if let Some(authority) = authority {
                     polling::failed(authority, &error);
                 }
                 return Err(error);

@@ -16,7 +16,7 @@ use super::scan::ForgeHints;
 use crate::{
     github::{
         GitHubError, GitHubRepoKey, GitHubService, ProbeOutcome, ProbeState as Probe, PullRequest,
-        issues_probe_path, remote_repository_key,
+        issues_probe_path,
     },
     repository::{CancellationToken, RemoteRecord, RepositoryService},
     work::Read,
@@ -773,7 +773,8 @@ fn read(
     let remotes = git
         .remotes(&target.repository, cancellation)
         .map_err(|error| Failure::from(error.to_string()))?;
-    if !gh.has_associated_remote(&remotes, cancellation)? {
+    let from = target.root.as_deref().unwrap_or(&target.repository);
+    if !gh.has_associated_remote(from, &remotes, cancellation)? {
         memory.listing = None;
         memory.others.clear();
         memory.repository = None;
@@ -784,7 +785,7 @@ fn read(
         .iter()
         .flat_map(|remote| [remote.fetch_url.as_deref(), remote.push_url.as_deref()])
         .flatten()
-        .filter_map(remote_repository_key)
+        .filter_map(|url| gh.remote_repository(from, url, cancellation))
     {
         if !keys.iter().any(|known| known.same_repository(&key)) {
             keys.push(key);
@@ -793,7 +794,6 @@ fn read(
     let repository = match memory.repository_for(&remotes) {
         Some(repository) => repository.clone(),
         None => {
-            let from = target.root.as_deref().unwrap_or(&target.repository);
             let repository = gh.resolve_repository_cached(from, &remotes, true, cancellation)?;
             memory.remember_repository(repository.clone(), remotes.clone());
             repository
