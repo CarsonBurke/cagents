@@ -74,7 +74,7 @@ mod lineage;
 mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
-    AgentRunUpdateRisk, Cause, CutRun, EARLIER_MESSAGES, Forgone, HeldRun, PromptAtRisk,
+    AgentRunUpdateRisk, Cause, CutRun, EARLIER_MESSAGES, EndedTurn, Forgone, HeldRun, PromptAtRisk,
     RESUMED_SIGN_IN_KEY, Selection, UNNAMED_CODEX_TURN, UNVERIFIED_BEHIND, UpdateSuspension,
 };
 pub(in crate::host) use late_sync::LateSync;

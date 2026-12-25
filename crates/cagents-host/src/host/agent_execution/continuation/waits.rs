@@ -17,9 +17,9 @@
 //! ends the wait: each changes the row only as they last read it.
 
 use super::{
-    super::ownership, Asked, Attempt, Continuations, EXECUTION_CLIENT, FOLLOW_UP_FIRST, Kept,
-    LONGEST_RETRY, Lineage, MODE_NOT_SAVED, NEAR_RESET, Outcome, RECENT, RECHECK, RETRY, Registry,
-    SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State, Stop, Turn, Who,
+    super::ownership, Asked, Attempt, Continuations, EXECUTION_CLIENT, Ended, FOLLOW_UP_FIRST,
+    Kept, LONGEST_RETRY, Lineage, MODE_NOT_SAVED, NEAR_RESET, Outcome, RECENT, RECHECK, RETRY,
+    Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State, Stop, Turn, Who,
     account_selection::AccountSelection, after, attempts, consoles, conversation_of, give_up,
     limit_wait_prompt_name, lineage_of, mailbox, narrowed_meanwhile, network, now, owed_modes,
     resume, runtime, sooner, unfinished, with_registry,
@@ -974,7 +974,7 @@ impl Continuations {
             };
             Ok(self.forget(registry, host, &wait, stopped)?.then_some(wait))
         })?;
-        forgotten.map_or(Ok(()), |wait| self.forgot(courier, host, &wait))
+        forgotten.map_or(Ok(()), |wait| self.forgot(courier, host, &wait, stopped))
     }
 
     /// As [`Self::over`], going by `wait` as it was read. False where someone
@@ -988,7 +988,7 @@ impl Continuations {
     ) -> Result<bool, String> {
         let forgotten = with_registry(host, |registry| self.forget(registry, host, wait, stopped))?;
         if forgotten {
-            self.forgot(courier, host, wait)?;
+            self.forgot(courier, host, wait, stopped)?;
         }
         Ok(forgotten)
     }
@@ -1019,9 +1019,11 @@ impl Continuations {
         courier: &mailbox::Handle,
         host: &SharedHost,
         wait: &LimitWait,
+        stopped: Option<(TerminalId, Turn)>,
     ) -> Result<(), String> {
         if let Some(run) = wait.run {
-            give_up(host, run, None);
+            let ended = stopped.map(|(chat, turn)| Ended::of(host, chat, turn).into_ended_turn());
+            give_up(host, run, None, ended);
         }
         courier.plan_changed(sessions(host, wait)?);
         Ok(())
@@ -1138,7 +1140,8 @@ impl Continuations {
         if let Some(run) = begun.run
             && let Some(why) = &trouble
         {
-            give_up(host, run, Some(why));
+            let ended = stopped.map(|(chat, turn)| Ended::of(host, chat, turn).into_ended_turn());
+            give_up(host, run, Some(why), ended);
         }
         let settled = match after_ {
             After::Asked => self.over(courier, host, lineage, None),

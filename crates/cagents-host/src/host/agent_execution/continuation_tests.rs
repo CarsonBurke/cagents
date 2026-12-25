@@ -8814,7 +8814,7 @@ fn the_reason_a_run_ended_for_does_not_change_when_its_limit_resets() {
     let agent = LimitedAgent::new(|_, _| {});
     let run = agent.stopped_and_undecided();
     let gave_up = with_registry(&agent.chat.host, |registry| {
-        registry.give_up_held_run(run, Some(WHY), now())
+        registry.give_up_held_run(run, Some(WHY), None, now())
     });
     assert_eq!(gave_up, Ok(true));
     let said = run_ended(&agent.chat.host, run).result.diagnostic.unwrap();
@@ -8957,6 +8957,355 @@ fn a_run_that_ran_out_after_a_takeover_leaves_its_conversation_where_it_is() {
     agent.assert_failed_at_the_limit(run);
     agent.chat.settled();
     assert!(matches!(judged(courier.continuations()), Verdict::Leave));
+    agent.chat.assert_stays(2);
+}
+
+/// If the daemon is killed right after a failed run commits (before
+/// `continuation::reported` populates RAM) or again within `RECENT`, a freshly
+/// started daemon still leaves the ended run alone and creates no limit wait.
+#[test]
+fn a_taken_over_run_stays_ended_when_killed_before_reported_and_within_recent() {
+    if isolated("host::agent_execution::continuation::tests::a_taken_over_run_stays_ended_when_killed_before_reported_and_within_recent").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let chat = agent.chat.chat.id;
+    let run = agent.submit("USAGE_LIMIT LIMIT_ONCE_RELEASED");
+    eventually("the run being under way", || {
+        agent.chat.root.join("turn-open").exists()
+            && agent.registry(|registry| registry.agent_run(run).unwrap().state)
+                == RunState::Running
+    });
+    with_registry(&agent.chat.host, |registry| {
+        registry.claim_agent_interaction(agent.agent, None)
+    })
+    .unwrap();
+    // Drop the courier and clear its handle before the failure commits so
+    // `continuation::reported` never populates in-memory `state.ended`.
+    agent.chat.courier = None;
+    agent.chat.host.services().set_mailbox(None);
+    std::fs::write(agent.chat.root.join("limit-release"), "").unwrap();
+    agent.assert_failed_at_the_limit(run);
+    eventually("the turn running out", || ran_out(&agent.chat.handle(chat)));
+
+    // Window A: a freshly started daemon (empty `Continuations`) still refuses
+    // to carry the ended run on, even with a forward clock step.
+    let turn = Turn::of(&agent.chat.host, chat).unwrap();
+    let at = now();
+    assert!(matches!(
+        Continuations::default()
+            .judge(
+                &agent.chat.host,
+                chat,
+                Stop::new(turn, at.saturating_add(60_000)),
+                None,
+                at.saturating_add(60_000),
+            )
+            .unwrap(),
+        Verdict::Leave
+    ));
+    agent.chat.courier = Some(Courier::start(&agent.chat.host).unwrap());
+    agent.chat.settled();
+    assert!(agent.chat.wait().is_none());
+    agent.chat.assert_stays(2);
+
+    // Window B (Path 1): another kill within `RECENT` still leaves it ended.
+    agent.chat.courier = None;
+    agent.chat.host.services().set_mailbox(None);
+    agent.chat.courier = Some(Courier::start(&agent.chat.host).unwrap());
+    agent.chat.settled();
+    assert!(agent.chat.wait().is_none());
+    agent.chat.assert_stays(2);
+}
+
+/// If a held run is given up by `settle_held` after a person takes the agent
+/// over and the daemon is killed within `RECENT`, a freshly started daemon
+/// still leaves that ended run alone and creates no limit wait.
+#[test]
+fn a_held_run_given_up_after_takeover_stays_ended_across_kill() {
+    if isolated("host::agent_execution::continuation::tests::a_held_run_given_up_after_takeover_stays_ended_across_kill").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let chat = agent.chat.chat.id;
+    let run = agent.stopped_and_undecided();
+    eventually("the held turn running out", || {
+        ran_out(&agent.chat.handle(chat))
+    });
+    with_registry(&agent.chat.host, |registry| {
+        registry.claim_agent_interaction(agent.agent, None)
+    })
+    .unwrap();
+    agent.chat.hold(false);
+    assert_eq!(run_ended(&agent.chat.host, run).state, RunState::Failed);
+    agent.chat.settled();
+    assert!(agent.chat.wait().is_none());
+
+    agent.chat.courier = None;
+    agent.chat.host.services().set_mailbox(None);
+    let turn = Turn::of(&agent.chat.host, chat).unwrap();
+    let finished_at = agent.chat.handle(chat).finished_at().unwrap();
+    assert!(agent.registry(|registry| {
+        registry
+            .agent_turn_ended(agent.agent, turn.instance, turn.number, finished_at, true)
+            .unwrap()
+    }));
+    assert!(!agent.registry(|registry| {
+        registry
+            .agent_turn_ended(
+                agent.agent,
+                turn.instance,
+                turn.number,
+                finished_at + 1,
+                true,
+            )
+            .unwrap()
+    }));
+    let at = now();
+    assert!(matches!(
+        Continuations::default()
+            .judge(&agent.chat.host, chat, Stop::new(turn, at), None, at)
+            .unwrap(),
+        Verdict::Leave
+    ));
+    agent.chat.courier = Some(Courier::start(&agent.chat.host).unwrap());
+    agent.chat.settled();
+    assert!(agent.chat.wait().is_none());
+    agent.chat.assert_stays(2);
+}
+
+/// A person's own console run (`interactive_run = Some(run)`) is not stamped
+/// with `$.ended_turn` and still goes on after a kill.
+#[test]
+fn a_persons_console_run_still_goes_on_across_kill() {
+    if isolated("host::agent_execution::continuation::tests::a_persons_console_run_still_goes_on_across_kill").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let chat = agent.chat.chat.id;
+    let run = agent.submit("USAGE_LIMIT LIMIT_ONCE_RELEASED");
+    eventually("the console run being under way", || {
+        agent.chat.root.join("turn-open").exists()
+            && agent.registry(|registry| registry.agent_run(run).unwrap().state)
+                == RunState::Running
+    });
+    with_registry(&agent.chat.host, |registry| {
+        registry.claim_agent_interaction(agent.agent, Some(run))
+    })
+    .unwrap();
+    agent.chat.courier = None;
+    agent.chat.host.services().set_mailbox(None);
+    std::fs::write(agent.chat.root.join("limit-release"), "").unwrap();
+    agent.assert_failed_at_the_limit(run);
+    eventually("the console turn running out", || {
+        ran_out(&agent.chat.handle(chat))
+    });
+
+    let turn = Turn::of(&agent.chat.host, chat).unwrap();
+    let at = now();
+    assert!(matches!(
+        Continuations::default()
+            .judge(&agent.chat.host, chat, Stop::new(turn, at), None, at)
+            .unwrap(),
+        Verdict::GoesOn
+    ));
+    agent.chat.courier = Some(Courier::start(&agent.chat.host).unwrap());
+    eventually("the console run going on", || {
+        agent.chat.scan();
+        agent.chat.prompts().len() == 3
+    });
+    agent.chat.assert_moved();
+    assert!(agent.chat.prompts()[2].contains(chat::CARRY_ON));
+}
+
+/// Even when the daemon is killed between a held run stopping and `settle_held`
+/// failing it — and killed again right after `settle_held` — the person's own
+/// later turn still goes on, including across a backward clock step.
+#[test]
+fn a_persons_own_turn_goes_on_after_a_kill_between_the_two_ends() {
+    if isolated("host::agent_execution::continuation::tests::a_persons_own_turn_goes_on_after_a_kill_between_the_two_ends").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let chat = agent.chat.chat.id;
+    let run = agent.stopped_and_undecided();
+    eventually("the held turn running out", || {
+        ran_out(&agent.chat.handle(chat))
+    });
+    agent.chat.scan();
+    let held_turn = Turn::of(&agent.chat.host, chat).unwrap();
+    let held_ended = agent
+        .registry(|registry| {
+            registry
+                .held_agent_runs()
+                .unwrap()
+                .into_iter()
+                .find(|held| held.run == run)
+                .and_then(|held| held.ended_turn)
+        })
+        .expect("held run carries ended_turn");
+    assert_eq!(
+        (held_ended.instance, held_ended.turn),
+        (held_turn.instance, held_turn.number)
+    );
+    let held_finished_at = held_ended
+        .finished_at
+        .expect("held run records finished_at once the turn finishes");
+
+    // Kill #1 before the person's turn and before `settle_held`: wipes both
+    // `state.written` and `state.ended`. Forget any `LimitWait` saved for the
+    // held run so the post-kill daemon settles the held run itself.
+    agent.chat.courier = None;
+    agent.chat.host.services().set_mailbox(None);
+    with_registry(&agent.chat.host, |registry| {
+        let wait = registry.limit_waits()?.pop();
+        wait.map_or(Ok(false), |wait| registry.forget_limit_wait(&wait))
+    })
+    .unwrap();
+    agent.chat.prompt(chat, "USAGE_LIMIT again");
+    eventually("the person's own turn running out", || {
+        agent.chat.prompts().len() == 3
+            && Turn::of(&agent.chat.host, chat).is_some_and(|turn| turn.number > held_turn.number)
+            && ran_out(&agent.chat.handle(chat))
+    });
+    let person_turn = Turn::of(&agent.chat.host, chat).unwrap();
+    assert!(person_turn.number > held_turn.number);
+
+    // A fresh daemon settles the held run using `Left.ended_turn` (the run's
+    // own turn), never the person's newer turn currently on the handle.
+    let mut held = held_runs(&agent.chat.host).unwrap();
+    Continuations::default().settle_held(&agent.chat.host, &mut held, &[], &BTreeMap::new(), now());
+    assert_eq!(run_ended(&agent.chat.host, run).state, RunState::Failed);
+    assert!(held_runs(&agent.chat.host).unwrap().is_empty());
+    assert!(agent.chat.wait().is_none());
+    assert!(agent.registry(|registry| {
+        registry
+            .agent_turn_ended(
+                agent.agent,
+                held_turn.instance,
+                held_turn.number,
+                held_finished_at,
+                true,
+            )
+            .unwrap()
+    }));
+    assert!(!agent.registry(|registry| {
+        registry
+            .agent_turn_ended(
+                agent.agent,
+                held_turn.instance,
+                held_turn.number,
+                held_finished_at + 1,
+                true,
+            )
+            .unwrap()
+    }));
+    assert!(!agent.registry(|registry| {
+        registry
+            .agent_turn_ended(
+                agent.agent,
+                person_turn.instance,
+                person_turn.number,
+                1,
+                false,
+            )
+            .unwrap()
+    }));
+
+    // Kill #2 after `settle_held`: even with empty RAM and a huge backward
+    // clock step, the person's own newer turn still goes on.
+    assert!(matches!(
+        Continuations::default()
+            .judge(&agent.chat.host, chat, Stop::new(person_turn, 1), None, 1)
+            .unwrap(),
+        Verdict::GoesOn
+    ));
+    agent.chat.window_holds(false);
+    agent.chat.courier = Some(Courier::start(&agent.chat.host).unwrap());
+    eventually("the person's turn going on after kill", || {
+        agent.chat.scan();
+        agent.chat.prompts().len() == 4
+    });
+    agent.chat.assert_moved();
+    let prompts = agent.chat.prompts();
+    assert!(prompts[3].contains(chat::CARRY_ON), "{prompts:?}");
+}
+
+/// After a taken-over run fails with a refused-before-turn limit, `note_finished`
+/// backfills `$.ended_turn.finished_at` so after a kill the original refused
+/// stop at `t1` stays ended while a person's subsequent refused-before-turn
+/// prompt on the same turn number at `t2 > t1` still goes on.
+#[test]
+fn a_persons_refused_before_turn_prompt_goes_on_across_kill_while_taken_over_run_stays_ended() {
+    if isolated("host::agent_execution::continuation::tests::a_persons_refused_before_turn_prompt_goes_on_across_kill_while_taken_over_run_stays_ended").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let chat = agent.chat.chat.id;
+    let run = agent.submit("USAGE_LIMIT_BEFORE_TURN LIMIT_ONCE_RELEASED");
+    eventually("the refused run being under way", || {
+        agent.chat.root.join("turn-open").exists()
+            && agent.registry(|registry| registry.agent_run(run).unwrap().state)
+                == RunState::Running
+    });
+    with_registry(&agent.chat.host, |registry| {
+        registry.claim_agent_interaction(agent.agent, None)
+    })
+    .unwrap();
+    std::fs::write(agent.chat.root.join("limit-release"), "").unwrap();
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Failed, "{ended:?}");
+    let said = ended.result.diagnostic.unwrap();
+    assert!(said.contains("usage limit"), "{said}");
+    eventually("the refused turn finishing", || {
+        ran_out(&agent.chat.handle(chat))
+    });
+    // Let `note_finished()` observe `handle.finished_at()` and backfill
+    // `$.ended_turn.finished_at` on disk.
+    agent.chat.settled();
+    assert!(agent.chat.wait().is_none());
+
+    // Simulate a daemon kill (empty RAM `Continuations`).
+    agent.chat.courier = None;
+    agent.chat.host.services().set_mailbox(None);
+    let turn = Turn::of(&agent.chat.host, chat).unwrap();
+    let t1 = agent.chat.handle(chat).finished_at().unwrap();
+    let t2 = t1.saturating_add(1_000);
+    let lineage = lineage_of(&agent.chat.host, chat).unwrap();
+
+    assert!(agent.registry(|registry| {
+        registry
+            .agent_turn_ended(agent.agent, turn.instance, turn.number, t1, true)
+            .unwrap()
+    }));
+    assert!(!agent.registry(|registry| {
+        registry
+            .agent_turn_ended(agent.agent, turn.instance, turn.number, t2, true)
+            .unwrap()
+    }));
+
+    let fresh = Continuations::default();
+    fresh
+        .state()
+        .asked
+        .insert(lineage, Asked { at: t1, again: 1 });
+    assert!(matches!(
+        fresh
+            .judge(&agent.chat.host, chat, Stop::new(turn, t1), None, t1)
+            .unwrap(),
+        Verdict::Leave
+    ));
+    assert!(matches!(
+        fresh
+            .judge(&agent.chat.host, chat, Stop::new(turn, t2), None, t2)
+            .unwrap(),
+        Verdict::GoesOn
+    ));
+
+    // A freshly started courier still leaves the original refused run alone.
+    agent.chat.courier = Some(Courier::start(&agent.chat.host).unwrap());
+    agent.chat.settled();
+    assert!(agent.chat.wait().is_none());
     agent.chat.assert_stays(2);
 }
 
