@@ -292,12 +292,8 @@ pub struct ClearingPlan {
     pub stays: Option<String>,
 }
 
-/// Asks why landed worktrees are still there although the setting to delete
+/// Why landed worktrees are still there although the setting to delete
 /// finished ones is on.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StayingWorktrees;
-
-/// The answer to [`StayingWorktrees`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Staying {
     /// The setting is off, or this computer can't delete any.

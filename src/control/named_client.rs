@@ -9,7 +9,7 @@ use crate::terminal_ipc::{
     decoding_from,
     named::{
         Frame, JudgeWorktree, JudgedWorktree, NamedEnvelope, Operation, RecoverTerminal,
-        TerminalRecoveryAttachment, read_response,
+        TerminalRecoveryAttachment, WorktreeUpkeep, WorktreeUpkeepReply, read_response,
     },
     write_frame,
 };
@@ -32,6 +32,14 @@ const CONTINUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 struct RequestBudget {
     max_write_time: Option<Duration>,
     reply: Instant,
+}
+
+/// For a reply to another request of the same capability.
+fn another_answer(expected: &'static str) -> ControlError {
+    ControlError::UnexpectedMessage {
+        expected,
+        actual: "another answer",
+    }
 }
 
 impl ControlClient {
@@ -70,20 +78,17 @@ impl ControlClient {
         path: std::path::PathBuf,
     ) -> Result<Option<Box<crate::worktree_deletion::Review>>, ControlError> {
         use crate::worktree_deletion::{DEADLINE, Reply, Request};
-        let unexpected = || ControlError::UnexpectedMessage {
-            expected: "a worktree's review",
-            actual: "another answer",
-        };
-        let request = JudgeWorktree::Review {
+        let unexpected = || another_answer("a worktree's review");
+        let request = WorktreeUpkeep::Judge(JudgeWorktree::Review {
             repository: repository.clone(),
             path: path.clone(),
-        };
+        });
         match self.request_named_until(request, Instant::now() + DEADLINE)? {
-            Some(JudgedWorktree::Review(mut review, judgement)) => {
+            Some(WorktreeUpkeepReply::Judged(JudgedWorktree::Review(mut review, judgement))) => {
                 review.judgement = judgement;
                 Ok(Some(review))
             }
-            Some(JudgedWorktree::Plan(..)) => Err(unexpected()),
+            Some(_) => Err(unexpected()),
             None => match self.worktree_deletion(Request::Review { repository, path })? {
                 Some(Reply::Reviewed(review)) => Ok(Some(review)),
                 Some(_) => Err(unexpected()),
@@ -107,13 +112,12 @@ impl ControlClient {
         )>,
         ControlError,
     > {
-        let request = JudgeWorktree::Plan { scope, item, fetch };
+        let request = WorktreeUpkeep::Judge(JudgeWorktree::Plan { scope, item, fetch });
         match self.request_named_until(request, Instant::now() + timeout)? {
-            Some(JudgedWorktree::Plan(plan, judgement)) => Ok(Some((plan, judgement))),
-            Some(JudgedWorktree::Review(..)) => Err(ControlError::UnexpectedMessage {
-                expected: "a removal plan",
-                actual: "another answer",
-            }),
+            Some(WorktreeUpkeepReply::Judged(JudgedWorktree::Plan(plan, judgement))) => {
+                Ok(Some((plan, judgement)))
+            }
+            Some(_) => Err(another_answer("a removal plan")),
             None => Ok(None),
         }
     }
@@ -186,7 +190,12 @@ impl ControlClient {
         request: crate::work::FinishedDeletions,
         timeout: Duration,
     ) -> Result<Option<crate::work::FinishedListing>, ControlError> {
-        self.request_named_until(request, Instant::now() + timeout)
+        let request = WorktreeUpkeep::Finished(request);
+        match self.request_named_until(request, Instant::now() + timeout)? {
+            Some(WorktreeUpkeepReply::Finished(listing)) => Ok(Some(listing)),
+            Some(_) => Err(another_answer("the finished worktrees")),
+            None => Ok(None),
+        }
     }
 
     /// Why landed worktrees are still there with the setting to delete finished
@@ -195,7 +204,11 @@ impl ControlClient {
         &mut self,
         timeout: Duration,
     ) -> Result<Option<crate::work::Staying>, ControlError> {
-        self.request_named_until(crate::work::StayingWorktrees, Instant::now() + timeout)
+        match self.request_named_until(WorktreeUpkeep::Staying, Instant::now() + timeout)? {
+            Some(WorktreeUpkeepReply::Staying(staying)) => Ok(Some(staying)),
+            Some(_) => Err(another_answer("why worktrees are still there")),
+            None => Ok(None),
+        }
     }
 
     /// Makes a removed worktree again. `Ok(None)` from a daemon that predates
@@ -1104,11 +1117,71 @@ mod tests {
         peer.join().unwrap();
     }
 
+    /// A client of a daemon with `daemon_has`, which answers one request to
+    /// delete a worktree with `answer`, and no other.
+    fn deletion_client(
+        daemon_has: Capabilities,
+        answer: crate::worktree_deletion::Reply,
+    ) -> (ControlClient, thread::JoinHandle<()>) {
+        use crate::{
+            terminal_ipc::capabilities::{Capability, Hello, read_hello},
+            worktree_deletion::Request,
+        };
+
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        daemon
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let peer = thread::spawn(move || {
+            let proof = HostSessionProof {
+                host_session_id: "session".into(),
+                boot_id: "boot".into(),
+                host_incarnation: "incarnation".into(),
+            };
+            let hello: Hello<ClientEnvelope> =
+                read_hello(&mut daemon, MAX_FRAME_BYTES).unwrap().unwrap();
+            let offered = hello.capabilities.unwrap().unwrap();
+            for capability in [Capability::WorktreeDisconnected, Capability::WorktreeUpkeep] {
+                assert!(offered.contains(capability));
+            }
+            let agreed = daemon_has.intersect(offered);
+            let welcome = ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(hello.envelope.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: Vec::new(),
+                    },
+                },
+            };
+            write_frame(&mut daemon, &agreed.with_frame(welcome)).unwrap();
+            let Some(Frame::Named(request)) = FrameCodec::new(MAX_FRAME_BYTES)
+                .read_decoding(&mut daemon, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+            else {
+                panic!("the peer negotiated the named request");
+            };
+            request.decode_payload::<Request>().unwrap();
+            let reply = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                request.request_id,
+                proof,
+                Request::CAPABILITY,
+                answer,
+            )
+            .unwrap();
+            write_frame(&mut daemon, &reply.wire()).unwrap();
+        });
+        (ControlClient::from_stream(stream).unwrap(), peer)
+    }
+
     /// A daemon from before it answers what it always did.
     #[test]
     fn a_worktree_that_may_be_on_a_disconnected_disk_is_offered_to_be_read() {
         use crate::{
-            terminal_ipc::capabilities::{Capability, Hello, read_hello},
+            terminal_ipc::capabilities::Capability,
             worktree_deletion::{Content, Reply, Request, Review},
         };
 
@@ -1135,58 +1208,56 @@ mod tests {
                 judgement: None,
             };
             let answer = Reply::Reviewed(Box::new(review));
-            let expected = answer.clone();
-            let (stream, mut daemon) = UnixStream::pair().unwrap();
-            daemon
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let peer = thread::spawn(move || {
-                let proof = HostSessionProof {
-                    host_session_id: "session".into(),
-                    boot_id: "boot".into(),
-                    host_incarnation: "incarnation".into(),
-                };
-                let hello: Hello<ClientEnvelope> =
-                    read_hello(&mut daemon, MAX_FRAME_BYTES).unwrap().unwrap();
-                let offered = hello.capabilities.unwrap().unwrap();
-                assert!(offered.contains(Capability::WorktreeDisconnected));
-                let welcome = ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: Some(hello.envelope.request_id),
-                    proof: proof.clone(),
-                    message: ServerMessage::Response {
-                        response: ServerResponse::Connected {
-                            proof: proof.clone(),
-                            resumed: Vec::new(),
-                        },
-                    },
-                };
-                let agreed = daemon_has.intersect(offered);
-                write_frame(&mut daemon, &agreed.with_frame(welcome)).unwrap();
-                let Some(Frame::Named(request)) = FrameCodec::new(MAX_FRAME_BYTES)
-                    .read_decoding(&mut daemon, Frame::<ClientEnvelope>::decode)
-                    .unwrap()
-                else {
-                    panic!("the peer negotiated the named request");
-                };
-                let reply = NamedEnvelope::new(
-                    PROTOCOL_VERSION,
-                    request.request_id,
-                    proof,
-                    Request::CAPABILITY,
-                    answer,
-                )
-                .unwrap();
-                write_frame(&mut daemon, &reply.wire()).unwrap();
-            });
-            let mut client = ControlClient::from_stream(stream).unwrap();
+            let (mut client, peer) = deletion_client(daemon_has, answer.clone());
             let request = Request::Review {
                 repository: "/project".into(),
                 path: "/project/.worktrees/feature".into(),
             };
-            assert_eq!(client.worktree_deletion(request).unwrap(), Some(expected));
+            assert_eq!(client.worktree_deletion(request).unwrap(), Some(answer));
             peer.join().unwrap();
         }
+    }
+
+    /// It still reviews a worktree, and is sent nothing it can't answer.
+    #[test]
+    fn a_daemon_without_worktree_upkeep_is_asked_for_the_older_review() {
+        use crate::{
+            terminal_ipc::capabilities::Capability,
+            work::{FinishedDeletions, Scope},
+            worktree_deletion::{Content, Reply, Review},
+        };
+
+        let review = Box::new(Review {
+            content: Content::Missing {
+                branch: Some("feature".into()),
+                token: "token".into(),
+            },
+            merged_pull_request: None,
+            unpushed: None,
+            sessions: Vec::new(),
+            judgement: None,
+        });
+        let (mut client, peer) = deletion_client(
+            Capabilities::supported().without(Capability::WorktreeUpkeep),
+            Reply::Reviewed(review.clone()),
+        );
+        let timeout = Duration::from_secs(5);
+        assert_eq!(
+            client
+                .judged_removal_plan(Scope::All, "feature".into(), false, timeout)
+                .unwrap(),
+            None
+        );
+        let finished = FinishedDeletions { scope: Scope::All };
+        assert_eq!(client.finished_deletions(finished, timeout).unwrap(), None);
+        assert_eq!(client.staying_worktrees(timeout).unwrap(), None);
+        assert_eq!(
+            client
+                .review_worktree("/project".into(), "/project/.worktrees/feature".into())
+                .unwrap(),
+            Some(review)
+        );
+        peer.join().unwrap();
     }
 
     #[test]

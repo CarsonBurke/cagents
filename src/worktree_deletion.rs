@@ -73,7 +73,7 @@ pub struct Review {
     /// Commits on no remote, when the repository has one.
     pub unpushed: Option<u32>,
     pub sessions: Vec<Session>,
-    /// Not in this revision's frames: `terminal_ipc::named::JudgeWorktree`
+    /// Not in this revision's frames: `terminal_ipc::named::JudgedWorktree`
     /// carries it beside them. `None` from a daemon that predates that, and
     /// for a folder that is gone.
     #[serde(skip)]

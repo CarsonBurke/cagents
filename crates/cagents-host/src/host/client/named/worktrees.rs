@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::device_service;
+use crate::terminal_ipc::named::{JudgeWorktree, JudgedWorktree, WorktreeUpkeepReply};
 
 pub(super) fn remove(
     host: &SharedHost,
@@ -130,16 +131,32 @@ pub(super) fn delete(
     reply::<Request>(frame, proof, outcome, Vec::new())
 }
 
-/// Admitted as the Work board's plan is: both only read.
-pub(super) fn judge(
+pub(super) fn upkeep(
     host: &SharedHost,
     client_id: ClientId,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
     negotiated: Capabilities,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    use crate::terminal_ipc::named::JudgedWorktree;
-    let request = payload::<JudgeWorktree>(frame)?;
+    let answer = match payload::<WorktreeUpkeep>(frame)? {
+        WorktreeUpkeep::Judge(request) => {
+            WorktreeUpkeepReply::Judged(judge(host, client_id, request, negotiated)?)
+        }
+        WorktreeUpkeep::Finished(request) => {
+            WorktreeUpkeepReply::Finished(finished_deletions(host, client_id, &request)?)
+        }
+        WorktreeUpkeep::Staying => WorktreeUpkeepReply::Staying(staying(host, client_id)?),
+    };
+    reply::<WorktreeUpkeep>(frame, proof, answer, Vec::new())
+}
+
+/// Admitted as the Work board's plan is: both only read.
+fn judge(
+    host: &SharedHost,
+    client_id: ClientId,
+    request: JudgeWorktree,
+    negotiated: Capabilities,
+) -> Result<JudgedWorktree, ProtocolError> {
     let baseline = ClientRequest::Work(match &request {
         JudgeWorktree::Review { .. } => crate::work::Request::RemovalPlan {
             scope: crate::work::Scope::All,
@@ -161,7 +178,7 @@ pub(super) fn judge(
     }
     // Reading the content can take minutes, which must not hold the
     // fence that shutdown and upgrades take.
-    let judged = match request {
+    match request {
         JudgeWorktree::Review { repository, path } => {
             crate::host::work::removal::deletion::review(host, client_id, &repository, &path).map(
                 |mut review| {
@@ -177,8 +194,7 @@ pub(super) fn judge(
             .and_then(|work| work.judged_removal_plan(host, &scope, &item, fetch))
             .map(|(plan, judgement)| JudgedWorktree::Plan(Box::new(plan), judgement)),
     }
-    .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
-    reply::<JudgeWorktree>(frame, proof, judged, Vec::new())
+    .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))
 }
 
 pub(super) fn plan_clearing(
@@ -215,13 +231,11 @@ pub(super) fn plan_clearing(
 }
 
 /// Admitted as the list of snapshots, which these are taken from.
-pub(super) fn finished_deletions(
+fn finished_deletions(
     host: &SharedHost,
     client_id: ClientId,
-    frame: &NamedEnvelope,
-    proof: &HostSessionProof,
-) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    let request = payload::<crate::work::FinishedDeletions>(frame)?;
+    request: &crate::work::FinishedDeletions,
+) -> Result<crate::work::FinishedListing, ProtocolError> {
     {
         let gate = control_gate(host);
         let _shared = gate.shared();
@@ -235,23 +249,15 @@ pub(super) fn finished_deletions(
     }
     let invalid =
         |message: String| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
-    let deletions = host
-        .services()
+    host.services()
         .work()
         .ok_or_else(|| invalid("The Work board is unavailable".into()))?
         .finished_deletions(host, &request.scope)
-        .map_err(invalid)?;
-    reply::<crate::work::FinishedDeletions>(frame, proof, deletions, Vec::new())
+        .map_err(invalid)
 }
 
 /// Admitted as reading the Work board is, which shows the same worktrees.
-pub(super) fn staying(
-    host: &SharedHost,
-    client_id: ClientId,
-    frame: &NamedEnvelope,
-    proof: &HostSessionProof,
-) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    let crate::work::StayingWorktrees = payload(frame)?;
+fn staying(host: &SharedHost, client_id: ClientId) -> Result<crate::work::Staying, ProtocolError> {
     {
         let gate = control_gate(host);
         let _shared = gate.shared();
@@ -266,13 +272,11 @@ pub(super) fn staying(
     }
     let invalid =
         |message: String| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
-    let staying = host
-        .services()
+    host.services()
         .work()
         .ok_or_else(|| invalid("The Work board is unavailable".into()))?
         .staying()
-        .map_err(invalid)?;
-    reply::<crate::work::StayingWorktrees>(frame, proof, staying, Vec::new())
+        .map_err(invalid)
 }
 
 /// Admitted as a removal is: it writes outside every checkout there is, which

@@ -325,6 +325,30 @@ impl Operation for crate::work::PlanClearing {
     type Reply = crate::work::ClearingPlan;
 }
 
+/// What helps a person clear worktrees away. None of it changes anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorktreeUpkeep {
+    Judge(JudgeWorktree),
+    /// Lists the finished worktrees the daemon deleted lately, newest first.
+    Finished(crate::work::FinishedDeletions),
+    /// Asks why landed worktrees are still there although the setting to
+    /// delete finished ones is on. It only reads what the last look found.
+    Staying,
+}
+
+/// Each answers the [`WorktreeUpkeep`] of its name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorktreeUpkeepReply {
+    Judged(JudgedWorktree),
+    Finished(crate::work::FinishedListing),
+    Staying(crate::work::Staying),
+}
+
+impl Operation for WorktreeUpkeep {
+    const CAPABILITY: Capability = Capability::WorktreeUpkeep;
+    type Reply = WorktreeUpkeepReply;
+}
+
 /// Reviews or plans one worktree's removal, as `worktree_deletion::Request` and
 /// `work::Request::RemovalPlan` do, and judges what those can't say. It only
 /// reads.
@@ -356,28 +380,10 @@ pub enum JudgedWorktree {
     ),
 }
 
-impl Operation for JudgeWorktree {
-    const CAPABILITY: Capability = Capability::WorktreeJudgement;
-    type Reply = JudgedWorktree;
-}
-
-/// Says why landed worktrees are still there with the setting to delete
-/// finished ones on. It only reads what the last look found.
-impl Operation for crate::work::StayingWorktrees {
-    const CAPABILITY: Capability = Capability::StayingWorktrees;
-    type Reply = crate::work::Staying;
-}
-
 /// Makes a removed worktree again from the snapshot its removal kept.
 impl Operation for crate::work::Restore {
     const CAPABILITY: Capability = Capability::WorktreeRestore;
     type Reply = crate::work::Restored;
-}
-
-/// Lists the finished worktrees the daemon deleted lately, newest first.
-impl Operation for crate::work::FinishedDeletions {
-    const CAPABILITY: Capability = Capability::FinishedDeletions;
-    type Reply = crate::work::FinishedListing;
 }
 
 /// Recheck one reviewed conversation immediately before an update stops work.
@@ -5925,15 +5931,18 @@ mod tests {
     }
 
     #[test]
-    fn worktree_judgement_frames_match_the_recording() {
+    fn worktree_upkeep_frames_match_the_recording() {
         use crate::{
-            work::{RemovalPlan, Scope},
+            work::{
+                FinishedDeletion, FinishedDeletions, FinishedListing, RemovalPlan, Scope, Staying,
+                StayingWorktree,
+            },
             worktree_content::{Inspection, Verdict},
             worktree_deletion::{Content, Judgement, Review},
         };
 
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/wire-formats/capabilities/worktree.judgement.v1.json");
+            .join("tests/fixtures/wire-formats/capabilities/worktree.upkeep.v1.json");
         let proof = HostSessionProof {
             host_session_id: "session".into(),
             boot_id: "boot".into(),
@@ -5963,16 +5972,25 @@ mod tests {
             disposable: Some(vec!["target".into()]),
         };
         let requests = [
-            JudgeWorktree::Review {
+            WorktreeUpkeep::Judge(JudgeWorktree::Review {
                 repository: "/project".into(),
                 path: "/project/.worktrees/feature".into(),
-            },
-            JudgeWorktree::Plan {
+            }),
+            WorktreeUpkeep::Judge(JudgeWorktree::Plan {
                 scope: Scope::Project("/project".into()),
                 item: "feature".into(),
                 fetch: true,
-            },
+            }),
+            WorktreeUpkeep::Finished(FinishedDeletions {
+                scope: Scope::Project("/project".into()),
+            }),
+            WorktreeUpkeep::Staying,
         ];
+        let staying = |item: &str, reason: Option<&str>| StayingWorktree {
+            project: "/project".into(),
+            item: item.into(),
+            reason: reason.map(str::to_owned),
+        };
         // The review's own frame never holds the judgement.
         let review = |content| Review {
             content,
@@ -5982,18 +6000,18 @@ mod tests {
             judgement: None,
         };
         let replies = [
-            JudgedWorktree::Review(
+            WorktreeUpkeepReply::Judged(JudgedWorktree::Review(
                 Box::new(review(Content::Inspected(inspection.clone()))),
                 Some(judgement.clone()),
-            ),
-            JudgedWorktree::Review(
+            )),
+            WorktreeUpkeepReply::Judged(JudgedWorktree::Review(
                 Box::new(review(Content::Missing {
                     branch: None,
                     token: "missing".into(),
                 })),
                 None,
-            ),
-            JudgedWorktree::Plan(
+            )),
+            WorktreeUpkeepReply::Judged(JudgedWorktree::Plan(
                 Box::new(RemovalPlan {
                     project: "/project".into(),
                     project_name: "project".into(),
@@ -6002,9 +6020,25 @@ mod tests {
                     merged_pull_request: Some(12),
                 }),
                 judgement,
-            ),
+            )),
+            WorktreeUpkeepReply::Finished(FinishedListing {
+                deletions: vec![FinishedDeletion {
+                    project: "/project/.git".into(),
+                    path: "/project/.worktrees/feature".into(),
+                    branch: Some("feature".into()),
+                    snapshot: "refs/cagents/finished/1-0123456789ab".into(),
+                    at_unix_ms: 1,
+                }],
+                unread: vec!["/other/.git".into()],
+            }),
+            WorktreeUpkeepReply::Staying(Staying::Left(vec![
+                staying("feature", Some("it is locked")),
+                staying("other", None),
+            ])),
+            WorktreeUpkeepReply::Staying(Staying::Off),
+            WorktreeUpkeepReply::Staying(Staying::NotLooked),
         ];
-        let feature = JudgeWorktree::CAPABILITY;
+        let feature = WorktreeUpkeep::CAPABILITY;
         let frame = |envelope: &NamedEnvelope| {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
@@ -6012,12 +6046,15 @@ mod tests {
         };
         let requests = requests.map(|request| {
             let framed = NamedEnvelope::new(330, 47, proof.clone(), feature, &request).unwrap();
-            assert_eq!(framed.decode_payload::<JudgeWorktree>().unwrap(), request);
+            assert_eq!(framed.decode_payload::<WorktreeUpkeep>().unwrap(), request);
             frame(&framed)
         });
         let replies = replies.map(|reply| {
             let framed = NamedEnvelope::new(330, 47, proof.clone(), feature, &reply).unwrap();
-            assert_eq!(framed.decode_payload::<JudgedWorktree>().unwrap(), reply);
+            assert_eq!(
+                framed.decode_payload::<WorktreeUpkeepReply>().unwrap(),
+                reply
+            );
             frame(&framed)
         });
         let current = serde_json::json!({
@@ -6047,44 +6084,6 @@ mod tests {
             note: Some("moved".into()),
         };
         exchange_matches_its_recording(329, &request, &reply);
-    }
-
-    #[test]
-    fn finished_deletion_frames_match_the_recording() {
-        let request = crate::work::FinishedDeletions {
-            scope: crate::work::Scope::Project("/project".into()),
-        };
-        let reply = crate::work::FinishedListing {
-            deletions: vec![crate::work::FinishedDeletion {
-                project: "/project/.git".into(),
-                path: "/project/.worktrees/feature".into(),
-                branch: Some("feature".into()),
-                snapshot: "refs/cagents/finished/1-0123456789ab".into(),
-                at_unix_ms: 1,
-            }],
-            unread: vec!["/other/.git".into()],
-        };
-        exchange_matches_its_recording(329, &request, &reply);
-    }
-
-    #[test]
-    fn staying_worktrees_frames_match_the_recording() {
-        use crate::work::{Staying, StayingWorktree, StayingWorktrees};
-
-        let staying = |item: &str, reason: Option<&str>| StayingWorktree {
-            project: "/project".into(),
-            item: item.into(),
-            reason: reason.map(str::to_owned),
-        };
-        let reply = Staying::Left(vec![
-            staying("feature", Some("it is locked")),
-            staying("other", None),
-        ]);
-        exchange_matches_its_recording(329, &StayingWorktrees, &reply);
-        // The answers without a list are one byte each, in this order.
-        for (answer, byte) in [(Staying::Off, 0), (Staying::NotLooked, 1)] {
-            assert_eq!(postcard::to_allocvec(&answer).unwrap(), [byte]);
-        }
     }
 
     #[test]

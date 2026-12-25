@@ -13,7 +13,7 @@ use crate::terminal_ipc::named::{
     ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
     ChatPendingRequestsReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
     ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatUnfinished, ChatUnfinishedReply,
-    CheckoutChannel, HostedChat, InterruptAgent, JudgeWorktree, LimitWaits, MergePullRequest,
+    CheckoutChannel, HostedChat, InterruptAgent, LimitWaits, MergePullRequest,
     MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope,
     Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
     PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
@@ -23,6 +23,7 @@ use crate::terminal_ipc::named::{
     StewardQueue, StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
     UsageReportReply, WatchFiles, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
     WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
+    WorktreeUpkeep,
 };
 
 mod accounts;
@@ -106,7 +107,7 @@ pub(super) fn serve(
     let _custody_reply = if capability == Some(ChatOpenHistory::CAPABILITY)
         || capability == Some(crate::device_service::worktree_removal::Request::CAPABILITY)
         || capability == Some(crate::worktree_deletion::Request::CAPABILITY)
-        || capability == Some(JudgeWorktree::CAPABILITY)
+        || capability == Some(WorktreeUpkeep::CAPABILITY)
         || capability == Some(crate::work::Restore::CAPABILITY)
     {
         match CustodyReply::new(host, client_id) {
@@ -280,8 +281,8 @@ fn dispatch(
         Some(crate::worktree_deletion::Request::CAPABILITY) => {
             worktrees::delete(host, client_id, frame, proof, negotiated)
         }
-        Some(JudgeWorktree::CAPABILITY) => {
-            worktrees::judge(host, client_id, frame, proof, negotiated)
+        Some(WorktreeUpkeep::CAPABILITY) => {
+            worktrees::upkeep(host, client_id, frame, proof, negotiated)
         }
         Some(crate::work::Restore::CAPABILITY) => worktrees::restore(host, client_id, frame, proof),
         Some(WorktreeCreation::CAPABILITY) => {
@@ -301,12 +302,6 @@ fn dispatch(
         }
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)
-        }
-        Some(crate::work::FinishedDeletions::CAPABILITY) => {
-            worktrees::finished_deletions(host, client_id, frame, proof)
-        }
-        Some(crate::work::StayingWorktrees::CAPABILITY) => {
-            worktrees::staying(host, client_id, frame, proof)
         }
         Some(device_service::file_upload::TerminalFilePart::CAPABILITY) => {
             device::receive_terminal_file(host, client_id, frame, proof)
