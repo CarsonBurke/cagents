@@ -5343,7 +5343,7 @@ fn console(
                     .find(|request| request.id == *request_id)
                     .ok_or_else(|| format!("No pending request {request_id}"))?;
                 if answer_outlasts_chat(request, action) {
-                    use crate::pull_request_signals::shell_quote;
+                    use crate::process::shell_quote;
                     return Err(format!(
                         "The answer {action} is kept for later chats too, so it can't be given in this console. Choose one that ends with this chat, or run `cagents agent answer {id} {} {}` in a terminal you opened yourself.",
                         shell_quote(request_id),
