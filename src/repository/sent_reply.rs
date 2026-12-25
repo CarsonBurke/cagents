@@ -36,6 +36,15 @@ impl RepositoryReply {
                 recovery,
                 conflict,
             }),
+            Self::Aborted(AbortedOperation {
+                outcome,
+                snapshot,
+                restorable_files,
+            }) => Self::Aborted(AbortedOperation {
+                outcome: outcome.without_credentials(),
+                snapshot,
+                restorable_files,
+            }),
             Self::PullRequestCreated(answer) => Self::PullRequestCreated(
                 answer.map(PullRequestCreationOutcome::without_credentials),
             ),
@@ -351,11 +360,18 @@ mod tests {
             ])),
             Err(ReviewFailure::Process(failure())),
         ];
-        let mut replies = vec![RepositoryReply::Discarded(Discarded {
-            outcome: not_applied(),
-            recovery: Some("kept".into()),
-            conflict: false,
-        })];
+        let mut replies = vec![
+            RepositoryReply::Discarded(Discarded {
+                outcome: not_applied(),
+                recovery: Some("kept".into()),
+                conflict: false,
+            }),
+            RepositoryReply::Aborted(AbortedOperation {
+                outcome: not_applied(),
+                snapshot: None,
+                restorable_files: 0,
+            }),
+        ];
         replies.extend(mutations.map(RepositoryReply::Mutation));
         replies.extend(commits.map(RepositoryReply::Commit));
         replies.extend(pushes.map(RepositoryReply::Push));
