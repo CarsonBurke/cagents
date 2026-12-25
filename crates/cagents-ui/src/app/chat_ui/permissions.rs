@@ -413,9 +413,44 @@ impl Runtime {
             .clone()
     }
 
+    /// What stands in the permission settings' place while Claude hasn't
+    /// reported them. Opening the picker asks a running chat for them, but
+    /// starts no chat that rests: that is for the person to press.
+    fn unloaded_permission_settings(&self, enabled: bool) -> Vec<Element<'_, Message>> {
+        let target = self.target;
+        let load = Command::RefreshPermissions;
+        let loading = self.commands.repeats(&load)
+            || matches!(
+                self.idle_resume,
+                Some((_, IdleResumeAction::Command(Command::RefreshPermissions)))
+            );
+        let loadable = loading || (enabled && self.snapshot.read_only_reason.is_none());
+        let state = if !loadable {
+            "Permission settings can be loaded once this chat is running."
+        } else if self.provider_stopped() {
+            "Permission settings aren't loaded. Loading them starts Claude again, as a message would."
+        } else {
+            "Permission settings aren't loaded."
+        };
+        let mut content = vec![design::caption(state).width(Length::Fill).into()];
+        if loadable {
+            content.push(
+                crate::ui_controls::button::secondary("Load settings")
+                    .instead("Loading…", loading)
+                    .id(card_control_id(target.card, "chat-permission-load"))
+                    .on_press_maybe((!loading).then(|| action(Action::Command(target, load))))
+                    .into(),
+            );
+        }
+        content
+    }
+
     fn permission_settings_view(&self, enabled: bool) -> Vec<Element<'_, Message>> {
         let target = self.target;
         let form = &self.permissions_form;
+        let Some(settings) = &self.snapshot.permissions else {
+            return self.unloaded_permission_settings(enabled);
+        };
         // Read again whenever the picker opens and whenever the window is
         // returned to while it is open, as after editing a settings file.
         let mut content = vec![
@@ -423,10 +458,6 @@ impl Runtime {
                 .width(Length::Fill)
                 .into(),
         ];
-        let Some(settings) = &self.snapshot.permissions else {
-            content.push(design::caption("Permission settings have not loaded.").into());
-            return content;
-        };
         if form.page == Page::Rules {
             content.push(design::caption("Rules request Allow, Ask or Deny for matching tools. Deny and Ask take precedence; Auto may still review shell commands.").into());
             content.push(crate::ui_controls::segmented_compact(

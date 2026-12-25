@@ -23200,6 +23200,60 @@ fn parked_chat_composer_and_pane_actions_wake_and_run_cleanly() {
     }
 }
 
+/// A resting Claude chat says that its permission settings aren't loaded and
+/// offers to load them. Only the press starts Claude, and the page they were
+/// asked for on is still open when they come.
+#[test]
+fn a_parked_chat_loads_its_permission_settings_when_asked() {
+    use crate::app::tests::Keyboard;
+    use cosmic::iced::keyboard::key::Named;
+    let shown = |app: &Cagents, card: CardId, enabled: bool| {
+        texts(
+            chat_runtime(app, card).permissions_view(enabled, 520.0, None, None),
+            iced::Size::new(520.0, 900.0),
+        )
+    };
+    let says = |shown: &[String], words: &str| shown.iter().any(|text| text.contains(words));
+    for page in [permissions::Page::Rules, permissions::Page::Environment] {
+        let (mut app, card, target) = parked_claude_chat();
+        drop(app.workspace.resize_viewport(1600.0));
+        drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
+        drop(app.handle_chat_ui(Action::PermissionPage(target, page)));
+        assert!(app.chat_ui.attempt(card).is_none(), "{page:?} starts it");
+        let resting = shown(&app, card, true);
+        assert!(says(&resting, "starts Claude again"), "{resting:?}");
+        assert!(!says(&resting, "this running chat"), "{resting:?}");
+
+        let mut keyboard = Keyboard::new(&mut app);
+        keyboard.focus(&card_control_id(card, "chat-permission-load"));
+        let (pressed, _) = keyboard.deliver(Named::Enter);
+        let [Message::ChatUi(asked)] = pressed.as_slice() else {
+            panic!("{} messages", pressed.len());
+        };
+        assert!(matches!(
+            asked,
+            Action::Command(_, Command::RefreshPermissions)
+        ));
+        drop(app.handle_chat_ui(asked.clone()));
+        assert!(app.chat_ui.attempt(card).is_some());
+        assert!(says(&shown(&app, card, false), "Loading…"));
+
+        let _live = finish_parked_resume(&mut app, card, true);
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.permission_picker);
+        assert_eq!(runtime.permissions_form.page, page);
+        assert!(runtime.commands.repeats(&Command::RefreshPermissions));
+        assert!(says(&shown(&app, card, true), "Loading…"));
+    }
+
+    // A chat that can't start by itself says when they can be loaded.
+    let (mut app, card, target) = parked_claude_chat();
+    drop(app.handle_chat_ui(Action::PermissionPage(target, permissions::Page::Rules)));
+    let away = shown(&app, card, false);
+    assert!(says(&away, "once this chat is running"), "{away:?}");
+    assert!(!says(&away, "Load settings"), "{away:?}");
+}
+
 #[test]
 fn resume_waits_for_the_exact_stopped_conversations_identity_to_publish() {
     use crate::app::workspace_model_sync::{EdgeChanges, ModelUpdate, test_model_channel};
