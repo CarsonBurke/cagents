@@ -23,8 +23,7 @@ pub(super) fn any_retained(
     let mut boot = None;
     for &allocation in listed.as_deref().unwrap_or(allocations) {
         let socket = holders::socket(directory, allocation);
-        let Some(record) =
-            holders::execution_record(&socket).map_err(|error| error.to_string())?
+        let Some(record) = holders::execution_record(&socket).map_err(|error| error.to_string())?
         else {
             continue;
         };

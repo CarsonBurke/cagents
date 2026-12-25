@@ -3,8 +3,8 @@ use crate::{
     agent_execution::Authority,
     model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
     terminal_ipc::{
-        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-        ServerEnvelope, ServerMessage, ServerResponse, read_frame, write_frame,
+        ClientEnvelope, ClientRequest, OLDEST_PROTOCOL, PROTOCOL_VERSION, ProtocolError,
+        ProtocolErrorCode, ServerEnvelope, ServerMessage, ServerResponse, read_frame, write_frame,
     },
 };
 use std::{
@@ -858,7 +858,7 @@ fn missing_selected_socket_never_starts_or_retries_as_user() {
 /// person is told which side to update rather than a generic failure.
 #[test]
 fn a_device_daemon_of_another_protocol_is_reported_as_incompatible() {
-    for (no_start, actual) in [(true, PROTOCOL_VERSION - 1), (false, PROTOCOL_VERSION + 1)] {
+    for (no_start, actual) in [(true, OLDEST_PROTOCOL - 1), (false, PROTOCOL_VERSION + 1)] {
         let directory = tempfile::Builder::new().prefix("dv-").tempdir().unwrap();
         let socket = directory.path().join("selected.sock");
         let listener = crate::descriptor::bind(&socket).unwrap();

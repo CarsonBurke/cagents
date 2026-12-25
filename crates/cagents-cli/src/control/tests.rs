@@ -2264,6 +2264,11 @@ fn project_and_channel_open_name_a_separate_git_directory_from_its_checkout() {
 
     let mut model = model_with_channels(&metadata, &[]);
     model.projects[0].name = name;
+    // The key says nothing of the folder, but it was opened just now.
+    assert_eq!(
+        project_line(&model.projects[0]),
+        format!("{}\tprimary", primary.display())
+    );
     let ResolvedChannel::Spawn {
         repository, name, ..
     } = (ChannelCommand::Spawn {
@@ -3485,9 +3490,10 @@ fn diagnostics_accepts_explicit_local_device_and_refuses_remotes() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stdout}\n{stderr}");
+        // The harness leaves its `test NAME ... ` on the first one's line.
         let successes = stdout
             .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|line| serde_json::from_str::<Value>(&line[line.find('{')?..]).ok())
             .collect::<Vec<_>>();
         assert_eq!(successes.len(), 2, "{stdout}");
         assert!(

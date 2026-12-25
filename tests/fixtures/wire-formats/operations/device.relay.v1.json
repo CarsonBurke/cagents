@@ -1,0 +1,228 @@
+{
+  "client": {
+    "Container": "cagents::device_trust::Relay"
+  },
+  "server": {
+    "Container": "cagents::device_trust::RelayReply"
+  },
+  "containers": {
+    "cagents::device_trust::Relay": {
+      "Enum": [
+        [
+          "Authenticate",
+          {
+            "Struct": [
+              [
+                "peer",
+                "Bytes"
+              ],
+              [
+                "proof",
+                {
+                  "Tuple": [
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8",
+                    "U8"
+                  ]
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Watch",
+          {
+            "Struct": [
+              [
+                "refused",
+                {
+                  "Seq": "Bytes"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Acknowledge",
+          {
+            "Struct": [
+              [
+                "lineage",
+                "Bytes"
+              ],
+              [
+                "ids",
+                {
+                  "Seq": "Bytes"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Reply",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "lineage",
+                "Bytes"
+              ],
+              [
+                "title",
+                {
+                  "Option": "Str"
+                }
+              ],
+              [
+                "reply_to",
+                "Bytes"
+              ],
+              [
+                "body",
+                "Str"
+              ],
+              [
+                "wait_ms",
+                {
+                  "Option": "U64"
+                }
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::device_trust::RelayReach": {
+      "Enum": [
+        [
+          "Conversation",
+          "Unit"
+        ],
+        [
+          "Inbox",
+          "Unit"
+        ],
+        [
+          "Offline",
+          "Unit"
+        ],
+        [
+          "Hooked",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::device_trust::RelayReply": {
+      "Enum": [
+        [
+          "Authenticated",
+          "Unit"
+        ],
+        [
+          "Mail",
+          {
+            "Newtype": {
+              "Seq": {
+                "Container": "cagents::device_trust::RelayedMail"
+              }
+            }
+          }
+        ],
+        [
+          "Acknowledged",
+          "Unit"
+        ],
+        [
+          "Replied",
+          {
+            "Struct": [
+              [
+                "reach",
+                {
+                  "Container": "cagents::device_trust::RelayReach"
+                }
+              ],
+              [
+                "waits",
+                "Bool"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::device_trust::RelayedMail": {
+      "Struct": [
+        [
+          "lineage",
+          "Bytes"
+        ],
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "sender_lineage",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "sender_title",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "reply_to",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "body",
+          "Str"
+        ],
+        [
+          "waiting_ms",
+          {
+            "Option": "U64"
+          }
+        ]
+      ]
+    }
+  }
+}

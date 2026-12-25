@@ -1753,11 +1753,26 @@ struct ThreeWorktreeSlotsFixture {
 
 fn three_worktree_slots_fixture() -> ThreeWorktreeSlotsFixture {
     let directory = tempfile::tempdir().unwrap();
-    let wt1 = directory.path().join("alpha-main");
-    let wt2 = directory.path().join("alpha-wt2");
-    let wt3 = directory.path().join("alpha-wt3");
-    for path in [&wt1, &wt2, &wt3] {
+    let root = directory.path().canonicalize().unwrap();
+    let wt1 = root.join("alpha-main");
+    let wt2 = root.join("alpha-wt2");
+    let wt3 = root.join("alpha-wt3");
+    let repository = wt1.join(".git");
+    std::fs::create_dir_all(&repository).unwrap();
+    for (name, path) in [("wt2", &wt2), ("wt3", &wt3)] {
         std::fs::create_dir_all(path).unwrap();
+        let administrative = repository.join("worktrees").join(name);
+        std::fs::create_dir_all(&administrative).unwrap();
+        std::fs::write(
+            administrative.join("gitdir"),
+            format!("{}\n", path.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(
+            path.join(".git"),
+            format!("gitdir: {}\n", administrative.display()),
+        )
+        .unwrap();
     }
     let mut app = super::super::tests::context_inspector_test_app(false);
     let project = ProjectId::new();
@@ -1777,7 +1792,7 @@ fn three_worktree_slots_fixture() -> ThreeWorktreeSlotsFixture {
         project,
         RepositoryId::new(),
         "alpha".into(),
-        wt1.join(".git"),
+        repository,
         vec![
             worktree(&wt1, "main"),
             worktree(&wt2, "wt2"),
@@ -1791,22 +1806,23 @@ fn three_worktree_slots_fixture() -> ThreeWorktreeSlotsFixture {
     let [card_1, card_2, card_3] = [terminal(&wt1), terminal(&wt2), terminal(&wt3)];
     let [card_1_id, card_2_id, card_3_id] = [card_1.id, card_2.id, card_3.id];
     let [ch_1, ch_2, ch_3] = [ChannelId::new(), ChannelId::new(), ChannelId::new()];
-    let channel = |id, ordinal, title: &str, card: CardId, checkout: &Path| ProjectChannel {
-        id,
-        project_id: project,
-        title: title.into(),
-        title_source: Default::default(),
-        ordinal,
-        shared: false,
-        focused: Some(card),
-        cards: vec![card],
-        checkout: Some(checkout.to_path_buf()),
-    };
+    let channel =
+        |id, ordinal, title: &str, card: CardId, checkout: Option<&Path>| ProjectChannel {
+            id,
+            project_id: project,
+            title: title.into(),
+            title_source: Default::default(),
+            ordinal,
+            shared: false,
+            focused: Some(card),
+            cards: vec![card],
+            checkout: checkout.map(Path::to_path_buf),
+        };
     let durable = Arc::make_mut(&mut app.durable);
     durable.channels = vec![
-        channel(ch_1, 0, "One", card_1_id, &wt1),
-        channel(ch_2, 1, "Two", card_2_id, &wt2),
-        channel(ch_3, 2, "Three", card_3_id, &wt3),
+        channel(ch_1, 0, "One", card_1_id, None),
+        channel(ch_2, 1, "Two", card_2_id, Some(wt2.as_path())),
+        channel(ch_3, 2, "Three", card_3_id, Some(wt3.as_path())),
     ];
     durable.active_channel = Some(ch_1);
     durable.active_worktree = Some(wt1.clone());
