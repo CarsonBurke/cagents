@@ -2813,7 +2813,7 @@ impl Cagents {
             } => {
                 let saved = self.pull_request_answered(&dialog, &result);
                 let answered = match result {
-                Ok(PullRequestCreationOutcome::Created { url, .. }) => {
+                Ok(PullRequestCreationOutcome::Created { url, pull_request, .. }) => {
                     self.status = Some(TransientNotice::success(Raised::Asked, format!(
                         "Created pull request {url}"
                     )));
@@ -2821,13 +2821,8 @@ impl Cagents {
                         Some(candidate) => self.promote_candidate(candidate, url.to_string()),
                         None => Task::none(),
                     };
-                    // The device's next read would show it; this one shows
-                    // it now.
-                    let reread = if crate::device::is_remote() {
-                        self.read_device_github(dialog.project_id, false)
-                    } else {
-                        Task::none()
-                    };
+                    let reread = self
+                        .show_created_pull_request(dialog.project_id, pull_request.as_deref());
                     // Only the page waits for an open dialog: the form this
                     // answers may itself be open again.
                     let open = cosmic::task::message(Message::OpenCreatedPullRequest(url));

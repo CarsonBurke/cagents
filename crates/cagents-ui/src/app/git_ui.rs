@@ -2128,6 +2128,81 @@ impl Cagents {
             .is_none_or(|repository| crate::github::polling::ready(&repository.authority(), false))
     }
 
+    /// Shows a pull request this window created, as its creation read it, and
+    /// reads GitHub again only for what that can't say.
+    pub(super) fn show_created_pull_request(
+        &mut self,
+        project: ProjectId,
+        created: Option<&crate::github::PullRequest>,
+    ) -> Task<Message> {
+        let listed = created.is_some_and(|created| self.list_created(project, created));
+        if crate::device::is_remote() {
+            // Only the device knows where a branch pushed since its last read
+            // went.
+            return self.read_device_github(project, false);
+        }
+        // A read under way may have asked GitHub before it existed.
+        if !listed || self.refresh_ui.projects.contains_key(&project) {
+            self.refresh_ui.mark_stale(project);
+        }
+        Task::none()
+    }
+
+    /// Adds `created` to what `project` lists and to the checkouts on its
+    /// branch. Whether the project lists it.
+    fn list_created(&mut self, project: ProjectId, created: &crate::github::PullRequest) -> bool {
+        let Some(mut availability) = self
+            .repository_load
+            .github_availability
+            .get(&project)
+            .cloned()
+        else {
+            return false;
+        };
+        let GitHubAvailability::Ready {
+            repository_key,
+            pull_requests,
+            ..
+        } = &mut availability
+        else {
+            return false;
+        };
+        if crate::github::pull_request_number(&created.url, repository_key).ok()
+            != Some(created.number)
+        {
+            return false;
+        }
+        if pull_requests
+            .iter()
+            .any(|(listed, _)| listed.number == created.number)
+        {
+            return true;
+        }
+        let Some(row) = self
+            .sidebar_model
+            .projects
+            .iter_mut()
+            .find(|row| row.id == project)
+        else {
+            return false;
+        };
+        // GitHub lists the newest first.
+        pull_requests.insert(0, (created.clone(), created.check_summaries()));
+        let mut rows = row.pull_requests.clone();
+        rows.insert(0, SidebarPullRequest::from_github(project, created));
+        row.replace_pull_requests(rows);
+        if let Some(entry) = self.refresh_ui.git.entries.get(&project) {
+            let snapshot = &entry.snapshot;
+            apply_attached_worktree_prs(row, &snapshot.worktrees, &snapshot.archived.associations);
+            row.show_newest_pull_requests(&self.pull_request_observations);
+        }
+        self.repository_load
+            .github_availability
+            .insert(project, availability);
+        self.show_device_github(project);
+        true
+    }
+
     pub(super) fn github_read_task(&mut self, project: ProjectId) -> Task<Message> {
         if !self.github_project_polling_ready(project) {
             return Task::none();

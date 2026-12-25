@@ -5849,7 +5849,7 @@ fn submitted_pull_request(app: &mut Cagents) -> PullRequestDialog {
 }
 
 /// The current submission of `dialog` completing with `result`.
-fn pull_request_completion(
+pub(super) fn pull_request_completion(
     app: &Cagents,
     dialog: &PullRequestDialog,
     result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
@@ -5861,7 +5861,7 @@ fn pull_request_completion(
     }
 }
 
-fn pull_request_test_dialog() -> PullRequestDialog {
+pub(super) fn pull_request_test_dialog() -> PullRequestDialog {
     PullRequestDialog {
         project_id: ProjectId::new(),
         repository: GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),

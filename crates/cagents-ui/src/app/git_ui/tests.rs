@@ -1894,6 +1894,68 @@ fn a_branch_s_pull_request_shows_its_newest_read() {
     assert_eq!(shown("other"), [Some(Shown::Merged); 2]);
 }
 
+/// Its row offers to open it, not to create another, before GitHub is read
+/// again.
+#[test]
+fn a_created_pull_request_shows_at_once() {
+    use super::super::tests::{pull_request_completion, pull_request_test_dialog};
+    let directory = tempfile::tempdir().unwrap();
+    let (snapshot, key, found) = archived_fixture(directory.path());
+    let mut created = found.pull_request;
+    created.state.0 = "OPEN".into();
+    let create = |reading: bool, read_back: bool| {
+        let (mut app, project) = catalog_app(&snapshot);
+        apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
+        archived_remote(&mut app, project.id, &key, Vec::new());
+        assert_eq!(attached_number(&app), None);
+        if reading {
+            // The future is never polled.
+            drop(app.github_read_task(project.id));
+        }
+        let mut dialog = pull_request_test_dialog();
+        dialog.project_id = project.id;
+        let answer = pull_request_completion(
+            &app,
+            &dialog,
+            Ok(PullRequestCreationOutcome::Created {
+                key: crate::github::PullRequestKey::new(key.clone(), created.number).unwrap(),
+                url: created.url.clone(),
+                pull_request: read_back.then(|| Box::new(created.clone())),
+                normalization_warning: None,
+            }),
+        );
+        drop(app.update(answer));
+        (app, project.id)
+    };
+
+    let (mut app, project) = create(false, true);
+    assert_eq!(attached_number(&app), Some(7));
+    assert_eq!(
+        app.sidebar_model.projects[0].display_pull_requests().len(),
+        1
+    );
+    assert!(app.pull_request_target(project, 7).is_some(), "it opens");
+    assert!(!app.refresh_ui.is_stale(project), "GitHub isn't asked");
+    // The next read of the checkout keeps it.
+    let read = read_worktree(&app, project);
+    drop(app.update_git(Action::Read {
+        project,
+        generation: 1,
+        result: Ok(Box::new(read.into())),
+    }));
+    assert_eq!(attached_number(&app), Some(7));
+
+    // A read that began before it existed answers without it.
+    let (app, project) = create(true, true);
+    assert_eq!(attached_number(&app), Some(7));
+    assert!(app.refresh_ui.is_stale(project));
+
+    // Created, but not read back.
+    let (app, project) = create(false, false);
+    assert_eq!(attached_number(&app), None);
+    assert!(app.refresh_ui.is_stale(project));
+}
+
 #[test]
 fn descendant_commit_revalidates_archived_pr_in_local_worker() {
     let directory = tempfile::tempdir().unwrap();
