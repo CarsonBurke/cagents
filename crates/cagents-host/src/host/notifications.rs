@@ -2737,6 +2737,14 @@ impl JournalTestBridge {
 
 pub(super) const FILE_NAME: &str = "agent-attention.sqlite3";
 
+/// Opens the copy at `path` and reads the notices a start does.
+pub(super) fn try_out(path: &std::path::Path) -> Result<(), String> {
+    Journal::open(path)
+        .map_err(|error| error.to_string())?
+        .list()
+        .map(drop)
+}
+
 fn journal_path() -> Option<PathBuf> {
     crate::instance::project_dirs().map(|dirs| dirs.data_dir().join(FILE_NAME))
 }

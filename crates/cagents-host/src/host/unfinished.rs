@@ -726,6 +726,15 @@ fn booted_at() -> Option<u64> {
 
 pub(super) const FILE_NAME: &str = "chats.sqlite3";
 
+/// Opens the copy at `path` and reads what a start does.
+pub(super) fn try_out(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    store.load(now())?;
+    store.load_halted()?;
+    store.load_latest(now())?;
+    Ok(())
+}
+
 impl Handle {
     pub(super) fn open() -> Result<(Self, Writer), String> {
         let dirs = crate::instance::project_dirs().ok_or("The data directory is unavailable")?;
