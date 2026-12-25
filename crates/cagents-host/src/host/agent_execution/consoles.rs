@@ -166,7 +166,7 @@ pub(super) fn drop_ended(
         return Ok(None);
     };
     let gate = agent_gate(host, agent.id);
-    let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    let dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let Some(agent) = read(source.id)?.filter(|agent| !agent.closed) else {
         return Ok(None);
     };
@@ -183,14 +183,30 @@ pub(super) fn drop_ended(
     }
     let proof = host.proof();
     let mut finished = None;
-    if crate::host::chat::from_earlier_boot(host, source)
+    let _dispatch = if crate::host::chat::from_earlier_boot(host, source)
         || crate::host::chat::from_earlier_boot(host, bound)
     {
         crate::host::chat::require_ended_resume_terminal(host, console, proof, true)?;
+        dispatch
     } else {
-        // What this daemon has ends through its own workers.
+        // What this daemon has ends through its own workers. Release the gate
+        // around retained teardown because lost-helper cleanup coordinates
+        // through the same agent gate.
+        drop(dispatch);
         finished =
             crate::host::chat::retained_actor::finish_exited_with_console(host, bound.id, console)?;
+        let dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+        let current = read(source.id)?.filter(|current| {
+            !current.closed
+                && matches!(
+                    &current.session,
+                    Some(HostedSession::Chat(current)) if same_chat_process(current, bound)
+                )
+                && current.console == agent.console
+        });
+        if current.is_none() {
+            return Ok(None);
+        }
         if finished.is_none() {
             let this_boot = console
                 .continuity
@@ -201,7 +217,8 @@ pub(super) fn drop_ended(
             }
             crate::host::chat::require_console_ended(host, console)?;
         }
-    }
+        dispatch
+    };
     // `source` can have the conversation's ID where the agent's record lacks it.
     let session = finished.unwrap_or_else(|| {
         let named = if same_chat_process(bound, source) {

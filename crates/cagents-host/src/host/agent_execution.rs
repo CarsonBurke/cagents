@@ -1532,11 +1532,16 @@ fn start_with_interrupt(
         created: true,
     };
     // Ends a run that can't go on with the turn it was cut off in.
+    let agent_id = agent.id;
     let give_up = |chat: Option<&chat::Session>, error: String| {
         if cut_off
             && let Some(chat) = chat
-            && settle_cut_turn(host, &registry, id, chat, CutTurn::Over)
+            && matches!(
+                settle_cut_turn(host, &registry, id, chat, CutTurn::Over),
+                Ok(true)
+            )
         {
+            host.execution().reopening_ended(agent_id);
             return Ok((Start::Sent { resumed: false }, None));
         }
         Err(fail(error))
@@ -1562,8 +1567,20 @@ fn start_with_interrupt(
         }
         Some(Provider::Gone(source)) => {
             // Its turn was completed after all: nothing to open it for.
-            if cut_off && settle_cut_turn(host, &registry, id, &source, CutTurn::MayGoOn) {
-                return Ok((Start::Sent { resumed: false }, None));
+            if cut_off {
+                match settle_cut_turn(host, &registry, id, &source, CutTurn::MayGoOn) {
+                    Ok(true) => {
+                        host.execution().reopening_ended(agent.id);
+                        return Ok((Start::Sent { resumed: false }, None));
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        if resumes && reopens_later(host, agent.id, id, &error) {
+                            return Ok((Start::Queued { behind: None }, None));
+                        }
+                        return Err(fail(error));
+                    }
+                }
             }
             // Nothing was ever sent to it, so there is nothing to reopen.
             let unused = registry
@@ -2113,18 +2130,26 @@ fn dispatch_accepted_from(
     }
     let worker = Arc::clone(host);
     let run = accepted.run.id;
+    let starting_session = hosted_chat(&accepted.agent).map(|chat| chat.id);
+    let token = host.execution().begin_starting_run(run, starting_session);
     std::thread::Builder::new()
         .name("agent-dispatch".into())
         .spawn(move || {
-            let dispatched = dispatch(&worker, &accepted, directory);
+            let guard = StartingRunGuard {
+                host: &worker,
+                token: Some(token),
+            };
+            let dispatched = dispatch(&worker, &accepted, directory, token);
+            let requeued = guard.finish();
             // The conversation is hosted and counts for itself now, or it
             // never started.
             account_selection::release_run(&worker, run, dispatched.is_ok());
-            if let Err((state, diagnostic)) = dispatched {
+            if !requeued && let Err((state, diagnostic)) = dispatched {
                 fail_dispatch(&worker, &accepted, state, diagnostic);
             }
         })
         .map_err(|error| {
+            host.execution().finish_starting_run(token);
             account_selection::release_run(host, run, false);
             // No worker exists, so no provider could have received this run.
             let message = format!("Cannot create the agent dispatch worker: {error}");
@@ -2134,6 +2159,33 @@ fn dispatch_accepted_from(
             message
         })?;
     Ok(())
+}
+
+/// Ensures an active `starting_runs` entry is always retired when its dispatch
+/// thread exits or unwinds.
+struct StartingRunGuard<'a> {
+    host: &'a SharedHost,
+    token: Option<u64>,
+}
+
+impl StartingRunGuard<'_> {
+    fn disarm(&mut self) {
+        self.token = None;
+    }
+
+    fn finish(mut self) -> bool {
+        self.token
+            .take()
+            .is_some_and(|token| self.host.execution().finish_starting_run(token))
+    }
+}
+
+impl Drop for StartingRunGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.host.execution().finish_starting_run(token);
+        }
+    }
 }
 
 /// Whether `spec` names Antigravity's bypass, which its launch takes as a
@@ -2218,13 +2270,15 @@ pub(in crate::host) struct Undelivered {
 /// Clears a dispatcher's claim if readiness polling unwinds, so a panic cannot
 /// leave reconciliation waiting on a dispatcher that no longer exists.
 struct ClaimUnwind<'a> {
+    host: &'a SharedHost,
     gate: &'a Mutex<Option<Undelivered>>,
     run: RunId,
+    token: u64,
 }
 
 impl Drop for ClaimUnwind<'_> {
     fn drop(&mut self) {
-        if std::thread::panicking() {
+        if std::thread::panicking() && !self.host.execution().is_starting_run_requeued(self.token) {
             self.gate
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -2433,7 +2487,10 @@ fn waits_to_reopen(
         {
             return Err((State::Cancelled, "its owner interrupted it".into()));
         }
-        // What settles a lost helper can have put it back already.
+        // What settles a lost helper can have put it back already, or ended it.
+        if registry.agent_run(run).map_err(before)?.state.is_terminal() {
+            return Ok(false);
+        }
         if registry.agent_run_is_queued(run).map_err(before)? {
             return Ok(true);
         }
@@ -2495,6 +2552,7 @@ fn dispatch(
     host: &SharedHost,
     accepted: &Accepted,
     directory: Option<Arc<std::fs::File>>,
+    token: u64,
 ) -> Result<(), (State, String)> {
     let before = |message| (State::Failed, message);
     let control = Arc::clone(host.control_gate());
@@ -2502,6 +2560,13 @@ fn dispatch(
     super::client::ensure_control_open(host).map_err(|error| before(error.message))?;
     let gate = agent_gate(host, accepted.agent.id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    let mut phase_guard = StartingRunGuard {
+        host,
+        token: Some(token),
+    };
+    if host.execution().is_starting_run_requeued(token) {
+        return Ok(());
+    }
     let registry = registry(host).map_err(before)?;
     registry
         .lock()
@@ -2577,6 +2642,7 @@ fn dispatch(
             Ok(running) => running,
             // A provider can end as soon as it is opened again.
             Err(error) if waits_to_reopen(host, &registry, accepted, resumes, error)? => {
+                drop(phase_guard);
                 drop(dispatch);
                 mailbox::wake(host);
                 return Ok(());
@@ -2768,18 +2834,24 @@ fn dispatch(
         run: accepted.run.id,
         admission: Some(admission.retain(Arc::clone(&control))),
     });
+    phase_guard.disarm();
     drop(admission);
     drop(dispatch);
     let ready = {
         let _unwind = ClaimUnwind {
+            host,
             gate: &gate,
             run: accepted.run.id,
+            token,
         };
         await_provider_ready_until(&handle, Instant::now() + Duration::from_secs(30), || {
             host.shutting_down()
         })
     };
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    if host.execution().finish_starting_run(token) {
+        return Ok(());
+    }
     let claim = dispatch.take_if(|claim| claim.run == accepted.run.id);
     // A new thread is named before it reports ready. Save that now, so an
     // agent no run update reaches again still keeps its conversation.
@@ -2830,7 +2902,6 @@ fn dispatch(
         };
         return Err((state, error));
     }
-    host.execution().reopening_ended(accepted.agent.id);
     save_identity();
     let automatic_dispatch_permitted =
         automatic_dispatch_is_authorized(host, &registry, accepted).map_err(before)?;
@@ -2848,11 +2919,24 @@ fn dispatch(
     if resumes {
         // No turn is under way, so the one it was cut off in is over, and
         // may have been completed by a process that outlived the daemon.
-        if settle_cut_turn(host, &registry, accepted.run.id, &session, CutTurn::Over) {
-            return Ok(());
+        match settle_cut_turn(host, &registry, accepted.run.id, &session, CutTurn::Over) {
+            Ok(true) => {
+                host.execution().reopening_ended(accepted.agent.id);
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                if waits_to_reopen(host, &registry, accepted, resumes, &error)? {
+                    drop(dispatch);
+                    mailbox::wake(host);
+                    return Ok(());
+                }
+                return Err(before(error));
+            }
         }
         continues_after_update(&registry, accepted)?;
     }
+    host.execution().reopening_ended(accepted.agent.id);
     if !host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -2991,7 +3075,10 @@ fn fail_dispatch(host: &SharedHost, accepted: &Accepted, state: State, diagnosti
     };
     if let Some(session) = hosted_chat(&accepted.agent)
         && let Ok(registry) = registry(host)
-        && settle_cut_turn(host, &registry, accepted.run.id, session, turn)
+        && matches!(
+            settle_cut_turn(host, &registry, accepted.run.id, session, turn),
+            Ok(true)
+        )
     {
         return;
     }
@@ -3010,7 +3097,7 @@ fn keep_cut_turn(host: &SharedHost, registry: &SharedRegistry, run: RunId) {
     if let Ok(agent) = agent
         && let Some(session) = hosted_chat(&agent)
     {
-        settle_cut_turn(host, registry, run, session, CutTurn::Stopped);
+        let _ = settle_cut_turn(host, registry, run, session, CutTurn::Stopped);
     }
 }
 
@@ -3104,20 +3191,26 @@ pub(super) fn said_after(
 /// added to the run's result once it is over: no process is left to report it,
 /// and the run's owner hears nothing more of it.
 ///
-/// Where it can't be read, the run goes on without it.
+/// Where a Codex rollout can't be read, returns an error without marking the
+/// turn counted, so callers retry once the rollout is readable instead of
+/// duplicating a turn that may already have completed. Other providers'
+/// transcripts never record turn completion, so a read error leaves the run to
+/// go on without it.
 fn settle_cut_turn(
     host: &SharedHost,
     registry: &SharedRegistry,
     run: RunId,
     chat: &chat::Session,
     turn: CutTurn,
-) -> bool {
+) -> Result<bool, String> {
     let locked = || registry.lock().unwrap_or_else(|p| p.into_inner());
+    let mut codex = chat.launch.provider == crate::agent::Provider::Codex;
     let settled = (|| {
         let uncounted = locked().uncounted_cut_turn(run)?;
         let Some(key) = uncounted else {
             return Ok(None);
         };
+        codex |= key.starts_with("codex:");
         let chat = named_chat(registry, chat)?;
         // Read outside the registry: a long conversation takes a while.
         let Some(saved) = transcript::turn(host, &chat, &key)? else {
@@ -3140,11 +3233,15 @@ fn settle_cut_turn(
                 }
                 announce(host, registry);
             }
-            ended.is_some()
+            Ok(ended.is_some())
+        }
+        Err(error) if codex => {
+            tracing::warn!(%run, %error, "cannot read what a run did before it was cut off");
+            Err(error)
         }
         Err(error) => {
             tracing::warn!(%run, %error, "cannot read what a run did before it was cut off");
-            false
+            Ok(false)
         }
     }
 }
@@ -3689,13 +3786,76 @@ pub(super) fn lost(host: &SharedHost, session: &chat::Session) -> Result<(), Str
     if let Some(instance) = instance {
         flush_observations(host, session.id, instance)?;
     }
-    if let Ok(registry) = registry(host) {
-        registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .settle_lost_agent_runs(&HostedSession::Chat(session.clone()), now())?;
+    let source = HostedSession::Chat(session.clone());
+    let Ok(registry) = registry(host) else {
+        return stopped(host, session);
+    };
+    let agent = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_for_session(session.id)?
+        .filter(|agent| {
+            agent
+                .session
+                .as_ref()
+                .is_some_and(|bound| bound.same_process(&source))
+        });
+    let gate = agent.as_ref().map(|agent| agent_gate(host, agent.id));
+    let mut dispatch = gate
+        .as_ref()
+        .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()));
+    if let Some(agent) = &agent
+        && let Some((token, run)) = host.execution().starting_run_for_session(session.id)
+    {
+        let withdrawn = dispatch
+            .as_ref()
+            .and_then(|guard| guard.as_ref())
+            .is_some_and(|claim| claim.run == run && claim.admission.is_none());
+        let may_reopen = !withdrawn && {
+            let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let still_bound = store.agent_for_session(session.id)?.is_some_and(|current| {
+                current.id == agent.id
+                    && current
+                        .session
+                        .as_ref()
+                        .is_some_and(|bound| bound.same_process(&source))
+            });
+            still_bound
+                && store
+                    .agent_run(run)
+                    .is_ok_and(|current| current.state == State::Accepted)
+                && store.agent_run_resumes_after_update(run)?
+                && !store.agent_run_continuation_forgone(run)?
+                && !store.agent_run_is_queued(run)?
+                && store.held_run_goes_on_in(run)?.is_none()
+        };
+        if may_reopen
+            && reopens_later(
+                host,
+                agent.id,
+                run,
+                "the helper died before the provider was ready",
+            )
+        {
+            let released = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .release_agent_dispatch(run)?;
+            if released {
+                host.execution().mark_starting_run_requeued(token);
+                if let Some(guard) = dispatch.as_mut() {
+                    guard.take_if(|claim| claim.run == run);
+                }
+            }
+        }
     }
-    stopped(host, session)
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .settle_lost_agent_runs(&source, now())?;
+    stopped(host, session)?;
+    drop(dispatch);
+    Ok(())
 }
 
 /// Whether `chat` was given work, before its conversation was reserved, that

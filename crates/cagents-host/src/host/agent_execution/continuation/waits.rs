@@ -257,6 +257,12 @@ impl Continuations {
                         && wait.point == point
                         && wait.run == run
                         && asked.is_none_or(|asked| asked > stop.at)
+                    // A daemon that ended while asking left the wait unsure; a
+                    // later look at the same or an earlier stop must not reset
+                    // it back to Waiting.
+                    || wait.phase == WaitPhase::Asking
+                        && wait.run == run
+                        && stop.at <= wait.stopped_ms
             });
             if saved {
                 return Ok(());
