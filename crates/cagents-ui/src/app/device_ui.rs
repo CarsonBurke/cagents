@@ -149,6 +149,9 @@ pub(super) struct State {
     busy: bool,
     /// The device this window is switching to, until the switch settles.
     switching: Option<String>,
+    /// The device chosen for this window while leaving loses changes. The
+    /// banner asks about them before anything connects.
+    asked_switch: Option<String>,
     ready_switch: Option<OpenedSwitch>,
     /// How loaded this window's device is, for the status bar.
     pub load: super::device_load_ui::SharedDeviceLoad,
@@ -633,6 +636,7 @@ impl Default for State {
             saved_commits: Vec::new(),
             busy: false,
             switching: None,
+            asked_switch: None,
             ready_switch: None,
             load: Default::default(),
             load_watch: None,
@@ -1980,7 +1984,7 @@ impl Cagents {
 
     fn finish_device_switch(&mut self) -> Task<Message> {
         let Some(opened) = &self.device_ui.ready_switch else {
-            return Task::none();
+            return self.start_asked_switch();
         };
         if let Some(reason) = self.device_switch_blocker() {
             return self.refuse_device_switch(reason);
@@ -2015,6 +2019,22 @@ impl Cagents {
                 })
             })
         })
+    }
+
+    /// Connects to the device the banner asked about.
+    fn start_asked_switch(&mut self) -> Task<Message> {
+        let Some(asked) = &self.device_ui.asked_switch else {
+            return Task::none();
+        };
+        if let Some(index) = self.device_ui.devices.iter().position(|name| name == asked) {
+            return self.update_device(Action::Device(index));
+        }
+        self.status = Some(TransientNotice::warning(
+            Raised::Asked,
+            format!("{} is no longer in the device list.", device_label(asked)),
+        ));
+        self.device_ui.asked_switch = None;
+        Task::none()
     }
 
     pub(super) fn update_device(&mut self, action: Action) -> Task<Message> {
@@ -2153,10 +2173,16 @@ impl Cagents {
             Action::FilesScrolled { .. } => unreachable!("file viewport handled above"),
             Action::FinishSwitch => return self.finish_device_switch(),
             Action::SwitchAnyway => {
-                if self.device_ui.ready_switch.is_some() && self.device_switch_blocker().is_none() {
+                let asked =
+                    self.device_ui.ready_switch.is_some() || self.device_ui.asked_switch.is_some();
+                if asked && self.device_switch_blocker().is_none() {
                     self.give_up_unsent_changes(LeavingBy::SwitchDevice);
                 }
                 return self.finish_device_switch();
+            }
+            Action::StayOnDevice => {
+                self.device_ui.asked_switch = None;
+                return Task::none();
             }
             Action::KeepBothWindows => {
                 self.device_ui.ready_switch = None;
@@ -2357,8 +2383,15 @@ impl Cagents {
                     ));
                     return Task::none();
                 }
-                if replace && let Some(reason) = self.device_switch_blocker() {
-                    return self.refuse_device_switch(reason);
+                if replace {
+                    if let Some(reason) = self.device_switch_blocker() {
+                        return self.refuse_device_switch(reason);
+                    }
+                    self.device_ui.asked_switch =
+                        self.changes_lost_by_switch().map(|_| name.clone());
+                    if self.device_ui.asked_switch.is_some() {
+                        return Task::none();
+                    }
                 }
                 let source = (name
                     == crate::device::selected()
@@ -3758,8 +3791,11 @@ impl Cagents {
     }
 
     pub(super) fn device_switch_banner(&self) -> Element<'_, Message> {
-        let Some(opened) = &self.device_ui.ready_switch else {
-            return iced::widget::Space::new().height(Length::Shrink).into();
+        let opened = self.device_ui.ready_switch.is_some();
+        let device = match (&self.device_ui.ready_switch, &self.device_ui.asked_switch) {
+            (Some(opened), _) => device_label(&opened.device),
+            (None, Some(asked)) => device_label(asked),
+            (None, None) => return iced::widget::Space::new().height(Length::Shrink).into(),
         };
         let enabled = !self.device_ui.busy && !self.modal_is_open();
         // What holds the switch, for as long as it does. A switch finishing
@@ -3774,15 +3810,19 @@ impl Cagents {
             .then(|| self.changes_lost_by_switch())
             .flatten();
         let description = widget::column::with_children(vec![
-            design::heading(format!(
-                "{} is open in another window",
-                device_label(&opened.device)
-            ))
+            design::heading(if opened {
+                format!("{device} is open in another window")
+            } else {
+                format!("Switch to {device}?")
+            })
             .into(),
             design::body(match (blocker, &lost) {
                 (Some(blocker), _) => Cow::Borrowed(blocker),
                 (None, Some(lost)) => Cow::Owned(lost.clone()),
-                (None, None) => Cow::Borrowed("Finish switching to close this window."),
+                (None, None) if opened => Cow::Borrowed("Finish switching to close this window."),
+                (None, None) => Cow::Borrowed(
+                    "Nothing is waiting to be saved now. You can go on with the switch.",
+                ),
             })
             .wrapping(iced::widget::text::Wrapping::Word)
             .into(),
@@ -3790,20 +3830,29 @@ impl Cagents {
         .spacing(space::XXS)
         .width(Length::Fill);
         let controls = widget::row::with_children(vec![
-            crate::ui_controls::button::secondary("Keep both windows")
-                .on_press_maybe(enabled.then_some(Message::Device(Action::KeepBothWindows)))
-                .into(),
+            if opened {
+                crate::ui_controls::button::secondary("Keep both windows")
+                    .on_press_maybe(enabled.then_some(Message::Device(Action::KeepBothWindows)))
+                    .into()
+            } else {
+                crate::ui_controls::button::secondary("Don't switch yet")
+                    .on_press_maybe(enabled.then_some(Message::Device(Action::StayOnDevice)))
+                    .into()
+            },
             if lost.is_some() {
                 crate::ui_controls::button::destructive("Switch anyway")
                     .on_press_maybe(enabled.then_some(Message::Device(Action::SwitchAnyway)))
                     .into()
             } else {
-                crate::ui_controls::button::primary("Finish switching")
-                    .on_press_maybe(
-                        (enabled && blocker.is_none())
-                            .then_some(Message::Device(Action::FinishSwitch)),
-                    )
-                    .into()
+                crate::ui_controls::button::primary(if opened {
+                    "Finish switching"
+                } else {
+                    "Switch"
+                })
+                .on_press_maybe(
+                    (enabled && blocker.is_none()).then_some(Message::Device(Action::FinishSwitch)),
+                )
+                .into()
             },
         ])
         .spacing(space::S)

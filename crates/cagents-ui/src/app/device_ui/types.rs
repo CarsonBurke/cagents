@@ -320,10 +320,13 @@ pub enum Action {
         replace: bool,
         source_token: Option<String>,
     },
+    /// Goes on with the switch the banner is about: closes this window for
+    /// the one opened, or connects to the device it asked about.
     FinishSwitch,
-    /// Finishes the switch although changes the background service hasn't
-    /// taken are lost.
+    /// Does so although changes the background service hasn't taken are lost.
     SwitchAnyway,
+    /// Drops the switch the banner asked about before it connected.
+    StayOnDevice,
     KeepBothWindows,
     SwitchDestinationChecked {
         slot: String,
