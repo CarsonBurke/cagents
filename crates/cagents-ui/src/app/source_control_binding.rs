@@ -75,7 +75,9 @@ impl Cagents {
                 let snapshot = promoted.source_snapshot().cloned();
                 self.sidebar_model.source_control = Some(promoted);
                 match snapshot {
-                    _ if needs_reload => self.source_control_snapshot_task(key),
+                    _ if needs_reload || self.untracked_owed(&key) => {
+                        self.source_control_snapshot_task(key)
+                    }
                     Some(snapshot) => {
                         let settled = self.settle_bound_source(&key, &snapshot);
                         Task::batch([settled, self.load_pending_history()])
@@ -89,6 +91,15 @@ impl Cagents {
             };
         let secondary = self.sync_inspector_sources();
         Task::batch([primary_task, secondary])
+    }
+
+    /// Whether `key`'s Untracked section is open over a read that left its
+    /// files out, as one made beside another worktree with it folded does.
+    pub(super) fn untracked_owed(&self, key: &ActiveWorktreeKey) -> bool {
+        self.sidebar_state.section_expanded(PanelSection::Untracked)
+            && self
+                .source_control_model(key)
+                .is_some_and(SourceControlModel::untracked_unread)
     }
 
     /// Asks for the first page of history once, and only once the `History`

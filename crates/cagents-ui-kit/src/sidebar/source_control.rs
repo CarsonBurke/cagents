@@ -643,9 +643,22 @@ impl SourceControlModel {
         self.groups.iter().any(|group| !group.is_empty())
     }
 
-    /// Whether changes can be put aside or taken back now. Git does neither
-    /// before the first commit, or while it stopped at conflicts.
+    /// Whether the last read left untracked files out, as it does for a
+    /// folded section, so the rows don't say there are none. Too many to list
+    /// were left out too, but reading again would not bring those.
+    pub fn untracked_unread(&self) -> bool {
+        self.totals.untracked_omitted && !self.untracked_overflow
+    }
+
+    /// Whether changes can be put aside now: a stash takes untracked files
+    /// too, so none may have been left out unsaid.
     pub fn can_stash(&self) -> bool {
+        self.can_restore_stash() && !self.totals.untracked_omitted
+    }
+
+    /// Whether changes can be taken back now. As with putting them aside, Git
+    /// can't before the first commit, or while it stopped at conflicts.
+    pub fn can_restore_stash(&self) -> bool {
         !self.busy()
             && self.head_oid.is_some()
             && self.operation.is_none()

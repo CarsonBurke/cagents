@@ -11617,6 +11617,54 @@ mod repository_clone_navigation {
         assert!(app.inspector_sources.entries[&key].cancel.is_some());
     }
 
+    /// A worktree read without its untracked files, as beside another whose
+    /// section is folded, is read again once the panel shows it with that
+    /// section open, and until then nothing takes those files along.
+    #[tokio::test]
+    async fn untracked_files_left_unread_are_read_once_their_worktree_is_shown() {
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        std::fs::write(fixture.root.join("other.txt"), "changed\n").unwrap();
+        let key = bind_sidebar(&mut app, &fixture, first);
+        let elsewhere = PathBuf::from("/fixture/elsewhere");
+        app.sidebar_model.projects[0]
+            .worktrees
+            .push(SidebarWorktree::from_durable(
+                WorktreeId::new(),
+                elsewhere.clone(),
+                None,
+            ));
+        let read = snapshot(&fixture);
+        let mut unread = read.clone();
+        unread.status.untracked_omitted = true;
+        for (left, reads) in [(&read, false), (&unread, true)] {
+            app.active_workspace = Some(elsewhere.clone());
+            drop(app.rebind_source_control());
+            assert!(!app.source_control_is_bound(&key));
+            app.inspector_sources
+                .store_demoted(key.clone(), SourceControlModel::ready(key.clone(), left));
+            app.active_workspace = Some(fixture.root.clone());
+            drop(app.rebind_source_control());
+            assert!(app.source_control_is_bound(&key));
+            assert_eq!(app.refresh_ui.source_cancel.is_some(), reads);
+        }
+
+        // Drawn folded, the section is opened by reading it.
+        app.cancel_source_read();
+        drop(app.update(Message::Sidebar(SidebarAction::ToggleSection {
+            key: key.clone(),
+            section: PanelSection::Untracked,
+        })));
+        assert!(app.sidebar_state.section_expanded(PanelSection::Untracked));
+        assert!(app.refresh_ui.source_cancel.is_some());
+
+        for (shown, stashes) in [(&unread, false), (&read, true)] {
+            app.sidebar_model.source_control = Some(SourceControlModel::ready(key.clone(), shown));
+            drop(app.update(Message::Sidebar(SidebarAction::Stash { key: key.clone() })));
+            assert_eq!(!app.source_control_mutations.is_empty(), stashes);
+        }
+    }
+
     /// The files of a commit are stepped through once the panel has gone back
     /// to the history, too.
     #[tokio::test]

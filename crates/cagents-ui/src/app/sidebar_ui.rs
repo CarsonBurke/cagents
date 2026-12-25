@@ -512,6 +512,16 @@ impl Cagents {
         if !self.sidebar_state.accepts_confirmation(&action) {
             return ControlFlow::Break(Task::none());
         }
+        // Open over files that weren't read, the section is drawn folded, and
+        // opening it is reading them.
+        if let SidebarAction::ToggleSection {
+            key,
+            section: PanelSection::Untracked,
+        } = &action
+            && self.untracked_owed(key)
+        {
+            return ControlFlow::Continue(self.reload_source_control(key));
+        }
         self.sidebar_state.apply(&action);
         let task = match action {
             SidebarAction::ToggleProjects => self.update_chrome(chrome_ui::Action::ToggleProjects),
@@ -955,6 +965,7 @@ impl Cagents {
             SidebarAction::Stash { key } => {
                 let Some(message) = self
                     .source_control_model(&key)
+                    .filter(|source| source.can_stash())
                     .and_then(SourceControlModel::stash_message)
                 else {
                     return ControlFlow::Break(Task::none());

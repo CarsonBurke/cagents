@@ -559,20 +559,20 @@ fn source_control_header_parts_scoped<'a>(
         // diffs, not for browsing. An empty list has nothing to arrange.
         PanelView::Git(tab) if lists_changed_files(source, tab) => {
             if tab == ChangesTab::Changes && state.stashes(key).is_some() {
-                // It would take files along that nobody was shown.
-                let unlisted = source.untracked_overflow;
                 controls.push(
                     scale(crate::ui_controls::icon_button(
                         Icon::Inbox,
-                        if unlisted {
+                        if source.untracked_overflow {
                             "Too many untracked files to stash. Add their folder to .gitignore."
+                        } else if source.untracked_unread() {
+                            "Expand Untracked to stash. Those files are stashed too."
                         } else {
                             "Stash changes"
                         },
                     ))
                     .on_press_maybe(gated(
                         SidebarAction::Stash { key: key.clone() },
-                        modal_open || unlisted || !source.can_stash(),
+                        modal_open || !source.can_stash(),
                     ))
                     .id(scope.entity("panel.stash", key.worktree_id))
                     .into(),
@@ -2625,17 +2625,15 @@ fn changes_section<'a>(
             operation_banner(source, operation, modal_open)
         })));
     if source.groups().iter().all(ChangeGroup::is_empty) {
-        column = column.push(design::caption(
-            if source.untracked_overflow || !state.section_expanded(PanelSection::Untracked) {
-                "No tracked changes."
-            } else if source.operation.is_some() {
-                // Under a banner that asks for a commit, "clean" would read
-                // as nothing left to do.
-                "No changes in the working tree."
-            } else {
-                "Nothing to commit."
-            },
-        ));
+        column = column.push(design::caption(if source.totals.untracked_omitted {
+            "No tracked changes."
+        } else if source.operation.is_some() {
+            // Under a banner that asks for a commit, "clean" would read
+            // as nothing left to do.
+            "No changes in the working tree."
+        } else {
+            "Nothing to commit."
+        }));
         // With nothing to commit the commit box is gone, but the last commit
         // can still be reworded: amending brings the box back for it. Not
         // once it is pushed, where amending would split the branch from its
@@ -2660,19 +2658,18 @@ fn changes_section<'a>(
     }
     let picked = state.count_picked_changes(source);
     for group in source.groups() {
-        // A collapsed untracked group remains discoverable because its
-        // snapshot omits the walk. Hide a measured empty group instead of
-        // spending two rows announcing that there are no files.
-        let overflow = group.area == ChangeArea::Untracked && source.untracked_overflow;
-        if group.is_empty()
-            && !overflow
-            && (group.area != ChangeArea::Untracked
-                || state.section_expanded(PanelSection::Untracked))
-        {
+        // An untracked group the snapshot left out remains discoverable. Hide
+        // a measured empty group instead of spending two rows announcing that
+        // there are no files.
+        let untracked = group.area == ChangeArea::Untracked;
+        let overflow = untracked && source.untracked_overflow;
+        let unread = untracked && source.untracked_unread();
+        if group.is_empty() && !overflow && !unread {
             continue;
         }
         let section = PanelSection::for_area(group.area);
-        let expanded = state.section_expanded(section);
+        // Files that weren't read can't be shown open: opening reads them.
+        let expanded = state.section_expanded(section) && !unread;
         let actions = (expanded && !overflow).then(|| {
             // Bulk commands materialize the complete group when activated.
             widget::container(widget::row::with_children(
@@ -2695,7 +2692,7 @@ fn changes_section<'a>(
             ),
             // A count matters most while the rows are not drawn: a bare
             // "Unstaged" does not say it is folding forty files away. A
-            // folded Untracked group was not walked, so it has no count.
+            // folded Untracked group is not walked, so it has no count.
             (group.area != ChangeArea::Untracked || expanded && !overflow)
                 .then(|| RowCount::exact(group.rows().len())),
             expanded,
@@ -2789,7 +2786,7 @@ fn stashes_view<'a>(
                             key: source.key.clone(),
                             stash: stash.oid.clone(),
                         },
-                        modal_open || !source.can_stash(),
+                        modal_open || !source.can_restore_stash(),
                     ),
                     scope.entity("panel.stash.restore", &suffix),
                 ),

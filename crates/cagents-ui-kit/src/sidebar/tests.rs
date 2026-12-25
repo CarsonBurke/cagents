@@ -19064,6 +19064,11 @@ fn a_stash_is_named_after_its_files_and_never_made_over_conflicts() {
     let source = SourceControlModel::ready(key.clone(), &snapshot);
     assert!(source.can_stash());
     assert_eq!(source.stash_message().as_deref(), Some("app.rs and 2 more"));
+    // It would take files along that nobody was shown.
+    let mut unread = snapshot.clone();
+    unread.status.untracked_omitted = true;
+    let source = SourceControlModel::ready(key.clone(), &unread);
+    assert!(!source.can_stash() && source.can_restore_stash());
 
     // One staged and changed again is one file.
     snapshot.status.entries.truncate(1);
@@ -20734,6 +20739,27 @@ fn too_many_untracked_files_are_said_and_never_called_clean() {
         assert!(says("No tracked changes"), "{texts:?}");
         assert!(
             !says("Nothing to commit") && !says("No changes"),
+            "{texts:?}"
+        );
+    }
+}
+
+/// A read made while Untracked was folded, shown with it open, as when the
+/// panel goes to a worktree that was read beside another.
+#[test]
+fn untracked_files_left_unread_are_said_and_never_called_clean() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries.clear();
+    snapshot.status.untracked_omitted = true;
+    for operation in [None, Some(merge_in_progress(None))] {
+        snapshot.operation = operation;
+        let (model, state) = operation_panel(&snapshot);
+        assert!(state.section_expanded(PanelSection::Untracked));
+        let texts = panel_texts(&model, &state);
+        let says = |start: &str| texts.iter().any(|text| text.starts_with(start));
+        assert!(says("Untracked") && says("No tracked changes"), "{texts:?}");
+        assert!(
+            !says("Nothing to commit") && !says("No changes") && !says("No untracked files"),
             "{texts:?}"
         );
     }
