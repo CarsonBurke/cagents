@@ -2684,3 +2684,111 @@ fn concurrent_window_press_does_not_show_failure_when_switch_is_underway_or_done
     }));
     assert_eq!(said(&app), ["Couldn't update to 0.2.21"]);
 }
+
+#[test]
+fn going_back_by_choice_shows_quiet_notice_without_whats_new_action() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    stands(
+        &mut app,
+        serde_json::json!({"here": {"running": "0.2.20", "updated": "0.2.21"}}),
+    );
+    assert_eq!(said(&app), ["0.2.20 is back"]);
+    let back_entry = app.notices.recent().next().unwrap();
+    assert_eq!(
+        back_entry.notice.key,
+        Some(NoticeKey::WentBackByChoice("0.2.20".into()))
+    );
+    assert!(
+        app.logged_actions(back_entry).is_empty(),
+        "going back by choice must not offer What's new"
+    );
+
+    // Moving forward to a newer version still offers What's new.
+    stands(
+        &mut app,
+        serde_json::json!({"here": {"running": "0.2.21", "updated": "0.2.20"}}),
+    );
+    let forward_entry = app.notices.recent().next().unwrap();
+    assert_eq!(forward_entry.notice.message, "Updated to 0.2.21");
+    assert_eq!(
+        forward_entry.notice.key,
+        Some(NoticeKey::Updated("0.2.21".into()))
+    );
+    let actions = app.logged_actions(forward_entry);
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].label, "What's new");
+}
+
+#[test]
+fn header_update_chip_is_short_and_calm_while_switching() {
+    use iced::advanced::{Layout, layout, mouse, widget::Tree};
+
+    let inspect_chip = |app: &Cagents| -> (String, Option<String>, bool, Option<bool>) {
+        let mut control = app.face_control().expect("header chip shown");
+        let renderer = crate::app::tests::headless_renderer();
+        let mut tree = Tree::new(control.as_widget());
+        let layout_node = control.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(400.0, 60.0)),
+        );
+        let nodes = control.as_widget().a11y_nodes(
+            Layout::new(&layout_node),
+            &tree,
+            mouse::Cursor::Unavailable,
+        );
+        let button = crate::app::chat_ui::test_support::a11y_nodes(&nodes)
+            .map(iced_accessibility::A11yNode::node)
+            .find(|node| node.role() == iced_accessibility::accesskit::Role::Button)
+            .expect("chip exposes a button");
+        (
+            button.label().unwrap_or_default().to_owned(),
+            button.description().map(str::to_owned),
+            !button.is_disabled(),
+            button.is_selected(),
+        )
+    };
+
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    stands(
+        &mut app,
+        serde_json::json!({
+            "here": {"running": "0.2.20"},
+            "offer": {"version": "0.2.21"},
+        }),
+    );
+    assert_eq!(
+        inspect_chip(&app),
+        (
+            "Update".into(),
+            Some("Update to 0.2.21 — chats and terminals carry on".into()),
+            true,
+            Some(true),
+        )
+    );
+
+    drop(app.update_update_ui(Action::UpdateTo("0.2.21".into())));
+    assert_eq!(
+        inspect_chip(&app),
+        (
+            "Updating…".into(),
+            Some("Updating to 0.2.21 — chats and terminals carry on".into()),
+            false,
+            None,
+        )
+    );
+
+    stands(
+        &mut app,
+        serde_json::json!({"here": {"running": "0.2.21", "updating": "0.2.20"}}),
+    );
+    assert_eq!(
+        inspect_chip(&app),
+        (
+            "Going back…".into(),
+            Some("Going back to 0.2.20 — chats and terminals carry on".into()),
+            false,
+            None,
+        )
+    );
+}
