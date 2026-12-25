@@ -5270,6 +5270,12 @@ fn control(
                     answer.field
                 ));
             }
+            // An answer can last past its request, and then says what the agent
+            // may do from now on. An owner gives no more than it may.
+            let given = stranger
+                .is_some()
+                .then(|| ownership::Given::by_answer(provider, request, &action))
+                .flatten();
             let command = Command::Answer {
                 request_id: request_id.clone(),
                 action,
@@ -5283,6 +5289,15 @@ fn control(
                         Some(ceiling) if error == chat::runtime::NOT_A_DECLINE => refusal(ceiling),
                         _ => error,
                     })?;
+            } else if let (Target::Agent(agent, _), Some(given)) = (&target, &given) {
+                ownership::giving(
+                    host,
+                    agent,
+                    ownership::Operator::Agent,
+                    given,
+                    std::convert::identity,
+                    || handle.command(command),
+                )?;
             } else {
                 handle.command(command)?;
             }

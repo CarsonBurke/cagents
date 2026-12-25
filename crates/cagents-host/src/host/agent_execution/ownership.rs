@@ -86,15 +86,54 @@ pub(super) fn take_back(
         .set_agent_widening(id, None)
 }
 
-/// What of `agent` is wider than its owner may have once `command` is applied
-/// to its conversation for `operator`, where `before` was. What the person
-/// chooses is theirs to choose, as is what an owner with Full approvals keeps.
+/// What someone who isn't an agent's owner lets it do from now on.
+pub(super) enum Given {
+    /// This permission mode, as its chat or its launch names it.
+    Mode(String),
+    /// More without asking, whatever its mode.
+    Rules,
+}
+
+impl Given {
+    fn by(command: &Command) -> Option<Self> {
+        match command {
+            Command::SetPermissionMode { mode } => Some(Self::Mode(mode.clone())),
+            Command::UpdatePermissionSettings { update } => {
+                update.may_allow_more().then_some(Self::Rules)
+            }
+            _ => None,
+        }
+    }
+
+    /// What `action` gives the agent of `provider` that asks `request` past
+    /// that request. A refusal gives nothing, however long it lasts.
+    pub(super) fn by_answer(
+        provider: crate::agent::Provider,
+        request: &chat::Request,
+        action: &str,
+    ) -> Option<Self> {
+        if request.kind == chat::RequestKind::Plan {
+            return chat::plan_approval_mode(action).map(|mode| Self::Mode(mode.to_owned()));
+        }
+        let refuses = ["deny", "decline", "reject", "cancel"]
+            .iter()
+            .any(|word| action.starts_with(word));
+        let lasts = request.actions.iter().any(|choice| {
+            choice.id == action && !crate::automations::prompts::may_choose(request, choice)
+        });
+        (answer_grants(provider, request.kind) && lasts && !refuses).then_some(Self::Rules)
+    }
+}
+
+/// What of `agent` is wider than its owner may have once `operator` gave it
+/// `given`, where `before` was. What the person chooses is theirs to choose,
+/// as is what an owner with Full approvals keeps.
 fn widening(
     host: &SharedHost,
     agent: &Agent,
     before: Option<Widening>,
     operator: Operator,
-    command: &Command,
+    given: &Given,
 ) -> Option<Widening> {
     let Origin::Child { parent } = &agent.origin else {
         return None;
@@ -104,11 +143,9 @@ fn widening(
         lineage_ceiling(host, *parent, crate::agent_execution::MAX_PARENT_DEPTH)
             .unwrap_or_else(|_| crate::agent_execution::permission::Ceiling::unknown())
     };
-    match (operator, command) {
-        (Operator::Person, Command::SetPermissionMode { .. }) => None,
-        (Operator::Agent, Command::SetPermissionMode { mode })
-            if before != Some(Widening::Rules) =>
-        {
+    match (operator, given) {
+        (Operator::Person, Given::Mode(_)) => None,
+        (Operator::Agent, Given::Mode(mode)) if before != Some(Widening::Rules) => {
             let provider = agent.spec.provider;
             if owner().covers(provider, mode) {
                 return None;
@@ -130,13 +167,48 @@ fn widening(
                 Some(Widening::Mode)
             }
         }
-        (Operator::Agent, Command::UpdatePermissionSettings { update })
-            if update.may_allow_more() && !owner().may_approve() =>
-        {
-            Some(Widening::Rules)
-        }
+        (Operator::Agent, Given::Rules) if !owner().may_approve() => Some(Widening::Rules),
         _ => before,
     }
+}
+
+/// Runs `apply`, by which `operator` gives `agent` what `given` says. What of
+/// it is wider than the agent's owner is kept before that, under the agent's
+/// gate, which the caller holds, so no prompt or answer of the owner reaches
+/// the agent in between. The caller holds neither the host's nor the
+/// registry's lock.
+pub(super) fn giving<R, E>(
+    host: &SharedHost,
+    agent: &Agent,
+    operator: Operator,
+    given: &Given,
+    failed: impl Fn(String) -> E,
+    apply: impl FnOnce() -> Result<R, E>,
+) -> Result<R, E> {
+    let registry = registry(host).map_err(&failed)?;
+    let before = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_widening(agent.id)
+        .map_err(&failed)?;
+    let after = widening(host, agent, before, operator, given);
+    if after == before {
+        return apply();
+    }
+    let keep = |widening| {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set_agent_widening(agent.id, widening)
+    };
+    keep(after).map_err(&failed)?;
+    let applied = apply();
+    if applied.is_err()
+        && let Err(error) = keep(before)
+    {
+        tracing::warn!(agent = %agent.id, %error, "cannot take back what a refused change made of an agent");
+    }
+    applied
 }
 
 #[cfg(test)]
@@ -316,38 +388,18 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
             withdraw_undelivered(host, &mut dispatch, None).map_err(unavailable)?;
             return Ok(ServerResponse::Accepted.into());
         }
-        // Kept before the conversation changes and under the agent's gate, so
-        // no prompt or answer of its owner reaches it wider than its owner.
         if let ClientRequest::ChatCommand { command, .. }
         | ClientRequest::ChatDeliver { command, .. } = &request
+            && let Some(given) = Given::by(command)
         {
             let operator = if agent_directs {
                 Operator::Agent
             } else {
                 Operator::Person
             };
-            let before = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .agent_widening(agent.id)
-                .map_err(unavailable)?;
-            let after = widening(host, &agent, before, operator, command);
-            if after != before {
-                let keep = |widening| {
-                    registry
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .set_agent_widening(agent.id, widening)
-                };
-                keep(after).map_err(unavailable)?;
-                let applied = apply(request);
-                if applied.is_err()
-                    && let Err(error) = keep(before)
-                {
-                    tracing::warn!(agent = %agent.id, %error, "cannot take back what a refused change made of an agent");
-                }
-                return applied;
-            }
+            return giving(host, &agent, operator, &given, unavailable, || {
+                apply(request)
+            });
         }
     }
     apply(request)

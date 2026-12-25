@@ -930,6 +930,39 @@ fn a_limited_owner_directs_no_agent_that_another_agent_widened() {
     let next = follow_up(&limited, agent, "after").unwrap();
     assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
 
+    // An approved plan leaves the agent in the mode it was approved into, so
+    // that answer widens it as choosing the mode does.
+    let lead = agent_authority(&host, widener.agent.id);
+    for (action, widens) in [("approve:manual", false), ("approve:acceptEdits", true)] {
+        let planning = spawn(&limited, action, "default", "ASK_PLAN");
+        let agent = planning.agent.id;
+        let plan = pending(&host, &limited, agent).remove(0);
+        process(
+            &host,
+            lead.clone(),
+            Operation::Control {
+                agent,
+                command: Control::Answer {
+                    request_id: plan.id,
+                    action: action.into(),
+                    answers: Vec::new(),
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(widened(agent), widens, "{action}");
+        assert_eq!(settled(&host, planning.run.id).state, State::Succeeded);
+        let key = format!("after {action}");
+        assert_eq!(follow_up(&limited, agent, &key).is_err(), widens);
+        if widens {
+            // Any agent that may choose its mode gives it back too.
+            choose(FULL, agent, "default");
+            assert!(!widened(agent));
+            let next = follow_up(&limited, agent, "given back").unwrap();
+            assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+        }
+    }
+
     let kept = spawn(&full, "kept", "default", "kept");
     assert_eq!(settled(&host, kept.run.id).state, State::Succeeded);
     choose(FULL, kept.agent.id, "bypassPermissions");
