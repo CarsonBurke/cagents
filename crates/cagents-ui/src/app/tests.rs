@@ -7107,6 +7107,50 @@ fn creating_a_pull_request_shows_until_its_own_answer() {
     }
 }
 
+/// A failure stays in Notices until it is dealt with, which creating the pull
+/// request from the same checkout does.
+#[test]
+fn a_created_pull_request_withdraws_what_an_earlier_try_said() {
+    let failures = |app: &Cagents| {
+        app.notices
+            .recent()
+            .filter(|entry| entry.notice.severity.is_failure())
+            .map(|entry| entry.notice.key.clone())
+            .collect::<Vec<_>>()
+    };
+    for result in pull_request_failures() {
+        let mut app = context_inspector_test_app(false);
+        let dialog = submitted_pull_request(&mut app);
+        let elsewhere = PullRequestDialog {
+            worktree: Some("/repo/.worktrees/other".into()),
+            ..dialog.clone()
+        };
+        let _ = app.update(pull_request_completion(&app, &elsewhere, not_created()));
+        app.dialogs.pull_request = Some(dialog.clone());
+        let _ = app.update(Message::SubmitPullRequest);
+        let _ = app.update(pull_request_completion(&app, &dialog, result));
+        assert_eq!(
+            failures(&app),
+            [Some(dialog.not_created()), Some(elsewhere.not_created())]
+        );
+
+        let _ = app.update(Message::SubmitPullRequest);
+        assert!(app.dialogs.pull_request.is_none(), "it is sent again");
+        let key = crate::github::PullRequestKey::new(dialog.repository.clone(), 45).unwrap();
+        let _ = app.update(pull_request_completion(
+            &app,
+            &dialog,
+            Ok(PullRequestCreationOutcome::Created {
+                key,
+                url: Url::parse("https://github.com/owner/repo/pull/45").unwrap(),
+                pull_request: None,
+                normalization_warning: None,
+            }),
+        ));
+        assert_eq!(failures(&app), [Some(elsewhere.not_created())]);
+    }
+}
+
 #[test]
 fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     let mut app = context_inspector_test_app(false);

@@ -703,7 +703,7 @@ impl Cagents {
             // Kept, not discarded: the description is the longest thing
             // the user types anywhere in the application, and a rejected
             // title is no reason to take it away from them.
-            self.status = Some(pull_request_refused(&error));
+            self.status = Some(pull_request_refused(&error).with_key(dialog.not_created()));
             self.dialogs.pull_request = Some(dialog);
             return iced::widget::operation::focus(pull_request_dialog_focus_id())
                 .map(cosmic::Action::App);
@@ -722,7 +722,10 @@ impl Cagents {
                     Some(device_request)
                 }
                 Err(reason) => {
-                    self.status = Some(TransientNotice::error(Raised::Asked, reason.to_owned()));
+                    self.status = Some(
+                        TransientNotice::error(Raised::Asked, reason.to_owned())
+                            .with_key(dialog.not_created()),
+                    );
                     self.dialogs.pull_request = Some(dialog);
                     return Task::none();
                 }

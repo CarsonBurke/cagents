@@ -13,6 +13,16 @@ impl PullRequestDialog {
             && self.branch == unsent.branch
     }
 
+    /// What a failure to create this is reported under, by the same checkout
+    /// and branch as [`Self::takes_back`].
+    pub(super) fn not_created(&self) -> NoticeKey {
+        NoticeKey::PullRequestNotCreated {
+            project: self.project_id,
+            worktree: self.worktree.clone(),
+            branch: self.branch.clone(),
+        }
+    }
+
     fn unsent(&self, sent: bool) -> UnsentPullRequest {
         UnsentPullRequest {
             project: self.project_id,

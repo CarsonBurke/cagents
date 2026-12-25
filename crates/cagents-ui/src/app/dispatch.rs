@@ -2841,6 +2841,8 @@ impl Cagents {
                 generation,
                 result,
             } => {
+                let not_created = dialog.not_created();
+                let created = matches!(result, Ok(PullRequestCreationOutcome::Created { .. }));
                 self.resolve_notice(NoticeKey::PullRequestCreation(submission));
                 let saved = self.pull_request_answered(&dialog, &result);
                 let answered = match result {
@@ -2879,6 +2881,11 @@ impl Cagents {
                     self.restore_pull_request_dialog(dialog, generation)
                 }
                 };
+                if created {
+                    self.resolve_notice(not_created);
+                } else if let Some(notice) = self.status.take() {
+                    self.status = Some(notice.with_key(not_created));
+                }
                 Task::batch([saved, answered])
             }
             Message::OpenCreatedPullRequest(url) => self.open_link(url),
