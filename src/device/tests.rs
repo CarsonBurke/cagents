@@ -182,6 +182,8 @@ fn fixture_transport(device: Device, directory: PathBuf) -> Arc<Transport> {
         paused: Mutex::new(None),
         accept_error: Mutex::new(None),
         stream: Mutex::new(None),
+        #[cfg(feature = "ui")]
+        kept: Arc::default(),
         cancelled: Cancellation::new().unwrap(),
     })
 }

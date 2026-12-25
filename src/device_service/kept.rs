@@ -1,0 +1,437 @@
+//! Connections to a device kept for its next reads.
+//!
+//! A question on a connection of its own costs four round trips to the
+//! device: opening it, the handshake, saying who asks, and the question. One
+//! kept from the read before costs only the last. A connection carries one
+//! read at a time, so reads made at once each have their own, and an answer
+//! can only be to the question its connection was lent for.
+//!
+//! Only a [`Read`] goes on a kept connection. One can die unnoticed while it
+//! is kept, and then the read is made again on a new connection, which must
+//! never happen to a change.
+
+use super::{GitOperation, Operation, Reply};
+use crate::control::{ControlClient, ControlError, DEVICE_OPERATION_DEADLINE};
+use crate::process::clock::since_boot;
+use crate::repository::RepositoryRequest;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+mod tests;
+
+/// How long a connection waits for its next read. A person going through
+/// files asks again well within it.
+const IDLE: Duration = Duration::from_secs(60);
+
+/// How many wait at once: what a pane asks for together as it refreshes.
+const MOST: usize = 3;
+
+/// A sleep this long may have ended the connection without a word.
+const SLEPT: Duration = Duration::from_secs(1);
+
+/// An operation that changes nothing on the device and may be carried out
+/// twice, so it may use a kept connection. Made only by [`Self::of`].
+#[derive(Clone, Copy)]
+pub(super) struct Read<'a>(&'a Operation);
+
+impl<'a> Read<'a> {
+    /// `None` for whatever isn't known to be a read. Each operation is named,
+    /// so that a new one is decided on rather than taken for a read.
+    pub(super) fn of(operation: &'a Operation) -> Option<Self> {
+        let reads = match operation {
+            Operation::Home
+            | Operation::ProjectNavigation { .. }
+            | Operation::Discover { .. }
+            | Operation::List { .. }
+            | Operation::ListPage { .. }
+            | Operation::Read { .. }
+            | Operation::ReadImage { .. }
+            | Operation::ReadImageAsset { .. }
+            | Operation::ImageAssetSizes(_)
+            | Operation::ImageStamps { .. } => true,
+            Operation::Git { operation, .. } => match operation {
+                GitOperation::Status
+                | GitOperation::Worktrees
+                | GitOperation::Diff { .. }
+                | GitOperation::CheckWorktreeRemoval { .. } => true,
+                GitOperation::CreateWorktree { .. }
+                | GitOperation::CreateWorktreeFromBranch { .. }
+                | GitOperation::RecreateWorktree { .. }
+                | GitOperation::RemoveWorktree { .. }
+                | GitOperation::CloseAndRemoveWorktree { .. }
+                | GitOperation::Stage { .. }
+                | GitOperation::Unstage { .. }
+                | GitOperation::Commit { .. } => false,
+            },
+            // Judged as the device will read it.
+            Operation::Repository(request) => {
+                serde_json::from_str(request).is_ok_and(|request| reads_repository(&request))
+            }
+            // These run the account's shell or its agent.
+            Operation::AccountsRead
+            | Operation::AccountsRefresh
+            | Operation::AccountProbe { .. }
+            | Operation::AccountProbeAfterLogin { .. }
+            | Operation::ConversationHistory(_)
+            | Operation::Skills { .. }
+            // The device keeps the file for the connection that asked first.
+            | Operation::ReadFilePart(_)
+            // This can close a lost agent's conversation.
+            | Operation::CloseTerminalProof(_)
+            | Operation::RemoveMergedWorktree { .. }
+            | Operation::AccountLifecycle { .. }
+            | Operation::AccountsCache { .. }
+            | Operation::AccountsUpdate { .. }
+            | Operation::AccountLogin { .. }
+            | Operation::AccountDefault { .. }
+            | Operation::AccountReset { .. }
+            | Operation::Write { .. }
+            | Operation::CloseSessions(_)
+            | Operation::StageImagePart(_)
+            | Operation::StageFilePart(_)
+            | Operation::CloseTerminalRetained(_)
+            | Operation::RepositorySave(_) => false,
+        };
+        reads.then_some(Self(operation))
+    }
+}
+
+fn reads_repository(request: &RepositoryRequest) -> bool {
+    match request {
+        RepositoryRequest::Snapshot { .. }
+        | RepositoryRequest::History(_)
+        | RepositoryRequest::MentionFiles { .. }
+        | RepositoryRequest::CommitFiles { .. }
+        | RepositoryRequest::BranchComparison { .. }
+        | RepositoryRequest::Diff(_)
+        | RepositoryRequest::GitHub { .. }
+        | RepositoryRequest::FileInventory { .. }
+        | RepositoryRequest::ReadFile(_)
+        | RepositoryRequest::WorkRange { .. }
+        | RepositoryRequest::CommitMessage { .. }
+        | RepositoryRequest::PushRemote { .. }
+        | RepositoryRequest::PushPreview { .. }
+        | RepositoryRequest::Stashes { .. }
+        | RepositoryRequest::Statuses { .. } => true,
+        // Some change the pull request.
+        RepositoryRequest::Review { .. }
+        // It waits its turn among the changes.
+        | RepositoryRequest::SavedDiscards { .. }
+        | RepositoryRequest::Stage(_)
+        | RepositoryRequest::StageWithConflictMarkers(_)
+        | RepositoryRequest::Unstage(_)
+        | RepositoryRequest::ApplyIndexPatch(_)
+        | RepositoryRequest::Discard(_)
+        | RepositoryRequest::DiscardUndoably(_)
+        | RepositoryRequest::RestoreDiscarded { .. }
+        | RepositoryRequest::Commit { .. }
+        | RepositoryRequest::Push(_)
+        | RepositoryRequest::PushCommit { .. }
+        | RepositoryRequest::Abort { .. }
+        | RepositoryRequest::Continue { .. }
+        | RepositoryRequest::Skip { .. }
+        | RepositoryRequest::CreatePullRequest { .. }
+        | RepositoryRequest::WriteFile(_)
+        | RepositoryRequest::Fetch { .. }
+        | RepositoryRequest::Pull { .. }
+        | RepositoryRequest::Stash { .. }
+        | RepositoryRequest::RestoreStash { .. }
+        | RepositoryRequest::DropStash { .. } => false,
+    }
+}
+
+struct Idle {
+    client: ControlClient,
+    /// Since when, on the clock that counts through sleep and on the one that
+    /// stops for it.
+    since_boot: Duration,
+    since: Instant,
+}
+
+impl Idle {
+    /// How much longer this may be kept; `None` once it may not be used.
+    fn left(&self, idle: Duration) -> Option<Duration> {
+        let age = since_boot().ok()?.checked_sub(self.since_boot)?;
+        let slept = age.saturating_sub(self.since.elapsed());
+        idle.checked_sub(age)
+            .filter(|left| !left.is_zero() && slept < SLEPT)
+    }
+}
+
+#[derive(Default)]
+struct State {
+    idle: Vec<Idle>,
+    /// Counts the links to the device: a connection made over an earlier one
+    /// isn't kept.
+    link: u64,
+    closed: bool,
+    /// A thread is waiting to close the idle ones.
+    closing: bool,
+}
+
+/// The connections kept over one bridge to a device. They end with it.
+pub(crate) struct Kept {
+    state: Mutex<State>,
+    emptied: Condvar,
+    idle: Duration,
+}
+
+impl Default for Kept {
+    fn default() -> Self {
+        Self::for_idle(IDLE)
+    }
+}
+
+impl Kept {
+    pub(super) fn for_idle(idle: Duration) -> Self {
+        Self {
+            state: Mutex::default(),
+            emptied: Condvar::new(),
+            idle,
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The bridge is gone: closes what is kept, and keeps nothing more.
+    pub(crate) fn close(&self) {
+        self.state().closed = true;
+        self.empty();
+    }
+
+    /// The device has a new link beside one that stopped answering: closes
+    /// what was kept over the old one, which would leave a read waiting.
+    pub(crate) fn renew(&self) {
+        self.state().link += 1;
+        self.empty();
+    }
+
+    /// How many times [`Self::renew`] was called.
+    #[cfg(test)]
+    pub(crate) fn renewals(&self) -> u64 {
+        self.state().link
+    }
+
+    fn empty(&self) {
+        let dropped = std::mem::take(&mut self.state().idle);
+        self.emptied.notify_all();
+        drop(dropped);
+    }
+
+    /// The connection used last that still stands, and a place to return it,
+    /// or the one made in its stead, to.
+    pub(super) fn lend(self: Arc<Self>) -> (Place, Option<ControlClient>) {
+        let mut unfit = Vec::new();
+        let (link, client) = {
+            let mut state = self.state();
+            let mut client = None;
+            while let Some(kept) = state.idle.pop() {
+                // A daemon that stopped or was replaced has closed it.
+                if kept.left(self.idle).is_some() && kept.client.is_quiet() {
+                    client = Some(kept.client);
+                    break;
+                }
+                unfit.push(kept);
+            }
+            (state.link, client)
+        };
+        drop(unfit);
+        (Place { kept: self, link }, client)
+    }
+
+    /// Closes each connection as its time runs out, and ends with the last.
+    fn close_idle(&self) {
+        let mut state = self.state();
+        loop {
+            let (kept, spent): (Vec<_>, Vec<_>) = std::mem::take(&mut state.idle)
+                .into_iter()
+                .partition(|kept| kept.left(self.idle).is_some());
+            state.idle = kept;
+            if !spent.is_empty() {
+                drop(state);
+                drop(spent);
+                state = self.state();
+                continue;
+            }
+            let Some(wait) = state
+                .idle
+                .iter()
+                .filter_map(|kept| kept.left(self.idle))
+                .min()
+            else {
+                if state.idle.is_empty() {
+                    state.closing = false;
+                    return;
+                }
+                continue;
+            };
+            state = self
+                .emptied
+                .wait_timeout(state, wait)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+}
+
+/// Where a connection goes once its read is answered.
+pub(super) struct Place {
+    kept: Arc<Kept>,
+    link: u64,
+}
+
+impl Place {
+    fn keep(self, client: ControlClient) {
+        let Ok(boot) = since_boot() else {
+            return;
+        };
+        let mut state = self.kept.state();
+        if state.closed || state.link != self.link || state.idle.len() >= MOST {
+            return;
+        }
+        if !state.closing {
+            let kept = self.kept.clone();
+            // Without the thread nothing would close it.
+            if std::thread::Builder::new()
+                .name("cagents-kept-reads".into())
+                .spawn(move || kept.close_idle())
+                .is_err()
+            {
+                return;
+            }
+            state.closing = true;
+        }
+        state.idle.push(Idle {
+            client,
+            since_boot: boot,
+            since: Instant::now(),
+        });
+    }
+}
+
+/// An authenticated connection for reads, kept for the next once dropped if
+/// it has a place.
+pub(super) struct Reader {
+    /// `None` only as it is dropped.
+    client: Option<ControlClient>,
+    /// Gone once a request on it wasn't answered: an answer could still come,
+    /// and be there when the next read waits for its own.
+    place: Option<Place>,
+    /// It was kept, and nothing has been answered on it since.
+    unproven: bool,
+}
+
+impl Reader {
+    pub(super) fn new(client: ControlClient, place: Option<Place>) -> Self {
+        Self {
+            client: Some(client),
+            place,
+            unproven: false,
+        }
+    }
+
+    /// A kept connection, or the one `connect` makes. Without `kept`, always
+    /// the latter, which isn't kept either.
+    pub(super) fn open<E>(
+        kept: Option<Arc<Kept>>,
+        connect: impl FnOnce() -> Result<ControlClient, E>,
+    ) -> Result<Self, E> {
+        let Some(kept) = kept else {
+            return connect().map(|client| Self::new(client, None));
+        };
+        match kept.lend() {
+            (place, Some(client)) => {
+                let mut reader = Self::new(client, Some(place));
+                reader.unproven = true;
+                Ok(reader)
+            }
+            (place, None) => connect().map(|client| Self::new(client, Some(place))),
+        }
+    }
+
+    pub(super) fn protocol(&self) -> u16 {
+        self.client().protocol()
+    }
+
+    fn client(&self) -> &ControlClient {
+        self.client.as_ref().expect("held until dropped")
+    }
+
+    fn client_mut(&mut self) -> &mut ControlClient {
+        self.client.as_mut().expect("held until dropped")
+    }
+
+    /// The answer to `operation`, by `deadline` if there is one. A kept
+    /// connection found dead is replaced once by the one `connect` makes,
+    /// for a [`Read`] while there is time left. Anything else is sent only on
+    /// a connection made for it.
+    pub(super) fn request<E>(
+        &mut self,
+        operation: Operation,
+        deadline: Option<Instant>,
+        connect: impl FnOnce() -> Result<ControlClient, E>,
+        describe: impl FnOnce(ControlError) -> E,
+    ) -> Result<Reply, E> {
+        let limit = deadline.unwrap_or_else(|| Instant::now() + DEVICE_OPERATION_DEADLINE);
+        let send = |client: &mut ControlClient, operation| match deadline {
+            Some(deadline) => client.device_read_until(operation, deadline),
+            None => client.device_operation_until(operation, limit),
+        };
+        let place = self.place.take();
+        let Some(Read(read)) = Read::of(&operation) else {
+            if std::mem::take(&mut self.unproven) {
+                self.client = Some(connect()?);
+            }
+            return match deadline {
+                Some(deadline) => self.client_mut().device_read_until(operation, deadline),
+                None => self.client_mut().device_operation(operation),
+            }
+            .map_err(describe);
+        };
+        let mut result = send(self.client_mut(), read.clone());
+        if std::mem::take(&mut self.unproven)
+            && result.as_ref().is_err_and(died)
+            && Instant::now() < limit
+        {
+            self.client = Some(connect()?);
+            result = send(self.client_mut(), operation);
+        }
+        if answered(&result) {
+            self.place = place;
+        }
+        result.map_err(describe)
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        if let Some(place) = self.place.take()
+            && let Some(client) = self.client.take()
+        {
+            place.keep(client);
+        }
+    }
+}
+
+/// Whether the connection had ended, or its daemon was stopping, before the
+/// read was answered. One that ran out of time isn't asked again.
+fn died(error: &ControlError) -> bool {
+    matches!(error, ControlError::NotSent(_))
+        || error.is_connection_closed()
+        || error.is_daemon_changing()
+}
+
+/// Whether the device answered, if only with the operation's own refusal.
+fn answered(result: &Result<Reply, ControlError>) -> bool {
+    matches!(
+        result,
+        Ok(_)
+            | Err(ControlError::Remote {
+                code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+                ..
+            })
+    )
+}

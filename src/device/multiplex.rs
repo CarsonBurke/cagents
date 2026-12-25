@@ -1350,7 +1350,14 @@ pub(super) fn run(
                 replace = false;
                 replace_after = Some(now + REPLACE_RETRY);
                 match Session::start(&transport, plan) {
-                    Ok(session) => sessions.push(session),
+                    Ok(session) => {
+                        // Reads go over this one from now on.
+                        #[cfg(feature = "ui")]
+                        if !sessions.is_empty() {
+                            transport.kept.renew();
+                        }
+                        sessions.push(session);
+                    }
                     Err(start) => {
                         tracing::warn!(device = transport.device.name, error = %start.error, "could not start a session with the device");
                         let failure = start.failure(&transport.device);

@@ -221,6 +221,16 @@ A refused login or an unknown host key is not shared, since another process
 may have the key or agent this one lacked. Nor is a network failure of a dial
 that began before another session reached the device.
 
+A window keeps up to three connections to its device's background service for
+the next things it reads, such as a diff, a folder or a file, so each read
+after the first waits for one round trip rather than four. Reads made at once
+each have a connection of their own. One unused for a minute is closed, and all
+are when the window's link to the device is replaced or ends. If one turns out
+to have died, the read is made once more on a new connection, within the same
+time limit. A change always has a new connection and is never sent twice this
+way, and a window opened in an agent's session keeps none: it proves the
+session on each connection.
+
 A device whose cagents predates multiplexed sessions gets a stream per
 connection instead. The streams of one window or command share authenticated
 SSH transports through OpenSSH connection multiplexing, so only the first pays
