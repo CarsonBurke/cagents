@@ -481,6 +481,7 @@ impl Cagents {
                     worktree.path.clone(),
                     intent,
                     device::SETUP_GRACE,
+                    false,
                 ));
             }
             return Task::batch(tasks);
@@ -496,6 +497,7 @@ impl Cagents {
                         worktree.path.clone(),
                         intent,
                         Duration::ZERO,
+                        false,
                     )
                 })
                 .unwrap_or_else(Task::none);

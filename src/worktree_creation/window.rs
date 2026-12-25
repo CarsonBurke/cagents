@@ -144,7 +144,9 @@ pub fn resolve_input(
 
 /// Sets up the worktree `operation` created, unless a device says that
 /// another window has. `cancel` stops the copying between two files, or within
-/// a large one, and the answer still says how it ended.
+/// a large one, and the answer still says how it ended. One left
+/// [`Unanswered::Unreached`] is open: the device may have copied its files, but
+/// nobody has heard which commands to run.
 pub fn prepare_created_setup(
     operation: OperationId,
     primary: PathBuf,

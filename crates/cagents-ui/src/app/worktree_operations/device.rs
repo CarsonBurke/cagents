@@ -32,9 +32,28 @@ pub(in crate::app) struct DeviceCreations {
     unplaced: HashSet<PathBuf>,
     /// Creations the user is done with here, which the device still lists.
     forgotten: HashSet<OperationId>,
+    /// Setups whose answer was lost with the connection.
+    setups: HashMap<OperationId, LostSetup>,
+}
+
+#[derive(Debug)]
+struct LostSetup {
+    worktree: PathBuf,
+    intent: crate::repository::WorktreeSetupIntent,
+    /// How often in a row it was lost.
+    losses: u32,
+    /// The device is being asked again.
+    asking: bool,
 }
 
 impl DeviceCreations {
+    #[cfg(test)]
+    pub(in crate::app) fn asks_again_for_setup(&self, operation: OperationId) -> bool {
+        self.setups
+            .get(&operation)
+            .is_some_and(|setup| setup.asking)
+    }
+
     pub(super) fn forget(&mut self, operation: OperationId) {
         self.forgotten.insert(operation);
     }
@@ -57,6 +76,19 @@ impl DeviceCreations {
         self.asked_at = Some(now);
         Some(settled)
     }
+}
+
+/// How long a device lost `losses` times in a row is left before it is asked
+/// again.
+fn settle(losses: u32) -> Duration {
+    SETTLE * (1 << losses.saturating_sub(1).min(MAX_DOUBLINGS))
+}
+
+fn worktree_name(worktree: &Path) -> std::borrow::Cow<'_, str> {
+    worktree
+        .file_name()
+        .unwrap_or(worktree.as_os_str())
+        .to_string_lossy()
 }
 
 /// What a row says while its device is out of reach.
@@ -184,8 +216,120 @@ impl Cagents {
             .map(|(&id, _)| id)
             .collect();
         tasks.extend(lost.into_iter().map(|id| self.follow_device_worktree(id)));
+        let mut setups = Vec::new();
+        for (&operation, setup) in &mut self.device_ui.creations.setups {
+            if !std::mem::replace(&mut setup.asking, true) {
+                setups.push((
+                    operation,
+                    setup.worktree.clone(),
+                    setup.intent.clone(),
+                    settle(setup.losses),
+                ));
+            }
+        }
+        tasks.extend(
+            setups
+                .into_iter()
+                .map(|(operation, worktree, intent, delay)| {
+                    self.prepare_worktree_setup_task(operation, worktree, &intent, delay, true)
+                }),
+        );
         self.sync_worktree_operation_rows();
         Task::batch(tasks)
+    }
+
+    /// The connection dropped before the device said which commands set
+    /// `worktree` up. As for a creation, its project is read again, and the
+    /// device is asked again once it answers.
+    pub(in crate::app) fn lose_device_setup(
+        &mut self,
+        operation: OperationId,
+        worktree: PathBuf,
+        intent: crate::repository::WorktreeSetupIntent,
+        reason: &str,
+    ) -> Task<Message> {
+        tracing::warn!(%reason, "the device's answer about a worktree setup was lost");
+        self.status = Some(
+            TransientNotice::warning(
+                Raised::Asked,
+                format!(
+                    "Lost the connection while setting up {}. This goes on once {} answers.",
+                    worktree_name(&worktree),
+                    crate::device::selected().map_or("the device", |device| device.name.as_str())
+                ),
+            )
+            .with_details(reason)
+            .with_key(NoticeKey::DeviceSetup(operation)),
+        );
+        let repository = intent.primary.clone();
+        let setup = self
+            .device_ui
+            .creations
+            .setups
+            .entry(operation)
+            .or_insert(LostSetup {
+                worktree,
+                intent,
+                losses: 0,
+                asking: false,
+            });
+        setup.losses += 1;
+        setup.asking = false;
+        let Some(project) = repository
+            .and_then(|repository| self.project_creating_in(&repository))
+            .and_then(|project| self.sidebar_model.project(project))
+        else {
+            return Task::none();
+        };
+        let (repository, project) = (project.repository.clone(), project.id);
+        self.repository_load_task(repository, Some(project), false)
+    }
+
+    /// The device answered about a setup, whose answer may have been lost
+    /// before. Told again only that it was handed out, nobody here can say
+    /// whether another window ran its commands, and they must not run twice,
+    /// so that is left to the person. Nor can they say that every file was
+    /// copied, since the device's service may have ended partway.
+    pub(in crate::app) fn settle_lost_device_setup(
+        &mut self,
+        operation: OperationId,
+        retried: bool,
+        skipped: bool,
+    ) {
+        if skipped && !retried {
+            return;
+        }
+        let lost = self.device_ui.creations.setups.remove(&operation);
+        self.resolve_notice(NoticeKey::DeviceSetup(operation));
+        let Some(lost) = lost.filter(|_| skipped) else {
+            return;
+        };
+        let Some(plan) = lost.intent.plan.as_ref() else {
+            return;
+        };
+        let name = worktree_name(&lost.worktree);
+        let message = if plan.requires_trust() {
+            // Whether the commands are trusted only the device can say.
+            format!(
+                "The connection dropped while {name} was being set up, so its setup commands \
+                 weren't run from this window. If no other window ran them, open a terminal in \
+                 the worktree. If you haven't trusted them, read them with `cagents work setup \
+                 show` and trust them with `cagents work setup trust`. Then enter `cagents work \
+                 setup run .`"
+            )
+        } else if !plan.copy.is_empty() {
+            format!(
+                "The connection dropped while {name} was being set up, so some of its files may \
+                 not have been copied. To copy any that are missing, open a terminal in the \
+                 worktree and enter `cagents work setup run .`"
+            )
+        } else {
+            return;
+        };
+        self.status = Some(
+            TransientNotice::warning(Raised::Asked, message)
+                .with_key(NoticeKey::DeviceSetup(operation)),
+        );
     }
 
     fn follow_device_worktree(&mut self, id: OperationId) -> Task<Message> {
@@ -208,7 +352,7 @@ impl Cagents {
         if operation.termination_requested {
             token.cancel();
         }
-        let delay = SETTLE * (1 << operation.losses.saturating_sub(1).min(MAX_DOUBLINGS));
+        let delay = settle(operation.losses);
         run(id, generation, delay, move || {
             crate::worktree_creation::follow_on_device(
                 &request,
@@ -270,7 +414,9 @@ impl Cagents {
                         .worktree_operations
                         .get(&id)
                         .is_some_and(|operation| !operation.finished);
-                    if setup_waits && !following {
+                    // One whose answer was lost is being asked for again.
+                    let lost = self.device_ui.creations.setups.contains_key(&id);
+                    if setup_waits && !following && !lost {
                         setups.push((*report).clone());
                     }
                     finished.push(*report);
@@ -325,6 +471,7 @@ impl Cagents {
                 worktree.path,
                 &intent,
                 SETUP_GRACE,
+                false,
             ))
         }));
         Task::batch(followed)

@@ -2655,19 +2655,40 @@ impl Cagents {
                 self.cancel_worktree_setup(operation);
                 Task::none()
             }
+            Message::DeviceSetupLost {
+                operation,
+                worktree,
+                intent,
+                reason,
+            } => match self.end_worktree_setup(operation) {
+                // It was to stop, so the device isn't asked again.
+                Some(cancelled) => {
+                    self.settle_lost_device_setup(operation, true, false);
+                    self.finish_cancelled_worktree_setup(
+                        operation,
+                        cancelled,
+                        Err(crate::device_service::Unanswered::Unreached(reason)),
+                    )
+                }
+                None => self.lose_device_setup(operation, worktree, *intent, &reason),
+            },
             Message::WorktreeSetupPrepared {
                 operation,
+                retried,
                 worktree,
                 result,
             } => {
+                let skipped = result.as_ref().is_ok_and(|prepared| prepared.skipped);
+                let cancelled = self.end_worktree_setup(operation);
+                self.settle_lost_device_setup(operation, retried, skipped);
                 let result = result.map(|prepared| *prepared);
-                match self.end_worktree_setup(operation) {
-                    Some(cancelled) => {
-                        self.finish_cancelled_worktree_setup(operation, cancelled, result)
-                    }
-                    None => {
-                        self.finish_worktree_setup_prepare(worktree, result.map_err(String::from))
-                    }
+                match cancelled {
+                    Some(cancelled) => self.finish_cancelled_worktree_setup(
+                        operation,
+                        cancelled,
+                        result.map_err(crate::device_service::Unanswered::Refused),
+                    ),
+                    None => self.finish_worktree_setup_prepare(worktree, result),
                 }
             }
             Message::WorktreeInputResolved {

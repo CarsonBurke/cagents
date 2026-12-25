@@ -215,10 +215,20 @@ mod tests {
         operation: OperationId,
         result: Result<SetupPreparation, Unanswered>,
     ) {
-        drop(app.update(Message::WorktreeSetupPrepared {
-            operation,
-            worktree: "/repo/.worktrees/feature".into(),
-            result: result.map(Box::new),
+        let worktree = PathBuf::from("/repo/.worktrees/feature");
+        drop(app.update(match result {
+            Err(Unanswered::Unreached(reason)) => Message::DeviceSetupLost {
+                operation,
+                worktree,
+                intent: Box::default(),
+                reason,
+            },
+            result => Message::WorktreeSetupPrepared {
+                operation,
+                retried: false,
+                worktree,
+                result: result.map(Box::new).map_err(String::from),
+            },
         }));
     }
 
@@ -328,6 +338,7 @@ mod tests {
         );
         assert!(message.contains("To copy the rest, open"), "{message}");
         assert!(app.device_ui.creations.is_forgotten(operation));
+        assert!(!app.device_ui.creations.asks_again_for_setup(operation));
     }
 
     #[test]
