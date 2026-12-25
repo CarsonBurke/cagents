@@ -1302,17 +1302,13 @@ exec /bin/cat >/dev/null
     assert_ne!(first_path, second_path);
     first.close().await;
     assert!(first_path.starts_with(fixture.path().canonicalize().unwrap()));
-    // Reclamation needs a complete census. The focused codex_temp tests
-    // cover that proof and retention under churn independently.
-    #[cfg(target_os = "macos")]
     assert!(
         first_path.is_dir(),
-        "Darwin retains potentially occupied directories"
+        "the daemon's sweep finds out who uses it"
     );
     assert!(second_path.is_dir());
     second.close().await;
-    #[cfg(target_os = "macos")]
-    assert!(second_path.is_dir());
+    assert!(!second_path.exists());
 }
 
 #[tokio::test]
