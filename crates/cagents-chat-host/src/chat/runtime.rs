@@ -312,6 +312,8 @@ enum ActorCommand {
         written: Option<crossbeam_channel::Sender<()>>,
     },
     IdleCompact(Option<uuid::Uuid>),
+    /// See [`super::protocol::Adapter::goal_stayed_behind`].
+    GoalStayedBehind(String),
     CheckUpdateReadiness(crossbeam_channel::Sender<UpdateReadiness>),
     #[cfg(target_os = "macos")]
     VerifyUpdateRelease,

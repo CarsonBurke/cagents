@@ -83,6 +83,9 @@ pub(super) struct Goals {
     starting: bool,
     /// Rows that arrived before the answer to the `/goal` that caused them.
     held: Vec<Event>,
+    /// The goal the chat had on the account it moved from, until Codex says
+    /// whether it has one here.
+    left: Option<String>,
 }
 
 impl Goals {
@@ -129,6 +132,23 @@ impl Goals {
             _ => told(goal),
         })
     }
+
+    pub(super) fn unfinished(&self) -> Option<&str> {
+        self.current
+            .as_ref()
+            .filter(|goal| goal.status != "complete")
+            .map(|goal| goal.objective.as_str())
+    }
+
+    /// The chat had `goal` on the account it moved from. Returns the row that
+    /// says it isn't here, once Codex has said so.
+    pub(super) fn stayed_behind(&mut self, goal: String) -> Option<Event> {
+        if !self.heard {
+            self.left = Some(goal);
+            return None;
+        }
+        self.unfinished().is_none().then(|| stayed_behind(&goal))
+    }
 }
 
 fn told(goal: &Goal) -> String {
@@ -142,6 +162,18 @@ fn told(goal: &Goal) -> String {
         _ => "set",
     };
     format!("Goal {state}: {}", goal.objective)
+}
+
+/// Its ID is fixed, so a move asked for twice says it once.
+fn stayed_behind(goal: &str) -> Event {
+    let mut event = session_notice(format!(
+        "The goal stayed with the account this chat was on before. \
+         Send it again after /goal to set it here: {goal}"
+    ));
+    if let Event::Item(item) = &mut event {
+        item.id = "codex-goal:stayed-behind".into();
+    }
+    event
 }
 
 fn changed(status: &str) -> &'static str {
@@ -360,7 +392,12 @@ impl Codex {
     /// chat adds no second one.
     pub(super) fn goal_reported(&mut self, value: &Value, step: &mut Step) {
         let opening = !self.goals.heard;
-        let Some(text) = self.goals.observe(goal(value)) else {
+        let text = self.goals.observe(goal(value));
+        let left = self.goals.left.take();
+        let Some(text) = text else {
+            if self.goals.unfinished().is_none() {
+                step.events.extend(left.as_deref().map(stayed_behind));
+            }
             return;
         };
         let mut event = session_notice(text);

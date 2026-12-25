@@ -921,6 +921,8 @@ pub enum StoppedContinuity {
     None,
     Claude(claude::ResumeSettings),
     Antigravity(acp::antigravity::StartupPermissionPolicy),
+    /// The objective of a Codex goal that was neither done nor cleared.
+    CodexGoal(String),
 }
 
 impl StoppedContinuity {
@@ -934,6 +936,13 @@ impl StoppedContinuity {
     pub fn antigravity_policy(&self) -> Option<acp::antigravity::StartupPermissionPolicy> {
         match self {
             Self::Antigravity(policy) => Some(policy.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn unfinished_goal(&self) -> Option<String> {
+        match self {
+            Self::CodexGoal(objective) => Some(objective.clone()),
             _ => None,
         }
     }
@@ -963,6 +972,12 @@ pub trait Adapter: Send {
     /// stops.
     fn stopped_continuity(&self) -> StoppedContinuity {
         StoppedContinuity::None
+    }
+
+    /// The conversation came from another account with `goal` unfinished,
+    /// which the provider keeps for each account apart.
+    fn goal_stayed_behind(&mut self, _goal: String) -> Step {
+        Step::default()
     }
 
     /// Maintain the saved receipt for a turn whose outcome the provider

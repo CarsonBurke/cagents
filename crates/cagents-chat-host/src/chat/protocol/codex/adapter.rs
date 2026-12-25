@@ -23,6 +23,21 @@ impl Adapter for Codex {
         super::super::ProviderMetadata::Codex { idle_policy }
     }
 
+    fn stopped_continuity(&self) -> super::super::StoppedContinuity {
+        self.goals
+            .unfinished()
+            .map_or(super::super::StoppedContinuity::None, |objective| {
+                super::super::StoppedContinuity::CodexGoal(objective.to_owned())
+            })
+    }
+
+    fn goal_stayed_behind(&mut self, goal: String) -> Step {
+        Step {
+            events: self.goals.stayed_behind(goal).into_iter().collect(),
+            ..Step::default()
+        }
+    }
+
     fn can_reopen_after_idle_retirement(&self) -> bool {
         self.idle_retirement.goal_finished
             && !self.idle_retirement.changed_settings

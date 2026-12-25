@@ -11957,6 +11957,59 @@ fn a_message_refused_for_a_turn_just_begun_is_no_error_of_the_conversation() {
     handle.close().unwrap();
 }
 
+/// A move to another account learns the goal from the chat it stopped, and has
+/// the one it opened say that the goal stayed behind.
+#[test]
+fn a_stopped_chat_keeps_the_goal_that_the_next_one_is_told_of() {
+    struct WithGoal;
+    impl Adapter for WithGoal {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn stopped_continuity(&self) -> super::super::protocol::StoppedContinuity {
+            super::super::protocol::StoppedContinuity::CodexGoal("Fix the build".into())
+        }
+        fn goal_stayed_behind(&mut self, goal: String) -> Step {
+            Step {
+                events: vec![Event::Error {
+                    message: goal,
+                    fatal: false,
+                }],
+                ..Step::default()
+            }
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = Handle::start(spec, Box::new(WithGoal), initial, store, None, |_| {}).unwrap();
+    assert_eq!(handle.unfinished_goal(), None, "it still runs");
+    handle.goal_stayed_behind("Check the logs".into()).unwrap();
+    crate::test_timing::eventually("the chat being told", || {
+        handle.snapshot(None).unwrap().error.as_deref() == Some("Check the logs")
+    });
+    handle.close().unwrap();
+    crate::test_timing::eventually("the chat stopping", || handle.is_completed());
+    assert_eq!(handle.unfinished_goal().as_deref(), Some("Fix the build"));
+}
+
 #[test]
 fn idle_close_expired_request_leaves_the_actor_available() {
     let (handle, release) = pause_idle_stdio_actor();

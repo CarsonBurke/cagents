@@ -487,6 +487,97 @@ fn reopening_tells_an_unfinished_goal_once_and_a_finished_one_not_at_all() {
     assert!(rows(&finished).is_empty());
 }
 
+/// Codex keeps goals for each account apart. A chat that moved without its
+/// goal says so once, whether Codex tells of its goal here before or after.
+#[test]
+fn a_goal_left_with_another_account_is_told_once() {
+    const LEFT: &str = "The goal stayed with the account this chat was on before. \
+        Send it again after /goal to set it here: Fix the build";
+    let cleared = || {
+        json!({"method":"thread/goal/cleared",
+            "params":{"threadId":"thread-exact"}})
+    };
+    let left = |codex: &mut Codex, snapshot: &mut chat::Snapshot| {
+        let step = codex.goal_stayed_behind("Fix the build".into());
+        crate::chat::runtime::project_events_for_test(snapshot, step.events);
+    };
+    for told_first in [false, true] {
+        let (mut codex, mut snapshot) = (adapter(), chat::Snapshot::default());
+        if told_first {
+            shown(&mut codex, &mut snapshot, cleared());
+        }
+        left(&mut codex, &mut snapshot);
+        if !told_first {
+            assert!(rows(&snapshot).is_empty(), "Codex has yet to say");
+            shown(&mut codex, &mut snapshot, cleared());
+        }
+        shown(&mut codex, &mut snapshot, cleared());
+        left(&mut codex, &mut snapshot);
+        assert_eq!(rows(&snapshot), [(Role::System, LEFT)]);
+    }
+
+    // An earlier one, done on this account, isn't it.
+    let (mut codex, mut snapshot) = (adapter(), chat::Snapshot::default());
+    left(&mut codex, &mut snapshot);
+    shown(
+        &mut codex,
+        &mut snapshot,
+        updated("Check the logs", "complete"),
+    );
+    assert_eq!(rows(&snapshot), [(Role::System, LEFT)]);
+
+    // Back on the account that has it, or opened without a move.
+    let (mut codex, mut snapshot) = (adapter(), chat::Snapshot::default());
+    left(&mut codex, &mut snapshot);
+    shown(
+        &mut codex,
+        &mut snapshot,
+        updated("Fix the build", "paused"),
+    );
+    shown(&mut codex, &mut snapshot, cleared());
+    assert_eq!(
+        rows(&snapshot),
+        [
+            (Role::System, "Goal paused: Fix the build"),
+            (Role::System, "Goal cleared.")
+        ]
+    );
+    let mut reopened = chat::Snapshot::default();
+    shown(&mut adapter(), &mut reopened, cleared());
+    assert!(rows(&reopened).is_empty());
+}
+
+#[test]
+fn only_a_goal_neither_done_nor_cleared_is_left_unfinished() {
+    let mut codex = adapter();
+    let mut snapshot = chat::Snapshot::default();
+    assert_eq!(codex.stopped_continuity().unfinished_goal(), None);
+    for (status, unfinished) in [
+        ("active", true),
+        ("paused", true),
+        ("usageLimited", true),
+        ("complete", false),
+    ] {
+        shown(&mut codex, &mut snapshot, updated("Fix the build", status));
+        assert_eq!(
+            codex.stopped_continuity().unfinished_goal().as_deref(),
+            unfinished.then_some("Fix the build"),
+            "{status}"
+        );
+    }
+    shown(
+        &mut codex,
+        &mut snapshot,
+        updated("Fix the build", "active"),
+    );
+    shown(
+        &mut codex,
+        &mut snapshot,
+        json!({"method":"thread/goal/cleared","params":{"threadId":"thread-exact"}}),
+    );
+    assert_eq!(codex.stopped_continuity().unfinished_goal(), None);
+}
+
 /// Codex starts an active goal's next turn whatever ended the last one, so an
 /// interrupt alone would not stop it.
 #[test]

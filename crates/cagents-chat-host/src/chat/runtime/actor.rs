@@ -1355,6 +1355,12 @@ impl Actor {
                     let _ = reply.send(Ok(()));
                     continue;
                 }
+                ActorCommand::GoalStayedBehind(goal) => {
+                    let step = self.adapter.goal_stayed_behind(goal);
+                    let _ = reply.send(Ok(()));
+                    self.step(step)?;
+                    continue;
+                }
             };
             if matches!(
                 command,

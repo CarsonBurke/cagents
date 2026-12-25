@@ -1368,6 +1368,33 @@ impl Handle {
             _ => None,
         }
     }
+
+    /// The goal a stopped conversation was still to finish.
+    pub fn unfinished_goal(&self) -> Option<String> {
+        match &self.0 {
+            Owner::Local(local) if local.is_completed() => local
+                .0
+                .stopped_continuity
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .unfinished_goal(),
+            _ => None,
+        }
+    }
+
+    /// Has the conversation say that `goal` stayed with the account it moved
+    /// from, unless it has one here.
+    pub fn goal_stayed_behind(&self, goal: String) -> Result<(), String> {
+        match &self.0 {
+            Owner::Local(local) => local
+                .enqueue_actor_command(super::ActorCommand::GoalStayedBehind(goal))
+                .map(drop)
+                .map_err(String::from),
+            // Only Claude runs in one, whose goals move with its history.
+            Owner::Remote(_) => Ok(()),
+        }
+    }
+
     /// Launch-time restrictions on a local conversation's delegation, which
     /// do not change with later account settings edits or provider mode
     /// events, only when the provider restarts in a new permission mode.
