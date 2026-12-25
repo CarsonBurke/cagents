@@ -161,19 +161,17 @@ pub(in crate::host) const SANDBOX_WAIT_PREFIX: &str = "sandbox:";
 /// waits whatever its conversation does meanwhile, until it is decided.
 const SAVED_REQUEST_PREFIX: &str = "saved-request:";
 
+#[cfg(test)]
 fn saved_request_key(id: Uuid) -> String {
-    format!("{SAVED_REQUEST_PREFIX}{id}")
+    crate::notifications::Evidence::saved_request(id).key
 }
 
 fn saved_request_evidence(id: Uuid) -> crate::notifications::Evidence {
-    crate::notifications::Evidence {
-        key: saved_request_key(id),
-        kind: Kind::Waiting,
-    }
+    crate::notifications::Evidence::saved_request(id)
 }
 
 fn is_saved_request(event: &Event) -> bool {
-    event.evidence.key.starts_with(SAVED_REQUEST_PREFIX)
+    event.evidence.is_saved_request()
 }
 
 /// The request `event` tells of, where it tells of a saved one.
@@ -190,7 +188,7 @@ fn outlasts(unread: &Event, later: &Event) -> bool {
     matches!(later.target, Target::Session(_))
         && (unread.evidence.kind.outlasts(later.evidence.kind)
             || unread.evidence.kind == Kind::Waiting
-                && unread.evidence.key.starts_with(SAVED_REQUEST_PREFIX)
+                && unread.evidence.is_saved_request()
                 && later.evidence.kind == Kind::Succeeded)
 }
 
@@ -221,7 +219,7 @@ impl WaitingClear {
             && match &self.source_prefix {
                 Some(prefix) => event.evidence.key.starts_with(prefix),
                 // Its agent working on decides no saved request.
-                None => !event.evidence.key.starts_with(SAVED_REQUEST_PREFIX),
+                None => !event.evidence.is_saved_request(),
             }
     }
 }
@@ -768,7 +766,7 @@ impl Handle {
             for session in sessions {
                 pending.clear_waiting(WaitingClear {
                     target: Target::Session(session),
-                    source_prefix: Some(saved_request_key(id)),
+                    source_prefix: Some(crate::notifications::Evidence::saved_request(id).key),
                 });
             }
         });
@@ -3384,7 +3382,7 @@ async fn run(
             let (mut event, receipt) = pending.next_event().expect("checked that an event remains");
             // Someone who turned off what waits for them still hears that the
             // agent finished, which an unread request would keep from them.
-            if !policy.waiting && event.evidence.key.starts_with(SAVED_REQUEST_PREFIX) {
+            if !policy.waiting && event.evidence.is_saved_request() {
                 continue;
             }
             name_conversation(&host, &mut event);

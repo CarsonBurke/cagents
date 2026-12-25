@@ -6,6 +6,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import dev.cagents.mobile.android.ui.ConversationView
 import dev.cagents.mobile.android.ui.DictationSplice
 import dev.cagents.mobile.android.ui.SessionHeading
+import dev.cagents.mobile.android.ui.askText
 import dev.cagents.mobile.android.ui.chatModelLabel
 import dev.cagents.mobile.android.ui.dictationError
 import dev.cagents.mobile.android.ui.headingStatus
@@ -24,6 +25,7 @@ import dev.cagents.mobile.protocol.PlanStep
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Subagent
 import dev.cagents.mobile.protocol.ToolStatus
+import dev.cagents.mobile.protocol.WaitingFor
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -122,6 +124,27 @@ class ConversationChromeTest {
         }
         val asks = SessionHeading.of(view, ConversationState(activity = Activity.Waiting), worktree = null, listed = AgentStanding.NotConnected)
         assertEquals(Activity.Waiting, asks.activity)
+    }
+
+    @Test
+    fun aConversationSaysWhereToDecideWhatItsAgentAskedToSave() {
+        val says = "Decide on your computer: Save the command “Release notes”"
+        val listed = Session("s", provider = "claude", activity = Activity.Waiting, waitingFor = WaitingFor.Approval, savedRequest = says)
+        assertEquals(says, askText(listed))
+        assertEquals(says, SessionHeading.of(listed, worktree = null).status)
+        val view = ConversationView.of(RemoteState(sessions = listOf(listed)), "desk", "s")
+        for (activity in listOf(Activity.Idle, Activity.Working)) {
+            val heading = SessionHeading.of(view, ConversationState(activity = activity), worktree = null, failed = true)
+            assertEquals(says, heading.status)
+            assertEquals(Activity.Waiting, heading.activity)
+            assertTrue(heading.asksPermission)
+            assertFalse(heading.failed)
+        }
+        // What the conversation asks can be answered here, so it comes first.
+        val asks = SessionHeading.of(view, ConversationState(activity = Activity.Waiting), worktree = null)
+        assertFalse(says in asks.status)
+        val decided = ConversationView.of(RemoteState(sessions = listOf(listed.copy(activity = Activity.Idle, waitingFor = null, savedRequest = null))), "desk", "s")
+        assertEquals("Idle", SessionHeading.of(decided, ConversationState(activity = Activity.Idle), worktree = null).status)
     }
 
     @Test
