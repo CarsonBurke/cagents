@@ -1530,7 +1530,7 @@ impl Cagents {
         notice.with_key(key)
     }
 
-    fn is_terminal_card(&self, card: CardId) -> bool {
+    pub(super) fn is_terminal_card(&self, card: CardId) -> bool {
         matches!(
             self.card_state(card).map(|state| &state.kind),
             Some(CardKind::Terminal(_))

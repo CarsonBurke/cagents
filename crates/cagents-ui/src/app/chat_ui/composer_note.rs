@@ -26,6 +26,9 @@ pub(super) struct Notes {
     attempt: Option<(String, Answers)>,
     /// Whether that thing was sending the draft.
     pub(super) declined: bool,
+    /// The draft, by its revision, that didn't go because its chat didn't
+    /// connect, where the pane says so elsewhere than here.
+    unconnected: Option<u64>,
     /// The attachment insert the try started, which the note outlasts:
     /// what lands answers the same try (see [`Runtime::completing`]).
     insert: Option<draft_input::InputId>,
@@ -227,9 +230,30 @@ impl Runtime {
             .map(|(note, _)| note.as_str())
     }
 
-    /// Whether the draft as it stands was sent and turned away.
-    pub(super) fn send_was_declined(&self) -> bool {
-        self.composer_notes.declined && self.attempt_note().is_some()
+    /// Why the draft as it stands was turned away when it was sent, didn't go
+    /// because its chat didn't connect, or is to be sent again.
+    pub(super) fn declined_send_note(&self) -> Option<&str> {
+        let declined = self.composer_notes.declined && self.attempt_note().is_some();
+        let again = || {
+            self.composer_notes
+                .standing
+                .iter()
+                .any(|(state, _)| matches!(state, Standing::SendAgain) && self.still(state))
+        };
+        (declined || again())
+            .then(|| self.composer_note())
+            .flatten()
+            .or_else(|| {
+                (self.composer_notes.unconnected == Some(self.revision))
+                    .then_some(draft_start::NOT_CONNECTED_NOT_SENT)
+            })
+    }
+
+    /// Records that the draft didn't go because its chat didn't connect,
+    /// without saying it at the composer, where something else is said or
+    /// the pane's own card does.
+    pub(super) fn mark_unconnected_send(&mut self) {
+        self.composer_notes.unconnected = Some(self.revision);
     }
 
     /// Says why something just tried at the composer didn't happen. It
@@ -252,6 +276,7 @@ impl Runtime {
     /// that lasts: Stop pressed again while the first stop is on its way.
     pub(super) fn note_while(&mut self, cause: Cause, note: impl Into<String>) {
         self.composer_notes.attempt = Some((note.into(), Answers::While(cause)));
+        self.composer_notes.declined = false;
         self.composer_notes.insert = None;
     }
 
@@ -259,6 +284,7 @@ impl Runtime {
     /// so what is typed meanwhile leaves it to be read.
     pub(super) fn note_waiting_message(&mut self, note: impl Into<String>) {
         self.composer_notes.attempt = Some((note.into(), Answers::Waiting));
+        self.composer_notes.declined = false;
         self.composer_notes.insert = None;
     }
 
@@ -543,7 +569,7 @@ impl Runtime {
     fn lasts(&self, cause: Cause) -> bool {
         match cause {
             Cause::Stopping => self.commands.stopping(),
-            Cause::Recalling => !self.recalling.is_empty(),
+            Cause::Recalling => self.awaits_recall(),
             Cause::Sending(id) => self.followup_sending(id),
             Cause::ProviderStopped => self.provider_stopped(),
             Cause::FindingOwnMessage => self.loads_for_own_message(),

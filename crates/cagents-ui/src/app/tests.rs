@@ -2121,6 +2121,19 @@ impl KeyPress {
         }
     }
 
+    /// The press of a character key with the text it types.
+    pub(in crate::app) fn typing_event(self) -> keyboard::Event {
+        let typed = match &self.modified_key {
+            keyboard::Key::Character(character) => Some(character.clone()),
+            _ => None,
+        };
+        let mut event = self.event();
+        if let keyboard::Event::KeyPressed { text, .. } = &mut event {
+            *text = typed;
+        }
+        event
+    }
+
     pub(in crate::app) fn message(self, captured: bool) -> Message {
         Message::KeyEvent {
             event: self.event(),
@@ -3221,6 +3234,45 @@ fn a_restored_snapshot_keeps_one_settings_pane() {
     assert!(state.cards[0].existence.is_open());
     assert!(!state.cards[1].existence.is_open());
     assert_eq!(state.focused, Some(first));
+}
+
+/// Only a change the person made is reported as saved, until they turn to
+/// another page.
+#[test]
+fn settings_report_a_save_after_a_change_and_not_before() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    writable_settings(&mut app, directory.path());
+    let task = app.save_settings_task(false);
+    settle_settings_task(&mut app, task);
+    assert!(app.settings_ui.feedback.is_none(), "window state was saved");
+
+    let task = app.apply_setting_input(SettingsField::TerminalFontSize, "18".into());
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Pending)
+    ));
+    settle_settings_task(&mut app, task);
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Saved)
+    ));
+
+    drop(app.update(Message::SelectSettingsCategory(
+        SettingsCategory::Appearance,
+    )));
+    assert!(app.settings_ui.feedback.is_none());
+
+    // An answer about a project is a change like any other.
+    let task = app.update(Message::TrustProject {
+        project: "/cagents-fixture/project".into(),
+        trusted: true,
+    });
+    settle_settings_task(&mut app, task);
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Saved)
+    ));
 }
 
 #[test]
@@ -6057,6 +6109,41 @@ fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
     drop(app.update(Message::PullRequestTitleChanged("Again".into())));
     drop(app.update(Message::PullRequestTitleChanged(String::new())));
     assert!(app.unsent_text().is_empty());
+}
+
+/// Escape, Cancel and a click outside all leave what was written for the
+/// next time.
+#[test]
+fn a_pull_request_form_closed_any_way_comes_back_as_it_was() {
+    let ways_out: [fn(&mut Cagents); 3] = [
+        |app| Keyboard::new(app).press(keyboard::key::Named::Escape),
+        |app| drop(app.update(Message::CancelDialog)),
+        |app| {
+            click_at(app, iced::Point::new(60.0, 600.0));
+        },
+    ];
+    for (way, close) in ways_out.into_iter().enumerate() {
+        let mut app = context_inspector_test_app(false);
+        let blank = PullRequestDialog {
+            title: String::new(),
+            body: String::new().into(),
+            ..pull_request_test_dialog()
+        };
+        drop(app.open_pull_request_dialog(blank.clone()));
+        drop(app.update(Message::PullRequestTitleChanged("Fix startup".into())));
+        drop(app.update(Message::PullRequestBodyChanged(
+            iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(
+                Arc::new("Why.\n\nHow.".into()),
+            )),
+        )));
+        let written = app.dialogs.pull_request.clone().unwrap();
+        close(&mut app);
+        assert!(app.dialogs.pull_request.is_none(), "way {way}");
+        drop(app.open_pull_request_dialog(blank));
+        let back = app.dialogs.pull_request.as_ref().unwrap();
+        assert_eq!(back.title, "Fix startup", "way {way}");
+        assert_eq!(back.body, written.body, "way {way}");
+    }
 }
 
 #[test]
@@ -10272,6 +10359,56 @@ fn a_focused_terminal_keeps_shell_keys_as_the_setting_says() {
             .event();
         assert_eq!(app.offered_global_shortcut(&press), Some(runs));
     }
+}
+
+/// A shell that ends takes its chords with it only a moment later or once
+/// something is pressed: Ctrl+W typed for it closes no pane, and Ctrl+P opens
+/// no saved commands for the Enter that follows to run.
+#[test]
+fn a_terminal_that_has_just_ended_keeps_the_keys_its_shell_had() {
+    use keyboard::{Modifiers, key::Named};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.set_residency(card, Residency::Hot);
+    app.cards.insert(
+        card,
+        CardRuntime::Terminal(unconnected_surface(directory.path(), TerminalId::new())),
+    );
+    let press = |app: &mut Cagents, key: KeyPress| drop(app.update(key.message(false)));
+    let control = |character| KeyPress::character(character).modifiers(Modifiers::CTRL);
+    press(&mut app, KeyPress::named(Named::Shift));
+    assert!(!app.shell_just_ended());
+
+    let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!("a terminal");
+    };
+    session.continuity = TerminalContinuity::Exited {
+        last_exit: TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    press(&mut app, KeyPress::named(Named::Shift));
+    assert!(app.shell_just_ended());
+    let until = app.ended_shell_until();
+    for character in ["w", "p"] {
+        press(&mut app, control(character));
+        assert!(!app.pane_close_owned(card), "Ctrl+{character}");
+        assert!(!app.palette.is_open(), "Ctrl+{character}");
+    }
+    assert_eq!(
+        app.ended_shell_until(),
+        until,
+        "pressing again doesn't put off the close"
+    );
+
+    drop(app.update(Message::Landing(keyboard_focus::LandingEvent::Pressed)));
+    assert!(!app.shell_just_ended());
+    press(&mut app, control("p"));
+    assert!(app.palette.is_open(), "it is the window's again");
 }
 
 #[test]
@@ -15971,6 +16108,19 @@ impl<'a> Keyboard<'a> {
         self.deliver_event(KeyPress::named(key).event())
     }
 
+    /// As [`Self::press`], for any key press.
+    pub(super) fn press_key(&mut self, key: KeyPress) {
+        let (messages, heard) = self.deliver_event(key.event());
+        for message in messages.into_iter().chain([heard]) {
+            self.update(message);
+        }
+    }
+
+    /// Types `letter`, and answers what the control that took it published.
+    pub(super) fn deliver_letter(&mut self, letter: &str) -> (Vec<Message>, Message) {
+        self.deliver_event(KeyPress::character(letter).typing_event())
+    }
+
     /// As [`Self::deliver`], for any key press.
     pub(super) fn deliver_event(&mut self, event: keyboard::Event) -> (Vec<Message>, Message) {
         let (messages, mut heard) = self.deliver_together(vec![event]);
@@ -16006,6 +16156,7 @@ impl<'a> Keyboard<'a> {
             .get(&control.to_string())
             .unwrap_or_else(|| panic!("{control} is in the window"))
             .center();
+        let landing = self.app.has_landing();
         let (messages, _) = self.events(
             &[
                 iced::Event::Mouse(mouse::Event::CursorMoved { position: at }),
@@ -16014,7 +16165,9 @@ impl<'a> Keyboard<'a> {
             ],
             mouse::Cursor::Available(at),
         );
-        for message in messages {
+        // The window hears of a press as well while the keyboard waits.
+        let heard = landing.then_some(Message::Landing(keyboard_focus::LandingEvent::Pressed));
+        for message in messages.into_iter().chain(heard) {
             self.update(message);
         }
     }
@@ -16037,6 +16190,16 @@ impl<'a> Keyboard<'a> {
     /// Runs what `task` does at once to the window, and applies what it
     /// answers at once. What it waits for is left out.
     pub(super) fn run(&mut self, task: Task<Message>) {
+        self.run_task(task, true);
+    }
+
+    /// As [`Self::run`], without applying what the task answers, which may
+    /// start a session or a page.
+    pub(super) fn run_operations(&mut self, task: Task<Message>) {
+        self.run_task(task, false);
+    }
+
+    fn run_task(&mut self, task: Task<Message>, answers: bool) {
         use cosmic::iced::advanced::widget::operation::Outcome;
         use cosmic::iced::futures::FutureExt;
         use cosmic::iced::runtime::Action;
@@ -16061,7 +16224,7 @@ impl<'a> Keyboard<'a> {
                         }
                     }
                 }),
-                Action::Output(cosmic::Action::App(message)) => self.update(message),
+                Action::Output(cosmic::Action::App(message)) if answers => self.update(message),
                 _ => {}
             }
         }
@@ -17384,6 +17547,35 @@ fn pane_attention_tracks_semantic_events_and_a_hover_never_reads_a_pane() {
     });
     assert_eq!(app.workspace.focused(), Some(first));
     assert!(app.sidebar_state.has_card_update(third_id));
+}
+
+/// The frame around a pane says its agent needs the person. News of a
+/// finished run is unread all the same, and only its tab and row say so.
+#[test]
+fn only_a_pane_that_waits_for_you_or_failed_is_framed() {
+    use crate::agent::{Activity, ActivityState, Provider, standing::Failure};
+    let (mut app, ids) = four_terminals();
+    let activity = |state| Some(Activity::new(Provider::Omp, state));
+
+    app.observe_agent_activity_for_card(ids[1], activity(ActivityState::Working));
+    assert!(!app.pane_needs_you(ids[1], false));
+    app.observe_agent_activity_for_card(ids[1], activity(ActivityState::Idle));
+    assert!(app.sidebar_state.has_card_update(ids[1]));
+    assert!(!app.pane_needs_you(ids[1], false), "a finished run is news");
+
+    app.observe_agent_activity_for_card(ids[2], activity(ActivityState::Waiting));
+    assert!(app.pane_needs_you(ids[2], false));
+    assert!(
+        !app.pane_needs_you(ids[2], true),
+        "the chosen pane does not mark itself"
+    );
+
+    app.sidebar_state
+        .set_failures(std::collections::BTreeMap::from([(
+            ids[3],
+            Failure::Failed,
+        )]));
+    assert!(app.pane_needs_you(ids[3], false));
 }
 
 /// Focusing a pane is enough to read it, by any choice: a press, typing in
@@ -19829,6 +20021,7 @@ fn closing_a_chain_of_pages_steps_back_to_where_it_began() {
             drop(app.update(Message::CommitClose(page)));
             assert!(!app.card_state(page).unwrap().existence.is_open());
             assert_eq!(app.workspace.focused(), Some(back));
+            assert!(!app.has_landing(), "the next chord closes the next one");
         }
         assert_eq!(app.workspace.order().collect::<Vec<_>>(), ids);
     }

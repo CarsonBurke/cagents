@@ -2,9 +2,10 @@ name: Rust compile
 
 # Says of main, minutes after a change lands, whether it compiles: every target of
 # the lanes rust.yml tests, linted, and each executable as a release selects it.
-# It links no executable, runs no test and waits for none of theirs.
+# It links no executable, runs no test and waits for none of theirs. When it
+# passes, rust.yml tests that commit.
 on:
-  # As rust.yml has it.
+  # tests/lane_reads.py holds the paths left out to what no lane builds or reads.
   push:
     branches:
       - main
