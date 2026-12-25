@@ -419,3 +419,14 @@ and keep handling input. The lost compositor stays until then, so that a window
 or popup opened in between has something to be created with; it is repaired
 with the rest. `graphics_recovery` in `crates/iced-contracts` covers the timing.
 Remove this when the pinned dependency replaces a lost device.
+
+## A window opened hidden stays off the screen on Wayland
+
+`window::Settings::visible` had no effect on Wayland, which has no hidden
+windows: a toplevel is on the screen from its first frame on. A window opened
+with it off now has its surface and renderer made and draws nothing until
+`window::set_mode` shows it, and it then appears with its first frame, on every
+platform. The window that takes over from another version's opens this way, so
+that making the graphics device is over before it is asked to appear. The
+`window_visibility` contract covers the rule. Remove this when the pinned
+dependency can hold back a window's first frame.
