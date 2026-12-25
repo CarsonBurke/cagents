@@ -9,10 +9,17 @@ pub(super) use super::context_menus::{
     FileMenus, ProjectMenus, context_controls, file_context_controls,
 };
 use super::context_menus::{RowOffers, RunAction, context_controls_with_display};
+
+pub(super) mod elsewhere;
+pub use elsewhere::{
+    ElsewhereChannel, ElsewhereKey, ElsewhereProject, elsewhere_channel_focus_id,
+    first_elsewhere_result,
+};
+
 /// Whether opening search can reveal a focusable input. Compact navigation
 /// uses a popover so the rail never squeezes a text input into its icon width.
 pub fn search_is_reachable(model: &SidebarModel, _mode: SidebarMode) -> bool {
-    model.has_project_rows()
+    model.has_rows()
 }
 
 pub fn search_focus_id() -> Id {
@@ -165,6 +172,7 @@ pub(super) struct SidebarProjectsProps {
     steward_queue: bool,
     nav: FastEq<NavigationListState>,
     unavailable_projects: FastEq<Vec<UnavailableProject>>,
+    elsewhere: FastEq<Vec<std::sync::Arc<ElsewhereProject>>>,
     project_ranks: FastEq<HashMap<PathBuf, usize>>,
     external_editors: FastEq<Vec<SidebarEditor>>,
     /// See [`names_alike_at_the_start`]. Kept rather than the pane's width,
@@ -190,6 +198,7 @@ impl SidebarProjectsProps {
             steward_queue: model.steward_queue,
             nav: FastEq(state.nav.clone()),
             unavailable_projects: FastEq(model.unavailable_projects.clone()),
+            elsewhere: FastEq(model.elsewhere.clone()),
             project_ranks: FastEq(model.project_ranks.clone()),
             external_editors: FastEq(model.external_editors.clone()),
             names_alike: BTreeSet::new(),
@@ -338,7 +347,13 @@ pub(super) fn view_inner<'a>(
     // Rows hold still while the pointer rests on the list (including the
     // pinned Attention decision bar above it); see `ListHold`.
     let project_area: Element<'a, SidebarAction> = widget::container(
-        if model.has_project_rows() && !matches!(model.data_state, SidebarDataState::Error(_)) {
+        // Another computer's rows never hide that this one's are loading, or
+        // couldn't be.
+        if match model.data_state {
+            SidebarDataState::Ready => model.has_rows(),
+            SidebarDataState::Loading => model.has_project_rows(),
+            SidebarDataState::Error(_) => false,
+        } {
             crate::retained_subtree::view_pure(
                 SidebarProjectsProps::capture(model, state, compact, modal_open).with_width(width),
                 build_project_list,
@@ -671,7 +686,7 @@ pub(super) fn header<'a>(
             actions.push(checkouts_toggle(state, modal_open, shortcuts));
         }
     }
-    if model.has_project_rows() {
+    if model.has_rows() {
         let selected = search_toggle_lit(state);
         let search_button: Element<'a, SidebarAction> = crate::ui_controls::icon_button(
             Icon::Search,
@@ -1186,8 +1201,41 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
             modal_open,
         )
     });
+    let elsewhere = elsewhere::listed(&props.elsewhere, nav, compact);
+    let elsewhere =
+        (!elsewhere.is_empty()).then(|| elsewhere::section(&elsewhere, nav, compact, modal_open));
     let sticky_viewport = row_interaction::StickyViewport::default();
     let titles = long_titles::RowLog::default();
+    if projects.is_empty()
+        && unavailable.is_empty()
+        && let Some(elsewhere) = elsewhere
+    {
+        // Another computer's rows are matches, or what needs the user, so
+        // nothing says there are none. A list with no project of its own
+        // still offers to open one.
+        let first_folder = nav.filter == SidebarFilter::All && query.is_empty();
+        return project_scroll(
+            widget::column::with_capacity(3)
+                .spacing(if compact { space::XS } else { space::S })
+                .push_maybe(first_folder.then(|| {
+                    empty(
+                        nav,
+                        compact,
+                        modal_open,
+                        props.beside_start_page,
+                        &props.elsewhere,
+                    )
+                }))
+                .push(elsewhere)
+                .push_maybe(in_progress)
+                .padding(RowGrid::list_padding(compact))
+                .width(Length::Fill)
+                .into(),
+            nav.filter,
+            sticky_viewport,
+            titles,
+        );
+    }
     if projects.is_empty() && unavailable.is_empty() {
         let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
         return project_scroll(
@@ -1204,13 +1252,25 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
                     } else {
                         // Nothing needs the user, though agents are still at work.
                         widget::column::with_children(vec![
-                            empty(nav, compact, modal_open, props.beside_start_page),
+                            empty(
+                                nav,
+                                compact,
+                                modal_open,
+                                props.beside_start_page,
+                                &props.elsewhere,
+                            ),
                             in_progress,
                         ])
                         .into()
                     }
                 }
-                None => empty(nav, compact, modal_open, props.beside_start_page),
+                None => empty(
+                    nav,
+                    compact,
+                    modal_open,
+                    props.beside_start_page,
+                    &props.elsewhere,
+                ),
             },
             nav.filter,
             sticky_viewport,
@@ -1286,6 +1346,11 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
             widget::column::with_children(vec![column, hide_read_attention(compact, modal_open)])
                 .spacing(space::XS)
                 .into();
+    }
+    if let Some(elsewhere) = elsewhere {
+        column = widget::column::with_children(vec![column, elsewhere])
+            .spacing(if compact { space::XS } else { space::S })
+            .into();
     }
     if let Some(in_progress) = in_progress {
         column = widget::column::with_children(vec![column, in_progress])
@@ -1450,7 +1515,9 @@ pub(super) fn empty(
     compact: bool,
     modal_open: bool,
     beside_start_page: bool,
+    elsewhere: &[std::sync::Arc<ElsewhereProject>],
 ) -> Element<'static, SidebarAction> {
+    let unasked = elsewhere::unasked(elsewhere);
     let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
     let (icon_name, title, detail, action_label, action) = if searching {
         (
@@ -1471,7 +1538,7 @@ pub(super) fn empty(
             ),
             SidebarFilter::Attention => (
                 Icon::Check,
-                "Nothing needs your attention",
+                unasked.as_deref().unwrap_or("Nothing needs your attention"),
                 "Unread chats aren't listed here.",
                 "Show all",
                 SidebarAction::SetFilter(SidebarFilter::All),
@@ -1515,7 +1582,7 @@ pub(super) fn empty(
             .id(stable_id("empty.action"));
     widget::container(
         widget::row::with_children(vec![
-            design::caption(title).width(Length::Fill).into(),
+            design::caption(title.to_owned()).width(Length::Fill).into(),
             action_button.into(),
         ])
         .spacing(space::S)

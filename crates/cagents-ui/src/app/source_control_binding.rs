@@ -12,6 +12,13 @@ const MUTATION_BRIEF: Duration = Duration::from_secs(1);
 const MUTATION_EXIT_LIMIT: Duration = Duration::from_secs(120);
 
 impl Cagents {
+    /// Lets work that started under a resting pointer keep the slot it joined
+    /// the sidebar's list at.
+    pub(super) fn follow_sidebar_list(&mut self) {
+        let compact = self.projects_sidebar_mode() == SidebarMode::Compact;
+        self.sidebar_state.follow_list(&self.sidebar_model, compact);
+    }
+
     /// Rebinds the source-control panel to whatever worktree is now focused,
     /// and loads a snapshot when that is a different worktree.
     ///
@@ -31,10 +38,7 @@ impl Cagents {
         // Rows offer opening in a new slot while the workspace shows.
         self.sidebar_state
             .show_workspace_slots(self.slots_ui.installed);
-        // Work that started under a resting pointer keeps the slot it
-        // joined Working at.
-        let compact = self.projects_sidebar_mode() == SidebarMode::Compact;
-        self.sidebar_state.follow_list(&self.sidebar_model, compact);
+        self.follow_sidebar_list();
         let focus = self.sidebar_focus();
         let changed = self
             .sidebar_state

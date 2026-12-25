@@ -1039,6 +1039,8 @@ pub(super) struct ListHold {
     pub(super) in_progress: crate::interaction::hover_hold::Held<SelectionRow>,
     /// The channel and worktree rows the compact rail drew.
     pub(super) rail: BTreeSet<SelectionRow>,
+    /// The channels of other computers that the list showed.
+    pub(super) elsewhere: BTreeSet<ChannelId>,
     /// Whether the list closed with its "Hide handled" control.
     pub(super) hide_read: bool,
 }
@@ -1061,6 +1063,7 @@ impl ListHold {
                     .map(InProgressRow::row),
             ),
             hide_read: lists_kept_attention_rows(&projects),
+            elsewhere: elsewhere::listed_channels(&model.elsewhere, nav, compact).collect(),
             ..Self::default()
         };
         if compact {
@@ -1474,7 +1477,7 @@ pub(super) fn search_label_font(weight: TitleWeight) -> cosmic::iced::Font {
     }
 }
 
-pub(super) fn toggle_membership<T: Ord + Copy>(set: &mut BTreeSet<T>, value: T) {
+pub(super) fn toggle_membership<T: Ord>(set: &mut BTreeSet<T>, value: T) {
     if !set.remove(&value) {
         set.insert(value);
     }

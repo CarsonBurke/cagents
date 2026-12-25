@@ -307,6 +307,22 @@ browser pane, or a pane restored after a restart, still means this computer
 until the link is opened again. The device's SSH server must allow forwarding
 (`AllowTcpForwarding`), which it does by default.
 
+## Several computers in one window
+
+With **Settings > Experiments > Show several computers in one window**, which
+is off unless you turn it on, the sidebar also lists the projects and channels
+of your other computers, after this window's own. Each project names its
+computer, and each channel shows whether an agent in it works, waits for you
+or finished unread. Two computers with the same folder have two projects.
+
+Pressing a channel goes to it in that computer's own window, which opens if
+it's closed. Searching the sidebar finds these channels too. A computer that
+stops answering keeps its rows, dimmed, with what it had last. Its agents'
+state isn't shown until it answers again. The same goes for a computer whose
+cagents version this window can't talk to. cagents looks again by itself and
+never starts the background service of another computer only to list it. A
+computer appears once this window has reached it.
+
 ## Starting a chat on another device
 
 Once you have saved another device, the one named above a new chat's message is

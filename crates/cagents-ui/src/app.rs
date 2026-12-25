@@ -43,6 +43,7 @@ mod daemon_health_ui;
 mod daemon_recovery;
 mod daemon_stop;
 mod decision_inbox;
+mod device_activity;
 mod device_copy;
 mod device_github;
 mod device_health;
@@ -59,6 +60,7 @@ pub(crate) mod dialog_ui;
 mod dispatch;
 #[cfg(test)]
 mod dispatch_tests;
+mod elsewhere_ui;
 mod github_avatar;
 mod index_changes;
 mod ingress;
@@ -506,6 +508,7 @@ pub struct Cagents {
     daemon_health_ui: daemon_health_ui::State,
     /// Other devices' registries, in a window that shows several.
     device_mirrors: device_mirrors::State,
+    elsewhere_ui: elsewhere_ui::State,
     session: Option<SessionRuntime>,
     save_health: Option<SaveHealthState>,
     session_recovery: session_recovery::State,
@@ -1681,6 +1684,7 @@ impl Application for Cagents {
             attention_focus_epoch: 0,
             daemon_health_ui: daemon_health_ui::State::default(),
             device_mirrors: device_mirrors::State::for_window(startup.first_frame_probe),
+            elsewhere_ui: Default::default(),
             session,
             save_health,
             session_recovery: session_recovery::State::default(),
@@ -2108,16 +2112,20 @@ impl Application for Cagents {
             )
             .map(|activation| match activation.update {
                 Some(request) => Message::UiUpdate(request),
-                None => match (activation.session, activation.notice) {
-                    (Some(session), _) => Message::ActivateSession {
+                None => match activation.place {
+                    Some(instance::UiPlace::Session(session)) => Message::ActivateSession {
                         session,
                         token: activation.token,
                     },
-                    (None, Some(notice)) => Message::ActivateNotice {
+                    Some(instance::UiPlace::Channel(channel)) => Message::ActivateChannel {
+                        channel,
+                        token: activation.token,
+                    },
+                    Some(instance::UiPlace::Notice(notice)) => Message::ActivateNotice {
                         notice,
                         token: activation.token,
                     },
-                    (None, None) => Message::ActivateUi {
+                    None => Message::ActivateUi {
                         token: activation.token,
                     },
                 },
