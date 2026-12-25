@@ -6,9 +6,9 @@ use cagents::{
         Lineage, State,
         directory::{Context, Delegation},
     },
-    browser_agent::BrowserPane,
     model::{
-        BootId, BrowserRestoreFidelity, BrowserSession, CardId, HostIncarnation, HostSessionId,
+        BootId, BrowserId, BrowserRestoreFidelity, BrowserSession, CardId, HostIncarnation,
+        HostSessionId,
     },
     terminal_ipc::ProtocolError,
     workspace_model::{
@@ -57,8 +57,6 @@ struct Daemon {
     chats: Vec<chat::Session>,
     terminals: Vec<TerminalDescriptor>,
     agents: Vec<Agent>,
-    /// The pages agents opened.
-    pages: Vec<BrowserPane>,
     receipts: HashMap<uuid::Uuid, ChatCloseOutcome>,
     /// Sessions that refuse to stop.
     stuck: HashSet<TerminalId>,
@@ -116,7 +114,6 @@ impl Daemon {
             chats: Vec::new(),
             terminals: Vec::new(),
             agents: Vec::new(),
-            pages: Vec::new(),
             receipts: HashMap::new(),
             stuck: HashSet::new(),
             wakes: None,
@@ -144,46 +141,22 @@ impl Daemon {
         });
     }
 
-    /// A page in the first channel: the person's own, or one that the agent
-    /// session `opened` opened and `control` now has.
-    fn page(&mut self, opened: Option<(TerminalId, BrowserControl)>) {
+    /// A browser page in the first channel.
+    fn page(&mut self) {
         let url: url::Url = "https://example.com/".parse().unwrap();
-        let browser = BrowserId::new();
         self.show(
             0,
             "Example",
             CardKind::Browser(BrowserSession {
-                id: browser,
+                id: BrowserId::new(),
                 current_url: url.clone(),
-                history: vec![url.clone()],
+                history: vec![url],
                 history_index: 0,
                 scroll_x: 0.0,
                 scroll_y: 0.0,
                 fidelity: BrowserRestoreFidelity::UrlOnly,
             }),
         );
-        if let Some((session, control)) = opened {
-            self.pages.push(BrowserPane {
-                pane: self.model.views[0].panes.last().unwrap().id,
-                browser,
-                scope: Scope::Channel(self.channel()),
-                url,
-                title: "Example".into(),
-                control,
-                owner: "helper".into(),
-                lineage: Lineage(session),
-            });
-        }
-    }
-
-    /// Whether the first channel shows a page the calling agent doesn't
-    /// control, for which the daemon refuses to delete it.
-    fn keeps_a_page(&self) -> bool {
-        self.model.views[0].panes.iter().any(|pane| {
-            matches!(&pane.kind, CardKind::Browser(shown) if !self.pages.iter().any(|page| {
-                page.browser == shown.id && page.control == BrowserControl::Agent
-            }))
-        })
     }
 
     /// The chat of an open agent that an earlier daemon hosted.
@@ -223,11 +196,6 @@ impl Daemon {
         self.terminals.retain(|terminal| terminal.session.id != id);
         self.members.retain(|member| member.session.id != id);
         self.agents.retain(|agent| !runs_as(agent, id));
-        for page in &mut self.pages {
-            if page.lineage == Lineage(id) {
-                page.control = BrowserControl::Ended;
-            }
-        }
         for member in &mut self.members {
             if Some(member.session.id) == self.wakes {
                 member.session.state = ActivityState::Working;
@@ -267,22 +235,6 @@ impl Daemon {
                 identity: self.model.identity,
                 agents: self.agents.clone(),
             }),
-            ClientRequest::Browser(browser_agent::Request::List) => {
-                ServerResponse::Browser(browser_agent::Reply::Listed(self.pages.clone()))
-            }
-            ClientRequest::Browser(browser_agent::Request::Close { browser }) => {
-                let index = self
-                    .pages
-                    .iter()
-                    .position(|page| page.browser == browser)
-                    .unwrap();
-                let page = self.pages.remove(index);
-                assert_eq!(page.control, BrowserControl::Agent);
-                self.model.views[0]
-                    .panes
-                    .retain(|pane| pane.id != page.pane);
-                ServerResponse::Browser(browser_agent::Reply::Closed(page))
-            }
             ClientRequest::ListPage { after: None } => {
                 let mut terminals = self.terminals.clone();
                 terminals.sort_by_key(|terminal| terminal.session.id);
@@ -339,7 +291,7 @@ impl Daemon {
                     outcome: TerminalCloseResult::Closed,
                 }
             }
-            ClientRequest::EditWorkspaceModel { .. } if self.limited || self.keeps_a_page() => {
+            ClientRequest::EditWorkspaceModel { .. } if self.limited => {
                 return denied("The channel isn't this agent's to delete");
             }
             ClientRequest::EditWorkspaceModel { edit } => {
@@ -689,6 +641,8 @@ fn an_agent_stops_others_chats_as_the_person_does() {
             daemon.chat("Theirs", ActivityState::Idle, Relation::Peer),
             daemon.lost_agent("Reviewer", Origin::User),
         ];
+        // It goes with the channel, whoever opened it.
+        daemon.page();
         (daemon, stops)
     };
     let (daemon, _) = fill();
@@ -701,44 +655,6 @@ fn an_agent_stops_others_chats_as_the_person_does() {
     result.unwrap();
     assert_eq!(daemon.stopped, stops);
     assert_eq!(daemon.edits, deleted(&daemon));
-}
-
-#[test]
-fn an_agent_closes_its_helpers_pages_before_the_helper() {
-    let mut daemon = Daemon::new();
-    let helper = daemon.chat("Helper", ActivityState::Working, Relation::Child);
-    daemon.page(Some((helper, BrowserControl::Agent)));
-    let (result, daemon) = close(daemon, Authority::session("fixture-agent".into()), true);
-    result.unwrap();
-    assert!(daemon.pages.is_empty());
-    assert_eq!(daemon.stopped, [helper]);
-    assert_eq!(daemon.edits, deleted(&daemon));
-}
-
-#[test]
-fn a_page_the_agent_may_not_close_keeps_everything_running() {
-    for control in [
-        None,
-        Some(BrowserControl::Person),
-        Some(BrowserControl::Ended),
-    ] {
-        let mut daemon = Daemon::new();
-        let helper = daemon.chat("Helper", ActivityState::Working, Relation::Child);
-        daemon.shell("server");
-        daemon.page(Some((helper, BrowserControl::Agent)));
-        daemon.page(control.map(|control| (helper, control)));
-        let (result, daemon) = close(daemon, Authority::session("fixture-agent".into()), true);
-        let error = refused(result);
-        assert_eq!(error.kind, "permission_denied");
-        assert!(
-            error.message.contains("example.com") && error.message.contains("ask the person"),
-            "{}",
-            error.message
-        );
-        assert!(daemon.stopped.is_empty());
-        assert_eq!(daemon.model.views[0].panes.len(), 4, "its own page stays");
-        assert!(daemon.edits.is_empty());
-    }
 }
 
 #[test]

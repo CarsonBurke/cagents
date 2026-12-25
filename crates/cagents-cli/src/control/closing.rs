@@ -8,10 +8,9 @@ use cagents::{
         Agent, HostedSession, Operation, Origin, Reply,
         directory::{self, Member, Owner, Relation, Sessions, Shown},
     },
-    browser_agent::{self, BrowserControl},
     chat,
-    model::{BrowserId, CardKind},
-    terminal_ipc::{ChatCloseOutcome, TerminalCloseResult, capabilities::Capability},
+    model::CardKind,
+    terminal_ipc::{ChatCloseOutcome, TerminalCloseResult},
     workspace_model::views::Scope,
 };
 use std::collections::{HashMap, HashSet};
@@ -108,13 +107,6 @@ pub(super) fn lines(held: &[Held]) -> String {
         .join("\n")
 }
 
-/// A browser page shown in what is being closed.
-#[derive(Debug)]
-struct Page {
-    id: BrowserId,
-    title: String,
-}
-
 /// What to do with each session of what is being closed.
 #[derive(Debug, Default)]
 pub(super) struct Found {
@@ -125,12 +117,6 @@ pub(super) struct Found {
     pub(super) left: Vec<Held>,
     /// The session running this command, which would end before the command.
     own: Vec<Held>,
-    /// Pages the calling agent controls. They close before any session stops:
-    /// a page is the person's once the session that opened it has ended.
-    pages: Vec<Page>,
-    /// Pages the calling agent may not close. The daemon keeps a channel that
-    /// shows one from it.
-    foreign_pages: Vec<Page>,
 }
 
 impl Found {
@@ -144,8 +130,8 @@ impl Found {
             .collect()
     }
 
-    /// Refuses the whole close of `kept`, the channel or project, before it
-    /// stops anything when it holds a session this caller can't stop.
+    /// Refuses the whole close of `kept`, the channel or project, when it would
+    /// stop the session running this command.
     pub(super) fn may_stop(&self, kept: &str) -> Result<(), AppError> {
         if !self.own.is_empty() {
             return Err(AppError {
@@ -155,21 +141,6 @@ impl Found {
                     lines(&self.own)
                 ),
                 details: Some(json!({ "sessions": self.own })),
-            });
-        }
-        if !self.foreign_pages.is_empty() {
-            let titles = self
-                .foreign_pages
-                .iter()
-                .map(|page| format::plain(&page.title))
-                .collect::<Vec<_>>();
-            return Err(AppError {
-                kind: "permission_denied",
-                message: format!(
-                    "the {kept} shows browser pages that aren't yours to close, so it was kept; ask the person to close it:\n{}",
-                    titles.join("\n")
-                ),
-                details: Some(json!({ "pages": titles })),
             });
         }
         Ok(())
@@ -201,8 +172,6 @@ pub(super) struct Closing {
     /// Whether the caller agreed to stop what still runs.
     confirmed: bool,
     stopped: Vec<Held>,
-    /// Titles of the agent's own pages closed so far.
-    closed_pages: Vec<String>,
     rounds: usize,
 }
 
@@ -212,14 +181,13 @@ impl Closing {
             authority,
             confirmed,
             stopped: Vec::new(),
-            closed_pages: Vec::new(),
             rounds: 0,
         }
     }
 
-    /// The sessions shown in the views `closes` picks and in no other, those
-    /// the daemon places there without a pane, and the pages shown there. The
-    /// daemon decides which of the sessions an agent may stop.
+    /// The sessions shown in the views `closes` picks and in no other, and
+    /// those the daemon places there without a pane. The daemon decides which
+    /// of them an agent may stop.
     pub(super) fn find(
         &self,
         client: &mut ControlClient,
@@ -232,14 +200,10 @@ impl Closing {
         let sessions = sessions(client, self.authority.clone())?;
         let chats = client.list_chats().map_err(protocol_error)?;
         let terminals = client.list().map_err(protocol_error)?;
-        // The person's own shell carries a session's authority as well.
-        let agent =
-            self.authority.token().is_some() && !client.supports(Capability::PersonStanding);
 
         let mut shown = HashMap::new();
         let mut elsewhere = HashSet::new();
         let mut saved = Vec::new();
-        let mut pages = Vec::new();
         for view in &model.views {
             let closing = closes(&view.scope);
             for pane in &view.panes {
@@ -254,15 +218,6 @@ impl Closing {
                         ]
                     }
                     CardKind::Terminal(terminal) => [Some(terminal.id), None],
-                    CardKind::Browser(page) => {
-                        if closing {
-                            pages.push(Page {
-                                id: page.id,
-                                title: pane.shown_title().to_owned(),
-                            });
-                        }
-                        continue;
-                    }
                     _ => continue,
                 };
                 for id in ids.into_iter().flatten() {
@@ -299,12 +254,6 @@ impl Closing {
         };
 
         let mut found = Found::default();
-        if agent && !pages.is_empty() {
-            let controlled = controlled_pages(client)?;
-            (found.pages, found.foreign_pages) = pages
-                .into_iter()
-                .partition(|page| controlled.contains(&page.id));
-        }
         let mut hosted = chats.iter().map(|chat| chat.id).collect::<HashSet<_>>();
         let mut sources = HashSet::new();
         for chat in chats {
@@ -405,9 +354,7 @@ impl Closing {
         found: Found,
         kept: &str,
     ) -> Result<(), AppError> {
-        let Found {
-            stop: held, pages, ..
-        } = found;
+        let held = found.stop;
         if self.rounds == ROUNDS {
             return Err(AppError {
                 kind: "conflict",
@@ -420,14 +367,10 @@ impl Closing {
         }
         self.rounds += 1;
         let mut held = held.into_iter();
-        let mut pages = Some(pages);
         while let Some(next) = held.next() {
             if !self.confirmed {
                 let waiting = std::iter::once(&next).chain(held.as_slice());
                 self.still_quiet(client, waiting, kept)?;
-            }
-            if let Some(pages) = pages.take() {
-                self.close_pages(client, pages)?;
             }
             if let Err(reason) = next.end(client) {
                 let title = format::plain(&next.title);
@@ -480,43 +423,15 @@ impl Closing {
         })
     }
 
-    fn close_pages(
-        &mut self,
-        client: &mut ControlClient,
-        pages: Vec<Page>,
-    ) -> Result<(), AppError> {
-        for page in pages {
-            // Like `browser close`, this may wait for the person to allow it.
-            match client
-                .browser_awaiting_approval(browser_agent::Request::Close { browser: page.id })
-            {
-                Ok(_) => self.closed_pages.push(page.title),
-                // Someone else closed it first.
-                Err(ControlError::Remote { message, .. })
-                    if browser_agent::refusals::kind(&message) == Some("not_found") => {}
-                Err(error) => return Err(protocol_error(error)),
-            }
-        }
-        Ok(())
-    }
-
-    /// `error`, saying what this close had stopped and closed before it.
+    /// `error`, saying what this close had stopped before it.
     pub(super) fn told(&self, mut error: AppError) -> AppError {
-        if self.stopped.is_empty() && self.closed_pages.is_empty() {
+        if self.stopped.is_empty() {
             return error;
         }
         error.message.push_str(&self.stopped_lines());
-        if !self.closed_pages.is_empty() {
-            let titles = self.closed_pages.iter().map(|title| format::plain(title));
-            error.message.push_str("\nclosed pages:\n");
-            error
-                .message
-                .push_str(&titles.collect::<Vec<_>>().join("\n"));
-        }
         let details = error.details.get_or_insert_with(|| json!({}));
         if let Value::Object(details) = details {
             details.insert("stopped".into(), json!(self.stopped));
-            details.insert("closed_pages".into(), json!(self.closed_pages));
         }
         error
     }
@@ -618,24 +533,6 @@ fn sessions(client: &mut ControlClient, authority: Authority) -> Result<Sessions
         Reply::Context(context) => Ok(context.into_sessions()),
         _ => Err(AppError::new(
             "sessions",
-            "Unexpected reply from the background service",
-        )),
-    }
-}
-
-/// The browser pages the calling agent may close.
-fn controlled_pages(client: &mut ControlClient) -> Result<HashSet<BrowserId>, AppError> {
-    match client
-        .browser(browser_agent::Request::List)
-        .map_err(protocol_error)?
-    {
-        browser_agent::Reply::Listed(pages) => Ok(pages
-            .into_iter()
-            .filter(|page| page.control == BrowserControl::Agent)
-            .map(|page| page.browser)
-            .collect()),
-        _ => Err(AppError::new(
-            "browsers",
             "Unexpected reply from the background service",
         )),
     }
