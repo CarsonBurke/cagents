@@ -741,6 +741,26 @@ impl Handle {
             Owner::Remote(remote) => remote.interrupt_turn(turn.generation),
         }
     }
+    /// Whether the conversation's owner knows [`Self::stop_task`].
+    pub fn stops_tasks(&self) -> bool {
+        match &self.0 {
+            Owner::Local(_) => true,
+            Owner::Remote(remote) => remote.state().stops_one_task,
+        }
+    }
+    /// Stops the one task the snapshot's `left_running` lists as `item`, and
+    /// waits up to 10 seconds to hear how that went.
+    pub fn stop_task(&self, item: String) -> Result<(), Rejection> {
+        if !self.stops_tasks() {
+            return Err(Rejection::Refused(
+                "This chat can't stop one command until its agent is restarted".into(),
+            ));
+        }
+        match &self.0 {
+            Owner::Local(local) => local.stop_task(item),
+            Owner::Remote(remote) => remote.stop_task(item),
+        }
+    }
     pub fn update_native_source(
         &self,
         source: chat::Session,

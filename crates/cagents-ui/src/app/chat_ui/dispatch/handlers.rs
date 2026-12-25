@@ -470,6 +470,7 @@ impl Cagents {
                         Task::none()
                     },
                     self.list_chat_models(target.card),
+                    self.ask_stops_left_running(target),
                     self.resume_current_find(target, true),
                     // A command waiting for the turn a message
                     // starts goes once the conversation shows it.

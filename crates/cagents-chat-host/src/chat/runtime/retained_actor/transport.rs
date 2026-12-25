@@ -215,6 +215,9 @@ enum InputPayload {
     InterruptTurn {
         generation: u64,
     },
+    /// Stops one task left running. Only a helper that publishes
+    /// [`Resident::stops_one_task`] is sent it.
+    StopTask(String),
     /// An answer given in the person's place. A helper that predates it
     /// refuses it as unsupported, which leaves the request for the person.
     Reviewed(Box<chat::ReviewedAnswer>),
@@ -395,6 +398,11 @@ pub struct Resident {
     /// and is never asked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stops_one_turn: bool,
+    /// Whether the helper can be asked to stop one task left running
+    /// ([`InputPayload::StopTask`]). One that predates it reports false, and
+    /// is never asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stops_one_task: bool,
     /// The last confirmed turn known to have ended. A helper that predates
     /// it reports none, so no Stop is held back from its conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1004,6 +1012,7 @@ impl RemoteActor {
             scheduled_turn: Some(false),
             parent_turn: Some(false),
             stops_one_turn: true,
+            stops_one_task: true,
             ended_turn: None,
             work_hold: None,
             account_reports: Vec::new(),

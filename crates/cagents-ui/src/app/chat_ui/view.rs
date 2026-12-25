@@ -14,6 +14,7 @@ mod request_plan;
 mod request_view;
 mod runtime_view;
 mod schedule;
+mod task_stops;
 mod transcript_memo;
 mod turn_view;
 use composer_view::send_changes_control;
@@ -27,6 +28,7 @@ pub(super) use schedule::{ScheduleStop, stop_prompt};
 pub(in crate::app) use schedule::{
     changes_at as schedule_changes_at, row_headline as schedule_row_headline,
 };
+pub(super) use task_stops::TaskStops;
 pub(super) use transcript_memo::{DirtyTranscript, TranscriptMemo};
 
 #[derive(Clone, Copy)]

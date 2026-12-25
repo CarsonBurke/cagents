@@ -2144,6 +2144,7 @@ impl Runtime {
             branch_picker: false,
             sending_now: None,
             schedule_stops: Vec::new(),
+            task_stops: view::TaskStops::default(),
             stopped_turn: None,
             schedule_shown: None,
             changes: changes::State::default(),

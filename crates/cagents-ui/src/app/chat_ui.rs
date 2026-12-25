@@ -4530,6 +4530,9 @@ pub(super) struct Runtime {
     stopped_turn: Option<status::StoppedTurn>,
     /// The scheduled run whose details the inspector shows beneath its row.
     schedule_shown: Option<view::ScheduleStop>,
+    /// The commands left running that the reader pressed Stop for, and what
+    /// became of each.
+    task_stops: view::TaskStops,
     changes: changes::State,
     /// Joins the parts of a long message back into one before presentation.
     logical_prose: logical_prose::State,

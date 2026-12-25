@@ -1089,6 +1089,8 @@ enum Pending {
     QueueList,
     /// The commands still running past their turns.
     Terminals,
+    /// Ending one of them, whose answer says whether it ended.
+    StopTerminal,
     ChildResume(String),
     ChildUnsubscribe(String),
     ChildRpc {
