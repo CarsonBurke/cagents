@@ -29,6 +29,8 @@ pub use identity::load_or_create as load_or_create_id;
 pub(crate) use identity::local_handshake;
 pub use identity::{DeviceId, IdentityError, offer_local_identity, resolve_local_device_id};
 pub use key::{DeviceKey, DeviceUnavailable};
+#[cfg(feature = "ui")]
+pub mod lingering;
 mod multiplex;
 #[cfg(test)]
 mod no_start_tests;
@@ -2017,13 +2019,27 @@ pub fn run_cli(
     arguments: &'static str,
     input: Vec<u8>,
 ) -> io::Result<crate::process::ProcessOutput> {
+    run_command(
+        device,
+        remote_cli_command(&device.executable, arguments),
+        input,
+    )
+}
+
+/// Runs `command`, as the device's shell reads it, on `device`; see
+/// [`run_cli`].
+fn run_command(
+    device: &Device,
+    command: String,
+    input: Vec<u8>,
+) -> io::Result<crate::process::ProcessOutput> {
     validate(device)?;
     // A master this left behind would hold the output open, too.
     let ssh = lone_ssh();
     let mut spec = crate::process::CommandSpec::new(ssh.get_program())
         .args(ssh.get_args())
         .args(["--", device.host.as_str()])
-        .arg(remote_cli_command(&device.executable, arguments))
+        .arg(command)
         .stdin(input)
         .timeout(CLI_TIMEOUT)
         .output_limits(CLI_OUTPUT_LIMIT, CLI_OUTPUT_LIMIT);
