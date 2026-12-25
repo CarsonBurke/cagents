@@ -121,6 +121,7 @@ class NewWorkRunTest {
                 WorkStarter(computer, { "id-${++minted}" }, kept?.memory ?: StartMemory()), kept?.error, finished,
                 StartOptions(scope, { _, _, fresh -> WorkOptions().also { if (!fresh) optionReads++ } }, { it.message.orEmpty() }), { it.message.orEmpty() },
                 { started, _ -> shown += started.agent }, keep, { agent, _ -> used += agent },
+                target.about,
             )
         }
 
@@ -491,5 +492,17 @@ class NewWorkRunTest {
         assertNotNull(starts.takeOver("new-chat/c1", "c"))
         assertEquals(setOf("c"), disk.held.keys)
         assertEquals<KeptStart?>(starts.read("c"), StartsUnderWay(disk) { 1 }.read("c"))
+    }
+
+    @Test
+    fun aChatAboutAPieceOfWorkBeginsByNamingItOnce() = runTest {
+        val app = app()
+        fun open(sheet: String) = app.runs.open(NewWorkTarget(sheet, null, about = "https://example.com/pull/7"), DESK).also { advanceUntilIdle() }
+        val run = open("one")
+        assertEquals("https://example.com/pull/7\n\n", run.prompt)
+        type(run, run.prompt + "Is it safe?")
+        app.runs.close("one")
+        advanceUntilIdle()
+        assertEquals("https://example.com/pull/7\n\nIs it safe?", open("two").prompt)
     }
 }

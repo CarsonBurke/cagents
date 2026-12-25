@@ -742,6 +742,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             onStarted = ::followStart,
             keep = keep,
             onUsed = { agent, offered -> startedWith.write(settings.value.computerId, lastStart().then(agent, offered).encode()) },
+            about = target.about,
         )
     }
 

@@ -209,26 +209,13 @@ fun ConversationScreen(
             }
         },
     ) { padding ->
-        // The sheet closes when the conversation can no longer be changed. It
-        // outlives a rotation or theme change, and goes with the screen's watch.
-        val changeable = conversation?.loaded == true && conversation.ended == null && !state.exited && state.readOnly == null
-        LaunchedEffect(changeable) { if (!changeable) watch.sheet = null }
-        val photoLimit = photoLimit(view.capabilities)
+        ComposerSheets(vm, session, view, live, watch)
         // Put here by the person from another app's share sheet. Until the
         // computer has said it takes only one photo, it isn't held to that.
         val given by vm.sharedGiven.collectAsStateWithLifecycle()
         val context = LocalContext.current
-        val room = if (view.capabilities.updateFor(Feature.MultipleImages) == null) MAX_UPLOAD_IMAGES else photoLimit
+        val room = if (view.capabilities.updateFor(Feature.MultipleImages) == null) MAX_UPLOAD_IMAGES else photoLimit(view.capabilities)
         LaunchedEffect(watch, given) { watch.addShared(context, room) }
-        val photos = rememberPhotoSources(watch.attached, photoLimit, vm::tell)
-        val chooseFiles = rememberFilePicker(watch.attached, photoLimit, vm::tell)
-        if (changeable) {
-            when (watch.sheet) {
-                ChatSheet.Add -> ComposerSheet(vm, session, conversation, view.capabilities, live, watch, photos, photoLimit, chooseFiles)
-                ChatSheet.Model -> ChatModelSheet(vm, session, conversation, live) { watch.sheet = null }
-                null -> Unit
-            }
-        }
         Box(Modifier.fillMaxSize().padding(padding)) {
             when {
                 conversation == null || (!conversation.loaded && conversation.ended == null) ->
@@ -240,6 +227,25 @@ fun ConversationScreen(
                 ) { follow = it }
             }
         }
+    }
+}
+
+/** What the message box of a conversation opens: photos, files and settings, and its models. */
+@Composable
+internal fun ComposerSheets(vm: MainViewModel, session: String, view: ConversationView, live: Boolean, watch: ConversationWatch) {
+    val conversation = view.conversation
+    // The sheet closes when the conversation can no longer be changed. It
+    // outlives a rotation or theme change, and goes with the screen's watch.
+    val changeable = conversation?.loaded == true && conversation.ended == null && conversation.state.run { !exited && readOnly == null }
+    LaunchedEffect(changeable) { if (!changeable) watch.sheet = null }
+    val photoLimit = photoLimit(view.capabilities)
+    val photos = rememberPhotoSources(watch.attached, photoLimit, vm::tell)
+    val chooseFiles = rememberFilePicker(watch.attached, photoLimit, vm::tell)
+    if (conversation == null || !changeable) return
+    when (watch.sheet) {
+        ChatSheet.Add -> ComposerSheet(vm, session, conversation, view.capabilities, live, watch, photos, photoLimit, chooseFiles)
+        ChatSheet.Model -> ChatModelSheet(vm, session, conversation, live) { watch.sheet = null }
+        null -> Unit
     }
 }
 
@@ -532,20 +538,13 @@ private fun BottomPanel(
     }
     // Answered or withdrawn: the next decision opens as a sheet again.
     LaunchedEffect(requests.isEmpty()) { if (requests.isEmpty()) decisions.replying = false }
-    val waiting by watch.limitWaits.state.collectAsStateWithLifecycle()
     LaunchedEffect(watch.showDraft) {
         if (watch.showDraft) {
             decisions.replying = requests.isNotEmpty()
             watch.showDraft = false
         }
     }
-    val blocked = state.readOnly ?: when {
-        conversation.ended != null -> "This chat can't be followed right now."
-        // A chat waits for usage without its agent, which the computer starts again.
-        state.exited && waiting.wait != null -> "Its agent has stopped."
-        state.exited -> "This chat has ended."
-        else -> null
-    }
+    val blocked = whyClosed(conversation, watch)
     val deciding = requests.isNotEmpty() && blocked == null && !decisions.replying
 
     // On the chat's own ground: the message box is what stands out.
@@ -573,27 +572,59 @@ private fun BottomPanel(
             }
             Column(Modifier.clearOfSides()) {
                 if (requests.isNotEmpty() && blocked == null) DecisionReminder(requests, decisions)
-
-                // Also for one that has ended: it may be why, and may go on by itself.
-                if (state.readOnly == null) limited()
-
-                if (blocked == null) UnconfirmedNotice(vm, session, watch, connected, visible)
-                SendAgainDialog(vm, watch, connected && blocked == null, onSent)
-
-                if (state.queued.isNotEmpty()) QueuedMessages(vm, session, state, caps, connected)
-
-                if (blocked != null) {
-                    Text(
-                        blocked,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
-                    )
-                } else {
-                    Composer(vm, session, conversation, connected, caps, provider, watch, waiting = requests.isNotEmpty(), onSent)
-                }
+                WritingPanel(vm, session, conversation, provider, connected, visible, caps, watch, blocked, limited, onSent)
             }
         }
+    }
+}
+
+/** Why [conversation] takes no message now, or null when it does. */
+@Composable
+private fun whyClosed(conversation: Conversation, watch: ConversationWatch): String? {
+    val waiting by watch.limitWaits.state.collectAsStateWithLifecycle()
+    val state = conversation.state
+    return state.readOnly ?: when {
+        conversation.ended != null -> "This chat can't be followed right now."
+        // A chat waits for usage without its agent, which the computer starts again.
+        state.exited && waiting.wait != null -> "Its agent has stopped."
+        state.exited -> "This chat has ended."
+        else -> null
+    }
+}
+
+/** The message box of [conversation], beneath what is known of the messages before; or why it is [blocked]. */
+@Composable
+internal fun WritingPanel(
+    vm: MainViewModel,
+    session: String,
+    conversation: Conversation,
+    provider: String?,
+    connected: Boolean,
+    visible: Boolean,
+    caps: Capabilities,
+    watch: ConversationWatch,
+    blocked: String? = whyClosed(conversation, watch),
+    limited: @Composable () -> Unit,
+    onSent: () -> Unit,
+) {
+    val state = conversation.state
+    // Also for one that has ended: it may be why, and may go on by itself.
+    if (state.readOnly == null) limited()
+
+    if (blocked == null) UnconfirmedNotice(vm, session, watch, connected, visible)
+    SendAgainDialog(vm, watch, connected && blocked == null, onSent)
+
+    if (state.queued.isNotEmpty()) QueuedMessages(vm, session, state, caps, connected)
+
+    if (blocked != null) {
+        Text(
+            blocked,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+        )
+    } else {
+        Composer(vm, session, conversation, connected, caps, provider, watch, waiting = state.requests.isNotEmpty(), onSent)
     }
 }
 
@@ -731,7 +762,7 @@ private fun SendAgainDialog(vm: MainViewModel, watch: ConversationWatch, enabled
 }
 
 @Composable
-private fun Notice(text: String, error: Boolean = false, action: String? = null, onAction: () -> Unit = {}) {
+internal fun Notice(text: String, error: Boolean = false, action: String? = null, onAction: () -> Unit = {}) {
     Surface(
         color = if (error) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
         contentColor = if (error) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer,

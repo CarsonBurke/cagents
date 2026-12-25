@@ -7,12 +7,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
@@ -40,6 +45,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -91,6 +97,7 @@ import dev.cagents.mobile.client.WorkReading
 import dev.cagents.mobile.client.WorkStep
 import dev.cagents.mobile.client.WorkSteps
 import dev.cagents.mobile.client.allowToMerge
+import dev.cagents.mobile.client.atWork
 import dev.cagents.mobile.client.committedCount
 import dev.cagents.mobile.client.everyFile
 import dev.cagents.mobile.client.pairAgainToPublish
@@ -149,8 +156,11 @@ internal class WorkItemModel(private val vm: MainViewModel, id: String) : ViewMo
     /** The step whose sheet is open. */
     var open: WorkStep? by mutableStateOf(null)
 
-    /** What the agents on it last said as they finished, by session, once the page has taken that as read. */
-    var news: Map<String, String> by mutableStateOf(emptyMap())
+    /**
+     * The sessions on it that finished, once the page has taken that as
+     * read, and what each said last, where the computer sends that.
+     */
+    var news: Map<String, String?> by mutableStateOf(emptyMap())
 
     /** What the person has typed for a commit, kept while its sheet is closed or the computer is away. */
     internal var commitDraft by mutableStateOf(CommitDraft())
@@ -271,6 +281,9 @@ fun WorkItemScreen(
     more: Boolean = false,
     /** Which of the list it is, as "2 of 5"; null when it was opened by itself. */
     position: String? = null,
+    onUsage: () -> Unit = {},
+    /** Starts a chat in its project, about the work the text names; null where the phone can't start any. */
+    onStart: ((project: String, about: String) -> Unit)? = null,
 ) {
     FollowWork(vm)
     val link by vm.link.collectAsStateWithLifecycle()
@@ -289,7 +302,7 @@ fun WorkItemScreen(
     val seen = shown && link.live && lifecycle == Lifecycle.State.RESUMED
     LaunchedEffect(seen, finished) {
         if (!seen || finished.isEmpty()) return@LaunchedEffect
-        model.news += finished.mapNotNull { entry -> entry.session?.id?.let { id -> entry.detail?.let { id to it } } }
+        model.news += finished.mapNotNull { entry -> entry.session?.let { it.id to entry.detail?.takeIf { said -> said != it.failure } } }
         // A problem its session reports as well is news still.
         vm.clear(finished.map { it.copy(problem = null) })
     }
@@ -326,6 +339,19 @@ fun WorkItemScreen(
     question?.takeIf { model.merge.open }?.let {
         MergeSheet(model.merge, it, it.offer?.number ?: item?.pullRequest?.number ?: 0, gone, unpushed = item?.unpushed == true, live = link.live)
     }
+    // Its agent is written to from here, so reading on takes no way back from its chat.
+    var writingTo by rememberSaveable { mutableStateOf<String?>(null) }
+    val open = item != null && !gone
+    val agentsOn = remember(sessions, open) { if (open) messageable(sessions) else emptyList() }
+    writingTo?.takeIf { shown && item != null }?.let { session ->
+        MessageSheet(
+            vm, session,
+            opening = remember(session) { item?.let { namesWork(it, session, work.work?.items.orEmpty()) } },
+            onOpenChat = { onOpenSession(session) },
+            onUsage = onUsage,
+            onClose = { writingTo = null },
+        )
+    }
     CompositionLocalProvider(LocalLive provides link.live, LocalClockAhead provides link.clockAhead) {
         Scaffold(
             modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
@@ -333,8 +359,20 @@ fun WorkItemScreen(
             bottomBar = {
                 val next = steps.next.takeIf { publishes && listed != null }
                 val merges = mergeButton.takeIf { link.merge } ?: MergeButton.None
-                if (next?.steps?.isNotEmpty() == true || merges != MergeButton.None) {
-                    StepBar(next, merges, mergeUnderWay = question?.doing == MergeQuestion.Doing.Merging, enabled = link.live && steps.taking == null, onMerge = model::openMerge) { model.open = it }
+                val takesStep = next?.steps?.isNotEmpty() == true || merges != MergeButton.None
+                // One with an agent still on it, though in a terminal, needs no other.
+                val about = (reading.pullRequest?.url ?: item?.pullRequest?.url)?.takeIf(::isWebAddress) ?: item?.branch
+                val start = if (onStart == null || item == null || about == null || !open || !link.canStartChat || sessions.any { !it.exited }) null else ({ onStart(item.project, about) })
+                val writes = agentsOn.isNotEmpty() || start != null
+                if (writes || takesStep) {
+                    Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
+                        Column(if (takesStep) Modifier else Modifier.windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)).padding(bottom = 8.dp)) {
+                            MessageBar(agentsOn, enabled = link.live, onAnswer = { onOpenSession(it.id) }, onStart = start) { writingTo = it.id }
+                            if (takesStep) {
+                                StepBar(next, merges, mergeUnderWay = question?.doing == MergeQuestion.Doing.Merging, enabled = link.live && steps.taking == null, onMerge = model::openMerge) { model.open = it }
+                            }
+                        }
+                    }
                 }
             },
             topBar = {
@@ -442,8 +480,8 @@ private fun Page(
     /** It has left the computer's list since, and not because its project was closed or couldn't be read. */
     gone: Boolean,
     sessions: List<Session>,
-    /** What those that finished said last; see [WorkItemModel.news]. */
-    news: Map<String, String>,
+    /** Those that finished, and what they said last; see [WorkItemModel.news]. */
+    news: Map<String, String?>,
     /** What stands in the way of committing, pushing or opening its pull request. */
     note: String?,
     bottom: Dp,
@@ -494,9 +532,9 @@ private fun Page(
         fun agents(some: List<Session>) = items(some, key = { "session/${it.id}" }, contentType = { "session" }) { session ->
             Column {
                 SessionRow(session, session.worktree, channel = null, selected = false, now = now, onOpen = onOpenSession, showProvider = true)
-                news[session.id]?.takeIf { it != summary }?.let {
+                if (session.id in news && !session.atWork && !session.waiting) {
                     Text(
-                        it,
+                        news[session.id] ?: "Finished since you last looked",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 4,

@@ -138,22 +138,25 @@ internal data class NewWorkTarget(
     val channel: String? = null,
     /** The computer it starts on, by its ID. */
     val computer: String = "",
+    /** The work it is about, as its first message begins by naming it. */
+    val about: String? = null,
 ) {
     /**
      * What its first message is kept as while it isn't sent, beside the
      * conversations' own drafts: one for a new channel, whichever project it
-     * ends up in, and one for each channel an agent is added to.
+     * ends up in, one for each channel an agent is added to, and one for
+     * each piece of work a chat is started about.
      */
-    val draft: String get() = if (channel == null) "new-chat" else "new-chat/$channel"
+    val draft: String get() = listOfNotNull("new-chat", channel, about?.let { "about $it" }).joinToString("/")
 
     companion object {
-        fun of(project: String?, channel: String? = null, computer: String) =
-            NewWorkTarget(UUID.randomUUID().toString(), project, channel, computer)
+        fun of(project: String?, channel: String? = null, computer: String, about: String? = null) =
+            NewWorkTarget(UUID.randomUUID().toString(), project, channel, computer, about)
 
         val Saver: Saver<NewWorkTarget?, Any> = listSaver(
-            save = { target -> target?.let { listOf(it.sheet, it.project.orEmpty(), it.channel.orEmpty(), it.computer) }.orEmpty() },
+            save = { target -> target?.let { listOf(it.sheet, it.project.orEmpty(), it.channel.orEmpty(), it.computer, it.about.orEmpty()) }.orEmpty() },
             restore = { saved ->
-                if (saved.size != 4) null else NewWorkTarget(saved[0], saved[1].ifEmpty { null }, saved[2].ifEmpty { null }, saved[3])
+                if (saved.size != 5) null else NewWorkTarget(saved[0], saved[1].ifEmpty { null }, saved[2].ifEmpty { null }, saved[3], saved[4].ifEmpty { null })
             },
         )
     }
@@ -324,6 +327,8 @@ internal class NewWorkRun(
     private val keep: suspend (StartMemory, error: String?) -> Unit,
     /** The chat started as this where the computer offered that, for the next one to start as too. */
     private val onUsed: (AgentChoice, WorkOptions) -> Unit = { _, _ -> },
+    /** What the first message begins with while nothing of it is written; see [NewWorkTarget.about]. */
+    about: String? = null,
 ) {
     /** The first message being written. */
     var input by mutableStateOf(TextFieldValue())
@@ -380,7 +385,8 @@ internal class NewWorkRun(
         if (finished?.sent(kept.text, kept.images, kept.files.map(drafts::outgoing)) == true) {
             sent()
         } else {
-            input = TextFieldValue(kept.text, TextRange(kept.text.length))
+            val text = kept.text.ifBlank { about?.let { "$it\n\n" }.orEmpty() }
+            input = TextFieldValue(text, TextRange(text.length))
             attached.restore(kept)
         }
         restored = true
