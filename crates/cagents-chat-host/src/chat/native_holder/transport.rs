@@ -1128,8 +1128,8 @@ fn connect(record: &Record) -> Result<UnixStream, String> {
     {
         return Err("Native holder discovery evidence changed".into());
     }
-    let control =
-        crate::daemon::holder_registry::connect(&socket).map_err(|error| error.to_string())?;
+    let control = crate::daemon::holder_registry::connect_until(&socket, Instant::now() + TIMEOUT)
+        .map_err(|error| error.to_string())?;
     let credentials = peer(&control)?;
     if !is_peer(credentials, &record.holder) || !record.holder.is_current() {
         return Err("Native holder endpoint belongs to another process".into());

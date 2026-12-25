@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::model::TerminalId;
+use crate::{model::TerminalId, terminal_ipc::capabilities::read_hello};
 
 #[test]
 fn command_run_refuses_an_unavailable_command_without_launching() {
