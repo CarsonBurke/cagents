@@ -673,11 +673,7 @@ mod tests {
                     }
                 }
                 let runtime = chat_runtime(window.app, card);
-                assert_eq!(
-                    runtime.composer.text().trim(),
-                    "Half a message",
-                    "{key:?}"
-                );
+                assert_eq!(runtime.composer.text().trim(), "Half a message", "{key:?}");
                 assert!(runtime.queued.is_none(), "{key:?}");
                 assert!(runtime.commands.is_idle(), "{key:?}");
                 assert_eq!(
