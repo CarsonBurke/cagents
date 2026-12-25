@@ -2131,7 +2131,8 @@ impl widget::menu::Action for RunCommand<'_> {
 
     fn message(&self) -> Message {
         action(if self.copy {
-            Action::Copy(self.target, self.first.clone(), CopyPart::Text)
+            // Its first item can hold several of them, all in these words.
+            Action::Copy(self.target, self.first.clone(), CopyPart::Step(0))
         } else {
             Action::ToggleTurn(self.target, self.key.to_owned())
         })

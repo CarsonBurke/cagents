@@ -1171,6 +1171,43 @@ fn a_message_groups_state_counts_what_its_verb_does_not_and_fits_its_row() {
     assert_eq!(many.trailing(None).mark, Some(disclosure::Mark::Attention));
 }
 
+/// A folded group's messages share their words, so its Copy takes them once,
+/// also where its first command sent several of them.
+#[test]
+fn copying_a_group_of_messages_takes_their_words_once() {
+    let send = |id, line| {
+        let mut item = running_command(id, line);
+        if let ItemContent::Command { status, .. } = &mut item.content {
+            *status = ToolStatus::Succeeded;
+        }
+        item
+    };
+    let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[
+        send(
+            "both",
+            "cagents send bf9d5bc6 'Built' && cagents send 85652355 'Built'",
+        ),
+        send("third", "cagents send 0badc0de 'Built'"),
+    ]);
+    for item in &runtime.snapshot.items {
+        let first = runtime.row_target(item);
+        let command = RunCommand {
+            target: runtime.target,
+            key: "run",
+            first: &first,
+            copy: true,
+        };
+        let Message::ChatUi(Action::Copy(_, row, part)) = widget::menu::Action::message(&command)
+        else {
+            panic!("a copy");
+        };
+        assert_eq!(
+            runtime.inline_copy_text(&row, part).as_deref(),
+            Some("Built")
+        );
+    }
+}
+
 /// A message that went says so, though the command that sent it was then
 /// stopped at something else.
 #[test]
