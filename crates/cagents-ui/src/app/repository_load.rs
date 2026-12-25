@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use crate::github::{GitHubAvailability, GitHubService};
 use crate::model::{Existence, ProjectId, ProjectKind, ProjectState, WorktreeState};
-use crate::repository::{CancellationToken, RepositoryInfo, RepositoryService};
+use crate::repository::{
+    CancellationToken, RepositoryInfo, RepositoryService, StatusSnapshot, WorktreeRecord,
+};
 use crate::sidebar::{SidebarDataState, SidebarModel, SidebarProject};
 
 use super::worktree_pr_refresh::LoadedRepository;
