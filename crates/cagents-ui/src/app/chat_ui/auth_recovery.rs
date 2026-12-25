@@ -471,6 +471,7 @@ pub(super) fn view(
     let mut captions = Vec::new();
     let mut accounts = None;
     if let Some(recovery) = recovery {
+        let pane_enabled = enabled;
         // Once signed in again, the chat stays on its account.
         let elsewhere = recovery.continue_on.filter(|_| !unread);
         let enabled = enabled && runtime.recovery_available() && !recovery.signing_in && !going;
@@ -522,9 +523,9 @@ pub(super) fn view(
             }
         }
         if let Some(elsewhere) = &elsewhere {
-            controls.push(elsewhere.button(target, false, enabled));
+            controls.push(elsewhere.button(target, false, pane_enabled));
             controls.extend(elsewhere.cancel(target));
-            accounts = elsewhere.list(target, enabled);
+            accounts = elsewhere.list(target, pane_enabled);
         }
         if let Some(detail) = recovery.login_change {
             captions.push(format!("{detail} Open Accounts to accept that login, or sign in to the expected account before resuming."));

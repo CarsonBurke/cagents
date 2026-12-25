@@ -175,6 +175,9 @@ struct Said {
     /// What follows.
     next: String,
     presses: Vec<(&'static str, LimitWaitChange)>,
+    /// Whether the chat's own account is still out of usage (so continuing on
+    /// another account is the main recovery action).
+    still_out: bool,
 }
 
 /// What to say of `view`. `limit` is the summary of the limit reported, and
@@ -258,10 +261,12 @@ fn said(
             vec![start],
         ),
     };
+    let still_out = !back && matches!(view.state, LimitWaitState::Waiting | LimitWaitState::Ended);
     Said {
         what,
         next,
         presses,
+        still_out,
     }
 }
 
@@ -559,7 +564,7 @@ impl Runtime {
         let offer = ways.offer.as_ref();
         // An account with room answers it now, so it comes first.
         let mut buttons: Vec<Element<'static, Message>> = offer
-            .map(|offer| offer.button(self.target, true, enabled))
+            .map(|offer| offer.button(self.target, said.still_out, enabled))
             .into_iter()
             .collect();
         // The line's own way to stop it does the same.
