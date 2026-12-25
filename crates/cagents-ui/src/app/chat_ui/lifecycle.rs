@@ -3294,6 +3294,9 @@ impl Cagents {
                 false
             }
             _ if self.chat_out_of_reach(card) => false,
+            // Its page is only the saved conversation: the agent connecting
+            // behind it may be at work.
+            Some(CardRuntime::Chat(_)) if self.chat_opens_to_page(card) => false,
             // A pane whose provider stopped, or that was told why it can't
             // be brought back, says so already, and closing is how the
             // reader clears it.
