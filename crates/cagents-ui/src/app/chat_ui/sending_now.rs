@@ -218,7 +218,7 @@ mod tests {
         let (mut app, card, target, _handle) = sending(&["First"]);
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.age_send_now(PATIENCE);
-        runtime.stopped_turn = Some(runtime.snapshot.turn_generation);
+        drop(runtime.stop_pressed(runtime.snapshot.turn_generation));
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.queue_title(1), "Queued · 1 · not gone yet");
         assert_eq!(
