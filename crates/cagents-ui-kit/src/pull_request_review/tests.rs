@@ -3849,7 +3849,7 @@ fn going_on_from_a_half_written_comment_leads_back_to_it() {
     discuss(&mut state, Discussion::Composer(write));
     let leads_back = |state: &State| {
         state
-            .left_draft_notice(false)
+            .left_draft_notice(false, crate::repository_widget::CommentRoom::Shown)
             .map(element_texts)
             .is_some_and(|texts| texts[0] == "Your comment on c.rs isn’t sent yet.")
     };
