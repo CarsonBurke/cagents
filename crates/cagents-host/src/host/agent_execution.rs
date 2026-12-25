@@ -4330,6 +4330,8 @@ const ANSWER_RIGHTS_CHANGED: &str =
     "Not sent. This session's permissions changed while the answer waited. Answer again.";
 /// Why a conversation between two accounts takes no message yet.
 const CHANGING_ACCOUNTS: &str = "The conversation is changing accounts. Send again once it has.";
+/// Why a conversation that is pausing takes no message yet.
+const STILL_PAUSING: &str = "The chat is still pausing. Send again when it settles.";
 
 /// Admit new interactive work and exclude an idle close under the same
 /// host lock. A previously admitted delivery never goes through here again.
@@ -4408,12 +4410,10 @@ fn admit_input(
         }
         if !moving && let Some(completion) = state.retiring_providers.get(&chat).cloned() {
             drop(state);
-            if completion.wait(until) {
+            if completion.wait(until, || parting::is_last_moment(host)) {
                 continue;
             }
-            return Err(Rejection::Refused(
-                "The chat is still pausing. Send again when it settles.".into(),
-            ));
+            return Err(Rejection::Refused(STILL_PAUSING.into()));
         }
         if handle.provider_parked() {
             return Err(Rejection::Refused(
