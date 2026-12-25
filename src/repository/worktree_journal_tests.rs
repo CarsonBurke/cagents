@@ -507,6 +507,38 @@ fn creating_a_missing_worktree_again_keeps_the_work_only_its_record_holds() {
     assert_eq!(fixture.git(&["show", "kept:staged.txt"]), "staged only");
 }
 
+/// `git add --intent-to-add` stages a name, whose content is gone with the
+/// folder.
+#[test]
+fn a_name_staged_without_content_is_no_work_a_missing_worktree_keeps() {
+    let mut fixture = Fixture::new();
+    fixture.resolve(fixture.input("foo"));
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    let destination = fixture.request.destination.clone();
+    let folder = destination.to_str().unwrap();
+    let admin = fixture.removal(&destination).admin_dir;
+    let held = || {
+        fixture
+            .service
+            .recorded_work(&admin, &CancellationToken::new())
+            .unwrap()
+    };
+    fs::write(destination.join("new.txt"), "new\n").unwrap();
+    // On a commit, then on a branch without one.
+    for unborn in [false, true] {
+        if unborn {
+            fixture.git(&["-C", folder, "checkout", "--quiet", "--orphan", "unborn"]);
+            fixture.git(&["-C", folder, "rm", "-r", "--quiet", "--cached", "."]);
+            assert_eq!(held(), None);
+        }
+        fixture.git(&["-C", folder, "add", "--intent-to-add", "new.txt"]);
+        assert_eq!(held(), None);
+        fixture.git(&["-C", folder, "add", "new.txt"]);
+        assert_eq!(held(), Some(missing_worktree::RecordedWork::Staged));
+    }
+}
+
 #[test]
 fn a_rejected_worktree_recreation_preserves_the_original_journal() {
     let mut fixture = Fixture::new();

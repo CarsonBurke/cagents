@@ -93,22 +93,32 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if !admin.join("index").try_exists().map_err(unreadable)? {
             return Ok(None);
         }
-        let staged = if holds(&["rev-parse", "--verify", "--quiet", "HEAD"])? {
-            let [no_ext_diff, no_textconv] = git_read::PLAIN_DIFF;
-            !holds(&[
+        // `git add --intent-to-add` stages a name without its content, which
+        // went with the folder.
+        let [no_ext_diff, no_textconv] = git_read::PLAIN_DIFF;
+        let staged_nothing = if holds(&["rev-parse", "--verify", "--quiet", "HEAD"])? {
+            holds(&[
                 "diff-index",
                 no_ext_diff,
                 no_textconv,
                 "--cached",
+                "--ita-invisible-in-index",
                 "--quiet",
                 "HEAD",
             ])?
         } else {
-            // Without a commit to compare with, everything there is staged.
-            let index = self.run_checked(&read(&["ls-files", "--cached"]), cancellation)?;
-            !index.stdout.is_empty()
+            // Only `git diff` compares with nothing when there is no commit.
+            holds(&[
+                "diff",
+                no_ext_diff,
+                no_textconv,
+                "--cached",
+                "--ita-invisible-in-index",
+                "--ignore-submodules=none",
+                "--quiet",
+            ])?
         };
-        Ok(staged.then_some(RecordedWork::Staged))
+        Ok((!staged_nothing).then_some(RecordedWork::Staged))
     }
 
     /// Refuses making a worktree at `path` over the record of one whose folder
