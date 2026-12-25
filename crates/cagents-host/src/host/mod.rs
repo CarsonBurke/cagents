@@ -291,6 +291,19 @@ pub enum HostError {
     /// shown to be this computer's.
     #[error("{}", crate::terminal::HostedTerminalStartError::UpdateFromAnotherBoot)]
     UpdateFromAnotherBoot,
+    /// Only a newer release can use the shared workspace store.
+    #[error("{why} (schema {schema})", why = crate::terminal::HostedTerminalStartError::NewerStore, schema = .0)]
+    NewerStore(u32),
+}
+
+impl HostError {
+    /// What the daemon exits with, by which who started it can tell why.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::NewerStore(_) => daemon::NEWER_STORE_EXIT,
+            _ => 1,
+        }
+    }
 }
 
 impl From<PlatformError> for HostError {
@@ -1711,6 +1724,16 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         },
     };
+    // Before anything is adopted or written. Without its projects and agents
+    // cagents would look emptied, where the release that saved them has them.
+    match model::Registry::newer_schema() {
+        Ok(None) => {}
+        Ok(Some(schema)) => return Err(HostError::NewerStore(schema)),
+        // Opening it says why, and repairs it where that helps.
+        Err(error) => {
+            tracing::warn!(%error, "could not read which releases can use the workspace store")
+        }
+    }
     // Drop before saved_state_claim so a successor cannot publish into the
     // shared directory while this daemon is still reclaiming it.
     let recovered_archives = saved_state_claim

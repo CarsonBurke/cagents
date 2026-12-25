@@ -1,5 +1,5 @@
-//! `cagents work steward`: what the person marked for their automations to
-//! work through; see [`cagents::candidates::steward`].
+//! `cagents work steward`: what is marked for the person's automations to work
+//! through; see [`cagents::candidates::steward`].
 
 use super::{
     super::format::{MIN_ABBREVIATION, abbreviation, hint, plain, prefix, program, relative_time},
@@ -177,7 +177,10 @@ fn human(queue: &Queue, now_ms: u64) -> String {
             }
             (None, _) => None,
         };
-        for line in taker.iter().chain(&entry.note) {
+        let by = entry
+            .queued_by
+            .map(|session| format!("Queued by session {session}"));
+        for line in by.iter().chain(&taker).chain(&entry.note) {
             let _ = writeln!(out, "    {}", plain(line));
         }
     }
@@ -260,6 +263,7 @@ mod tests {
             mode: Mode::Soft,
             state: State::Queued,
             queued_at_unix_ms: 0,
+            queued_by: None,
             finished_at_unix_ms: None,
             automation: None,
             firing: None,
@@ -313,6 +317,15 @@ mod tests {
         assert!(lines[4].contains("Failed"), "{shown}");
         assert_eq!(lines[5], "    Its branch was gone before its turn");
         assert_eq!(human(&Queue::default(), 0), "The steward queue is empty");
+        assert!(!shown.contains("Queued by"), "{shown}");
+
+        let session = Uuid::from_u128(9);
+        queue.entries[0].queued_by = Some(session.into());
+        let shown = human(&queue, 60_000);
+        assert_eq!(
+            shown.lines().nth(1).unwrap(),
+            format!("    Queued by session {session}")
+        );
     }
 
     #[test]
