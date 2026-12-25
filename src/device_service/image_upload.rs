@@ -336,6 +336,8 @@ pub enum SendError {
     Refused(String),
     /// The device could not be asked.
     Failed(String),
+    /// The device could not be reached, or stopped answering.
+    Lost(String),
 }
 
 /// The most bytes a person's attachment sends in one part. Smaller than
@@ -405,7 +407,7 @@ pub(super) fn connect_for_transfer(
 #[cfg(feature = "ui")]
 fn unreachable(device: &str, detail: &str) -> SendError {
     let detail = crate::device::newest_stream_diagnostic().unwrap_or_else(|| detail.to_owned());
-    SendError::Failed(format!(
+    SendError::Lost(format!(
         "Can't reach {device} ({}).",
         detail.trim_end_matches('.')
     ))
@@ -423,16 +425,18 @@ pub(super) fn part_failure(
 ) -> SendError {
     use crate::control::ControlError;
     if crate::control::is_timeout_error(&error) {
-        return SendError::Failed(format!(
+        return SendError::Lost(format!(
             "{device} stopped responding while the {noun} was sent."
         ));
     }
     match error {
+        ControlError::ConnectionRejected { .. } => SendError::Failed(format!(
+            "The connection to {device} ended while the {noun} was sent."
+        )),
         ControlError::ConnectionClosed
-        | ControlError::ConnectionRejected { .. }
-        | ControlError::Frame(crate::terminal::ipc::FrameError::Io(_)) => SendError::Failed(
-            format!("The connection to {device} ended while the {noun} was sent."),
-        ),
+        | ControlError::Frame(crate::terminal::ipc::FrameError::Io(_)) => SendError::Lost(format!(
+            "The connection to {device} ended while the {noun} was sent."
+        )),
         error => other(failure(error), device),
     }
 }
@@ -900,7 +904,7 @@ mod tests {
         );
         assert_eq!(
             stalled,
-            SendError::Failed("desktop stopped responding while the image was sent.".into())
+            SendError::Lost("desktop stopped responding while the image was sent.".into())
         );
         for lost in [
             ControlError::ConnectionClosed,
@@ -908,9 +912,7 @@ mod tests {
         ] {
             assert_eq!(
                 part_failure(lost, "desktop", "file", words),
-                SendError::Failed(
-                    "The connection to desktop ended while the file was sent.".into()
-                )
+                SendError::Lost("The connection to desktop ended while the file was sent.".into())
             );
         }
         let refused = part_failure(

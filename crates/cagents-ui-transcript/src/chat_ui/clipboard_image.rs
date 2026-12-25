@@ -247,7 +247,8 @@ pub fn send_for_terminal(
     crate::device_service::file_upload::send_terminal(path, progress, cancellation).map_err(
         |error| match error {
             crate::device_service::image_upload::SendError::Refused(message)
-            | crate::device_service::image_upload::SendError::Failed(message) => message,
+            | crate::device_service::image_upload::SendError::Failed(message)
+            | crate::device_service::image_upload::SendError::Lost(message) => message,
         },
     )
 }
@@ -307,7 +308,8 @@ fn publish(
         crate::device_service::image_upload::SendError::Refused(message) => {
             StagingError::Refused(message)
         }
-        crate::device_service::image_upload::SendError::Failed(message) => {
+        crate::device_service::image_upload::SendError::Failed(message)
+        | crate::device_service::image_upload::SendError::Lost(message) => {
             StagingError::Failed(message)
         }
     })
@@ -427,7 +429,8 @@ fn send_file(
         crate::device_service::image_upload::SendError::Refused(message) => {
             StagingError::Refused(message)
         }
-        crate::device_service::image_upload::SendError::Failed(message) => {
+        crate::device_service::image_upload::SendError::Failed(message)
+        | crate::device_service::image_upload::SendError::Lost(message) => {
             StagingError::Failed(message)
         }
     })

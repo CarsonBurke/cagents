@@ -269,14 +269,14 @@ pub enum Failure {
     /// The device's cagents predates these saves, so nothing was sent.
     Outdated,
     /// The device's file is as it was.
-    Failed(String),
+    Failed(Reason),
     /// Asked for without hearing how it went, so it may have happened.
-    Unanswered(String),
+    Unanswered(Reason),
 }
 
 #[cfg(feature = "ui")]
 fn client() -> Result<crate::control::ControlClient, Failure> {
-    able(super::editor_client().map_err(Failure::Failed)?)
+    able(super::editor_client_or(super::save_reason).map_err(Failure::Failed)?)
 }
 
 /// `client`, whose daemon must know these saves.
@@ -307,17 +307,17 @@ fn request(
 /// Why a look, which changes nothing, failed.
 #[cfg(feature = "ui")]
 fn unseen(error: crate::control::ControlError) -> Failure {
-    Failure::Failed(super::reader_message(error))
+    Failure::Failed(super::save_reason(error))
 }
 
 /// Why asking to replace the file failed.
 #[cfg(feature = "ui")]
 fn unreplaced(error: crate::control::ControlError) -> Failure {
-    let failure = super::editor_save_failure(error);
+    let failure = super::write_failure(error);
     if failure.outcome_unknown {
-        Failure::Unanswered(failure.message)
+        Failure::Unanswered(failure.reason)
     } else {
-        Failure::Failed(failure.message)
+        Failure::Failed(failure.reason)
     }
 }
 
@@ -333,7 +333,7 @@ pub fn request_look(
     cancel: &crate::process::CancellationToken,
 ) -> Result<Looked, Failure> {
     let (client, _hang_up) =
-        super::connect_unless(cancel, super::reader_message).map_err(Failure::Failed)?;
+        super::connect_unless(cancel, super::save_reason).map_err(Failure::Failed)?;
     match request(&mut able(client)?, Request::Look { root, path }, unseen)? {
         Reply::Looked(looked) => Ok(looked),
         Reply::Replaced(_) => Err(Failure::Failed(UNEXPECTED.into())),
@@ -374,7 +374,9 @@ pub fn request_replace(
         ));
     }
     let empty = std::fs::metadata(copy)
-        .map_err(|error| Failure::Failed(format!("Cannot read {}: {error}", copy.display())))?
+        .map_err(|error| {
+            Failure::Failed(format!("Cannot read {}: {error}", copy.display()).into())
+        })?
         .len()
         == 0;
     let staged = if empty {

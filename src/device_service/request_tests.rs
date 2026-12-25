@@ -193,6 +193,42 @@ fn a_definite_device_save_refusal_cannot_become_a_verification_candidate() {
     assert!(super::editor_save_failure(ControlError::ConnectionClosed).outcome_unknown);
 }
 
+/// Only a save the device gave no answer to goes again by itself once it is
+/// back: not one it refused, nor one another computer would get.
+#[cfg(feature = "ui")]
+#[test]
+fn a_save_is_lost_only_without_an_answer() {
+    use crate::{control::ControlError, terminal::ipc::FrameError};
+    use std::io::ErrorKind;
+
+    let timeout = || ControlError::ReplyTimeout {
+        timeout: std::time::Duration::from_secs(1),
+        error: FrameError::Io(ErrorKind::TimedOut.into()),
+    };
+    for error in [
+        ControlError::Connect(ErrorKind::ConnectionRefused.into()),
+        ControlError::ConnectionClosed,
+        ControlError::NotSent(Box::new(ControlError::ConnectionClosed)),
+        timeout(),
+    ] {
+        let said = error.to_string();
+        assert!(super::write_failure(error).reason.lost, "{said}");
+    }
+    for error in [
+        ControlError::Remote {
+            code: ProtocolErrorCode::Internal,
+            message: "the disk is full".into(),
+            retryable: true,
+        },
+        ControlError::DeviceAccess("not allowed".into()),
+        ControlError::DeviceIdentity(crate::device::IdentityError::Unowned),
+        ControlError::UnsupportedVersion { actual: 1 },
+    ] {
+        let said = error.to_string();
+        assert!(!super::write_failure(error).reason.lost, "{said}");
+    }
+}
+
 #[test]
 fn user_request_keeps_readiness_and_authenticates_before_one_device_operation() {
     let (_directory, socket, worker) = server(successful_user);

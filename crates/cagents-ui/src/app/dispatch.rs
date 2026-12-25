@@ -3422,12 +3422,14 @@ impl Cagents {
                 // then.
                 let rejoin = self.terminal_daemon_health_changed(answered_again);
                 // And the closed panes' terminals it still owes a release, and
-                // the saved ones it couldn't be asked about.
+                // the saved ones it couldn't be asked about. The edits it gave
+                // no answer to go to it again.
                 let rejoin = if answered_again {
                     Task::batch([
                         rejoin,
                         self.release_owed_terminals(),
                         self.recheck_unavailable_saved_terminals(),
+                        self.send_unanswered_device_copies(),
                     ])
                 } else {
                     rejoin

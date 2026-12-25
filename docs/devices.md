@@ -110,7 +110,8 @@ while this computer's disk has room, and opens it in its usual app.
 A file opened in this computer's app, whether text, an image, a document or
 anything larger, saves back to the device over the version it was opened from; a
 file changed there meanwhile asks which version to keep. A device on an older
-cagents takes back only UTF-8 text up to 512 KiB.
+cagents takes back only UTF-8 text up to 512 KiB. A save the device doesn't
+answer, as when the connection drops, goes again once the device is back.
 Edits not yet sent when a window closes are picked up by another window on that
 device, open now or later. A SQLite database can't be saved back this way; your
 edits stay in this computer's copy.
