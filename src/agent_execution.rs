@@ -1207,6 +1207,7 @@ pub const STARTED_ON: &str = "Started on ";
 /// later one. A CLI knows such a run by this text.
 pub const WAITS_FOR_NEWER: &str =
     "It waits for a newer version of cagents, and goes on once that is installed.";
+
 /// How the diagnostic of an interrupted run begins once a person took its
 /// agent over, in what its owner reads: nothing else tells the owner that the
 /// run's work may go on, or be done, without them. A CLI knows such a run by

@@ -6,7 +6,7 @@ use super::super::{
     command_runs::{self, AcceptedCommand, Prepared, SubmissionError},
     commands::remember_command_project_in,
     lineage, mailbox,
-    records::agent_over_stored,
+    records::{agent_over_stored, run_over_stored},
     repository_key, take_ordinal, views, worktree_repair,
 };
 use super::{
@@ -567,12 +567,12 @@ impl Registry {
         told.result.bound();
         tx.execute(
             "UPDATE agents SET record = ?2 WHERE id = ?1",
-            params![agent.id.to_string(), encode(&settled)?],
+            params![agent.id.to_string(), agent_over_stored(&tx, &settled)?],
         )
         .map_err(|error| error.to_string())?;
         tx.execute(
             "UPDATE agent_runs SET record = ?2 WHERE id = ?1",
-            params![run.id.to_string(), encode(&told)?],
+            params![run.id.to_string(), run_over_stored(&tx, &told)?],
         )
         .map_err(|error| error.to_string())?;
         tx.execute(

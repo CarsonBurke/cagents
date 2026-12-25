@@ -555,17 +555,15 @@ impl Cagents {
                 if runtime.is_draft()
                     && runtime.session.launch.provider == provider
                     && runtime.session.launch.recipe.working_directory == spec.target.directory
-                    && runtime.composer.text().trim_end() == request.prompt.trim_end() =>
+                    && runtime.composer.text().trim_end() == request.prompt.trim_end()
+                    && !self.closes_out_of_sight(*card)
+                    && self
+                        .card_state(*card)
+                        .is_some_and(|state| state.existence.is_open()) =>
             {
                 Some(*card)
             }
             _ => None,
-        });
-        let standing = standing.filter(|card| {
-            !self.closes_out_of_sight(*card)
-                && self
-                    .card_state(*card)
-                    .is_some_and(|state| state.existence.is_open())
         });
         let opened = if let Some(card) = standing {
             self.focus_attention_card(card)
