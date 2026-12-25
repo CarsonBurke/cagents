@@ -1025,8 +1025,11 @@ enum Pending {
     GoalStop {
         /// The turn that interrupt named.
         turn: Option<String>,
-        /// The interrupt waits for a `turn/start` to name its turn.
-        held: bool,
+        /// What becomes of a turn that begins before the answer.
+        next_turn: goal::NextTurn,
+        /// When it stops holding anything up. `None` once it has: the entry
+        /// stays for an answer that comes after all.
+        until: Option<std::time::Instant>,
     },
     Attach {
         /// A verified connection may set or clear the name before resume answers.

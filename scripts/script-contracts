@@ -189,7 +189,8 @@ JOBS = (
     Job("build directories", suites=(
         Suite("Cargo build layout", "tests/cargo_build_layout.py", sources=("scripts/cargo_build_layout.py",)),
         Suite("build directory pruning", "tests/prune_build_dirs.py",
-              sources=("scripts/prune-build-dirs", "scripts/cargo_build_layout.py", "scripts/script_loader.py")),
+              sources=("scripts/prune-build-dirs", "scripts/cargo_build_layout.py", "scripts/script_loader.py",
+                       "scripts/cargo-offload", "scripts/offload_client.py", "scripts/native_slots.py")),
         Suite("worktree pruning", "tests/prune_worktrees.py",
               sources=("scripts/prune-worktrees", "scripts/script_loader.py",
                        "src/repository/ignored_worktree_files.rs")),
