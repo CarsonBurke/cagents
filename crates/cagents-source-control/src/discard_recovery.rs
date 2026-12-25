@@ -29,12 +29,15 @@ const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MANIFEST: &str = "original-paths";
 const PENDING: &str = "pending";
 const LEFT: &str = "left-by-git";
+/// Says that Git may have been stopped in the middle of a tracked file. It is
+/// there from before Git starts until Git says that it wrote every one.
+const UNFINISHED: &str = "unfinished";
 /// Prefixes a checkout of what Git is about to write, only ever read back.
 const EXPORT: &str = "export-";
 /// Prefixes the file an undo took away from a slot's path to make room.
 const ASIDE: &str = "replaced-";
 /// What a batch holds besides one entry for each path.
-const RECORDS: usize = 3;
+const RECORDS: usize = 4;
 /// More copies than this are flushed together rather than one by one.
 #[cfg(target_os = "linux")]
 const FLUSH_TOGETHER: usize = 64;
@@ -546,18 +549,23 @@ impl Batch {
     /// Records what Git will write at each saved tracked path, by position,
     /// before it does. Undo replaces exactly that, so it needs no word from a
     /// discard that was interrupted, and takes nobody else's write for Git's.
+    /// From here on the discard counts as unfinished: see [`git_stopped`].
     pub(super) fn expect(&self, written: &[(usize, String)]) -> io::Result<()> {
         self.flush(written.iter().map(|(position, _)| *position))?;
-        let receipt = written
-            .iter()
-            .map(|(position, written)| format!("{position} {written}\n"))
-            .collect::<String>();
-        let (mut file, temporary) =
-            fs_safety::create_temporary_in(&self.directory, 0o600).map_err(io::Error::other)?;
-        file.write_all(receipt.as_bytes())?;
-        file.sync_all()?;
-        fs_safety::rename_within(&self.directory, &temporary, OsStr::new(LEFT))
+        fs_safety::open_or_create_within(&self.directory, OsStr::new(UNFINISHED), 0o600)
             .map_err(io::Error::other)?;
+        // Makes the entry above durable too.
+        record_left(&self.directory, written)
+    }
+
+    /// Records that Git wrote every file, or never began. A mark left behind
+    /// lets undo replace a file that somebody has shortened since.
+    pub(super) fn git_finished(&self) -> io::Result<()> {
+        match fs_safety::unlink_within(&self.directory, OsStr::new(UNFINISHED)) {
+            Ok(()) => {}
+            Err(error) if error.is_not_found() => {}
+            Err(error) => return Err(io::Error::other(error)),
+        }
         fs_safety::sync_directory(&self.directory)
     }
 
@@ -809,13 +817,36 @@ pub(super) fn fingerprint(root: &Root, path: &Path) -> io::Result<String> {
     if !metadata.is_file() {
         return Ok(NOT_A_FILE.into());
     }
+    let contents = fs_safety::open_beneath(root, path).map_err(io::Error::other)?;
+    file_fingerprint(&metadata, contents)
+}
+
+fn file_fingerprint(metadata: &Metadata, contents: impl Read) -> io::Result<String> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(fs_safety::open_beneath(root, path).map_err(io::Error::other)?)?;
+    hasher.update_reader(contents)?;
     Ok(format!(
         "file:{:o}:{}",
         metadata.mode() & 0o100,
         hasher.finalize()
     ))
+}
+
+/// The [`fingerprint`] of the file at `path` when it is only the beginning of
+/// the one in `written`, as Git leaves it when stopped in the middle.
+pub(super) fn beginning(
+    written: &Root,
+    checkout: &Root,
+    path: &RepoPath,
+) -> io::Result<Option<String>> {
+    let path = path.as_path();
+    let there = fs_safety::metadata_beneath(checkout, path).map_err(io::Error::other)?;
+    let whole = fs_safety::open_beneath(written, path).map_err(io::Error::other)?;
+    let metadata = whole.metadata()?;
+    if !there.is_file() || there.len() >= metadata.len() {
+        return Ok(None);
+    }
+    let beginning = file_fingerprint(&metadata, whole.take(there.len()))?;
+    Ok((fingerprint(checkout, path)? == beginning).then_some(beginning))
 }
 
 /// Removes the folders above `path` that are now empty, never the checkout
@@ -1223,6 +1254,30 @@ fn retained_paths(batch: &Root, checkout: &Root) -> io::Result<Option<Vec<(OsStr
         }
     }
     Ok(Some(paths))
+}
+
+/// Whether Git may have been stopped in the middle of a tracked file of the
+/// batch. An earlier version's batch doesn't say, and so doesn't count.
+pub(super) fn git_stopped(batch: &Root) -> bool {
+    fs_safety::metadata_beneath(batch, Path::new(UNFINISHED)).is_ok()
+}
+
+/// Durably records what Git leaves at each tracked path, by slot, in place of
+/// any earlier record.
+pub(super) fn record_left<'a, S: std::fmt::Display + 'a>(
+    batch: &Root,
+    left: impl IntoIterator<Item = &'a (S, String)>,
+) -> io::Result<()> {
+    let receipt = left
+        .into_iter()
+        .map(|(slot, left)| format!("{slot} {left}\n"))
+        .collect::<String>();
+    let (mut file, temporary) =
+        fs_safety::create_temporary_in(batch, 0o600).map_err(io::Error::other)?;
+    file.write_all(receipt.as_bytes())?;
+    file.sync_all()?;
+    fs_safety::rename_within(batch, &temporary, OsStr::new(LEFT)).map_err(io::Error::other)?;
+    fs_safety::sync_directory(batch)
 }
 
 /// What Git wrote at each tracked path of the batch, by slot. A path without

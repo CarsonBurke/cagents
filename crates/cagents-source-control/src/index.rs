@@ -828,13 +828,17 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                     ) {
                         MutationOutcome::Applied { mut paths } => {
                             applied.append(&mut paths);
+                            git_finished(recovery.as_ref(), &mut failures);
                             None
                         }
                         outcome => Some(outcome),
                     },
-                    Err(reason) => Some(MutationOutcome::NotApplied {
-                        failure: MutationFailure::Rejected { reason },
-                    }),
+                    Err(reason) => {
+                        git_finished(recovery.as_ref(), &mut failures);
+                        Some(MutationOutcome::NotApplied {
+                            failure: MutationFailure::Rejected { reason },
+                        })
+                    }
                 }
             };
             if let Some((_, batch)) = &mut recovery
@@ -1027,7 +1031,11 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
             }
         }
         if let Some((store, batch)) = recovery {
-            let expected = self.expected(checkout, git, store, tracked, &stamps, cancellation)?;
+            let paths = stamps
+                .iter()
+                .map(|(position, _)| tracked[*position].clone())
+                .collect::<Vec<_>>();
+            let expected = self.expected(checkout, git, store, &paths, cancellation)?;
             let mut written = Vec::with_capacity(expected.len());
             for ((position, stamp), expected) in
                 std::mem::take(&mut stamps).into_iter().zip(expected)
@@ -1087,31 +1095,46 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
     }
 
     /// The [`discard_recovery::fingerprint`] of what Git will write at each
-    /// saved path, from checking them out elsewhere. Comparing the worktree
-    /// with the index afterwards would not do: a filter that doesn't round-trip
-    /// makes Git's own file look changed.
+    /// of `paths`. Comparing the worktree with the index afterwards would not
+    /// do: a filter that doesn't round-trip makes Git's own file look changed.
     fn expected(
         &self,
         checkout: &DiscardCheckout,
         git: &CommandSpec,
         store: &Store,
-        tracked: &[RepoPath],
-        saved: &[(usize, TrackedStamp)],
+        paths: &[RepoPath],
         cancellation: &CancellationToken,
     ) -> Result<Vec<String>, String> {
+        let export = self.export(checkout, git, store, paths, cancellation)?;
+        Root::open_local(export.path())
+            .and_then(|root| {
+                paths
+                    .iter()
+                    .map(|path| discard_recovery::fingerprint(&root, path.as_path()))
+                    .collect()
+            })
+            .map_err(|error| format!("could not tell what Git will restore: {error}"))
+    }
+
+    /// A folder of its own in which Git has written `paths` as it would in the
+    /// checkout.
+    fn export(
+        &self,
+        checkout: &DiscardCheckout,
+        git: &CommandSpec,
+        store: &Store,
+        paths: &[RepoPath],
+        cancellation: &CancellationToken,
+    ) -> Result<tempfile::TempDir, String> {
         let failed = |error: String| format!("could not tell what Git will restore: {error}");
         let export = store
             .export_directory()
             .map_err(|error| failed(error.to_string()))?;
-        let paths = saved
-            .iter()
-            .map(|(position, _)| tracked[*position].clone())
-            .collect::<Vec<_>>();
         let restores_attributes = paths
             .iter()
             .any(|path| path.as_path().file_name() == Some(OsStr::new(ATTRIBUTES)));
         let command = if restores_attributes {
-            rehearsed_restore(checkout, git, export.path(), &paths)
+            rehearsed_restore(checkout, git, export.path(), paths)
                 .map_err(|error| failed(error.to_string()))?
         } else {
             let mut prefix = OsString::from("--prefix=");
@@ -1125,19 +1148,69 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                     "--stdin",
                 ])
                 .arg(prefix)
-                .stdin(pathspec_input(&paths))
+                .stdin(pathspec_input(paths))
         };
         self.repository
             .run_checked(&command, cancellation)
             .map_err(|error| failed(error.to_string()))?;
-        let root = Root::open_local(export.path()).map_err(|error| failed(error.to_string()))?;
-        paths
+        Ok(export)
+    }
+
+    /// The slots Git was stopped in the middle of writing, among those an undo
+    /// `refused`, each with the [`discard_recovery::fingerprint`] of what it
+    /// got to. All of that is in the index as well, so replacing it loses
+    /// nothing.
+    fn cut_off(
+        &self,
+        checkout: &DiscardCheckout,
+        store: &Store,
+        refused: &[RefusedUndo],
+        left: &HashMap<OsString, String>,
+        cancellation: &CancellationToken,
+    ) -> Result<HashMap<OsString, String>, String> {
+        let suspects = refused
             .iter()
-            .map(|path| {
-                discard_recovery::fingerprint(&root, path.as_path())
-                    .map_err(|error| failed(error.to_string()))
+            .filter_map(|refused| Some((refused, left.get(&refused.slot)?)))
+            .filter(|(refused, _)| {
+                fs_safety::metadata_beneath(checkout.root(), refused.path.as_path())
+                    .is_ok_and(|there| there.is_file())
             })
-            .collect()
+            .collect::<Vec<_>>();
+        if suspects.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.may_go_on("restore", "looking for a cut off file", cancellation)?;
+        let paths = suspects
+            .iter()
+            .map(|(refused, _)| refused.path.clone())
+            .collect::<Vec<_>>();
+        let selection = paths
+            .iter()
+            .cloned()
+            .map(PathSelection::new)
+            .collect::<Vec<_>>();
+        let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let index = scratch.path().join("index");
+        checkout
+            .copy_index(&index)
+            .map_err(|error| error.to_string())?;
+        let git = checkout
+            .git(self.repository, &index, &selection, cancellation)
+            .map_err(|error| error.to_string())?;
+        let export = self.export(checkout, &git, store, &paths, cancellation)?;
+        let written = Root::open_local(export.path()).map_err(|error| error.to_string())?;
+        Ok(suspects
+            .into_iter()
+            .filter(|(refused, left)| {
+                // The index may hold something else by now.
+                discard_recovery::fingerprint(&written, refused.path.as_path())
+                    .is_ok_and(|whole| whole == **left)
+            })
+            .filter_map(|(RefusedUndo { slot, path, .. }, _)| {
+                let there = discard_recovery::beginning(&written, checkout.root(), path);
+                Some((slot.clone(), there.ok()??))
+            })
+            .collect())
     }
 
     fn is_submodule(
@@ -1203,12 +1276,9 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                 },
             }));
         };
-        let left = discard_recovery::left_by_git(&batch).map_err(io_error)?;
-        let mut restored = Vec::new();
-        let mut failures = Vec::new();
-        for (slot, path) in paths {
-            let outcome = self
-                .may_go_on("restore", "moving the file", cancellation)
+        let mut left = discard_recovery::left_by_git(&batch).map_err(io_error)?;
+        let mut put_back = |slot: &OsStr, path: &RepoPath, left: Option<&str>| {
+            self.may_go_on("restore", "moving the file", cancellation)
                 .and_then(|()| {
                     checkout
                         .check_locations()
@@ -1216,15 +1286,44 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                 })
                 .and_then(|()| index_lock.check())
                 .and_then(|()| {
-                    discard_recovery::restore_path(
-                        &batch,
-                        &slot,
-                        left.get(&slot).map(String::as_str),
-                        checkout.root(),
-                        &path,
-                    )
-                    .map_err(|error| error.to_string())
-                });
+                    discard_recovery::restore_path(&batch, slot, left, checkout.root(), path)
+                        .map_err(|error| error.to_string())
+                })
+        };
+        let mut restored = Vec::new();
+        let mut refused = Vec::new();
+        for (slot, path) in paths {
+            match put_back(&slot, &path, left.get(&slot).map(String::as_str)) {
+                Ok(()) => restored.push(path),
+                Err(reason) => refused.push(RefusedUndo { slot, path, reason }),
+            }
+        }
+        let mut cut_off = if discard_recovery::git_stopped(&batch) {
+            // Without an answer from Git, each keeps the reason it has.
+            self.cut_off(&checkout, &store, &refused, &left, cancellation)
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        if !cut_off.is_empty() {
+            // An undo that is interrupted while it holds such a file aside has
+            // to be known for one that took Git's, or the file would pass for
+            // someone's and keep these copies from ever being cleared.
+            left.extend(cut_off.clone());
+            let record = left
+                .iter()
+                .map(|(slot, left)| (slot.display(), left.clone()))
+                .collect::<Vec<_>>();
+            if discard_recovery::record_left(&batch, &record).is_err() {
+                cut_off.clear();
+            }
+        }
+        let mut failures = Vec::new();
+        for RefusedUndo { slot, path, reason } in refused {
+            let outcome = match cut_off.get(&slot) {
+                Some(there) => put_back(&slot, &path, Some(there)),
+                None => Err(reason),
+            };
             match outcome {
                 Ok(()) => restored.push(path),
                 Err(reason) => failures.push(MutationFailure::Path { path, reason }),
@@ -1325,6 +1424,13 @@ fn quote_patch_name(name: &[u8]) -> Vec<u8> {
     quoted
 }
 
+/// A saved path that an undo did not put back.
+struct RefusedUndo {
+    slot: OsString,
+    path: RepoPath,
+    reason: String,
+}
+
 const ATTRIBUTES: &str = ".gitattributes";
 
 /// The restore of `paths`, run in the empty folder `export` instead of the
@@ -1393,6 +1499,17 @@ fn prepare_recovery<'a>(
     }
     let (_, batch) = recovery.as_mut().expect("prepared above");
     Ok(batch)
+}
+
+/// Takes the mark of an unfinished discard off once Git is done with it.
+fn git_finished(recovery: Option<&(Store, Batch)>, failures: &mut Vec<MutationFailure>) {
+    if let Some((_, batch)) = recovery
+        && let Err(error) = batch.git_finished()
+    {
+        failures.push(MutationFailure::Rejected {
+            reason: format!("could not mark the discard as finished: {error}"),
+        });
+    }
 }
 
 /// Closes the batch and names it, if it holds anything to put back.
