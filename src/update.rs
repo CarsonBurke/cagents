@@ -81,12 +81,23 @@ mod review_fixture;
 mod takeover;
 pub use recovery::TargetRecoveryRequired;
 #[cfg(target_os = "linux")]
-pub use takeover::{EndedChat, finish_package_upgrade, take_over};
+pub use takeover::{
+    Hosted, PACKAGE_UPGRADE_LIMIT, finish_package_upgrade, package_upgrade_waits,
+    run_package_upgrade, take_over,
+};
 /// Only Linux has package managers that put a version over a running one.
 #[cfg(not(target_os = "linux"))]
-pub fn finish_package_upgrade() -> Result<bool, UpdateError> {
-    Ok(false)
+mod no_package_upgrade {
+    pub const PACKAGE_UPGRADE_LIMIT: std::time::Duration = std::time::Duration::ZERO;
+    pub fn package_upgrade_waits() -> bool {
+        false
+    }
+    pub fn finish_package_upgrade() -> Result<bool, super::UpdateError> {
+        Ok(false)
+    }
 }
+#[cfg(not(target_os = "linux"))]
+pub use no_package_upgrade::*;
 pub mod source;
 #[cfg(feature = "host")]
 pub mod stopped_turns;

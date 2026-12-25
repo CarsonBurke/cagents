@@ -1155,14 +1155,16 @@ holds.
 ## Debian packages
 
 APT leaves the running daemon and windows as they are. The first window opened
-afterwards, or the first `cagents` command that talks to the daemon, finds that
-their programs were replaced. It has the windows save themselves and close, kills
-the daemon, starts the new one and opens the windows again. Terminals and chats go
-on as in an update from the app. If a window can't close, as with an unsaved file
-in it, nothing changes and cagents says why; the next window or command tries
-again. A command that an agent runs never does this.
+afterwards, or the first `cagents` command that talks to the daemon, finds that a
+newer version took the place of their programs. A process of its own then has the
+windows save themselves and close, kills the daemon, starts the new one and opens
+the windows again. Terminals and chats go on as in an update from the app. If a
+window can't close, as with an unsaved file in it, nothing changes and cagents says
+why. A command that an agent runs never does this.
 
-There is no way back to the earlier version by itself, since APT has removed it.
+There is no way back to the earlier version by itself, since APT has removed it. If
+the new daemon doesn't start, cagents says where it keeps a copy of what the earlier
+one had saved. Whatever stopped it, the next window or command goes on from there.
 A daemon older than 0.2.19, or newer than the package, is left running.
 
 APT removes the package only once no daemon runs from it. Stop it first with

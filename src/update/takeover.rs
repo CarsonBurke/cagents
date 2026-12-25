@@ -27,7 +27,9 @@ use crate::{
 
 mod package;
 
-pub use package::finish_package_upgrade;
+pub use package::{
+    PACKAGE_UPGRADE_LIMIT, finish_package_upgrade, package_upgrade_waits, run_package_upgrade,
+};
 
 /// The oldest release whose service can be killed under what it hosts.
 const OLDEST_REPLACEABLE: Version = Version::new(0, 2, 19);
@@ -94,26 +96,25 @@ pub(super) fn forget(job: &str) {
 
 /// What a killed service hosted.
 #[derive(Default, Serialize, Deserialize)]
-struct Hosted {
+pub struct Hosted {
     /// How many sessions it had, if it could say.
     sessions: Option<u32>,
     /// The conversations at work that ended with it.
-    ended: Vec<EndedChat>,
+    pub ended: Vec<EndedChat>,
+    /// Whether the update's record has the windows offer to resume them.
+    pub offered: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct EndedChat {
     outcome: in_flight::Outcome,
+    pub provider: crate::agent::Provider,
+    /// The provider's name for it, if it had one.
+    pub conversation: Option<String>,
     permission_mode: Option<String>,
 }
 
 impl EndedChat {
-    /// Reads the note a service is started with; see
-    /// [`crate::daemon::standby::Activated::ended`].
-    pub fn read(note: &Path) -> io::Result<Vec<Self>> {
-        Ok(Hosted::read(note)?.ended)
-    }
-
     pub fn id(&self) -> TerminalId {
         self.outcome.work.id
     }
@@ -125,7 +126,9 @@ impl EndedChat {
 }
 
 impl Hosted {
-    fn read(note: &Path) -> io::Result<Self> {
+    /// Reads the note a service is started with; see
+    /// [`crate::daemon::standby::Activated::ended`].
+    pub fn read(note: &Path) -> io::Result<Self> {
         Ok(match optional(fs::read(note))? {
             Some(note) => serde_json::from_slice(&note)?,
             None => Self::default(),
@@ -185,6 +188,8 @@ impl EndedChat {
                 label,
                 fate: in_flight::Fate::Interrupted,
             },
+            provider: chat.launch.provider,
+            conversation: chat.launch.session_id.clone(),
             permission_mode: snapshot.permission_mode.clone(),
         })
     }
@@ -360,9 +365,13 @@ impl Service {
         Ok(crate::install_guard::daemon_start_timeout()? + sessions.max(SESSIONS_WAIT))
     }
 
-    /// Kills the running service, after noting what it hosts.
-    fn end(&self, running: &PinnedProcess) -> Result<(), UpdateError> {
-        let mut hosted = Hosted::default();
+    /// Kills the running service, after noting what it hosts. `offered` says
+    /// whether an update's record has the windows offer to resume what ends.
+    fn end(&self, running: &PinnedProcess, offered: bool) -> Result<(), UpdateError> {
+        let mut hosted = Hosted {
+            offered,
+            ..Hosted::default()
+        };
         if let Err(error) = hosted.observe(&self.paths) {
             eprintln!("Could not see all the previous version hosts: {error}");
         }
@@ -523,7 +532,7 @@ impl Takeover<'_> {
         prepared.standby.check_running()?;
         let standby = PinnedProcess::open(prepared.standby.pid())?;
         if let Some(running) = self.service.running()? {
-            self.service.end(&running)?;
+            self.service.end(&running, true)?;
         }
         let lease = self.service.lease()?;
         self.service.kept.copy_stores().map_err(in_plain_words)?;
@@ -769,15 +778,31 @@ impl Kept {
     }
 
     fn note_hosted(&self, hosted: &Hosted) -> Result<(), UpdateError> {
-        let partial = self.directory.join("hosted.partial");
-        fs::write(&partial, serde_json::to_vec(hosted)?)?;
-        Ok(fs::rename(partial, self.hosted())?)
+        self.note("hosted", hosted)
+    }
+
+    fn note(&self, name: &str, content: &impl Serialize) -> Result<(), UpdateError> {
+        let partial = self.directory.join(format!("{name}.partial"));
+        fs::write(&partial, serde_json::to_vec(content)?)?;
+        Ok(fs::rename(
+            partial,
+            self.directory.join(format!("{name}.json")),
+        )?)
+    }
+
+    /// Where [`Self::copy_stores`] leaves its copies.
+    fn stores(&self) -> PathBuf {
+        self.directory.join("stores")
+    }
+
+    fn forget_stores(&self) -> io::Result<()> {
+        optional(fs::remove_dir_all(self.stores())).map(drop)
     }
 
     /// Takes the space the copies need while the previous version still
     /// serves: a full disk is no reason to end it.
     fn reserve(&self) -> io::Result<()> {
-        if self.directory.join("stores").try_exists()? {
+        if self.stores().try_exists()? {
             return Ok(());
         }
         let partial = self.directory.join("partial");
@@ -811,7 +836,7 @@ impl Kept {
     /// Copies the stores nobody has open. Copies an earlier run finished stay:
     /// the new version may have changed the stores since.
     fn copy_stores(&self) -> io::Result<()> {
-        let stores = self.directory.join("stores");
+        let stores = self.stores();
         if stores.try_exists()? {
             return Ok(());
         }
@@ -833,12 +858,12 @@ impl Kept {
 
     /// Whether the new version may have had the stores.
     fn has_stores(&self) -> bool {
-        self.directory.join("stores").exists()
+        self.stores().exists()
     }
 
     /// Goes on where an earlier run ended: a file no longer kept is back.
     fn put_back_stores(&self) -> io::Result<()> {
-        let stores = self.directory.join("stores");
+        let stores = self.stores();
         let [registry, log] = STORES else {
             unreachable!()
         };
@@ -871,7 +896,7 @@ impl Kept {
 
     /// Keeps the copied stores for the person. Returns where they are.
     fn set_aside(&self) -> io::Result<Option<PathBuf>> {
-        let stores = self.directory.join("stores");
+        let stores = self.stores();
         if !STORES.iter().any(|name| stores.join(name).exists()) {
             return Ok(None);
         }
