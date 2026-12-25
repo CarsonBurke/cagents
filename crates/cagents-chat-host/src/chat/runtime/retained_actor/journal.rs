@@ -87,7 +87,8 @@ pub struct InputIdentity {
 /// Accepted includes a queued or partially written provider command. It never
 /// authorizes a retry. Acknowledged means the existing actor's reply, whose
 /// precise semantics remain the provider adapter's contract. Unknown records
-/// a terminal outcome whose effect cannot be confirmed.
+/// a terminal outcome whose effect cannot be confirmed. A daemon of any version
+/// must be able to tell what became of its input, so no version adds a state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum InputState {
     Accepted,

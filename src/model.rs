@@ -1143,7 +1143,14 @@ impl TerminalSession {
             && *owned_codex_listener == other.owned_codex_listener
             && *recovery_origin == other.recovery_origin
             && *predecessor == other.predecessor
-            && *launch == other.launch
+            && launch.starts_the_same(&other.launch)
+    }
+
+    /// Whether both name one terminal as one service had it. A holder and a
+    /// service of another version may each know something of a terminal that
+    /// the other leaves out when it repeats it.
+    pub fn same_ownership(&self, other: &Self) -> bool {
+        self.same_terminal(other) && self.continuity.live_proof() == other.continuity.live_proof()
     }
 
     pub fn owns_codex_listener(&self) -> bool {
@@ -2403,6 +2410,11 @@ pub struct WorkspaceState {
     pub schema_version: u32,
     pub id: WorkspaceId,
     pub generation: u64,
+    /// How many of the changes this window carries beside its database were
+    /// made before this was captured, which has them all. `None` in a window
+    /// that carries none. Storage notes it with the save.
+    #[serde(skip)]
+    pub carried: Option<u64>,
     pub existence: Existence,
     pub cards: Cards,
     pub focused: Option<CardId>,
@@ -2586,6 +2598,7 @@ impl Default for WorkspaceState {
             schema_version: 1,
             id: WorkspaceId::new(),
             generation: 0,
+            carried: None,
             existence: Existence::Open,
             cards: Cards::new(),
             focused: None,

@@ -11193,6 +11193,7 @@ fn one_unreadable_project_keeps_every_other_project_listed() {
         github: GitHubAvailability::NotAssociated,
         review_binding: None,
         head_repositories: HashMap::new(),
+        default_remote: None,
     };
 
     // The failure lands last on purpose. A failure followed by a success
@@ -18860,6 +18861,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         chrome_ui: chrome_ui::State::default(),
         pull_request_inspector: pull_request_ui::State::default(),
         pull_request_memory: Default::default(),
+        carried: Default::default(),
         branch_ui: branch_ui::State::default(),
         history_ui: history_ui::State::default(),
         refresh_ui: refresh_ui::State::default(),

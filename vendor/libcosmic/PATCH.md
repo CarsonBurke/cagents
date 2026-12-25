@@ -430,3 +430,18 @@ ignored.
 an application that opens its own window doesn't pass. Set by `Action::ScaleFactor`
 instead, it can come after the window is created, whose first size is then told
 at a scale of 1.
+
+# Disabled text inputs are not focus stops
+
+`TextInput::diff` clears focus when both `on_input` is `None` and
+`manage_value` is false, yet `TextInput::operate` still exposed the input as a
+focus stop. Tab and Shift+Tab therefore landed on the disabled input, lost
+focus on the next diff, and wrapped back to the first control in the window,
+leaving controls after it unreachable by forward Tab. `TextInput::operate` now
+reports a disabled input through a `PassedOver` wrapper whose
+`Focusable::is_focus_stop` is false (matching `Button::operate`), so keyboard
+traversal passes over it while other operations still locate it.
+
+`ui_controls::editable::tests::disabled_text_input_is_passed_over_by_tab_traversal`
+in `crates/cagents-ui-kit` covers forward and reverse traversal across a
+disabled text input with rebuild diffs between steps.
