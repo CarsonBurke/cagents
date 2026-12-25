@@ -305,12 +305,7 @@ impl Content {
         // Append to last leftover text
         let mut leftover = std::mem::take(&mut self.state.leftover);
         leftover.push_str(markdown);
-
-        let input = if leftover.trim_end().ends_with('|') {
-            leftover.trim_end().trim_end_matches('|')
-        } else {
-            leftover.as_str()
-        };
+        let input = leftover.as_str();
 
         #[cfg(any(test, feature = "test-support"))]
         {
@@ -383,7 +378,17 @@ impl Content {
                 self.reparse_items = count;
             }
         }
-        self.state.leftover.push_str(&leftover[input.len()..]);
+        if starts_row(input) {
+            if let Some((index, _)) = table_tail
+                && self.items.len() == index + 2
+                && self.items.back().is_some_and(|item| is_started_row(item))
+            {
+                self.items.pop_back();
+                self.reparse_items = 1;
+            } else if let Some(item) = self.items.back_mut().map(Arc::make_mut) {
+                drop_started_row(item);
+            }
+        }
 
         self.open_fence = self.items.back().map(Arc::as_ref).and_then(|item| {
             let Item::CodeBlock { code, .. } = item else {
@@ -619,6 +624,42 @@ impl Content {
     /// Returns the URLs of the Markdown images present in the [`Content`].
     pub fn images(&self) -> &HashSet<Uri> {
         &self.state.images
+    }
+}
+
+/// Whether the last line of `source` is a lone `|` under another line. Under a
+/// table it is the start of the next row, which the parser reads as a paragraph
+/// until the row has a cell.
+fn starts_row(source: &str) -> bool {
+    let mut lines = source
+        .trim_end()
+        .rsplit('\n')
+        .map(|line| line.trim_start_matches([' ', '\t', '>']).trim_end());
+    lines.next() == Some("|") && lines.next().is_some_and(|line| !line.is_empty())
+}
+
+/// Whether `item`, after a table, is what the parser reads a started row as.
+fn is_started_row(item: &Item) -> bool {
+    matches!(item, Item::Paragraph(text) if text.with_str(|text| text == "|"))
+}
+
+/// Drops the row started after a table at the end of `item`, a list or a
+/// quote. See [`starts_row`].
+fn drop_started_row(item: &mut Item) {
+    let items = match item {
+        Item::Quote(items) => items,
+        Item::List { bullets, .. } => match bullets.last_mut() {
+            Some(Bullet::Point { items } | Bullet::Task { items, .. }) => items,
+            None => return,
+        },
+        _ => return,
+    };
+    if let [.., Item::Table { .. }, row] = items.as_slice()
+        && is_started_row(row)
+    {
+        items.pop();
+    } else if let Some(last) = items.last_mut() {
+        drop_started_row(last);
     }
 }
 

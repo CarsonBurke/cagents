@@ -1308,6 +1308,11 @@ fn partial_table_rows_keep_their_header_context_at_every_utf8_boundary() {
         "| alpha | beta |\n| :--- | ---: |\n| a | **b** |\n| | empty |\n",
         "| H | B |\n|---|---|\n| V | W |\n\nOutside table.\n",
         "| H | B |\n|---|---|\n| V | W |\n  \nOutside table.\n",
+        "| H | B |\n|---|---|\n|\nnot a row |\n|\n",
+        "- | H | B |\n  |---|---|\n  | V | W |\n  | X | Y |\n",
+        "> | H | B |\n> |---|---|\n> | V | W |\n",
+        "```\n| H |\n|---|\n| a || b |\n```\n",
+        "Both a || b and |x|\n|y|\n",
     ] {
         let mut streamed = Content::new();
         let mut previous = 0;
@@ -1320,6 +1325,41 @@ fn partial_table_rows_keep_their_header_context_at_every_utf8_boundary() {
                 &source[..end]
             );
             previous = end;
+        }
+    }
+}
+
+/// The row a table is about to get is not text under it, in a list and a
+/// quote too, and a `|` anywhere else is the text's own.
+#[test]
+fn only_a_started_table_row_is_left_out() {
+    let plain = |source: &str| paragraph_text(&Content::parse(source)).plain().to_string();
+    for source in ["bounded by |x|", "in bash that is ||", "|"] {
+        assert_eq!(plain(source), source);
+        let mut streamed = Content::new();
+        for character in source.chars() {
+            streamed.push_str(character.encode_utf8(&mut [0; 4]));
+        }
+        assert_eq!(paragraph_text(&streamed).plain().as_ref(), source);
+    }
+    assert_eq!(
+        native_outline(Content::parse("```\na |").items()),
+        ["code None a |"]
+    );
+    for prefix in ["", "> ", "  "] {
+        let mut table = format!("{prefix}| H |\n{prefix}|---|\n{prefix}| V |");
+        if prefix == "  " {
+            table.replace_range(..1, "-");
+        }
+        let whole = native_outline(Content::parse(&table).items());
+        assert!(whole.contains(&"paragraph V".to_owned()));
+        for started in ["|", "| "] {
+            let source = format!("{table}\n{prefix}{started}");
+            assert_eq!(
+                native_outline(Content::parse(&source).items()),
+                whole,
+                "{source:?}"
+            );
         }
     }
 }
