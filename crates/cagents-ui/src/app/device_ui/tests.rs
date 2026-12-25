@@ -546,6 +546,271 @@ fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window
     assert!(app.core.main_window_id().is_none());
 }
 
+/// What a switch, or opening a device's window, was refused for now.
+fn switch_refusal(app: &Cagents) -> Option<&str> {
+    app.notices
+        .recent()
+        .find(|entry| entry.notice.key == Some(NoticeKey::DeviceSwitch))
+        .map(|entry| entry.notice.message.as_str())
+}
+
+/// Each refusal is shown in Notices, and goes once what it names is over.
+#[test]
+fn a_refused_switch_says_why_until_that_is_over() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.device_ui.devices = vec!["fixture-device".into(), "other-device".into()];
+    let look = |app: &mut Cagents| drop(app.update(Message::Device(Action::Menu(false))));
+
+    app.device_ui.busy = true;
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert_eq!(
+        switch_refusal(&app),
+        Some("Wait for the current device operation to finish, then try again.")
+    );
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::Notices));
+    look(&mut app);
+    assert!(switch_refusal(&app).is_some(), "it is still under way");
+    app.device_ui.busy = false;
+    look(&mut app);
+    assert_eq!(switch_refusal(&app), None);
+
+    let (_, opened) = OpenedSwitch::target(
+        "fixture-device",
+        WindowOrigin {
+            name: "primary".into(),
+            takes_place: true,
+        },
+    );
+    app.device_ui.ready_switch = Some(opened);
+    drop(app.update(Message::Device(Action::Device(1))));
+    assert_eq!(
+        switch_refusal(&app),
+        Some("Finish switching or keep both windows before choosing another device.")
+    );
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::Notices));
+    drop(app.update(Message::Device(Action::KeepBothWindows)));
+    assert_eq!(switch_refusal(&app), None);
+
+    drop(app.update(Message::Device(Action::DeviceOpened {
+        device: "fixture-device".into(),
+        result: Err(OpenFailure::Other("Couldn't reach fixture-device.".into())),
+        replace: true,
+        source_token: None,
+    })));
+    look(&mut app);
+    assert_eq!(switch_refusal(&app), Some("Couldn't reach fixture-device."));
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::Notices));
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert!(app.device_ui.busy(), "it tries again");
+    assert_eq!(switch_refusal(&app), None);
+}
+
+/// The window a switch opened hears that the first one is still open until the
+/// person decides, whichever comes first: their choice or its answer.
+#[test]
+fn keeping_both_windows_ends_the_report_that_one_waits() {
+    use std::io::Read as _;
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let (_, opened) = OpenedSwitch::target(
+        "fixture-device",
+        WindowOrigin {
+            name: "primary".into(),
+            takes_place: true,
+        },
+    );
+    let slot = opened.slot.clone();
+    let waits = "Finish saving or resolve your editor changes.";
+    let report = |app: &mut Cagents| {
+        let (kept, mut heard) = std::os::unix::net::UnixStream::pair().unwrap();
+        heard.set_nonblocking(true).unwrap();
+        drop(app.update(Message::Device(Action::HeldWindowReported {
+            slot: slot.clone(),
+            report: Some(std::sync::Arc::new(crate::instance::HeldWindowReport::new(
+                kept,
+            ))),
+        })));
+        move || matches!(heard.read(&mut [0; 1]), Ok(0))
+    };
+    assert_eq!(app.held_window(waits), None, "nothing was opened");
+    app.device_ui.ready_switch = Some(opened);
+    let (told, held) = app.held_window(waits).expect("it says so");
+    assert_eq!(told, slot);
+    assert_ne!(
+        told, held.slot,
+        "it names this window, not the one it tells"
+    );
+    assert_eq!(
+        held,
+        crate::instance::HeldWindow {
+            slot: crate::instance::window_slot().to_owned(),
+            device: None,
+            reason: waits.into(),
+        }
+    );
+    let mut ended = report(&mut app);
+    assert!(!ended(), "it still waits");
+    assert_eq!(app.held_window(waits), None, "it is said once");
+    drop(app.update(Message::Device(Action::KeepBothWindows)));
+    assert!(ended());
+
+    let mut ended = report(&mut app);
+    assert!(ended(), "it was settled before the answer came");
+}
+
+/// The window switched to says which one is still open, why, and how to get to
+/// it, until that one closes or is kept.
+#[test]
+fn a_window_left_open_by_a_switch_is_named_until_it_lets_go() {
+    use crate::instance::{HeldWindow, HeldWindowNotice};
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let held = |device: Option<&str>| {
+        let (connection, _) = std::os::unix::net::UnixStream::pair().unwrap();
+        HeldWindowNotice::new(
+            HeldWindow {
+                slot: "first".into(),
+                device: device.map(Into::into),
+                reason: "Finish saving or resolve your editor changes.".into(),
+            },
+            connection,
+        )
+    };
+    let said = |app: &Cagents| {
+        let entry = app
+            .notices
+            .recent()
+            .find(|entry| entry.notice.key == Some(NoticeKey::WindowStillOpen("first".into())))?;
+        let [show] = &app.entry_actions(entry)[..] else {
+            panic!("it offers one way there");
+        };
+        assert_eq!(show.label, "Show it");
+        assert!(matches!(
+            &show.message,
+            Message::Device(Action::ShowWindow(slot)) if slot == "first"
+        ));
+        Some(entry.notice.message.clone())
+    };
+    let earlier = held(None);
+    drop(app.update(Message::Device(Action::WindowHeld(earlier.clone()))));
+    assert_eq!(
+        said(&app).as_deref(),
+        Some(
+            "Your window on this computer is still open: Finish saving or resolve your editor changes."
+        )
+    );
+    let last = held(Some("fixture-device"));
+    drop(app.update(Message::Device(Action::WindowHeld(last.clone()))));
+    drop(app.update(Message::Device(Action::WindowReleased(earlier))));
+    assert_eq!(
+        said(&app).as_deref(),
+        Some(
+            "Your window on fixture-device is still open: Finish saving or resolve your editor changes."
+        ),
+        "what the window said since still holds"
+    );
+    drop(app.update(Message::Device(Action::WindowReleased(last.clone()))));
+    assert_eq!(said(&app), None);
+
+    // Showing one that has closed meanwhile finds that out.
+    drop(app.update(Message::Device(Action::WindowHeld(last))));
+    let shown = |result| {
+        Message::Device(Action::WindowShown {
+            slot: "first".into(),
+            result,
+        })
+    };
+    drop(app.update(shown(Ok(true))));
+    assert!(said(&app).is_some());
+    drop(app.update(shown(Ok(false))));
+    assert_eq!(said(&app), None);
+}
+
+/// Changes that a switch would lose hold it as other unfinished work does, so
+/// the window that opened hears of them, whether they are found when the device
+/// connects or when the person finishes the switch.
+#[tokio::test]
+async fn a_switch_held_by_lost_changes_is_reported_to_the_opened_window() {
+    use iced::futures::StreamExt as _;
+
+    for finishing in [false, true] {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (publisher, _requests) = super::super::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = publisher;
+        app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        assert!(
+            app.publish_model_edit(crate::workspace_model::ModelEdit::RetitleChannel {
+                id: crate::model::ChannelId::new(),
+                title: "Lexer".into(),
+            })
+        );
+
+        let (opened, slot) = OpenedSwitch::fixture("fixture-device");
+        let action = if finishing {
+            app.device_ui.ready_switch = Some(opened);
+            Action::SwitchDestinationChecked {
+                slot: slot.clone(),
+                result: Ok(true),
+                source_token: None,
+            }
+        } else {
+            Action::DeviceOpened {
+                device: "fixture-device".into(),
+                result: Ok(Some(opened)),
+                replace: true,
+                source_token: None,
+            }
+        };
+        let task = app.update(Message::Device(action));
+        assert!(app.window_exit.exit.is_none());
+        assert!(app.device_ui.ready_switch.is_some());
+
+        // No window has this slot, so none takes the report.
+        let mut effects = iced::runtime::task::into_stream(task).expect("it is reported");
+        let told = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while let Some(effect) = effects.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(Message::Device(
+                    Action::HeldWindowReported { slot, .. },
+                ))) = effect
+                {
+                    return Some(slot);
+                }
+            }
+            None
+        })
+        .await
+        .expect("the report ends");
+        assert_eq!(told, Some(slot), "finishing: {finishing}");
+    }
+}
+
+/// A refusal to finish a switch that loses changes goes once none is lost.
+#[test]
+fn a_refusal_over_lost_changes_goes_with_them() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let (publisher, requests) = super::super::workspace_model_sync::test_model_channel();
+    app.workspace_model_tx = publisher;
+    app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+    app.core.set_main_window_id(Some(window::Id::unique()));
+    assert!(
+        app.publish_model_edit(crate::workspace_model::ModelEdit::RetitleChannel {
+            id: crate::model::ChannelId::new(),
+            title: "Lexer".into(),
+        })
+    );
+    let (opened, _) = OpenedSwitch::fixture("fixture-device");
+    app.device_ui.ready_switch = Some(opened);
+
+    drop(app.update(Message::Device(Action::FinishSwitch)));
+    app.settle_device_switch();
+    assert_eq!(
+        app.device_ui.switch_refusal,
+        Some(SwitchRefusal::LosesChanges)
+    );
+    while requests.try_recv_request().is_ok() {}
+    app.settle_device_switch();
+    assert!(app.device_ui.switch_refusal.is_none());
+}
+
 #[test]
 fn finishing_with_a_closed_destination_preserves_the_source() {
     let mut app = super::super::tests::context_inspector_test_app(false);
@@ -579,6 +844,94 @@ fn finishing_with_a_closed_destination_preserves_the_source() {
             .message
             .contains("window on fixture-device closed")
     }));
+}
+
+/// The banner names what a switch loses before it connects. A window opened
+/// beside this one leaves it open, and asks nothing.
+#[test]
+fn a_switch_asks_about_lost_changes_before_it_connects() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let (publisher, requests) = super::super::workspace_model_sync::test_model_channel();
+    app.workspace_model_tx = publisher;
+    app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+    app.core.set_main_window_id(Some(window::Id::unique()));
+    app.device_ui.devices = vec!["fixture-device".into()];
+    let rename = |app: &mut Cagents, title: &str| {
+        assert!(
+            app.publish_model_edit(crate::workspace_model::ModelEdit::RetitleChannel {
+                id: crate::model::ChannelId::new(),
+                title: title.into(),
+            })
+        );
+    };
+    let fail = |app: &mut Cagents, replace| {
+        drop(app.update(Message::Device(Action::DeviceOpened {
+            device: "fixture-device".into(),
+            result: Err(OpenFailure::Other("unreachable".into())),
+            replace,
+            source_token: None,
+        })));
+        assert!(!app.device_ui.busy());
+    };
+    rename(&mut app, "Lexer");
+
+    drop(app.update(Message::Device(Action::OpenDeviceWindow(0))));
+    assert!(app.device_ui.busy());
+    assert!(app.device_ui.asked_switch.is_none());
+    fail(&mut app, false);
+
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert!(!app.device_ui.busy(), "nothing connects yet");
+    assert_eq!(
+        app.device_ui.asked_switch.as_deref(),
+        Some("fixture-device")
+    );
+    drop(app.update(Message::Device(Action::StayOnDevice)));
+    assert!(app.device_ui.asked_switch.is_none());
+    drop(app.update(Message::Device(Action::SwitchAnyway)));
+    assert!(!app.device_ui.busy());
+    assert!(
+        app.changes_lost_by_switch().is_some(),
+        "an answer without a question gives nothing up"
+    );
+
+    drop(app.update(Message::Device(Action::Device(0))));
+    drop(app.update(Message::Device(Action::SwitchAnyway)));
+    assert!(app.device_ui.asked_switch.is_none());
+    assert_eq!(app.device_ui.switching.as_deref(), Some("fixture-device"));
+    // A change made since asks for itself.
+    rename(&mut app, "Later");
+    let lost = app.changes_lost_by_switch().unwrap();
+    assert!(
+        lost.contains("“Later”") && !lost.contains("“Lexer”"),
+        "{lost}"
+    );
+    fail(&mut app, true);
+
+    // The answer was for the switch that failed: the next one asks about both.
+    // Sent meanwhile, they leave only the switch to go on with.
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert!(!app.device_ui.busy());
+    let lost = app.changes_lost_by_switch().unwrap();
+    assert!(
+        lost.contains("“Later”") && lost.contains("“Lexer”"),
+        "{lost}"
+    );
+    while requests.try_recv_request().is_ok() {}
+    assert!(app.changes_lost_by_switch().is_none());
+    drop(app.update(Message::Device(Action::FinishSwitch)));
+    assert_eq!(app.device_ui.switching.as_deref(), Some("fixture-device"));
+    fail(&mut app, true);
+
+    // The device can go from the list while the banner asks.
+    rename(&mut app, "Last");
+    drop(app.update(Message::Device(Action::Device(0))));
+    app.device_ui.devices.clear();
+    drop(app.update(Message::Device(Action::SwitchAnyway)));
+    assert!(!app.device_ui.busy());
+    assert!(app.device_ui.asked_switch.is_none());
+    // The answer went with that switch: the next one asks again.
+    assert!(app.changes_lost_by_switch().is_some());
 }
 
 #[test]
@@ -6795,4 +7148,29 @@ fn a_localhost_link_in_a_device_window_opens_the_devices_port() {
         app.status.as_ref().unwrap().message,
         format!("Port {there} on links-test opens as port {here} on this computer.")
     );
+}
+
+/// Links and rows outside the dialog stay enabled while a device window opens
+/// or an operation runs, so a press that has to wait says so.
+#[test]
+fn a_folder_opened_during_a_device_operation_says_to_wait() {
+    let folder = PathBuf::from("/fixture/project");
+    for action in [
+        Action::Open,
+        Action::OpenAt(folder.clone()),
+        Action::OpenIn {
+            path: Some(folder.clone()),
+            panel: Panel::Files,
+        },
+        Action::ChooseProject,
+    ] {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.device_ui.busy = true;
+        drop(app.update(Message::Device(action)));
+        assert!(noticed(
+            &app,
+            "Wait for the current device operation to finish, then try again."
+        ));
+        assert!(app.device_ui.busy && !app.device_ui.open);
+    }
 }
