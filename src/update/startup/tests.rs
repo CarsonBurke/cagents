@@ -212,6 +212,12 @@ fn failed_or_terminal_status_does_not_override_real_held_or_unknown_ownership() 
     };
     assert!(says_safe(UpdatePhase::Cancelled));
     assert!(!says_safe(UpdatePhase::Failed) && !says_safe(UpdatePhase::Installing));
+    // Opening may resume an update that a reservation still holds.
+    for phase in [UpdatePhase::Cancelled, UpdatePhase::Failed] {
+        let explanation = projected(phase, LockState::Free, LockState::Free).explanation();
+        assert!(!explanation.contains("start the update again"));
+        assert!(explanation.contains("saved work"));
+    }
     let mut failed = projected(UpdatePhase::Failed, LockState::Free, LockState::Free);
     failed.job.as_mut().unwrap().daemon_timeout = true;
     assert!(failed.heading().contains("did not complete"));

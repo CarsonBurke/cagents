@@ -235,6 +235,8 @@ fn act() -> bool {
             park(&host);
             admission.begin_workspace_effects().unwrap();
             admission.begin_workspace_initialization().unwrap();
+            // Everything committed, but the receipt that says so.
+            let _services = initialize(&host, &paths);
             wait_to_be_killed(&root, &role);
         }
         "claimant-restoring" => {
@@ -400,10 +402,8 @@ fn refuse_a_second_owner(host: &SharedHost, paths: &RuntimePaths, proof: &HostSe
     let store = Store::discover().unwrap();
     let checkpoint = store.load().unwrap().unwrap();
     let parked = stage_installed_carried_terminals(host, store, &checkpoint);
-    assert!(
-        !matches!(parked, Ok(Some(_))),
-        "a second daemon took the original"
-    );
+    // An empty answer would only say that the roster differed.
+    assert!(parked.is_err(), "the holder did not refuse a second daemon");
     assert!(host.lock().unwrap().terminals.is_empty());
 }
 
