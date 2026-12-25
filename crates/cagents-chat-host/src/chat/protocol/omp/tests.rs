@@ -10871,3 +10871,166 @@ fn omp_external_follow_ups_are_marked_with_agent_so_send_now_stays_disabled_when
     );
     assert!(snapshot.send_now_askable());
 }
+
+#[test]
+fn omp_legacy_managed_run_finishes_on_idle_state_before_advancing_buffered_queue() {
+    use crate::notifications::Kind;
+
+    let (mut adapter, run, prompt) = managed_test_prompt();
+    assert!(!adapter.supports_prompt_results);
+    adapter
+        .receive(json!({
+            "type": "response",
+            "command": "prompt",
+            "id": prompt.writes[0]["id"],
+            "success": true
+        }))
+        .unwrap();
+    adapter.receive(json!({"type": "agent_start"})).unwrap();
+    let queued = queue_prompt(&mut adapter, "Queued after legacy run");
+    assert!(queued.writes.is_empty() && queued.prompt_queued);
+
+    let message = json!({
+        "role": "assistant",
+        "timestamp": 1,
+        "content": [{"type": "text", "text": "Done."}],
+        "stopReason": "stop"
+    });
+    adapter
+        .receive(json!({"type": "message_end", "message": message}))
+        .unwrap();
+    let ended = adapter
+        .receive(json!({"type": "agent_end", "isTerminal": true, "messages": [message]}))
+        .unwrap();
+    // Wait for legacy idle confirmation so the managed run is not orphaned.
+    assert_eq!(finished_as(&ended, run), None);
+    assert!(!adapter.queued_turn_pending());
+    assert!(!adapter.queue_held);
+
+    let idle = adapter
+        .receive(state_reply(&write(&ended, "get_state"), "original"))
+        .unwrap();
+    assert_eq!(finished_as(&idle, run), Some(Kind::Succeeded));
+    assert!(!adapter.queue_held);
+    assert!(adapter.queued_turn_pending());
+    assert!(adapter.activity.is_busy());
+    assert_eq!(
+        idle.events.last(),
+        Some(&Event::Status {
+            busy: true,
+            detail: "Working".into(),
+        })
+    );
+
+    let next = adapter.prepare_queued_turn().unwrap();
+    assert_eq!(next.writes.len(), 1);
+    assert_eq!(next.writes[0]["type"], "prompt");
+    assert_eq!(next.writes[0]["message"], "Queued after legacy run");
+    adapter.queued_turn_written(held_turn_request(&next));
+}
+
+#[test]
+fn omp_prompt_queued_while_pre_start_direct_prompt_stops_stays_held_on_resolution() {
+    for (answered_abort, resolution) in [
+        (
+            true,
+            json!({"type": "prompt_result", "status": "completed"}),
+        ),
+        (
+            false,
+            json!({"type": "prompt_result", "agentInvoked": false}),
+        ),
+        (
+            true,
+            json!({
+                "type": "prompt_result",
+                "agentInvoked": false,
+                "status": "error",
+                "error": {"message": "Ordinary slash failure"}
+            }),
+        ),
+    ] {
+        let mut adapter = Omp {
+            ready: true,
+            started: true,
+            session_id: Some("session".into()),
+            ..Omp::default()
+        };
+        let prompt = adapter
+            .command(Command::Prompt {
+                text: "First prompt".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            })
+            .unwrap();
+        let id = prompt.writes[0]["id"].clone();
+        adapter
+            .receive(json!({
+                "type": "response",
+                "command": "prompt",
+                "id": id,
+                "success": true
+            }))
+            .unwrap();
+        let stop = adapter.command(Command::Interrupt).unwrap();
+        if answered_abort {
+            adapter.receive(abort_reply(&stop.writes[0])).unwrap();
+        }
+        let queued = queue_prompt(&mut adapter, "Queued during stop");
+        assert!(queued.writes.is_empty() && queued.prompt_queued);
+        assert!(!adapter.queue_held);
+
+        let mut frame = resolution;
+        frame["id"] = id;
+        let resolved = adapter.receive(frame).unwrap();
+        assert!(adapter.queue_held);
+        assert!(!adapter.queued_turn_pending());
+        assert!(!adapter.activity.is_busy());
+        assert!(resolved.events.iter().any(|event| matches!(
+            event,
+            Event::Status {
+                busy: false,
+                detail
+            } if detail == "Ready"
+        )));
+    }
+
+    let mut adapter = Omp {
+        ready: true,
+        started: true,
+        session_id: Some("session".into()),
+        ..Omp::default()
+    };
+    let prompt = adapter
+        .command(Command::Prompt {
+            text: "/status".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    let id = prompt.writes[0]["id"].clone();
+    let _stop = adapter.command(Command::Interrupt).unwrap();
+    let queued = queue_prompt(&mut adapter, "Queued while slash stopping");
+    assert!(queued.writes.is_empty() && queued.prompt_queued);
+    assert!(!adapter.queue_held);
+
+    let resolved = adapter
+        .receive(json!({
+            "type": "response",
+            "command": "prompt",
+            "id": id,
+            "success": true,
+            "data": {"agentInvoked": false}
+        }))
+        .unwrap();
+    assert!(adapter.queue_held);
+    assert!(!adapter.queued_turn_pending());
+    assert!(!adapter.activity.is_busy());
+    assert!(resolved.events.iter().any(|event| matches!(
+        event,
+        Event::Status {
+            busy: false,
+            detail
+        } if detail == "Ready"
+    )));
+}

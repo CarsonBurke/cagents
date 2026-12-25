@@ -1069,6 +1069,7 @@ impl Adapter for Omp {
                                 }
                             }
                         }
+                        let mut legacy_settled = false;
                         if current
                             && legacy_idle
                             && !self.activity.turn_is_busy()
@@ -1093,12 +1094,7 @@ impl Adapter for Omp {
                                 );
                             }
                             self.release_direct_prompt();
-                            if !self.activity.is_busy()
-                                && !self.queue_held
-                                && !self.queued.is_empty()
-                            {
-                                self.reserve_queued_turn();
-                            }
+                            legacy_settled = true;
                         }
                         if self.activity.awaits_snapshot() {
                             step.writes.push(self.request("get_state"));
@@ -1200,6 +1196,17 @@ impl Adapter for Omp {
                             && let Some(execution) = self.execution.take()
                         {
                             self.finish_legacy_execution(execution, outcome, &mut step);
+                            legacy_settled = true;
+                        }
+                        if legacy_settled
+                            && !self.activity.is_busy()
+                            && !self.queue_held
+                            && !self.queued.is_empty()
+                        {
+                            self.reserve_queued_turn();
+                            if self.ready {
+                                step.events.push(self.activity_status());
+                            }
                         }
                     }
                     "get_available_models" => {
@@ -1367,13 +1374,14 @@ impl Adapter for Omp {
                     }
                     "prompt" if data["agentInvoked"].as_bool() == Some(false) => {
                         let id = text(&frame, "id");
+                        let direct_stopped = self.direct_prompt_stopped(id);
                         let resolved = self.observe_direct_prompt(DirectEvidence::Resolved(id));
-                        if resolved
-                            && !self.activity.is_busy()
-                            && !self.queue_held
-                            && !self.queued.is_empty()
-                        {
-                            self.reserve_queued_turn();
+                        if resolved && !self.queued.is_empty() {
+                            if direct_stopped {
+                                self.queue_held = true;
+                            } else if !self.activity.is_busy() && !self.queue_held {
+                                self.reserve_queued_turn();
+                            }
                         }
                         let refresh = self.refresh();
                         step.writes.extend(refresh.writes);
@@ -1630,7 +1638,11 @@ impl Adapter for Omp {
             }
             "auto_compaction_end" => {
                 self.activity.set_compacting(false);
-                if !self.activity.is_busy() && !self.queue_held && !self.queued.is_empty() {
+                if !self.activity.is_busy()
+                    && !self.queue_held
+                    && !self.queued.is_empty()
+                    && !self.has_pending_legacy_execution()
+                {
                     self.reserve_queued_turn();
                 }
                 step = self.refresh();
@@ -1700,6 +1712,7 @@ impl Adapter for Omp {
                     .direct_prompt
                     .as_ref()
                     .is_some_and(|prompt| prompt.id == request && prompt.stopped.is_some());
+                let direct_stopped = self.direct_prompt_stopped(request);
                 if !self
                     .execution
                     .as_ref()
@@ -1725,8 +1738,8 @@ impl Adapter for Omp {
                         self.take_interactive_prompt(request);
                         if self.observe_direct_prompt(DirectEvidence::Resolved(request)) {
                             if !self.queued.is_empty() {
-                                if frame["status"] == "aborted"
-                                    || (!invoked && stopped)
+                                if direct_stopped
+                                    || frame["status"] == "aborted"
                                     || (frame["status"] == "error"
                                         && blocks_omp_queue(text(&frame["error"], "message")))
                                 {

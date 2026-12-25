@@ -1210,6 +1210,21 @@ impl Omp {
         self.activity.set_reserved(false);
     }
 
+    fn direct_prompt_stopped(&self, request: &str) -> bool {
+        self.direct_prompt.as_ref().is_some_and(|prompt| {
+            prompt.id == request && (prompt.stopped.is_some() || prompt.abort_request.is_some())
+        })
+    }
+
+    fn has_pending_legacy_execution(&self) -> bool {
+        !self.supports_prompt_results
+            && self
+                .session_id
+                .as_deref()
+                .zip(self.execution.as_ref())
+                .is_some_and(|(session, execution)| execution.legacy_outcome(session).is_some())
+    }
+
     fn prepare_prompt_payload(
         message: &str,
         attachments: &[chat::Attachment],
@@ -1524,6 +1539,7 @@ impl Omp {
     }
 
     fn report_prompt_failure(&mut self, request: &str, reason: &str, step: &mut Step) {
+        let direct_stopped = self.direct_prompt_stopped(request);
         let direct = self.observe_direct_prompt(DirectEvidence::Resolved(request));
         let interactive = self.take_interactive_prompt(request);
         let has_execution = self
@@ -1586,7 +1602,7 @@ impl Omp {
             }
         }
         if !busy && !self.queued.is_empty() {
-            if blocks_omp_queue(reason) {
+            if direct_stopped || blocks_omp_queue(reason) {
                 self.queue_held = true;
             } else if !self.queue_held && !refused && !has_execution {
                 self.reserve_queued_turn();
@@ -2232,7 +2248,7 @@ impl Omp {
         let held = self.queue_held || stopped || blocking_failure;
         if !self.queued.is_empty() {
             self.queue_held = held;
-            if !held && !self.activity.is_busy() {
+            if !held && !self.activity.is_busy() && !self.has_pending_legacy_execution() {
                 self.reserve_queued_turn();
             }
         } else {
