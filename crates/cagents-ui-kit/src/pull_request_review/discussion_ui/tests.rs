@@ -3788,6 +3788,119 @@ fn asking_an_agent_hands_over_only_what_the_person_wrote() {
 }
 
 #[test]
+fn posting_a_comment_is_blocked_while_asking_an_agent() {
+    let (mut state, api) = commented("Why two reads?");
+    assert!(matches!(
+        press_in_box(&state, "Comment on GitHub"),
+        Some(Action::PostComment)
+    ));
+    drop(state.take_effects());
+
+    drop(state.update_discussion(Action::AskAgent));
+    assert!(state.is_asking(&target(1)));
+    assert_eq!(
+        state.take_effects(),
+        [Effect::AskAgent(AgentAsk {
+            target: target(1),
+            text: "Why two reads?".into(),
+        })]
+    );
+
+    // Posting on GitHub is disabled in the UI, and Ctrl+Enter does nothing,
+    // while the chat lookup is in flight.
+    assert!(press_in_box(&state, "Comment on GitHub").is_none());
+    let post_node = |state: &State| {
+        accessible_nodes(
+            state
+                .comment_box(widget::Id::unique())
+                .expect("a pull request is open")
+                .map(|_| Action::Preview),
+        )
+        .into_iter()
+        .find(|node| node.label() == Some("Comment on GitHub"))
+        .expect("the post button is shown")
+    };
+    let post = post_node(&state);
+    assert!(post.is_disabled());
+    assert_eq!(post.description(), Some("Wait for the agent chat to open"));
+    let id = widget::Id::unique();
+    assert!(
+        sent_from(state.comment_box(id.clone()).expect("it is open"), &id).is_empty(),
+        "Ctrl+Enter does nothing while opening a chat"
+    );
+
+    // Direct PostComment is refused without starting a GitHub write or
+    // cancelling the in-flight agent handoff.
+    let refused = state.update_discussion(Action::PostComment);
+    assert_eq!(refused.units(), 0, "no GitHub mutation is spawned");
+    assert!(!state.discussion.busy);
+    assert_eq!(state.discussion.sent, None);
+    assert!(state.is_asking(&target(1)));
+    assert_eq!(state.discussion.comment.text(), "Why two reads?");
+    assert!(api.comments.lock().unwrap().is_empty());
+
+    // Editing the box while the lookup is in flight still keeps posting
+    // blocked until HandedOver settles the handoff.
+    write_comment(&mut state, " Still looking.");
+    assert_eq!(
+        state.discussion.comment.text(),
+        "Why two reads? Still looking."
+    );
+    assert!(press_in_box(&state, "Comment on GitHub").is_none());
+    let refused = state.update_discussion(Action::PostComment);
+    assert_eq!(refused.units(), 0);
+    assert!(!state.discussion.busy);
+    assert!(state.is_asking(&target(1)));
+
+    // Once HandedOver(None) finishes, posting re-enables with the kept text.
+    drop(state.update_discussion(Action::HandedOver(None)));
+    assert!(!state.is_asking(&target(1)));
+    assert_eq!(
+        state.discussion.comment.text(),
+        "Why two reads? Still looking."
+    );
+    let post = post_node(&state);
+    assert!(!post.is_disabled());
+    assert_eq!(post.description(), Some("Posts to o/r #1 as me"));
+    assert!(matches!(
+        press_in_box(&state, "Comment on GitHub"),
+        Some(Action::PostComment)
+    ));
+    let posting = state.update_discussion(Action::PostComment);
+    assert!(posting.units() > 0);
+    assert!(state.discussion.busy);
+    assert_eq!(state.discussion.sent, Some(cache::Sent::Comment));
+}
+
+#[test]
+fn is_asking_matches_repository_names_case_insensitively() {
+    let (mut state, _) = commented("Why two reads?");
+    state.target.as_mut().unwrap().repository =
+        GitHubRepoKey::new("github.com", None, "Owner", "Repo").unwrap();
+    drop(state.update_discussion(Action::AskAgent));
+
+    let same_lowercase = ReviewTarget {
+        repository: GitHubRepoKey::new("GITHUB.COM", None, "owner", "repo").unwrap(),
+        ..target(1)
+    };
+    let different_number = ReviewTarget {
+        repository: GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
+        ..target(2)
+    };
+    let different_repo = ReviewTarget {
+        repository: GitHubRepoKey::new("github.com", None, "owner", "other").unwrap(),
+        ..target(1)
+    };
+
+    assert!(state.is_asking(&same_lowercase));
+    assert!(!state.is_asking(&different_number));
+    assert!(!state.is_asking(&different_repo));
+
+    drop(state.update_discussion(Action::HandedOver(None)));
+    assert!(!state.is_asking(&same_lowercase));
+}
+
+#[test]
 fn a_comment_being_written_is_kept_with_the_review() {
     let (mut state, _) = commented("Reads well.");
     assert!(state.drafts_need_save() && state.discussion.has_local_work());
