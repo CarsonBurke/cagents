@@ -2317,7 +2317,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
             (
                 ActivityState::Idle,
                 Standing::Failed(Failure::Failed),
-                Some("Its last turn failed."),
+                Some("The agent failed and hasn't been tried again."),
             ),
         ] {
             agent.session.state = reported;

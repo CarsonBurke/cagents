@@ -56,6 +56,7 @@ fn fixture(directory: &Path) -> Snapshot {
         .collect();
     Snapshot {
         repository,
+        primary: None,
         worktrees,
         unavailable_checkouts: BTreeSet::new(),
         status_reads,
@@ -169,6 +170,7 @@ fn reordered_catalog_membership_preserves_closure_order_and_surviving_heads() {
             worktree_root: Some(root),
             is_bare: false,
         },
+        primary: None,
         heads: records
             .iter()
             .map(|(record, _)| (record.id, head.clone()))
@@ -426,6 +428,7 @@ fn two_worktree_clone(root: &Path) -> (Snapshot, PathBuf, PathBuf, PathBuf) {
     (
         Snapshot {
             repository,
+            primary: None,
             worktrees,
             unavailable_checkouts: BTreeSet::new(),
             status_reads,
@@ -868,7 +871,7 @@ fn a_moved_project_says_so_on_its_row_and_is_read_no_more() {
 
     let row = app.sidebar_model.project(project.id).unwrap();
     let reason = row.unreachable.as_deref().unwrap();
-    assert!(reason.starts_with("No folder found at "), "{reason}");
+    assert!(reason.contains(" isn't there. "), "{reason}");
     assert_eq!(row.worktrees.len(), 1, "its checkouts are not forgotten");
     assert!(app.status.is_none(), "a notice repeats the row");
     assert!(app.refresh_ui.gone.contains_key(&project.id));
@@ -1499,11 +1502,7 @@ fn local_edit_retains_archived_pr_authority_but_checkout_to_other_fork_drops_it(
         Vec::new(),
     );
     sidebar_project.github_ready = true;
-    sidebar_project.worktrees[0].set_pull_request(SidebarPullRequest::from_github(
-        project,
-        &pr,
-        &pr.check_summaries(),
-    ));
+    sidebar_project.worktrees[0].set_pull_request(SidebarPullRequest::from_github(project, &pr));
     let mut app = super::super::tests::context_inspector_test_app(false);
     app.sidebar_model.projects.push(sidebar_project);
     app.repository_load.generations.insert(project, 2);
@@ -2820,11 +2819,8 @@ fn failed_remote_refresh_keeps_open_archive_until_local_reset() {
     let mut recent = archived.pull_request;
     recent.number = 8;
     recent.head_ref_name = "another-feature".into();
-    app.sidebar_model.projects[0].replace_pull_requests(vec![SidebarPullRequest::from_github(
-        project.id,
-        &recent,
-        &[],
-    )]);
+    app.sidebar_model.projects[0]
+        .replace_pull_requests(vec![SidebarPullRequest::from_github(project.id, &recent)]);
     drop(app.update_git(Action::Remote {
         project: project.id,
         generation: 1,
@@ -3383,6 +3379,7 @@ fn opening_reads_status_after_watch_registration_and_rescan_keeps_clean_siblings
     let project = loaded.project.id;
     let snapshot = Snapshot {
         repository: loaded.repository.unwrap(),
+        primary: loaded.primary,
         worktrees: loaded.worktrees,
         unavailable_checkouts: BTreeSet::new(),
         status_reads: HashMap::new(),
@@ -3574,4 +3571,71 @@ fn reloading_with_unchanged_watches_restores_checkout_status() {
     let checkout = &app.sidebar_model.project(project).unwrap().worktrees[0];
     assert_eq!(checkout.dirty.as_ref().unwrap().unstaged, 1);
     assert_eq!((checkout.ahead, checkout.behind), (Some(1), Some(0)));
+}
+
+/// A submodule's Git directory is kept apart from its checkout, which only
+/// its `core.worktree` names. Listing its worktrees again keeps the checkout
+/// as the main one, also once Git can't name it.
+#[test]
+fn listing_again_keeps_a_separate_main_checkout() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let (metadata, main) = (root.join("metadata"), root.join("main"));
+    fixture(&main);
+    git(
+        &main,
+        &["init", "--separate-git-dir", metadata.to_str().unwrap()],
+    );
+    git(&main, &["config", "core.worktree", "../main"]);
+    let cancellation = CancellationToken::default();
+    let loaded = super::super::load_repository_checkout(&metadata, None, &cancellation).unwrap();
+    let project = loaded.project.id;
+    let snapshot = Snapshot {
+        repository: loaded.repository.unwrap(),
+        primary: loaded.primary,
+        worktrees: loaded.worktrees,
+        unavailable_checkouts: BTreeSet::new(),
+        status_reads: HashMap::new(),
+        heads: loaded.head_repositories,
+        tracks: HashMap::new(),
+        pushed: None,
+        archived: Arc::default(),
+    };
+    let listed = |snapshot: &Snapshot| {
+        snapshot
+            .worktrees
+            .iter()
+            .map(|(record, _)| record.path.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed(&snapshot), std::slice::from_ref(&main));
+    let id = snapshot.worktrees[0].0.id;
+    assert_eq!(id, crate::repository::stable_worktree_id(&main));
+
+    let again = |snapshot| {
+        read_local(
+            project,
+            snapshot,
+            git_watch::Change {
+                topology: true,
+                ..Default::default()
+            },
+            CancellationToken::default(),
+        )
+        .unwrap()
+        .0
+    };
+    git(&main, &["config", "--unset", "core.worktree"]);
+    let snapshot = again(snapshot);
+    assert_eq!(snapshot.primary.as_ref(), Some(&main));
+    assert_eq!(listed(&snapshot), std::slice::from_ref(&main));
+    assert_eq!(snapshot.worktrees[0].0.id, id);
+    let interest = Entry::new(snapshot.clone(), 1, None).interest(project, &BTreeMap::new());
+    assert_eq!(interest[&id], git_watch::Interest::Shown);
+
+    // Its marker is gone, so Git would answer for whatever is around it.
+    fs::remove_file(main.join(".git")).unwrap();
+    let snapshot = again(snapshot);
+    assert!(listed(&snapshot).is_empty());
+    assert!(snapshot.unavailable_checkouts.contains(&main));
 }

@@ -76,6 +76,7 @@ impl Cagents {
         &mut self,
         event: &keyboard::Event,
     ) -> Option<Task<Message>> {
+        use keyboard::key::Named;
         let keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(key),
             modifiers,
@@ -87,7 +88,9 @@ impl Cagents {
         let primary =
             crate::settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo());
         let chord = modifiers.control() || modifiers.alt() || modifiers.logo();
-        if modifiers.shift() || (chord && !primary) {
+        // The keys that go from prompt to prompt in a terminal.
+        let messages = own_message_key(event);
+        if messages.is_none() && (modifiers.shift() || (chord && !primary)) {
             return None;
         }
         let card = self.workspace.focused()?;
@@ -101,7 +104,10 @@ impl Cagents {
         if runtime.image_viewer.is_some() {
             return None;
         }
-        use keyboard::key::Named;
+        if let Some(side) = messages {
+            let target = runtime.target;
+            return Some(self.go_to_own_message(target, side));
+        }
         let id = card_control_id(card, "chat-transcript");
         let task = match key {
             Named::PageUp | Named::PageDown if !chord => iced::widget::scrollable::scroll_by(
@@ -119,41 +125,49 @@ impl Cagents {
                 return Some(self.handle_chat_action(Action::Latest(target)));
             }
             Named::Home | Named::End => {
-                if *key == Named::End && runtime.selected_subagent.is_none() {
-                    runtime.deferred_hold = false;
-                }
+                let target = runtime.target;
                 let edge = if *key == Named::Home {
                     scroll::Edge::Start
                 } else {
                     scroll::Edge::End
                 };
-                runtime.find_navigation.cancel();
-                runtime
-                    .scroll_memory
-                    .request_edge(runtime.selected_subagent.as_deref(), edge);
-                let snap = scroll::snap_to_edge(
-                    runtime.target,
-                    edge,
-                    runtime.find_navigation.guard(),
-                    runtime.find_navigation.document_epoch(),
-                )
-                .map(cosmic::Action::App);
-                // The conversation's start is outside the window: move the
-                // window there, and the reader to its first item.
-                if edge == scroll::Edge::Start
-                    && runtime.selected_subagent.is_none()
-                    && runtime.snapshot.history.earlier() > 0
-                {
-                    let target = runtime.target;
-                    let start = runtime.history_start();
-                    return Some(Task::batch([snap, self.follow_into_history(target, start)]));
-                }
-                return Some(snap);
+                return Some(self.go_to_edge(target, edge));
             }
             _ => return None,
         };
         runtime.find_navigation.cancel();
         Some(task.map(cosmic::Action::App))
+    }
+
+    /// Takes the reader to either end of the transcript they are in.
+    pub(super) fn go_to_edge(&mut self, target: Target, edge: scroll::Edge) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        if edge == scroll::Edge::End && runtime.selected_subagent.is_none() {
+            runtime.deferred_hold = false;
+        }
+        runtime.find_navigation.cancel();
+        runtime
+            .scroll_memory
+            .request_edge(runtime.selected_subagent.as_deref(), edge);
+        let snap = scroll::snap_to_edge(
+            target,
+            edge,
+            runtime.find_navigation.guard(),
+            runtime.find_navigation.document_epoch(),
+        )
+        .map(cosmic::Action::App);
+        // The conversation's start is outside the window: move the window
+        // there, and the reader to its first item.
+        if edge == scroll::Edge::Start
+            && runtime.selected_subagent.is_none()
+            && runtime.snapshot.history.earlier() > 0
+        {
+            let start = runtime.history_start();
+            return Task::batch([snap, self.follow_into_history(target, start)]);
+        }
+        snap
     }
 
     pub(in crate::app) fn new_native_thread(&mut self) -> Task<Message> {
@@ -1122,6 +1136,9 @@ impl Cagents {
         let Some(working_directory) = directory.or_else(|| self.terminal_directory()) else {
             return (None, cosmic::task::message(Message::OpenRepository));
         };
+        if self.refuse_without_main_checkout(&working_directory) {
+            return (None, Task::none());
+        }
         // The conversation joins the view the window shows, if any, rather
         // than its directory's (see `new_pane_view`), so that view's writes
         // are what admit it.

@@ -2819,6 +2819,9 @@ pub struct RepositoryService<E = SystemProcessExecutor> {
     indexes: Option<Arc<PrivateIndexes>>,
     /// See [`RepositoryService::waits_for_hooks`].
     waits_for_hooks: bool,
+    /// See [`RepositoryService::with_shell_tools`]. Asked for each command, as
+    /// the shell may answer after a long-lived service was made.
+    tool_path: fn() -> Option<OsString>,
     /// Whether a directory given to a read may itself be the repository's Git
     /// directory; see [`RepositoryService::discover_file_worktree_root`].
     accepts_git_directories: bool,

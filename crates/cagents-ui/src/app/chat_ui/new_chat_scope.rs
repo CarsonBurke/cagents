@@ -568,6 +568,9 @@ impl Cagents {
         target: Target,
         directory: PathBuf,
     ) -> Result<chat::Session, String> {
+        if let Some(reason) = self.missing_checkout_reason(&directory) {
+            return Err(reason.into());
+        }
         let source = &self
             .chat_runtime(target)
             .ok_or("This draft changed. Choose the project again.")?
@@ -1090,6 +1093,10 @@ impl Cagents {
                 })
         })?;
         let checkout = worktree_ui::project_main_checkout(self.sidebar_model.project(project)?);
+        if let Some(reason) = self.missing_checkout_reason(&checkout) {
+            tracing::warn!(reason, "could not draft a received chat");
+            return None;
+        }
         let provider = Some(chat.provider)
             .filter(|provider| self.chat_provider_available(*provider))
             .or_else(|| self.default_chat_provider())?;

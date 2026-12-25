@@ -799,5 +799,6 @@ fn enter_on_a_link_sends_no_draft() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(asked, ["OpenSharedDocument"]);
+    // The card opens it as a link of the document it shows.
+    assert_eq!(asked, ["OpenDocumentFrom"]);
 }

@@ -8,7 +8,7 @@ pub(super) use super::context_menus::{
 pub(super) use super::context_menus::{
     FileMenus, ProjectMenus, context_controls, file_context_controls,
 };
-use super::context_menus::{RowOffers, context_controls_with_display};
+use super::context_menus::{RowOffers, RunAction, context_controls_with_display};
 /// Whether opening search can reveal a focusable input. Compact navigation
 /// uses a popover so the rail never squeezes a text input into its icon width.
 pub fn search_is_reachable(model: &SidebarModel, _mode: SidebarMode) -> bool {
@@ -1403,13 +1403,15 @@ pub(super) fn error<'a>(
     compact: bool,
     modal_open: bool,
 ) -> Element<'a, SidebarAction> {
+    let reason = crate::ui_controls::sentence(message);
+    // Shown only while there is no project, when `Refresh` asks for a folder.
     if compact {
         return widget::container(
             widget::column::with_children(vec![
                 Icon::Warning.handle().icon().size(STATUS_ICON_SIZE).into(),
                 icon_action(
-                    Icon::Refresh,
-                    format!("Couldn't load projects. {message}. Try again"),
+                    Icon::OpenFolder,
+                    format!("Couldn’t open the folder. {reason} Choose a folder"),
                     gated(SidebarAction::Refresh, modal_open),
                     stable_id("error.retry"),
                 ),
@@ -1424,11 +1426,11 @@ pub(super) fn error<'a>(
     widget::container(
         widget::column::with_children(vec![
             Icon::Warning.handle().icon().size(STATUS_ICON_SIZE).into(),
-            design::heading("Couldn’t load projects").into(),
-            design::caption(message)
+            design::heading("Couldn’t open the folder").into(),
+            design::caption(reason)
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .into(),
-            crate::ui_controls::button::secondary("Try again")
+            crate::ui_controls::button::secondary("Choose a folder")
                 .id(stable_id("error.retry"))
                 .on_press_maybe(gated(SidebarAction::Refresh, modal_open))
                 .into(),
@@ -1831,8 +1833,8 @@ pub(super) fn folded_contents(channels: usize, others: usize, noun: &str) -> Str
 #[derive(Default)]
 pub(super) struct ProjectIdentityDetails<'a> {
     contents: Option<&'a str>,
-    /// What the list draws under this row.
-    rows: navigation::HeadingRows,
+    /// What the list draws under this row besides the project's channels.
+    listed: navigation::Listed,
     scheduled: Option<&'a str>,
     /// What the header's trailing indicator shows, which its name says in
     /// the words the indicator's tooltip does, as a channel or pane row's
@@ -1911,7 +1913,7 @@ pub(super) fn project_identity_row(
         .id(chrome.open_id.clone())
         .name(name)
         .on_press_maybe(
-            project_heading_action(project, details.rows)
+            project_heading_action(project, details.listed)
                 .and_then(|action| gated(action, modal_open)),
         );
     let mut tip = if compact {
@@ -1937,9 +1939,9 @@ pub(super) fn row_open(current: navigation::Current<'_>) -> SidebarAction {
 
 pub(super) fn project_heading_action(
     project: &SidebarProject,
-    rows: navigation::HeadingRows,
+    listed: navigation::Listed,
 ) -> Option<SidebarAction> {
-    navigation::Activation::project_heading(project, rows).map(SidebarAction::ActivateRow)
+    navigation::Activation::project_heading(project, listed).map(SidebarAction::ActivateRow)
 }
 
 /// The project's name, on one line, fading rather than wrapping so a long
@@ -2268,7 +2270,7 @@ fn unreachable_project<'a>(
             },
             stand_in,
             reloading: project.reloading,
-            retry: project_heading_action(project, nav.heading_rows(project)),
+            retry: project_heading_action(project, nav.listed_under(project)),
             remove: (!waiting).then(|| remove_project(project)),
             open_id: Some(chrome.open_id.clone()),
             retry_id: Some(chrome.retry_id.clone()),
@@ -2557,39 +2559,18 @@ fn stand_in_menu(
             entries.push(Item::Button(
                 "Try again".to_owned(),
                 Some(Icon::Refresh.handle()),
-                StandInCommand(retry),
+                RunAction(retry),
             ));
         }
         if let Some(remove) = &remove {
             entries.push(Item::Button(
                 "Remove project…".to_owned(),
                 Some(Icon::Delete.handle()),
-                StandInCommand(remove),
+                RunAction(remove),
             ));
         }
         items(&std::collections::HashMap::new(), entries)
     })
-}
-
-/// A stand-in row's menu entry, which presses what the row's own control
-/// does.
-#[derive(Clone, Copy, Debug)]
-struct StandInCommand<'a>(&'a SidebarAction);
-
-impl PartialEq for StandInCommand<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.0, other.0)
-    }
-}
-
-impl Eq for StandInCommand<'_> {}
-
-impl widget::menu::Action for StandInCommand<'_> {
-    type Message = SidebarAction;
-
-    fn message(&self) -> SidebarAction {
-        self.0.clone()
-    }
 }
 
 pub(super) fn worktree_group_focus_id(project: ProjectId) -> widget::Id {
@@ -2903,7 +2884,7 @@ pub(super) fn project_view<'a>(
         &nav.query,
         ProjectIdentityDetails {
             contents: contents.as_deref(),
-            rows: nav.heading_rows(entity),
+            listed: nav.listed_under(entity),
             scheduled,
             attention: header_attention,
             unfinished,
@@ -3149,10 +3130,6 @@ fn root_offers(project: &SidebarProject, nav: &NavigationListState) -> RowOffers
     }
 }
 
-pub fn is_primary_worktree(repository: &Path, worktree: &Path) -> bool {
-    crate::workspace_model::primary_checkout(repository) == worktree
-}
-
 /// Stable identity independent of process hashes, theme, load order, and IDs.
 pub(super) fn project_identity(name: &str) -> (String, cosmic::iced::Color) {
     let letters: Vec<_> = name.chars().filter(|ch| ch.is_alphanumeric()).collect();
@@ -3275,7 +3252,7 @@ pub(super) fn compact_project_identity(
         .id(project.chrome.open_id.clone())
         .name(description)
         .on_press_maybe(
-            project_heading_action(project, nav.heading_rows(project))
+            project_heading_action(project, nav.listed_under(project))
                 .and_then(|action| gated(action, modal_open)),
         );
     grid.mount(crate::interaction::tooltip(control, tip))

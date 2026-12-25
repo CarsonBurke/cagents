@@ -57,6 +57,8 @@ impl Cagents {
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     repository: RepositoryInfo,
+    /// As [`SidebarProject::primary`].
+    primary: Option<PathBuf>,
     worktrees: Vec<(WorktreeRecord, Option<StatusSnapshot>)>,
     unavailable_checkouts: BTreeSet<PathBuf>,
     status_reads: HashMap<WorktreeId, git_watch::StatusRead>,
@@ -313,16 +315,16 @@ impl Entry {
         project: ProjectId,
         work: &BTreeMap<(ProjectId, WorktreeId), git_watch::Interest>,
     ) -> HashMap<WorktreeId, git_watch::Interest> {
+        let main = self.snapshot.primary.as_deref().unwrap_or_else(|| {
+            crate::workspace_model::primary_checkout(&self.snapshot.repository.common_dir)
+        });
         self.snapshot
             .worktrees
             .iter()
             .map(|(record, _)| {
                 let interest = if let Some(interest) = work.get(&(project, record.id)) {
                     *interest
-                } else if sidebar::is_primary_worktree(
-                    &self.snapshot.repository.common_dir,
-                    &record.path,
-                ) {
+                } else if record.path == main {
                     git_watch::Interest::Shown
                 } else {
                     git_watch::Interest::Metadata
@@ -858,6 +860,7 @@ impl Cagents {
         let mut entry = Entry::new(
             Snapshot {
                 repository: repository.clone(),
+                primary: loaded.primary.clone(),
                 worktrees: loaded.worktrees.clone(),
                 unavailable_checkouts: BTreeSet::new(),
                 status_reads: HashMap::new(),
@@ -1181,8 +1184,8 @@ impl Cagents {
                     row.replace_pull_requests(
                         pull_requests
                             .iter()
-                            .map(|(pr, checks)| {
-                                SidebarPullRequest::from_github(project, pr, checks).read_by(*read)
+                            .map(|(pr, _)| {
+                                SidebarPullRequest::from_github(project, pr).read_by(*read)
                             })
                             .collect(),
                     );
@@ -1563,9 +1566,22 @@ fn read_local_snapshot(
             .map(|(record, status)| (record.id, (record, status)))
             .collect::<HashMap<_, _>>();
         let mut unavailable_checkouts = BTreeSet::new();
-        snapshot.worktrees = git
+        let mut records = git
             .list_worktrees(&snapshot.repository.common_dir, &cancellation)
-            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        snapshot.primary = crate::project_location::resolve_primary_row(
+            &mut records,
+            &snapshot.repository.selected_path,
+            snapshot.primary.as_deref(),
+            &snapshot.repository.common_dir,
+            &cancellation,
+        );
+        // Such a checkout has a marker to lose, as a linked worktree does.
+        let relocated = snapshot
+            .primary
+            .as_ref()
+            .is_some_and(|primary| *primary != snapshot.repository.common_dir);
+        snapshot.worktrees = records
             .into_iter()
             .enumerate()
             .filter_map(|(index, record)| {
@@ -1573,7 +1589,8 @@ fn read_local_snapshot(
                 // repository above the directory and return its status.
                 let available = record.bare
                     || worktree_ui::worktree_directory_available(&record.path)
-                        && (index == 0 || !git_watch::checkout_removed(&record.path));
+                        && ((index == 0 && !relocated)
+                            || !git_watch::checkout_removed(&record.path));
                 if !available {
                     unavailable_checkouts.insert(record.path.clone());
                 }
@@ -2057,6 +2074,7 @@ fn apply_local(
     // files. A partial sidebar read cannot replace that measurement, or
     // combine newer tracked counts with files that may since have been staged.
     let panel = panel.filter(|source| source.key.project_id == project.id);
+    project.primary.clone_from(&snapshot.primary);
     let mut previous = std::mem::take(&mut project.worktrees)
         .into_iter()
         .map(|row| (row.id, row))

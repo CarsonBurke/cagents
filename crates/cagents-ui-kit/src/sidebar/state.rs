@@ -92,17 +92,18 @@ impl SidebarState {
         self.nav.worktree_display(project)
     }
 
-    /// Which rows the list draws under `project`'s heading.
-    pub fn heading_rows(&self, project: &SidebarProject) -> navigation::HeadingRows {
-        self.nav.heading_rows(project)
-    }
-
     /// Whether the list gives `project`'s open panes rows of their own in
     /// place of its checkouts: the unfiltered list, with its checkouts hidden.
     /// The Attention list names its panes in any case. A folder has no
     /// checkouts to hide: its header is its root.
     pub fn lists_panes(&self, project: &SidebarProject) -> bool {
         self.nav.lists_panes(project)
+    }
+
+    /// What the list draws under `project`'s heading besides its channels,
+    /// and so whether pressing the heading has anything to fold.
+    pub fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
+        self.nav.listed_under(project)
     }
 
     /// Whether any project's pane rows may be drawn, and so which of them
@@ -2365,6 +2366,7 @@ impl SidebarState {
         // carries to another one, where it would act on what is not shown.
         self.git_confirmation = None;
         self.panel_selection = None;
+        self.change_selection = None;
         true
     }
 
@@ -2702,6 +2704,10 @@ impl SidebarState {
             SidebarAction::ChangePage { scope, page, .. } => {
                 self.change_pages.insert(*scope, *page);
             }
+            SidebarAction::ClearPickedChanges { key } => {
+                self.change_selection
+                    .take_if(|selection| selection.is_in(key));
+            }
             SidebarAction::RequestDiscard { key, request } => {
                 self.discard = Some(DiscardConfirmation {
                     key: key.clone(),
@@ -2843,6 +2849,8 @@ impl SidebarState {
             | SidebarAction::SkipOperation { .. }
             | SidebarAction::UndoDiscard { .. }
             | SidebarAction::ChangeGroup { .. }
+            | SidebarAction::SelectChanges { .. }
+            | SidebarAction::ChangePicked { .. }
             | SidebarAction::Unstage { .. }
             | SidebarAction::Commit { .. }
             | SidebarAction::CommitAll { .. }

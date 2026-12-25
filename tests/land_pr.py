@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -99,6 +100,22 @@ if answer.get("fail"):
     sys.exit(4)
 print(json.dumps(answer))
 '''
+
+# Stands in for `scripts/script-contracts verify`: every listed name needs its
+# file under parts/, and every file there needs to be listed.
+FAKE_CONTRACTS = r'''#!/usr/bin/python3
+import os, sys
+from pathlib import Path
+LISTED = """
+one
+"""
+root = Path(__file__).resolve().parent.parent
+listed, found = set(LISTED.split()), {path.name for path in (root / "parts").iterdir()}
+for name in sorted(listed ^ found):
+    print(f"refused: {name}: {'missing' if name in listed else 'unlisted'}", file=sys.stderr)
+sys.exit(2 if listed ^ found else 0)
+'''
+LISTS_TWO = FAKE_CONTRACTS.replace("one\n", "one\ntwo\n")
 
 
 class LandTests(unittest.TestCase):
@@ -640,6 +657,288 @@ class LandTests(unittest.TestCase):
         self.git(self.repo, "push", "-q", "origin", "feature")
         self.assertEqual(self.run_land(), 0, self.output)
 
+    def tree_checks(self, listed="one\n", script="scripts/script-contracts", text=FAKE_CONTRACTS):
+        """Put a check of the whole tree on main and the feature branch, and its checkouts in self.checkouts."""
+        self.checkouts = self.root / "checkouts"
+        self.checkouts.mkdir()
+        directory = patch.object(land, "TREE_DIRECTORY", str(self.checkouts))
+        directory.start()
+        self.addCleanup(directory.stop)
+        self.git(self.repo, "switch", "-q", "main")
+        (self.repo / script).parent.mkdir(exist_ok=True)
+        (self.repo / script).write_text(text.replace("one\n", listed))
+        (self.repo / "parts").mkdir()
+        (self.repo / "parts/one").write_text("1\n")
+        self.commit("test: check the tree")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "feature")
+        self.git(self.repo, "merge", "-q", "--no-edit", "main")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+
+    def push_feature(self, message="feat: another part", **files):
+        for path, text in files.items():
+            target = self.repo / path.replace("__", "/")
+            target.unlink() if text is None else target.write_text(text)
+        self.commit(message)
+        self.git(self.repo, "push", "-q", "origin", "feature")
+
+    def assertTidied(self):
+        self.assertEqual(list(self.checkouts.iterdir()), [])
+
+    def test_a_merge_that_fails_a_check_both_sides_pass_is_refused(self):
+        self.tree_checks()
+        # The PR lists a part that main meanwhile removes.
+        self.push_feature(parts__two="2\n", **{"scripts__script-contracts": LISTS_TWO})
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.advance_main("parts/three", "3\n")
+        other = self.root / "other"
+        (other / "scripts/script-contracts").write_text(FAKE_CONTRACTS.replace("root =", "LISTED += 'three'\nroot ="))
+        self.commit("feat: list three", other)
+        self.git(other, "push", "-q", "origin", "main")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertTidied()
+
+        (self.root / "merged.json").unlink()
+        (other / "parts/one").unlink()
+        (other / "scripts/script-contracts").write_text(
+            FAKE_CONTRACTS.replace("root =", "LISTED = 'three'\nroot ="))
+        self.commit("feat: drop one", other)
+        self.git(other, "push", "-q", "origin", "main")
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("#7 merged with the current main would fail its script contracts", self.output)
+        self.assertIn("`scripts/script-contracts verify` fails; correct the suites' entries", self.output)
+        self.assertIn("  refused: two: unlisted\n", self.output)
+        self.assertNotIn("refused: one", self.output)
+        self.assertIsNone(self.merged())
+        self.assertTidied()
+
+    def test_what_main_already_fails_stops_nobody_but_more_of_it_does(self):
+        self.tree_checks(listed="one\ngone\n")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("`scripts/script-contracts verify` already fails on main, and #7 adds nothing to that",
+                      self.output)
+        (self.root / "merged.json").unlink()
+        self.push_feature(parts__stray="")
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("fails beyond what main already does", self.output)
+        self.assertIn("refused: stray: unlisted", self.output)
+        self.assertNotIn("refused: gone", self.output)
+        self.assertIsNone(self.merged())
+        self.assertTidied()
+
+    def test_the_branchs_own_edit_of_the_list_is_what_counts(self):
+        self.tree_checks(listed="one\ngone\nlost\n")
+        # It mends one of main's two problems, then both.
+        self.push_feature(**{"scripts__script-contracts": FAKE_CONTRACTS.replace("one\n", "one\ngone\n")})
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("already fails on main", self.output)
+        self.push_feature(**{"scripts__script-contracts": FAKE_CONTRACTS})
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertNotIn("script-contracts", self.output)
+        self.push_feature(**{"scripts__script-contracts": FAKE_CONTRACTS.replace("one\n", "one\nabsent\n")})
+        self.assertEqual(self.run_land("--dry-run"), land.REFUSED, self.output)
+        self.assertIn("refused: absent: missing", self.output)
+
+    def test_a_check_only_the_branch_has_runs_and_one_it_drops_does_not(self):
+        self.tree_checks()
+        self.push_feature(**{"scripts__check-credential-guard": "raise SystemExit('names a token')\n"})
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("`scripts/check-credential-guard` fails; leave credentials", self.output)
+        self.assertIn("  names a token", self.output)
+        self.push_feature(**{"scripts__check-credential-guard": None, "scripts__script-contracts": None})
+        with patch.object(land, "unpacked", side_effect=AssertionError("nothing to check")):
+            self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_unittests_own_wording_does_not_count_as_a_new_problem(self):
+        suite = """import unittest
+
+
+class Inventory(unittest.TestCase):
+    def test_every_part_is_listed(self):
+        from pathlib import Path
+        found = {path.name for path in (Path(__file__).parent.parent / "parts").iterdir()}
+        self.assertEqual(found, {"one"}, "classify each part")
+
+
+unittest.main()
+"""
+        self.tree_checks(script="tests/fixture_home_guard.py", text=suite)
+        self.push_feature(parts__a="", parts__b="", parts__c="")
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("`tests/fixture_home_guard.py Inventory` fails; classify each new fixture", self.output)
+        for part in "abc":
+            self.assertRegex(self.output, rf"(?m)^  '{part}'")
+        self.assertNotIn("Traceback", self.output)
+        self.git(self.repo, "push", "-q", "origin", "feature:main")
+        # The PR mends part of what main now fails, and moves its lines.
+        self.push_feature(parts__a=None, parts__c=None, **{"tests__fixture_home_guard.py": "# Parts\n\n" + suite})
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("already fails on main", self.output)
+        (self.root / "merged.json").unlink()
+        self.push_feature(parts__d="")
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertRegex(self.output, r"(?m)^  'd'")
+
+    def test_mending_either_side_of_a_difference_is_not_a_new_problem(self):
+        def suite(*listed):
+            return ("import unittest\nfrom pathlib import Path\n\n\nclass Inventory(unittest.TestCase):\n"
+                    "    def test_every_part_is_listed(self):\n"
+                    "        found = {path.name for path in (Path(__file__).parent.parent / 'parts').iterdir()}\n"
+                    f"        self.assertEqual(found, {set(listed)!r}, 'classify each part')\n\n\nunittest.main()\n")
+
+        # Main has `one` unlisted and `gone` missing.
+        self.tree_checks(script="tests/fixture_home_guard.py", text=suite("gone"))
+        for mended, listed in (("one", ("one", "gone")), ("gone", ())):
+            with self.subTest(mended=mended):
+                self.push_feature(**{"tests__fixture_home_guard.py": suite(*listed)})
+                self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+                self.assertIn("already fails on main, and #7 adds nothing to that", self.output)
+        self.push_feature(**{"tests__fixture_home_guard.py": suite("gone", "lost")})
+        self.assertEqual(self.run_land("--dry-run"), land.REFUSED, self.output)
+        self.assertRegex(self.output, r"(?m)^  'lost'")
+
+    def test_a_main_repaired_during_the_check_is_not_compared_with_the_merge_before_it(self):
+        self.tree_checks(listed="one\ngone\n")
+        original = land.merged_tree
+
+        def repaired_meanwhile(*args):
+            # Another landing fetches main's repair once this one has merged.
+            merged = original(*args)
+            self.advance_main("scripts/script-contracts", FAKE_CONTRACTS)
+            self.git(self.repo, "fetch", "-q", "origin")
+            return merged
+
+        head = self.remote_head()
+        with patch.object(land, "merged_tree", repaired_meanwhile), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertIsNone(land.check_merged_tree(self.repo, 7, head))
+        self.assertIn("already fails on main", out.getvalue())
+        self.assertTidied()
+
+    def test_a_failure_main_could_not_be_compared_on_lands_and_is_shown(self):
+        self.tree_checks()
+        self.push_feature(parts__stray="")
+        original = land.run_tree_checks
+        for case in ("timeout", "unpacking"):
+            runs = []
+
+            def second_fails(private, checks):
+                runs.append(checks)
+                if len(runs) == 1:
+                    return original(private, checks)
+                if case == "unpacking":
+                    raise OSError("no space left")
+                return dict.fromkeys(checks)
+
+            with self.subTest(case=case), patch.object(land, "run_tree_checks", second_fails):
+                self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+                self.assertIn("`scripts/script-contracts verify` fails on #7 merged with main, and nothing says "
+                              "whether main fails it too; landing anyway:\n  refused: stray: unlisted\n", self.output)
+                self.assertIn("took over" if case == "timeout" else "no space left", self.output)
+                self.assertTidied()
+
+    def test_a_tree_a_killed_landing_left_goes_after_a_day(self):
+        self.tree_checks()
+        old, recent, other = (self.checkouts / name for name in ("land-pr-tree-old", "land-pr-tree-new", "else"))
+        for path in (old, recent, other):
+            (path / "tree").mkdir(parents=True)
+        for path in (old, other):
+            os.utime(path, (time.time() - land.TREE_LEFT_SECONDS - 60,) * 2)
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertEqual({path.name for path in self.checkouts.iterdir()}, {"land-pr-tree-new", "else"})
+
+    def test_a_check_that_takes_too_long_is_ended_and_stops_no_landing(self):
+        self.tree_checks(text="import subprocess, sys\n"
+                              "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])\n"
+                              f"open({str(self.root / 'child')!r}, 'w').write(str(child.pid))\nchild.wait()\n")
+        with patch.object(land, "TREE_SECONDS", 2):
+            self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("scripts/script-contracts took over 2 s on #7 merged with main; landing without that check",
+                      self.output)
+        self.assertGone(int((self.root / "child").read_text()))
+        self.assertTidied()
+
+    def assertGone(self, pid):
+        """A killed grandchild ends at once, then waits for init to reap it."""
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                state = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
+            except (FileNotFoundError, ProcessLookupError):
+                return
+            if state in "ZX":
+                return
+            time.sleep(0.02)
+        self.fail(f"process {pid} is still running")
+
+    def test_a_tree_that_cannot_be_unpacked_whole_stops_no_landing(self):
+        self.tree_checks(listed="one\ngone\n")
+        (self.root / "bin/tar").write_text("#!/bin/sh\nhead -c 100 >/dev/null\nexit 2\n")
+        (self.root / "bin/tar").chmod(0o755)
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertRegex(self.output, r"could not check #7 merged with main whole \(.*\); landing without that")
+        self.assertTidied()
+
+    def test_a_check_gets_no_token_and_a_home_of_its_own(self):
+        record = self.root / "environment"
+        self.tree_checks(text="import json, os, sys\n"
+                              f"json.dump([dict(os.environ), os.getcwd(), sys.argv[1:]], open({str(record)!r}, 'w'))\n")
+        with patch.dict(os.environ, {"GH_TOKEN": "secret", "GITHUB_TOKEN": "secret", "SSH_AUTH_SOCK": "/agent"}):
+            self.assertEqual(self.run_land(), 0, self.output)
+        environment, directory, arguments = json.loads(record.read_text())
+        # Python itself adds LC_CTYPE where LANG names no UTF-8.
+        self.assertEqual(set(environment) - {"LC_CTYPE"}, {"PATH", "LANG", "HOME", "TMPDIR"})
+        private = Path(directory).parent
+        self.assertEqual(private.parent, self.checkouts)
+        self.assertEqual((environment["HOME"], environment["TMPDIR"]), (str(private / "home"), str(private / "tmp")))
+        self.assertEqual(arguments, ["verify"])
+        self.assertTidied()
+
+    def test_a_terminated_landing_ends_its_checks_and_leaves_nothing(self):
+        # Told to end while the check runs, as a session that closes does.
+        self.tree_checks(text="import os, signal, time\n"
+                              f"open({str(self.root / 'child')!r}, 'w').write(str(os.getpid()))\n"
+                              "os.kill(os.getppid(), signal.SIGTERM)\ntime.sleep(600)\n")
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, land.terminated))
+        with self.assertRaises(SystemExit) as ended:
+            self.run_land()
+        self.assertEqual(ended.exception.code, 128 + signal.SIGTERM)
+        self.assertGone(int((self.root / "child").read_text()))
+        self.assertIsNone(self.merged())
+        self.assertTidied()
+
+    def test_main_moving_during_the_merge_has_the_new_merge_checked(self):
+        self.tree_checks()
+        self.push_feature(parts__two="2\n", **{"scripts__script-contracts": LISTS_TWO})
+        original = land.merge
+
+        def racing(*args):
+            self.advance_main("parts/stray", "")
+            return original(*args)
+
+        (self.root / "merge-errors.json").write_text(json.dumps([{"error": self.BASE_MOVED}]))
+        with patch.object(land, "merge", racing):
+            self.assertEqual(self.run_land(), 0, self.output)  # Main itself has the stray part.
+        self.assertIn("already fails on main", self.output)
+
+        (self.root / "merged.json").unlink()
+        (self.root / "merge-errors.json").write_text(json.dumps([{"error": self.BASE_MOVED}]))
+        other = self.root / "other"
+
+        def dropping(*args):
+            self.git(other, "pull", "-q", "origin", "main")
+            for name in ("one", "stray"):
+                (other / "parts" / name).unlink()
+            (other / "scripts/script-contracts").write_text(FAKE_CONTRACTS.replace("root =", "LISTED = ''\nroot ="))
+            self.commit("feat: drop every part", other)
+            self.git(other, "push", "-q", "origin", "main")
+            return original(*args)
+
+        with patch.object(land, "merge", dropping):
+            self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("refused: two: unlisted", self.output)
+        self.assertIsNone(self.merged())
+        self.assertTidied()
+
     def test_a_current_protocol_lands(self):
         self.protocol_feature()
         head = self.remote_head()
@@ -1057,9 +1356,20 @@ class LandTests(unittest.TestCase):
         self.pr(body="Repairs #3839")
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("#9098", self.output)
+        self.assertNotIn('"Repairs #3839"', self.output)
         self.pr(body="Repairs #3839 and repairs #9098")
         self.assertEqual(self.run_land(), 0, self.output)
         self.assertTrue(self.merged()["commit_message"].endswith("\n\nRepairs #3839\n\nRepairs #9098"), self.merged())
+
+    def test_one_refusal_names_every_issue(self):
+        self.cargo_feature("crates/os/src/lib.rs")
+        broken = {"github_compile": self.github_run(red=("cli",), issue=9099)["github"]}
+        self.sentinel(red=("host",), **self.github_run(), **broken)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("main's tests fail in the host lane at cccccccccccc (#3839), main's Rust run on GitHub fails in the host lane "
+                      "at dddddddddddd (#9098) and main does not compile on GitHub in the cli lane at dddddddddddd (#9099), "
+                      "and #7 changes what they build", self.output)
+        self.assertIn('add "Repairs #3839", "Repairs #9098" and "Repairs #9099" to its description', self.output)
 
     def test_a_dry_run_reports_the_red_lane_refusal(self):
         self.sentinel(red=("host", "cli"))
@@ -1189,8 +1499,8 @@ class LandTests(unittest.TestCase):
         self.assertEqual(defaults("cagents"), {"off": False, "on": True})
         self.assertEqual(defaults("cagents-os"), {"off": True})
 
-    def land_fix_on_main(self, path, message):
-        """Main's failing commit, then a fix to PATH landed after it."""
+    def land_fix_on_main(self, path, message, merged=True):
+        """Main's failing commit, then a fix to PATH landed after it, which the PR has MERGED or not."""
         failing = self.git(self.origin, "rev-parse", "main")
         other = self.root / "other"
         self.git(self.root, "clone", "-q", str(self.origin), str(other))
@@ -1198,10 +1508,113 @@ class LandTests(unittest.TestCase):
         (other / path).write_text("fixed\n")
         self.commit(message, other)
         self.git(other, "push", "-q", "origin", "main")
-        self.git(self.repo, "fetch", "-q", "origin")
-        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
-        self.git(self.repo, "push", "-q", "origin", "feature")
+        if merged:
+            self.git(self.repo, "fetch", "-q", "origin")
+            self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
+            self.git(self.repo, "push", "-q", "origin", "feature")
         return failing
+
+    def land_on_main(self, path, message):
+        """Another commit on main, which the PR does not have."""
+        other = self.root / "other"
+        (other / path).write_text(message)
+        self.commit(message, other)
+        self.git(other, "push", "-q", "origin", "main")
+        return self.git(other, "rev-parse", "HEAD")
+
+    def test_a_landed_fix_counts_for_a_pr_from_before_it(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        failing = self.land_fix_on_main("crates/host/src/fix.rs", "fix: the host lane\n\nRepairs #3839", merged=False)
+        self.sentinel(red=("host",), sha=failing)
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("a fix for the host lane (#3839) is on main", self.output)
+        # Taken back since, it repairs nothing; put back, it does.
+        fix = self.git(self.origin, "rev-parse", "main")
+        undone = self.land_on_main("crates/host/src/fix.rs", f'Revert "fix: the host lane"\n\nThis reverts commit {fix}.')
+        self.assertEqual(self.run_land("--dry-run"), land.REFUSED, self.output)
+        self.land_on_main("crates/host/src/fix.rs", f'Reapply "fix: the host lane"\n\nThis reverts commit {undone}.')
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+
+    def test_a_revert_of_a_likely_commit_is_a_fix(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.land_fix_on_main("crates/host/src/other.rs", "feat: older", merged=False)
+        passed = self.git(self.origin, "rev-parse", "main")
+        beside = self.land_on_main("crates/host/src/beside.rs", "feat: in the range, and not named")
+        suspect = self.land_on_main("crates/host/src/new.rs", "feat: breaks it (#40)")
+        failing = self.land_on_main("crates/host/src/top.rs", "feat: on top")
+
+        def red(*likely, **more):
+            self.sentinel(snapshot={"state": "open", "sha": failing, "red_lanes": ["host"], "passed": passed, "likely": likely} | more)
+            return self.run_land("--dry-run")
+
+        self.land_on_main("crates/host/src/beside.rs", f"revert: beside\n\nThis reverts commit {beside}.")
+        self.assertEqual(red(suspect[:10]), land.REFUSED, self.output)
+        self.assertIn(f"Land the fix first (a revert of {suspect[:12]}, named there as Likely, counts too)", self.output)
+        self.assertEqual(red(), land.REFUSED, self.output)
+        self.assertIn("Land the fix first; if", self.output)
+        undone = self.land_on_main("crates/host/src/new.rs", f"revert: what broke it\n\nThis reverts commit {suspect[:10]}.")
+        self.assertEqual(red(suspect[:10]), 0, self.output)
+        self.assertIn("a fix for the host lane (#3839) is on main", self.output)
+        # It could not break a lane that failed before it landed, and an issue that names nobody accepts no revert.
+        self.assertEqual(red(suspect[:10], failed_at={"host": beside}), land.REFUSED, self.output)
+        self.assertEqual(red(), land.REFUSED, self.output)
+        # GitHub's Revert button names the pull request.
+        self.land_on_main("crates/host/src/new.rs", f"feat: again\n\nThis reverts commit {undone}.")
+        self.assertEqual(red(suspect[:10]), land.REFUSED, self.output)
+        self.land_on_main("crates/host/src/new.rs", 'Revert "feat: breaks it" (#41)\n\nReverts o/r#40')
+        self.assertEqual(red(suspect[:10]), 0, self.output)
+        self.land_on_main("crates/host/src/new.rs", "feat: and again\n\nReverts o/r#41")
+        self.assertEqual(red(suspect[:10]), land.REFUSED, self.output)
+
+    def test_a_revert_names_commits_and_this_repositorys_pull_requests(self):
+        for text, said in (("This reverts commit ABCDEF1234.", ("abcdef1234",)), ("Reverts o/r#12", ("#12",)), ("* Reverts #12\r\n", ("#12",)),
+                           ("Reverts x/y#12", ()), ("It reverts o/r#12", ()), ("```\nReverts o/r#12\n```", ())):
+            with self.subTest(text=text):
+                self.assertEqual(land.landing_checks.reverted(text, "o/r"), said)
+
+    def test_a_refusal_names_the_commit_each_lane_failed_at(self):
+        self.cargo_feature("crates/host/src/lib.rs", "crates/dictate/src/lib.rs")
+        self.sentinel(snapshot={"state": "open", "sha": "c" * 40, "red_lanes": ["dictate", "host"], "failed_at": {"host": "e" * 40}})
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("main's tests fail in the dictate lane at cccccccccccc and in the host lane at eeeeeeeeeeee (#3839)", self.output)
+
+    def test_a_pr_that_reverts_a_likely_commit_lands(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        beside = self.git(self.origin, "rev-parse", "main")
+        self.land_fix_on_main("crates/host/src/new.rs", "feat: breaks it (#40)", merged=False)
+        failing = self.git(self.origin, "rev-parse", "main")
+        self.sentinel(snapshot={"state": "open", "sha": failing, "red_lanes": ["host"], "likely": [failing[:10]]})
+        self.pr(body=f"This reverts commit {beside}.")
+        self.assertEqual(self.run_land("--dry-run"), land.REFUSED, self.output)
+        for body in (f"This reverts commit {failing}.", "Reverts o/r#40"):
+            with self.subTest(body=body):
+                self.pr(body=body)
+                self.assertEqual(self.run_land(), 0, self.output)
+                self.assertIn("which #7 says it repairs", self.output)
+                self.assertTrue(self.merged()["commit_message"].endswith("\n\nRepairs #3839"), self.merged())
+
+    def test_what_repairs_the_compile_issue_repairs_the_lanes_that_did_not_compile(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        failing = self.land_fix_on_main("crates/host/src/fix.rs", "fix: compile again\n\nRepairs #9099", merged=False)
+
+        def land_with(unbuilt, body=""):
+            snapshot = {"state": "open", "sha": failing, "red_lanes": ["host"], "unbuilt": unbuilt}
+            compiled = {"github_compile": self.github_run(red=(), issue=9099)["github"]}
+            self.sentinel(red=(), **self.github_run(snapshot=snapshot), **compiled)
+            self.pr(body=body)
+            return self.run_land("--dry-run")
+
+        self.assertEqual(land_with(["host"]), 0, self.output)
+        self.assertIn("a fix for the host lane (#9098) is on main", self.output)
+        # Never where its tests ran and failed.
+        self.assertEqual(land_with([]), land.REFUSED, self.output)
+        self.assertEqual(land_with([], "Repairs #9099"), land.REFUSED, self.output)
+        # The PR may be that fix. What it says is all that main's history gets.
+        failing = self.git(self.origin, "rev-parse", "main")
+        self.assertEqual(land_with(["host"]), land.REFUSED, self.output)
+        self.assertEqual(land_with(["host"], "Repairs #9099"), 0, self.output)
+        self.assertIn("\n\nRepairs #9099\n", self.output)
+        self.assertNotIn("Repairs #9098", self.output)
 
     def test_a_fix_landed_since_the_red_verdict_lets_others_land_before_the_retest(self):
         self.cargo_feature("crates/host/src/lib.rs")
@@ -1210,6 +1623,14 @@ class LandTests(unittest.TestCase):
         self.sentinel(red=("host",), sha=failing)
         self.assertEqual(self.run_land(), 0, self.output)
         self.assertIn("a fix for the host lane (#3839) is on main, awaiting the sentinel's retest", self.output)
+
+    def test_a_fix_counts_for_a_lane_the_newest_run_has_yet_to_judge(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        failing = self.land_fix_on_main("crates/host/src/fix.rs", "fix: restore the host lane\n\nRepairs #3839")
+        newest = {"state": "open", "sha": self.git(self.origin, "rev-parse", "main"), "red_lanes": ["host", "ui"]}
+        self.sentinel(snapshot=newest | {"failed_at": {"host": failing}})
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("a fix for the host lane (#3839) is on main", self.output)
 
     def test_a_landed_fix_only_covers_the_lanes_it_touches(self):
         self.cargo_feature("crates/host/src/lib.rs")

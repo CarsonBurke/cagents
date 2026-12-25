@@ -53,7 +53,7 @@ RUST_LOG = stamped("""##[group]Run python3 -I -B scripts/rust-ci test cli
 {"sha": "abc", "lane": "cli", "result": "failed", "step": "tests", "diagnostics": [{"level": "warning", "message": "unused", "path": "src/a.rs", "line": 3}], "failed_tests": [{"target": "-p cagents --lib", "test": "one::breaks"}], "failed_targets": ["-p cagents --lib", "--test crashed"], "skipped_tests": [], "hidden_scripts": []}""")
 
 
-class Reading(unittest.TestCase):
+class GitHub(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="github-runs-")
         self.addCleanup(temporary.cleanup)
@@ -77,8 +77,9 @@ class Reading(unittest.TestCase):
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
                                *arguments], check=True, capture_output=True, text=True).stdout.strip()
 
-    def commit(self, message):
-        (self.repo / "code").write_text(message)
+    def commit(self, message, path="code", text=None):
+        (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / path).write_text(text or message)
         self.git("-C", str(self.repo), "add", ".")
         self.git("-C", str(self.repo), "commit", "-q", "-m", message)
         return self.git("-C", str(self.repo), "rev-parse", "HEAD")
@@ -111,6 +112,8 @@ class Reading(unittest.TestCase):
             known = github_runs.read(self.repo, self.state, REPOSITORY, **options)
         return known, [json.loads(line)[-1].split("/", 3)[-1] for line in (self.root / "asked").read_text().splitlines()]
 
+
+class Reading(GitHub):
     def test_a_failed_run_says_what_failed_and_what_changed_since_the_last_pass(self):
         self.run_at(0, "success")
         self.run_at(1, "success")
@@ -183,12 +186,42 @@ class Reading(unittest.TestCase):
         entry = self.read()[0][RUST]
         self.assertEqual(entry["detail"].splitlines()[-2:],
                          ["Rust host: failed only for warnings; its tests passed", "  a.rs:1: warning: said"])
-        self.assertEqual(entry["lanes"], ["host"])
+        # It holds nobody's landing, but has not passed.
+        self.assertEqual((entry["lanes"], entry["warned"], entry["lane_passed"]), ([], ["host"], {"Another": self.commits[1]}))
         # A test that skipped its purpose fails the run too.
         verdict["skipped_tests"] = [{"test": "a::keyring", "says": "skipped: no keyring"}]
         self.run_at(2, "failure")
         self.job(2, name="Rust host", log=stamped(json.dumps(verdict)))
-        self.assertIn("\nRust host: failed in Test\n", self.read()[0][RUST]["detail"])
+        entry = self.read()[0][RUST]
+        self.assertIn("\nRust host: failed in Test\n", entry["detail"])
+        self.assertEqual((entry["lanes"], entry["warned"]), (["host"], []))
+
+    def test_a_lane_that_only_warns_now_is_red_no_more_and_stays_listed_until_it_passes(self):
+        def verdict(result="failed", step=None, lane="host"):
+            return stamped(json.dumps({"sha": "a", "lane": lane, "result": result, "step": step, "failed_tests": [], "failed_targets": [],
+                                       "skipped_tests": [], "diagnostics": []}))
+
+        def lanes():
+            entry = self.read()[0][RUST]
+            return {name: entry[name] for name in ("lanes", "unbuilt", "warned")}
+
+        self.run_at(1, "failure")
+        self.job(1, name="Rust host", log=verdict(step="build"))
+        self.assertEqual(lanes(), {"lanes": ["host"], "unbuilt": ["host"], "warned": []})
+        # A run that has not judged the lane changes nothing of it.
+        self.run_at(2, "failure")
+        self.job(2, name="Rust ui", log=verdict(step="tests", lane="ui"))
+        self.assertEqual(lanes(), {"lanes": ["host", "ui"], "unbuilt": ["host"], "warned": []})
+        self.run_at(3, "failure")
+        self.job(3, name="Rust host", log=verdict(step="lint"))
+        self.assertEqual(lanes(), {"lanes": ["ui"], "unbuilt": [], "warned": ["host"]})
+        self.run_at(4, "failure")
+        self.job(4, name="Rust ui", log=verdict(step="build", lane="ui"))
+        self.assertEqual(lanes(), {"lanes": ["ui"], "unbuilt": ["ui"], "warned": ["host"]})
+        [jobs] = [answer for answer in self.answers if "runs/104/jobs" in answer[0]]
+        jobs[3] = jobs[3].replace('"name": "Another"', '"name": "Rust host"')
+        self.run_at(4, "failure", attempt=2)
+        self.assertEqual(lanes(), {"lanes": ["ui"], "unbuilt": ["ui"], "warned": []})
 
     def test_main_that_does_not_compile_says_so_before_its_tests_end(self):
         verdict = {"sha": "a", "lane": "host", "result": "failed", "step": "check", "failed_tests": [], "failed_targets": [], "skipped_tests": [],
@@ -209,11 +242,12 @@ class Reading(unittest.TestCase):
         jobs[3] = jobs[3].replace('"name": "Another"', '"name": "Compile host"')
         entry = self.read()[0][COMPILES]
         self.assertEqual(entry["detail"].splitlines()[-2:], ["Compile ui: failed only for warnings", "  a.rs:1: warning: said"])
-        self.assertEqual(entry["lanes"], ["ui"])
+        self.assertEqual((entry["lanes"], entry["warned"]), ([], ["ui"]))
         # Without its log, the step says that it was the code.
         self.run_at(4, "failure", path=COMPILES)
         self.job(4, name="Compile cli", step="Check the executable as it ships", status=410, log="")
-        self.assertEqual(self.read()[0][COMPILES]["lanes"], ["ui", "cli"])
+        entry = self.read()[0][COMPILES]
+        self.assertEqual((entry["lanes"], entry["warned"]), (["cli"], ["ui"]))
 
     def test_a_pass_between_two_failures_clears_the_lanes(self):
         self.run_at(1, "failure")
@@ -507,6 +541,312 @@ Post job cleanup."""))
         with patch.object(github_runs, "ask", side_effect=github_runs.Refused("no network")):
             self.assertEqual(self.read()[0], known)
         self.assertIn("no network", self.said.getvalue())
+
+
+HEADING = "Likely (changed a file or test named below):"
+
+
+class Suspects(GitHub):
+    """Which of the commits since the last pass an issue names first."""
+
+    def setUp(self):
+        super().setUp()
+        self.commits = self.commits[-1:] + [
+            self.commit("rename a field", "src/a.rs", "one\n"),
+            self.commit("add a test", "src/tests.rs", "fn it_breaks() {}\nfn it_breaks_too() {}\n"),
+            self.commit("both", "src/a.rs", "two\n"),
+            self.commit("something else")]
+
+    def verdict(self, lane="host", errors=(), tests=(), step="check", level="error"):
+        return stamped(json.dumps({
+            "sha": "a", "lane": lane, "result": "failed", "step": step, "failed_targets": [], "skipped_tests": [],
+            "diagnostics": [{"level": level, "message": "said", "path": path, "line": 1} for path in errors],
+            "failed_tests": [{"target": None, "test": test} for test in tests]}))
+
+    def likely(self, path=RUST):
+        lines = self.read()[0][path]["detail"].splitlines()
+        if HEADING not in lines:
+            return []
+        start = lines.index(HEADING) + 1
+        return [line.split(" ", 3)[3] for line in lines[start:lines.index("", start)]]
+
+    def test_the_commits_that_changed_what_failed_come_first(self):
+        self.run_at(0, "success")
+        self.read()
+        self.run_at(4, "failure")
+        self.job(4, name="Rust host", log=self.verdict(errors=["src/a.rs"], tests=["app::tests::it_breaks"]))
+        detail = self.read()[0][RUST]["detail"].splitlines()
+        short = [self.git("-C", str(self.repo), "rev-parse", "--short", commit) for commit in self.commits]
+        self.assertEqual(detail[2:13], [
+            HEADING, f"  {short[3]} both", f"  {short[1]} rename a field", f"  {short[2]} add a test", "",
+            f"Commits since {self.commits[0][:12]}, which passed:",
+            *(f"  {short[index]} {said}" for index, said in ((4, "something else"), (3, "both"), (2, "add a test"), (1, "rename a field"))), ""])
+
+    def test_nothing_is_likely_when_no_commit_changed_what_failed(self):
+        self.run_at(0, "success")
+        self.read()
+        self.run_at(4, "failure")
+        # A name inside another's, a file main never had, a dependency's, and an error beside which there are warnings.
+        self.job(4, name="Rust host", log=self.verdict(tests=["it_brea", "src/lib.rs - doc (line 3)"], errors=["src/gone.rs", "/registry/b.rs"]))
+        self.assertEqual(self.likely(), [])
+        self.job(4, name="Rust host", log=self.verdict(errors=["src/a.rs"], level="warning"))
+        self.run_at(4, "failure", attempt=2)
+        self.assertEqual(self.likely(), [])
+
+    def test_a_lane_is_judged_from_its_own_last_pass(self):
+        self.run_at(0, "success")
+        self.read()
+        self.run_at(2, "failure")
+        self.job(2, name="Rust ui", log=self.verdict("ui", ["src/a.rs"]))
+        [jobs] = [answer for answer in self.answers if "runs/102/jobs" in answer[0]]
+        jobs[3] = jobs[3].replace('"name": "Another"', '"name": "Rust host"')
+        self.assertEqual(self.likely(), ["rename a field"])
+        # The host lane passed there, so what came before didn't break it.
+        self.run_at(4, "failure")
+        self.job(4, name="Rust host", log=self.verdict("host", ["src/a.rs"]))
+        entry = self.read()[0][RUST]
+        self.assertIn(" both\n", entry["detail"].split("Commits since")[0])
+        self.assertNotIn("rename a field", entry["detail"].split("Commits since")[0])
+        self.assertIn(f"Commits since {self.commits[0][:12]}", entry["detail"])
+
+    def test_a_pass_of_the_whole_run_counts_for_each_lane(self):
+        self.run_at(0, "failure")
+        self.job(0, name="Rust ui", log=self.verdict("ui", ["src/a.rs"]))
+        [jobs] = [answer for answer in self.answers if "runs/100/jobs" in answer[0]]
+        jobs[3] = jobs[3].replace('"name": "Another"', '"name": "Rust host"')
+        self.read()
+        self.run_at(2, "success")
+        self.run_at(3, "failure")
+        self.job(3, name="Rust host", log=self.verdict(errors=["src/a.rs"]))
+        self.assertEqual(self.likely(), ["both"])
+
+    def test_a_failed_python_test_is_looked_up_by_name(self):
+        self.commits[4] = self.commit("test it", "tests/it.py", "def test_it(self):\n")
+        self.run_at(0, "success", path=SCRIPTS)
+        self.read()
+        self.run_at(4, "failure", path=SCRIPTS)
+        self.job(4, name="Script contracts 1", log=stamped("##[group]Run it\nFAIL: test_it (__main__.Case.test_it)\nit 1/1: FAIL (exit 1)\n##[error]No"))
+        self.assertEqual(self.likely(SCRIPTS), ["test it"])
+
+    def test_a_merge_is_named_for_what_it_brought_and_shows_none_of_it(self):
+        self.git("-C", str(self.repo), "checkout", "-q", "-b", "topic", self.commits[3])
+        self.commit("on a branch", "src/c.rs", "fn deep() {}\n")
+        self.git("-C", str(self.repo), "checkout", "-q", "main")
+        self.git("-C", str(self.repo), "merge", "-q", "--no-ff", "-m", "merge it", "topic")
+        merge = self.git("-C", str(self.repo), "rev-parse", "--short", "HEAD")
+        for search in (github_runs.on_path("src/c.rs"), github_runs.on_test("a::deep")):
+            self.assertEqual(github_runs.suspects(self.repo, "HEAD", [(self.commits[0], search)]), [HEADING, f"  {merge} merge it"])
+
+    def test_only_the_likeliest_are_named(self):
+        self.commits[4:] = [self.commit(f"edit {index}", "src/b.rs", f"{index}\n") for index in range(github_runs.SUSPECTS_SHOWN + 2)]
+        searches = [(self.commits[0], github_runs.on_path("src/b.rs"))]
+        found = github_runs.suspects(self.repo, self.commits[-1], searches)
+        self.assertEqual(len(found), github_runs.SUSPECTS_SHOWN + 2)
+        self.assertEqual(found[-1], "  and 2 more")
+
+    def test_a_log_names_the_files_and_tests_that_failed(self):
+        log = """warning: unused
+  --> src/w.rs:1:2
+error[E0063]: missing field
+   --> src/a.rs:10:5
+test a::one ... FAILED
+test a::two ... ok
+"""
+        self.assertEqual(github_runs.log_searches(log, False), [github_runs.on_path("src/a.rs"), github_runs.on_test("a::one")])
+        self.assertEqual(github_runs.log_searches(log.partition("test ")[0], True), [github_runs.on_path("src/w.rs")])
+
+
+    def test_what_failed_is_the_same_wherever_it_is_seen_again(self):
+        self.run_at(0, "success")
+        self.read()
+        self.run_at(3, "failure")
+        self.job(3, name="Rust host", log=self.verdict(errors=["src/a.rs", "src/a.rs", "src/tests.rs"], tests=["it_breaks"]))
+        before = self.read()[0][RUST]["found"]
+        self.assertEqual(list(before), ["src/a.rs: error: said (1)", "src/a.rs: error: said (2)", "src/tests.rs: error: said (1)", "test it_breaks"])
+        # In another run, in another lane, further down the file.
+        self.run_at(4, "failure")
+        self.job(4, name="Rust ui", log=self.verdict(lane="ui", errors=["src/tests.rs", "src/a.rs"]).replace('"line": 1', '"line": 9'))
+        after = self.read()[0][RUST]["found"]
+        self.assertLess(set(after), set(before))
+        self.assertEqual(after["src/a.rs: error: said (1)"]["says"], "src/a.rs:9: error: said")
+
+    def test_a_comment_says_what_failed_and_the_commits_likely_to_have_broken_it(self):
+        self.run_at(0, "success")
+        self.read()
+        self.run_at(4, "failure")
+        self.job(4, name="Rust host", log=self.verdict(errors=["src/tests.rs"], tests=["never_there"]))
+        found = self.read()[0][RUST]["found"]
+        short = self.git("-C", str(self.repo), "rev-parse", "--short", self.commits[2])
+        run = f"New in GitHub's [Rust run 4](https://github.example/runs/104) at `{self.commits[4]}`:"
+        self.assertEqual(github_runs.remark(self.repo, found),
+                         f"{run}\n\n```text\n{HEADING}\n  {short} add a test\n\nsrc/tests.rs:1: error: said\ntest never_there\n```")
+        # No list is too long for a comment, and none ends its block.
+        many = {str(index): found["test never_there"] | {"says": f"test ```{index}"} for index in range(github_runs.LINES_SHOWN + 2)}
+        said = github_runs.remark(self.repo, many)
+        self.assertTrue(said.endswith("\nand 2 more\n```"), said[-60:])
+        self.assertEqual(said.count("```"), 2)
+
+
+    def test_a_failure_returned_when_its_lane_passed_after_it_was_seen(self):
+        def returned(seen_at, passed, failed=4):
+            return github_runs.returned(self.repo, self.commits[seen_at], {
+                "passed": passed if passed is None else self.commits[passed], "sha": self.commits[failed]})
+
+        self.assertTrue(returned(1, 2))
+        # It passed before it was seen, as in an older run that ends later, or on the same commit, as a rerun can.
+        self.assertFalse(returned(2, 1))
+        self.assertFalse(returned(2, 2))
+        self.assertFalse(returned(2, None))
+
+
+class UnderWay(GitHub):
+    """A Rust run on main whose lanes end one after another."""
+    def lanes(self, number, etag=None, prefix="Rust ", **ended):
+        """How run NUMBER's jobs stand: lane=None goes on, "success", or the log it failed with."""
+        self.answers = [answer for answer in self.answers if f"runs/{100 + number}/" not in answer[0]]
+        jobs = []
+        for index, (lane, log) in enumerate(ended.items()):
+            conclusion = log if log in (None, "success", "cancelled") else "failure"
+            jobs.append({"id": number * 1000 + index, "name": prefix + lane, "conclusion": conclusion,
+                         "steps": [{"name": "Test", "conclusion": conclusion}]})
+            if conclusion == "failure":
+                self.answers.insert(0, [f"jobs/{number * 1000 + index}/logs", 200, {}, log])
+        body = json.dumps({"jobs": jobs})
+        self.answers.insert(0, [f"runs/{100 + number}/jobs", 200, {"Etag": f'W/"{hash(body)}"'}, body])
+
+    @staticmethod
+    def failed(lane, test):
+        return stamped(json.dumps({"sha": "a", "lane": lane, "result": "failed", "step": "tests", "diagnostics": [],
+                                   "failed_tests": [{"target": None, "test": test}], "failed_targets": [], "skipped_tests": []}))
+
+    def test_a_job_that_failed_is_told_before_its_run_ends(self):
+        self.run_at(0, "success")
+        self.run_at(1, None, status="in_progress")
+        self.lanes(1, cli=None, host=None, ui=None)
+        self.assertIsNone(self.read()[0][RUST]["detail"])
+        # The list of runs stays as it was when only a job ends.
+        self.lanes(1, cli=self.failed("cli", "a::one"), host=None, ui="success")
+        known, asked = self.read()
+        self.assertEqual(asked, ["actions/runs?branch=main&per_page=100", "actions/runs/101/jobs?per_page=100", "actions/jobs/1000/logs"])
+        entry = known[RUST]
+        self.assertIn(f"of main failed at `{self.commits[1]}`. It has not finished, so more may fail.", entry["opening"])
+        self.assertTrue(entry["detail"].startswith(f"Run 1, attempt 1, at {self.commits[1]}, not finished\n"), entry["detail"])
+        self.assertIn("\nRust cli: failed in Test\n  test a::one", entry["detail"])
+        self.assertEqual(entry["lanes"], ["cli"])
+        # Nothing new costs two conditional requests.
+        self.assertEqual(self.read(), (known, asked[:2]))
+        # Another job, then the end.
+        self.lanes(1, cli=self.failed("cli", "a::one"), host=self.failed("host", "b::two"), ui="success")
+        known, asked = self.read()
+        # Only the log it has not read.
+        self.assertEqual(asked[1:], ["actions/runs/101/jobs?per_page=100", "actions/jobs/1001/logs"])
+        entry = known[RUST]
+        self.assertIn("test b::two", entry["detail"])
+        self.assertEqual(entry["lanes"], ["cli", "host"])
+        self.run_at(1, "failure")
+        known, asked = self.read()
+        self.assertEqual(asked[1:], ["actions/runs/101/jobs?per_page=100"])
+        entry = known[RUST]
+        self.assertIn("test b::two", entry["detail"])
+        self.assertNotIn("not finished", entry["opening"] + entry["detail"])
+        self.assertEqual(entry["lanes"], ["cli", "host"])
+        self.assertEqual(len(self.read()[1]), 1)
+
+    def test_a_run_that_goes_on_clears_no_lane_and_hides_no_failure(self):
+        self.run_at(0, "failure")
+        self.lanes(0, cli=self.failed("cli", "a::one"), host="success")
+        self.read()
+        self.run_at(1, None, status="in_progress")
+        self.lanes(1, cli="success", host=None)
+        self.assertEqual(self.read()[0][RUST]["lanes"], ["cli"])
+        self.lanes(1, cli="success", host=self.failed("host", "b::two"))
+        entry = self.read()[0][RUST]
+        self.assertEqual(entry["failed_at"], {"cli": self.commits[0], "host": self.commits[1]})
+        self.assertIn("test a::one", entry["detail"])
+        self.assertEqual(list(entry["found"]), ["test a::one", "test b::two"])
+        self.assertLess(entry["detail"].index("test b::two"), entry["detail"].index("test a::one"))
+        # Before the run ends, a lane that only warns there is as red as it was.
+        self.lanes(1, cli=self.failed("cli", "a::one").replace('"tests"', '"lint"'), host=self.failed("host", "b::two"))
+        entry = self.read()[0][RUST]
+        self.assertEqual((entry["lanes"], entry["warned"]), (["cli", "host"], []))
+        self.lanes(1, cli="success", host=self.failed("host", "b::two"))
+        self.run_at(1, "failure")
+        self.assertEqual(self.read()[0][RUST]["failed_at"], {"host": self.commits[1]})
+
+    def test_an_earlier_run_that_passes_leaves_what_a_later_one_said(self):
+        self.run_at(0, "success")
+        for number in (1, 2):
+            self.run_at(number, None, status="in_progress")
+        self.lanes(1, cli=None)
+        self.lanes(2, cli=self.failed("cli", "a::one"), ui=None)
+        self.assertIn(f"Commits since {self.commits[0][:12]}", self.read()[0][RUST]["detail"])
+        self.run_at(1, "success")
+        # The commits it cleared are suspected no more.
+        self.assertIn(f"Commits since {self.commits[1][:12]}", self.read()[0][RUST]["detail"])
+        self.run_at(3, "success")
+        self.assertIsNone(self.read()[0][RUST]["detail"])
+        self.assertEqual(len(self.read()[1]), 1, "a run that no longer matters is still read")
+
+    def test_what_a_run_said_stands_when_it_is_cancelled_or_goes_again(self):
+        self.run_at(0, "success")
+        self.run_at(1, None, status="in_progress")
+        self.lanes(1, cli=self.failed("cli", "a::one"), ui=None)
+        said = self.read()[0][RUST]
+        self.run_at(1, "cancelled")
+        self.assertEqual(self.read()[0][RUST], said)
+        self.assertEqual(len(self.read()[1]), 1)
+        self.run_at(1, None, status="in_progress", attempt=2)
+        self.lanes(1, cli=None, ui=None)
+        self.assertEqual(self.read()[0][RUST], said)
+        self.run_at(1, "success", attempt=2)
+        self.assertIsNone(self.read()[0][RUST]["detail"])
+
+    def test_a_failure_whose_run_ended_unread_stands_until_it_is(self):
+        self.run_at(0, "success")
+        self.run_at(1, None, status="in_progress")
+        self.lanes(1, cli=self.failed("cli", "a::one"), ui=None)
+        said = self.read()[0][RUST]
+        self.run_at(1, "failure")
+        read, self.answers = self.answers, [["runs/101/jobs", 502, {}, ""]]
+        self.assertEqual(self.read()[0][RUST], said)
+        self.answers = read
+        self.assertNotIn("not finished", self.read()[0][RUST]["detail"])
+
+    def test_a_log_not_there_yet_is_asked_for_again(self):
+        self.run_at(1, None, status="in_progress")
+        self.lanes(1, cli=self.failed("cli", "a::one"))
+        read = self.answers
+        self.answers = [["jobs/1000/logs", 404, {}, ""], *read]
+        self.assertEqual(self.read()[0], {})
+        self.answers = read
+        self.assertIn("test a::one", self.read()[0][RUST]["detail"])
+
+    def test_a_limit_met_while_a_run_goes_on_is_waited_out(self):
+        self.run_at(1, None, status="in_progress")
+        self.answers = [["runs/101/jobs", 429, {"Retry-After": "900"}, ""]]
+        self.read()
+        self.assertEqual(self.read(wait=899)[1], [])
+        self.lanes(1, cli=None)
+        self.assertEqual(self.read(wait=1)[1], ["actions/runs?branch=main&per_page=100", "actions/runs/101/jobs?per_page=100"])
+
+    def test_the_state_of_an_earlier_sentinel_is_read_on(self):
+        self.run_at(0, "failure")
+        self.lanes(0, cli=self.failed("cli", "a::one"))
+        self.read()
+        path = self.state / "github-runs.json"
+        state = json.loads(path.read_text())
+        for name in ("failed_at", "sha", "found", "unbuilt", "warned"):
+            del state["workflows"][RUST][name]
+        del state["under_way"]
+        path.write_text(json.dumps(state))
+        self.run_at(1, None, status="in_progress")
+        self.lanes(1, host=self.failed("host", "b::two"))
+        entry = self.read()[0][RUST]
+        self.assertEqual(entry["failed_at"], {"cli": None, "host": self.commits[1]})
+        # What it had found is not known, so nothing can be called new.
+        self.assertIsNone(entry["found"])
+        # An earlier sentinel, which knows only `workflows`, judges the run once it ends.
+        self.assertEqual(json.loads(path.read_text())["workflows"][RUST]["number"], 0)
 
 
 class Failures(unittest.TestCase):

@@ -698,17 +698,22 @@ where
                                     self.adapters.get_mut(&id)
                                 {
                                     let claims =
-                                        crate::a11y::modal_holds_focus(&update);
+                                        crate::a11y::shows_modal(&update);
                                     adapter.update_if_active(|| update);
                                     self.host_focus.claims(id, claims);
                                     self.tell_host_focus();
                                 }
                             }
                             #[cfg(feature = "a11y")]
+                            Control::RoutesKeyboard(id) => {
+                                self.host_focus.routes(id);
+                                self.tell_host_focus();
+                            }
+                            #[cfg(feature = "a11y")]
                             Control::Cleanup(id) => {
                                 // A popup that held the reader's focus gives
                                 // it back to its window before it goes.
-                                self.host_focus.claims(id, false);
+                                self.host_focus.release(id);
                                 self.tell_host_focus();
                                 self.host_focus.remove(id);
                                 _ = self.adapters.remove(&id);
@@ -957,6 +962,10 @@ enum Control {
     #[cfg(feature = "a11y")]
     /// A surface's adapter, with the window it is a popup of, if it is one.
     InitAdapter(window::Id, Arc<dyn winit::window::Window>, Option<window::Id>),
+    #[cfg(feature = "a11y")]
+    /// A popup gets its window's keys from now on: see
+    /// [`crate::a11y::HostFocus`].
+    RoutesKeyboard(window::Id),
     #[cfg(feature = "a11y")]
     UpdateAccessibility(window::Id, iced_accessibility::accesskit::TreeUpdate),
     PlatformSpecific(crate::platform_specific::Event),

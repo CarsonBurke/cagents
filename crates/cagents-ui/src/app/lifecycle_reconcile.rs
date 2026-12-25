@@ -218,11 +218,13 @@ impl Cagents {
             tasks.push(self.rebind_source_control());
             tasks.push(self.refresh_git_interest());
         }
-        // A pane the pointer only passed over is not read.
+        // A pane just opened has the saved focus before it comes here, so
+        // `focus_changed` misses it. One the pointer only passed over was
+        // not chosen.
+        if self.input_focus.hover_focus.is_none() {
+            self.end_walk_away_from(focused);
+        }
         if focus_changed {
-            if self.input_focus.hover_focus.is_none() {
-                self.decision_inbox.note_focus_moved(focused);
-            }
             tasks.push(self.acknowledge_active_pane());
         }
         if self.chrome_ui.tabs_focus != focused {
