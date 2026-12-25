@@ -422,6 +422,30 @@ fn a_stash_stays_while_only_it_has_a_submodule_s_staged_commit() {
     }
 }
 
+/// With another file staged too, Git restores what was staged and says
+/// nothing of the submodule.
+#[test]
+fn a_stash_stays_while_git_ignores_its_submodule() {
+    let fixture = Fixture::new();
+    submodule(&fixture);
+    fixture.write(
+        ".gitmodules",
+        "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n",
+    );
+    git(&fixture.work, &["add", ".gitmodules"]);
+    git(&fixture.work, &["commit", "-m", "ignored"]);
+    git(&fixture.work, &["add", "--force", "sub"]);
+    fixture.write("tracked", "two\n");
+    git(&fixture.work, &["add", "tracked"]);
+    assert!(applied(&fixture.push("submodule")));
+
+    let stash = fixture.list().remove(0);
+    let reason = partial(fixture.restore(&stash));
+    assert!(reason.contains("staged for a submodule"), "{reason}");
+    assert_eq!(fixture.read("tracked").as_deref(), Some("two\n"));
+    assert_eq!(fixture.messages(), ["submodule"]);
+}
+
 #[test]
 fn a_submodule_where_the_stash_has_a_file_is_never_lost() {
     for checked_out in [None, Some(0), Some(1)] {

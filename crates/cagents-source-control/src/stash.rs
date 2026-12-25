@@ -555,6 +555,13 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
                         None,
                     ));
                 }
+                // Git says nothing of a submodule it is told to ignore.
+                if index && self.leaves_submodule(stash, observation).unwrap_or(true) {
+                    return Ok(partly(
+                        "The files are back, but not the commit that was staged for a submodule. The stash still has that, and stays listed until you delete it.",
+                        None,
+                    ));
+                }
                 return Ok(match self.drop_found(stash, observation) {
                     Ok(MutationOutcome::Applied { paths }) => MutationOutcome::Applied { paths },
                     Ok(other) => partly(
@@ -620,11 +627,20 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
         let staged = format!("{commit}^2");
         let changed = self.differing(&format!("{commit}^1"), &staged, cancellation)?;
         let since = self.differing(&staged, commit, cancellation)?;
-        if !changed.is_disjoint(&since) {
-            return Ok(true);
-        }
-        // Git doesn't move a submodule's folder to the commit that was staged
-        // for it, so only the index can have that commit.
+        Ok(!changed.is_disjoint(&since) || self.leaves_submodule(stash, cancellation)?)
+    }
+
+    /// Whether `stash` has a commit staged for a submodule that the index
+    /// doesn't have now. Git doesn't move the submodule's folder to it, so
+    /// nothing else can.
+    fn leaves_submodule(
+        &self,
+        stash: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
+        let commit = stash.as_str();
+        let staged = format!("{commit}^2");
+        let changed = self.differing(&format!("{commit}^1"), &staged, cancellation)?;
         let elsewhere = self.read(
             &[
                 "diff-index",
