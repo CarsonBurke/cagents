@@ -4457,7 +4457,10 @@ fn upgrade_gate_requires_all_hundred_saved_panes_and_preserves_their_composers()
     runtime.disconnected = true;
     runtime.error = Some("Upgrade replacement changed configuration".into());
     let reason = app.startup_pane_check().unwrap_err();
-    let title = app.card_display_title(app.card_state(card).unwrap());
+    // As its tab does, which numbers panes titled alike.
+    let title = app
+        .repository_chrome(app.card_state(card).unwrap())
+        .into_owned();
     assert!(
         reason.starts_with(&format!(
             "1 saved pane could not reconnect: \u{201c}{title}\u{201d}."
@@ -6388,6 +6391,37 @@ fn a_new_seek_runs_after_an_earlier_seek_fails() {
     assert_eq!(runtime.scroll_memory.edge(None), Some(scroll::Edge::Start));
     assert_eq!(runtime.sought, Some(0));
     assert!(runtime.commands.in_flight().unwrap().seeks());
+}
+
+/// The newest window comes for one the chat went on without, unless they
+/// went to read elsewhere before it was asked for.
+#[test]
+fn the_newest_window_comes_only_for_one_who_still_catches_up() {
+    for stays in [true, false] {
+        let (mut app, card, target, handle) = history_app();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_later = true;
+            snapshot.history.before = 40;
+            snapshot.history.after = 20;
+        });
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.scroll_memory.request_edge(None, scroll::Edge::End);
+        runtime.scroll_memory.catch_up();
+        runtime.deferred_page = Some(HistoryNavigation::CatchUp);
+        if !stays {
+            runtime.scroll_memory.land(45, 0.0);
+        }
+        drop(app.resume_history_navigation(target));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.deferred_page, None);
+        assert_eq!(
+            runtime
+                .commands
+                .in_flight()
+                .and_then(|pending| pending.page),
+            stays.then_some(view::Page::Latest)
+        );
+    }
 }
 
 #[test]
@@ -15023,6 +15057,112 @@ fn native_composer_up_collapses_a_selection_before_starting_history() {
     assert_eq!(chat_runtime(&app, card).composer.text(), "sent prompt");
 }
 
+/// A word deletion takes what is selected, or the word beside the caret, and
+/// at either end of the draft nothing.
+#[test]
+fn word_deletions_in_the_composer_take_the_selection_or_one_word() {
+    use keyboard::key::Named;
+    const DRAFT: &str = "one two three";
+    const LESS_TWO: &str = "one  three";
+    let word = if cfg!(target_os = "macos") {
+        keyboard::Modifiers::ALT
+    } else {
+        keyboard::Modifiers::CTRL
+    };
+    let renderer = crate::app::tests::headless_renderer();
+    let at = |column| text_editor::Position { line: 0, column };
+    let both = [Named::Backspace, Named::Delete];
+    for (keys, caret, anchor, double_clicked, expected) in [
+        (&both[..], 13, Some(0), false, ""),
+        (&both[..], 7, Some(4), false, LESS_TWO),
+        (&both[..], 4, Some(7), false, LESS_TWO),
+        (&both[..], 5, None, true, LESS_TWO),
+        (&both[..1], 7, None, false, LESS_TWO),
+        (&both[1..], 4, None, false, LESS_TWO),
+        (&both[..1], 0, None, false, DRAFT),
+        (&both[1..], 13, None, false, DRAFT),
+    ] {
+        for key in keys {
+            let (mut app, card, target) = live_app(Some("word-deletion"));
+            write(&mut app, card, DRAFT);
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            runtime.composer.move_to(text_editor::Cursor {
+                position: at(caret),
+                selection: anchor.map(at),
+            });
+            if double_clicked {
+                runtime.composer_action(text_editor::Action::SelectWord);
+            }
+            for message in
+                composer_key_messages(&app, card, 420.0, permission_key(*key, word), &renderer)
+            {
+                drop(app.update(message));
+            }
+            assert_eq!(
+                chat_runtime(&app, card).composer.text(),
+                expected,
+                "{key:?} at {caret}, selected from {anchor:?}"
+            );
+        }
+    }
+}
+
+/// The first Ctrl+Shift+arrow after a double or triple click moves the edge
+/// that click showed, not the caret hidden inside it. An empty line's double
+/// click selects nothing, so a word deletion there still deletes.
+#[test]
+fn a_double_clicked_word_extends_from_its_edge_in_the_composer() {
+    use keyboard::key::Named;
+    const DRAFT: &str = "one two three\n";
+    let word = if cfg!(target_os = "macos") {
+        keyboard::Modifiers::ALT
+    } else {
+        keyboard::Modifiers::CTRL
+    };
+    let renderer = crate::app::tests::headless_renderer();
+    let pressed = |click, line, column, key, modifiers| {
+        let (mut app, card, target) = live_app(Some("double-click"));
+        write(&mut app, card, DRAFT);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.composer.move_to(text_editor::Cursor {
+            position: text_editor::Position { line, column },
+            selection: None,
+        });
+        runtime.composer_action(click);
+        for message in
+            composer_key_messages(&app, card, 420.0, permission_key(key, modifiers), &renderer)
+        {
+            drop(app.update(message));
+        }
+        let composer = &chat_runtime(&app, card).composer;
+        (composer.text(), composer.selection())
+    };
+    for (click, key, expected) in [
+        (
+            text_editor::Action::SelectWord,
+            Named::ArrowRight,
+            "two three",
+        ),
+        (text_editor::Action::SelectWord, Named::ArrowLeft, "one two"),
+        (
+            text_editor::Action::SelectLine,
+            Named::ArrowRight,
+            "one two three\n",
+        ),
+    ] {
+        let (_, selection) = pressed(click, 0, 5, key, word | keyboard::Modifiers::SHIFT);
+        assert_eq!(selection.as_deref(), Some(expected), "{key:?}");
+    }
+    let (text, _) = pressed(
+        text_editor::Action::SelectWord,
+        1,
+        0,
+        Named::Backspace,
+        word,
+    );
+    assert_eq!(text, "one two three");
+}
+
 #[test]
 fn native_composer_up_keeps_whitespace_drafts_out_of_queue_take_back() {
     let renderer = crate::app::tests::headless_renderer();
@@ -18814,20 +18954,26 @@ fn a_conversations_activity_projects_nothing() {
     let card = live_chat(&mut app, Some("session"));
     app.open_pane_inspector_now(card);
     let conversation = chat_runtime(&app, card).session.id;
-    let listing = Arc::new(crate::app::chat_activity::Listing {
-        children_truncated: true,
-        ..Default::default()
-    });
+    let read = |app: &mut Cagents, children_truncated| {
+        let listing = Arc::new(crate::app::chat_activity::Listing {
+            children_truncated,
+            ..Default::default()
+        });
+        let before = projections();
+        drop(
+            app.update(Message::ChatActivity(crate::app::chat_activity::Read {
+                conversation,
+                listing: listing.clone(),
+            })),
+        );
+        assert!(Arc::ptr_eq(&chat_runtime(app, card).activity, &listing));
+        projections() - before
+    };
 
-    let before = projections();
-    drop(
-        app.update(Message::ChatActivity(crate::app::chat_activity::Read {
-            conversation,
-            listing: listing.clone(),
-        })),
-    );
-    assert!(Arc::ptr_eq(&chat_runtime(&app, card).activity, &listing));
-    assert_eq!(projections(), before);
+    // Opening the inspector outside an update left its projection owed, which
+    // the first update of any kind pays.
+    assert_eq!(read(&mut app, false), 1);
+    assert_eq!(read(&mut app, true), 0);
 }
 
 #[test]
@@ -44993,4 +45139,56 @@ fn an_opened_step_is_drawn_again_once_its_colours_are_read() {
     let moved = app.chat_ui.next_target(card);
     app.chat_runtime_mut(target).unwrap().retarget(moved);
     assert!(colours(&app).is_some());
+}
+
+/// Switching a chat to its terminal ends its turn, so one that is working
+/// asks first. An idle chat, and a Codex thread, which goes on in its
+/// terminal, switch at once.
+#[test]
+fn switching_a_working_chat_to_its_terminal_asks_before_ending_its_turn() {
+    let returning = |app: &Cagents, card: CardId| {
+        matches!(app.chat_ui.phases.get(&card), Some(Phase::Returning { .. }))
+    };
+    let app = || crate::app::tests::context_inspector_test_app(false);
+
+    let mut asked = app();
+    let card = working_chat(&mut asked, KNOWN_THREAD);
+    drop(asked.update(Message::ChatUi(Action::Switch(card))));
+    assert!(asked.chat_close_dialog_visible());
+    assert!(!returning(&asked, card));
+    drop(asked.update(Message::CancelChatClose));
+    assert!(!asked.chat_close_dialog_visible());
+    assert!(!returning(&asked, card), "it stays in chat");
+    drop(asked.update(Message::ChatUi(Action::Switch(card))));
+    drop(asked.update(Message::ConfirmChatClose));
+    assert!(!asked.chat_close_dialog_visible());
+    assert!(returning(&asked, card));
+
+    let mut idle = app();
+    let card = live_chat_for_provider(&mut idle, Provider::Claude, Some(KNOWN_THREAD));
+    drop(idle.update(Message::ChatUi(Action::Switch(card))));
+    assert!(!idle.chat_close_dialog_visible());
+    assert!(returning(&idle, card));
+
+    let mut codex = app();
+    let card = live_chat_for_provider(&mut codex, Provider::Codex, Some(KNOWN_THREAD));
+    let handle = chat_runtime(&codex, card).handle().unwrap();
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.busy = true;
+    handle.publish_snapshot_for_test(snapshot);
+    drop(codex.update(Message::ChatUi(Action::Switch(card))));
+    assert!(!codex.chat_close_dialog_visible());
+    assert!(returning(&codex, card));
+
+    // Out of the daemon's reach it can't be handed over, and nobody can say
+    // whether its turn is still running.
+    let mut lost = app();
+    let card = live_chat_for_provider(&mut lost, Provider::Codex, Some(KNOWN_THREAD));
+    let target = chat_runtime(&lost, card).target;
+    lost.chat_runtime_mut(target).unwrap().disconnected = true;
+    drop(lost.chat_connection_lost(card, std::time::Instant::now()));
+    assert!(lost.chat_out_of_reach(card));
+    drop(lost.update(Message::ChatUi(Action::Switch(card))));
+    assert!(lost.chat_close_dialog_visible());
+    assert!(!returning(&lost, card));
 }

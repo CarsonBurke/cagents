@@ -1,0 +1,72 @@
+name: macOS behavior
+
+# Runs on a Mac what the main build sentinel can only type-check: file watching,
+# the Trash, volumes, ports, processes, finding tools and opening the window.
+# Once a night on main, or by hand. It holds no secret and publishes nothing.
+on:
+  schedule:
+    - cron: "41 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Releases share the account's few macOS runners, so this never takes two.
+  group: macos-behavior
+
+env:
+  RUSTUP_TOOLCHAIN: 1.93.0
+  CARGO_BUILD_JOBS: "3"
+  # The runner's disk is small and is thrown away.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  behavior:
+    name: Behavior on Apple Silicon
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - name: Check out the tested revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+
+      # Compiles the terminal library; the version and digest are those of
+      # .github/release-macos-steps.
+      - name: Install Zig
+        run: |
+          version=$(sed -n 's/^ZIG_VERSION=//p' .github/release-macos-steps)
+          digest=$(sed -n 's/^ZIG_SHA256=//p' .github/release-macos-steps)
+          name=zig-aarch64-macos-$version
+          curl --disable --proto '=https' --tlsv1.2 --fail --location \
+            "https://ziglang.org/download/$version/$name.tar.xz" --output "$RUNNER_TEMP/zig.tar.xz"
+          printf '%s  %s\n' "$digest" "$RUNNER_TEMP/zig.tar.xz" | shasum -a 256 --check --strict
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+
+      # Each step runs even when one before it failed: they answer different questions.
+      - name: Files, folders, ports and tools
+        run: scripts/test-macos system "$RUNNER_TEMP/macos"
+      - name: Processes
+        if: ${{ !cancelled() }}
+        run: scripts/test-macos daemon "$RUNNER_TEMP/macos"
+      - name: The interface and the Trash
+        if: ${{ !cancelled() }}
+        run: scripts/test-macos ui "$RUNNER_TEMP/macos"
+      - name: Open the app
+        if: ${{ !cancelled() }}
+        run: scripts/test-macos app "$RUNNER_TEMP/macos"
+
+      - name: Keep the logs and pictures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-behavior
+          path: ${{ runner.temp }}/macos
+          retention-days: 7

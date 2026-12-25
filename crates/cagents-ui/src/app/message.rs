@@ -170,7 +170,7 @@ pub enum Message {
     /// The reader asked a lost terminal's pane to look again now.
     TerminalRejoinNow(CardId),
     TerminalHandoffsCommitted {
-        result: Result<Vec<(TerminalSession, Result<(), String>)>, String>,
+        result: Result<Vec<(TerminalId, Result<(), String>)>, String>,
     },
     /// A terminal another client just created.
     HostedTerminalsObserved(Vec<crate::terminal::ipc::TerminalDescriptor>),
@@ -567,7 +567,7 @@ pub enum Message {
     DeviceFileProgress(uuid::Uuid, u64, u64),
     /// A device file being opened here was copied to this computer, or why
     /// it wasn't.
-    DeviceFileFetched(uuid::Uuid, Result<file_ui::Fetched, String>),
+    DeviceFileFetched(uuid::Uuid, Result<Box<file_ui::Fetched>, String>),
     /// A device file's copy, open in this computer's app, changed, or its
     /// save back to the device came to something.
     DeviceCopy(device_copy::Event),
@@ -577,6 +577,13 @@ pub enum Message {
         label: String,
         reference: cagents::chat::ImageReference,
         result: Result<PathBuf, chat_ui::images::StoredCopyFailure>,
+    },
+    /// A page an agent showed was checked against its card before it opens:
+    /// its copy's path, or why it can't be opened.
+    PageChecked {
+        shown: crate::artifact::Shown,
+        destination: LinkOpenDestination,
+        result: Result<PathBuf, crate::artifact::kept::NotKept>,
     },
     FileRevealed(Result<file_manager::RevealOutcome, String>),
     NewBrowser,
@@ -717,6 +724,8 @@ pub enum Message {
     },
     ToggleWorktreeSetupSkip,
     TrustWorktreeSetup,
+    /// Opens the worktree that has the dialog's branch already.
+    OpenExistingWorktree(PathBuf),
     WorktreeSetupTrusted {
         dialog: uuid::Uuid,
         fingerprint: String,
@@ -771,7 +780,7 @@ pub enum Message {
         result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
     },
     RestorePullRequestDialog {
-        dialog: PullRequestDialog,
+        dialog: Box<PullRequestDialog>,
         generation: u64,
     },
     CancelDialog,
@@ -860,6 +869,15 @@ pub enum Message {
         focused: Option<CardId>,
         quote: String,
         target: Box<pull_request_review::ReviewTarget>,
+        workers: Vec<TerminalId>,
+    },
+    /// The same for `quote`, lines of a comparison in `worktree` shown on
+    /// `card`: whose work that worktree's branch is.
+    DiffLinesAsked {
+        card: CardId,
+        focused: Option<CardId>,
+        quote: String,
+        worktree: PathBuf,
         workers: Vec<TerminalId>,
     },
     NativeWindowAction(cosmic::app::Action),

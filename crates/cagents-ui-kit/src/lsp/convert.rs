@@ -497,7 +497,7 @@ pub(super) fn expand_edit(mut edit: LspCompletionEdit, is_snippet: bool) -> LspC
 pub(super) fn parse_snippet(source: &str) -> LspSnippet {
     let mut text = String::with_capacity(source.len());
     let mut stops: Vec<LspSnippetStop> = Vec::new();
-    expand_snippet(source, &mut text, &mut stops);
+    expand_snippet(source, 0, &mut text, &mut stops);
     // Visit order is ascending index with the final `$0` last.
     stops.sort_by_key(|stop| {
         if stop.index == 0 {
@@ -509,7 +509,10 @@ pub(super) fn parse_snippet(source: &str) -> LspSnippet {
     LspSnippet { text, stops }
 }
 
-fn expand_snippet(source: &str, text: &mut String, stops: &mut Vec<LspSnippetStop>) {
+/// How deep placeholders nest before one is inserted as it was written.
+const MAX_SNIPPET_NESTING: usize = 32;
+
+fn expand_snippet(source: &str, depth: usize, text: &mut String, stops: &mut Vec<LspSnippetStop>) {
     let bytes = source.as_bytes();
     let mut index = 0usize;
     while index < bytes.len() {
@@ -534,7 +537,11 @@ fn expand_snippet(source: &str, text: &mut String, stops: &mut Vec<LspSnippetSto
             b'$' if index + 1 < bytes.len() && bytes[index + 1] == b'{' => {
                 match snippet_placeholder_end(bytes, index + 1) {
                     Some(close) => {
-                        expand_placeholder(&source[index + 2..close], text, stops);
+                        if depth < MAX_SNIPPET_NESTING {
+                            expand_placeholder(&source[index + 2..close], depth, text, stops);
+                        } else {
+                            text.push_str(&source[index..=close]);
+                        }
                         index = close + 1;
                     }
                     None => {
@@ -618,7 +625,12 @@ fn first_snippet_choice(choices: &str) -> String {
     first
 }
 
-fn expand_placeholder(body: &str, text: &mut String, stops: &mut Vec<LspSnippetStop>) {
+fn expand_placeholder(
+    body: &str,
+    depth: usize,
+    text: &mut String,
+    stops: &mut Vec<LspSnippetStop>,
+) {
     let (head, tail) = match snippet_delimiter(body) {
         Some((offset, delimiter)) => (&body[..offset], Some((delimiter, &body[offset + 1..]))),
         None => (body, None),
@@ -627,10 +639,10 @@ fn expand_placeholder(body: &str, text: &mut String, stops: &mut Vec<LspSnippetS
     let start = text.len();
     match tail {
         // `${1:default}` and `${VAR:default}`.
-        Some((':', default)) => expand_snippet(default, text, stops),
+        Some((':', default)) => expand_snippet(default, depth + 1, text, stops),
         // `${1|a,b|}` renders its first choice.
         Some(('|', choices)) => {
-            expand_snippet(&first_snippet_choice(choices), text, stops);
+            expand_snippet(&first_snippet_choice(choices), depth + 1, text, stops);
         }
         // A bare `${VAR}` with no known value contributes nothing.
         _ => {}

@@ -6059,6 +6059,18 @@ fn an_escaped_dollar_is_literal_text_and_not_a_tab_stop() {
 }
 
 #[test]
+fn a_snippet_nested_without_end_keeps_the_rest_as_written() {
+    let source = "${1:".repeat(5_000) + "deep" + &"}".repeat(5_000);
+    let snippet = parse_snippet(&source);
+    assert_eq!(snippet.stops.len(), 32);
+    let left = 5_000 - 32;
+    assert_eq!(
+        snippet.text,
+        "${1:".repeat(left) + "deep" + &"}".repeat(left)
+    );
+}
+
+#[test]
 fn a_nested_placeholder_expands_and_keeps_both_tab_stops() {
     let snippet = parse_snippet("for ${1:item} in ${2:${3:iter}} {\n\t$0\n}");
     assert_eq!(snippet.text, "for item in iter {\n\t\n}");

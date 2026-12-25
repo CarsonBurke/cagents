@@ -92,6 +92,8 @@ pub enum Fit {
     Named,
     /// What was said in it has the query as typed.
     Said,
+    /// One message has every word.
+    Together,
     /// Its title, place and what was said in it have every word.
     Words,
     /// Some word is only its agent, model, account, branch or folder.
@@ -121,8 +123,39 @@ impl Query {
         }
     }
 
+    /// Its words, lowercase.
+    #[cfg(feature = "host")]
+    pub(crate) fn words(&self) -> &[String] {
+        &self.words
+    }
+
+    /// Its words, one space between them.
+    pub fn text(&self) -> &str {
+        &self.whole
+    }
+
+    /// What of it is in `passages` of a conversation's messages.
+    pub fn told<'a>(&self, passages: impl IntoIterator<Item = &'a str>) -> Told {
+        let mut told = Told::default();
+        for passage in passages {
+            let passage = passage.to_lowercase();
+            told.whole |= passage.contains(&self.whole);
+            told.together |= self.words.iter().all(|word| passage.contains(word));
+            for (index, word) in self.words.iter().enumerate().take(64) {
+                told.words |= u64::from(passage.contains(word.as_str())) << index;
+            }
+        }
+        told
+    }
+
     /// How `keys` fit, or `None` when some word is nowhere in them.
     pub fn fit(&self, keys: &Keys) -> Option<Fit> {
+        self.fit_told(keys, Told::default())
+    }
+
+    /// How a conversation fits by its `keys` and by `more` that was said in it
+    /// than they keep.
+    pub fn fit_told(&self, keys: &Keys, more: Told) -> Option<Fit> {
         if self.words.is_empty() {
             return Some(Fit::Title);
         }
@@ -136,17 +169,24 @@ impl Query {
             return Some(Fit::Named);
         }
         let has = |key: &str, text: &str| memmem::find(key.as_bytes(), text.as_bytes()).is_some();
-        if has(&keys.said, &self.whole) {
+        if more.whole || has(&keys.said, &self.whole) {
             return Some(Fit::Said);
         }
-        let told = |word: &String| keys.name(word) || has(&keys.said, word);
-        if self.words.iter().all(told) {
+        let together = |message: &str| self.words.iter().all(|word| has(message, word));
+        if more.together || keys.said.lines().any(together) {
+            return Some(Fit::Together);
+        }
+        let told = |(index, word): (usize, &String)| {
+            keys.name(word) || has(&keys.said, word) || more.has(index)
+        };
+        if self.words.iter().enumerate().all(told) {
             return Some(Fit::Words);
         }
         if self
             .words
             .iter()
-            .all(|word| told(word) || has(&keys.facts, word))
+            .enumerate()
+            .all(|word| told(word) || has(&keys.facts, word.1))
         {
             return Some(Fit::Facts);
         }
@@ -170,6 +210,18 @@ impl Query {
         shown: &[&str],
         lead: usize,
     ) -> Option<String> {
+        self.passage_of(keys, said, shown, lead)
+            .map(|(_, passage)| passage)
+    }
+
+    /// A [`Self::passage`], and which of the messages in `said` it is from.
+    pub fn passage_of(
+        &self,
+        keys: &Keys,
+        said: &[&str],
+        shown: &[&str],
+        lead: usize,
+    ) -> Option<(usize, String)> {
         let mut lacking = self.words.iter().filter(|word| !keys.name(word)).peekable();
         lacking.peek()?;
         let shown: Vec<_> = shown
@@ -180,8 +232,37 @@ impl Query {
         if seen(&self.whole) {
             return None;
         }
-        let find = |text: &String| said.iter().find_map(|said| around(said, text, lead));
+        let find = |text: &String| {
+            let mut said = said.iter().enumerate();
+            said.find_map(|(index, said)| Some((index, around(said, text, lead)?)))
+        };
         find(&self.whole).or_else(|| lacking.filter(|word| !seen(word)).find_map(find))
+    }
+}
+
+/// Leaves out of `found` what has only the letters of the query's word, unless
+/// nothing has the word itself.
+pub fn keep_written<T>(found: &mut Vec<T>, fit: impl Fn(&T) -> Fit) {
+    let loose = |found: &T| fit(found) == Fit::Loose;
+    if !found.iter().all(loose) {
+        found.retain(|found| !loose(found));
+    }
+}
+
+/// What the messages of a conversation have of a query.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Told {
+    /// Which of its words, the first in the lowest bit.
+    pub words: u64,
+    /// Whether one has it as typed.
+    pub whole: bool,
+    /// Whether one has all of its words.
+    pub together: bool,
+}
+
+impl Told {
+    fn has(self, word: usize) -> bool {
+        word < 64 && (self.words >> word) & 1 == 1
     }
 }
 
@@ -202,7 +283,7 @@ pub fn said(summary: &Summary) -> impl Iterator<Item = &str> {
 
 /// The line of words around `found`, which is lowercase, in `text`: the first
 /// that starts a word, which is the one a reader sees marked, or the first.
-fn around(text: &str, found: &str, lead: usize) -> Option<String> {
+pub(crate) fn around(text: &str, found: &str, lead: usize) -> Option<String> {
     let line = one_line(text);
     // Lowercasing can change a character's length, so the match is placed by
     // counting characters rather than bytes.
@@ -364,6 +445,7 @@ impl Index {
                 Some((query.fit(&keys)?, found, place, keys))
             })
             .collect();
+        keep_written(&mut ranked, |(fit, ..)| *fit);
         // Newest first among equally good matches. Transcripts are read
         // newest first by file, which a copied history can disagree with.
         ranked.sort_by_key(|(fit, found, ..)| (*fit, std::cmp::Reverse(found.updated_at_unix_ms)));
@@ -552,6 +634,7 @@ mod tests {
             keys("Fix preinvoice rounding", "shop", ""),
             keys("Rounding of an invoice", "shop", ""),
             keys("Tidy up", "shop", "why is invoice rounding off"),
+            keys("Tidy up", "shop", "rounding of an invoice"),
             // One message ends as the next begins.
             keys("Tidy up", "shop", "check the invoice\nrounding is off"),
             Keys::new(
@@ -572,6 +655,7 @@ mod tests {
                 Fit::InTitle,
                 Fit::Named,
                 Fit::Said,
+                Fit::Together,
                 Fit::Words,
                 Fit::Facts
             ]
@@ -582,6 +666,51 @@ mod tests {
             Query::new("  ").fit(&keys("Anything", "", "")),
             Some(Fit::Title)
         );
+    }
+
+    /// The keys hold the start of what was asked and the last reply; a daemon
+    /// that keeps every message knows of the rest.
+    #[test]
+    fn what_was_said_beyond_the_keys_counts_as_said() {
+        let query = Query::new("invoice rounding");
+        let titled = keys("Invoice list", "shop", "tidy the list");
+        let told = |words, together, whole| {
+            let more = Told {
+                words,
+                whole,
+                together,
+            };
+            query.fit_told(&titled, more)
+        };
+        assert_eq!(told(0, false, false), None);
+        assert_eq!(told(0b01, false, false), None, "the title has that word");
+        assert_eq!(told(0b10, false, false), Some(Fit::Words));
+        assert_eq!(told(0b11, false, false), Some(Fit::Words));
+        assert_eq!(told(0b11, true, false), Some(Fit::Together));
+        assert_eq!(told(0b11, true, true), Some(Fit::Said));
+        // The title still says more.
+        let named = keys("Invoice rounding", "", "");
+        let all = Told {
+            words: 0b11,
+            whole: true,
+            together: true,
+        };
+        assert_eq!(query.fit_told(&named, all), Some(Fit::Title));
+
+        // What an answer to a shorter query told answers a longer one.
+        let longer = Query::new("Invoice rounding off");
+        assert_eq!(
+            longer.told(["the invoice\u{2026}", "ROUNDING offers"]),
+            Told {
+                words: 0b111,
+                whole: false,
+                together: false,
+            }
+        );
+        assert!(query.told(["an Invoice rounding"]).whole);
+        let apart = query.told(["rounding an invoice"]);
+        assert!(apart.together && !apart.whole);
+        assert_eq!(query.told([]), Told::default());
     }
 
     /// The letters of several words are in most long titles.
@@ -765,6 +894,14 @@ mod tests {
         hits.sort_unstable();
         assert_eq!(hits, [ids[2], ids[0]]);
         assert_eq!(found.matched, 2);
+
+        // "Rename the invoice module" has the letters of "rele" in order.
+        let written = index.search(&search("rele", false));
+        assert_eq!(written.matched, 1);
+        assert_eq!(written.hits[0].conversation, ids[1]);
+        let loose = index.search(&search("rnme", false));
+        assert_eq!(loose.matched, 1);
+        assert_eq!(loose.hits[0].conversation, ids[2]);
 
         let placed = index.search(&search("", true));
         assert_eq!(placed.matched, 2);

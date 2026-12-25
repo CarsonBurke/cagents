@@ -421,23 +421,28 @@ impl Cagents {
             Message::NewEditor => self.add_editor(),
             Message::TerminalHandoffsCommitted { result } => {
                 self.terminal_recovery.handoff_commit_inflight = false;
+                let since = std::mem::take(&mut self.terminal_recovery.handoffs_since_commit);
                 let notice = match result {
                     Ok(results) => {
                         let mut failures = Vec::new();
                         for (terminal, result) in results {
+                            // Recorded again meanwhile, so the flush may not hold it.
+                            if since.contains(&terminal) {
+                                continue;
+                            }
                             // The flush came first, so these are saved even
                             // when the daemon has yet to take the receipt.
-                            if let Some(card) = self.terminal_recovery.unsaved_chat_returns.remove(&terminal.id) {
+                            if let Some(card) = self.terminal_recovery.unsaved_chat_returns.remove(&terminal) {
                                 self.resolve_notice(NoticeKey::ChatReturn(card));
                             }
-                            if self.terminal_recovery.pending_handoffs.get(&terminal.id) != Some(&terminal) {
+                            if !self.terminal_recovery.pending_handoffs.contains_key(&terminal) {
                                 continue;
                             }
                             match result {
                                 Ok(()) => {
-                                    self.terminal_recovery.pending_handoffs.remove(&terminal.id);
+                                    self.terminal_recovery.pending_handoffs.remove(&terminal);
                                 }
-                                Err(error) => failures.push((terminal.id, error)),
+                                Err(error) => failures.push((terminal, error)),
                             }
                         }
                         failures.first().map(|(_, error)| {
@@ -2301,6 +2306,11 @@ impl Cagents {
                 reference,
                 result,
             } => self.stored_image_kept(label, reference, result),
+            Message::PageChecked {
+                shown,
+                destination,
+                result,
+            } => self.page_checked(&shown, destination, result),
             Message::NewBrowser => self.add_browser(
                 Url::parse("https://github.com/").expect("default browser URL is valid"),
             ),
@@ -2611,6 +2621,7 @@ impl Cagents {
                 Task::none()
             }
             Message::TrustWorktreeSetup => self.trust_worktree_setup(),
+            Message::OpenExistingWorktree(path) => self.open_existing_worktree(path),
             Message::WorktreeSetupTrusted {
                 dialog,
                 fingerprint,
@@ -2804,7 +2815,7 @@ impl Cagents {
                 }
                 Ok(PullRequestCreationOutcome::NotCreated { failure }) => {
                     self.status = Some(super::pull_request_cards::not_created_notice(&failure));
-                    self.restore_pull_request_dialog(*dialog, generation)
+                    self.restore_pull_request_dialog(dialog, generation)
                 }
                 Ok(PullRequestCreationOutcome::OutcomeUnknown { failure }) => {
                     self.status = Some(
@@ -2815,11 +2826,11 @@ impl Cagents {
                         .with_cause(failure),
                     );
                     dialog.retry_confirmation = Some(false);
-                    self.restore_pull_request_dialog(*dialog, generation)
+                    self.restore_pull_request_dialog(dialog, generation)
                 }
                 Err(not_sent) => {
                     self.status = Some(not_sent.notice());
-                    self.restore_pull_request_dialog(*dialog, generation)
+                    self.restore_pull_request_dialog(dialog, generation)
                 }
                 };
                 Task::batch([saved, answered])
@@ -3042,6 +3053,13 @@ impl Cagents {
                 target,
                 workers,
             } => self.put_lines_in_agents_chat(card, focused, quote, *target, &workers),
+            Message::DiffLinesAsked {
+                card,
+                focused,
+                quote,
+                worktree,
+                workers,
+            } => self.put_diff_lines_in_agents_chat(card, focused, quote, worktree, &workers),
             Message::ReviewStepFile { card, forward } => {
                 if self.modal_is_open() {
                     return Task::none();
@@ -3105,15 +3123,17 @@ impl Cagents {
                 task
             }
             Message::ResumeConversation(action) => {
-                // The picker's search, its scope, the row under the pointer
-                // and how far its list is scrolled are its own: the pointer
-                // crossing rows must not rebuild every card's chrome.
+                // The picker's search, what was heard of it, its scope, the
+                // row under the pointer and how far its list is scrolled are
+                // its own: the pointer crossing rows must not rebuild every
+                // card's chrome.
                 if matches!(
                     action,
                     resume_ui::Action::Query(_)
                         | resume_ui::Action::Reach(_)
                         | resume_ui::Action::Point(..)
                         | resume_ui::Action::Scrolled { .. }
+                        | resume_ui::Action::Heard(..)
                 ) && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;

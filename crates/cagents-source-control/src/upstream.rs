@@ -3,8 +3,8 @@
 use cagents::{
     process::CommandSpec,
     repository::{
-        CancellationToken, MutationFailure, MutationLocks, MutationOutcome, MutationScope,
-        OperationKind, ProcessExecutor, PullHow, RepoPath, RepositoryError, RepositoryService,
+        CancellationToken, MutationFailure, MutationOutcome, MutationScope, OperationKind,
+        ProcessExecutor, PullHow, REMOTE_FETCHES, RepoPath, RepositoryError, RepositoryService,
         ValidatedBranchName, ValidationError,
     },
     worktree_cleanup,
@@ -14,16 +14,12 @@ use std::{
     ffi::OsStr,
     os::unix::ffi::OsStrExt as _,
     path::Path,
-    sync::{LazyLock, mpsc},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
 #[cfg(test)]
 mod tests;
-
-/// Fetches running in this process. Two of one repository would update the
-/// same tracking branches, and Git fails the one that comes second.
-static FETCHES: LazyLock<MutationLocks> = LazyLock::new(MutationLocks::new);
 
 /// How long joining a branch with its upstream goes on once the user has
 /// cancelled. Git's own part is done well within it; a hook may never be.
@@ -43,7 +39,7 @@ pub fn fetch<E: ProcessExecutor>(
         .common_dir(worktree, cancellation)
         .and_then(|common_dir| {
             // Without a turn it was cancelled, which the fetch then reports.
-            let _turn = FETCHES.lock_unless_cancelled(&common_dir, cancellation);
+            let _turn = REMOTE_FETCHES.lock_unless_cancelled(&common_dir, cancellation);
             repository.fetch(worktree, remote, false, cancellation)
         });
     match fetched {

@@ -498,7 +498,7 @@ const MAX_NESTING: usize = 32;
 
 /// Parses Markdown for this viewer, which supplies its own code highlighting.
 pub fn parse(source: &str) -> Arc<[markdown::Item]> {
-    if nests_too_deep(source) {
+    if nests_too_deep(source, markdown::OPTIONS) {
         return Arc::from([as_typed(source)]);
     }
     markdown::parse_with_raw_code(source).collect()
@@ -512,11 +512,13 @@ pub fn as_typed(source: &str) -> markdown::Item {
     }]))
 }
 
-fn nests_too_deep(source: &str) -> bool {
+/// Reads `source` with the `options` it will be parsed with: front matter
+/// read as text can hold a fence that hides everything after it.
+fn nests_too_deep(source: &str, options: pulldown_cmark::Options) -> bool {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
     let mut depth = 0usize;
-    Parser::new_ext(source, markdown::OPTIONS).any(|event| {
+    Parser::new_ext(source, options).any(|event| {
         match event {
             Event::Start(Tag::BlockQuote(_) | Tag::List(_) | Tag::Item) => depth += 1,
             Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item) => depth -= 1,
@@ -542,7 +544,7 @@ pub fn parse_with_lines(
         let one_based = line_starts.partition_point(|&start| start <= offset);
         u32::try_from(one_based.max(1)).unwrap_or(u32::MAX)
     };
-    if nests_too_deep(source) {
+    if nests_too_deep(source, markdown::OPTIONS | markdown::FRONT_MATTER) {
         return (
             Arc::from([as_typed(source)]),
             Arc::from([1..=line_of(source.len().saturating_sub(1))]),
@@ -1153,6 +1155,10 @@ mod tests {
         let (items, lines) = parse_with_lines(&source);
         assert!(matches!(&items[..], [markdown::Item::Paragraph(_)]));
         assert_eq!(&lines[..], [1..=3]);
+
+        let source = "---\n```\n---\n".to_owned() + &"> ".repeat(20_000) + "deep\n";
+        let (items, _) = parse_with_lines(&source);
+        assert!(matches!(&items[..], [markdown::Item::Paragraph(_)]));
     }
 
     #[test]

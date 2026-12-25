@@ -2360,6 +2360,7 @@ impl SidebarState {
         // carries to another one, where it would act on what is not shown.
         self.git_confirmation = None;
         self.panel_selection = None;
+        self.change_selection = None;
         true
     }
 
@@ -2697,6 +2698,10 @@ impl SidebarState {
             SidebarAction::ChangePage { scope, page, .. } => {
                 self.change_pages.insert(*scope, *page);
             }
+            SidebarAction::ClearPickedChanges { key } => {
+                self.change_selection
+                    .take_if(|selection| selection.is_in(key));
+            }
             SidebarAction::RequestDiscard { key, request } => {
                 self.discard = Some(DiscardConfirmation {
                     key: key.clone(),
@@ -2838,6 +2843,8 @@ impl SidebarState {
             | SidebarAction::SkipOperation { .. }
             | SidebarAction::UndoDiscard { .. }
             | SidebarAction::ChangeGroup { .. }
+            | SidebarAction::SelectChanges { .. }
+            | SidebarAction::ChangePicked { .. }
             | SidebarAction::Unstage { .. }
             | SidebarAction::Commit { .. }
             | SidebarAction::CommitAll { .. }

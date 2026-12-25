@@ -636,12 +636,16 @@ impl RepositoryRuntime {
 
     /// The shell owns this subscription for every open buffer, including
     /// background tabs. Its identity is the document lifetime, not its path.
+    ///
+    /// The first change is told at once and later ones at most every 200 ms,
+    /// so a file written without pause starts a bounded number of reads. The
+    /// channel holds one change, which stands for all that came meanwhile.
     pub fn document_subscription(&self, card: CardId) -> iced::Subscription<RepositoryAction> {
         let Some(watch) = &self.document_watch else {
             return iced::Subscription::none();
         };
         #[derive(Clone)]
-        struct Source(CardId, DocumentWatch);
+        struct Source(CardId, FileWatch);
         impl std::hash::Hash for Source {
             fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
                 std::hash::Hash::hash(&self.0, hasher);
@@ -652,9 +656,13 @@ impl RepositoryRuntime {
             let card = source.0;
             let watch = source.1.id();
             let receiver = source.1.receiver();
-            iced::futures::stream::unfold(receiver, move |receiver| async move {
+            iced::futures::stream::unfold((receiver, false), move |(receiver, told)| async move {
+                if told {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
                 receiver.recv().await.ok()?;
-                Some((RepositoryAction::DocumentChanged { card, watch }, receiver))
+                let changed = RepositoryAction::DocumentChanged { card, watch };
+                Some((changed, (receiver, true)))
             })
         })
     }
@@ -770,6 +778,53 @@ impl RepositoryRuntime {
         })
     }
 
+    pub(super) fn document_read_starts(&mut self) {
+        self.document_reading = true;
+        self.document_read_outrun = false;
+        self.document_read_began = (!self.host.is_local()).then(Instant::now);
+    }
+
+    /// Notes that a read of the open file is over. After one that `arrived`,
+    /// a large file that keeps changing leaves its device's link to others
+    /// for twice as long as that took. A lost device has a wait of its own.
+    pub(super) fn document_read_ends(&mut self, arrived: bool) {
+        self.document_reading = false;
+        let now = Instant::now();
+        self.document_rests_until = self
+            .document_read_began
+            .take()
+            .filter(|_| arrived)
+            .map(|began| now + now.saturating_duration_since(began) * 2);
+    }
+
+    /// Someone asked for the file, so it is read without waiting further.
+    pub(super) fn end_document_rest(&mut self) {
+        self.document_rests_until = None;
+        self.document_rest = None;
+    }
+
+    /// Waits until the open file may be read again, once: what the wait ends
+    /// with is the watch's word that the file changed.
+    fn rest_document(&mut self, card: CardId, watch: uuid::Uuid) -> Option<Task<RepositoryAction>> {
+        let left = self
+            .document_rests_until?
+            .saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            self.end_document_rest();
+            return None;
+        }
+        if self.document_rest.is_some() {
+            return Some(Task::none());
+        }
+        let (rest, handle) = cosmic::task::future(async move {
+            tokio::time::sleep(left).await;
+            RepositoryAction::DocumentChanged { card, watch }
+        })
+        .abortable();
+        self.document_rest = Some(handle.abort_on_drop());
+        Some(rest)
+    }
+
     pub(super) fn reload_changed_document(&mut self, card: CardId) -> Task<RepositoryAction> {
         if !self.document_reload_pending
             || self.document_reading
@@ -778,16 +833,22 @@ impl RepositoryRuntime {
         {
             return Task::none();
         }
-        let Some(selected) = &self.selected else {
-            return Task::none();
-        };
         let watch = self.document_watch.clone();
         if watch.is_none() && self.host.is_local() {
             return Task::none();
         }
+        if let Some(watch) = watch.as_ref().map(FileWatch::id)
+            && let Some(rest) = self.rest_document(card, watch)
+        {
+            return rest;
+        }
+        let Some(selected) = &self.selected else {
+            return Task::none();
+        };
+        let path = selected.path.clone();
         self.document_reload_pending = false;
-        self.document_reading = true;
-        let identity = self.current_identity(card, selected.path.clone());
+        self.document_read_starts();
+        let identity = self.current_identity(card, path);
         let retained_source = match &self.document {
             DocumentState::Editable(document)
             | DocumentState::Loading {
