@@ -678,7 +678,7 @@ class Windows(threading.Thread):
         self.seen = []  # (at, the windows' titles)
         self.error = None
 
-    def now(self):
+    def list_windows(self):
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(5.0)
             client.connect(self.compositor)
@@ -686,7 +686,10 @@ class Windows(threading.Thread):
             with client.makefile("rb") as answers:
                 windows = json.loads(answers.readline())["Ok"]["Windows"]
         # What waits for the person is counted in front, and changes on its own.
-        return sorted(re.sub(r"^\(\d+\) ", "", window["title"] or "") for window in windows)
+        return [(window["id"], re.sub(r"^\(\d+\) ", "", window["title"] or "")) for window in windows]
+
+    def now(self):
+        return sorted(title for _, title in self.list_windows())
 
     def wait_for(self, condition, what, seconds=30.0):
         deadline = time.monotonic() + seconds
@@ -832,12 +835,14 @@ class LinkWatch(threading.Thread):
         super().__init__(daemon=True)
         self.prefix, self.name = Path(prefix), name
         self.stopped = threading.Event()
+        self._lock = threading.Lock()
         self.seen = []
 
     def sample(self):
         target = install_link(self.prefix, self.name)
-        if not self.seen or self.seen[-1] != target:
-            self.seen.append(target)
+        with self._lock:
+            if not self.seen or self.seen[-1] != target:
+                self.seen.append(target)
 
     def run(self):
         while not self.stopped.is_set():
@@ -846,7 +851,8 @@ class LinkWatch(threading.Thread):
 
     def stop(self):
         self.stopped.set()
-        self.join(timeout=5.0)
+        if self.is_alive():
+            self.join(timeout=5.0)
         self.sample()
 
 
@@ -1966,8 +1972,8 @@ class InstalledProof(Proof):
 
     def verify_post_restart(self, kill_index, old_pid, new_pid):
         super().verify_post_restart(kill_index, old_pid, new_pid)
-        if self.shown is not None:
-            shown = self.shown
+        shown = self.shown
+        if shown is not None:
             shown_titles = getattr(self, "shown_titles", None) or [shown]
             self.shown = None
             self.shown_titles = None
@@ -1979,7 +1985,7 @@ class InstalledProof(Proof):
                                     f"{self.window_versions()}", kill_index=kill_index)
             time.sleep(3.0)
             if getattr(self, "second_window_opened", False):
-                self.focus_chat_window(kill_index)
+                self.focus_chat_window(kill_index, shown=shown)
             self.picture(f"after-{kill_index}", kill_index)
             self.windows.stopped.set()
             self.windows.join(timeout=5.0)
@@ -1998,34 +2004,53 @@ class InstalledProof(Proof):
             self.wait_for_chat(kill_index)
             self.verify_chat_in_window(kill_index)
             if getattr(self, "second_window_opened", False):
-                self.check_windows_for_update_errors(kill_index)
+                self.check_windows_for_update_errors(kill_index, shown=shown)
             leg["looked_at_windows_ms"] = (time.monotonic() - began) * 1000.0
         if getattr(getattr(self, "options", None), "double_press", False) and not self.is_back_leg(kill_index):
-            self.double_press_in_trial(kill_index)
+            self.double_press_in_trial(kill_index, shown=shown if self.has_desktop else None)
 
-    def focus_chat_window(self, kill_index):
-        """Ensure the window displaying the chat is focused before taking its picture or checking it."""
+    def focus_window_id(self, window_id):
+        """Focus a niri window explicitly by ID rather than positional column order."""
+        with self.at_desktop:
+            self.rehearse("wm", "action", "focus-window", "--id", str(window_id))
+
+    def window_id_matching(self, title):
+        """The niri ID of a currently open window whose title matches `title`, or None."""
+        for window_id, current in self.windows.list_windows():
+            if same_title(title, current):
+                return window_id
+        return None
+
+    def focus_chat_window(self, kill_index, shown=None):
+        """Focus the window displaying the chat by its niri ID."""
         try:
-            with self.at_desktop:
-                self.rehearse("wm", "action", "focus-column-left")
-        except (RuntimeError, subprocess.SubprocessError) as error:
+            target = shown or self.shown
+            window_id = self.window_id_matching(target) if target else None
+            if window_id is None:
+                windows = self.windows.list_windows()
+                window_id = next((wid for wid, title in windows if title != "cagents"),
+                                 windows[0][0] if windows else None)
+            if window_id is not None:
+                self.focus_window_id(window_id)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             self.record_failure("window_unread", "harness", f"could not focus chat window: {error}",
                                 kill_index=kill_index)
 
-    def check_windows_for_update_errors(self, kill_index):
-        """Check both open windows for any false update failure notices, leaving the chat window focused."""
+    def check_windows_for_update_errors(self, kill_index, shown=None):
+        """Check every open window by ID for any false update failure notices, leaving the chat window focused."""
         try:
-            for column in ("focus-column-left", "focus-column-right", "focus-column-left"):
-                with self.at_desktop:
-                    self.rehearse("wm", "action", column)
+            for window_id, _ in self.windows.list_windows():
+                self.focus_window_id(window_id)
                 time.sleep(0.3)
                 if error := window_update_error(self.seen()):
                     self.record_failure("false_update_error", "windows",
-                                        f"window showed false update error {error!r}", kill_index=kill_index)
-        except (RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                                        f"window {window_id} showed false update error {error!r}",
+                                        kill_index=kill_index)
+            self.focus_chat_window(kill_index, shown=shown)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             self.record_failure("window_unread", "harness", str(error), kill_index=kill_index)
 
-    def double_press_in_trial(self, kill_index):
+    def double_press_in_trial(self, kill_index, shown=None):
         """Press update again during the 60 s trial minute (named and unnamed) and verify smooth convergence."""
         began = time.monotonic()
         leg = self.legs[-1]
@@ -2039,7 +2064,7 @@ class InstalledProof(Proof):
         for label, command in (("cli_in_trial_named", ("update", target)), ("cli_in_trial_unnamed", ("update",))):
             self.run_extra_press(leg, label, command, 0.0)
         if getattr(self, "second_window_opened", False):
-            self.check_windows_for_update_errors(kill_index)
+            self.check_windows_for_update_errors(kill_index, shown=shown)
         leg["looked_at_windows_ms"] = leg.get("looked_at_windows_ms", 0.0) + (time.monotonic() - began) * 1000.0
 
     def wait_for_chat(self, kill_index):
@@ -2090,6 +2115,15 @@ class InstalledProof(Proof):
         if not (getattr(options, "back_in_trial", False) or getattr(options, "broken_current", False)
                 or getattr(options, "double_press", False)):
             return
+        check_previous = getattr(options, "back_in_trial", False) or getattr(options, "broken_current", False)
+
+        def settled():
+            cur_ok = link_version(install_link(self.prefix, "current")) == self.version
+            failed_ok = self.version not in failed_versions(install_state(self.prefix))
+            prev_ok = (not check_previous) or link_version(install_link(self.prefix, "previous")) == self.route[0]
+            return cur_ok and failed_ok and prev_ok
+
+        comes_true(settled, 25.0)
         current = install_link(self.prefix, "current")
         if link_version(current) != self.version:
             self.record_failure("current_not_updated", "switch",
@@ -2098,7 +2132,7 @@ class InstalledProof(Proof):
         if self.version in failed_versions(state):
             self.record_failure("version_still_failed", "switch",
                                 f"{self.version} is still listed in state.failed: {state.get('failed')}")
-        if getattr(options, "back_in_trial", False) or getattr(options, "broken_current", False):
+        if check_previous:
             previous = install_link(self.prefix, "previous")
             if link_version(previous) != self.route[0]:
                 self.record_failure("previous_not_set", "switch",
@@ -2142,7 +2176,7 @@ class InstalledProof(Proof):
                 self.use_starter = False
                 self.cli_bin = self.command
                 if len(self.feeds) > 1:
-                    point_feed(self.active_feed, self.feeds[1])
+                    point_feed(self.active_feed, self.feeds[-1])
                     self.rehearse("feed", self.active_feed)
                     self.wait_until_ready(target)
                 else:
@@ -2163,12 +2197,13 @@ class InstalledProof(Proof):
 
     def open_second_window_for_double_press(self):
         """Open a second window while an update is ready so presses can race across both windows."""
+        before = [wid for wid, _ in self.windows.list_windows()]
         self.rehearse("launch", "second")
         self.windows.wait_for(lambda titles: len(titles) == 2, "second window", 30.0)
         time.sleep(2.0)
-        with self.at_desktop:
-            self.rehearse("wm", "action", "focus-column-left")
-        time.sleep(0.5)
+        if before:
+            self.focus_window_id(before[0])
+            time.sleep(0.5)
         self.second_window_opened = True
 
     def wait_for_current_kept(self, expected_current, expected_previous, kill_index):
@@ -2262,10 +2297,15 @@ class InstalledProof(Proof):
         else:
             command = ("update",)
         self.gone_from.add(self.version)
-        pressed = time.monotonic()
+        double_press = getattr(self.options, "double_press", False) and not self.is_back_leg(leg["leg"])
+        window_led = double_press and self.has_desktop
         timeout = 300.0 if self.is_reprepare_leg(leg["leg"]) else 120.0
+        window_info = self.prepare_window_double_press(target) if window_led else None
+        pressed = time.monotonic()
 
-        def run():
+        def run(delay=0.0):
+            if delay > 0:
+                time.sleep(delay)
             try:
                 rc, out, _, err = self.cli(*command, check=False, timeout=timeout)
             except (RuntimeError, subprocess.TimeoutExpired) as error:
@@ -2275,14 +2315,41 @@ class InstalledProof(Proof):
             if rc != 0:
                 self.record_failure("update_failed", "switch", err.strip()[-600:], kill_index=leg["leg"])
 
-        self.pressing = threading.Thread(target=run, daemon=True)
-        self.pressing.start()
-        if getattr(self.options, "double_press", False) and not self.is_back_leg(leg["leg"]):
-            self.start_extra_press(leg, "cli_while_switching_unnamed", ("update",), 0.05)
+        if window_info and window_info[0]:
+            self.start_window_double_press(leg, target, *window_info)
+            # Let the main window's click initiate the switch while CLI presses race it.
+            self.pressing = threading.Thread(target=run, args=(0.08,), daemon=True)
+            self.pressing.start()
             self.start_extra_press(leg, "cli_while_switching_named", ("update", target), 0.20)
-            if self.has_desktop:
-                self.start_window_double_press(leg, target)
+        else:
+            self.pressing = threading.Thread(target=run, daemon=True)
+            self.pressing.start()
+            if double_press:
+                self.start_extra_press(leg, "cli_while_switching_unnamed", ("update",), 0.05)
+                self.start_extra_press(leg, "cli_while_switching_named", ("update", target), 0.20)
+                if window_led:
+                    leg["window_presses"] = [{"window": "main_window", "clicked": None}]
         return pressed, 1
+
+    def prepare_window_double_press(self, target):
+        """Identify main/second window IDs and locate the main window's Update button before pressing."""
+        try:
+            windows = self.windows.list_windows()
+            main_id = self.window_id_matching(self.shown) if self.shown else None
+            if main_id is None and windows:
+                main_id = next((wid for wid, title in windows if title != "cagents"), windows[0][0])
+            second_id = next((wid for wid, _ in windows if wid != main_id), None)
+            if main_id is not None:
+                self.focus_window_id(main_id)
+            ref = None
+            deadline = time.monotonic() + 5.0
+            while ref is None and time.monotonic() < deadline:
+                ref = update_button_ref(self.seen(), target)
+                if ref is None:
+                    time.sleep(0.25)
+            return ref, main_id, second_id
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return None, None, None
 
     def run_extra_press(self, leg, label, command, delay):
         if delay > 0:
@@ -2307,33 +2374,30 @@ class InstalledProof(Proof):
         thread.start()
         self.extra_presses.append(thread)
 
-    def start_window_double_press(self, leg, target):
-        """Try clicking the Update button in the main and second windows while the switch is underway."""
+    def start_window_double_press(self, leg, target, main_ref, main_id, second_id):
+        """Double-click Update on the main window, then focus the second window by ID and press Update there too."""
         def click_windows():
             attempts = []
-            moved = False
             try:
-                for label, move in (("main_window", None), ("second_window", "focus-column-right")):
-                    if move:
+                for click_index in (1, 2):
+                    with self.at_desktop:
+                        self.rehearse("drive", "click", "--stale-ok", main_ref)
+                    attempts.append({"window": "main_window", "click": click_index, "clicked": main_ref})
+                if second_id is not None:
+                    self.focus_window_id(second_id)
+                    time.sleep(0.05)
+                    second_ref = update_button_ref(self.seen(), target)
+                    if second_ref:
                         with self.at_desktop:
-                            self.rehearse("wm", "action", move)
-                        moved = True
-                        time.sleep(0.1)
-                    ref = update_button_ref(self.seen(), target)
-                    if ref:
-                        with self.at_desktop:
-                            self.rehearse("drive", "click", "--stale-ok", ref)
-                        attempts.append({"window": label, "clicked": ref})
-                    else:
-                        attempts.append({"window": label, "clicked": None})
-            except (RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                            self.rehearse("drive", "click", "--stale-ok", second_ref)
+                    attempts.append({"window": "second_window", "id": second_id, "clicked": second_ref})
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 attempts.append({"error": str(error)[:200]})
             finally:
-                if moved:
+                if main_id is not None:
                     try:
-                        with self.at_desktop:
-                            self.rehearse("wm", "action", "focus-column-left")
-                    except (RuntimeError, subprocess.SubprocessError):
+                        self.focus_window_id(main_id)
+                    except (OSError, RuntimeError, subprocess.SubprocessError):
                         pass
             with self.extra_presses_lock:
                 leg["window_presses"] = attempts
@@ -2532,7 +2596,8 @@ class ComputerProof(InstalledProof):
         self.computers.meet()  # everybody is about to change
         if self is not self.computers.proofs[0]:
             pressed = self.computers.wait_for_press(leg)
-            if getattr(self.options, "double_press", False) and self is self.computers.proofs[1]:
+            if (getattr(self.options, "double_press", False) and not self.is_back_leg(leg)
+                    and self is self.computers.proofs[1]):
                 self.start_extra_press(self.legs[-1], "peer_while_switching", ("update",), 0.15)
             return pressed, 0
         pressed, asked = super().press(target)
