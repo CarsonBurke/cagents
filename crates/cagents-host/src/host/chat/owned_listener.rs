@@ -137,6 +137,7 @@ impl Roots {
 
     /// Allocates everything at `root`, as releases before #2436 did. Tests
     /// that model no runtime directory use it.
+    #[cfg(test)]
     pub(crate) fn at(root: PathBuf) -> Self {
         Self {
             current: root.clone(),
