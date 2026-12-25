@@ -959,6 +959,28 @@ fn a_run_whose_cut_turn_was_completed_ends_with_its_answer() {
     assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
 }
 
+/// Somebody stopped the turn as its daemon went, so the run ends with what it
+/// had done until then.
+#[test]
+fn a_run_whose_cut_turn_was_stopped_ends_with_what_it_did() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, queued) = at_work(&mut registry, &spawn);
+    registry.interrupt_unproven_agent_runs(5).unwrap();
+    let key = registry.uncounted_cut_turn(run).unwrap().unwrap();
+    let turn = said("Read the code.", 100, 10);
+    assert!(
+        registry
+            .finish_cut_turn(run, &key, State::Cancelled, turn, 6)
+            .unwrap()
+    );
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(ended.result.text, "Read the code.");
+    let used = &ended.result.usage;
+    assert_eq!((used.input_tokens, used.output_tokens), (100, 10));
+    assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
+}
+
 /// Once it was asked to go on, only what it then reports ends the run.
 #[test]
 fn a_run_that_went_on_does_not_end_with_the_turn_before() {

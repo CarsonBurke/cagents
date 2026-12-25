@@ -1042,6 +1042,28 @@ pub(super) fn choose_mode(
     .map_err(|error| error.to_string())
 }
 
+/// Adds `turn`, what the turn that `run` was `cut` off in said and used, to what
+/// the run reports once it ends.
+fn count_turn(db: &Connection, run: &Run, cut: Stopped, turn: ResultSummary) -> Result<(), String> {
+    let provider = read_agent(db, run.agent)?.spec.provider;
+    let diagnostic = cut.result.diagnostic.clone();
+    let trouble = cut.trouble;
+    let prompt_key = cut.prompt_key.clone();
+    let mut result = cut.followed_by(provider, turn);
+    result.diagnostic = diagnostic;
+    result.bound();
+    db.execute(
+        "UPDATE agent_run_limits SET result = ?2, cut = ?3 WHERE run = ?1",
+        params![
+            run.id.to_string(),
+            encode_left(result, trouble, prompt_key)?,
+            CUT_COUNTED
+        ],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
 /// Why `agent`'s automation keeps the run it has from going on by itself, if
 /// it does.
 fn why_over(db: &Connection, agent: &Agent) -> Result<Option<&'static str>, ExecutionError> {
@@ -1555,22 +1577,7 @@ impl Registry {
         if run.state != State::Accepted || run.provider_key.as_deref() != Some(key) {
             return Ok(false);
         }
-        let provider = read_agent(&tx, run.agent)?.spec.provider;
-        let diagnostic = cut.result.diagnostic.clone();
-        let trouble = cut.trouble;
-        let prompt_key = cut.prompt_key.clone();
-        let mut result = cut.followed_by(provider, turn);
-        result.diagnostic = diagnostic;
-        result.bound();
-        tx.execute(
-            "UPDATE agent_run_limits SET result = ?2, cut = ?3 WHERE run = ?1",
-            params![
-                run.id.to_string(),
-                encode_left(result, trouble, prompt_key)?,
-                CUT_COUNTED
-            ],
-        )
-        .map_err(|error| error.to_string())?;
+        count_turn(&tx, &run, cut, turn)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(true)
     }
@@ -1591,17 +1598,21 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        if !stopped(&tx, run)?.is_some_and(|stopped| stopped.cut && !stopped.counted) {
+        let Some(cut) = stopped(&tx, run)?.filter(|stopped| stopped.cut && !stopped.counted) else {
             return Ok(false);
-        }
+        };
         let run = super::read_agent_run(&tx, run)?;
         if run.state != State::Accepted || run.provider_key.as_deref() != Some(key) {
             return Ok(false);
         }
-        let ended = super::Update::Finished {
-            state,
-            result: turn,
+        let result = if state == State::Succeeded {
+            turn
+        } else {
+            // Without an answer it ends with [what was counted](Stopped::end).
+            count_turn(&tx, &run, cut, turn)?;
+            ResultSummary::default()
         };
+        let ended = super::Update::Finished { state, result };
         super::apply_run_update(&tx, run, ended, now_ms, super::Settler::Daemon)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(true)

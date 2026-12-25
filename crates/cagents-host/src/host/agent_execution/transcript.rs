@@ -2034,7 +2034,7 @@ mod tests {
                 "error":{"message":"stream lost"}}),
             ),
         ] {
-            assert!(!read(&ending), "{ending}");
+            assert_eq!(read(&ending), None, "{ending}");
         }
     }
 
