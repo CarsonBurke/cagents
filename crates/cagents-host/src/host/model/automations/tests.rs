@@ -139,7 +139,7 @@ fn an_automation_sent_again_under_its_id_is_the_one_already_made() {
     let refusal = registry
         .create_automation_as(id, other, 200, test_identity())
         .unwrap_err();
-    assert!(refusal.contains("already saved"), "{refusal}");
+    assert_eq!(refusal, crate::automations::SAVED_OTHERWISE);
     assert_eq!(registry.automation(id).unwrap(), made);
 
     registry.remove_automation(id, made.revision, 300).unwrap();

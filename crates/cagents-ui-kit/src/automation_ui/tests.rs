@@ -7876,6 +7876,16 @@ fn a_new_automation_that_may_have_been_saved_says_so() {
     lose_the_reply_to_a_new_one(&mut state);
     not_made(&mut state);
     assert_eq!(state.error.as_deref(), Some("Connection lost"));
+
+    // The daemon itself says that it was.
+    let otherwise = refusal(crate::automations::SAVED_OTHERWISE);
+    state.update(Action::Save);
+    assert!(matches!(
+        answer(&mut state, otherwise.clone()),
+        Some(Request::Show { .. })
+    ));
+    assert_eq!(answer(&mut state, refusal("Still starting")), None);
+    assert_eq!(state.error, otherwise.err());
 }
 
 /// One that was saved, then removed from elsewhere before that was known, is
@@ -7981,6 +7991,16 @@ fn an_automation_chosen_during_a_command_opens_after_it() {
     let off = saved(&state, false);
     let next = answer(&mut state, Ok(Response::Automation(off.into())));
     assert!(matches!(next, Some(Request::History { id: Some(read), .. }) if read == id));
+
+    // Behind a new draft, the one it was started from isn't shown.
+    let mut state = writing_new();
+    let behind = automation();
+    let id = behind.id;
+    state.selected = Some(behind);
+    let (made, _) = lose_the_reply_to_a_new_one(&mut state);
+    assert!(state.update(Action::Select(id)).is_none());
+    let next = answer(&mut state, Ok(Response::Automation(made.into())));
+    assert!(matches!(next, Some(Request::Show { id: read }) if read == id));
 
     // Confirming a folder takes several requests, and is done after the last.
     let doubt = StartProblem::FolderUnconfirmed;

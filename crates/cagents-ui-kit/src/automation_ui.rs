@@ -2276,6 +2276,9 @@ impl State {
                 draft.new_id = Uuid::new_v4();
                 self.set_error(refusal, true);
             }
+            None if refusal.contains(crate::automations::SAVED_OTHERWISE) => {
+                self.set_error(refusal, true);
+            }
             None if unknown => {
                 // An earlier daemon doesn't know a new one sent again, so
                 // this doesn't promise that saving again makes no second.
@@ -3826,7 +3829,10 @@ impl State {
                 if let Action::Select(id) = action
                     && pending.command()
                 {
-                    let shown = self.run.is_none() && self.current_row() == Some(id);
+                    // A new draft covers the automation it was started from.
+                    let shown = self.run.is_none()
+                        && self.draft.as_ref().is_none_or(|draft| draft.base.is_some())
+                        && self.current_row() == Some(id);
                     self.open_after_command = (!shown).then_some(id);
                 }
                 return None;

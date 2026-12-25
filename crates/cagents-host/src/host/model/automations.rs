@@ -2640,9 +2640,7 @@ fn made_as(
     }
     let made: Automation = decode(&record)?;
     if made.definition != *definition {
-        return Err(
-            "This automation is already saved, with other settings. Edit it to change them.".into(),
-        );
+        return Err(crate::automations::SAVED_OTHERWISE.into());
     }
     Ok(Some(made))
 }

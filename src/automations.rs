@@ -247,6 +247,11 @@ pub const CONFIRM_ENABLING: &str = "Confirm unattended execution before enabling
 pub const NOT_FOUND: &str = "Automation was removed or does not exist";
 
 /// The refusal to create an automation again under an ID whose automation has
+/// another definition.
+pub const SAVED_OTHERWISE: &str =
+    "This automation is already saved, with other settings. Edit it to change them.";
+
+/// The refusal to create an automation again under an ID whose automation has
 /// been removed. The app then saves what was written under another.
 pub const REMOVED_SINCE: &str =
     "This automation was saved, and has been removed since. Save again to add it as a new one.";
