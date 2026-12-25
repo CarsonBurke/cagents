@@ -3,12 +3,14 @@
 //!
 //! See [`project_search_ui`] for the view and what it keeps.
 use super::*;
-use crate::project_search::{self, Buffers, Match};
+use crate::device_service::Unanswered;
+use crate::project_search::{self, Buffers, Match, Outcome};
 use crate::project_search_ui::{self, Action, Effect, State, View};
 use crate::repository::CancellationToken;
 use context_sections::WorkspaceView;
 use repository_widget::{MatchMiss, MatchTarget};
 use std::ops::ControlFlow;
+use tokio::sync::Semaphore;
 
 /// How long typing pauses before it is searched for.
 const PAUSE: Duration = Duration::from_millis(150);
@@ -23,6 +25,10 @@ const FIRST_BATCH: usize = 40;
 /// search's own field and controls.
 const LIST_ROOM: f32 = 300.0;
 const MIN_LIST: f32 = 200.0;
+
+/// The searches that may wait on a device at once. Typing on ends the one
+/// before, except that a connection still being made can't be given up.
+static DEVICE_SEARCHES: Semaphore = Semaphore::const_new(4);
 
 /// One pane's search, of the worktree its inspector is on. Two panes on one
 /// worktree search apart: each has its own place in its own list.
@@ -80,16 +86,36 @@ fn focus_field(card: CardId, select: bool) -> Task<Message> {
     .map(cosmic::Action::App)
 }
 
-impl Cagents {
-    /// Whether this window reads its worktrees' files itself. Another
-    /// device's are read through it, a file at a time.
-    pub(super) fn offers_file_search() -> bool {
-        !crate::device::is_remote()
+/// Waits for `search`, which asks a device, on a thread of its own. One
+/// stopped before a thread was free takes none.
+async fn on_device(
+    searches: &'static Semaphore,
+    cancellation: CancellationToken,
+    search: impl FnOnce(&CancellationToken) -> Result<(Vec<Match>, Outcome), Unanswered>
+    + Send
+    + 'static,
+) -> (Vec<Match>, Result<Outcome, String>) {
+    // Only a closed semaphore refuses, and nothing closes it.
+    let slot = searches.acquire().await;
+    if cancellation.is_cancelled() {
+        return (Vec::new(), Ok(Outcome::Cancelled));
     }
+    let searched = tokio::task::spawn_blocking(move || {
+        // Until the thread is done, whether or not anybody still waits.
+        let _slot = slot;
+        search(&cancellation)
+    });
+    match searched.await {
+        Ok(Ok((found, outcome))) => (found, Ok(outcome)),
+        Ok(Err(error)) => (Vec::new(), Err(error.into())),
+        Err(error) => (Vec::new(), Err(format!("The search stopped: {error}"))),
+    }
+}
 
+impl Cagents {
     /// The worktree a search from `card`'s inspector looks in.
     fn file_search_key(&self, card: CardId) -> Option<ActiveWorktreeKey> {
-        if !Self::offers_file_search() || !self.pane_has_inspector(card) {
+        if !self.pane_has_inspector(card) {
             return None;
         }
         let scope = self.work_summary(card).scope;
@@ -131,16 +157,6 @@ impl Cagents {
     /// Opens the search of files with the keyboard in its field, looking for
     /// what is selected in the editor in front.
     pub(super) fn search_files(&mut self) -> Task<Message> {
-        if let Some(device) = crate::device::selected() {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                format!(
-                    "The text of files on {} can't be searched from here yet.",
-                    device.name
-                ),
-            ));
-            return Task::none();
-        }
         let Some(card) = self.file_search_pane() else {
             return Task::none();
         };
@@ -344,6 +360,31 @@ impl Cagents {
         let (query, options) = search.state.request();
         let (query, options) = (query.to_owned(), options.clone());
         use cosmic::iced::futures::SinkExt;
+        if crate::device::is_remote() {
+            // The device answers once, with everything it found.
+            return cosmic::task::stream(cosmic::iced::stream::channel(
+                2,
+                async move |mut output: cosmic::iced::futures::channel::mpsc::Sender<Message>| {
+                    let (found, outcome) =
+                        on_device(&DEVICE_SEARCHES, cancellation, move |cancellation| {
+                            crate::file_search::text_on_device(
+                                &root,
+                                &query,
+                                &options,
+                                &buffers,
+                                cancellation,
+                            )
+                        })
+                        .await;
+                    if !found.is_empty() {
+                        let action = Action::Found(ticket, found);
+                        let _ = output.send(Message::FileSearch(card, action)).await;
+                    }
+                    let action = Action::Finished(ticket, outcome);
+                    let _ = output.send(Message::FileSearch(card, action)).await;
+                },
+            ));
+        }
         cosmic::task::stream(cosmic::iced::stream::channel(
             4,
             async move |mut output: cosmic::iced::futures::channel::mpsc::Sender<Message>| {
@@ -556,7 +597,9 @@ impl Cagents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::{context_inspector_test_app, repository_runtime as runtime};
+    use crate::app::tests::{
+        context_inspector_test_app, on_fixture_device, repository_runtime as runtime,
+    };
     use cosmic::iced::futures::StreamExt;
 
     async fn settle(app: &mut Cagents, task: Task<Message>) {
@@ -751,6 +794,74 @@ mod tests {
         app.discard_unused_default_chats();
         assert!(app.card_state(from).unwrap().existence.is_open());
         assert!(app.file_searches.panes.contains_key(&from));
+    }
+
+    /// A window of another computer's projects offers the search where any
+    /// window does.
+    #[test]
+    fn a_device_window_offers_the_search_of_files() {
+        const TEST: &str = "app::file_search::tests::a_device_window_offers_the_search_of_files";
+        if !on_fixture_device(TEST) {
+            return;
+        }
+        let mut app = context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        app.sidebar_model = sidebar::test_support::panel_model();
+        app.sidebar_model.device = Some("fixture".into());
+        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+        app.open_pane_inspector_now(card);
+        assert_eq!(app.file_search_pane(), Some(card));
+        drop(app.search_files());
+        assert_eq!(app.workspace_view_for(card), WorkspaceView::Search);
+        assert!(app.status.is_none(), "{:?}", app.status);
+        drop(app.handle_file_search(card, Action::Query("tide".into())));
+        assert!(app.file_search_state(card).is_searching());
+
+        // Its paths are not this computer's, whose files say nothing of them.
+        let here = tempfile::tempdir().unwrap();
+        std::fs::write(here.path().join("a.txt"), "").unwrap();
+        std::os::unix::fs::symlink(here.path(), here.path().join("alias")).unwrap();
+        let file = here.path().join("a.txt");
+        assert!(same_file(&file, &file));
+        assert!(!same_file(&here.path().join("alias/a.txt"), &file));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_device_says_so_and_can_be_searched_again() {
+        static SEARCHES: Semaphore = Semaphore::const_new(1);
+        let tide = found("a.txt", 0, "", "tide");
+        let (found, outcome) = on_device(&SEARCHES, CancellationToken::default(), |_| {
+            Err(Unanswered::Unreached("fixture can't be reached.".into()))
+        })
+        .await;
+        assert!(found.is_empty());
+        assert_eq!(outcome, Err("fixture can't be reached.".into()));
+
+        let complete = Outcome::Complete(project_search::Summary::default());
+        let (found, outcome) = on_device(&SEARCHES, CancellationToken::default(), move |_| {
+            Ok((vec![tide], complete))
+        })
+        .await;
+        assert_eq!(found.len(), 1);
+        assert_eq!(outcome, Ok(complete));
+    }
+
+    /// Typing while a device doesn't answer leaves no thread behind for each
+    /// letter.
+    #[tokio::test]
+    async fn a_superseded_device_search_starts_no_thread() {
+        static SEARCHES: Semaphore = Semaphore::const_new(1);
+        let busy = SEARCHES.acquire().await.unwrap();
+        let cancellation = CancellationToken::default();
+        let superseded = on_device(&SEARCHES, cancellation.clone(), |_| {
+            panic!("nobody waits for this search")
+        });
+        let ((found, outcome), ()) = tokio::join!(superseded, async {
+            cancellation.cancel();
+            drop(busy);
+        });
+        assert!(found.is_empty());
+        assert_eq!(outcome, Ok(Outcome::Cancelled));
     }
 
     /// A search ends with the pane it was made in.

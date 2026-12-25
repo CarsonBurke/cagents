@@ -2862,10 +2862,12 @@ fn unix_ms() -> u64 {
 /// Whether two absolute paths name the same file. A repository descriptor
 /// keeps the path its pane was opened with, and a file link's need not be
 /// canonical. Only a candidate already sharing the file name reaches the
-/// filesystem, so routing a click stays cheap.
+/// filesystem, so routing a click stays cheap. In a
+/// device window neither is a path on this computer, so only the names count.
 fn same_file(candidate: &Path, target: &Path) -> bool {
     candidate == target
-        || (candidate.file_name() == target.file_name()
+        || (!crate::device::is_remote()
+            && candidate.file_name() == target.file_name()
             && candidate
                 .canonicalize()
                 .ok()

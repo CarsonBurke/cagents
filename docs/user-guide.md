@@ -421,8 +421,7 @@ closes to its rail.
   belongs to. Folding it folds it in every chat in the window. In a
   terminal or an editor, which follows no chat, it opens by default, and
   folding it there folds it in that pane until cagents restarts. A folder that is
-  not a Git worktree has no **Source control**, and a window of another device has
-  no **Search**.
+  not a Git worktree has no **Source control**.
 - **Work** lists what the focused chat worked on (see
   [A chat's work](#a-chats-work)). It appears once there is
   something to list.

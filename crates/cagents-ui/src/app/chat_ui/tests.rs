@@ -15853,45 +15853,9 @@ fn same_caret_image_pastes_follow_initiation_order_in_both_completion_orders() {
     });
 }
 
-/// Runs `test` again in a child process with its own state, where it selects
-/// a device that is only configuration: nothing dials it. Selecting a device
-/// is process-wide, so the parent only waits for the child's verdict; the
-/// test goes on only where this returns true.
+/// [`crate::app::tests::on_fixture_device`] for a test of this module.
 fn on_fixture_device(test: &str) -> bool {
-    const CHILD: &str = "CAGENTS_TEST_FIXTURE_DEVICE";
-    if std::env::var_os(CHILD).is_none() {
-        let directory = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("app::chat_ui::tests::{test}"),
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("XDG_CONFIG_HOME", directory.path().join("config"))
-            .env("XDG_DATA_HOME", directory.path().join("data"))
-            .env("XDG_STATE_HOME", directory.path().join("state"))
-            .env("XDG_CACHE_HOME", directory.path().join("cache"))
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "isolated device test failed: {stdout}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return false;
-    }
-    let configuration = crate::device::configuration_path().unwrap();
-    std::fs::create_dir_all(configuration.parent().unwrap()).unwrap();
-    std::fs::write(
-        configuration,
-        br#"{"devices":[{"name":"fixture","host":"fixture.invalid"}]}"#,
-    )
-    .unwrap();
-    crate::device::select(Some("fixture")).unwrap();
-    assert!(crate::device::is_remote());
-    true
+    crate::app::tests::on_fixture_device(&format!("app::chat_ui::tests::{test}"))
 }
 
 fn clipboard_png() -> clipboard_image::Image {

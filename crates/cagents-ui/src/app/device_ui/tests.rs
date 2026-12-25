@@ -1399,14 +1399,6 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     assert!(links.device_ui.open);
     assert_eq!(links.device_ui.path, "/remote/folder");
     assert_eq!(links.device_ui.panel, Panel::Files);
-    // Searching text there isn't offered, and its shortcut says so.
-    drop(links.search_files());
-    assert!(
-        links
-            .status
-            .as_ref()
-            .is_some_and(|notice| notice.message.contains("can't be searched"))
-    );
 
     let mut navigation = super::super::tests::context_inspector_test_app(false);
     drop(
