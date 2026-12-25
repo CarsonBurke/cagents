@@ -2227,7 +2227,7 @@ pub fn popover_item<'a, Message: Clone + 'a>(
 /// its description. The keyboard still stops on it, so a reader who steps
 /// through the menu hears what it holds and why this one waits. It takes the
 /// focus ring there: a menu's fill marks the row Enter takes.
-pub fn popover_item_unavailable<'a, Message: 'a>(
+pub fn popover_item_unavailable<'a, Message: Clone + 'a>(
     icon: impl Into<widget::icon::Handle>,
     title: impl Into<Cow<'a, str>>,
     reason: impl Into<Cow<'a, str>>,
