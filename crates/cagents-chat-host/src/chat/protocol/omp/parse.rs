@@ -62,9 +62,15 @@ pub(super) fn prompt_failure_reason<'a>(
 
 /// `reason` for a prompt whose conversation the pane has since left. The notice
 /// carries the pane's name and opens it, so it says the failure isn't that of
-/// the chat now there.
-pub(super) fn earlier_chat_failure(reason: &str) -> String {
-    format!("An earlier chat in this pane failed: {reason}")
+/// the chat now there, and which it was where `chat` names it.
+pub(super) fn earlier_chat_failure(chat: Option<&str>, reason: &str) -> String {
+    match chat {
+        Some(chat) => {
+            let chat = crate::notifications::presentation::title(chat);
+            format!("“{chat}”, an earlier chat in this pane, failed: {reason}")
+        }
+        None => format!("An earlier chat in this pane failed: {reason}"),
+    }
 }
 
 pub(super) fn publish_detached_failure(request: &str, reason: &str, step: &mut Step) {
