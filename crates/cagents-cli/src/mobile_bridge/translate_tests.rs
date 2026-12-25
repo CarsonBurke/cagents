@@ -518,39 +518,222 @@ fn a_note_to_the_agent_rides_on_deny_rather_than_reaching_the_phone_as_a_field()
     );
 }
 
-/// The phone tells what an answer grants by its label alone, in the words it
-/// was released with.
+/// How a released phone app sorts an answer: by the words in its ID and label.
+fn sorted_by_words(answer: &api::Choice) -> &'static str {
+    let mentions = |words: &[&str]| {
+        [&answer.id, &answer.label]
+            .iter()
+            .any(|text| words.iter().any(|word| text.to_lowercase().contains(word)))
+    };
+    if mentions(&["deny", "decline", "reject", "cancel", "abort"]) {
+        "refuses"
+    } else if mentions(&["session", "always", "every", "remember"]) {
+        "lasts"
+    } else {
+        "once"
+    }
+}
+
+/// `actions`, each an ID, a label and a description, as the phone gets them.
+fn answers_to(actions: &[(&str, &str, &str)]) -> Vec<api::Choice> {
+    let mut held = snapshot(Vec::new());
+    held.requests = vec![chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "a1".into(),
+        title: "Command approval".into(),
+        description: String::new(),
+        fields: Vec::new(),
+        actions: actions
+            .iter()
+            .map(|(id, label, description)| chat::Choice {
+                id: (*id).into(),
+                label: (*label).into(),
+                description: (*description).into(),
+            })
+            .collect(),
+        subject: None,
+    }];
+    conversation_state(&held).requests.remove(0).actions
+}
+
+/// The phone tells what an answer grants by its label, in the words it was
+/// released with.
 #[test]
 fn the_phone_reads_what_an_answer_grants_from_its_label() {
-    let label = |id: &str, label: &str| {
-        action_label(&chat::Choice {
-            id: id.into(),
-            label: label.into(),
-            description: String::new(),
-        })
-    };
-    for (id, desktop, phone) in [
+    for (id, desktop, phone, sorted) in [
         (
             "approve:bypassPermissions",
             "Approve",
             "Approve and bypass permissions",
+            "once",
         ),
-        ("approve:manual", "Approve", "Approve and ask before edits"),
+        (
+            "approve:manual",
+            "Approve",
+            "Approve and ask before edits",
+            "once",
+        ),
         (
             "decision-1",
-            "Always allow \u{201c}git rebase --abort\u{201d}",
-            "Allow and remember \u{201c}git rebase --abort\u{201d}",
+            "Always allow \u{201c}git push\u{201d}",
+            "Allow and remember \u{201c}git push\u{201d}",
+            "lasts",
         ),
-        ("decision-2", "Always deny", "Deny and remember"),
-        ("allow", "Allow once", "Allow once"),
-        // It reads "in this chat" as lasting past the request.
+        (
+            "decision-1",
+            "Always deny cancel.example",
+            "Deny and remember cancel.example",
+            "refuses",
+        ),
+        ("decision-2", "Always deny", "Deny and remember", "refuses"),
+        (
+            "decision-1",
+            "Allow in this chat",
+            "Allow in this chat session",
+            "lasts",
+        ),
+        (
+            "decision-1",
+            "Allow these 3 files in this chat",
+            "Allow these 3 files in this chat session",
+            "lasts",
+        ),
         (
             "accept",
             "Allow this folder in this chat",
-            "Allow this folder in this chat",
+            "Allow this folder in this chat session",
+            "lasts",
         ),
+        (
+            "decision-1",
+            "Allow in this chat (2)",
+            "Allow in this chat session (2)",
+            "lasts",
+        ),
+        ("allow", "Allow once", "Allow once", "once"),
     ] {
-        assert_eq!(label(id, desktop), phone);
+        let answer = answers_to(&[(id, desktop, "What it covers.")]).remove(0);
+        assert_eq!(answer.label, phone);
+        assert_eq!(answer.description, "What it covers.");
+        assert_eq!(sorted_by_words(&answer), sorted, "{phone}");
+    }
+}
+
+/// A rule can hold a word for refusing. Allowing it for good still reads as
+/// allowing, and the description says which rule it is.
+#[test]
+fn a_remembered_rule_reads_as_allowed_whatever_words_it_holds() {
+    let whole = "git rebase --abort --quiet --no-autostash --no-verify origin/release";
+    let answers = answers_to(&[
+        ("decision-0", "Allow once", ""),
+        (
+            "decision-1",
+            "Always allow \u{201c}git rebase --abort\u{201d}",
+            "Allows every command that starts with git rebase --abort to run.",
+        ),
+        (
+            "decision-2",
+            "Always allow \u{201c}git rebase --abort -\u{2026}erify origin/release\u{201d} (1)",
+            &format!("Allows every command that starts with {whole} to run."),
+        ),
+        (
+            "decision-3",
+            "Always allow Reject.example",
+            "Allows network access to Reject.example.",
+        ),
+        ("decision-4", "Decline", ""),
+    ]);
+    let labels: Vec<_> = answers.iter().map(|answer| answer.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "Allow once",
+            "Allow and remember",
+            "Allow and remember (2)",
+            "Allow and remember (3)",
+            "Decline",
+        ]
+    );
+    let sorted: Vec<_> = answers.iter().map(sorted_by_words).collect();
+    assert_eq!(sorted, ["once", "lasts", "lasts", "lasts", "refuses"]);
+    assert_eq!(
+        answers[1].description,
+        "Allows every command that starts with git rebase --abort to run."
+    );
+    assert!(answers[2].description.contains(whole));
+
+    // One that already has the next number keeps it.
+    let named = "Allows every command that starts with git merge --abort to run.";
+    let numbered: Vec<_> = answers_to(&[
+        ("decision-0", "Always allow git merge --abort", named),
+        ("decision-1", "Always allow git merge --abort", named),
+        ("decision-2", "Always allow (2)", "Allows something else."),
+    ])
+    .into_iter()
+    .map(|answer| answer.label)
+    .collect();
+    assert_eq!(
+        numbered,
+        [
+            "Allow and remember",
+            "Allow and remember (3)",
+            "Allow and remember (2)"
+        ]
+    );
+
+    // An agent that names the rule only in the answer's own words.
+    let unsaid = answers_to(&[(
+        "remember",
+        "Always allow git merge --abort",
+        chat::ACP_LASTING_DESCRIPTION,
+    )])
+    .remove(0);
+    assert_eq!(unsaid.label, "Allow and remember");
+    assert_eq!(sorted_by_words(&unsaid), "lasts");
+    assert_eq!(
+        unsaid.description,
+        "Always allow git merge --abort. Remembered after this request"
+    );
+}
+
+/// An answer that may last is never read as one for this request alone, which
+/// the phone could offer first and without its terms.
+#[test]
+fn an_answer_that_may_last_says_so() {
+    for (id, label, description, phone, sorted) in [
+        (
+            "keep",
+            "Yes, and don't ask again for git",
+            chat::ACP_LASTING_DESCRIPTION,
+            "Yes, and don't ask again for git (remembered)",
+            "lasts",
+        ),
+        (
+            "decision-1",
+            "Accept with file policy",
+            "Writes in /srv.",
+            "Accept with file policy (may be remembered)",
+            "lasts",
+        ),
+        (
+            "other",
+            "Go on",
+            chat::subject::UNKNOWN_ANSWER,
+            "Go on (may be remembered)",
+            "lasts",
+        ),
+        (
+            "decision-2",
+            "Decline with reason",
+            "No.",
+            "Decline with reason",
+            "refuses",
+        ),
+        ("go", "Yes", chat::ACP_ALLOW_ONCE_DESCRIPTION, "Yes", "once"),
+    ] {
+        let answer = answers_to(&[(id, label, description)]).remove(0);
+        assert_eq!(answer.label, phone);
+        assert_eq!(sorted_by_words(&answer), sorted, "{phone}");
     }
 }
 
