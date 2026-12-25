@@ -1612,6 +1612,7 @@ impl Runtime {
                 widget::row::with_children(actions)
                     .spacing(space::XS)
                     .align_y(Alignment::Center)
+                    .wrap()
                     .into(),
             ),
         };
