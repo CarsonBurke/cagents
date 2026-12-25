@@ -547,6 +547,8 @@ pub enum Action {
     /// A command or skill chosen from the `+` menu, by the text slash
     /// completion would put in the draft for it.
     ComposerName(Target, String),
+    /// Starts a saved command from the words of the draft, which stays.
+    SaveCommand(Target),
     BranchPicker(Target, bool),
     /// Asks the agent to cancel scheduled work: the provider offers no
     /// other way to.
@@ -1188,6 +1190,7 @@ impl Action {
             Self::ComposerActionsSubmit(..) => "ComposerActionsSubmit",
             Self::ComposerSearchFocus(..) => "ComposerSearchFocus",
             Self::ComposerName(..) => "ComposerName",
+            Self::SaveCommand(..) => "SaveCommand",
             Self::BranchPicker(..) => "BranchPicker",
             Self::StopScheduled(..) => "StopScheduled",
             Self::RunMissed(..) => "RunMissed",

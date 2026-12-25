@@ -21560,7 +21560,10 @@ fn non_floor_read_only_snapshot_renders_without_index_reads_or_writer_permission
             assert!(runtime.has_connected_saved_history(&runtime.snapshot));
             assert_eq!(
                 runtime.composer_action_rows(false),
-                vec![(ComposerRow::Attach, true)]
+                vec![
+                    (ComposerRow::Attach, true),
+                    (ComposerRow::SaveCommand, true)
+                ]
             );
             assert!(!runtime.composer_available(false));
         }
@@ -36214,6 +36217,7 @@ fn composer_menu_names_commands_and_skills_into_the_draft() {
         entries(&app),
         [
             (ComposerRow::Compact.id().to_owned(), true),
+            (ComposerRow::SaveCommand.id().to_owned(), true),
             ("/release-notes".to_owned(), true),
         ]
     );
@@ -44613,6 +44617,58 @@ fn a_draft_model_chosen_while_the_file_chooser_is_open_says_why() {
             Some("fixture-model")
         );
         assert_eq!(runtime.snapshot.reasoning.as_deref(), Some("high"));
+    }
+}
+
+/// The words of a draft can become a saved command, and stay in the draft.
+#[test]
+fn a_draft_is_saved_as_a_command_and_stays() {
+    let (mut app, card, target) = live_app(Some("save-command"));
+    let offered = |app: &mut Cagents, text: &str| {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text(text));
+        runtime
+            .composer_action_rows(false)
+            .contains(&(ComposerRow::SaveCommand, true))
+    };
+    for (text, expected) in [
+        ("", false),
+        (" \n ", false),
+        ("/review the diff", false),
+        ("\n/review", false),
+        ("/etc/hosts looks wrong", true),
+        ("Look for flaky tests", true),
+    ] {
+        assert_eq!(offered(&mut app, text), expected, "{text:?}");
+    }
+    drop(app.handle_chat_ui(Action::ComposerActions(target, true)));
+    drop(app.handle_chat_ui(Action::SaveCommand(target)));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.composer_actions);
+    assert_eq!(runtime.composer.words().trim_end(), "Look for flaky tests");
+    assert!(app.commands.pane.is_writing());
+}
+
+/// A command saved from a chat may do what the chat may, by the name a launch
+/// has for it, which isn't always the one the chat's own picker uses.
+#[test]
+fn a_command_saved_from_a_chat_takes_its_permission_as_a_launch_names_it() {
+    let (mut app, _, target) = live_app(Some("save-command-permission"));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    for provider in [
+        Provider::Claude,
+        Provider::Codex,
+        Provider::Antigravity,
+        Provider::Muse,
+    ] {
+        runtime.session.launch.provider = provider;
+        for mode in chat::permission_mode::draft_modes(provider) {
+            Arc::make_mut(&mut runtime.snapshot).permission_mode = Some(mode.clone());
+            let permission = runtime.written_instructions().permission.unwrap();
+            provider
+                .check_permission_mode(&permission)
+                .unwrap_or_else(|error| panic!("{mode}: {error}"));
+        }
     }
 }
 

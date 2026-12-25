@@ -2773,6 +2773,17 @@ impl Cagents {
                 ))
                 .map(cosmic::Action::App);
             }
+            Action::SaveCommand(target) => {
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                if !runtime.drafts_instructions() {
+                    return Task::none();
+                }
+                runtime.close_footer_menus();
+                let written = runtime.written_instructions();
+                return self.save_as_command(written);
+            }
             Action::BranchPicker(target, open) => {
                 if open && self.chat_fork_target(target.card) != Some(target) {
                     return Task::none();

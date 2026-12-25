@@ -216,6 +216,86 @@ fn a_changed_draft_holds_the_window_close_until_saved_or_discarded() {
     assert!(state.draft_close_blocker().is_none());
 }
 
+/// A message becomes a command's instructions, for the agent it was written
+/// to, and is still in its chat if the command is given up.
+#[test]
+fn a_command_starts_from_a_message_written_in_a_chat() {
+    let written = |leaves_attachments| Written {
+        prompt: "Look for flaky tests".into(),
+        provider: Provider::Codex,
+        permission: Some("on-request/read-only".into()),
+        leaves_attachments,
+    };
+    let mut state = State::default();
+    assert!(matches!(
+        state.start_from(written(false)),
+        Some(Effect::Focus(_))
+    ));
+    assert!(!state.has_draft(), "nothing would be lost by leaving");
+    let left_out = |state: &State| {
+        texts(state, 900.0)
+            .iter()
+            .any(|text| text.contains("aren't part of the command"))
+    };
+    assert!(!left_out(&state));
+    type_name(&mut state, "Flaky tests");
+    let Request::Create { definition, .. } = sent(state.update(Action::Save)) else {
+        panic!("a new command is created");
+    };
+    assert_eq!(definition.prompt, "Look for flaky tests");
+    assert_eq!(definition.variants[0].provider, Provider::Codex);
+    assert_eq!(
+        definition.variants[0].permission_mode.as_deref(),
+        Some("on-request/read-only"),
+        "it may do no more than there"
+    );
+    // While that is being saved, nothing takes its place unsaid.
+    assert!(state.start_from(written(false)).is_none());
+    assert!(
+        state
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("still being saved")
+    );
+
+    // Another command being written is asked about first.
+    let mut state = State::default();
+    state.update(Action::New);
+    type_name(&mut state, "Mine");
+    state.start_from(written(true));
+    assert_eq!(state.draft.as_ref().unwrap().name, "Mine");
+    state.update(Action::DiscardDraft);
+    assert_eq!(
+        state.draft.as_ref().unwrap().prompt.text().trim_end(),
+        "Look for flaky tests"
+    );
+    assert!(left_out(&state));
+
+    // One left unsaved when the window went waits for its own form.
+    let mut other = State::default();
+    other.start_new();
+    type_name(&mut other, "Mine");
+    let mut state = State::default();
+    state.restore_unsent(other.unsent());
+    state.start_from(written(false));
+    assert_eq!(state.draft.as_ref().unwrap().name, "");
+    assert_eq!(state.unsent(), other.unsent());
+
+    // A provider that is turned off isn't chosen for them.
+    let mut state = State::default();
+    state.set_choices(
+        Vec::new(),
+        Models::default(),
+        BTreeSet::from([Provider::Codex]),
+    );
+    state.start_from(written(false));
+    assert_ne!(
+        state.draft.as_ref().unwrap().variants[0].provider(),
+        Provider::Codex
+    );
+}
+
 #[test]
 fn editing_saves_against_the_revision_read_and_reopens_unchanged() {
     let mut state = State::default();
