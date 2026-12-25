@@ -3186,6 +3186,7 @@ fn waiting_messages_are_saved_for_open_chats_and_absent_keys_read_empty() {
         }),
         messages: vec![message],
         stopped: false,
+        returning: vec!["asked back".into()],
         restored: None,
     };
     workspace.chat_waiting_messages.insert(chat, queue.clone());

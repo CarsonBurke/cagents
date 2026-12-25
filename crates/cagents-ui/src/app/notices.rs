@@ -162,6 +162,9 @@ pub(super) enum NoticeKey {
     /// A slot the workspace has no room for, past Panes side by side.
     SlotLimit,
     WindowCloseSave,
+    /// A confirmed update waiting for this window to be ready. The window
+    /// getting ready, or the update ending, withdraws it.
+    UpdateWaiting,
     /// A job whose update could not be verified.
     UpdateVerification(String),
     /// Deleting this channel, which stopped short.
@@ -499,6 +502,13 @@ impl NoticeLog {
         self.entries
             .iter()
             .any(|entry| entry.notice.key.as_ref() == Some(&key))
+    }
+
+    /// Whether the report standing for `key` says `message`.
+    pub(super) fn says(&self, key: NoticeKey, message: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.notice.key.as_ref() == Some(&key) && entry.notice.message == message)
     }
 
     /// Withdraws whatever `key` last reported, because its condition no
