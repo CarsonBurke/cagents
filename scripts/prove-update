@@ -1213,9 +1213,11 @@ class Proof(torture.TortureRun):
             try:
                 answer = ask(self.socket_path, question, timeout=15.0)
             except (OSError, ValueError) as error:
-                if self.options.strikes:
-                    return pressed, asked  # the blow came first
-                raise RuntimeError(f"the update was not answered: {error}") from error
+                if not self.options.strikes:  # or else the blow came first
+                    self.record_failure("request_failed", "switch", f"the update was not answered: {error}",
+                                        kill_index=self.legs[-1]["leg"])
+                # Whether it began all the same shows in who serves next.
+                return pressed, asked
             if (answer.get("update") or {}).get("accepted"):
                 return pressed, asked
             final = not (answer.get("refused") or {}).get("retry")
