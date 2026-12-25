@@ -255,7 +255,7 @@ impl AdmissionFence {
     ///
     /// It isn't this installation's fence, or it was freed and somebody else
     /// has it now.
-    fn go_on_with(passed: PassedFence) -> io::Result<Self> {
+    fn go_on_with(passed: PassedFence, runtime: &Path) -> io::Result<Self> {
         let fence = File::from(passed.fence);
         validate_fence_inode(&fence)?;
         Ok(Self {
@@ -263,7 +263,8 @@ impl AdmissionFence {
             fence: owned_file_lock(fence, libc::LOCK_EX | libc::LOCK_NB)?,
             declaration: passed
                 .declaration
-                .map(|declaration| OwnedLock::held(declaration.into())),
+                .map(|declaration| OwnedLock::held(declaration.into()))
+                .or_else(|| declare_admission(runtime)),
         })
     }
 }
@@ -617,7 +618,7 @@ impl DaemonAdmissionGuard {
             }
         } else {
             let passed = passed.and_then(|passed| {
-                AdmissionFence::go_on_with(passed)
+                AdmissionFence::go_on_with(passed, &runtime)
                     .inspect_err(|error| {
                         tracing::warn!(%error, "the launch fence passed on to this daemon is of no use");
                     })

@@ -984,6 +984,8 @@ impl Service {
             crate::descriptor::wait_for_activity(process.exit_readiness(), libc::POLLIN, None)?;
         }
         self.status();
+        // What it said last and nobody heard may hold the launch fence.
+        self.channel = None;
         Ok(())
     }
 

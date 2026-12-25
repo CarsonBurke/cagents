@@ -268,8 +268,8 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
         remembered,
         "let go for the daemon that takes this one's place"
     );
-    // This process still has it until it ends. The next one goes on with it:
-    // whoever had it in between would find nobody serving.
+    // The next one goes on with it, and it is never free on the way: whoever
+    // had it in between would find nobody serving.
     mem::forget(ours);
     LetGo::Done(note, fence.pass_on())
 }
