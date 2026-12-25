@@ -1123,6 +1123,27 @@ mod tests {
         }
     }
 
+    /// What Git printed stays on the clipboard when a chat copy asked for
+    /// before it finishes reading afterwards.
+    #[test]
+    fn copying_git_output_supersedes_a_chat_copy_still_being_read() {
+        let _context = isolated_context();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let key = crate::app::tests::install_panel(&mut app);
+        app.source_control_model_mut(&key)
+            .unwrap()
+            .set_error(Some(sidebar::MutationProblem {
+                headline: "Couldn't push.".into(),
+                cause: "rejected".into(),
+                output: Some("everything Git printed".into()),
+                behind: false,
+            }));
+        let reading = Intent::begin();
+        let task = app.update(Message::Sidebar(SidebarAction::CopyGitOutput { key }));
+        assert!(!reading.is_current());
+        assert_eq!(written(task).as_deref(), Some("everything Git printed"));
+    }
+
     #[test]
     fn cross_surface_copy_invalidates_an_already_scheduled_chat_write() {
         use iced::futures::StreamExt;
