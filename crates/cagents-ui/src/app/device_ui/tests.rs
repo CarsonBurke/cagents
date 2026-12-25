@@ -828,6 +828,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
         remote_heads: Vec::new(),
         operation: None,
         upstream_replaced: 0,
+        upstream_others: None,
         created_base: None,
     };
     let read = source_control_ui::source_control_read(
@@ -1374,6 +1375,39 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     ));
     assert!(!links.device_ui.open);
     assert!(links.device_ui.pending.is_none());
+    // A folder linked as a file is opened from its pane.
+    drop(links.open_document_link(Some(chat), "file:///remote/folder"));
+    let folder = links
+        .cards
+        .iter()
+        .find_map(|(card, runtime)| match runtime {
+            CardRuntime::Repository(runtime)
+                if runtime.descriptor.selected_file.as_deref() == Some(Path::new("folder")) =>
+            {
+                Some(*card)
+            }
+            _ => None,
+        })
+        .unwrap();
+    // Whatever the dialog last showed, the folder's files are shown.
+    links.device_ui.panel = Panel::Changes;
+    drop(
+        links.update(Message::Repository(RepositoryAction::OpenInDeviceFiles {
+            card: folder,
+            path: "/remote/folder".into(),
+        })),
+    );
+    assert!(links.device_ui.open);
+    assert_eq!(links.device_ui.path, "/remote/folder");
+    assert_eq!(links.device_ui.panel, Panel::Files);
+    // Searching text there isn't offered, and its shortcut says so.
+    drop(links.search_files());
+    assert!(
+        links
+            .status
+            .as_ref()
+            .is_some_and(|notice| notice.message.contains("can't be searched"))
+    );
 
     let mut navigation = super::super::tests::context_inspector_test_app(false);
     drop(

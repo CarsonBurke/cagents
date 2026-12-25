@@ -308,7 +308,7 @@ fn sent_wait_error(mut error: AppError, handed: &Handed) -> AppError {
         error.message.trim_end_matches('.'),
         super::format::hint(&[(format!("{} inbox", super::format::program()), "reads it")])
     );
-    agents::with_detail(&mut error, "sent", delivery_json(handed));
+    error.details = Some(json!({ "sent": delivery_json(handed), "refusal": error.details }));
     error
 }
 
@@ -613,15 +613,19 @@ impl Mailbox {
 
     /// Reads until something matches `query`, or returns `None` once
     /// `timeout` seconds pass first. Every poll shares the wait's deadline,
-    /// including time spent waiting for the daemon to answer.
+    /// including time spent waiting for the daemon to answer, or for the next
+    /// one to take over.
     fn wait(&mut self, query: Inbox, timeout: f64) -> Result<Option<Vec<Message>>, AppError> {
         let deadline = Instant::now() + Duration::from_secs_f64(timeout);
         while Instant::now() < deadline {
-            let reply = match self.client.agent_before(
-                self.authority.clone(),
-                Operation::Inbox(query.clone()),
-                Some(deadline),
-            ) {
+            let asked = super::patience::patiently(&mut self.client, Some(deadline), |client| {
+                client.agent_before(
+                    self.authority.clone(),
+                    Operation::Inbox(query.clone()),
+                    Some(deadline),
+                )
+            });
+            let reply = match asked {
                 Ok(reply) => reply,
                 Err(error) if is_timeout_error(&error) => return Ok(None),
                 Err(error) => return Err(protocol_error(error)),
@@ -752,9 +756,9 @@ mod tests {
         );
     }
 
-    /// A mailbox whose daemon answers the message sent to it with `receipt`,
-    /// if any, and hangs up at the request it doesn't answer.
-    fn mailbox_hanging_up(receipt: Option<Handed>) -> (Mailbox, thread::JoinHandle<()>) {
+    /// A mailbox whose daemon gives `answers` in turn, and hangs up at the
+    /// request it has none for.
+    fn mailbox_answering(answers: Vec<ServerMessage>) -> (Mailbox, thread::JoinHandle<()>) {
         let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
         let server = thread::spawn(move || {
             let proof = HostSessionProof {
@@ -762,13 +766,13 @@ mod tests {
                 boot_id: cagents::model::BootId::new("boot"),
                 host_incarnation: cagents::model::HostIncarnation::new("incarnation"),
             };
-            let connected = ServerResponse::Connected {
-                proof: proof.clone(),
-                resumed: Vec::new(),
+            let connected = ServerMessage::Response {
+                response: ServerResponse::Connected {
+                    proof: proof.clone(),
+                    resumed: Vec::new(),
+                },
             };
-            let answers = std::iter::once(connected)
-                .chain(receipt.map(|handed| ServerResponse::Agent(Reply::Handed(handed))));
-            for response in answers {
+            for message in std::iter::once(connected).chain(answers) {
                 let request: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
                 write_frame(
                     &mut server_stream,
@@ -776,12 +780,12 @@ mod tests {
                         version: PROTOCOL_VERSION,
                         request_id: Some(request.request_id),
                         proof: proof.clone(),
-                        message: ServerMessage::Response { response },
+                        message,
                     },
                 )
                 .unwrap();
             }
-            let _: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+            let _: Option<ClientEnvelope> = read_frame(&mut server_stream).unwrap();
         });
         let mailbox = Mailbox {
             authority: Authority::default(),
@@ -791,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn an_ask_that_loses_the_daemon_says_whether_its_message_went() {
+    fn an_ask_that_fails_says_whether_its_message_went() {
         let message = Message {
             id: cagents::model::MessageId::new(),
             from: cagents::agent_execution::mailbox::Party::user(),
@@ -824,12 +828,23 @@ mod tests {
             agent: None,
         };
 
-        // Lost while waiting: the receipt, first, as the reader of a
-        // transcript looks for it.
-        let (mut mailbox, server) = mailbox_hanging_up(Some(receipt));
+        // The wait is refused: the receipt, first, as the reader of a
+        // transcript looks for it. A daemon lost meanwhile doesn't end the
+        // wait: see `patience`.
+        let (mut mailbox, server) = mailbox_answering(vec![
+            ServerMessage::Response {
+                response: ServerResponse::Agent(Reply::Handed(receipt)),
+            },
+            ServerMessage::Error(cagents::terminal::ipc::ProtocolError::new(
+                ProtocolErrorCode::InvalidRequest,
+                "This inbox can't be read",
+                false,
+            )),
+        ]);
         let Err(error) = converse(&mut mailbox, "ask", outgoing(), 5.0) else {
-            panic!("the daemon hung up");
+            panic!("the daemon refused the wait");
         };
+        drop(mailbox);
         server.join().unwrap();
         let first = error.message.lines().next().unwrap();
         assert_eq!(
@@ -839,13 +854,12 @@ mod tests {
             error.message
         );
         assert!(error.message.contains("The message was sent all the same"));
-        assert_eq!(
-            error.details.unwrap()["sent"]["message"]["id"],
-            json!(message.id)
-        );
+        let details = error.details.unwrap();
+        assert_eq!(details["sent"]["message"]["id"], json!(message.id));
+        assert_eq!(details["refusal"]["code"], "invalid_request");
 
         // Lost while sending: nobody knows, and the error says where to look.
-        let (mut mailbox, server) = mailbox_hanging_up(None);
+        let (mut mailbox, server) = mailbox_answering(Vec::new());
         let Err(error) = converse(&mut mailbox, "ask", outgoing(), 5.0) else {
             panic!("the daemon hung up");
         };

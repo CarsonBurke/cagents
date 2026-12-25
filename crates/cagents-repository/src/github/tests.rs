@@ -53,6 +53,33 @@ fn successful_last_budget_response_is_read_then_future_calls_pause_until_reset()
 }
 
 #[test]
+fn an_answer_with_a_number_not_found_still_says_what_quota_is_left() {
+    let repository = GitHubRepoKey::new("not-found-quota.invalid", None, "o", "r").unwrap();
+    let output = format!(
+        "HTTP/2.0 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 900\r\nX-RateLimit-Reset: {}\r\n\r\n{}",
+        polling::now() + 120,
+        serde_json::json!({
+            "data": {"repository": {"p0": null}},
+            "errors": [{"type": "NOT_FOUND", "path": ["repository", "p0"], "message": "No."}],
+        })
+    );
+    let mut answer = success(output.as_bytes()).unwrap();
+    answer.success = false;
+    answer.exit_code = Some(1);
+    let service = GitHubService::new("gh", Arc::new(FakeExecutor::with_outputs(vec![Ok(answer)])));
+    assert!(!polling::runs_low(&repository.authority()));
+    let (answers, failure) = service.view_numbered(
+        &repository,
+        &[7],
+        Duration::from_secs(9),
+        &CancellationToken::new(),
+    );
+    assert!(failure.is_none(), "{failure:?}");
+    assert_eq!(answers, [Numbered::Missing]);
+    assert!(polling::runs_low(&repository.authority()));
+}
+
+#[test]
 fn review_discovery_and_auth_pause_before_launching_gh_on_a_limited_remote() {
     let host = "review-discovery-pause.invalid";
     let repository = GitHubRepoKey::new(host, None, "o", "r").unwrap();
@@ -780,6 +807,43 @@ fn a_cancelled_check_counts_until_a_later_run_replaces_it() {
         ]),
         ["SUCCESS", "CANCELLED"]
     );
+    // Their links number the runs, whatever their times say: one cancelled
+    // while queued may have the later start, and an older run can outlast it.
+    let run = |id: &str, state: &str, event: &str, started: &str| {
+        let running = state.is_empty();
+        serde_json::from_value::<PullRequestCheckRollup>(serde_json::json!({
+            "__typename": "CheckRun", "name": "test",
+            "status": if running { "IN_PROGRESS" } else { "COMPLETED" },
+            "conclusion": state, "startedAt": started,
+            "completedAt": (!running).then_some("2026-12-01T10:09:00Z"),
+            "detailsUrl": format!("https://github.com/actions/runs/{id}"),
+            "workflowName": "CI", "event": event,
+        }))
+        .unwrap()
+    };
+    let mut listed = fixture_pull_request(7);
+    for (other, left) in [
+        (run("actions/runs/10/job/4", "SUCCESS", "push", early), 1),
+        (run("actions/runs/9/job/6", "SUCCESS", "push", early), 1),
+        (run("actions/runs/8/job/3", "SUCCESS", "push", late), 2),
+        (run("actions/runs/8/job/3", "", "push", late), 2),
+        (
+            run("actions/runs/10/job/6", "SUCCESS", "pull_request", late),
+            2,
+        ),
+        // Without both numbers they go by when they started.
+        (run("elsewhere", "SUCCESS", "push", late), 1),
+        (run("elsewhere", "SUCCESS", "push", early), 2),
+    ] {
+        let cancelled = run(
+            "actions/runs/9/job/5",
+            "CANCELLED",
+            "push",
+            "2026-12-01T10:02:00Z",
+        );
+        listed.status_check_rollup = Some(vec![cancelled, other.clone()]);
+        assert_eq!(listed.check_summaries().len(), left, "{other:?}");
+    }
     // One that failed counts, whatever ran after it.
     assert_eq!(
         read(&[
@@ -1149,9 +1213,12 @@ fn browser_reads_one_cursor_page_and_checks_repository_identity() {
         "nodes":[{"number":7,"title":"Review","state":"OPEN","headRefName":"feature","baseRefName":"main","updatedAt":"now","url":"https://github.com/owner/repo/pull/7","commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}}],
         "pageInfo":{"hasNextPage":true,"endCursor":"next"}
     }}}});
-    let fake = Arc::new(FakeExecutor::with_outputs(vec![success(
-        page.to_string().as_bytes(),
-    )]));
+    // The failing row's checks are asked for next, and its page shown without
+    // them when that fails.
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![
+        success(page.to_string().as_bytes()),
+        Err(started_failure(ProcessFailureKind::Cancelled, true)),
+    ]));
     let service = GitHubService::new("gh", fake.clone());
     let result = service
         .pull_request_page(&repository(), Some("prior"), &CancellationToken::new())
@@ -1162,7 +1229,7 @@ fn browser_reads_one_cursor_page_and_checks_repository_identity() {
         "fail"
     );
     let commands = fake.commands.lock().unwrap();
-    assert_eq!(commands.len(), 1);
+    assert_eq!(commands.len(), 2);
     assert!(argument_strings(&commands[0]).contains(&"cursor=prior".to_owned()));
     drop(commands);
 
@@ -1524,6 +1591,64 @@ fn a_mutation_is_classified_by_what_the_forge_proved() {
         outcomes(failed(4, b"")),
         Err(GitHubError::AuthenticationRequired { .. })
     ));
+}
+
+/// GitHub answers a 4xx before it runs a mutation, so nothing was written. Any
+/// other status without a payload proves nothing, rate limit or not.
+#[test]
+fn a_mutation_answered_with_a_4xx_was_not_applied() {
+    // Hosts of their own, so a limit here pauses no other test's.
+    let send = |host: &str, output: Result<ProcessOutput, ProcessFailure>| {
+        GitHubService::new("gh", Arc::new(FakeExecutor::with_outputs(vec![output])))
+            .set_file_viewed(
+                &GitHubRepoKey::new(host, None, "owner", "repo").unwrap(),
+                "PR_1",
+                "src/lib.rs",
+                true,
+                &CancellationToken::new(),
+            )
+    };
+    assert!(matches!(
+        send(
+            "mutation-secondary-limit.invalid",
+            failed(
+                1,
+                b"HTTP/2.0 403 Forbidden\r\n\r\n{\"message\":\"You have exceeded a secondary rate limit.\"}"
+            )
+        ),
+        Err(GitHubError::RateLimited { .. })
+    ));
+    match send(
+        "mutation-forbidden.invalid",
+        failed(
+            1,
+            b"HTTP/2.0 403 Forbidden\r\n\r\n{\"message\":\"Resource not accessible\"}",
+        ),
+    ) {
+        Ok(ReviewMutationOutcome::NotApplied { failure }) => {
+            assert!(failure.message.contains("Resource not accessible"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    for (host, output) in [
+        (
+            "mutation-bad-gateway.invalid",
+            failed(1, b"HTTP/2.0 502 Bad Gateway\r\nRetry-After: 60\r\n\r\n{}"),
+        ),
+        (
+            "mutation-timed-out.invalid",
+            failed(1, b"HTTP/2.0 408 Request Timeout\r\n\r\n{}"),
+        ),
+        (
+            "mutation-last-of-budget.invalid",
+            success(b"HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 0\r\n\r\n{}"),
+        ),
+    ] {
+        assert!(matches!(
+            send(host, output),
+            Ok(ReviewMutationOutcome::OutcomeUnknown { .. })
+        ));
+    }
 }
 
 #[test]
