@@ -108,6 +108,32 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What a window that asks about one creation is told. It opens a worktree it
+/// hears was created, so a pull request checkout that is no longer what was
+/// reviewed is told as such. Runs Git: the caller holds no lock.
+fn answer(store: &StateStore, progress: Progress) -> Result<Progress, String> {
+    let Progress::Finished(mut report) = progress else {
+        return Ok(progress);
+    };
+    if report.state == WorktreeOperationState::Created {
+        let recorded = RepositoryService::system("git")
+            .recorded_worktree_creation(store, report.operation_id)
+            .map_err(|error| format!("Couldn't read the journal of worktree creations: {error}"))?;
+        match recorded {
+            // What is kept here also has what was found after Git finished.
+            Some(recorded) if recorded.state == WorktreeOperationState::Created => {}
+            Some(recorded) => *report = recorded,
+            // Its record goes when its worktree is deleted.
+            None => {
+                report.state = WorktreeOperationState::OutcomeUnknown;
+                report.outcome = None;
+                report.detail = "The worktree was deleted since.".into();
+            }
+        }
+    }
+    Ok(Progress::Finished(report))
+}
+
 impl Creations {
     #[cfg(test)]
     pub(in crate::host) fn at(path: PathBuf) -> Self {
@@ -198,7 +224,10 @@ impl Creations {
         {
             let creations = lock(&self.creations);
             if let Some(creation) = creations.get(&operation) {
-                return Ok(creation.progress());
+                let progress = creation.progress();
+                drop(creations);
+                drop(journal);
+                return answer(&store, progress);
             }
             if creations
                 .values()
@@ -327,7 +356,7 @@ impl Creations {
         until: Instant,
         cancel: &CancellationToken,
     ) -> Result<Progress, String> {
-        self.open()?;
+        let store = self.opened(&mut lock(&self.journal))?;
         let (wake, woken) = mpsc::sync_channel(1);
         let _cancelled = cancel.register_signal(wake.clone());
         let id = uuid::Uuid::new_v4();
@@ -343,15 +372,15 @@ impl Creations {
             let _ = woken.recv_timeout(left);
         };
         lock(&self.followers).remove(&id);
-        Ok(progress)
+        answer(&store, progress)
     }
 
     pub(in crate::host) fn cancel(&self, operation: OperationId) -> Result<Progress, String> {
-        self.open()?;
+        let store = self.opened(&mut lock(&self.journal))?;
         if let Some(Creation::Running { token, .. }) = lock(&self.creations).get(&operation) {
             token.cancel();
         }
-        Ok(self.progress(operation))
+        answer(&store, self.progress(operation))
     }
 
     /// The creations that need a window or a person, and with `settled` the
@@ -460,7 +489,13 @@ impl Creations {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repository::{BaseRevision, ValidatedBranchName};
+    use crate::{
+        github::GitHubRepoKey,
+        repository::{
+            BaseRevision, Oid, PendingOperationStatus, ValidatedBranchName,
+            test_fixture::settled_setup_creation_fixture,
+        },
+    };
     use std::time::Duration;
 
     fn request(branch: &str) -> CreateWorktreeRequest {
@@ -602,6 +637,64 @@ mod tests {
         assert!(!creations.take_setup(operation));
         assert!(waits(&creations).is_empty());
         assert_eq!(creations.operations(true).unwrap().len(), 2);
+    }
+
+    /// It may have been committed to since, by the person or an agent. That is
+    /// nothing to report, but no window may open it as what was reviewed.
+    #[test]
+    fn a_window_opens_no_pull_request_checkout_that_changed_since() {
+        let directory = tempfile::tempdir().unwrap();
+        let creations = Arc::new(Creations::at(directory.path().join(FILE_NAME)));
+        let (plain, changed) = (request("plain"), request("changed"));
+        let store = creations.opened(&mut lock(&creations.journal)).unwrap();
+        for request in [&plain, &changed] {
+            let mut row = settled_setup_creation_fixture(request);
+            if request == &changed {
+                let consent = PrWorktreeCreationConsent::new(
+                    GitHubRepoKey::new("github.com", None, "o", "r").unwrap(),
+                    ValidatedBranchName::parse("changed").unwrap(),
+                    Oid::parse("a".repeat(40)).unwrap(),
+                    "origin".into(),
+                    false,
+                );
+                row.payload["pr_checkout"] = serde_json::to_value(consent.unwrap()).unwrap();
+            }
+            store.begin_operation(&row).unwrap();
+            store
+                .resolve_operation(row.id, PendingOperationStatus::Applied)
+                .unwrap();
+        }
+        creations.settle(&store).unwrap();
+        assert!(creations.operations(false).unwrap().is_empty());
+        assert_eq!(creations.operations(true).unwrap().len(), 2);
+
+        let answers = |request: &CreateWorktreeRequest| {
+            let operation = request.operation_id;
+            let now = Instant::now();
+            [
+                creations.start(request.clone(), None, None),
+                creations.follow(operation, None, now, &CancellationToken::new()),
+                creations.cancel(operation),
+            ]
+            .map(|progress| match progress.unwrap() {
+                Progress::Finished(report) => (report.state, report.outcome.is_some()),
+                progress => panic!("it finished: {progress:?}"),
+            })
+        };
+        assert_eq!(
+            answers(&plain),
+            [(WorktreeOperationState::Created, true); 3]
+        );
+        assert_eq!(
+            answers(&changed),
+            [(WorktreeOperationState::OutcomeUnknown, false); 3]
+        );
+        // Deleting a worktree takes its record, and its folder may be another's.
+        store.release_worktree_creation(plain.operation_id).unwrap();
+        assert_eq!(
+            answers(&plain),
+            [(WorktreeOperationState::OutcomeUnknown, false); 3]
+        );
     }
 
     /// Any window's listing reads the journal again while one creation is

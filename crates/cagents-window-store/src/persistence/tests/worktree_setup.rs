@@ -84,7 +84,7 @@ fn setup_progress_survives_reopen_without_executing_or_recreating_the_worktree()
         .unwrap()
         .payload;
     let read = service
-        .worktree_setup_creation(&reopened, request.operation_id)
+        .recorded_worktree_creation(&reopened, request.operation_id)
         .unwrap()
         .unwrap();
     assert_eq!(read.request.unwrap().setup_intent, Some(copied));
@@ -137,7 +137,7 @@ fn stale_callbacks_cannot_overwrite_resumed_run_or_add_intent_to_unsettled_rows(
             .contains("stale setup intent")
     );
     let saved = service
-        .worktree_setup_creation(&store, request.operation_id)
+        .recorded_worktree_creation(&store, request.operation_id)
         .unwrap()
         .unwrap();
     assert_eq!(saved.request.unwrap().setup_intent, Some(resumed));
@@ -200,12 +200,12 @@ fn malformed_settled_journals_are_not_rewritten() {
     let service = RepositoryService::system("must-not-execute-git");
     assert!(
         service
-            .worktree_setup_creation(&store, request.operation_id)
+            .recorded_worktree_creation(&store, request.operation_id)
             .is_err()
     );
     assert!(
         service
-            .worktree_setup_creation(&store, OperationId::new())
+            .recorded_worktree_creation(&store, OperationId::new())
             .unwrap()
             .is_none()
     );

@@ -110,9 +110,11 @@ Copies preserve source access ACLs as well as mode bits and remove inherited
 access ACLs when the source has none. An ACL-copy error prevents publication of
 the temporary copy; the created worktree is retained for inspection.
 
-`worktree_setup_creation` reads one settled creation through the same identity
-checks without reconciling or rewriting it. It returns no row when absent and
-an error for invalid evidence; resume callers verify the current checkout too.
+`recorded_worktree_creation` reads one creation without reconciling or rewriting
+it, for a caller about to open its checkout. It returns no row when absent, an
+error for invalid evidence, and an unknown outcome for a pull request checkout
+that no longer matches its reviewed source or commit. `rehydrate_worktree_operations`
+reports settled rows as recorded, without that check.
 
 The copy restores the source group and replaces inherited ACL identities while
 its file is still unnamed, before applying source mode bits. This

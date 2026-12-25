@@ -371,6 +371,29 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         Ok(())
     }
 
+    /// The creation `id` as its journal has it, for a caller about to open
+    /// the checkout. A pull request's is answered as Created only while it
+    /// still is what was reviewed: someone may have worked in it, moved it or
+    /// pointed its remote elsewhere since.
+    pub fn recorded_worktree_creation<S: WorktreeOperationStore>(
+        &self,
+        store: &S,
+        id: OperationId,
+    ) -> Result<Option<WorktreeOperationReport>, S::Error> {
+        let Some(operation) = store.journaled_worktree_operation(id)? else {
+            return Ok(None);
+        };
+        let journal =
+            WorktreeJournal::decode(&operation).ok_or_else(|| WorktreeJournalViolation {
+                check: "worktree creation {id} can't be read",
+                message: "cagents can't read its record of this creation".into(),
+            })?;
+        let report = journal.report(operation.created_at_unix_ms);
+        Ok(Some(
+            self.guard_created_pr_checkout_report(&journal, report),
+        ))
+    }
+
     pub(super) fn guard_created_pr_checkout_report(
         &self,
         journal: &WorktreeJournal,

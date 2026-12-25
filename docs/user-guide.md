@@ -747,6 +747,8 @@ Ceditor previews the resolved destination, creates the worktree, and offers
 creation for reconciliation instead of silently repeating it.
 Ceditor's **Worktrees** footer opens recent operation results, including a
 completed worktree recovered after a restart, with an **Open worktree** action.
+If the checkout's commit, branch or remote has changed since it was reviewed, it
+says so instead of opening it as the reviewed one.
 
 ## Worktrees
 

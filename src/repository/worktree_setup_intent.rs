@@ -72,26 +72,6 @@ fn settled_setup_journal<S: WorktreeOperationStore>(
 }
 
 impl<E: ProcessExecutor> RepositoryService<E> {
-    /// Read one settled creation without reconciling or executing effects.
-    /// Missing rows return None; unsupported or identity-mismatched rows fail
-    /// closed. Callers still verify current checkout identity before resuming.
-    pub fn worktree_setup_creation<S: WorktreeOperationStore>(
-        &self,
-        store: &S,
-        creation_id: OperationId,
-    ) -> Result<Option<WorktreeOperationReport>, S::Error> {
-        let Some(operation) = store.journaled_worktree_operation(creation_id)? else {
-            return Ok(None);
-        };
-        let journal = settled_setup_journal::<S>(&operation)?;
-        self.validate_created_pr_checkout(&journal)
-            .map_err(|error| WorktreeJournalViolation {
-                check: "created pull request checkout failed validation",
-                message: error.to_string(),
-            })?;
-        Ok(Some(journal.report(operation.created_at_unix_ms)))
-    }
-
     /// Update metadata on a settled creation without reconciling or executing
     /// any filesystem, Git or shell effects. The expected intent also rejects
     /// callbacks from an older setup run after an explicit resume.

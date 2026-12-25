@@ -635,10 +635,22 @@ impl Cagents {
                         if crate::device::is_remote() {
                             continue;
                         }
-                        self.status = Some(TransientNotice::warning(
-                            Raised::Background,
-                            unowned_operation_notice(&report),
-                        ));
+                        // How it ended is settled, so there is nothing to do
+                        // about it.
+                        if matches!(
+                            report.state,
+                            WorktreeOperationState::Created | WorktreeOperationState::NotCreated
+                        ) {
+                            continue;
+                        }
+                        // Each by itself: one may matter more than the next.
+                        self.report_notice(
+                            TransientNotice::warning(
+                                Raised::Background,
+                                unowned_operation_notice(&report),
+                            )
+                            .with_key(NoticeKey::WorktreeCreate(report.operation_id)),
+                        );
                         continue;
                     };
                     self.worktree_operations.insert(
@@ -829,6 +841,41 @@ mod tests {
         );
         assert!(!notice.contains(&report.operation_id.to_string()));
         assert!(!notice.contains("OutcomeUnknown"));
+    }
+
+    /// Closing a project leaves its creations in the journal, which each launch
+    /// reads again.
+    #[test]
+    fn each_unsettled_creation_of_a_closed_project_is_reported_and_no_settled_one() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let report = |state, detail: &str| WorktreeOperationReport {
+            operation_id: OperationId::new(),
+            generation: 1,
+            request: None,
+            state,
+            outcome: None,
+            detail: detail.into(),
+            created_at_unix_ms: 1,
+        };
+        drop(app.restore_worktree_operations(Ok(vec![
+            report(WorktreeOperationState::OutcomeUnknown, "first"),
+            report(WorktreeOperationState::MalformedPayload, "second"),
+            report(WorktreeOperationState::Created, "made"),
+            report(WorktreeOperationState::NotCreated, "stopped"),
+        ])));
+        assert!(app.status.is_none());
+        let told: Vec<_> = app
+            .notices
+            .recent()
+            .map(|entry| entry.notice.message.as_str())
+            .collect();
+        assert_eq!(told.len(), 2, "{told:?}");
+        for detail in ["first", "second"] {
+            assert!(
+                told.iter().any(|message| message.ends_with(detail)),
+                "{told:?}"
+            );
+        }
     }
 
     #[test]
