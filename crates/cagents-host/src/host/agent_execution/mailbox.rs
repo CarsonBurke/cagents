@@ -2782,9 +2782,13 @@ impl Handle {
                 && lineages.get(&chat.id) == Some(&recipient)
                 && !limits.contains_key(&chat.id)
         }) {
-            if chat.held
-                && let Some(until) = self.yields(chat.id, super::now())
-            {
+            let now = super::now();
+            let yields = chat
+                .held
+                .then(|| self.yields(chat.id, now))
+                .flatten()
+                .or_else(|| self.waits_for_usage(recipient, now));
+            if let Some(until) = yields {
                 return Ok(Delivered::Yields(until));
             }
             // Keep exact feedback pending, so the next pass retargets it
@@ -2853,9 +2857,10 @@ impl Handle {
             .held
             .then(|| self.yields(chat.id, now))
             .flatten()
-            .or_else(|| self.continuations().giving_way(recipient, now));
+            .or_else(|| self.continuations().giving_way(recipient, now))
+            .or_else(|| self.waits_for_usage(recipient, now));
         if let Some(until) = yields {
-            tracing::debug!(message = %message.id, session = %chat.id, "messages wait for the person's follow-ups");
+            tracing::debug!(message = %message.id, session = %chat.id, "messages wait for what goes before them");
             return Ok(Delivered::Yields(until));
         }
         if let Some(host) = self.0.host.upgrade()
@@ -2904,6 +2909,14 @@ impl Handle {
             HandOver::Waits => Delivered::Elsewhere,
             HandOver::Retry => Delivered::Failed,
         })
+    }
+
+    /// Until when messages for `recipient` wait at most for its conversation
+    /// to go on with the turn a usage limit stopped. One they began would come
+    /// instead of it, and be refused while the account is still out.
+    fn waits_for_usage(&self, recipient: Lineage, now: u64) -> Option<u64> {
+        let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+        super::continuation::waits_for_usage_until(&registry, recipient, now)
     }
 
     /// Until when, in milliseconds since the epoch, `session`, idle while a
@@ -3319,8 +3332,8 @@ enum Delivered {
     Unconfirmed { session: TerminalId },
     /// Another hand-over claimed it, with the rest waiting for it.
     Taken,
-    /// Its conversation waits until then for a window to send the person's
-    /// follow-ups first.
+    /// Something goes before it in its conversation until then at most: what
+    /// the person lined up there, or the turn a usage limit stopped.
     Yields(u64),
     /// An agent's run took it or will, or no conversation can take it now;
     /// a change that lets one take it wakes the courier.

@@ -169,7 +169,7 @@ impl Cagents {
         let row = self
             .workspace
             .focused()
-            .filter(|card| !had_row && self.card_holds_keyboard(*card))
+            .filter(|card| !had_row && self.card_holds_keyboard(*card) && !self.landed_on(*card))
             .and_then(|card| Some((card, self.candidates_row_for_keys(card)?)));
         row.map_or_else(Task::none, |(card, row)| {
             crate::workspace_widget::handoff_focus(self.card_header_widget_id(card), row)
@@ -691,19 +691,16 @@ impl Cagents {
                 },
                 move |result| page(PageAction::EarlierRead(result)),
             ),
-            PageEffect::Commits(candidate) => {
-                let branch = crate::work::branch_name(&candidate.branch)
-                    .to_string_lossy()
-                    .into_owned();
-                blocking(
-                    move || git::commits(&candidate),
-                    {
-                        let branch = branch.clone();
-                        move |result| page(PageAction::Commits(branch, result))
-                    },
-                    page(PageAction::Commits(branch, Err(GIT_FAILED.to_owned()))),
-                )
-            }
+            PageEffect::Tips(candidate) => blocking(
+                move || git::tips(&candidate),
+                move |result| page(PageAction::Tips(result)),
+                page(PageAction::Tips(Err(GIT_FAILED.to_owned()))),
+            ),
+            PageEffect::Commits(candidate) => blocking(
+                move || git::commits(&candidate),
+                move |result| page(PageAction::Commits(result)),
+                page(PageAction::Commits(Err(GIT_FAILED.to_owned()))),
+            ),
             PageEffect::Describe { project, oids } => blocking(
                 move || git::describe(&project, &oids),
                 move |described| page(PageAction::Described(described)),
