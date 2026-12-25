@@ -8,7 +8,13 @@ use super::{FrameError, read_frame_decoding};
 use crate::device::DeviceId;
 
 const MAGIC: [u8; 4] = *b"CAC1";
-const MAX_NAMES_BYTES: usize = 2048;
+/// The longest list of names a hello may carry. Readers up to 0.2.19 refuse a
+/// longer one, and with it every name in it.
+#[cfg(test)]
+const MAX_SENT_NAMES_BYTES: usize = 2048;
+/// The longest list read. It leaves room for later versions to send more once
+/// the readers above are no longer in use.
+const MAX_READ_NAMES_BYTES: usize = 16 * 1024;
 
 /// A capability name identifies an immutable revision of an optional operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,7 +398,7 @@ fn read_capabilities(
     let Some(trailing) = trailing.strip_prefix(&MAGIC) else {
         return Ok(None);
     };
-    if trailing.len() > MAX_NAMES_BYTES {
+    if trailing.len() > MAX_READ_NAMES_BYTES {
         return Err(postcard::Error::DeserializeBadEncoding);
     }
     let (names, remaining): (&str, _) = postcard::take_from_bytes(trailing)?;
@@ -517,7 +523,6 @@ mod tests {
         assert_eq!(hello.capabilities.unwrap(), None);
     }
 
-    /// Every released reader refuses a longer list, and with it every name.
     #[test]
     fn every_capability_has_its_own_bit_and_all_fit_in_one_hello() {
         let mut bits = 0;
@@ -533,7 +538,7 @@ mod tests {
             &Capabilities::supported().with_device_id((), Some(device)),
         )
         .unwrap();
-        assert!(frame.len() <= MAX_NAMES_BYTES, "{} bytes", frame.len());
+        assert!(frame.len() <= MAX_SENT_NAMES_BYTES, "{} bytes", frame.len());
     }
 
     #[test]
@@ -560,6 +565,25 @@ mod tests {
         assert!(!names.contains(Capability::PrepareTerminalTranscript));
     }
 
+    /// A later version may know more names than fit in what 0.2.19 reads.
+    #[test]
+    fn a_longer_hello_from_a_later_version_is_read() {
+        let mut names = "future.v1\n".repeat(MAX_SENT_NAMES_BYTES / 8);
+        names.push_str("workspace.sequence.v1");
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &(283_u16, MAGIC, names)).unwrap();
+        let hello = read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(
+            hello
+                .capabilities
+                .unwrap()
+                .unwrap()
+                .contains(Capability::WorkspaceSequence)
+        );
+    }
+
     #[test]
     fn capability_hello_refuses_a_truncated_or_oversized_recognized_trailer() {
         let mut frame = Vec::new();
@@ -573,7 +597,7 @@ mod tests {
         );
 
         frame.clear();
-        let oversized = "x".repeat(MAX_NAMES_BYTES);
+        let oversized = "x".repeat(MAX_READ_NAMES_BYTES);
         write_frame(&mut frame, &(283_u16, MAGIC, oversized)).unwrap();
         assert!(
             read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
