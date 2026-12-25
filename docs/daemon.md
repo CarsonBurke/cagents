@@ -962,18 +962,19 @@ holds.
 
 ## Debian packages
 
-Debian upgrades never send signals to daemons. The package records its protocol
-and keeps root-private executable-digest evidence under
-`/var/lib/cagents-package-protocols/`, allowing an older compatible executable
-to keep running across repeated upgrades. A running incompatible or unknown
-executable makes `preinst` fail visibly; the administrator must arrange an
-explicit user-owned shutdown before retrying. Removal similarly refuses while
-that package owns a running daemon, even an empty one. Package scripts do not
-connect to user IPC as root or inspect terminal contents.
+APT leaves the running daemon and windows as they are. The first window opened
+afterwards, or the first `cagents` command that talks to the daemon, finds that
+their programs were replaced. It has the windows save themselves and close, kills
+the daemon, starts the new one and opens the windows again. Terminals and chats go
+on as in an update from the app. If a window can't close, as with an unsaved file
+in it, nothing changes and cagents says why; the next window or command tries
+again. A command that an agent runs never does this.
 
-An already-installed legacy package's outgoing maintainer scripts cannot be
-changed by the incoming package; stop its daemon explicitly before the first
-transition to this policy.
+There is no way back to the earlier version by itself, since APT has removed it.
+A daemon older than 0.2.19, or newer than the package, is left running.
+
+APT removes the package only once no daemon runs from it. Stop it first with
+`cagents daemon stop`.
 
 The upgrade policies are covered by repeatable checks described in
 [Development](development.md#installer-and-package-checks).

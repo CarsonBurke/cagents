@@ -4348,11 +4348,11 @@ scripts/smoke-package-upgrades
 ```
 
 The second command requires Bubblewrap and `dpkg`. It uses an unprivileged,
-networkless root filesystem with fixture executable processes, including an
-unlinked old executable. It installs, upgrades, and removes fixture Debian
-packages using the generated maintainer-script contract, checks
-mixed-generation interruption, and preserves unrelated files and fixture user
-data. It does not signal the host daemon or install anything on the host.
+networkless root filesystem with fixture executable processes. It installs,
+upgrades, and removes fixture Debian packages with the generated maintainer
+scripts, checks that an upgrade leaves a running service alone and a removal
+waits for it, and preserves unrelated files and fixture user data. It does not
+signal the host daemon or install anything on the host.
 
 ## Installing your checkout
 
