@@ -163,6 +163,24 @@ fn an_enter_pressed_twice_on_a_menu_row_sends_no_draft() {
     assert!(!runtime.composer_keys_rest(), "the next key is its own");
 }
 
+/// Find's Try again goes while it searches, and the next Enter is the
+/// field's rather than the message box's.
+#[test]
+fn searching_again_leaves_the_keyboard_in_the_find_field() {
+    for again in [
+        Action::FindRetry as fn(Target) -> Action,
+        Action::FindTryAgain,
+    ] {
+        let mut app = context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("session"));
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target).unwrap().find = Some("needle".into());
+        let searched = app.handle_chat_ui(again(target));
+        let field = card_control_id(card, "chat-find");
+        assert!(crate::app::tests::task_focuses(searched, &field).0);
+    }
+}
+
 /// The list of projects takes the keyboard only from someone on it.
 #[test]
 fn a_project_list_opened_with_a_click_rings_no_choice() {

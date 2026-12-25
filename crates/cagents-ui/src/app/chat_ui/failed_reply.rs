@@ -348,7 +348,8 @@ impl Cagents {
         };
         runtime.replace_attachments(prompt.attachments);
         runtime.replace_edited_draft(text_editor::Content::with_text(&prompt.text));
-        self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send))
+        let sent = self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
+        Task::batch([sent, self.key_goes_to_composer(target.card)])
     }
 }
 
@@ -480,6 +481,20 @@ mod tests {
                 assert!(chat_runtime(&app, card).composer_is_untouched());
             }
         }
+    }
+
+    #[test]
+    fn a_key_that_tries_again_leaves_the_keyboard_in_the_message_box() {
+        let items = vec![
+            asked("ask", "Tidy the notes"),
+            error(Provider::Claude, "error", OVERLOADED),
+        ];
+        let (mut app, card, target, _) = failed(Provider::Claude, items, None);
+        drop(app.workspace.resize_viewport(1600.0));
+        let again = app.handle_chat_ui(Action::TryAgain(target));
+        assert!(chat_runtime(&app, card).composer_keys_rest());
+        let composer = card_control_id(card, "chat-composer");
+        assert!(crate::app::tests::task_focuses(again, &composer).0);
     }
 
     /// Sent again and refused again, it stays the one message.

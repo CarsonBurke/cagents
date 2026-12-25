@@ -909,7 +909,10 @@ impl Cagents {
                     }
                 }))
             }
-            Message::Repository(RepositoryAction::StageHunk { card, hunk, stage }) => {
+            Message::Repository(
+                ref action @ (RepositoryAction::StageHunk { card, stage, .. }
+                | RepositoryAction::StageLines { card, stage, .. }),
+            ) => {
                 if self.modal_is_open() {
                     return Task::none();
                 }
@@ -919,7 +922,14 @@ impl Cagents {
                 let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
                     return Task::none();
                 };
-                match runtime.hunk_staging(&hunk, stage) {
+                let staging = match action {
+                    RepositoryAction::StageHunk { hunk, .. } => runtime.hunk_staging(hunk, stage),
+                    RepositoryAction::StageLines { lines, .. } => {
+                        runtime.line_staging(lines, stage)
+                    }
+                    _ => None,
+                };
+                match staging {
                     Some(HunkStaging::File(selection)) => {
                         self.dispatch(Message::Sidebar(if stage {
                             SidebarAction::Stage {
@@ -965,6 +975,13 @@ impl Cagents {
                     }
                     None => Task::none(),
                 }
+            }
+            Message::Repository(RepositoryAction::LinesRefused { reason, .. }) => {
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    format!("{reason}."),
+                ));
+                Task::none()
             }
             Message::ResolvedDiffBasis { card, basis } => {
                 let task = match self.cards.get_mut(&card) {
@@ -2804,7 +2821,10 @@ impl Cagents {
                     } else {
                         Task::none()
                     };
-                    Task::batch([promoted, self.open_link(url), reread])
+                    // Only the page waits for an open dialog: the form this
+                    // answers may itself be open again.
+                    let open = cosmic::task::message(Message::OpenCreatedPullRequest(url));
+                    Task::batch([promoted, open, reread])
                 }
                 Ok(PullRequestCreationOutcome::NotCreated { failure }) => {
                     self.status = Some(super::pull_request_cards::not_created_notice(&failure));
@@ -2828,6 +2848,7 @@ impl Cagents {
                 };
                 Task::batch([saved, answered])
             }
+            Message::OpenCreatedPullRequest(url) => self.open_link(url),
             Message::RestorePullRequestDialog { dialog, generation } => {
                 self.restore_pull_request_dialog(dialog, generation)
             }
@@ -2868,21 +2889,7 @@ impl Cagents {
                             self.latency.commit(crate::performance::Action::CardFocus);
                             self.latency_focus = self.workspace.focused();
                         }
-                        if previous == self.workspace.focused()
-                            && let Some(card) = previous
-                        {
-                            self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
-                            Task::batch([
-                                task,
-                                workspace_widget::focus_card_if_outside(
-                                    workspace_widget::card_widget_id(card),
-                                    self.card_keyboard_focus(card),
-                                )
-                                .map(cosmic::Action::App),
-                            ])
-                        } else {
-                            task
-                        }
+                        Task::batch([task, self.stayed_on_pane(previous)])
                     }
                     Err(error) => {
                         self.report_strip_error(StripAttempt::Focus, None, &error);

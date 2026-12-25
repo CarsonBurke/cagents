@@ -5580,6 +5580,25 @@ fn revealing_the_diff_top_survives_the_leading_block_being_measured() {
 }
 
 #[test]
+fn revealing_a_diff_line_waits_for_the_diff() {
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    runtime.source_surface = SourceSurface::Editor;
+    drop(runtime.update(RepositoryAction::RevealDiffLine { card, line: 80 }));
+    assert_eq!(runtime.source_surface, SourceSurface::Diff);
+    assert!(runtime.pending_diff_source.is_some());
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(crate::diff_view::build_diff(
+            "",
+            &"line\n".repeat(200),
+        ))),
+    );
+    assert!(runtime.pending_diff_source.is_none());
+    assert_eq!(diff_source_line(&runtime), Some(80));
+}
+
+#[test]
 fn annotated_file_reopen_restores_logical_anchor_after_async_load() {
     for (saved, scrolled, expected) in [
         (350.0, None, 350.0),
@@ -15926,6 +15945,26 @@ fn reverting_a_hunk_is_one_undoable_buffer_edit() {
         runtime.source_surface = SourceSurface::Editor;
         drop(runtime.update(RepositoryAction::Undo { card }));
         assert_eq!(buffer_text(&runtime), after, "{after:?}");
+    }
+}
+
+/// Reverting puts back the old lines' own endings, and leaves those of the
+/// lines between two changes, in a file that mixes them.
+#[test]
+fn reverting_lines_keeps_every_line_ending() {
+    let card = CardId::new();
+    for (before, after) in [
+        ("a\r\nb\r\nmid\nc\nend\n", "a\r\nB\r\nmid\nC\nend\n"),
+        ("one\ntwo\r\nthree\n", "one\ntwo\nthree\n"),
+    ] {
+        let (mut runtime, _) = working_diff_runtime(card, before, after);
+        drop(runtime.diff_text_command(card, DiffTextCommand::SelectAll));
+        let delete = keyboard::Key::Named(keyboard::key::Named::Delete);
+        let action = runtime.diff_text_key(card, &delete).unwrap();
+        drop(runtime.update(action));
+        assert_eq!(buffer_text(&runtime), before);
+        drop(runtime.update(RepositoryAction::Undo { card }));
+        assert_eq!(buffer_text(&runtime), after);
     }
 }
 

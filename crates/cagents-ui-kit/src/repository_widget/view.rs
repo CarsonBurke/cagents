@@ -3683,7 +3683,7 @@ pub(super) fn diff_model_view<'a>(
                     ),
                 ),
             });
-            let body = crate::text_selection::document::document(
+            let body = crate::text_selection::document::document_with_keys(
                 observed,
                 std::rc::Rc::new(runtime),
                 diff_focus_id(card),
@@ -3694,6 +3694,7 @@ pub(super) fn diff_model_view<'a>(
                     gutter,
                     geometry.code_viewport,
                 ),
+                move |key| runtime.diff_text_key(card, key),
             );
             crate::interaction::context_menu_lazy(body, move || runtime.diff_text_menu(card))
         })
