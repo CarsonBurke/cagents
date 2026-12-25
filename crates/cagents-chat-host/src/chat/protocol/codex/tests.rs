@@ -3056,6 +3056,7 @@ fn a_message_queued_after_a_goal_is_stopped_starts_the_queue() {
         }
         assert!(queue_started(&mut adapter, &queue).is_none());
         queue_turn(&mut adapter, "second", "inProgress");
+        queue_turn_item(&mut adapter, "second", "reasoning");
         let answered = adapter
             .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
             .unwrap();

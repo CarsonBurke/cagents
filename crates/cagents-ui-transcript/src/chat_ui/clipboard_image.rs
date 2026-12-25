@@ -19,6 +19,11 @@ pub struct Image {
 }
 
 impl Image {
+    /// How much memory it takes.
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// Past what the image store keeps: such an image is kept as a file
     /// and attached by its path, which the agent reads with its own tools.
     fn oversized(&self) -> bool {
