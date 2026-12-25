@@ -3047,8 +3047,9 @@ and path so the producer can supply a concrete supported image.
   message box. The keyboard moves to the first request that waits: onto the
   highlighted answer, or onto the one that refuses while none is highlighted.
   **Tab** and **Shift+Tab** move between the answers, **Enter** chooses the
-  focused one, and **Escape** refuses without stopping the agent. The card names
-  the answer each key gives. If the focused answer is scrolled out of view,
+  focused one, and **Escape** refuses without stopping the agent. While text is
+  selected in the card's diff, **Escape** first clears the selection. The card
+  names the answer each key gives. If the focused answer is scrolled out of view,
   **Enter** only brings it into view. The keyboard then returns to the message
   box, which ignores **Enter** and **Escape** for half a second, so a key pressed
   twice doesn't send your draft or stop the agent. No key answers a request while

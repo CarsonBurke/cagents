@@ -352,13 +352,14 @@ fn each_platforms_own_keys_move_the_caret() {
 }
 
 /// The first Escape only takes the selection away, so what is around the
-/// document doesn't have that key yet.
+/// document doesn't have that key yet, and a screen reader hears so.
 #[test]
 fn a_document_says_while_some_of_it_is_selected() {
     use cosmic::iced::advanced::clipboard::Null;
     use cosmic::iced::event::Status;
     use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
     use cosmic::iced::widget;
+    use iced_accessibility::accesskit::Role;
 
     let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
     let page = Rc::new(Page::new(&[Some("a line")]));
@@ -379,7 +380,16 @@ fn a_document_says_while_some_of_it_is_selected() {
         &mut renderer,
     );
     ui.operate(&renderer, &mut operation::focusable::focus::<()>(id));
-    let mut send = |event: Event| {
+    let described = |ui: &UserInterface<'_, bool, Theme, Renderer>| {
+        let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .find(|node| node.node().role() == Role::Document)
+            .and_then(|node| node.node().description().map(str::to_owned))
+    };
+    let mut send = |ui: &mut UserInterface<'_, bool, Theme, Renderer>, event: Event| {
         let mut told = Vec::new();
         let (_, statuses) = ui.update(
             &[event],
@@ -410,8 +420,11 @@ fn a_document_says_while_some_of_it_is_selected() {
         anchor: at(0, 0),
         head: at(0, 3),
     }));
-    assert_eq!(send(frame()).1, [true]);
-    assert_eq!(send(escape()), (Status::Captured, vec![false]));
-    assert_eq!(send(frame()).1, [false]);
-    assert_eq!(send(escape()).0, Status::Ignored);
+    assert_eq!(send(&mut ui, frame()).1, [true]);
+    let clears = "Escape: clear the selection";
+    assert_eq!(described(&ui).as_deref(), Some(clears));
+    assert_eq!(send(&mut ui, escape()), (Status::Captured, vec![false]));
+    assert_eq!(described(&ui), None);
+    assert_eq!(send(&mut ui, frame()).1, [false]);
+    assert_eq!(send(&mut ui, escape()).0, Status::Ignored);
 }

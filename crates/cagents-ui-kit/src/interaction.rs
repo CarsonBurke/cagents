@@ -250,7 +250,8 @@ pub fn control_unclaimed_key<'a, Message: 'a>(
 
 /// `content`, each of whose controls a screen reader describes as `words`: what
 /// a key does from there besides pressing it, which a sighted reader finds
-/// elsewhere. One that is off, or that has a description, keeps what it says.
+/// elsewhere. A field and a text to select in are controls too. One that is
+/// off, or that has a description, keeps what it says.
 /// Pass `None` rather than leave it out, which would start `content` afresh.
 pub fn describe_controls<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
@@ -4978,10 +4979,10 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             use iced_accessibility::accesskit::Action;
             let describe = |node: &mut iced_accessibility::A11yNode| {
                 let control = node.node();
-                if control.supports_action(Action::Click)
-                    && !control.is_disabled()
-                    && control.description().is_none()
-                {
+                let takes_keys = [Action::Click, Action::Focus]
+                    .into_iter()
+                    .any(|action| control.supports_action(action));
+                if takes_keys && !control.is_disabled() && control.description().is_none() {
                     node.node_mut().set_description(words.as_str());
                 }
             };

@@ -12,6 +12,7 @@ use super::*;
 use crate::app::chat_ui::request_card::{Card, Drawn, FileEvent, FileView, refusal};
 use crate::app::chat_ui::request_keys::CardFocus;
 use crate::chat::subject::{says_more, spelled_out};
+use crate::text_selection::document::CLEARS_SELECTION;
 
 /// The column that holds the names of a request's details, so that their
 /// values line up beside them.
@@ -74,9 +75,8 @@ const KEYS_FROM_COMPOSER: &str = "in the message box to answer with keys";
 const PRESSES: &str = "press";
 const OPENS_LINK: &str = "open the link";
 
-/// What Escape does while a note is written, and over text selected in a diff.
+/// What Escape does while a note is written.
 const CLOSES_NOTE: &str = "close the note";
-const CLEARS_SELECTION: &str = "clear the selection";
 
 /// What Escape does on a question.
 const LEAVES_QUESTION: &str = "back to the message box";
@@ -1840,10 +1840,8 @@ mod tests {
         assert_eq!(named(selected, "Deny"), 0);
     }
 
-    /// Enter in a note's box sends the refusal it goes with, once there is a
-    /// note to send, and Escape puts the note away.
-    #[test]
-    fn the_keys_named_in_a_note_are_those_that_work_there() {
+    /// An edit whose refusal can carry a note.
+    fn noted_edit() -> chat::Request {
         let mut request = asks(vec![edit("a.rs", 3)]);
         request.actions[1].id = chat::DENY.into();
         request.subject.as_mut().unwrap().refuses = Some(chat::DENY.into());
@@ -1857,6 +1855,14 @@ mod tests {
             initial: String::new(),
             choices_only: false,
         }];
+        request
+    }
+
+    /// Enter in a note's box sends the refusal it goes with, once there is a
+    /// note to send, and Escape puts the note away.
+    #[test]
+    fn the_keys_named_in_a_note_are_those_that_work_there() {
+        let request = noted_edit();
         let cards = cards(&request);
         let mut written = Answers::new();
         written.insert(
@@ -1919,5 +1925,39 @@ mod tests {
         let [links, answers] = described(false);
         assert_eq!(links, [None], "no key answers it now");
         assert!(answers.iter().all(Option::is_none), "{answers:?}");
+    }
+
+    /// Nothing is pressed in a note's box or in a diff, and Escape works from
+    /// both.
+    #[test]
+    fn a_screen_reader_hears_what_escape_does_in_a_note_and_a_diff() {
+        use iced_accessibility::accesskit::Role;
+        let request = noted_edit();
+        let cards = cards(&request);
+        let answers = Answers::new();
+        let described = |noting| {
+            let renderer = crate::app::tests::headless_renderer();
+            let mut element = RequestCard {
+                noting,
+                ..on(&cards, &answers)
+            }
+            .view();
+            let (tree, node) = laid_out(&mut element, &renderer, PANE);
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            [Role::Document, Role::TextInput].map(|role| {
+                a11y_nodes(&nodes)
+                    .filter(|node| node.node().role() == role)
+                    .map(|node| node.node().description().unwrap_or_default().to_owned())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let refuses = "Escape: Deny".to_owned();
+        assert_eq!(described(false), [vec![refuses], vec![]]);
+        let closes = "Escape: close the note".to_owned();
+        assert_eq!(described(true), [vec![closes.clone()], vec![closes]]);
     }
 }
