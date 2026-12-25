@@ -199,7 +199,7 @@ fn a_connection_that_takes_nothing_more_is_read_to_its_last_word() {
     let (client, mut daemon) = UnixStream::pair().unwrap();
     let proof = proof("leaving");
     let terminal_id = TerminalId::new();
-    let mut connection = ConnectionIo::new(client, terminal_id).unwrap();
+    let mut connection = ConnectionIo::new(client, terminal_id, PROTOCOL_VERSION).unwrap();
     let mut next_request_id = 2;
     let mut pending = BTreeMap::new();
     let mut input =
