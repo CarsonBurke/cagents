@@ -152,9 +152,14 @@ fn may_yet_answer(socket: &Path, error: &ControlError) -> bool {
     ) {
         return false;
     }
-    // The one that holds the lease doesn't answer yet, or no more. An update
-    // may hold only its own fence between the two. Where nobody holds either,
-    // none is on its way, whether or not the last one left its socket behind.
+    daemon_is_coming(socket)
+}
+
+/// Whether a daemon is on its way to `socket`, or on its way out. The one that
+/// holds the lease doesn't answer yet, or no more. An update may hold only its
+/// own fence between the two. Where nobody holds either, none comes, whether
+/// or not the last one left its socket behind.
+pub(crate) fn daemon_is_coming(socket: &Path) -> bool {
     crate::daemon::HostLease::is_held_at(socket).unwrap_or(false)
         || crate::instance::daemon_launch_is_updating(socket).unwrap_or(false)
 }

@@ -80,12 +80,23 @@ struct Observation {
     stop_followed: bool,
     /// Whether a thread looks for why it is silent; see [`follow_silence`].
     silence_followed: bool,
-    /// How long it is looked for once it went away; see [`follow_absence`].
-    away_until: Option<Instant>,
+    /// The last time that it went away; see [`follow_absence`].
+    absence: Option<Absence>,
     /// Whether a thread looks for it.
     absence_followed: bool,
+    /// When the last absence ended, and how much longer nothing would have been
+    /// said of it.
+    spared: Option<(Instant, Duration)>,
     /// How often it has become available again after it was not.
     returns: u64,
+}
+#[derive(Clone, Copy)]
+struct Absence {
+    began: Instant,
+    /// Until when nothing is said of it.
+    quiet_until: Instant,
+    /// Until when it is looked for.
+    until: Instant,
 }
 struct Monitor {
     state: Mutex<Observation>,
@@ -97,15 +108,7 @@ impl Monitor {
     fn new() -> Self {
         let (sender, _) = watch::channel(State::Responsive);
         Self {
-            state: Mutex::new(Observation {
-                state: State::Responsive,
-                replied: 0,
-                stop_followed: false,
-                silence_followed: false,
-                away_until: None,
-                absence_followed: false,
-                returns: 0,
-            }),
+            state: Mutex::new(Observation::new()),
             changed: Condvar::new(),
             sender,
         }
@@ -117,6 +120,14 @@ impl Monitor {
     #[cfg(test)]
     fn observe(&self, outcome: Outcome, now: SystemTime) {
         self.observe_request(outcome, now, self.begin());
+    }
+    /// Has the time in which a daemon that went away is looked for pass.
+    #[cfg(test)]
+    fn over(&self) {
+        let mut observation = self.state.lock().unwrap();
+        let absence = observation.absence.as_mut().unwrap();
+        absence.quiet_until = absence.began;
+        absence.until = absence.began;
     }
     fn observe_request(&self, outcome: Outcome, now: SystemTime, request: Request) {
         let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -201,24 +212,34 @@ impl Monitor {
     /// then does until [`Self::absence_lasts`] says no.
     fn claim_absence(&self) -> bool {
         let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        matches!(observation.state, State::Away { .. })
+        observation.sought().is_some()
             && !std::mem::replace(&mut observation.absence_followed, true)
     }
-    /// Until when it is looked for, while nobody has found it.
-    fn absence_lasts(&self) -> Option<Instant> {
+    /// The absence that goes on, while it is worth looking for the daemon.
+    fn absence_lasts(&self) -> Option<Absence> {
         let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let until = observation
-            .away_until
-            .filter(|_| matches!(observation.state, State::Away { .. }));
-        observation.absence_followed = until.is_some();
-        until
+        let sought = observation.sought();
+        observation.absence_followed = sought.is_some();
+        sought
+    }
+    /// Says that the daemon that went away is out of reach, unless one answers.
+    fn mention_absence(&self) {
+        let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let State::Away { since } = observation.state {
+            let state = State::Unreachable { since };
+            tracing::warn!(?state, "no daemon took the place of the last");
+            observation.state = state.clone();
+            self.sender.send_replace(state);
+            self.changed.notify_all();
+        }
     }
     /// See [`outwait_absence`].
     fn outwait_absence(&self) -> bool {
         let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let Some(until) = observation
-            .away_until
+            .absence
             .filter(|_| matches!(observation.state, State::Away { .. }))
+            .map(|absence| absence.quiet_until)
         else {
             return false;
         };
@@ -242,8 +263,40 @@ impl Monitor {
     }
 }
 impl Observation {
+    fn new() -> Self {
+        Self {
+            state: State::Responsive,
+            replied: 0,
+            stop_followed: false,
+            silence_followed: false,
+            absence: None,
+            absence_followed: false,
+            spared: None,
+            returns: 0,
+        }
+    }
+    /// The absence that goes on, while it is worth looking for the daemon. One
+    /// that nothing was said of yet always is, as whoever looks says it.
+    fn sought(&self) -> Option<Absence> {
+        self.absence.filter(|absence| match self.state {
+            State::Away { .. } => true,
+            State::Unreachable { .. } => Instant::now() < absence.until,
+            _ => false,
+        })
+    }
+    /// How long nothing is said if it goes away now. What the window already
+    /// says something of has no such time. One that keeps going away has it
+    /// once, or nobody would hear of it.
+    fn quiet(&self) -> Duration {
+        match (&self.state, self.spared) {
+            (State::Responsive, Some((ended, left))) if ended.elapsed() < SETTLED => left,
+            (State::Responsive, _) => UNMENTIONED,
+            _ => Duration::ZERO,
+        }
+    }
     /// Records `outcome`, and returns the new state if it changed.
     fn observe(&mut self, outcome: Outcome, now: SystemTime, request: Request) -> Option<State> {
+        let quiet = self.quiet();
         let observation = self;
         // A compatible response already in flight before a newly observed
         // mismatch can belong to the previous daemon. It cannot clear that
@@ -282,7 +335,13 @@ impl Observation {
             Outcome::Responsive | Outcome::Shutdown(ShutdownState::Running) => State::Responsive,
             Outcome::Shutdown(ShutdownState::Draining) => stopping(false),
             Outcome::Shutdown(ShutdownState::CleanupFailed { .. }) => stopping(true),
-            Outcome::TimedOut(_) if matches!(state, State::Incompatible { .. }) => (*state).clone(),
+            // Its supervisor may take connections meanwhile, which nobody
+            // answers.
+            Outcome::TimedOut(_)
+                if matches!(state, State::Incompatible { .. } | State::Away { .. }) =>
+            {
+                (*state).clone()
+            }
             Outcome::TimedOut(timeout) => match &*state {
                 State::Unresponsive { .. } => (*state).clone(),
                 _ => State::Unresponsive {
@@ -316,8 +375,17 @@ impl Observation {
                 (*state).clone()
             }
             Outcome::WentAway if observation.replied != 0 => {
-                observation.away_until = Some(Instant::now() + UNMENTIONED);
-                State::Away { since: now }
+                let began = Instant::now();
+                observation.absence = Some(Absence {
+                    began,
+                    quiet_until: began + quiet,
+                    until: began + UNMENTIONED,
+                });
+                if quiet.is_zero() {
+                    State::Unreachable { since: now }
+                } else {
+                    State::Away { since: now }
+                }
             }
             Outcome::WentAway | Outcome::Unreachable => State::Unreachable {
                 since: match &*state {
@@ -331,6 +399,11 @@ impl Observation {
         }
         if state.unavailable() && !next.unavailable() {
             observation.returns += 1;
+            if let Some(absence) = observation.absence.take() {
+                let ended = Instant::now();
+                let left = absence.quiet_until.saturating_duration_since(ended);
+                observation.spared = Some((ended, left));
+            }
         }
         *state = next.clone();
         Some(next)
@@ -372,15 +445,7 @@ impl Devices {
         request: Request,
     ) {
         let mut observations = self.observations.lock().unwrap_or_else(|p| p.into_inner());
-        let observation = observations.entry(device).or_insert(Observation {
-            state: State::Responsive,
-            replied: 0,
-            stop_followed: false,
-            silence_followed: false,
-            away_until: None,
-            absence_followed: false,
-            returns: 0,
-        });
+        let observation = observations.entry(device).or_insert(Observation::new());
         // A device's first answer is news too: until then, nothing said it
         // could be reached.
         let first = observation.replied == 0;
@@ -423,6 +488,9 @@ fn observe(target: Target, outcome: Outcome, request: Request) {
         Target::Primary => {
             let outcome = match outcome {
                 Outcome::Unreachable if follows_absences() => Outcome::WentAway,
+                Outcome::TimedOut(_) if follows_absences() && supervisor_stands_in() => {
+                    Outcome::WentAway
+                }
                 outcome => outcome,
             };
             monitor().observe_request(outcome, now, request);
@@ -446,31 +514,52 @@ fn observe(target: Target, outcome: Outcome, request: Request) {
 fn follows_absences() -> bool {
     monitor().sender.receiver_count() > 0 && !crate::device::is_remote()
 }
-/// How long a window says nothing of a daemon that went away, though it may
-/// look longer.
+/// Whether the primary daemon is gone though its socket takes connections.
+fn supervisor_stands_in() -> bool {
+    crate::terminal::ipc::daemon_socket_path()
+        .is_ok_and(|socket| crate::control::daemon_returns(&socket))
+}
+/// How long a window says nothing of a daemon that went away, and looks for
+/// the next without a pause.
 pub const UNMENTIONED: Duration = Duration::from_secs(10);
+/// How long it says nothing while nobody is bringing the next, as after
+/// `cagents daemon stop`. An update or a restart has begun to by then.
+const UNPROMISED: Duration = Duration::from_secs(2);
+/// How long one that came back must stay for its next absence to be a new one.
+const SETTLED: Duration = Duration::from_secs(60);
 /// The pause between two looks for a daemon that went away. A look costs one
 /// refused connection, and one thread looks for the whole window.
 const ABSENCE_POLL: Duration = Duration::from_millis(40);
 /// Looks for the daemon that takes the place of the one that went away, and
-/// says that there is none after [`UNMENTIONED`]. It starts none.
+/// says that there is none after [`UNMENTIONED`], or once nobody is bringing
+/// one. It starts none.
 fn follow_absence() {
     if !monitor().claim_absence() {
         return;
     }
     let follow = || {
-        while let Some(until) = monitor().absence_lasts() {
-            if Instant::now() >= until {
-                monitor().observe_request(Outcome::Unreachable, SystemTime::now(), begin());
-                continue;
+        while let Some(absence) = monitor().absence_lasts() {
+            let quiet = Instant::now() < absence.quiet_until;
+            if !quiet {
+                monitor().mention_absence();
             }
             // Its answer is recorded by the attempt.
             if let Ok(socket) = crate::terminal::ipc::daemon_socket_path() {
+                let until = if quiet {
+                    absence.quiet_until
+                } else {
+                    absence.until
+                };
                 let _ = crate::control::ControlClient::connect_with_hangup_before(
                     &socket,
                     until,
                     |_| Ok(()),
                 );
+                if absence.began.elapsed() >= UNPROMISED
+                    && !crate::control::daemon_is_coming(&socket)
+                {
+                    monitor().mention_absence();
+                }
             }
             if monitor().absence_lasts().is_some() {
                 std::thread::sleep(ABSENCE_POLL);
@@ -483,14 +572,18 @@ fn follow_absence() {
     {
         // Nobody would say how it ended, so it is out of reach now.
         tracing::warn!(%error, "could not look for the daemon that went away");
-        monitor().observe_request(Outcome::Unreachable, SystemTime::now(), begin());
-        monitor().absence_lasts();
+        monitor().mention_absence();
+        let mut observation = monitor().state.lock().unwrap_or_else(|p| p.into_inner());
+        observation.absence_followed = false;
     }
 }
 /// Waits while the daemon at `path` is [`State::Away`]. Whether it was, and
-/// another answers now, so that asking again is worth it.
+/// another answers now, so that asking again is worth it. The thread that
+/// draws the window never waits.
 pub(crate) fn outwait_absence(path: &Path) -> bool {
-    selected_socket(path) && monitor().outwait_absence()
+    std::thread::current().name() != Some("main")
+        && selected_socket(path)
+        && monitor().outwait_absence()
 }
 /// How often a stopping daemon is asked how its stop is going.
 const STOP_POLL: Duration = Duration::from_secs(2);
@@ -842,19 +935,72 @@ mod tests {
         assert!(!monitor.claim_absence(), "by one");
         monitor.observe(Outcome::WentAway, later);
         is(State::Away { since: went });
+        // A connection that waits for the next daemon says nothing new.
+        monitor.observe(Outcome::TimedOut(Duration::from_secs(5)), later);
+        is(State::Away { since: went });
         assert!(monitor.absence_lasts().is_some());
         monitor.observe(Outcome::Responsive, later);
         is(State::Responsive);
         assert!(monitor.absence_lasts().is_none());
+        monitor.mention_absence();
+        is(State::Responsive);
 
         monitor.observe(Outcome::WentAway, went);
         assert!(monitor.claim_absence(), "each time it goes");
-        monitor.observe(Outcome::Unreachable, later);
+        monitor.mention_absence();
         is(State::Unreachable { since: went });
-        assert!(monitor.absence_lasts().is_none());
-        // A request that fails then says nothing new.
+        // The reader knows, and the next daemon is still looked for.
+        assert!(monitor.absence_lasts().is_some());
         monitor.observe(Outcome::WentAway, later);
         is(State::Unreachable { since: went });
+        monitor.over();
+        assert!(monitor.absence_lasts().is_none());
+        assert!(!monitor.claim_absence());
+    }
+
+    /// What the window already says something of, as a stop or a silence, isn't
+    /// followed by a silence of its own. Whoever comes next is looked for as
+    /// well.
+    #[test]
+    fn a_daemon_that_was_stopping_is_said_to_be_gone_at_once() {
+        let stopping = SystemTime::UNIX_EPOCH;
+        let went = stopping + Duration::from_secs(1);
+        for before in [
+            Outcome::Shutdown(ShutdownState::Draining),
+            Outcome::TimedOut(Duration::from_secs(5)),
+        ] {
+            let monitor = Monitor::new();
+            monitor.observe(Outcome::Responsive, stopping);
+            monitor.observe(before, stopping);
+            monitor.observe(Outcome::WentAway, went);
+            assert_eq!(*monitor.sender.borrow(), State::Unreachable { since: went });
+            assert!(monitor.claim_absence());
+            assert!(!monitor.outwait_absence(), "nothing waits for it");
+        }
+    }
+
+    /// One that crashes whenever it is back would otherwise begin another
+    /// silence each time, and nobody would hear of it.
+    #[test]
+    fn a_daemon_that_keeps_going_away_is_silent_about_it_once() {
+        let monitor = Monitor::new();
+        let now = SystemTime::now();
+        monitor.observe(Outcome::Responsive, now);
+        monitor.observe(Outcome::WentAway, now);
+        monitor.over();
+        monitor.observe(Outcome::Responsive, now);
+        monitor.observe(Outcome::WentAway, now);
+        assert_eq!(*monitor.sender.borrow(), State::Unreachable { since: now });
+
+        // A short absence leaves the next what it didn't use.
+        let monitor = Monitor::new();
+        monitor.observe(Outcome::Responsive, now);
+        monitor.observe(Outcome::WentAway, now);
+        monitor.observe(Outcome::Responsive, now);
+        monitor.observe(Outcome::WentAway, now);
+        assert_eq!(*monitor.sender.borrow(), State::Away { since: now });
+        let absence = monitor.absence_lasts().unwrap();
+        assert!(absence.quiet_until < absence.until);
     }
 
     /// What waits for a daemon that went away goes on once another answers,
@@ -862,7 +1008,7 @@ mod tests {
     #[test]
     fn waiting_out_an_absence_ends_with_it() {
         let now = SystemTime::now();
-        for (outcome, back) in [(Outcome::Responsive, true), (Outcome::Unreachable, false)] {
+        for back in [true, false] {
             let monitor = Monitor::new();
             monitor.observe(Outcome::Responsive, now);
             assert!(!monitor.outwait_absence(), "it is there");
@@ -871,7 +1017,11 @@ mod tests {
                 let waiting = scope.spawn(|| monitor.outwait_absence());
                 std::thread::sleep(Duration::from_millis(50));
                 assert!(!waiting.is_finished());
-                monitor.observe(outcome, now);
+                if back {
+                    monitor.observe(Outcome::Responsive, now);
+                } else {
+                    monitor.mention_absence();
+                }
                 assert_eq!(waiting.join().unwrap(), back);
             });
         }

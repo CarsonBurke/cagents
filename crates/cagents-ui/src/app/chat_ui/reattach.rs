@@ -1024,6 +1024,10 @@ impl Cagents {
             }
         }
         for card in told {
+            // What was said once isn't taken back until the chat is.
+            if let Some(lost) = self.chat_ui.reattach.chats.get_mut(&card) {
+                lost.quiet_until = None;
+            }
             self.chat_loss_shows(card);
         }
     }

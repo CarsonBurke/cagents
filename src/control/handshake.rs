@@ -36,7 +36,7 @@ impl ControlClient {
         #[cfg(feature = "ui")]
         if connected
             .as_ref()
-            .is_err_and(ControlError::is_daemon_changing)
+            .is_err_and(|error| error.is_daemon_changing() || super::is_timeout_error(error))
             && crate::daemon_health::outwait_absence(socket_path)
         {
             return Self::connect_observing_socket(socket_path, |_| Ok(()));

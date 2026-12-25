@@ -52,6 +52,8 @@ const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(50);
 /// Short, as a daemon that takes over is back within a moment and the reader
 /// waits for their terminal.
 const MAX_RECONNECT_DELAY: Duration = Duration::from_millis(100);
+/// A bridge to another device has its own way back.
+const MAX_DEVICE_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 type WakeCallback = dyn Fn(TerminalWake) + Send + Sync + 'static;
@@ -2069,6 +2071,11 @@ fn client_loop(
     // How long another connection is tried for: as long as a daemon may take
     // to be replaced once this terminal has been on one.
     let mut reconnect_for = ATTACHMENT_TIMEOUT;
+    let (takeover, max_reconnect_delay) = if cagents::device::is_bridge_socket(socket) {
+        (ATTACHMENT_TIMEOUT, MAX_DEVICE_RECONNECT_DELAY)
+    } else {
+        (TAKEOVER, MAX_RECONNECT_DELAY)
+    };
     let mut pending = BTreeMap::new();
     let mut sent_view = SentView::default();
     // Something typed may not have arrived, and what followed it was held
@@ -2085,6 +2092,12 @@ fn client_loop(
         published: &published,
         stop: &stop,
     };
+    // What its agent did last stands until the terminal is given up, as the
+    // next connection says a moment later what it does now.
+    let forget_activity = || {
+        published.invalidate_activity();
+        let _ = published.observe_agent_activity(&events, None);
+    };
     loop {
         published.expire_retained(Instant::now());
         if stop.is_requested() {
@@ -2099,7 +2112,7 @@ fn client_loop(
             &mut verified_device_identity,
             || {
                 reconnect_started = None;
-                reconnect_for = TAKEOVER;
+                reconnect_for = takeover;
                 reconnect_delay = INITIAL_RECONNECT_DELAY;
             },
         );
@@ -2108,17 +2121,8 @@ fn client_loop(
             .values()
             .filter(|request| request.is_typed())
             .count();
-        // What its agent did last stands until the terminal is given up, as
-        // the next connection says a moment later what it does now.
-        let forget_activity = || {
-            published.invalidate_activity();
-            let _ = published.observe_agent_activity(&events, None);
-        };
         match end {
-            ConnectionEnd::Stop => {
-                forget_activity();
-                break;
-            }
+            ConnectionEnd::Stop => break,
             ConnectionEnd::Retry => {
                 published.lose_copies(&events);
                 if typing_unanswered > 0 {
@@ -2148,8 +2152,9 @@ fn client_loop(
         {
             break;
         }
-        reconnect_delay = (reconnect_delay * 2).min(MAX_RECONNECT_DELAY);
+        reconnect_delay = (reconnect_delay * 2).min(max_reconnect_delay);
     }
+    forget_activity();
     if !stop.is_requested() && published.typing_unanswered.load(Ordering::Acquire) > 0 {
         // Typed while the failure itself waited to be told.
         published.lose_typing();
