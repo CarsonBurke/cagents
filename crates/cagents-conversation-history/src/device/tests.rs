@@ -562,3 +562,59 @@ fn a_device_checks_the_remembered_mode_in_the_bound_account_home() {
         Reply::DraftPermissionResolved(wire::DraftPermissionResolution { mode: Some(mode), apply_remembered: true }) if mode == "plan"
     ));
 }
+
+/// Whether `text` is anywhere in the catalog at `store`.
+fn keeps(store: &Path, text: &str) -> bool {
+    ["", "-wal"].iter().any(|suffix| {
+        let mut name = store.as_os_str().to_owned();
+        name.push(suffix);
+        let bytes = std::fs::read(name).unwrap_or_default();
+        bytes
+            .windows(text.len())
+            .any(|window| window == text.as_bytes())
+    })
+}
+
+#[test]
+fn a_deleted_conversation_leaves_the_catalog_its_accounts_share() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let store = root.path().join("cache/resume-catalog-device");
+    let seeds = ["marmalade", "rhubarb"].map(|word| {
+        let home = root.path().join(word);
+        std::fs::create_dir_all(&home).unwrap();
+        (word, claude(&home, &project, 2, word))
+    });
+    let cache = Arc::<Cache>::default();
+    let list = |seed: &crate::chat::Launch| {
+        let cancel = AtomicBool::new(false);
+        let (listing, _) = Listing::open(
+            vec![seed.clone()],
+            cache.clone(),
+            Some(store.clone()),
+            &[],
+            &cancel,
+        );
+        let mut listing = listing.shared();
+        let total = listing.total();
+        listing.read(0, total, None, &cancel);
+        total
+    };
+    for (word, seed) in &seeds {
+        assert_eq!(list(seed), 2);
+        assert!(keeps(&store, word));
+    }
+
+    // Listing one account's history forgets what was deleted from another's.
+    let folder = |word: &str| root.path().join(word).join("claude/projects/project");
+    std::fs::remove_dir_all(folder("marmalade")).unwrap();
+    assert_eq!(list(&seeds[1].1), 2);
+    assert!(!keeps(&store, "marmalade"));
+    assert!(keeps(&store, "rhubarb"));
+
+    // So does listing one that has none left.
+    std::fs::remove_dir_all(folder("rhubarb")).unwrap();
+    assert_eq!(list(&seeds[1].1), 0);
+    assert!(!keeps(&store, "rhubarb"));
+}

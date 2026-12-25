@@ -151,9 +151,12 @@ fn open_writable(path: &Path, busy_timeout: Duration) -> io::Result<Connection> 
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
             .map_err(map_sql)?;
     }
+    // What is deleted is wiped, since people delete conversations to be rid
+    // of them.
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
+         PRAGMA secure_delete = ON;
          PRAGMA temp_store = MEMORY;",
     )
     .map_err(map_sql)?;
