@@ -828,17 +828,13 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                     ) {
                         MutationOutcome::Applied { mut paths } => {
                             applied.append(&mut paths);
-                            if let Some((_, batch)) = &recovery {
-                                batch.git_finished();
-                            }
+                            git_finished(recovery.as_ref(), &mut failures);
                             None
                         }
                         outcome => Some(outcome),
                     },
                     Err(reason) => {
-                        if let Some((_, batch)) = &recovery {
-                            batch.git_finished();
-                        }
+                        git_finished(recovery.as_ref(), &mut failures);
                         Some(MutationOutcome::NotApplied {
                             failure: MutationFailure::Rejected { reason },
                         })
@@ -1503,6 +1499,17 @@ fn prepare_recovery<'a>(
     }
     let (_, batch) = recovery.as_mut().expect("prepared above");
     Ok(batch)
+}
+
+/// Takes the mark of an unfinished discard off once Git is done with it.
+fn git_finished(recovery: Option<&(Store, Batch)>, failures: &mut Vec<MutationFailure>) {
+    if let Some((_, batch)) = recovery
+        && let Err(error) = batch.git_finished()
+    {
+        failures.push(MutationFailure::Rejected {
+            reason: format!("could not mark the discard as finished: {error}"),
+        });
+    }
 }
 
 /// Closes the batch and names it, if it holds anything to put back.

@@ -2281,6 +2281,66 @@ fn a_discard_saved_by_an_earlier_version_never_passes_for_one_cut_short() {
     assert_eq!(fs::read(worktree.join("modified")).unwrap(), b"commit");
 }
 
+/// Runs Git for real, and puts a folder where each discard saved in the given
+/// folder keeps its mark, which then can't be removed as a file.
+struct BlocksTheMark(PathBuf);
+
+impl ProcessExecutor for BlocksTheMark {
+    fn execute(
+        &self,
+        command: &CommandSpec,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, ProcessFailure> {
+        let output = cagents::process::SystemProcessExecutor.execute(command, cancellation)?;
+        if command.arguments.iter().any(|given| given == "restore") {
+            let inside = |folder: &Path| {
+                fs::read_dir(folder)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect::<Vec<_>>()
+            };
+            let store = inside(&self.0)
+                .into_iter()
+                .find(|path| path != &self.0.join("checkout"))
+                .unwrap();
+            for batch in inside(&store).into_iter().filter(|path| path.is_dir()) {
+                let mark = batch.join("unfinished");
+                if mark.exists() {
+                    fs::remove_file(&mark).unwrap();
+                    fs::create_dir(&mark).unwrap();
+                }
+            }
+        }
+        Ok(output)
+    }
+}
+
+/// While the mark is there, an undo could replace a file shortened since.
+#[test]
+fn a_discard_says_when_it_could_not_be_marked_as_finished() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let mut request = mixed_changes(&worktree);
+    request.untracked.clear();
+    let service =
+        RepositoryService::new("git", Arc::new(BlocksTheMark(fixture.path().to_path_buf())));
+    let discarded = Index::new(&service)
+        .discard_undoably(&request, &CancellationToken::new())
+        .unwrap();
+
+    let MutationOutcome::PartiallyApplied { paths, failures } = &discarded.outcome else {
+        panic!("{discarded:?}");
+    };
+    assert_eq!(paths.len(), 4, "{discarded:?}");
+    assert!(
+        matches!(failures.as_slice(), [MutationFailure::Rejected { reason }]
+            if reason.contains("could not mark the discard as finished")),
+        "{failures:?}"
+    );
+    assert!(discarded.recovery.is_some());
+    assert_eq!(fs::read(worktree.join("modified")).unwrap(), b"committed\n");
+}
+
 #[test]
 fn a_cut_off_file_someone_made_executable_stays() {
     let fixture = tempfile::tempdir().unwrap();

@@ -431,8 +431,8 @@ To undo a file's changes instead, point at it and click the undo arrow,
 **Discard**. It asks first, and it also removes a file that was untracked. To take a
 discard back, choose **Undo** in the panel before you close the window. A file that
 has changed since is left alone, unless the discard was cut short and the file is
-just the beginning of the version Git was putting there. Unstage a staged file with its **−** before you
-discard it.
+just the beginning of the version Git was putting there. Unstage a staged file with
+its **−** before you discard it.
 
 To put every change aside for later, new files too, choose **Stash changes** at the
 top of the panel. Ignored files stay. **Stashes**, below the changes, lists what was

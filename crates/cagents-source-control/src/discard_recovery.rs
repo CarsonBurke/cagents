@@ -558,12 +558,15 @@ impl Batch {
         record_left(&self.directory, written)
     }
 
-    /// Records that Git wrote every file, or never began. Losing this only
-    /// makes undo look closer at a file that changed since.
-    pub(super) fn git_finished(&self) {
-        let _ = fs_safety::unlink_within(&self.directory, OsStr::new(UNFINISHED))
-            .map_err(io::Error::other)
-            .and_then(|()| fs_safety::sync_directory(&self.directory));
+    /// Records that Git wrote every file, or never began. A mark left behind
+    /// lets undo replace a file that somebody has shortened since.
+    pub(super) fn git_finished(&self) -> io::Result<()> {
+        match fs_safety::unlink_within(&self.directory, OsStr::new(UNFINISHED)) {
+            Ok(()) => {}
+            Err(error) if error.is_not_found() => {}
+            Err(error) => return Err(io::Error::other(error)),
+        }
+        fs_safety::sync_directory(&self.directory)
     }
 
     /// Makes the copies [`Self::save`] took durable, before Git replaces the
