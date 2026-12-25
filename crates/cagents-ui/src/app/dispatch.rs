@@ -2641,6 +2641,12 @@ impl Cagents {
                     .map_or_else(Task::none, |dialog| dialog.edit_branch(value));
                 Task::batch([issue, self.compare_worktree_base()])
             }
+            Message::WorktreePrefixChanged(value) => {
+                if let Some(dialog) = &mut self.dialogs.worktree {
+                    dialog.edit(WorktreeField::Prefix, value);
+                }
+                self.compare_worktree_base()
+            }
             Message::WorktreeIssueAnswered { typed, answer } => match answer {
                 Some(answer) => self.finish_worktree_issue(&typed, *answer),
                 None => Task::none(),
@@ -2752,19 +2758,16 @@ impl Cagents {
                 worktree,
                 warnings,
             } => {
-                if !self.pr_creation_origin_is_current(&origin) {
-                    self.status = Some(TransientNotice::warning(Raised::Asked, format!(
-                        "The checkout is ready, but the pull request changed while it was being made. Look it over before you use it: {}",
-                        worktree.path.display()
-                    )));
-                    return Task::none();
+                if self.pr_creation_origin_is_current(&origin) {
+                    self.dispatch(Message::WorktreeCreated {
+                        project_id: origin.project,
+                        repository,
+                        worktree,
+                        warnings,
+                    })
+                } else {
+                    self.finish_stale_pr_worktree(&origin, &worktree, &warnings)
                 }
-                self.dispatch(Message::WorktreeCreated {
-                    project_id: origin.project,
-                    repository,
-                    worktree,
-                    warnings,
-                })
             }
             Message::WorktreeCreated {
                 project_id,
@@ -2779,38 +2782,11 @@ impl Cagents {
                         &warnings,
                     );
                 }
-                if let Some(session) = &self.session {
-                    session.save_worktrees([WorktreeState {
-                        id: worktree.id,
-                        project_id,
-                        generation: 0,
-                        path: worktree.path.clone(),
-                        branch: worktree.branch.as_deref().map(|branch| {
-                            branch
-                                .strip_prefix("refs/heads/")
-                                .unwrap_or(branch)
-                                .to_owned()
-                        }),
-                        existence: Existence::Open,
-                    }]);
-                }
+                self.register_created_worktree(project_id, &worktree);
                 self.status = Some(worktree_operations::created_worktree_notice(
                     &worktree.path,
                     &warnings,
                 ));
-                if let Some(project) = self
-                    .sidebar_model
-                    .projects
-                    .iter_mut()
-                    .find(|project| project.id == project_id)
-                {
-                    // A read of the repository can list it first.
-                    if project.worktrees.iter().all(|row| row.id != worktree.id) {
-                        project
-                            .worktrees
-                            .push(SidebarWorktree::from_repository(&worktree, None));
-                    }
-                }
                 // The new row, its channel and that channel's first pane
                 // are projected after this update.
                 let terminal = if self.workspace_write_held() {
@@ -3534,8 +3510,17 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
+                let device_load = self.device_load_daemon_health_changed(answered_again);
                 let release = self.check_device_release();
-                Task::batch([inspection, confirmation, reattach, rejoin, panes, release])
+                Task::batch([
+                    inspection,
+                    confirmation,
+                    reattach,
+                    rejoin,
+                    panes,
+                    device_load,
+                    release,
+                ])
             }
             Message::AcknowledgeSessionRecovery => {
                 if let Some(health) = &mut self.save_health {

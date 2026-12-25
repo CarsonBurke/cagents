@@ -2668,6 +2668,138 @@ fn a_deleted_comment_comes_back_as_a_new_draft() {
     }
 }
 
+#[test]
+fn deleting_and_undoing_a_cross_side_comment_drops_the_other_sides_start_line() {
+    use crate::github::{AddReviewThreadRequest, ReviewThreadSubject};
+
+    let cases = [
+        // Cross-side with old start_line > new line: must not produce an
+        // inverted, unpostable range (20..=10).
+        (
+            Some(10),
+            Some(20),
+            ReviewDiffSide::Right,
+            Some(ReviewDiffSide::Left),
+            Destination::Line(Anchor {
+                path: "file.rs".into(),
+                side: ReviewDiffSide::Right,
+                start_line: 10,
+                line: 10,
+            }),
+        ),
+        // Cross-side with old start_line <= new line: must not silently map
+        // the old side's line number onto the new side (Right:3..=10).
+        (
+            Some(10),
+            Some(3),
+            ReviewDiffSide::Right,
+            Some(ReviewDiffSide::Left),
+            Destination::Line(Anchor {
+                path: "file.rs".into(),
+                side: ReviewDiffSide::Right,
+                start_line: 10,
+                line: 10,
+            }),
+        ),
+        // Same-side multi-line (explicit or implicit start_side) stays a range.
+        (
+            Some(7),
+            Some(4),
+            ReviewDiffSide::Right,
+            Some(ReviewDiffSide::Right),
+            Destination::Line(Anchor {
+                path: "file.rs".into(),
+                side: ReviewDiffSide::Right,
+                start_line: 4,
+                line: 7,
+            }),
+        ),
+        (
+            Some(7),
+            Some(4),
+            ReviewDiffSide::Left,
+            None,
+            Destination::Line(Anchor {
+                path: "file.rs".into(),
+                side: ReviewDiffSide::Left,
+                start_line: 4,
+                line: 7,
+            }),
+        ),
+        // Malformed inverted or zero start_line collapses to the thread's line.
+        (
+            Some(7),
+            Some(12),
+            ReviewDiffSide::Right,
+            Some(ReviewDiffSide::Right),
+            Destination::Line(Anchor {
+                path: "file.rs".into(),
+                side: ReviewDiffSide::Right,
+                start_line: 7,
+                line: 7,
+            }),
+        ),
+        (
+            Some(7),
+            Some(0),
+            ReviewDiffSide::Right,
+            Some(ReviewDiffSide::Right),
+            Destination::Line(Anchor {
+                path: "file.rs".into(),
+                side: ReviewDiffSide::Right,
+                start_line: 7,
+                line: 7,
+            }),
+        ),
+        // Malformed zero line falls back to a file comment.
+        (
+            Some(0),
+            None,
+            ReviewDiffSide::Right,
+            None,
+            Destination::File("file.rs".into()),
+        ),
+    ];
+
+    for (line, start_line, side, start_side, expected) in cases {
+        let mut conversation = pending_comment();
+        let thread = &mut conversation.threads[0];
+        thread.line = line;
+        thread.start_line = start_line;
+        thread.side = side;
+        thread.start_side = start_side;
+
+        let mut state = ready();
+        read_discussion(&mut state, conversation);
+        drop(state.update_discussion(Action::Delete("comment".into())));
+        drop(state.update_discussion(Action::Finished {
+            generation: state.generation,
+            outcome: Outcome::Applied,
+        }));
+        assert!(offers_undo(&state));
+        drop(state.update_discussion(Action::Undo));
+        assert_eq!(
+            draft(&state),
+            Some((expected.clone(), "Rename this".into()))
+        );
+
+        if let Destination::Line(anchor) = expected {
+            let request = AddReviewThreadRequest {
+                review_id: "PRR_1".into(),
+                path: anchor.path,
+                subject: ReviewThreadSubject::Lines {
+                    line: anchor.line,
+                    side: anchor.side,
+                    start_line: (anchor.start_line != anchor.line).then_some(anchor.start_line),
+                    start_side: (anchor.start_line != anchor.line).then_some(anchor.side),
+                },
+                body: "Rename this".into(),
+            };
+            assert!(request.validate().is_ok(), "undone draft must be postable");
+        }
+    }
+}
+
 /// A draft comment's Edit and Delete are icons in its card that say,
 /// while disabled, why: GitHub's own refusal, or the review write that
 /// has to finish first.
@@ -3837,6 +3969,119 @@ fn asking_an_agent_hands_over_only_what_the_person_wrote() {
 }
 
 #[test]
+fn posting_a_comment_is_blocked_while_asking_an_agent() {
+    let (mut state, api) = commented("Why two reads?");
+    assert!(matches!(
+        press_in_box(&state, "Comment on GitHub"),
+        Some(Action::PostComment)
+    ));
+    drop(state.take_effects());
+
+    drop(state.update_discussion(Action::AskAgent));
+    assert!(state.is_asking(&target(1)));
+    assert_eq!(
+        state.take_effects(),
+        [Effect::AskAgent(AgentAsk {
+            target: target(1),
+            text: "Why two reads?".into(),
+        })]
+    );
+
+    // Posting on GitHub is disabled in the UI, and Ctrl+Enter does nothing,
+    // while the chat lookup is in flight.
+    assert!(press_in_box(&state, "Comment on GitHub").is_none());
+    let post_node = |state: &State| {
+        accessible_nodes(
+            state
+                .comment_box(widget::Id::unique())
+                .expect("a pull request is open")
+                .map(|_| Action::Preview),
+        )
+        .into_iter()
+        .find(|node| node.label() == Some("Comment on GitHub"))
+        .expect("the post button is shown")
+    };
+    let post = post_node(&state);
+    assert!(post.is_disabled());
+    assert_eq!(post.description(), Some("Wait for the agent chat to open"));
+    let id = widget::Id::unique();
+    assert!(
+        sent_from(state.comment_box(id.clone()).expect("it is open"), &id).is_empty(),
+        "Ctrl+Enter does nothing while opening a chat"
+    );
+
+    // Direct PostComment is refused without starting a GitHub write or
+    // cancelling the in-flight agent handoff.
+    let refused = state.update_discussion(Action::PostComment);
+    assert_eq!(refused.units(), 0, "no GitHub mutation is spawned");
+    assert!(!state.discussion.busy);
+    assert_eq!(state.discussion.sent, None);
+    assert!(state.is_asking(&target(1)));
+    assert_eq!(state.discussion.comment.text(), "Why two reads?");
+    assert!(api.comments.lock().unwrap().is_empty());
+
+    // Editing the box while the lookup is in flight still keeps posting
+    // blocked until HandedOver settles the handoff.
+    write_comment(&mut state, " Still looking.");
+    assert_eq!(
+        state.discussion.comment.text(),
+        "Why two reads? Still looking."
+    );
+    assert!(press_in_box(&state, "Comment on GitHub").is_none());
+    let refused = state.update_discussion(Action::PostComment);
+    assert_eq!(refused.units(), 0);
+    assert!(!state.discussion.busy);
+    assert!(state.is_asking(&target(1)));
+
+    // Once HandedOver(None) finishes, posting re-enables with the kept text.
+    drop(state.update_discussion(Action::HandedOver(None)));
+    assert!(!state.is_asking(&target(1)));
+    assert_eq!(
+        state.discussion.comment.text(),
+        "Why two reads? Still looking."
+    );
+    let post = post_node(&state);
+    assert!(!post.is_disabled());
+    assert_eq!(post.description(), Some("Posts to o/r #1 as me"));
+    assert!(matches!(
+        press_in_box(&state, "Comment on GitHub"),
+        Some(Action::PostComment)
+    ));
+    let posting = state.update_discussion(Action::PostComment);
+    assert!(posting.units() > 0);
+    assert!(state.discussion.busy);
+    assert_eq!(state.discussion.sent, Some(cache::Sent::Comment));
+}
+
+#[test]
+fn is_asking_matches_repository_names_case_insensitively() {
+    let (mut state, _) = commented("Why two reads?");
+    state.target.as_mut().unwrap().repository =
+        GitHubRepoKey::new("github.com", None, "Owner", "Repo").unwrap();
+    drop(state.update_discussion(Action::AskAgent));
+
+    let same_lowercase = ReviewTarget {
+        repository: GitHubRepoKey::new("GITHUB.COM", None, "owner", "repo").unwrap(),
+        ..target(1)
+    };
+    let different_number = ReviewTarget {
+        repository: GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
+        ..target(2)
+    };
+    let different_repo = ReviewTarget {
+        repository: GitHubRepoKey::new("github.com", None, "owner", "other").unwrap(),
+        ..target(1)
+    };
+
+    assert!(state.is_asking(&same_lowercase));
+    assert!(!state.is_asking(&different_number));
+    assert!(!state.is_asking(&different_repo));
+
+    drop(state.update_discussion(Action::HandedOver(None)));
+    assert!(!state.is_asking(&same_lowercase));
+}
+
+#[test]
 fn a_comment_being_written_is_kept_with_the_review() {
     let (mut state, _) = commented("Reads well.");
     assert!(state.drafts_need_save() && state.discussion.has_local_work());
@@ -4459,4 +4704,264 @@ fn changes_that_cannot_be_read_are_announced() {
             "{said}"
         );
     }
+}
+
+struct PollingGateApi {
+    inner: ScriptedApi,
+    auto_ready: std::sync::atomic::AtomicBool,
+    manual_ready: std::sync::atomic::AtomicBool,
+}
+
+impl PollingGateApi {
+    fn new(auto_ready: bool, manual_ready: bool) -> Self {
+        Self {
+            inner: ScriptedApi::new(),
+            auto_ready: std::sync::atomic::AtomicBool::new(auto_ready),
+            manual_ready: std::sync::atomic::AtomicBool::new(manual_ready),
+        }
+    }
+}
+
+impl GitHubReviewApi for PollingGateApi {
+    fn review_context(
+        &self,
+        key: &PullRequestKey,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewContext, crate::github::GitHubError> {
+        self.inner.review_context(key, cancellation)
+    }
+
+    fn pull_request_file_page(
+        &self,
+        key: &PullRequestKey,
+        cursor: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> Result<crate::github::PullRequestFilePage, crate::github::GitHubError> {
+        self.inner.pull_request_file_page(key, cursor, cancellation)
+    }
+
+    fn pull_request_files(
+        &self,
+        key: &PullRequestKey,
+        cancellation: &CancellationToken,
+    ) -> Result<PullRequestFiles, crate::github::GitHubError> {
+        self.inner.pull_request_files(key, cancellation)
+    }
+
+    fn conversation(
+        &self,
+        key: &PullRequestKey,
+        cancellation: &CancellationToken,
+    ) -> Result<crate::github::PullRequestConversation, crate::github::GitHubError> {
+        self.inner.conversation(key, cancellation)
+    }
+
+    fn start_review(
+        &self,
+        repository: &GitHubRepoKey,
+        pull_request_id: &str,
+        commit_oid: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<crate::github::PendingReview>, crate::github::GitHubError>
+    {
+        self.inner
+            .start_review(repository, pull_request_id, commit_oid, cancellation)
+    }
+
+    fn add_review_thread(
+        &self,
+        repository: &GitHubRepoKey,
+        request: &crate::github::AddReviewThreadRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<
+        ReviewMutationOutcome<crate::github::PullRequestReviewThread>,
+        crate::github::GitHubError,
+    > {
+        self.inner
+            .add_review_thread(repository, request, cancellation)
+    }
+
+    fn reply_to_thread(
+        &self,
+        repository: &GitHubRepoKey,
+        request: &crate::github::ReplyToThreadRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<crate::github::PullRequestComment>, crate::github::GitHubError>
+    {
+        self.inner
+            .reply_to_thread(repository, request, cancellation)
+    }
+
+    fn update_comment(
+        &self,
+        repository: &GitHubRepoKey,
+        comment_id: &str,
+        body: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<crate::github::PullRequestComment>, crate::github::GitHubError>
+    {
+        self.inner
+            .update_comment(repository, comment_id, body, cancellation)
+    }
+
+    fn delete_comment(
+        &self,
+        repository: &GitHubRepoKey,
+        comment_id: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, crate::github::GitHubError> {
+        self.inner
+            .delete_comment(repository, comment_id, cancellation)
+    }
+
+    fn submit_review(
+        &self,
+        repository: &GitHubRepoKey,
+        request: &crate::github::SubmitReviewRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<crate::github::SubmittedReview>, crate::github::GitHubError>
+    {
+        self.inner.submit_review(repository, request, cancellation)
+    }
+
+    fn discard_review(
+        &self,
+        repository: &GitHubRepoKey,
+        review_id: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, crate::github::GitHubError> {
+        self.inner
+            .discard_review(repository, review_id, cancellation)
+    }
+
+    fn set_thread_resolved(
+        &self,
+        repository: &GitHubRepoKey,
+        thread_id: &str,
+        resolved: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, crate::github::GitHubError> {
+        self.inner
+            .set_thread_resolved(repository, thread_id, resolved, cancellation)
+    }
+
+    fn set_file_viewed(
+        &self,
+        repository: &GitHubRepoKey,
+        pull_request_id: &str,
+        path: &str,
+        viewed: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, crate::github::GitHubError> {
+        self.inner
+            .set_file_viewed(repository, pull_request_id, path, viewed, cancellation)
+    }
+
+    fn list_pull_requests(
+        &self,
+        request: &crate::github::ListPullRequestsRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<PullRequest>, crate::github::GitHubError> {
+        self.inner.list_pull_requests(request, cancellation)
+    }
+
+    fn pull_request_page(
+        &self,
+        repository: &GitHubRepoKey,
+        cursor: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> Result<PullRequestPage, crate::github::GitHubError> {
+        self.inner
+            .pull_request_page(repository, cursor, cancellation)
+    }
+
+    fn pull_request(
+        &self,
+        key: &PullRequestKey,
+        cancellation: &CancellationToken,
+    ) -> Result<PullRequest, crate::github::GitHubError> {
+        self.inner.pull_request(key, cancellation)
+    }
+
+    fn polling_ready(&self, _host: &str, manual: bool) -> bool {
+        let ready = if manual {
+            &self.manual_ready
+        } else {
+            &self.auto_ready
+        };
+        ready.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn polling_rate_limit(&self, _host: &str) -> Option<crate::github::polling::RateLimit> {
+        (!self.manual_ready.load(std::sync::atomic::Ordering::SeqCst)).then(|| {
+            crate::github::polling::RateLimit::secondary(crate::github::polling::now() + 600)
+        })
+    }
+
+    fn polling_ready_at(&self, _host: &str) -> Option<u64> {
+        (!self.auto_ready.load(std::sync::atomic::Ordering::SeqCst))
+            .then(|| crate::github::polling::now() + 600)
+    }
+}
+
+/// An applied discussion mutation reloads through transient failure backoff
+/// because the user's write just succeeded and needs fresh review state.
+#[test]
+fn applied_mutation_reloads_during_transient_backoff() {
+    let api = Arc::new(PollingGateApi::new(false, true));
+    let mut state = ready();
+    state.api = api;
+    state.discussion.busy = true;
+    let before = state.load_generation;
+
+    drop(state.update_discussion(Action::Finished {
+        generation: state.generation,
+        outcome: Outcome::Applied,
+    }));
+
+    assert!(state.review_is_refreshing());
+    assert_eq!(state.load_generation, before + 1);
+    assert!(!state.review_catch_up_owed);
+}
+
+/// When an actual rate limit blocks the post-mutation reload, the review does
+/// not bypass the limit and arms catch-up so it reloads as soon as the limit
+/// clears.
+#[test]
+fn applied_mutation_during_rate_limit_respects_limit_and_arms_catch_up() {
+    use std::sync::atomic::Ordering;
+
+    let api = Arc::new(PollingGateApi::new(false, false));
+    let mut state = ready();
+    state.api = api.clone();
+    state.discussion.busy = true;
+    state.last_refresh = Some(Instant::now());
+    let before = state.load_generation;
+
+    drop(state.update_discussion(Action::Finished {
+        generation: state.generation,
+        outcome: Outcome::Applied,
+    }));
+
+    assert!(
+        !state.review_is_refreshing(),
+        "must not bypass an active rate limit"
+    );
+    assert_eq!(state.load_generation, before);
+    assert!(state.review_catch_up_owed);
+
+    // Still rate-limited: RefreshIfDue does not start a load.
+    drop(state.update(super::super::Action::RefreshIfDue(Instant::now())));
+    assert!(!state.review_is_refreshing());
+    assert_eq!(state.load_generation, before);
+    assert!(state.review_catch_up_owed);
+
+    // Rate limit clears: catch-up triggers immediately without waiting for the
+    // 30s cadence.
+    api.auto_ready.store(true, Ordering::SeqCst);
+    api.manual_ready.store(true, Ordering::SeqCst);
+    drop(state.update(super::super::Action::RefreshIfDue(Instant::now())));
+    assert!(state.review_is_refreshing());
+    assert_eq!(state.load_generation, before + 1);
+    assert!(!state.review_catch_up_owed);
 }

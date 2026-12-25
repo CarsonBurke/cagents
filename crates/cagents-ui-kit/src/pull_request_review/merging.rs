@@ -30,12 +30,19 @@ impl State {
         shown.merged_at.clone_from(&merged.merged_at);
         shown.updated_at.clone_from(&merged.updated_at);
         self.cache_dirty = true;
-        if self.load != LoadState::Ready {
-            return ActionTask::none();
+        match self.load {
+            LoadState::Ready => {
+                // In place of a read already under way, which began before the merge.
+                self.refreshing = true;
+                self.start_load()
+            }
+            LoadState::Loading if !self.cache_loading => {
+                // Supersede the pre-merge initial load so its reply cannot
+                // revert the pull request back to OPEN.
+                self.start_load()
+            }
+            LoadState::Loading | LoadState::Idle | LoadState::Failed(_) => ActionTask::none(),
         }
-        // In place of a read already under way, which began before the merge.
-        self.refreshing = true;
-        self.start_load()
     }
 
     /// Where the open pull request stood when it was last read, if GitHub
@@ -160,6 +167,9 @@ impl State {
                     .collect::<Vec<_>>(),
             )
         });
+        let without_checks = self
+            .standing()
+            .is_some_and(|standing| standing.held.is_none() && standing.without_checks);
         self.standing()
             .map(|standing| said(&standing.against))
             .unwrap_or_default()
@@ -188,6 +198,7 @@ impl State {
             .chain(self.unsaid().then(|| {
                 line("GitHub hasn't said whether this can be merged. Merge asks it.".into()).into()
             }))
+            .chain(without_checks.then(|| line("No checks".into()).into()))
             .collect()
     }
 }
@@ -338,5 +349,75 @@ mod tests {
         state.merges = false;
         state.target = Some(test_support::target(1));
         assert!(!state.offers_merging());
+    }
+
+    #[test]
+    fn merging_while_loading_supersedes_pre_merge_load_without_reverting_to_open() {
+        let mut state = test_support::state().0.with_merging();
+        let target = test_support::target(7);
+        let key = PullRequestKey::new(target.repository.clone(), 7).unwrap();
+        drop(state.update(Action::Open(target)));
+        assert_eq!(state.load, LoadState::Loading);
+        assert!(state.offers_merging());
+
+        let stale_load = state.load_generation;
+        let mut merged = test_support::pull_request(7);
+        merged.state.0 = "MERGED".into();
+        merged.updated_at = "2026-01-01T00:05:00Z".into();
+        drop(state.merged(&key, &merged));
+        assert_eq!(state.target().unwrap().pull_request.state.0, "MERGED");
+        assert!(!state.offers_merging());
+        assert_eq!(state.load, LoadState::Loading);
+        assert!(!state.refreshing);
+        assert_eq!(
+            state.load_generation,
+            stale_load + 1,
+            "the pre-merge initial load is superseded"
+        );
+
+        let mut pre_merge = test_support::loaded(Vec::new(), Vec::new());
+        pre_merge.pull_request = test_support::pull_request(7);
+        pre_merge.pull_request.state.0 = "OPEN".into();
+        drop(state.update(Action::Loaded {
+            generation: state.generation,
+            load: stale_load,
+            result: Ok(Arc::new(pre_merge)),
+        }));
+        assert_eq!(
+            state.target().unwrap().pull_request.state.0,
+            "MERGED",
+            "stale pre-merge load must not revert MERGED to OPEN"
+        );
+        assert!(!state.offers_merging());
+        assert_eq!(state.load, LoadState::Loading);
+
+        let mut post_merge = test_support::loaded(Vec::new(), Vec::new());
+        post_merge.pull_request = merged;
+        test_support::finish_load(&mut state, post_merge);
+        assert_eq!(state.load, LoadState::Ready);
+        assert_eq!(state.target().unwrap().pull_request.state.0, "MERGED");
+        assert!(!state.offers_merging());
+    }
+
+    #[test]
+    fn without_checks_is_noted_without_holding_back_merging() {
+        let mut unchecked = standing(Vec::new(), None);
+        unchecked.without_checks = true;
+        let state = reviewing(Some(unchecked));
+        assert!(state.offers_merging());
+        assert!(state.merging_leads());
+        assert_eq!(state.held(), None);
+        let notes = state.merge_notes(false);
+        assert_eq!(notes.len(), 1);
+        let texts: Vec<String> = notes
+            .into_iter()
+            .flat_map(super::super::tests::element_texts)
+            .collect();
+        assert_eq!(texts, ["No checks"]);
+
+        let mut held_unchecked = standing(Vec::new(), Some(Held::Conflicts));
+        held_unchecked.without_checks = true;
+        let held_state = reviewing(Some(held_unchecked));
+        assert_eq!(held_state.merge_notes(false).len(), 1);
     }
 }
