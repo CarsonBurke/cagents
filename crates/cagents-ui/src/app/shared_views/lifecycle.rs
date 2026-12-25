@@ -1,5 +1,9 @@
 use super::*;
 
+/// The reason recorded with a pane that closed here because its view had
+/// retired it.
+const CLOSED_ELSEWHERE: &str = "pane closed in another client";
+
 impl Cagents {
     /// Removing an alias or moving a pane to a worktree must leave a valid
     /// saved channel even when its now-empty inactive view needs no projection.
@@ -138,11 +142,15 @@ impl Cagents {
         view: &View,
         owned: &HashSet<CardId>,
     ) -> Task<Message> {
+        let front = self.workspace.focused();
         let viewport = self.workspace.capture_viewport_anchor();
         let current = self.local_view_cards(&view.scope);
         let listed = self.registry_listed_panes();
         let projection = self.project_shared_view_with_cards(view, owned, &listed, current);
-        Task::batch([projection, self.finish_shared_viewport_projection(viewport)])
+        Task::batch([
+            projection,
+            self.finish_shared_viewport_projection(front, viewport),
+        ])
     }
 
     /// Whether `id` is a chat this window has yet to share with `view`.
@@ -526,7 +534,9 @@ impl Cagents {
                 continue;
             }
             // A pane still reopening is not shared yet, so no view lists it.
+            // One that left this view stays until what became of it is known.
             if owned.contains(&id)
+                || self.awaits_new_placement(id)
                 || self.shared_views.quarantined.contains(&id)
                 || self.reopen_pending(id)
                 || self
@@ -1137,6 +1147,7 @@ impl Cagents {
                     && (self.keeps_local_projection(*id)
                         || self.keeps_interacting_automation_pane(*id, view)
                         || self.shared_views.retained.contains(id)
+                        || (!owned.contains(id) && self.awaits_new_placement(*id))
                         || self.reopen_pending(*id)
                         || self.awaits_first_publication(*id, view)
                         || (view.panes.is_empty() && self.chat_is_unused_default(*id))
@@ -1415,6 +1426,24 @@ impl Cagents {
                 .any(|view| view.retired.contains(&id))
     }
 
+    /// Whether the open pane `id` left a view this window read on its own,
+    /// newer than its last complete model, and nothing yet says why.
+    ///
+    /// A view retires a pane that moved away as it does one that closed, so
+    /// one view alone can't tell them apart. The edit that took the pane out
+    /// either names it closed or brings the view it moved to, and a complete
+    /// model holds both; one of them always follows.
+    fn awaits_new_placement(&self, id: CardId) -> bool {
+        !self.shared_views.closed.contains(&id)
+            && self
+                .card_state(id)
+                .is_some_and(|card| card.existence.is_open())
+            && self.workspace_model.views.iter().any(|view| {
+                view.retired.contains(&id)
+                    && self.shared_views.view_sequences.contains_key(&view.scope)
+            })
+    }
+
     /// Whether this window closed `id` and keeps it closed whatever a view
     /// lists: storage holds its tombstone, and an identity is never reopened.
     /// A fenced pane has a close of its own, and so does a chat whose
@@ -1653,12 +1682,6 @@ impl Cagents {
         {
             local.cards.retain(|card| !panes.contains(card));
         }
-        // The registry took them out of the view it removed. Still listed as
-        // that view's, one shown in another channel later would be published
-        // as this window's own move out of it, which the registry refuses.
-        if let Some(shared) = self.shared_views.baseline.get_mut(&Scope::Channel(channel)) {
-            shared.retain(|pane| !panes.contains(&pane.id));
-        }
     }
 
     /// Drops this window's unanswered edits of `panes` in `scope`, which the
@@ -1757,6 +1780,21 @@ impl Cagents {
                 .is_some_and(|card| card.existence.is_open())
     }
 
+    /// Whether this window closed the pane only because the registry had
+    /// stopped listing it, rather than on anyone's request made here. A
+    /// registry that lists the pane shows it was never closed.
+    pub(super) fn closed_for_absence(tombstone: &crate::model::Tombstone) -> bool {
+        use super::super::channel_ui::Removal;
+        tombstone.reason.as_deref().is_some_and(|reason| {
+            [
+                CLOSED_ELSEWHERE,
+                Removal::Unused.reason(),
+                Removal::Missing.reason(),
+            ]
+            .contains(&reason)
+        })
+    }
+
     /// Passive removal detaches surfaces; it never calls a host close request.
     /// The pane leaves the strip later, in one edit with everything else the
     /// projection changes there: see `SharedViews::strip_detached`.
@@ -1773,8 +1811,7 @@ impl Cagents {
         self.shared_chat_detach(id);
         self.teardown_removed_card(id);
         if let Some(card) = self.card_state_mut(id) {
-            card.existence =
-                super::super::project_ui::removed_existence("pane closed in another client");
+            card.existence = super::super::project_ui::removed_existence(CLOSED_ELSEWHERE);
         }
         self.shared_views.strip_detached.insert(id);
     }
@@ -1816,15 +1853,21 @@ impl Cagents {
         if matches!(scope, Scope::Worktree { .. }) {
             self.place_window_pages(&mut visible);
         }
+        let front = self.workspace.focused();
         let viewport = self.workspace.capture_viewport_anchor();
         self.project_shared_strip(&panes, &visible, &HashSet::new(), background_automation);
-        self.finish_shared_viewport_projection(viewport)
+        self.finish_shared_viewport_projection(front, viewport)
     }
 
     /// Commit a passive strip edit as one layout that keeps the pane being
     /// read, and any navigation already in flight, where the reader left them.
+    ///
+    /// `front` is the pane in front before the first pane was detached. Nobody
+    /// here asked for the one that takes its place, unless they moved it away,
+    /// or for the first in a strip, unless they have just opened the strip.
     pub(super) fn finish_shared_viewport_projection(
         &mut self,
+        front: Option<CardId>,
         anchor: crate::workspace::ViewportAnchor,
     ) -> Task<Message> {
         self.remove_detached_from_strip();
@@ -1839,7 +1882,25 @@ impl Cagents {
         let update = self.workspace.restore_viewport_anchor(anchor);
         // Most snapshots leave the strip and its focus alone and need no
         // viewport pass; the sweep still settles descriptors they replaced.
-        let viewport = if update == ViewportUpdate::unchanged()
+        let moved_away = self.input_focus.moved_away.take();
+        let asked = match front {
+            Some(card) => moved_away == Some(card) || self.pane_transfer_pending(card),
+            None => {
+                self.workspace.focused().is_some()
+                    && self
+                        .input_focus
+                        .awaiting_pane
+                        .take()
+                        .is_some_and(|since| !self.input_focus.input_trace.pressed_since(since))
+            }
+        };
+        let replaced = self.workspace.focused() != front;
+        let viewport = if replaced && !asked {
+            self.unasked_after(front, |app| {
+                app.apply_viewport(update, true, DurableChange::None)
+            })
+        } else if !replaced
+            && update == ViewportUpdate::unchanged()
             && self.workspace.focused() == self.durable.focused
         {
             Task::none()

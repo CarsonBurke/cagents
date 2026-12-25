@@ -358,6 +358,7 @@ impl Cagents {
             action
         };
         let narrow = narrow_review(self.pull_request_card_width(card));
+        let holds_keyboard = self.card_holds_keyboard(card);
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
@@ -416,6 +417,15 @@ impl Cagents {
                 .map(cosmic::Action::App),
         ];
         tasks.extend(applied.repository_tasks.into_iter().map(repository_task));
+        // Someone typing in another pane goes on there.
+        if holds_keyboard {
+            tasks.push(
+                applied
+                    .focus
+                    .map(move |action| Message::PullRequestReview { card, action })
+                    .map(cosmic::Action::App),
+            );
+        }
         let selection = applied
             .selection_changed
             .or_else(|| dismissed_pending.then_some(None));
@@ -985,13 +995,15 @@ mod tests {
             },
         };
         drop(app.update(answered(ViewedOutcome::Applied)));
-        assert!(app.notices.recent().next().is_none());
+        assert!(app.notices.is_empty());
         let refused = ViewedOutcome::NotApplied("GitHub refused.".into());
         drop(app.update(answered(refused)));
-        let said = app.notices.recent().next();
+        let said: Vec<_> = (app.notices.recent())
+            .map(|entry| entry.notice.message.as_str())
+            .collect();
         assert_eq!(
-            said.map(|entry| entry.notice.message.as_str()),
-            Some("Pull request #7: Could not mark a.rs as viewed. GitHub refused.")
+            said,
+            ["Pull request #7: Could not mark a.rs as viewed. GitHub refused."]
         );
     }
 
