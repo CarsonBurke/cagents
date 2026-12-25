@@ -1556,8 +1556,8 @@ cagents automation run FIRING_ID
 ```
 
 **Show changes** in an automation's details, or `automation audit`, lists each
-change, pause and recovery, with when and why it happened and whether it was you or
-cagents.
+change, pause and recovery, with when and why it happened and whether it was you,
+an agent or cagents. An agent is named by its session ID.
 
 When an automation is paused because of its folder, `show` says so, and with
 `--json` in `paused_because`. If the folder now at its path is the right one,
@@ -1570,7 +1570,12 @@ whose answer was lost; a new one means a new run.
 [Automations for scripts](agent-execution.md#automations) has the definition file,
 pages and JSON.
 
-An agent can't create or change an automation. It can ask you to:
+An agent on this computer with Full approvals can do all of this too, with the same
+commands. What it changes, starts or answers is recorded as its own doing. What
+counts is its approvals when it runs the command: once you lower them, it can't. The
+automations it made keep running until you pause or remove them.
+
+Any other agent can't create or change an automation. It can ask you to:
 
 ```sh
 cagents automation propose --request-id UUID --definition automation.json --wait
@@ -1584,7 +1589,7 @@ scheduled work?** with the prompt, schedule, directory, channel, account, model,
 permissions and any command it runs first. It also says when runs won't show in
 the window by themselves. Hidden characters are written out, such as `\u{200b}`.
 **Approve and enable** creates the automation; **Decline** creates nothing. The agent
-is told which you chose.
+is told the answer.
 
 You can also answer from a terminal:
 
@@ -1600,7 +1605,9 @@ shows all that one request would run: its instructions, shell precheck, schedule
 and timezone, directory, channel, account, model and permissions, and the chat
 that asked. `approve` and `decline` take the revision shown there. If the request
 is at another revision, nothing is decided and you are told to look at it again.
-Agents can't use these commands to list or answer requests.
+An agent on this computer with Full approvals can list and answer requests with these
+commands too, and the request then says which agent answered. Other agents can only
+read their own, with `cagents automation proposal REQUEST_ID`.
 
 ### Automations that answer permission prompts
 
