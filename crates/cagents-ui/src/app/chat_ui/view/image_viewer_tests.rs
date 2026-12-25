@@ -1937,6 +1937,51 @@ fn enter_held_on_close_leaves_the_draft_unsent() {
     );
 }
 
+/// A key that closes an image, pressed twice, sends no draft from the message
+/// box the keyboard goes to. After a click the next key is one of its own.
+#[test]
+fn a_key_that_closes_an_image_twice_sends_no_draft() {
+    use crate::app::tests::Keyboard;
+    for clicked in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.chat_enter_sends = true;
+        let (card, target) = viewing_one(&mut app);
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("Half a message"));
+        let composer = card_control_id(card, "chat-composer");
+        let mut window = Keyboard::new(&mut app);
+        if clicked {
+            window.click(&composer);
+        }
+        window.focus(&viewer_focus(card));
+        // As the viewer says before the next frame.
+        window.update(Message::ChatUi(Action::ImageKeyboard(
+            target,
+            Some(ViewerFocus::Command),
+        )));
+        if clicked {
+            window.update(Message::ChatUi(Action::CloseImage(ViewerHost::Pane(
+                target,
+            ))));
+        } else {
+            window.press(Named::Escape);
+        }
+        assert!(window.app.image_viewer(ViewerHost::Pane(target)).is_none());
+        assert_eq!(window.focused(), Some(composer));
+        let rests = chat_runtime(window.app, card).composer_keys_rest();
+        assert_eq!(rests, !clicked);
+        if clicked {
+            continue;
+        }
+
+        window.press(Named::Enter);
+        let runtime = chat_runtime(window.app, card);
+        assert_eq!(runtime.composer.text().trim_end(), "Half a message");
+        assert!(runtime.queued.is_none());
+    }
+}
+
 /// A held Tab that reaches the composer moves on past it, as through any
 /// other control: only the keys the composer would act on are held back.
 #[test]

@@ -404,18 +404,32 @@ mod tests {
                 text(item).unwrap()
             );
         }
-        let removed = source(&state, "child", 63);
+        let removed = source(&state, "child", 0);
+        let kept = source(&state, "child", 1);
+        // A long row gives up its middle before others go, and what is left of
+        // it isn't its whole text.
         full(&mut state, "child", "large", &"z".repeat(MAX_BYTES));
-        assert_eq!(state.subagents[0].items.len(), 1);
-        assert_eq!(state.text_copy_sources.children["child"].len(), 1);
+        assert_eq!(state.subagents[0].items.len(), 64);
+        assert_eq!(state.text_copy_sources.children["child"].len(), 64);
+        assert!(state.subagents[0].items[63].content.byte_len() < MAX_BYTES);
+        assert!(state.text_copy_sources.children["child"][63].is_none());
         assert!(read(&state, &removed, 0).is_err());
-        assert_eq!(
-            read(&state, &source(&state, "child", 0), 0)
-                .unwrap()
-                .text
-                .len(),
-            MAX_BYTES
-        );
+        assert_eq!(read(&state, &kept, 0).unwrap().text, "x");
+        // Rows too short to cut go by their age.
+        let page = "y".repeat(MAX_BYTES / 3);
+        full(&mut state, "child", "page-0", &page);
+        full(&mut state, "child", "page-1", &page);
+        assert_eq!(state.subagents[0].items.len(), 2);
+        assert_eq!(state.text_copy_sources.children["child"].len(), 2);
+        assert!(read(&state, &kept, 0).is_err());
+        for index in 0..2 {
+            assert_eq!(
+                read(&state, &source(&state, "child", index), 0)
+                    .unwrap()
+                    .text,
+                page
+            );
+        }
     }
 
     #[test]

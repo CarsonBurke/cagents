@@ -9,6 +9,7 @@ import runpy
 import socket
 import threading
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -650,6 +651,27 @@ class CodexToolRowsFixture(unittest.TestCase):
             [resumed] = restored.request({"id": 6, "method": "thread/resume", "params": {
                 "threadId": restored.thread}}, home)
             self.assertEqual(resumed["result"]["reasoningEffort"], "low")
+
+    def test_chosen_permissions_are_kept_for_a_resumed_thread(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            scenario = PEER["Scenario"]()
+            [started] = scenario.request({"id": 1, "method": "thread/start", "params": {}}, home)
+            self.assertEqual(started["result"]["sandbox"], {"type": "readOnly"})
+            chosen = {"approvalPolicy": "never", "sandboxPolicy": {"type": "workspaceWrite"}}
+            self.assertEqual(
+                scenario.request({"id": 2, "method": "thread/settings/update",
+                                  "params": {"threadId": scenario.thread, **chosen}}, home),
+                [{"id": 2, "result": {}},
+                 {"method": "thread/settings/updated", "params": {
+                     "threadId": scenario.thread, "threadSettings": {
+                         **chosen, "model": scenario.model, "effort": scenario.reasoning}}}])
+            restored = PEER["Scenario"]()
+            restored.restore(scenario.state())
+            [resumed] = restored.request({"id": 3, "method": "thread/resume", "params": {
+                "threadId": restored.thread}}, home)
+            self.assertEqual(resumed["result"]["approvalPolicy"], "never")
+            self.assertEqual(resumed["result"]["sandbox"], {"type": "workspaceWrite"})
 
     def test_a_configured_model_is_what_runs_though_model_list_flags_another(self):
         import json
@@ -1315,6 +1337,37 @@ class CodexToolRowsFixture(unittest.TestCase):
                 self.assertTrue(done.wait(HANG_GUARD), "the server outlived its crash")
         self.assertEqual(endings, [asked])
         self.assertFalse(any(frame.get("method") == "turn/completed" for frame in sent))
+
+    def test_a_held_resume_is_reported_and_answers_once_released(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            held = Path(home, "fixture-hold-thread-resume")
+            held.touch()
+            with self.connected_peer(False, home) as (client, _done):
+                def ask(identifier, method, **params):
+                    client.sendall(PEER["transport"].frame(
+                        {"id": identifier, "method": method, "params": params}))
+
+                def heard():
+                    return PEER["transport"].receive(client, lambda _payload: None)
+
+                ask(1, "thread/start", cwd=home)
+                while (started := heard()).get("id") != 1:
+                    pass
+                thread = started["result"]["thread"]["id"]
+                ask(2, "thread/resume", threadId=thread)
+                deadline = time.monotonic() + HANG_GUARD
+                while held.read_text() != f"{thread}\n":
+                    self.assertLess(time.monotonic(), deadline, "the peer never reported the resume")
+                    time.sleep(0.01)
+                client.settimeout(0.05)
+                with self.assertRaises(TimeoutError):
+                    client.recv(1)
+                client.settimeout(HANG_GUARD)
+                held.unlink()
+                while (resumed := heard()).get("id") != 2:
+                    pass
+                self.assertEqual(resumed["result"]["thread"]["id"], thread)
 
     def test_never_confirm_close_does_not_hold_a_disconnected_peer(self):
         with self.connected_peer(True) as (client, done):
