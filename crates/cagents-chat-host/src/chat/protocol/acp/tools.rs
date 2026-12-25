@@ -13,6 +13,7 @@ use crate::chat::{self, ChangeKind, CommandAction, FileChange, ItemContent, Tool
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Component, Path};
 
 /// The same bound the OMP and Codex adapters put on the calls they keep, so
 /// a long session does not carry the arguments of every call it ever made.
@@ -166,6 +167,38 @@ impl Calls {
         self.calls
             .get(id)
             .is_none_or(|call| call.title.is_empty() && call.name.is_empty())
+    }
+
+    /// Whether the call `id` shows every change it would make, and makes them
+    /// only to a project's own files in `folder`: it runs and deletes nothing,
+    /// and leaves alone what tells Git or an agent what to run or to allow.
+    pub fn only_edits_in(&self, id: &str, folder: &Path) -> bool {
+        let Some(body) = self
+            .calls
+            .get(id)
+            .filter(|call| call.kind == "edit" && !call.declined)
+            .and_then(|call| self.bodies.load(&call.body))
+        else {
+            return false;
+        };
+        let Some(changes) = body.diffs.as_ref().filter(|changes| !changes.is_empty()) else {
+            return false;
+        };
+        let Ok(folder) = std::fs::canonicalize(folder) else {
+            return false;
+        };
+        body.diffs_left_out == 0
+            && body.locations_left_out == 0
+            && body.unread == 0
+            && asked_command(&body.input_value()).is_none()
+            && changes
+                .iter()
+                .all(|change| matches!(change.kind, ChangeKind::Added | ChangeKind::Updated))
+            && changes
+                .iter()
+                .map(|change| change.path.as_str())
+                .chain(body.locations.iter().map(String::as_str))
+                .all(|path| is_own_file(Path::new(path), &folder))
     }
 
     pub fn waiting(&mut self, id: &str, open: bool) {
@@ -958,6 +991,42 @@ fn asked_command(input: &Value) -> Option<(String, &'static [&'static str])> {
         .map(|line| (line.to_owned(), LINE))
         .filter(|(line, _)| !line.trim().is_empty())
         .or_else(|| command_line(input))
+}
+
+/// Whether `path` leads, through whatever links are on the way, to a file in
+/// the real `folder` that isn't in a directory Git or an agent is set up in.
+fn is_own_file(path: &Path, folder: &Path) -> bool {
+    const SETUP: &[&str] = &[".git", ".gemini", ".agents", ".agent", ".claude", ".codex"];
+    if !path.is_absolute() {
+        return false;
+    }
+    // A file it adds may be the first in its directories.
+    let mut real = None;
+    for place in path.ancestors() {
+        match std::fs::symlink_metadata(place) {
+            // A link that leads nowhere is followed by whoever writes to it.
+            Ok(_) => {
+                real = std::fs::canonicalize(place).ok().map(|real| (place, real));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    let Some((place, real)) = real else {
+        return false;
+    };
+    let Ok(added) = path.strip_prefix(place) else {
+        return false;
+    };
+    let plain = |path: &Path| {
+        path.components().all(|part| {
+            matches!(part, Component::Normal(name)
+                if !SETUP.iter().any(|setup| name.eq_ignore_ascii_case(setup)))
+        })
+    };
+    real.strip_prefix(folder)
+        .is_ok_and(|within| plain(within) && plain(added))
 }
 
 /// Whether an input holds a command and nothing else.

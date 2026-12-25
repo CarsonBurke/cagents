@@ -508,6 +508,10 @@ impl Acp {
 }
 
 impl Adapter for Acp {
+    fn project_is_on(&mut self) {
+        self.subagents_may_edit = true;
+    }
+
     fn expendable_write(&self, frame: &Value) -> bool {
         frame["method"] == "session/list"
             && frame["id"]
@@ -1015,6 +1019,10 @@ impl Adapter for Acp {
                 permission::mode_not_changed(&why)
             }
         });
+        if restarted.is_err() {
+            // It goes on in a mode the person chose to leave.
+            self.subagents_may_edit = false;
+        }
         if restarted.is_err() && !self.queued.is_empty() && !self.queue_held {
             // The turn this change waited on held the queue back for it.
             self.activity.set_reserved(true);

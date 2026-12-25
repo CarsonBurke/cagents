@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 impl Acp {
     pub(super) fn respond(&mut self, id: u64, outcome: Result<&Value, &Value>, step: &mut Step) {
@@ -328,6 +329,25 @@ impl Acp {
         }
         if background {
             step.events.extend(self.subagents.reopen_request(&call_id));
+        }
+        // One that outlived its turn may have been stopped with it.
+        if live
+            && !background
+            && subagent.is_some()
+            && call["kind"] == "edit"
+            && let Some(once) = &allows
+            && self.approves_edits_unasked()
+            && self
+                .subagents
+                .calls(&call_id)
+                .is_some_and(|calls| calls.only_edits_in(&call_id, Path::new(&self.cwd)))
+        {
+            tracing::debug!(call = %call_id, "Approved a subagent's edit as the conversation's own");
+            step.writes.push(rpc::result(
+                rpc,
+                json!({"outcome": {"outcome": "selected", "optionId": once}}),
+            ));
+            return;
         }
         if live && !call_id.is_empty() && subagent.is_none() && !known_parent_call {
             self.observe_prompt_work(&mut step.events);

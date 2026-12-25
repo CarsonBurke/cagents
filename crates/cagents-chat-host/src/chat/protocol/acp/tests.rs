@@ -1,5 +1,6 @@
 use super::*;
 use crate::chat::{ChangeKind, CommandAction, Phase, ToolStatus};
+use std::path::Path;
 
 mod detached_children;
 
@@ -8970,6 +8971,256 @@ fn stopping_while_a_subagent_asks_stops_it() {
                 && *id == step_id
                 && *status != ToolStatus::Running)
     );
+}
+
+/// The same with a turn whose subagent works.
+fn bypassed(home: &Path, arguments: &[&str]) -> (Acp, String) {
+    let (mut acp, session) = bypassed_at_rest(home, arguments);
+    has_a_subagent_work(&mut acp, &session, "call_1");
+    (acp, session)
+}
+
+/// A ready Antigravity conversation that approves everything, in a project
+/// under `home`.
+fn bypassed_at_rest(home: &Path, arguments: &[&str]) -> (Acp, String) {
+    let switch = crate::agent::antigravity::BYPASS_SWITCH;
+    let mut launch = antigravity_launch(home, &[&[switch], arguments].concat());
+    launch.session_id = None;
+    let startup = antigravity::startup_following_choice(&launch, None, false, false).unwrap();
+    let (spec, mut acp) = prepare_startup(&antigravity::PROFILE, &launch, startup, None).unwrap();
+    acp.bypass_restrictions = antigravity::bypass_restrictions(&launch, &spec.arguments);
+    assert!(acp.bypass);
+    acp.project_is_on();
+    let project = home.join("project");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    acp.cwd = project.to_str().unwrap().to_owned();
+    let session = ready(&mut acp);
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "config_option_update", "configOptions": mode_options("accept-edits")}),
+    ))
+    .unwrap();
+    (acp, session)
+}
+
+/// Returns the prompt that began the turn.
+fn has_a_subagent_work(acp: &mut Acp, session: &str, call: &str) -> Value {
+    let asked = prompt(acp, "Have a subagent build it.");
+    acp.receive(update(
+        session,
+        invoke(call, "Builder", "Fix it.", "in_progress"),
+    ))
+    .unwrap();
+    asked
+}
+
+fn mode_options(mode: &str) -> Value {
+    let mut options = agy_new()["configOptions"].clone();
+    options[2]["currentValue"] = json!(mode);
+    options
+}
+
+/// The subagent's call that edits the file `path`, from the project's folder.
+fn child_edit(acp: &Acp, call: &str, path: &str) -> Value {
+    let path = Path::new(&acp.cwd).join(path);
+    json!({"sessionUpdate": "tool_call", "toolCallId": format!("{CHILD}:{call}"),
+        "kind": "edit", "title": "File notes.md", "status": "pending",
+        "locations": [{"path": path}],
+        "content": [{"type": "diff", "path": path, "oldText": "a\n", "newText": "b\n"}]})
+}
+
+/// The answer to the request `id`, or `None` where the reader is asked.
+fn answered_unasked(step: &Step, id: &str) -> Option<Value> {
+    let shown = step
+        .events
+        .iter()
+        .any(|event| matches!(event, Event::Request(_)));
+    let answer = step.writes.iter().find(|write| write["id"] == id);
+    assert_ne!(shown, answer.is_some(), "{step:?}");
+    answer.map(|answer| answer["result"]["outcome"].clone())
+}
+
+/// Antigravity doesn't hold the bypass its conversation was started with for
+/// the subagents it starts. Their edits are approved one at a time, each under
+/// its own request.
+#[test]
+fn a_subagents_edits_are_approved_where_the_conversation_approves_everything() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut acp, session) = bypassed(home.path(), &[]);
+    // A command it asks for is one that the switch doesn't cover.
+    let command = child_command(CHILD, "call_2", "make all", "pending");
+    let step = acp.receive(asks(&session, "41", command)).unwrap();
+    assert_eq!(answered_unasked(&step, "41"), None);
+    for (id, path) in [("42", "notes.md"), ("43", ".worktrees/one/src/new.rs")] {
+        let edit = child_edit(&acp, id, path);
+        let step = acp.receive(asks(&session, id, edit)).unwrap();
+        assert_eq!(
+            answered_unasked(&step, id),
+            Some(json!({"outcome": "selected", "optionId": "allow"}))
+        );
+        assert_eq!(step.writes.len(), 1);
+        assert!(
+            !step
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Waiting(_)))
+        );
+    }
+    // The command still waits for its own answer.
+    assert_eq!(acp.permissions.len(), 1);
+    let request = acp.permissions.keys().next().unwrap().clone();
+    let step = acp
+        .command(Command::Answer {
+            request_id: request,
+            action: "deny".into(),
+            answers: Default::default(),
+        })
+        .unwrap();
+    assert_eq!(only_write(&step)["id"], "41");
+    assert_eq!(only_write(&step)["result"]["outcome"]["optionId"], "deny");
+}
+
+/// Asserts that `acp` shows its reader the subagent's edit `edit`.
+fn asks_about(acp: &mut Acp, session: &str, edit: Value, why: &str) {
+    let step = acp.receive(asks(session, "9", edit)).unwrap();
+    assert_eq!(answered_unasked(&step, "9"), None, "{why}");
+}
+
+/// The reader is asked wherever the conversation doesn't approve edits by
+/// itself.
+#[test]
+fn a_subagents_edits_ask_where_anything_restricts_the_conversation() {
+    type Change = fn(&mut Acp, &str);
+    let changes: [(&str, Change); 5] = [
+        ("started to ask", |acp, _| acp.bypass = false),
+        ("its project may be off", |acp, _| {
+            acp.subagents_may_edit = false;
+        }),
+        ("it plans", |acp, session| {
+            acp.receive(update(
+                session,
+                json!({"sessionUpdate": "config_option_update",
+                    "configOptions": mode_options("plan")}),
+            ))
+            .unwrap();
+        }),
+        ("it is about to ask", |acp, _| {
+            acp.command(Command::SetPermissionMode {
+                mode: "default".into(),
+            })
+            .unwrap();
+        }),
+        ("its launch isn't known", |acp, _| {
+            acp.antigravity_launch = None;
+        }),
+    ];
+    for (why, change) in changes {
+        let home = tempfile::tempdir().unwrap();
+        let (mut acp, session) = bypassed(home.path(), &[]);
+        change(&mut acp, &session);
+        let edit = child_edit(&acp, "e", "notes.md");
+        asks_about(&mut acp, &session, edit, why);
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (mut acp, session) = bypassed_at_rest(home.path(), &[]);
+    let asked = has_a_subagent_work(&mut acp, &session, "call_1");
+    acp.receive(reply(&asked, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    let edit = child_edit(&acp, "e", "notes.md");
+    asks_about(&mut acp, &session, edit, "its turn ended");
+    // It goes on in the mode it was started in, which nobody chose to keep.
+    let (mut acp, session) = bypassed_at_rest(home.path(), &[]);
+    let launch = acp.antigravity_launch.take();
+    acp.restart_to = Some("default".into());
+    assert!(acp.take_restart().is_some_and(|restart| restart.is_err()));
+    acp.antigravity_launch = launch;
+    has_a_subagent_work(&mut acp, &session, "call_1");
+    let edit = child_edit(&acp, "e", "notes.md");
+    asks_about(&mut acp, &session, edit, "it couldn't leave the bypass");
+    // The account's settings, as it started and as they are now.
+    for settings in [
+        r#"{"enableTerminalSandbox": true}"#,
+        r#"{"permissions": {"ask": ["write_file(*)"]}}"#,
+        r#"{"permissions": {"deny": ["command(rm)"]}}"#,
+        "{",
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        save_antigravity_settings(home.path(), settings);
+        let (mut acp, session) = bypassed(home.path(), &[]);
+        std::fs::remove_file(crate::agent::antigravity::settings_path(None, home.path())).unwrap();
+        let edit = child_edit(&acp, "e", "notes.md");
+        asks_about(&mut acp, &session, edit, settings);
+
+        let (mut acp, session) = bypassed(home.path(), &[]);
+        save_antigravity_settings(home.path(), settings);
+        let edit = child_edit(&acp, "e", "notes.md");
+        asks_about(&mut acp, &session, edit, settings);
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (mut acp, session) = bypassed(home.path(), &["--sandbox"]);
+    let edit = child_edit(&acp, "e", "notes.md");
+    asks_about(&mut acp, &session, edit, "a sandbox");
+}
+
+/// Only an edit of the project's own files, with all it changes in sight, is
+/// one that the conversation makes without asking.
+#[test]
+fn a_subagents_edits_ask_where_they_are_more_than_edits_of_the_project() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("elsewhere")).unwrap();
+    let (mut acp, session) = bypassed(home.path(), &[]);
+    let project = std::path::PathBuf::from(&acp.cwd);
+    std::os::unix::fs::symlink(home.path().join("elsewhere"), project.join("out")).unwrap();
+    std::os::unix::fs::symlink(home.path().join("missing"), project.join("nowhere")).unwrap();
+    for path in [
+        "../elsewhere/notes.md",
+        "new/../../elsewhere/notes.md",
+        "out/notes.md",
+        "nowhere",
+        ".git/hooks/pre-commit",
+        "crate/.gemini/settings.json",
+        ".Claude/settings.json",
+        "/etc/hosts",
+    ] {
+        let edit = child_edit(&acp, path, path);
+        asks_about(&mut acp, &session, edit, path);
+    }
+    type Change = fn(&mut Value);
+    let changes: [(&str, Change); 8] = [
+        ("a command", |edit| {
+            edit["rawInput"] = json!({"CommandLine": "make all"});
+        }),
+        ("another kind", |edit| edit["kind"] = json!("delete")),
+        ("no kind", |edit| {
+            edit.as_object_mut().unwrap().remove("kind");
+        }),
+        ("no change", |edit| edit["content"] = json!([])),
+        ("a file emptied", |edit| {
+            edit["content"][0]["newText"] = json!("");
+        }),
+        ("something unreadable", |edit| {
+            let content = edit["content"].as_array_mut().unwrap();
+            content.push(json!({"type": "terminal", "terminalId": "1"}));
+        }),
+        ("another place", |edit| {
+            let locations = edit["locations"].as_array_mut().unwrap();
+            locations.push(json!({"path": "/etc/hosts"}));
+        }),
+        // Its agent decides what the conversation itself asks about.
+        ("the conversation's own", |edit| {
+            edit["toolCallId"] = json!("call_7");
+        }),
+    ];
+    for (why, change) in changes {
+        let mut edit = child_edit(&acp, why, "notes.md");
+        change(&mut edit);
+        asks_about(&mut acp, &session, edit, why);
+    }
+    // Allowed for longer is more than was asked.
+    let mut lasting = asks(&session, "9", child_edit(&acp, "lasting", "notes.md"));
+    lasting["params"]["options"][0]["kind"] = json!("allow_always");
+    let step = acp.receive(lasting).unwrap();
+    assert_eq!(answered_unasked(&step, "9"), None);
 }
 
 /// Beyond the children and calls it keeps, the oldest are forgotten, and
