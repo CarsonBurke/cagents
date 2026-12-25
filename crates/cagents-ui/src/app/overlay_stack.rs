@@ -27,6 +27,9 @@ pub(super) struct Dialogs {
     /// be saved, once that alone keeps it open.
     pub(super) close_save_error: Option<String>,
     pub(super) automation_close_generation: u64,
+    /// The update the question above holds, when it isn't a close: it goes on
+    /// once the person lets go of what it loses.
+    pub(super) update_losing_changes: Option<update_ui::Action>,
 }
 
 /// Asks what to do with `window`, which couldn't be saved for `error`. That
@@ -751,6 +754,9 @@ impl Cagents {
 
     fn transient_work_close_dialog_view(&self) -> Option<Element<'_, Message>> {
         let window = self.dialogs.transient_work_close?;
+        if self.dialogs.update_losing_changes.is_some() {
+            return Some(self.update_losing_changes_dialog());
+        }
         if let Some(error) = &self.dialogs.close_save_error {
             return Some(close_without_saving_dialog(window, error));
         }
@@ -829,7 +835,7 @@ impl Cagents {
         }
         let (title, detail) = if let Some(blocker) = self.window_close_transient_blocker() {
             ("Keep unsaved work before closing", Cow::Borrowed(blocker))
-        } else if let Some(lost) = self.unsent_changes_at_close() {
+        } else if let Some(lost) = self.unsent_changes_lost_by(LeavingBy::Close) {
             controls.push(
                 crate::ui_controls::button::destructive("Close anyway")
                     .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
@@ -861,6 +867,46 @@ impl Cagents {
             Some(Message::CancelTransientWorkClose),
             1.0,
         ))
+    }
+
+    /// Asks only about what the update would lose. Drafts that hold an update
+    /// up are named before it is asked, and an update keeps the others.
+    fn update_losing_changes_dialog(&self) -> Element<'_, Message> {
+        let confirm =
+            Message::DiscardUnsentChangesAndClose(self.dialogs.automation_close_generation);
+        let (title, detail, update) = match self.unsent_changes_lost_by(LeavingBy::Update) {
+            Some(lost) => (
+                "Update before your changes are saved?",
+                Cow::Owned(lost),
+                crate::ui_controls::button::destructive("Update anyway"),
+            ),
+            None => (
+                "Nothing is waiting to be saved now",
+                Cow::Borrowed("You can go on with the update."),
+                crate::ui_controls::button::primary("Update"),
+            ),
+        };
+        dialog_ui::overlay(
+            dialog_ui::confirmation_surface(
+                dialog_ui::Question::CloseWithUnsavedWork,
+                widget::column::with_children(vec![
+                    design::title(title).into(),
+                    notice_detail(detail),
+                ])
+                .spacing(space::M),
+                dialog_ui::confirmation_actions(
+                    crate::ui_controls::button::secondary("Don't update yet")
+                        .id(widget::Id::new(TRANSIENT_CLOSE_CANCEL))
+                        .on_press(Message::CancelTransientWorkClose),
+                    update
+                        .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
+                        .on_press(confirm),
+                ),
+                480.0,
+            ),
+            Some(Message::CancelTransientWorkClose),
+            1.0,
+        )
     }
 
     fn settings_reset_dialog_view(&self) -> Option<Element<'_, Message>> {
