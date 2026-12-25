@@ -2680,9 +2680,14 @@ fn terminal_output(
                 human,
             })
         }
-        TerminalCommand::Write { terminal_id, text } => {
+        TerminalCommand::Write {
+            terminal_id,
+            text,
+            file,
+            enter,
+        } => {
+            let bytes = terminal_input(text, file, enter)?;
             let terminal_id = channels::terminal_id(&mut client, terminal_id)?;
-            let bytes = text.into_bytes();
             client
                 .write_awaiting_approval(terminal_id, bytes)
                 .map_err(protocol_error)?;
@@ -2987,6 +2992,36 @@ fn terminal_command_mutates(command: &TerminalCommand) -> bool {
         | TerminalCommand::Snapshot { .. }
         | TerminalCommand::Wait { .. } => false,
     }
+}
+
+/// What `terminal write` types: its text, then Enter where asked for, which a
+/// line break ending text read from a file does not come before.
+fn terminal_input(
+    text: Option<String>,
+    file: Option<PathBuf>,
+    enter: bool,
+) -> Result<Vec<u8>, AppError> {
+    let mut text = if text.is_none() && file.is_none() {
+        String::new()
+    } else {
+        agents::read_text(
+            text,
+            file,
+            "text",
+            "Give the text, --file FILE, or - to read standard input",
+            cagents::terminal::ipc::MAX_INPUT_BYTES - 1,
+        )?
+    };
+    if enter {
+        if text.ends_with('\n') {
+            text.pop();
+            if text.ends_with('\r') {
+                text.pop();
+            }
+        }
+        text.push('\r');
+    }
+    Ok(text.into_bytes())
 }
 
 fn project_command_mutates(command: &ProjectCommand) -> bool {

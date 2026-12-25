@@ -117,18 +117,28 @@ pub(super) fn inbox(arguments: InboxArgs) -> Result<CommandOutput, AppError> {
     } else {
         client.read(query)?
     };
+    Ok(new_messages(&messages, arguments.wait))
+}
+
+/// What `inbox` prints of the new `messages`. None after having `waited` is
+/// a wait that ran out.
+fn new_messages(messages: &[Message], waited: bool) -> CommandOutput {
+    let mut data = json!({ "messages": messages });
     let human = if messages.is_empty() {
+        if waited {
+            data["outcome"] = json!("timed_out");
+        }
         "No new messages".to_owned()
     } else {
         let mut lines: Vec<_> = messages.iter().map(message_lines).collect();
-        lines.push(reply_hint(&super::format::program(), &messages));
+        lines.push(reply_hint(&super::format::program(), messages));
         lines.join("\n\n")
     };
-    Ok(CommandOutput {
+    CommandOutput {
         command: "inbox",
         human,
-        data: json!({ "messages": messages }),
-    })
+        data,
+    }
 }
 
 /// The lines of a received message's body `inbox --all` shows unless given
@@ -266,6 +276,7 @@ fn converse(
     // The daemon holds no reply for an asker no one can answer yet.
     if sent.message.wait_until_ms.is_none() {
         data["replies"] = json!([]);
+        data["outcome"] = json!("pending");
         return Ok(CommandOutput {
             command,
             human: format!(
@@ -306,16 +317,17 @@ fn converse(
                 data,
             })
         }
-        None => Err(AppError::new(
-            "timeout",
-            format!(
+        None => Err(AppError {
+            kind: "timeout",
+            message: format!(
                 "{}\nNo reply within {timeout} s; a later reply arrives as a message.\n{}",
                 delivery_lines(&handed),
                 super::format::hint(&[
                     (format!("{} inbox", super::format::program()), "reads it",)
                 ])
             ),
-        )),
+            details: Some(json!({ "sent": data })),
+        }),
     }
 }
 
@@ -679,6 +691,12 @@ mod tests {
     fn parse(arguments: &[&str]) -> Result<TopCommand, clap::Error> {
         Cli::try_parse_from(std::iter::once("cagents").chain(arguments.iter().copied()))
             .map(|cli| cli.command)
+    }
+
+    #[test]
+    fn only_a_wait_that_ran_out_is_no_success() {
+        assert_eq!(new_messages(&[], true).data["outcome"], "timed_out");
+        assert!(new_messages(&[], false).data.get("outcome").is_none());
     }
 
     #[test]

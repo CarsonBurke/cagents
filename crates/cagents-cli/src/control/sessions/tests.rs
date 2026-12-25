@@ -618,6 +618,28 @@ fn a_session_says_which_command_goes_on() {
     }
 }
 
+/// What a waiting session asks is said in every form of a listing, until it
+/// exits.
+#[test]
+fn a_session_says_what_it_asks() {
+    let mut member = live(entry());
+    member.session.state = ActivityState::Approval;
+    member.request = Some(
+        serde_json::from_value(json!({"kind": "Approval", "summary": "Run cargo test?"})).unwrap(),
+    );
+    assert_eq!(
+        session_row(&member, None, Detail::Sparse, 0)["needs"],
+        "Run cargo test?"
+    );
+    assert!(context(&Row::from(&member), 8, false, None, 0).contains("needs: Run cargo test?"));
+    member.exited = true;
+    assert!(
+        session_row(&member, None, Detail::Sparse, 0)
+            .get("needs")
+            .is_none()
+    );
+}
+
 /// The state a listing names is what the daemon knows, not only what the
 /// provider last said; an older daemon can't say, and then it is that.
 #[test]

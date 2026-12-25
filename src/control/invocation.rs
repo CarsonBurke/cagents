@@ -46,6 +46,12 @@ pub(crate) fn reads_stdin(argv: &[String]) -> bool {
         TopCommand::Agent {
             command: AgentCommand::Spawn { prompt, .. } | AgentCommand::Send { prompt, .. },
         } => prompt.reads_stdin(),
+        TopCommand::Terminal {
+            command: TerminalCommand::Write { text, file, .. },
+        } => {
+            text.as_deref().is_some_and(standard_input)
+                || file.as_deref().is_some_and(standard_input)
+        }
         TopCommand::Linear(linear) => linear.reads_stdin(),
         TopCommand::Automation { command } => command.reads_stdin(),
         TopCommand::Command { command } => command.reads_stdin(),
