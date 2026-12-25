@@ -767,7 +767,7 @@ fn asynchronous_discovery_rejects_fifo_and_oversized_workspace_manifests() {
                         })
                     } else {
                         let mut bytes = content.as_bytes().to_vec();
-                        bytes.resize(discovery::MAX_MANIFEST_BYTES + 1, b' ');
+                        bytes.resize(cagents::language_server_root::MAX_MANIFEST_BYTES + 1, b' ');
                         std::fs::write(&manifest, bytes).unwrap();
                         None
                     };
@@ -1260,25 +1260,6 @@ fn workspace_discovery_recognizes_typescript_workspace_conventions() {
             root.path()
         );
     }
-}
-
-#[test]
-fn workspace_jsonc_preserves_strings_and_accepts_comments_and_trailing_commas() {
-    let value = workspace_manifest(
-        br#"{
-            // a normal TypeScript solution configuration
-            "references": [{"path": "packages/a",},],
-            "compilerOptions": {"baseUrl": "https://example.test/a//b",}, /* final comment */
-        }"#
-        .to_vec(),
-        true,
-    )
-    .unwrap();
-    assert_eq!(value["references"][0]["path"], "packages/a");
-    assert_eq!(
-        value["compilerOptions"]["baseUrl"],
-        "https://example.test/a//b"
-    );
 }
 
 #[test]

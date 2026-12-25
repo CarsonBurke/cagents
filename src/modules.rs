@@ -97,6 +97,7 @@ pub mod hidden_text;
 pub mod install_guard;
 use cagents_os::instance_identity;
 pub mod instance;
+pub mod language_server_root;
 pub mod layout_metrics;
 #[cfg(any(feature = "ui", feature = "host"))]
 #[doc(hidden)]

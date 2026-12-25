@@ -2367,8 +2367,6 @@ fn contains_path_provably(worktree: &Path, candidate: &Path) -> bool {
 
 #[cfg(any(test, feature = "test-support"))]
 use discovery::discover_root;
-#[cfg(test)]
-use discovery::workspace_manifest;
 
 // ---------------------------------------------------------------------------
 // Manager

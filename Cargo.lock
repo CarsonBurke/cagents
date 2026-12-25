@@ -1425,7 +1425,6 @@ dependencies = [
  "crossbeam-channel",
  "directories",
  "foldhash 0.2.0",
- "glob",
  "hayro",
  "iced_accessibility",
  "iced_winit",
@@ -1465,7 +1464,6 @@ dependencies = [
  "url",
  "uuid",
  "wayland-client",
- "yaml-rust",
 ]
 
 [[package]]

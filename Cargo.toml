@@ -123,7 +123,6 @@ host = [
     "cagents-os/host",
     "cagents-repository/host",
     "dep:blake3",
-    "dep:yaml-rust",
     "dep:croner",
     "dep:jiff",
     "dep:hmac",
@@ -160,7 +159,6 @@ ui = [
     "dep:rusqlite",
     "dep:tokio",
     "dep:tracing-subscriber",
-    "dep:yaml-rust",
     # As for `host`, what the UI's packages turn on.
     "dep:num-traits",
     "tokio?/signal",
@@ -181,7 +179,6 @@ cagents-os = { path = "crates/cagents-os" }
 cagents-ids = { path = "crates/cagents-ids" }
 # GitHub and repository state, re-exported under their old module paths.
 cagents-repository = { path = "crates/cagents-repository" }
-yaml-rust = { workspace = true, optional = true }
 arc-swap.workspace = true
 async-channel = { workspace = true, optional = true }
 base64.workspace = true
@@ -251,6 +248,7 @@ tungstenite = { workspace = true, features = ["handshake"], optional = true }
 unicode-casefold.workspace = true
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["serde", "v4"] }
+yaml-rust.workspace = true
 zstd = { workspace = true, optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 # System tray over D-Bus. macOS has no tray yet.
