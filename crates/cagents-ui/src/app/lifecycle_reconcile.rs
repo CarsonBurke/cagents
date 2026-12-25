@@ -296,6 +296,11 @@ impl Cagents {
         }
         if let Some(card) = self.workspace.take_widget_focus_request() {
             tasks.push(self.focus_pane_keyboard(card));
+        } else if self.shows_unasked()
+            && let Some(card) = self.workspace.focused()
+        {
+            // A pane out of view would claim the keyboard once scrolled to.
+            self.workspace.discard_widget_focus_request(card);
         }
         tasks.push(self.restore_repository_editor_focus());
         reconcile_now |= self.take_passing_sweep();

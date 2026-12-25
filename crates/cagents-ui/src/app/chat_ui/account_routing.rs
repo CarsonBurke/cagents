@@ -3140,9 +3140,7 @@ impl Cagents {
                 .unwrap_or_else(|| "This account".into());
             let named = self.account_ui.model_label(provider, model);
             let note = if kept {
-                format!(
-                    "{label} doesn't list {named}. Choose another model, or send to try it anyway."
-                )
+                format!("{label} doesn't list {named}. Choose another model.")
             } else {
                 format!("{label} doesn't list {named}, so this chat uses its default model.")
             };

@@ -13,7 +13,7 @@ use std::{
 
 use crate::{
     fs_safety::{self, ResolveError, Root},
-    instance::state_claim::CLAIMS_DIRECTORY,
+    instance::state_claim::{self, CLAIMS_DIRECTORY},
 };
 
 pub const ARCHIVE_DIRECTORY: &str = "retired-device-windows";
@@ -225,15 +225,17 @@ const KNOWN_WINDOW_DB_FILES: &[&str] = &[
 
 /// Safely reap empty `device-*` window directories and stale, closed fresh
 /// (`device-w*`) window directories that are unheld and older than their
-/// respective grace periods. Never touches active windows, named device
-/// windows that still hold a database, windows that hold text the person did
-/// not send, symlinks, foreign-owned entries, or directories containing
-/// unexpected files.
+/// respective grace periods. Never touches active windows, windows a screen
+/// waits to open again or a failed update still can (`reopening`), named
+/// device windows that still hold a database, windows that hold text the
+/// person did not send, symlinks, foreign-owned entries, or directories
+/// containing unexpected files.
 pub(crate) fn reap_stale_device_windows(
     data_dir: &Path,
     runtime_dir: &Path,
     empty_min_age: Duration,
     fresh_min_age: Duration,
+    reopening: &[String],
 ) -> io::Result<usize> {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
@@ -253,94 +255,63 @@ pub(crate) fn reap_stale_device_windows(
     };
     let now = SystemTime::now();
     let claims_dir = data_dir.join(CLAIMS_DIRECTORY);
+    // As claims record it.
+    let runtime = fs::canonicalize(runtime_dir)?;
     let mut reaped = 0;
     for entry in entries {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
         let Some(slot) = name.to_str() else { continue };
-        if !slot.starts_with("device-") || crate::instance::validate_window_slot(slot).is_err() {
+        if !slot.starts_with("device-")
+            || crate::instance::validate_window_slot(slot).is_err()
+            || reopening.iter().any(|name| name == slot)
+        {
             continue;
         }
         let path = entry.path();
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            continue;
+        let due = || {
+            WindowDirectory::read(&path, uid)
+                .filter(|directory| directory.is_due(slot, now, empty_min_age, fresh_min_age))
         };
-        if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        // Before any lock is tried: that would turn away a window that is
+        // taking its own to open.
+        if due().is_none() {
             continue;
         }
-        // Hold the runtime slot lock exclusively (non-blocking) if present, and
-        // never reap while a window holds its runtime lease or .device file.
-        let slot_lock_path = runtime_dir.join(crate::instance::slot_lock_name(slot));
-        let _runtime_lock = match try_lock_if_exists(&slot_lock_path, uid) {
-            Ok(lock) => lock,
-            Err(_) => continue,
+        // Hold every lock that says somebody still has this window, here and
+        // where it was last open.
+        let Ok(_closed) = hold_closed_window(runtime_dir, slot) else {
+            continue;
         };
         let claim_path = claims_dir.join(format!("window.{slot}.lock"));
-        let _claim_lock = match try_lock_if_exists(&claim_path, uid) {
-            Ok(lock) => lock,
-            Err(_) => continue,
-        };
-        let mut modified = Vec::new();
-        let Ok(children) = fs::read_dir(&path) else {
+        let Ok(claim) = try_lock_if_exists(&claim_path, uid) else {
             continue;
         };
-        let mut safe_children = true;
-        for child in children {
-            let Ok(child) = child else {
-                safe_children = false;
-                break;
-            };
-            let Ok(child_meta) = fs::symlink_metadata(child.path()) else {
-                safe_children = false;
-                break;
-            };
-            let child_name = child.file_name();
-            let Some(child_str) = child_name.to_str() else {
-                safe_children = false;
-                break;
-            };
-            if !child_meta.is_file()
-                || child_meta.uid() != uid
-                || !KNOWN_WINDOW_DB_FILES.contains(&child_str)
-            {
-                safe_children = false;
-                break;
-            }
-            modified.push(child_meta.modified().ok());
-        }
-        if !safe_children {
-            continue;
-        }
-        let device_file_present = fs::symlink_metadata(
-            runtime_dir.join(crate::instance::device_identity_file_name(slot)),
-        )
-        .is_ok();
-        if device_file_present {
-            continue;
-        }
-        if modified.is_empty() {
-            if !is_older_than(metadata.modified().ok(), now, empty_min_age) {
-                continue;
-            }
+        let last_runtime = match claim.as_deref().map(state_claim::last_runtime) {
+            Some(Ok(runtime)) => runtime,
+            Some(Err(_)) => continue,
+            None => None,
+        };
+        let _closed_elsewhere = match last_runtime.filter(|last| *last != runtime && last.is_dir())
+        {
+            Some(last) => match hold_closed_window(&last, slot) {
+                Ok(locks) => Some(locks),
+                Err(_) => continue,
+            },
+            None => None,
+        };
+        // Again, as a window can have opened and closed meanwhile.
+        let Some(directory) = due() else { continue };
+        if !directory.saved {
             if fs::remove_dir(&path).is_ok() {
                 reaped += 1;
             }
             continue;
         }
-        // Only single-use fresh device slots (`device-w*`) are auto-reaped when
-        // populated; named scoped device slots can be reopened by name later.
-        if !super::is_fresh_window_slot(slot) {
-            continue;
-        }
-        let newest = modified
-            .into_iter()
-            .flatten()
-            .chain(metadata.modified().ok())
-            .max();
-        if !is_older_than(newest, now, fresh_min_age) {
-            continue;
-        }
-        if may_hold_unsent_text(&path.join(WINDOW_DB_FILE)) {
+        // A window starts with the chat drafts of the one it was opened from,
+        // so those can't keep it for good.
+        let chats = !is_older_than(directory.used, now, UNSENT_CHAT_RETENTION);
+        if may_hold_unsent_text(&path.join(WINDOW_DB_FILE), chats) {
             continue;
         }
         let mut removed_all = true;
@@ -360,10 +331,88 @@ pub(crate) fn reap_stale_device_windows(
     Ok(reaped)
 }
 
+/// How long a closed window is kept for what was typed in its chats, the same
+/// as a closed chat's draft is.
+const UNSENT_CHAT_RETENTION: Duration =
+    Duration::from_millis(crate::model::KeptChatDraft::RETENTION_MS.unsigned_abs());
+
+/// A private window directory with nothing in it but a window's database.
+struct WindowDirectory {
+    /// Whether it holds any of the database's files.
+    saved: bool,
+    /// When its window last wrote to it. Reading a database leaves its `-shm`
+    /// file new, so that one's time says nothing.
+    used: Option<SystemTime>,
+}
+
+impl WindowDirectory {
+    fn read(path: &Path, uid: libc::uid_t) -> Option<Self> {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+            return None;
+        }
+        let mut directory = Self {
+            saved: false,
+            used: metadata.modified().ok(),
+        };
+        for child in fs::read_dir(path).ok()? {
+            let child = child.ok()?;
+            let metadata = fs::symlink_metadata(child.path()).ok()?;
+            let name = child.file_name();
+            if !metadata.is_file()
+                || metadata.uid() != uid
+                || !KNOWN_WINDOW_DB_FILES.contains(&name.to_str()?)
+            {
+                return None;
+            }
+            directory.saved = true;
+            if name != "sessions.sqlite3-shm" {
+                directory.used = directory.used.max(metadata.modified().ok());
+            }
+        }
+        Some(directory)
+    }
+
+    /// Only single-use fresh device slots (`device-w*`) go with what they
+    /// saved; named scoped device slots can be reopened by name later.
+    fn is_due(
+        &self,
+        slot: &str,
+        now: SystemTime,
+        empty_min_age: Duration,
+        fresh_min_age: Duration,
+    ) -> bool {
+        if self.saved {
+            super::is_fresh_window_slot(slot) && is_older_than(self.used, now, fresh_min_age)
+        } else {
+            is_older_than(self.used, now, empty_min_age)
+        }
+    }
+}
+
+/// Holds what an open window `slot` holds in `runtime`, and what the screen
+/// that waits to open it does. Fails while either is held, or while an update
+/// is to open the window again. Locks that don't exist yet, as after a
+/// restart, are made, so that neither can be taken meanwhile.
+fn hold_closed_window(runtime: &Path, slot: &str) -> io::Result<[crate::instance::OwnedLock; 2]> {
+    let hold = |name: String| {
+        crate::instance::owned_lock(&runtime.join(name), libc::LOCK_EX | libc::LOCK_NB)
+    };
+    // The screen's comes first: the window it opens may be taking its own now.
+    let screen = hold(crate::instance::device_reconnect_lock_name(slot))?;
+    let window = hold(crate::instance::slot_lock_name(slot))?;
+    match fs::symlink_metadata(runtime.join(crate::instance::device_identity_file_name(slot))) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok([screen, window]),
+        Err(error) => Err(error),
+        Ok(_) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+    }
+}
+
 /// Whether the window database at `path` holds something typed and not sent,
-/// or can't be read to tell. One that is no database holds nothing.
+/// in its chats too with `chats`, or can't be read to tell. One that is no
+/// database holds nothing.
 #[cfg(any(feature = "ui", feature = "host"))]
-fn may_hold_unsent_text(path: &Path) -> bool {
+fn may_hold_unsent_text(path: &Path, chats: bool) -> bool {
     use rusqlite::{Connection, OpenFlags};
     use std::io::Read;
 
@@ -378,7 +427,7 @@ fn may_hold_unsent_text(path: &Path) -> bool {
             );
         }
     }
-    let read = || -> rusqlite::Result<Vec<String>> {
+    let read = || -> rusqlite::Result<bool> {
         let connection = Connection::open_with_flags(
             crate::secure_file::sqlite_path(path),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -386,23 +435,35 @@ fn may_hold_unsent_text(path: &Path) -> bool {
         let mut statement = connection.prepare(
             "SELECT value FROM metadata WHERE key LIKE 'workspace:%:navigation:unsent_text'",
         )?;
-        let values = statement
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(values)
-    };
-    !read().is_ok_and(|values| {
-        values.iter().all(|value| {
-            serde_json::from_str::<crate::model::UnsentText>(value)
+        let outside_chats = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if outside_chats.iter().any(|value| {
+            !serde_json::from_str::<crate::model::UnsentText>(value)
                 .is_ok_and(|unsent| unsent.is_empty())
-        })
-    })
+        }) {
+            return Ok(true);
+        }
+        if chats {
+            let mut statement = connection.prepare(
+                "SELECT EXISTS(SELECT 1 FROM metadata
+                 WHERE key LIKE 'workspace:%:navigation:' || ?1 AND value NOT IN ('{}', '[]'))",
+            )?;
+            for field in crate::model::UNSENT_CHAT_FIELDS {
+                if statement.query_row([field], |row| row.get(0))? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
+    read().unwrap_or(true)
 }
 
 /// Only the UI opens windows; a build that can't read their stores removes
 /// none.
 #[cfg(not(any(feature = "ui", feature = "host")))]
-fn may_hold_unsent_text(_path: &Path) -> bool {
+fn may_hold_unsent_text(_path: &Path, _chats: bool) -> bool {
     true
 }
 
@@ -591,6 +652,190 @@ mod tests {
         assert!(data.path().join("windows").join(slot).is_dir());
     }
 
+    /// However long the screen waits, whichever login session shows it, and
+    /// though the window it opens holds no lock yet.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_window_waiting_to_reconnect_is_not_reaped() {
+        let data = private_tempdir();
+        let runtime = private_tempdir();
+        let other_session = private_tempdir();
+        let windows = data.path().join("windows");
+        let wait_in = |runtime: &Path| {
+            let slot = super::super::fresh_window_slot();
+            seed(data.path(), &slot);
+            let private = fs::Permissions::from_mode(0o700);
+            fs::set_permissions(windows.join(&slot), private.clone()).unwrap();
+            fs::set_permissions(data.path().join(CLAIMS_DIRECTORY), private).unwrap();
+            fs::remove_file(data.path().join(claim_path(&slot))).unwrap();
+            let lease = runtime.join(crate::instance::slot_lock_name(&slot));
+            drop(
+                state_claim::claim_window_state_in(
+                    &data.path().join(CLAIMS_DIRECTORY),
+                    &slot,
+                    &lease,
+                )
+                .unwrap(),
+            );
+            let screen = crate::instance::owned_lock(
+                &runtime.join(crate::instance::device_reconnect_lock_name(&slot)),
+                libc::LOCK_EX | libc::LOCK_NB,
+            )
+            .unwrap();
+            (windows.join(slot), screen)
+        };
+        let (here, here_screen) = wait_in(runtime.path());
+        let (elsewhere, elsewhere_screen) = wait_in(other_session.path());
+        let reap = || {
+            reap_stale_device_windows(
+                data.path(),
+                runtime.path(),
+                Duration::ZERO,
+                Duration::ZERO,
+                &[],
+            )
+            .unwrap()
+        };
+        assert_eq!(reap(), 0);
+        assert!(here.join(WINDOW_DB_FILE).is_file());
+        assert!(elsewhere.join(WINDOW_DB_FILE).is_file());
+
+        drop((here_screen, elsewhere_screen));
+        assert_eq!(reap(), 2);
+        assert!(!here.exists());
+        assert!(!elsewhere.exists());
+    }
+
+    /// `cagents daemon reopen-update-windows` opens it whenever it is run.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_window_an_update_may_reopen_is_not_reaped() {
+        let data = private_tempdir();
+        let runtime = private_tempdir();
+        let slot = super::super::fresh_window_slot();
+        seed(data.path(), &slot);
+        let directory = data.path().join("windows").join(&slot);
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let reap = |reopening: &[String]| {
+            reap_stale_device_windows(
+                data.path(),
+                runtime.path(),
+                Duration::ZERO,
+                Duration::ZERO,
+                reopening,
+            )
+            .unwrap()
+        };
+        assert_eq!(reap(std::slice::from_ref(&slot)), 0);
+        assert!(directory.join(WINDOW_DB_FILE).is_file());
+
+        assert_eq!(reap(&[]), 1);
+        assert!(!directory.exists());
+    }
+
+    /// For as long as a closed chat's draft. Its window may have only been
+    /// copied that text, so it isn't kept for good.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_window_with_unsent_chat_text_is_kept_for_a_month() {
+        const HOUR: Duration = Duration::from_secs(3600);
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        let data = private_tempdir();
+        let runtime = private_tempdir();
+        let store = |drafts: &str, closed: Duration| {
+            let directory = data
+                .path()
+                .join("windows")
+                .join(super::super::fresh_window_slot());
+            fs::create_dir_all(&directory).unwrap();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+            let database = directory.join(WINDOW_DB_FILE);
+            let store = rusqlite::Connection::open(&database).unwrap();
+            store
+                .execute_batch("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+                .unwrap();
+            store
+                .execute(
+                    "INSERT INTO metadata VALUES('workspace:1:navigation:chat_drafts', ?1)",
+                    [drafts],
+                )
+                .unwrap();
+            drop(store);
+            for path in [&database, &directory] {
+                fs::File::open(path)
+                    .unwrap()
+                    .set_modified(SystemTime::now() - closed)
+                    .unwrap();
+            }
+            directory
+        };
+        let typed = r#"{"chat":"still writing this"}"#;
+        let written = store(typed, 29 * DAY);
+        let forgotten = store(typed, 31 * DAY);
+        let empty = store("{}", DAY);
+        let reaped =
+            reap_stale_device_windows(data.path(), runtime.path(), HOUR, HOUR, &[]).unwrap();
+        assert_eq!(reaped, 2);
+        assert!(written.join(WINDOW_DB_FILE).is_file());
+        assert!(!forgotten.exists());
+        assert!(!empty.exists());
+    }
+
+    /// It holds no lock until its device has answered, and trying one then
+    /// would turn it away as already open.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_window_that_is_opening_is_left_alone() {
+        const HOUR: Duration = Duration::from_secs(3600);
+        let data = private_tempdir();
+        let runtime = private_tempdir();
+        let slot = super::super::fresh_window_slot();
+        seed(data.path(), &slot);
+        let directory = data.path().join("windows").join(&slot);
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let long_ago = SystemTime::now() - 2 * HOUR;
+        for name in [WINDOW_DB_FILE, "sessions.sqlite3-wal"] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(directory.join(name))
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        }
+        let closed = || {
+            fs::File::open(&directory)
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap()
+        };
+        let reap =
+            || reap_stale_device_windows(data.path(), runtime.path(), HOUR, HOUR, &[]).unwrap();
+        closed();
+        crate::instance::mark_window_opening_at(&directory.join(WINDOW_DB_FILE)).unwrap();
+        assert_eq!(reap(), 0);
+        assert!(directory.join(WINDOW_DB_FILE).is_file());
+        assert!(
+            !runtime
+                .path()
+                .join(crate::instance::slot_lock_name(&slot))
+                .exists(),
+            "its lock is not even tried"
+        );
+
+        closed();
+        assert_eq!(reap(), 1);
+        assert!(!directory.exists());
+        for lock in [
+            crate::instance::slot_lock_name(&slot),
+            crate::instance::device_reconnect_lock_name(&slot),
+        ] {
+            assert!(
+                runtime.path().join(&lock).exists(),
+                "{lock} kept the window from opening while it was removed"
+            );
+        }
+    }
+
     /// The last place that has what was typed in a window nothing reopens.
     #[cfg(any(feature = "ui", feature = "host"))]
     #[test]
@@ -637,9 +882,14 @@ mod tests {
         );
         let newer = store(r#"{"feedback":"kept in a way this build can't read"}"#);
         let empty = store(&serde_json::to_string(&crate::model::UnsentText::default()).unwrap());
-        let reaped =
-            reap_stale_device_windows(data.path(), runtime.path(), Duration::ZERO, Duration::ZERO)
-                .unwrap();
+        let reaped = reap_stale_device_windows(
+            data.path(),
+            runtime.path(),
+            Duration::ZERO,
+            Duration::ZERO,
+            &[],
+        )
+        .unwrap();
         assert_eq!(reaped, 1);
         assert!(written.join(WINDOW_DB_FILE).is_file());
         assert!(newer.join(WINDOW_DB_FILE).is_file());
@@ -702,9 +952,14 @@ mod tests {
         .unwrap();
         fs::write(windows.join(&fresh_extra).join("notes.txt"), b"keep").unwrap();
 
-        let reaped =
-            reap_stale_device_windows(data.path(), runtime.path(), Duration::ZERO, Duration::ZERO)
-                .unwrap();
+        let reaped = reap_stale_device_windows(
+            data.path(),
+            runtime.path(),
+            Duration::ZERO,
+            Duration::ZERO,
+            &[],
+        )
+        .unwrap();
         assert_eq!(reaped, 2);
         assert!(!empty_dir.exists());
         assert!(!windows.join(&fresh_stale).exists());

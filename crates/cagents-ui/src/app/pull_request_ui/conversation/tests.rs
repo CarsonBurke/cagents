@@ -1880,9 +1880,49 @@ fn a_run_did_no_work_only_once_what_it_names_is_settled() {
     let Watch::Listed { list, .. } = with_worktrees(conversation, 2, Vec::new(), Vec::new()) else {
         unreachable!()
     };
+    // The issues it named show meanwhile, without a claim about the rest.
+    let read_at = 1_000;
+    let issue = |number: u64| crate::work::ConversationIssue {
+        repository: repo(if number == 2 { "other" } else { "me" }),
+        number,
+        title: format!("Issue {number}"),
+        url: format!("https://github.com/me/repo/issues/{number}"),
+        state: crate::work::IssueState::Open,
+        author: None,
+        updated_at: String::new(),
+        observed_at_unix_ms: Some(read_at),
+    };
+    show(
+        &mut state,
+        Watch::Listed {
+            conversation,
+            revision: 2,
+            list: Arc::new(ConversationPullRequests {
+                repository: Some(repo("me")),
+                transcript: TranscriptCoverage::Complete,
+                issues: (1..=8).map(issue).collect(),
+                ..(*list).clone()
+            }),
+            first: false,
+        },
+    );
+    let lapse = read_at + crate::ui_controls::OPEN_HOLDS_FOR_MS;
+    assert_eq!(state.hold_pull_requests(read_at), Some(lapse));
+    let work = state.run_work().unwrap();
+    assert!(work.items.is_empty() && work.unknown);
+    assert_eq!((work.issues.len(), work.more_issues), (6, 2));
+    assert_eq!(work.issues[0].facts, "#1 · Open");
+    assert_eq!(work.issues[1].facts, "other/repo#2 · Open");
+    state.hold_pull_requests(lapse);
+    let work = state.run_work().unwrap();
+    assert_eq!(
+        (work.issues[0].state, work.issues[0].facts.as_str()),
+        (None, "#1")
+    );
+
     let settled = Watch::Listed {
         conversation,
-        revision: 2,
+        revision: 3,
         list: Arc::new(ConversationPullRequests {
             transcript: TranscriptCoverage::Empty { partial: false },
             ..(*list).clone()

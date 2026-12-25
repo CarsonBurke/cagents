@@ -699,9 +699,9 @@ impl Cagents {
                     // Only the project holding the scope can move it,
                     // and re-selecting resolves every card's owner.
                     task = if let Some(channel) = self.durable.active_channel {
-                        self.select_channel(channel)
+                        self.unasked(|app| app.select_channel(channel))
                     } else if self.passive_owners_need_resolution(&active) {
-                        self.read_passive_owners(project_id, generation, active)
+                        self.unasked(|app| app.read_passive_owners(project_id, generation, active))
                     } else {
                         Task::none()
                     };

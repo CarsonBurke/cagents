@@ -300,7 +300,9 @@ use crate::{
         RepositoryService, RepositorySnapshot, SnapshotRead, StageRequest, StatusSnapshot,
         UnstageRequest, WorktreeRecord,
     },
-    repository_widget::{self, HunkStaging, LspIntent, RepositoryAction, RepositoryRuntime},
+    repository_widget::{
+        self, ClosingSave, HunkStaging, LspIntent, RepositoryAction, RepositoryRuntime,
+    },
     session::{
         QuarantinedWrite, ReplacedIdentity, SessionRuntime, SessionSaveHealth,
         SessionSaveHealthEvent, WriteSubject, quarantine_guidance,
@@ -381,7 +383,6 @@ pub struct BrowserFactoryBinding {
 }
 
 const TOOLBAR_FOCUS_ID: &str = "cagents-workspace-toolbar";
-const NOTICE_ROW_HEIGHT: f32 = design::ROW_HEIGHT;
 const BROWSER_TOOLBAR_HEIGHT: f32 = design::ROW_HEIGHT;
 #[cfg(target_os = "linux")]
 const BROWSER_PROGRESS_HEIGHT: f32 = 2.0;
