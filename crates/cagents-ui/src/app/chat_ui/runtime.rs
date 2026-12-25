@@ -1916,9 +1916,12 @@ impl Runtime {
                 self.commands.sending_draft(true),
                 Some((_, SentAfter::Different))
             )
-        } else if self.may_have_arrived() {
-            matches!(&self.draft_echo, Some((_, DraftEcho::Latest)))
+        } else if self.draft_may_have_arrived() {
+            self.history.set_aside().is_empty()
+                && matches!(&self.draft_echo, Some((_, DraftEcho::Latest)))
                 && self.begins_with_maybe_sent()
+        } else if self.set_aside_may_have_arrived() {
+            false
         } else {
             return None;
         };
@@ -1937,7 +1940,7 @@ impl Runtime {
         let (revision, DraftEcho::Repeat(delivery)) = self.draft_echo.as_ref()? else {
             return None;
         };
-        ((*revision == self.revision || self.may_have_arrived())
+        ((*revision == self.revision || self.draft_may_have_arrived())
             && attachments.is_empty()
             && !self.attachment_inserts.has_jobs()
             && delivery.matches_session(&self.session)
@@ -1955,7 +1958,7 @@ impl Runtime {
         let Some((revision, mut echo)) = self.draft_echo.take() else {
             return;
         };
-        let in_doubt = !matches!(echo, DraftEcho::First) && self.may_have_arrived();
+        let in_doubt = !matches!(echo, DraftEcho::First) && self.draft_may_have_arrived();
         if revision != self.revision && !in_doubt {
             // The original composer has changed.
             return;
@@ -2097,12 +2100,12 @@ impl Runtime {
                     .iter()
                     .map(|(text, attachments)| (text.as_str(), attachments.as_slice())),
             )
-            .chain(
-                self.history
-                    .set_aside()
-                    .iter()
-                    .map(|draft| (draft.text.as_str(), draft.attachments.as_slice())),
-            );
+            .chain(self.history.set_aside().iter().map(|draft| {
+                (
+                    draft.prompt.text.as_str(),
+                    draft.prompt.attachments.as_slice(),
+                )
+            }));
         let draft = self.unsent_text();
         let mut text = String::new();
         let mut attachments: Vec<Attachment> = Vec::new();
@@ -2374,6 +2377,7 @@ impl Runtime {
             branch_picker: false,
             sending_now: None,
             schedule_stops: Vec::new(),
+            task_stops: view::TaskStops::default(),
             stopped_turn: None,
             schedule_shown: None,
             changes: changes::State::default(),

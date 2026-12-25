@@ -739,6 +739,45 @@ impl Registry {
         self.native_actor_ownerships_in(after, limit, ActorCensus::Every)
     }
 
+    /// Pending actor ownership rows whose allocation still has an unconfirmed
+    /// `agent_launches` row, so startup can prove whether their uninstalled
+    /// helpers have already ended.
+    pub(in crate::host) fn pending_launch_native_actor_ownerships(
+        &self,
+    ) -> Result<Vec<NativeActorOwnership>, String> {
+        let mut statement = self
+            .db
+            .prepare_cached(
+                "SELECT o.actor, o.ownership
+                 FROM native_actor_ownerships o
+                 JOIN agent_launches l ON l.session_id = o.allocation
+                 WHERE o.allocation IS NOT NULL",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|error| error.to_string())?;
+        let mut pending = Vec::new();
+        for (actor, encoded) in rows {
+            if encoded.len() > MAX_RECEIPT_BYTES {
+                continue;
+            }
+            let Ok(ownership) = serde_json::from_str::<NativeActorOwnership>(&encoded) else {
+                continue;
+            };
+            if ownership.actor.to_string() != actor || ownership.actor.is_nil() {
+                continue;
+            }
+            if ownership.is_pending() {
+                pending.push(ownership);
+            }
+        }
+        Ok(pending)
+    }
+
     /// [`Self::native_actor_ownership_page`] for callers that report text.
     pub(in crate::host) fn native_actor_ownerships_in(
         &self,

@@ -63,6 +63,9 @@ pub(super) enum How {
     Replaced,
     /// The window is this program's as before.
     Kept,
+    /// This program put the change off itself because a save failed or took
+    /// too long, rather than the next program failing.
+    PutOff,
     /// It is nobody's, and this program can't go on with what is on disk.
     Lost {
         /// Whether its version can: another one may have raised the schema.
@@ -113,8 +116,11 @@ impl Leaving {
         if let Some(error) = unsaved {
             resume_carried(lent_carried, lent_files);
             tracing::warn!(%error, "this window keeps its program, as it couldn't save");
+            if self.answer.try_recv().is_ok() {
+                return end(How::Kept);
+            }
             let _ = self.host.say(Word::Withdraw);
-            return end(How::Kept);
+            return end(How::PutOff);
         }
         // The next program failed before anything was let go.
         if self.answer.try_recv().is_ok() {
@@ -126,8 +132,11 @@ impl Leaving {
             Err(error) => {
                 resume_carried(lent_carried, lent_files);
                 tracing::warn!(%error, "this window keeps its program, as its data stays open");
+                if self.answer.try_recv().is_ok() {
+                    return end(How::Kept);
+                }
                 let _ = self.host.say(Word::Withdraw);
-                return end(How::Kept);
+                return end(How::PutOff);
             }
         };
         if let Some(opening) = self.opening {
@@ -300,7 +309,16 @@ mod tests {
 
         /// The window is this program's, and it can write to it.
         fn assert_kept(self) {
-            assert_eq!(self.leaves.join().unwrap().how, How::Kept);
+            self.assert_stays(How::Kept);
+        }
+
+        /// The window put the change off itself, and can still write to it.
+        fn assert_put_off(self) {
+            self.assert_stays(How::PutOff);
+        }
+
+        fn assert_stays(self, how: How) {
+            assert_eq!(self.leaves.join().unwrap().how, how);
             assert_eq!(self.held.load(Ordering::SeqCst), 1);
             self.store.save_window_view("later").unwrap();
         }
@@ -318,13 +336,13 @@ mod tests {
         let mut window = Window::leaves(false);
         window.saves.send(Err("the disk is full".into())).unwrap();
         assert_eq!(window.word(), Word::Withdraw);
-        window.assert_kept();
+        window.assert_put_off();
 
         // A setting the person changed is as good as what is in the workspace.
         let mut window = Window::leaves(true);
         window.saves.send(Ok(())).unwrap();
         assert_eq!(window.word(), Word::Withdraw);
-        window.assert_kept();
+        window.assert_put_off();
     }
 
     /// The host ends a window that takes longer.
@@ -333,6 +351,14 @@ mod tests {
         let mut window = Window::leaves_until(Instant::now(), false);
         let _ = window.saves.send(Ok(()));
         assert_eq!(window.word(), Word::Withdraw);
+        window.assert_put_off();
+    }
+
+    #[test]
+    fn a_failed_save_after_the_next_program_failed_does_not_put_off() {
+        let window = Window::leaves(false);
+        window.answers.send(Answer::Stay).unwrap();
+        window.saves.send(Err("the disk is full".into())).unwrap();
         window.assert_kept();
     }
 

@@ -499,8 +499,79 @@ fn recipient_is_awaited(db: &Connection, id: MessageId, now: u64) -> Result<bool
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM messages given JOIN messages m
              ON m.recipient_lineage = given.recipient_lineage
-         WHERE given.id = ?1 AND m.state = 'pending' AND m.wait_until_ms > ?2)",
+         WHERE given.id = ?1 AND m.state = 'pending' AND m.wait_until_ms > ?2
+           AND NOT EXISTS(SELECT 1 FROM messages reply WHERE reply.reply_to = m.id))",
         params![id.to_string(), now as i64],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Whether a session currently waits for `agent` to answer a question that
+/// has yet to reach its provider: either a question already queued as an
+/// unsent run of `agent` (whose message counts as delivered by then), or a
+/// pending question waiting in `agent`'s inbox behind its queued work.
+pub(super) fn agent_is_awaited(
+    db: &Connection,
+    agent: crate::model::AgentId,
+    now: u64,
+) -> Result<bool, String> {
+    let queued_question: bool = db
+        .query_row(
+            &format!(
+                "SELECT EXISTS(
+                     SELECT 1 FROM live_agents a
+                     JOIN agent_runs r ON r.agent = a.id
+                     JOIN messages m
+                         ON m.id = substr(r.idempotency_key, length(:prefix) + 1)
+                     WHERE a.id = :agent
+                       AND {unsent}
+                       AND r.idempotency_key GLOB 'cagents-message:*'
+                       AND m.state = 'delivered'
+                       AND m.delivery_claim IS NULL
+                       AND m.wait_until_ms > :now
+                       AND NOT EXISTS(SELECT 1 FROM messages reply WHERE reply.reply_to = m.id)
+                 )",
+                unsent = super::execution::UNSENT,
+            ),
+            rusqlite::named_params! {
+                ":agent": agent.to_string(),
+                ":prefix": MESSAGE_RUN_KEY,
+                ":now": now as i64,
+            },
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if queued_question {
+        return Ok(true);
+    }
+    let Some(record) = super::execution::read_workspace_agent(db, agent)? else {
+        return Ok(false);
+    };
+    if !super::lineage::takes_messages_as_runs_in(db, &record)? {
+        return Ok(false);
+    }
+    db.query_row(
+        &format!(
+            "SELECT EXISTS(
+                 SELECT 1 FROM live_agents a
+                 JOIN messages m
+                     ON m.recipient_lineage = coalesce(
+                         (SELECT lineage FROM session_lineages WHERE session_id = a.session_id),
+                         a.session_id)
+                 WHERE a.id = :agent
+                   AND a.session_id IS NOT NULL
+                   AND m.exact_recipient IS NULL
+                   AND {ELIGIBLE_PENDING}
+                   AND NOT {RETURNED}
+                   AND m.wait_until_ms > :now
+                   AND NOT EXISTS(SELECT 1 FROM messages reply WHERE reply.reply_to = m.id)
+             )"
+        ),
+        rusqlite::named_params! {
+            ":agent": agent.to_string(),
+            ":now": now as i64,
+        },
         |row| row.get(0),
     )
     .map_err(|error| error.to_string())

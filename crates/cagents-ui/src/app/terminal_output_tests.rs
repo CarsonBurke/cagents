@@ -908,7 +908,7 @@ fn apply_clipboard_effects(effects: Vec<iced::runtime::clipboard::Action>) -> Ve
         .collect()
 }
 
-fn clipboard_writes(task: Task<Message>) -> Vec<String> {
+pub(super) fn clipboard_writes(task: Task<Message>) -> Vec<String> {
     apply_clipboard_effects(clipboard_effects(task))
 }
 

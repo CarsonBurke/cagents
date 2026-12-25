@@ -1237,6 +1237,7 @@ impl Cagents {
         self.chat_awaiting_admission(card)
             && !self.is_retained_chat_copy(card)
             && !self.shared_views.quarantined.contains(&card)
+            && !self.shared_views.closed.contains(&card)
             && self.card_state(card).is_some_and(|state| {
                 let CardKind::Chat(held) = &state.kind else {
                     return false;
@@ -1246,6 +1247,7 @@ impl Cagents {
                         .workspace_model
                         .views
                         .iter()
+                        .filter(|view| !view.retired.contains(&card))
                         .flat_map(|view| &view.panes)
                         .any(|pane| {
                             pane.id == card
