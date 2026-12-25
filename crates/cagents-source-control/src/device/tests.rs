@@ -1187,3 +1187,63 @@ fn a_device_reads_what_each_checkout_holds_and_leaves_out_one_it_cannot() {
     assert_eq!(held, [(&changed, 1, true), (&clean, 0, true)]);
     assert!(statuses.iter().all(|(_, status)| status.entries.is_empty()));
 }
+
+/// A window reads what a hook printed from the reply itself.
+#[test]
+fn a_refused_commit_is_answered_with_what_its_hook_said() {
+    use cagents::repository::{CommitOutcome, CommitRequest, MutationFailure};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let directory = tempfile::tempdir().unwrap();
+    let checkout = directory.path();
+    git_output(checkout, &["init", "-q", "--template="]);
+    for (name, value) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.invalid"),
+        ("commit.gpgsign", "false"),
+        ("core.hooksPath", ".git/hooks"),
+    ] {
+        git_output(checkout, &["config", name, value]);
+    }
+    git_output(checkout, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    fs::write(checkout.join("notes"), b"work\n").unwrap();
+    git_output(checkout, &["add", "notes"]);
+    let hook = checkout.join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        "#!/bin/sh\necho lint failed >&2\n\
+         echo from https://user:made-up@example.invalid/a.git >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let reply = repository(
+        RepositoryRequest::Commit {
+            request: CommitRequest {
+                worktree: checkout.to_owned(),
+                message: "second".into(),
+            },
+            amend: false,
+            amends: None,
+            shown: None,
+        },
+        usize::MAX,
+        None,
+    )
+    .unwrap();
+    let outcome = serde_json::from_str::<RepositoryReply>(&reply)
+        .unwrap()
+        .into_commit()
+        .unwrap();
+    let CommitOutcome::NotCreated {
+        failure: MutationFailure::Process(failure),
+    } = outcome
+    else {
+        panic!("expected the hook to refuse the commit: {outcome:?}");
+    };
+    assert_eq!(
+        String::from_utf8(failure.stderr).unwrap(),
+        "lint failed\nfrom https://[redacted]@example.invalid/a.git\n"
+    );
+}

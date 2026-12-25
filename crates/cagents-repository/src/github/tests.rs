@@ -1018,6 +1018,14 @@ fn a_refused_creation_is_told_from_an_unknown_one() {
     let open = "https://github.com/owner/repo/pull/7";
     for (stderr, refusal) in [
         (
+            "a pull request for branch \"sk-upload-retries-2024\" into branch \"main\" already exists:\nhttps://github.com/owner/sk-upload-retries-2024/pull/7\n",
+            Some(CreationRefusal::AlreadyOpen {
+                url: Some(
+                    Url::parse("https://github.com/owner/sk-upload-retries-2024/pull/7").unwrap(),
+                ),
+            }),
+        ),
+        (
             "a pull request for branch \"feature\" into branch \"main\" already exists:\nhttps://github.com/owner/repo/pull/7\n",
             Some(CreationRefusal::AlreadyOpen {
                 url: Some(Url::parse(open).unwrap()),
@@ -1087,18 +1095,53 @@ fn a_refused_creation_is_told_from_an_unknown_one() {
         })]));
         let service = GitHubService::new("gh", fake);
         let outcome = service.create(&request, &CancellationToken::new()).unwrap();
-        match (&outcome, &refusal) {
-            (PullRequestCreationOutcome::NotCreated { failure }, Some(_))
-            | (PullRequestCreationOutcome::OutcomeUnknown { failure }, None) => {
-                assert_eq!(CreationRefusal::of(failure), refusal, "{stderr}");
+        // A window on another computer reads the same in what it is sent.
+        let sent = outcome.clone().without_credentials();
+        for outcome in [outcome, sent] {
+            match (&outcome, &refusal) {
+                (PullRequestCreationOutcome::NotCreated { failure }, Some(_))
+                | (PullRequestCreationOutcome::OutcomeUnknown { failure }, None) => {
+                    assert_eq!(CreationRefusal::of(failure), refusal, "{stderr}");
+                }
+                _ => panic!("{stderr}: {outcome:?}"),
             }
-            _ => panic!("{stderr}: {outcome:?}"),
         }
     }
     // gh stopped part way proves nothing, whatever it had written.
     let mut stopped = started_failure(ProcessFailureKind::Cancelled, true);
     stopped.stderr = b"pull request create failed: No commits between main and feature".to_vec();
     assert_eq!(CreationRefusal::of(&stopped), None);
+}
+
+/// Only the address of a pull request's own page is kept whole.
+#[test]
+fn a_refused_creation_is_sent_with_the_open_pull_request_it_names() {
+    let sent = |address: &str| {
+        let mut failure = started_failure(ProcessFailureKind::Exit, true);
+        failure.stderr = format!(
+            "from https://user:made-up@example.invalid/a.git\n\
+             a pull request for branch \"feature\" into branch \"main\" already exists:\n{address}\n"
+        )
+        .into_bytes();
+        let outcome = PullRequestCreationOutcome::NotCreated { failure };
+        let PullRequestCreationOutcome::NotCreated { failure } = outcome.without_credentials()
+        else {
+            panic!("expected the same outcome");
+        };
+        let said = String::from_utf8(failure.stderr).unwrap();
+        let mut lines = said.lines();
+        assert_eq!(
+            lines.next(),
+            Some("from https://[redacted]@example.invalid/a.git")
+        );
+        lines.last().unwrap().to_owned()
+    };
+    let named = "https://github.com/owner/sk-upload-retries-2024/pull/7";
+    assert_eq!(sent(named), named);
+    assert_eq!(
+        sent("https://user:made-up@github.com/owner/repo/pull/7"),
+        "https://[redacted]@github.com/owner/repo/pull/7"
+    );
 }
 
 #[test]

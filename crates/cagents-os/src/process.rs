@@ -786,6 +786,19 @@ impl ProcessFailure {
         output::shorten(&mut lines);
         lines
     }
+
+    /// This failure for a window on another computer. All the process printed
+    /// is as it was, except for the lines that quote a credential, which are
+    /// as [`Self::output_lines`] shows them.
+    pub fn without_credentials(self) -> Self {
+        // Only a process that ended by itself had all its output read.
+        let cut = self.kind != ProcessFailureKind::Exit;
+        Self {
+            stdout: output::quoting_no_credential(&self.stdout, cut),
+            stderr: output::quoting_no_credential(&self.stderr, cut),
+            ..self
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

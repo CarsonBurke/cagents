@@ -20,6 +20,7 @@ use crate::process::{
     CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessFailureKind,
     ProcessOutput, SystemProcessExecutor,
 };
+use cagents_os::credentials::without_credentials;
 
 mod authored;
 mod base_checks;
@@ -878,6 +879,71 @@ pub enum PullRequestCreationOutcome {
     },
 }
 
+impl PullRequestCreationOutcome {
+    /// The outcome with each [`ProcessFailure::without_credentials`], which
+    /// [`CreationRefusal::of`] reads as it does the original.
+    pub fn without_credentials(self) -> Self {
+        match self {
+            Self::Created {
+                key,
+                url,
+                pull_request,
+                normalization_warning,
+            } => Self::Created {
+                key,
+                url,
+                pull_request,
+                normalization_warning: normalization_warning
+                    .map(|warning| Box::new(warning.without_credentials())),
+            },
+            Self::NotCreated { failure } => Self::NotCreated {
+                failure: naming_open_pull_request(failure),
+            },
+            Self::OutcomeUnknown { failure } => Self::OutcomeUnknown {
+                failure: naming_open_pull_request(failure),
+            },
+        }
+    }
+}
+
+/// `failure` without credentials. The address of a pull request that is
+/// already open stays whole: a window links to it, and a repository's name
+/// can look like a key.
+fn naming_open_pull_request(failure: ProcessFailure) -> ProcessFailure {
+    let address = {
+        let said = String::from_utf8_lossy(&failure.stderr);
+        open_pull_request(&said)
+            .map(|address| said[address].to_owned())
+            .filter(|address| PullRequestKey::from_url(address).is_ok())
+    };
+    let mut failure = failure.without_credentials();
+    if let Some(address) = address {
+        let mut said = String::from_utf8_lossy(&failure.stderr).into_owned();
+        if let Some(shown) = open_pull_request(&said)
+            && said[shown.clone()] != address
+        {
+            said.replace_range(shown, &address);
+            failure.stderr = said.into_bytes();
+        }
+    }
+    failure
+}
+
+/// Where gh gives the address of the branch's open pull request, which it
+/// found before asking GitHub for another.
+fn open_pull_request(said: &str) -> Option<std::ops::Range<usize>> {
+    const FOUND: &str = " already exists:";
+    if !said.contains("a pull request for branch ") {
+        return None;
+    }
+    let after = said.find(FOUND)? + FOUND.len();
+    let rest = &said[after..];
+    let start = after + (rest.len() - rest.trim_start().len());
+    let address = &said[start..];
+    let length = address.find(char::is_whitespace).unwrap_or(address.len());
+    Some(start..start + length)
+}
+
 /// Why no pull request was created, where what gh said proves it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreationRefusal {
@@ -896,15 +962,9 @@ impl CreationRefusal {
             return None;
         }
         let said = String::from_utf8_lossy(&failure.stderr);
-        // gh found it before asking GitHub for another.
-        if said.contains("a pull request for branch ")
-            && let Some((_, rest)) = said.split_once(" already exists:")
-        {
+        if let Some(address) = open_pull_request(&said) {
             return Some(Self::AlreadyOpen {
-                url: rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|url| Url::parse(url).ok()),
+                url: Url::parse(&said[address]).ok(),
             });
         }
         // gh says "update failed" once there is a pull request.
@@ -1168,6 +1228,19 @@ pub enum ReviewMutationOutcome<T> {
 }
 
 impl<T> ReviewMutationOutcome<T> {
+    /// The outcome with its [`ProcessFailure::without_credentials`].
+    pub fn without_credentials(self) -> Self {
+        match self {
+            Self::Applied(value) => Self::Applied(value),
+            Self::NotApplied { failure } => Self::NotApplied {
+                failure: failure.without_credentials(),
+            },
+            Self::OutcomeUnknown { failure } => Self::OutcomeUnknown {
+                failure: failure.without_credentials(),
+            },
+        }
+    }
+
     pub fn map<U>(self, map: impl FnOnce(T) -> U) -> ReviewMutationOutcome<U> {
         match self {
             Self::Applied(value) => ReviewMutationOutcome::Applied(map(value)),
@@ -2907,7 +2980,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
                         program: self.gh.clone(),
                         exit_code: Some(0),
                         signal: None,
-                        stdout: excerpt(value.to_string().as_bytes()),
+                        // Before it is cut, which could hide what marks one.
+                        stdout: excerpt(without_credentials(&value.to_string()).as_bytes()),
                         stderr: Vec::new(),
                         message: format!("applied, but the payload was unreadable: {error}"),
                         started: true,

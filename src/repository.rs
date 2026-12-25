@@ -106,6 +106,7 @@ pub mod editor_file;
 mod fetch_tests;
 mod request;
 mod review;
+mod sent_reply;
 pub use crate::git_lock::GitFileLock;
 pub use request::{
     Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, Stash,
