@@ -3641,6 +3641,57 @@ fn new_pr_creation_never_moves_a_branch_that_diverged_or_is_in_use() {
     }
 }
 
+/// Git accepts a branch that is checked out when it replaces a missing
+/// worktree, and moving it would change what the other one shows.
+#[test]
+#[cfg(feature = "ui")]
+fn replacing_a_missing_worktree_never_moves_a_branch_checked_out_meanwhile() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::replacing_a_missing_worktree_never_moves_a_branch_checked_out_meanwhile"
+    )) {
+        return;
+    }
+    let fixture = Fixture::new(false);
+    let (mut request, _, store) = creation_request(&fixture, true);
+    let root = fixture.root.clone();
+    run_git(&root, &["branch", "reviewed", fixture.original.as_str()]);
+    let destination = request.destination.to_str().unwrap().to_owned();
+    run_git(&root, &["worktree", "add", &destination, "reviewed"]);
+    fs::remove_dir_all(&request.destination).unwrap();
+    request.replaces_missing = true;
+    let head = fixture.advance(|producer| fs::write(producer.join("file"), "pushed\n").unwrap());
+    let elsewhere = fixture.temporary.path().join("elsewhere");
+    let (scope, theirs, mut changed) = (root.clone(), elsewhere.clone(), false);
+    fixture.intercept(move |command| {
+        if !changed && command.arguments.iter().any(|argument| argument == "add") {
+            changed = true;
+            run_git(&scope, &["worktree", "prune"]);
+            run_git(
+                &scope,
+                &["worktree", "add", theirs.to_str().unwrap(), "reviewed"],
+            );
+        }
+    });
+    let report = create_reviewed(&fixture, &request, &reviewed_head(&head, true), &store);
+    assert_eq!(
+        report.state,
+        WorktreeOperationState::NotCreated,
+        "{report:?}"
+    );
+    assert!(
+        report.detail.contains(elsewhere.to_str().unwrap()),
+        "{}",
+        report.detail
+    );
+    assert!(!request.destination.exists());
+    assert_eq!(
+        git_text(&root, &["rev-parse", "refs/heads/reviewed"]),
+        fixture.original.as_str()
+    );
+    assert_eq!(git_text(&elsewhere, &["status", "--porcelain"]), "");
+}
+
 #[test]
 #[cfg(feature = "ui")]
 fn new_pr_creation_retains_unknown_after_delayed_source_change() {

@@ -924,6 +924,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                         self.refuse_branch_in_use(
                             &journal.request,
                             &journal.common_dir,
+                            false,
                             cancellation,
                         )?;
                     } else {
@@ -1015,6 +1016,19 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 .as_ref()
                 .is_some_and(|existing| existing != &oid)
             {
+                // Whoever took the branch since the last look keeps it, and
+                // the worktree just made beside theirs goes.
+                if let Err(error) = self.refuse_branch_in_use(
+                    &journal.request,
+                    &journal.common_dir,
+                    true,
+                    cancellation,
+                ) {
+                    if let Err(kept) = self.undo_worktree_just_made(&journal.request, &lease) {
+                        tracing::warn!(%kept, "could not remove the worktree of a refused creation");
+                    }
+                    return Err(error);
+                }
                 let mut advance = checking_out(self.git_mutation(
                     &journal.request.destination,
                     [
@@ -1423,10 +1437,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// that to begin since the creation did. Git itself refuses most of these
     /// when it adds the worktree, but not a branch that a rebase of another
     /// one moves with it, nor any when it replaces a missing worktree.
+    /// `made` is whether the creation's own worktree has the branch already.
     fn refuse_branch_in_use(
         &self,
         request: &CreateWorktreeRequest,
         common_dir: &Path,
+        made: bool,
         cancellation: &CancellationToken,
     ) -> Result<(), RepositoryError> {
         if rebase_updates_branch(common_dir, &request.branch) {
@@ -1438,7 +1454,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
         for worktree in self.list_worktrees(&request.repository, cancellation)? {
             let missing = !worktree.path.exists();
-            if request.replaces_missing && missing_registration(&worktree, &request.destination) {
+            if (made && worktree.path == request.destination)
+                || (request.replaces_missing
+                    && missing_registration(&worktree, &request.destination))
+            {
                 continue;
             }
             // A rebase detaches HEAD and moves its branch when it finishes,
@@ -1460,6 +1479,48 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 }
                 .into());
             }
+        }
+        Ok(())
+    }
+
+    /// Removes the worktree that this creation has just made, unless there is
+    /// anything in it that Git didn't check out, such as what a hook made.
+    /// Without `--force`, Git looks again itself.
+    fn undo_worktree_just_made(
+        &self,
+        request: &CreateWorktreeRequest,
+        lease: &fs::File,
+    ) -> Result<(), RepositoryError> {
+        let cancellation = CancellationToken::new();
+        let found = self.run_checked(
+            &self.git_read(
+                &request.destination,
+                [
+                    "status",
+                    "--porcelain=v2",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignored",
+                ],
+            ),
+            &cancellation,
+        )?;
+        if !found.stdout.is_empty() {
+            return Err(
+                ValidationError::Io("it holds files that Git didn't check out".into()).into(),
+            );
+        }
+        for action in ["unlock", "remove"] {
+            let mut command = self.git_mutation(
+                &request.repository,
+                [
+                    OsString::from("worktree"),
+                    OsString::from(action),
+                    request.destination.as_os_str().to_owned(),
+                ],
+            );
+            command.inherited_lease = Some(inherited_worktree_lease(lease)?);
+            self.run_checked(&command, &cancellation)?;
         }
         Ok(())
     }
