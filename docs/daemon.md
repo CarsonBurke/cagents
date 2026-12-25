@@ -351,8 +351,8 @@ set of executables.
 
 Before replacing a daemon, the confirmation names each affected session and
 whether it continues, resumes, waits for idle, or is blocked. Chats under a
-[helper](#helpers-of-other-versions) and held Codex servers keep their process,
-active turn, and approvals. By default the update interrupts the turns of the
+[helper](#helpers-of-other-versions) keep their process, active turn, and
+approvals, and so do Codex chats whose server has stated its version. By default the update interrupts the turns of the
 others and resumes their saved conversations on the new daemon. The update first
 records the exact agent run it stops, then interrupts it without withdrawing
 anything queued behind it. Whichever daemon serves next carries that run on as the same run once the
@@ -896,8 +896,9 @@ from disk. A prompt to its agent first makes sure that the provider's own
 process has ended: the one that leads its own group and carries the authority
 that this chat was given. A command it left running doesn't count. It is told
 apart by the session it runs in, and Antigravity's also by a variable that
-Antigravity sets for them. One of Muse or Oh My Pi whose session leader has
-ended can't be told apart, and holds the chat back until it ends too.
+Antigravity sets for them. One of Muse or Oh My Pi that leads its own group, as
+`timeout` does, and has outlived its session's leader can't be told apart. It
+holds the chat back until it ends too.
 
 Codex **0.157.1**, **0.160.1**, **0.161.0**, **0.162.0**, **0.172.0**, and
 **0.177.1** have passed the qualification below. Run it against the native
