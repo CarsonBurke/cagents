@@ -5,6 +5,10 @@
 use super::*;
 use cosmic::iced::{Point, Size};
 
+/// The most a side of a window opens with: a saved size beyond it is damage,
+/// and no renderer could draw it.
+const LONGEST: f32 = 8_192.0;
+
 /// What the window opens with next time, in the system's units: independent
 /// of the interface's scale.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -44,8 +48,15 @@ impl WindowFrame {
     /// `settings` for a window that opens as this one was. Where the window
     /// chooses its place, the shell keeps all of it on a monitor.
     pub(super) fn placed(&self, settings: window::Settings) -> window::Settings {
+        let least = settings.min_size.unwrap_or(Size::new(1.0, 1.0));
+        let size = self.size().map_or(settings.size, |size| {
+            Size::new(
+                size.width.clamp(least.width, LONGEST),
+                size.height.clamp(least.height, LONGEST),
+            )
+        });
         window::Settings {
-            size: self.size().unwrap_or(settings.size),
+            size,
             maximized: self.maximized,
             fullscreen: self.fullscreen,
             position: self
@@ -64,6 +75,8 @@ pub struct WindowNow {
     /// system has said.
     pub width: Option<f32>,
     pub height: Option<f32>,
+    /// How it fills its screen, whether the person had it do so or the
+    /// compositor did by itself. [`Startup::placed`] asks for the former only.
     pub maximized: bool,
     pub fullscreen: bool,
     /// Whether a Wayland compositor has tiled it along any edge.
@@ -92,7 +105,8 @@ impl Cagents {
     }
 }
 
-#[cfg(test)]
+// macOS keeps how a window fills its screen as a size and a place alone.
+#[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     use super::super::tests::alt_tab_test_app;
     use super::super::window_lifecycle::WindowFill;
@@ -101,6 +115,11 @@ mod tests {
     const MAXIMIZED: WindowFill = WindowFill {
         maximized: true,
         fullscreen: false,
+    };
+
+    const FULLSCREEN: WindowFill = WindowFill {
+        maximized: false,
+        fullscreen: true,
     };
 
     /// A process of the window kept in `database`, and how the window opens.
@@ -134,6 +153,11 @@ mod tests {
         }
     }
 
+    /// The window has opened: what it reports from now on is the person's doing.
+    fn settled(app: &mut Cagents) {
+        app.window_geometry.opening = Some(Instant::now());
+    }
+
     fn resized(window: window::Id, width: f32, height: f32) -> Message {
         Message::WindowResized {
             window,
@@ -147,6 +171,14 @@ mod tests {
             fill,
             tiled: false,
             right_edge_tiled: false,
+        }
+    }
+
+    fn filled(window: window::Id, fill: WindowFill, asked_at: Option<Size>) -> Message {
+        Message::WindowFilled {
+            window,
+            fill,
+            asked_at,
         }
     }
 
@@ -164,6 +196,7 @@ mod tests {
         // Wayland tells the state before the size that goes with it.
         drop(app.update(state(main, WindowFill::default())));
         drop(app.update(resized(main, 960.0, 640.0)));
+        settled(&mut app);
         drop(app.update(state(main, MAXIMIZED)));
         drop(app.update(resized(main, 1_536.0, 864.0)));
         killed(app);
@@ -175,13 +208,10 @@ mod tests {
         assert_eq!(app.window_edge_inset(), 0.0);
         drop(app.update(state(main, MAXIMIZED)));
         drop(app.update(resized(main, 1_920.0, 1_080.0)));
+        settled(&mut app);
         drop(app.update(state(main, WindowFill::default())));
         drop(app.update(resized(main, 1_200.0, 800.0)));
-        let fullscreen = WindowFill {
-            maximized: false,
-            fullscreen: true,
-        };
-        drop(app.update(state(main, fullscreen)));
+        drop(app.update(state(main, FULLSCREEN)));
         drop(app.update(resized(main, 1_920.0, 1_080.0)));
         drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, true))));
         assert_eq!(
@@ -204,15 +234,22 @@ mod tests {
     fn a_window_its_compositor_maximized_does_not_ask_for_it() {
         let (_directory, database) = database();
         let (mut app, main, _) = opened(&database);
+        // Some do so once they have shown it.
+        drop(app.update(state(main, WindowFill::default())));
+        drop(app.update(resized(main, 1_440.0, 900.0)));
         drop(app.update(state(main, MAXIMIZED)));
         drop(app.update(resized(main, 1_920.0, 1_080.0)));
         assert!(app.window_now().maximized);
+        settled(&mut app);
+        drop(app.update(state(main, FULLSCREEN)));
+        drop(app.update(state(main, MAXIMIZED)));
         killed(app);
 
         // The person maximizes that one.
         let (mut app, main, opens) = opened(&database);
         assert!(!opens.maximized);
         drop(app.update(state(main, MAXIMIZED)));
+        settled(&mut app);
         drop(app.update(state(main, WindowFill::default())));
         drop(app.update(state(main, MAXIMIZED)));
         killed(app);
@@ -220,14 +257,15 @@ mod tests {
     }
 
     /// X11 tells the size first, and what it was the size of when asked.
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_window_on_x11_opens_at_the_size_and_place_it_was_left_at() {
         let (_directory, database) = database();
         let (mut app, main, _) = opened(&database);
         app.settings.ui_scale = 1.25;
         drop(app.update(resized(main, 960.0, 640.0)));
-        drop(app.update(Message::WindowFilled(main, WindowFill::default())));
+        let free = app.window_geometry.size_there;
+        drop(app.update(filled(main, WindowFill::default(), free)));
+        settled(&mut app);
         drop(app.update(Message::WindowMoved {
             window: main,
             position: Point::new(1_600.0, 32.0),
@@ -238,7 +276,14 @@ mod tests {
             position: Point::new(7.0, 7.0),
         }));
         drop(app.update(resized(main, 1_536.0, 864.0)));
-        drop(app.update(Message::WindowFilled(main, MAXIMIZED)));
+        // An answer from before it was maximized comes late.
+        drop(app.update(filled(main, WindowFill::default(), free)));
+        let whole = app.window_geometry.size_there;
+        drop(app.update(filled(main, MAXIMIZED, whole)));
+        drop(app.update(Message::WindowMoved {
+            window: main,
+            position: Point::ORIGIN,
+        }));
         killed(app);
 
         let (_, _, opens) = opened(&database);
