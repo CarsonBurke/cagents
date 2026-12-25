@@ -154,7 +154,7 @@ pub(super) struct Ways {
 
 /// When a usage limit resets, as far as that can be said now.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Resets {
+pub(super) enum Resets {
     /// Still to come, in words for a sentence.
     At(String),
     Passed,
@@ -381,7 +381,7 @@ impl Runtime {
     /// When a limit resets that a `summary` reports, written at `reported`.
     /// What the daemon read of the account comes before the provider's words,
     /// for the limit that `holds` now.
-    fn limit_resets(
+    pub(super) fn limit_resets(
         &self,
         summary: &str,
         reported: Option<u64>,

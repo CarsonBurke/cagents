@@ -2175,8 +2175,8 @@ impl Runtime {
                 .as_ref()
                 .is_some_and(|controls| controls.limit_cleared(&incident.summary));
         // What it says of a limit now, rather than when it was reported.
-        let limit = (incident.limits() && !cleared)
-            .then(|| self.limit_words(incident, &crate::ui_controls::Calendar::now()));
+        let calendar = crate::ui_controls::Calendar::now();
+        let limit = (incident.limits() && !cleared).then(|| self.limit_words(incident, &calendar));
         let summary = if cleared {
             let label = incident
                 .summary
@@ -2263,7 +2263,16 @@ impl Runtime {
         }
         let mut below = None;
         if current_limit && let Some(offer) = &self.limit_ways.borrow().offer {
-            controls.push(offer.button(self.target, true, true));
+            let still_out = !matches!(
+                self.limit_resets(
+                    &incident.summary,
+                    self.incident_at(incident),
+                    true,
+                    &calendar
+                ),
+                limit_wait::Resets::Passed
+            );
+            controls.push(offer.button(self.target, still_out, true));
             controls.extend(offer.cancel(self.target));
             below = offer.list(self.target, true);
         }

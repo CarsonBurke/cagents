@@ -283,7 +283,8 @@ impl ContinueOn {
                 Some(Action::ToggleContinueOn(target)),
             ),
         };
-        let button = if primary && self.going.is_none() && !self.open {
+        let button = if primary && self.going.is_none() && !(self.open && self.accounts.len() >= 2)
+        {
             crate::ui_controls::button::primary(label)
         } else {
             crate::ui_controls::button::secondary(label)
