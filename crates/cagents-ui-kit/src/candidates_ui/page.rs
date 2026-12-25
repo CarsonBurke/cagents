@@ -1037,11 +1037,24 @@ impl Page {
                 self.send(Feedback::Comment(text.to_owned()))
             }
             Action::SendReview => {
-                if self.drafts.is_empty() || self.sending.is_some() {
+                if self.sending.is_some() {
                     return Vec::new();
                 }
-                let comments = self.drafts.iter().map(Draft::comment).collect();
-                self.send(Feedback::Review(comments))
+                let closed_editor = self.editing.is_some();
+                if closed_editor {
+                    self.keep_comment();
+                    self.relines();
+                }
+                let mut effects = if self.drafts.is_empty() {
+                    Vec::new()
+                } else {
+                    let comments = self.drafts.iter().map(Draft::comment).collect();
+                    self.send(Feedback::Review(comments))
+                };
+                if closed_editor {
+                    effects.extend(self.load_tab(local, false));
+                }
+                effects
             }
             Action::Retry => match self.failed.take() {
                 Some((outgoing, _)) if self.sending.is_none() => {

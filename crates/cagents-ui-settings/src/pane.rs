@@ -448,7 +448,7 @@ fn trust_settings<'a>(
         settings.push(
             setting_field(
                 "Trusted projects",
-                "New chats leave out what a project you turn off brings, even if you trusted it in the provider. Muse, Antigravity and Oh My Pi can still run some of it.",
+                "New chats leave out what a project you turn off brings, even if you trusted it in the agent. Muse, Antigravity and Oh My Pi can still run some of it.",
                 widget::column::with_children(switches)
                     .spacing(space::S)
                     .into(),
@@ -3447,7 +3447,7 @@ mod keyboard_table_tests {
         assert!(says(known(false, None, None), "chats on amd start without"));
         assert!(says(
             known(false, None, None),
-            "unless you already trusted the project in the provider"
+            "unless you already trusted the project in the agent"
         ));
         assert!(says(known(false, None, None), "New chats on amd leave out"));
         assert!(says(known(false, Some("Not saved."), None), "Not saved."));
@@ -4923,5 +4923,95 @@ mod keyboard_table_tests {
 
         let page = read(SettingsCategory::General, "", &none, 420.0);
         assert!(menu(&page, "Settings page"));
+    }
+
+    /// Trust descriptions use the canonical `docs/words.md` term ("agent")
+    /// instead of "provider", while Settings search still matches old words
+    /// like "provider" and "sessions".
+    #[test]
+    fn trust_descriptions_use_agent_and_search_still_matches_old_words() {
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let projects = || {
+            vec![ProjectAnswer {
+                project: "/work/example".into(),
+                name: "example".into(),
+                trusted: false,
+                off_with: None,
+            }]
+        };
+        let here = laid_out_group(settings_group(
+            "Trust",
+            "",
+            Trust::Here(projects()).settings(&draft),
+        ))
+        .1;
+        assert!(
+            here.iter().any(|(text, _)| text.contains(
+                "unless you already trusted the project in the agent. In a terminal, the agent asks you itself."
+            )),
+            "{here:?}"
+        );
+        assert!(
+            here.iter()
+                .any(|(text, _)| text.contains("even if you trusted it in the agent.")),
+            "{here:?}"
+        );
+        assert!(
+            !here
+                .iter()
+                .any(|(text, _)| text.to_ascii_lowercase().contains("provider")),
+            "{here:?}"
+        );
+
+        let remote = laid_out_group(device_trust(DeviceAnswers::Known {
+            automatic: false,
+            projects: projects(),
+            saving: false,
+            automatic_error: None,
+            projects_error: None,
+        }))
+        .1;
+        assert!(
+            remote.iter().any(|(text, _)| text.contains(
+                "unless you already trusted the project in the agent. In a terminal, the agent asks you itself."
+            )),
+            "{remote:?}"
+        );
+        assert!(
+            remote.iter().any(|(text, _)| text.contains(
+                "New chats on amd leave out what a project you turn off brings, even if you trusted it in the agent."
+            )),
+            "{remote:?}"
+        );
+        assert!(
+            !remote
+                .iter()
+                .any(|(text, _)| text.to_ascii_lowercase().contains("provider")),
+            "{remote:?}"
+        );
+
+        let reset = reset_trust_detail("amd", true);
+        assert!(
+            reset.contains("unless you already trusted the project in the agent."),
+            "{reset}"
+        );
+        assert!(!reset.to_ascii_lowercase().contains("provider"), "{reset}");
+
+        for (query, field) in [
+            (
+                "provider",
+                SettingsField::UseProvider(agent::Provider::Codex),
+            ),
+            ("sessions", SettingsField::ResumeSessionsAfterReboot),
+        ] {
+            let found = announced(SettingsCategory::About, query, DictationSettings::default());
+            assert!(
+                found
+                    .iter()
+                    .any(|control| control.name.contains(field.label())),
+                "{query:?} no longer finds {:?}: {found:#?}",
+                field.label()
+            );
+        }
     }
 }
