@@ -1423,6 +1423,16 @@ impl LocalHandle {
             .map_err(|error| format!("Provider update readiness was not acknowledged: {error}"))
     }
 
+    /// What a permission mode the person chose waits for, and what they can
+    /// do about it, where that can take long.
+    pub(crate) fn mode_wait(&self) -> Result<Option<String>, String> {
+        let (reply, response) = crossbeam_channel::bounded(1);
+        self.ownership_command(ActorCommand::ModeWait(reply))?;
+        response
+            .try_recv()
+            .map_err(|error| format!("What the permission mode waits for was not said: {error}"))
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn verify_update_release(&self) -> Result<(), String> {
         self.ownership_command(ActorCommand::VerifyUpdateRelease)

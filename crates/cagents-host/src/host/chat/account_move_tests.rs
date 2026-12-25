@@ -53,7 +53,12 @@ struct Idle {
     /// Ends by writing to the history, and to the other account's copy as
     /// another process would, when it is given both.
     ending: Option<(PathBuf, PathBuf)>,
+    /// Holds back the mode chosen last, as background work holds one that
+    /// needs a new process.
+    waits: bool,
 }
+
+const WAIT: &str = "Claude waits for its background work. Choose another mode";
 
 impl Drop for Idle {
     fn drop(&mut self) {
@@ -80,6 +85,7 @@ impl Adapter for Idle {
         match command {
             Command::SetModel { .. } => {}
             Command::SetPermissionMode { mode } => {
+                self.waits = mode == "bypassPermissions";
                 return Ok(Step {
                     events: vec![Event::PermissionMode(Some(mode))],
                     ..Step::default()
@@ -118,6 +124,12 @@ impl Adapter for Idle {
             ..Step::default()
         })
     }
+    fn mode_pending(&self) -> bool {
+        self.waits
+    }
+    fn mode_wait(&self) -> Option<String> {
+        self.waits.then(|| WAIT.to_owned())
+    }
     fn receive(&mut self, _: Value) -> Result<Step, String> {
         Ok(Step {
             events: vec![
@@ -155,6 +167,7 @@ fn open(host: &SharedHost, session: &Session, ending: Option<(PathBuf, PathBuf)>
         Box::new(Idle {
             conversation,
             ending,
+            waits: false,
         }),
         initial,
         store,
@@ -810,6 +823,25 @@ fn a_move_that_is_refused_leaves_the_permission_mode_to_the_original() {
     chat.choose_mode("manual");
     send(&chat.host, chat.source.id).unwrap();
     assert_eq!(chat.handle.permission_mode().as_deref(), Some("manual"));
+}
+
+/// A mode that waits for background work can wait long, so the refusal names
+/// what it waits for and what lets the move go through.
+#[test]
+fn a_move_refused_for_a_mode_that_waits_says_what_it_waits_for() {
+    let mut chat = AccountMove::new(false);
+    chat.choose_mode("bypassPermissions");
+    let (response, steps) = chat.run(|_| {});
+    assert_eq!(steps, STEPS[..2]);
+    let refusal = response.unwrap_err();
+    assert_eq!(refusal.code, ProtocolErrorCode::NotAdmitted);
+    assert!(refusal.message.contains(WAIT), "{refusal:?}");
+    chat.assert_untouched();
+
+    chat.choose_mode("manual");
+    let (response, steps) = chat.run(|_| {});
+    assert_eq!(steps, STEPS);
+    chat.assert_moved(response);
 }
 
 /// Starts a turn that stays open.

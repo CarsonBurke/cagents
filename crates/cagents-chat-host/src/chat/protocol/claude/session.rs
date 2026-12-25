@@ -109,6 +109,7 @@ impl Claude {
         wire.remove("_cagents_side");
         wire.remove("_cagents_restore_setting");
         wire.remove("_cagents_hold");
+        wire.remove(restart::CHOSEN);
         wire.remove(login::CHECKS);
         Ok(Step {
             writes: vec![json!({"type":"control_request","request_id":id,"request":request})],
@@ -120,8 +121,8 @@ impl Claude {
     /// Claude. One unanswered past [`PERMISSION_READ_GRACE`] is retired, so a
     /// lost reply cannot hold the settings back for good; should it come
     /// after all, its request is no longer known and it is passed over.
-    /// A change the retired request carried is reported as unconfirmed in
-    /// `step`, rather than dropped unsaid.
+    /// A change goes on waiting while Claude has yet to answer for
+    /// [`BYPASS`], which must not be entered without it.
     pub(super) fn asking_permissions(&mut self, step: &mut Step) -> bool {
         if !self.controls.values().any(permission_control) {
             return false;
@@ -129,9 +130,18 @@ impl Claude {
         if self
             .permissions_asked
             .is_some_and(|at| at.elapsed() < PERMISSION_READ_GRACE)
+            || (self.bypass_asked() && self.controls.values().any(changes_permissions))
         {
             return true;
         }
+        self.retire_permission_requests(step);
+        false
+    }
+
+    /// Gives up on the answer to a permission settings read or change. A
+    /// change it carried is reported as unconfirmed in `step`, rather than
+    /// dropped unsaid.
+    pub(super) fn retire_permission_requests(&mut self, step: &mut Step) {
         let mut changed = false;
         self.controls.retain(|_, request| {
             let retired = permission_control(request);
@@ -142,6 +152,7 @@ impl Claude {
             }
             !retired
         });
+        self.permissions_asked = None;
         if changed {
             // Claude may have made the change all the same, so the next one
             // starts from a fresh read.
@@ -151,8 +162,9 @@ impl Claude {
                 fatal: false,
             });
         }
-        self.permissions_asked = None;
-        false
+        if changed || !self.unconfirmed_permissions.is_empty() {
+            self.withdraw_unconfirmed(step);
+        }
     }
 
     /// Whether the settings the chat was saved with may still have to go back
@@ -184,6 +196,9 @@ impl Claude {
             message: format!("{}: {reason}", permission_failure(request)),
             fatal: false,
         });
+        if changes_permissions(request) || !self.unconfirmed_permissions.is_empty() {
+            self.withdraw_unconfirmed(step);
+        }
     }
 
     /// Keeps a change that `snapshot` shows, so that the chat has it when it
@@ -210,6 +225,11 @@ impl Claude {
     }
 
     pub(super) fn restore_next_setting(&mut self, step: &mut Step) -> Result<(), String> {
+        if self.restore_settings.is_empty() && self.chosen_mode_asked() {
+            // Nothing is sent before Claude answers for the mode it is to run
+            // in; see [`Self::chosen_mode_answered`].
+            return Ok(());
+        }
         if let Some(mut request) = self.restore_settings.pop_front() {
             request["_cagents_restore_setting"] = json!(true);
             step.writes.extend(self.control(request)?.writes);
@@ -409,7 +429,7 @@ impl Claude {
     /// Whether what waits does so for the reader: a Stop took it out of Claude
     /// Code's queue, or is taking it out of there before the turn ends.
     pub(super) fn holds_for_reader(&self) -> bool {
-        !self.held.is_empty()
+        (!self.held.is_empty() && !self.held_for_restart)
             || (self.activity.is_busy()
                 && self
                     .submissions
@@ -442,12 +462,24 @@ impl Claude {
                 submission.hold = Some(Hold::ForReader);
             }
         }
+        self.held_for_restart = false;
+        self.take_from_queue(Hold::ForReader, |_| true)
+    }
+
+    /// Asks Claude Code for the queued messages `wanted` names, to `hold`
+    /// them here once it lets go of them.
+    pub(super) fn take_from_queue(
+        &mut self,
+        hold: Hold,
+        wanted: impl Fn(&Submission) -> bool,
+    ) -> Result<Vec<Value>, String> {
         let mut writes = Vec::new();
         for id in self
             .queued
             .iter()
             .map(|message| message.id.clone())
             .filter(|id| !self.taking_back(id))
+            .filter(|id| self.submissions.get(id).is_none_or(&wanted))
             .collect::<Vec<_>>()
         {
             // One per queued message, which the queue itself bounds.
@@ -456,10 +488,18 @@ impl Claude {
             }))?;
             writes.extend(request.writes);
             if let Some(submission) = self.submissions.get_mut(&id) {
-                submission.hold = Some(Hold::ForReader);
+                submission.hold = Some(hold);
             }
         }
         Ok(writes)
+    }
+
+    /// Keeps a message Claude Code let go of. Beside one that waits for the
+    /// reader, it does too.
+    pub(super) fn keep_held(&mut self, input: QueuedInput, bytes: usize, hold: Hold) {
+        self.held_for_restart =
+            hold == Hold::ForRestart && (self.held.is_empty() || self.held_for_restart);
+        self.held.push(Held { input, bytes });
     }
 
     /// The reader asks for a message a Stop is taking out of the queue. It
@@ -496,6 +536,7 @@ impl Claude {
             self.publish_hold_change(held, step);
             return;
         }
+        self.held_for_restart = false;
         for held in std::mem::take(&mut self.held) {
             let chat::QueuedMessage {
                 text, attachments, ..
@@ -1100,6 +1141,7 @@ impl Claude {
     /// a queued message's progress, waits beneath them. A request that is made
     /// again holds up either work.
     pub(super) fn turn_status(&self) -> Event {
+        let restart = self.restart_wait();
         let detail = if self.stopping() {
             chat::TURN_STOPPING
         } else if let Some(again) = &self.trying_again {
@@ -1108,6 +1150,11 @@ impl Claude {
             COMPACTING
         } else if self.compaction_failed {
             COMPACTION_FAILED
+        } else if let Some(restart) = restart
+            .as_deref()
+            .filter(|_| self.reported.is_empty() || self.reported == WORKING)
+        {
+            restart
         } else if self.reported.is_empty() {
             // Nothing was reported yet: the turn is at work.
             WORKING

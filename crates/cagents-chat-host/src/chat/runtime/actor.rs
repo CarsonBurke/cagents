@@ -1500,6 +1500,11 @@ impl Actor {
                     let _ = reply.send(Ok(()));
                     continue;
                 }
+                ActorCommand::ModeWait(wait) => {
+                    let _ = wait.send(self.adapter.mode_wait());
+                    let _ = reply.send(Ok(()));
+                    continue;
+                }
             };
             // Checked here, in the order the provider hears it, so an answer
             // to a prompt that has since gone never reaches another.
@@ -1857,8 +1862,9 @@ impl Actor {
             IdleClose::AccountSwitch(_) | IdleClose::Default
         ) && self.adapter.mode_pending()
         {
-            // The conversation goes on in the mode it shows. The answer
-            // changes that, and the switch can be asked for from there.
+            // The conversation goes on in the mode it shows. The answer changes
+            // that, and the switch can be asked for from there. Whoever tells
+            // a person of this asks [`Handle::mode_wait`] what it waits for.
             Ok(IdleCloseOutcome::Changed)
         } else if state.generation == request.generation
             && retirement

@@ -1220,6 +1220,7 @@ impl Server {
                 value!(!self.attachment_preserved && self.actor.show_settled_schedule(schedule))
             }
             "readiness" => value!(self.actor.check_update_readiness()?),
+            "mode_wait" => value!(self.actor.mode_wait()?),
             "commit" => {
                 // Installation publishes a real retained capability for the
                 // exact issued descriptor, even if it still has no thread ID.
