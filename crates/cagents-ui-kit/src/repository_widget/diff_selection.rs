@@ -21,8 +21,7 @@ pub(super) struct DiffTextState {
     keyboard: bool,
     /// The caret was put somewhere the reader asked to see.
     reveal: bool,
-    /// What the person did here that the comparison is still to show, unless
-    /// they select something else first.
+    /// What the person did here that the comparison is still to show.
     own_change: Option<OwnChange>,
     /// The text left the screen with the keyboard in it.
     adrift: Option<Adrift>,
@@ -439,16 +438,31 @@ impl RepositoryRuntime {
         };
     }
 
-    /// Awaits what the person has Git do to the index, which may fail.
+    /// Awaits what the person has Git do to the index, which may fail. It may
+    /// be to another file, so a revert still to be shown here stays awaited.
     pub(super) fn expect_index_change(&self) {
         let model = self.diff_model();
         let index = model.and_then(|model| index_text(model, &self.diff_basis));
-        self.diff_text.borrow_mut().own_change = index.cloned().map(OwnChange::Index);
+        let mut state = self.diff_text.borrow_mut();
+        if !matches!(state.own_change, Some(OwnChange::Revert)) {
+            state.own_change = index.cloned().map(OwnChange::Index);
+        }
     }
 
     /// Awaits the comparison without what the person just reverted.
     pub(super) fn expect_revert(&self) {
         self.diff_text.borrow_mut().own_change = Some(OwnChange::Revert);
+    }
+
+    /// Whether something the person did here is done, and only the comparison
+    /// that shows it is still to come.
+    fn awaits_own_change(&self) -> bool {
+        let done = match self.diff_text.borrow().own_change {
+            None => false,
+            Some(OwnChange::Revert) => true,
+            Some(OwnChange::Index(_)) => !self.index_mutation_in_flight,
+        };
+        done && !self.hunks_current()
     }
 
     /// Moves the selection to layout `mode` of the comparison on screen.
@@ -590,6 +604,11 @@ impl RepositoryRuntime {
         };
         // A caret selects nothing.
         if self.selection()?.is_empty() {
+            return None;
+        }
+        // A second press; its refusal would replace the word that the first
+        // one worked.
+        if self.awaits_own_change() {
             return None;
         }
         let entries = self.change_entries();
@@ -1067,7 +1086,13 @@ impl Document for RepositoryRuntime {
     fn select(&self, selection: Option<Selection>) {
         let model = self.diff_model();
         let mut state = self.diff_text.borrow_mut();
-        state.own_change = None;
+        // Lines chosen in the comparison from before it are carried as those it
+        // was done to would be.
+        let same =
+            (state.held.as_ref().zip(model)).is_some_and(|(held, model)| held.texts.are_of(model));
+        if !same {
+            state.own_change = None;
+        }
         state.held = model
             .zip(selection)
             .map(|(model, selection)| Held::new(model, self.diff_mode, selection));

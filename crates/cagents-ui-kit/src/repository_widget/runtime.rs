@@ -4070,11 +4070,12 @@ impl RepositoryRuntime {
         match self.diff_basis {
             DiffBasis::IndexToWorktree => HunkOffers {
                 stage: Some(true),
-                // Reverting edits the buffer, so it needs one, and one whose
-                // text this comparison was computed from.
+                // Reverting edits the buffer, so it needs one. While the
+                // comparison is read again it is offered as staging is, and
+                // refused for the same reason.
                 revert: matches!(self.document, DocumentState::Editable(_))
                     && self
-                        .current_diff_model()
+                        .diff_model()
                         .is_some_and(|model| !model.changes_existence()),
             },
             DiffBasis::HeadToIndex => HunkOffers {

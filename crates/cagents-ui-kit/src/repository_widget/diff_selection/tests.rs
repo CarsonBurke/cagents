@@ -1355,10 +1355,11 @@ fn an_agents_edit_under_the_caret_leaves_it_there() {
 
 /// Reverting the first of two added blank lines selects neither the other,
 /// which takes its place, nor anything else, so a second Delete does nothing.
+/// Nor does it once Git is given something else to do meanwhile.
 #[test]
 fn reverting_one_of_two_lines_that_say_the_same_leaves_the_other() {
     let before = "a\nb\n";
-    for split in [false, true] {
+    for (split, mutates) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut pane = Pane::new(before, "a\n\n\nb\n");
         if split {
             pane = pane.split();
@@ -1375,11 +1376,10 @@ fn reverting_one_of_two_lines_that_say_the_same_leaves_the_other() {
         drop(pane.runtime.update(action));
         let left = "a\n\nb\n";
         assert_eq!(pane.runtime.editor_text().unwrap(), left);
-        // Before it is compared again.
-        assert!(matches!(
-            delete(&mut pane)[..],
-            [RepositoryAction::LinesRefused { .. }]
-        ));
+        if mutates {
+            pane.runtime.index_mutation_started();
+        }
+        assert!(delete(&mut pane).is_empty(), "nothing replaces the notice");
 
         show(&mut pane.runtime, before, left);
         pane.frame();
@@ -1389,6 +1389,23 @@ fn reverting_one_of_two_lines_that_say_the_same_leaves_the_other() {
         assert!(delete(&mut pane).is_empty());
         assert_eq!(pane.runtime.editor_text().unwrap(), left);
     }
+}
+
+/// While a comparison is read again, Space and Delete say so alike.
+#[test]
+fn both_keys_say_that_the_changes_are_still_being_read() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let (from, to) = (pane.at(UNIFIED, 3, 0.0), pane.at(UNIFIED, 3, 8.0));
+    pane.drag(from, to);
+    pane.runtime.retain_displayed_diff();
+    assert!(pane.runtime.current_diff_model().is_none());
+    let said = |key| match pane.runtime.diff_text_key(pane.card, &key) {
+        Some(RepositoryAction::LinesRefused { reason, .. }) => reason,
+        other => panic!("{other:?}"),
+    };
+    let space = said(keyboard::Key::Character(" ".into()));
+    assert_eq!(space, "The changes are still being read");
+    assert_eq!(said(keyboard::Key::Named(Named::Delete)), space);
 }
 
 /// Staging or unstaging either of two added lines that say the same leaves only
@@ -1458,6 +1475,15 @@ fn staging_one_of_two_lines_that_say_the_same_leaves_the_other() {
                 assert_eq!(selection.rows(), row..row + 1, "{case}");
             }
         }
+        // Git is done, and what it did is being read.
+        pane.runtime.mutation_refresh_pending = true;
+        assert!(space(&mut pane).is_empty(), "{case}");
+        let delete = keyboard::Key::Named(Named::Delete);
+        assert!(pane.runtime.diff_text_key(pane.card, &delete).is_none());
+        pane.runtime.mutation_refresh_pending = false;
+        // The same line, chosen again before it is shown.
+        pane.drag(from, to);
+        assert!(!pane.runtime.selection().unwrap().is_empty());
         let (before, after) = if stages { (one, two) } else { (none, one) };
         compare(&mut pane, before, after);
         let caret = pane.runtime.selection().expect("a caret to go on from");
