@@ -228,7 +228,7 @@ impl Capability {
             Self::AgentSettings => "agent.settings.v1",
             Self::Arrange => "workspace.arrange.v1",
             Self::WorktreeDeletion => "worktree.deletion.v1",
-            Self::WorktreeDisconnected => "worktree.deletion.disconnected.v1",
+            Self::WorktreeDisconnected => "worktree.away.v1",
             Self::CandidateItems => "candidate.items.v1",
             Self::StewardQueue => "steward.queue.v1",
             Self::WorktreeClearing => "worktree.clearing.v1",
