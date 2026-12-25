@@ -3878,6 +3878,122 @@ fn a_chat_is_found_by_what_was_said_in_the_middle_of_it() {
     assert_eq!(listed(&app), ["Sweep warnings", "Port a rewrite"]);
 }
 
+/// A chat opens at the words that were said in it. Its title and place are
+/// not in its messages, so their words would find nothing there.
+#[test]
+fn a_chat_is_opened_at_the_words_said_in_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Port a rewrite"]);
+    let words = |app: &Cagents| {
+        let search = Search::of(&app.resume_ui)?;
+        search.words_said(&app.resume_ui.rows[0])
+    };
+    assert_eq!(words(&app), None);
+    let line = "The marmalade clause fails";
+    let (first, last) = ("Here the marmalade is missing", "and a clause is left over");
+    for (query, lines, together, opens_at) in [
+        (
+            "Marmalade  clause",
+            vec![line],
+            true,
+            Some("Marmalade clause"),
+        ),
+        (
+            "clause marmalade",
+            vec![line],
+            true,
+            Some("clause marmalade"),
+        ),
+        // Lines of one long message, then of two messages.
+        (
+            "marmalade clause",
+            vec![first, last],
+            true,
+            Some("marmalade clause"),
+        ),
+        (
+            "marmalade left",
+            vec![first, last],
+            false,
+            Some("marmalade"),
+        ),
+        ("port marmalade", vec![line], false, Some("marmalade")),
+        ("port rewrite", vec![line], false, None),
+        ("claude", vec![line], false, None),
+    ] {
+        let _ = app.update_resume(Action::Query(query.into()));
+        let mut told = said_in(&app, "Port a rewrite", 0, "");
+        told.whole = false;
+        told.together = together;
+        told.passages = lines
+            .iter()
+            .map(|&text| Passage {
+                by_reader: false,
+                text: text.into(),
+            })
+            .collect();
+        hears(&mut app, vec![told], false);
+        assert_eq!(words(&app).as_deref(), opens_at, "{query} in {lines:?}");
+    }
+}
+
+/// The picked chat goes to those words once it shows its messages, and only
+/// the once. Opening the picker again gives that up.
+#[test]
+fn a_picked_chat_goes_to_what_it_was_found_by_once_it_shows() {
+    use super::super::chat_ui::tests::live_chat_in;
+    use super::super::chat_ui::{found_for_test, show_chat_snapshot_for_test};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let mut entry = saved(directory.path());
+    let conversation = entry.session.launch.session_id.clone().unwrap();
+    let card = live_chat_in(
+        &mut app,
+        Provider::Claude,
+        directory.path(),
+        Some(&conversation),
+    );
+    let CardKind::Chat(session) = &app.card_state(card).unwrap().kind else {
+        panic!("the chat is open");
+    };
+    entry.session = session.clone();
+    let title = entry.title.clone();
+    app.resume_ui.open = true;
+    list(&mut app, 0, vec![entry]);
+    let _ = app.update_resume(Action::Query("marmalade".into()));
+    let told = said_in(&app, &title, 1, "The marmalade clause fails");
+    hears(&mut app, vec![told], false);
+    drop(app.update_resume(Action::Submit));
+    assert!(!app.resume_ui.open);
+
+    // It has nothing to look through yet.
+    drop(app.arrive_from_resume());
+    assert_eq!(found_for_test(&app, card), None);
+    assert!(app.resume_ui.destination.is_some());
+
+    let shown = |text: &str| chat::Snapshot {
+        ready: true,
+        session_id: Some(conversation.clone()),
+        items: vec![Arc::new(chat::Item {
+            id: "said".into(),
+            role: chat::Role::Assistant,
+            content: chat::ItemContent::Text {
+                text: text.into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+            at: None,
+            started_at: None,
+        })],
+        ..chat::Snapshot::default()
+    };
+    show_chat_snapshot_for_test(&mut app, card, shown("The marmalade clause fails"));
+    drop(app.arrive_from_resume());
+    assert_eq!(found_for_test(&app, card), Some("marmalade"));
+    assert!(app.resume_ui.destination.is_none());
+}
+
 /// More is found while the daemon still reads, but the chat the reader has
 /// highlighted stays the one Enter opens.
 #[test]

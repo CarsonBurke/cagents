@@ -3903,6 +3903,7 @@ impl Cagents {
             projection_stage!("chat_limit_accounts", self.refresh_chat_limit_accounts());
         let signed_in = projection_stage!("chat_sign_ins", self.check_signed_in_chats());
         let saved_views = projection_stage!("chat_saved_views", self.open_saved_views());
+        let arrived = projection_stage!("resume_arrival", self.arrive_from_resume());
         // After everything above that may open, end or close a terminal or
         // change the accounts, so the frame looks the sign-ins up.
         let sign_ins = projection_stage!("sign_ins", self.sync_sign_ins());
@@ -3931,6 +3932,7 @@ impl Cagents {
             sign_in_return,
             settled_sign_ins,
             saved_views,
+            arrived,
             installs,
             start_page,
         ])

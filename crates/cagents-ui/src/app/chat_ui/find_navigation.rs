@@ -758,6 +758,15 @@ impl Cagents {
         runtime.find_navigation.whole.stay();
         self.find_wanted(target)
     }
+    /// Finds `query` and goes to its first match, as opening Find, typing it
+    /// and pressing Enter does. The keyboard stays where it is.
+    pub(in crate::app) fn find_first(&mut self, target: Target, query: String) -> Task<Message> {
+        Task::batch([
+            self.open_find(target),
+            self.find_typed(target, query),
+            self.find_enter(target),
+        ])
+    }
     /// Closes Find and brings the reader back to where they were before it
     /// moved them.
     pub(super) fn leave_find(&mut self, target: Target) -> Task<Message> {
