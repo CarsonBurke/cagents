@@ -7980,11 +7980,11 @@ fn find_request(client: &ClientHandle) -> crate::chat::find::Request {
     }
 }
 
-/// Shakes hands as a daemon that finds text and takes a Stop for one turn,
-/// or as one that predates both.
+/// Shakes hands as a daemon that finds text and takes a Stop for one turn or
+/// one command, or as one that predates them all.
 fn finding_handshake(server: &mut UnixStream, codec: &mut FrameCodec, finds: bool) {
     use ipc::capabilities::Hello;
-    use ipc::named::{ChatFind, ChatStop, ResolveExistingChat};
+    use ipc::named::{ChatFind, ChatStop, ChatTaskStop, ResolveExistingChat};
 
     server
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -7996,11 +7996,13 @@ fn finding_handshake(server: &mut UnixStream, codec: &mut FrameCodec, finds: boo
     let offered = connect.capabilities.unwrap().unwrap();
     assert!(offered.contains(ChatFind::CAPABILITY));
     assert!(offered.contains(ChatStop::CAPABILITY));
+    assert!(offered.contains(ChatTaskStop::CAPABILITY));
     let mut answered = Capabilities::only(ResolveExistingChat::CAPABILITY);
     if finds {
         answered = answered
             .with(ChatFind::CAPABILITY)
-            .with(ChatStop::CAPABILITY);
+            .with(ChatStop::CAPABILITY)
+            .with(ChatTaskStop::CAPABILITY);
     }
     ipc::write_frame(
         server,
@@ -8339,6 +8341,66 @@ fn a_stop_says_what_was_on_screen() {
     let refused = client.stop_from(client.place(), 8).unwrap_err();
     assert_eq!(refused.message, "The agent can't be stopped");
     assert!(client.inner.pending.lock().unwrap().is_empty());
+    peer.join().unwrap();
+}
+
+#[test]
+fn stopping_one_command_says_how_it_went() {
+    use crate::chat::TaskStop;
+    use ipc::named::{ChatTaskStop, ChatTaskStopReply, Frame, NamedEnvelope};
+
+    let (client, peer) = attached_for_find(true, move |server, codec| {
+        let refused = TaskStop::Refused("It's no longer running".into());
+        for (item, reply) in [
+            (None, ChatTaskStopReply::Able(true)),
+            (Some("server"), ChatTaskStopReply::Stop(TaskStop::Taken)),
+            (Some("tests"), ChatTaskStopReply::Stop(refused)),
+            (Some("lost"), ChatTaskStopReply::Stop(TaskStop::Unanswered)),
+        ] {
+            let Some(Frame::Named(frame)) = codec
+                .read_decoding(server, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+            else {
+                panic!("a named request expected");
+            };
+            assert_eq!(frame.capability(), Some(ChatTaskStop::CAPABILITY));
+            let id = frame.request_id;
+            let asked = frame.decode_payload::<ChatTaskStop>().unwrap();
+            assert_eq!(asked.item.as_deref(), item);
+            let reply = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                id,
+                handoff_proof(),
+                ChatTaskStop::CAPABILITY,
+                reply,
+            )
+            .unwrap();
+            ipc::write_frame(server, &reply.wire()).unwrap();
+        }
+    });
+    assert!(!client.stops_tasks(), "nobody has asked");
+    assert!(client.should_ask_stops_tasks());
+    assert!(!client.should_ask_stops_tasks(), "it is being asked");
+    client.ask_stops_tasks();
+    assert!(client.stops_tasks());
+    assert!(!client.should_ask_stops_tasks(), "it is known");
+    assert_eq!(client.stop_task("server".into()), TaskStop::Taken);
+    assert_eq!(
+        client.stop_task("tests".into()),
+        TaskStop::Refused("It's no longer running".into())
+    );
+    assert_eq!(client.stop_task("lost".into()), TaskStop::Unanswered);
+    peer.join().unwrap();
+    // The daemon hung up with the request in flight, or before it.
+    assert_ne!(client.stop_task("server".into()), TaskStop::Taken);
+    assert!(client.inner.pending.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_older_daemon_is_never_asked_to_stop_one_command() {
+    let (client, peer) = attached_for_find(false, |_, _| {});
+    assert!(!client.should_ask_stops_tasks());
+    assert!(!client.stops_tasks());
     peer.join().unwrap();
 }
 
@@ -10166,7 +10228,7 @@ fn starting_a_chat_connects_to_the_daemon_once() {
 fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
     use crate::device::{DeviceEndpoint, DeviceId};
     use ipc::capabilities::{Capabilities, Capability, read_hello};
-    use ipc::named::{ChatFind, ChatStop, ResolveExistingChat};
+    use ipc::named::{ChatFind, ChatStop, ChatTaskStop, ResolveExistingChat};
 
     const CHILD: &str = "CAGENTS_TEST_LOCAL_CHAT_IDENTITY";
     if std::env::var_os(CHILD).is_none() {
@@ -10230,6 +10292,7 @@ fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
     let today = Capabilities::only(ResolveExistingChat::CAPABILITY)
         .with(ChatFind::CAPABILITY)
         .with(ChatStop::CAPABILITY)
+        .with(ChatTaskStop::CAPABILITY)
         .with(Capability::ChatClaudeSettings);
 
     assert_eq!(handshake(&socket), (today, None));

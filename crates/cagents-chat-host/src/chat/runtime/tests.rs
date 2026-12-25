@@ -11729,6 +11729,106 @@ fn each_message_the_provider_answers_later_is_answered_by_itself() {
     ));
 }
 
+/// Whoever stops one command hears how that went, or that nobody said, and
+/// the turn under way goes on.
+#[test]
+fn stopping_one_command_is_answered_by_itself() {
+    struct Commands(crossbeam_channel::Sender<()>);
+    impl Adapter for Commands {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            Ok(match command {
+                Command::Compact => Step {
+                    events: vec![
+                        Event::Ready(true),
+                        Event::Status {
+                            busy: true,
+                            detail: String::new(),
+                        },
+                    ],
+                    ..Step::default()
+                },
+                // The provider's answer about the command `model` names.
+                Command::SetModel { model, .. } => Step {
+                    prompt_acknowledgement: Some(PromptAcknowledgement::Settled {
+                        request: model,
+                        result: Ok(()),
+                    }),
+                    ..Step::default()
+                },
+                _ => return Err("unsupported fixture command".into()),
+            })
+        }
+        fn stop_task(&mut self, item: &str) -> Result<Step, String> {
+            if item == "gone" {
+                return Err("fixture runs no such command".into());
+            }
+            self.0.send(()).unwrap();
+            Ok(Step {
+                prompt_acknowledgement: Some(PromptAcknowledgement::Pending(item.into())),
+                ..Step::default()
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let (taken, stops) = crossbeam_channel::unbounded();
+    let handle = LocalHandle::start(
+        spec,
+        Box::new(Commands(taken)),
+        initial,
+        store,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    handle.command(Command::Compact).unwrap();
+    assert_eq!(
+        handle.stop_task("gone".into()),
+        Err(Rejection::Refused("fixture runs no such command".into()))
+    );
+    let stop = |item: &str| {
+        let (handle, item) = (handle.clone(), item.to_owned());
+        let asked = thread::spawn(move || handle.stop_task(item));
+        stops.recv_timeout(Duration::from_secs(5)).unwrap();
+        asked
+    };
+    let (server, log) = (stop("server"), stop("log"));
+    handle
+        .command(Command::SetModel {
+            model: "log".into(),
+            reasoning: None,
+        })
+        .unwrap();
+    assert_eq!(log.join().unwrap(), Ok(()));
+    let snapshot = handle.snapshot(None).unwrap();
+    assert!(snapshot.busy, "the turn goes on");
+    assert_eq!(snapshot.error, None);
+    // The provider never says how the other went.
+    assert!(matches!(
+        server.join().unwrap(),
+        Err(Rejection::Unacknowledged(_))
+    ));
+    handle.close().unwrap();
+}
+
 /// Codex answers a `/goal` later, and none need start a turn, though one sent
 /// as a message between turns first shows as waiting for one.
 #[test]

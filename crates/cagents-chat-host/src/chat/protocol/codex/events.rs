@@ -286,6 +286,16 @@ impl Codex {
                     self.terminals_listed(None, &mut step)?;
                     return Ok(step);
                 }
+                if matches!(pending, Pending::StopTerminal) {
+                    let reason = if error["code"].as_i64() == Some(-32601) {
+                        "This version of Codex can't stop one command"
+                    } else {
+                        error["message"].as_str().unwrap_or("Codex gave no reason")
+                    };
+                    let request = string(&frame, "id")?.to_owned();
+                    self.terminal_stopped(request, Err(reason.into()), &mut step)?;
+                    return Ok(step);
+                }
                 if matches!(pending, Pending::Prediction) {
                     if error["code"].as_i64() == Some(-32601) {
                         self.predictions_unsupported = true;
@@ -1274,6 +1284,15 @@ impl Codex {
                 // The child's own turn completion reports how it ended.
                 Pending::ChildUnsubscribe(_) | Pending::StopChild(_) | Pending::Prediction => {}
                 Pending::Terminals => self.terminals_listed(Some(result), &mut step)?,
+                Pending::StopTerminal => {
+                    let ended = if result["terminated"] == true {
+                        Ok(())
+                    } else {
+                        Err(chat::TASK_NOT_RUNNING.into())
+                    };
+                    let request = string(&frame, "id")?.to_owned();
+                    self.terminal_stopped(request, ended, &mut step)?;
+                }
                 Pending::SideQuestion { id, .. } => {
                     let answer = match result["text"].as_str().map(str::trim) {
                         Some(text) if !text.is_empty() => chat::SideAnswer::answered(id, text),

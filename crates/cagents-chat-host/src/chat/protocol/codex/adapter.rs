@@ -358,6 +358,9 @@ impl Adapter for Codex {
     fn initialization_pending(&self) -> bool {
         self.initializing
     }
+    fn stop_task(&mut self, item: &str) -> Result<Step, String> {
+        self.stop_terminal(item)
+    }
 
     fn command(&mut self, command: Command) -> Result<Step, String> {
         let mut step = Step::default();

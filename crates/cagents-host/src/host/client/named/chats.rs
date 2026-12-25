@@ -224,6 +224,76 @@ pub(super) fn stop(
     reply::<ChatStop>(frame, proof, ChatStopReply { late }, Vec::new())
 }
 
+/// Stops one task an agent left running, or says whether that can be done.
+/// The provider's answer is waited for on a thread of its own, as a message's
+/// is: Stop, an approval and the transcript share this connection.
+pub(super) fn stop_task(
+    host: &SharedHost,
+    client_id: ClientId,
+    delivery: &Arc<DeliveryQueue>,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(), ProtocolError> {
+    use crate::chat::{TaskStop, runtime::Rejection};
+    let ChatTaskStop { chat, item } = payload::<ChatTaskStop>(frame)?;
+    let handle = {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        admit_shared_request(
+            host,
+            client_id,
+            &ClientRequest::ChatCommand {
+                chat_id: chat,
+                command: crate::chat::Command::StopSubagent {
+                    id: item.clone().unwrap_or_default(),
+                },
+            },
+        )?;
+        crate::host::chat::stops_tasks(host, client_id, chat)?
+    };
+    let answer = {
+        let (delivery, proof) = (Arc::clone(delivery), proof.clone());
+        let (version, request_id) = (frame.version, frame.request_id);
+        move |answer| match NamedEnvelope::new(
+            version,
+            request_id,
+            proof.clone(),
+            ChatTaskStop::CAPABILITY,
+            answer,
+        ) {
+            // A connection that closed meanwhile hears nothing.
+            Ok(reply) => {
+                let _ = delivery.push(crate::host::delivery::Outbound::named(reply));
+            }
+            Err(error) => tracing::warn!(%error, "cannot say how stopping a command went"),
+        }
+    };
+    let (handle, item) = match (handle, item) {
+        (handle, None) => {
+            answer(ChatTaskStopReply::Able(handle.is_some()));
+            return Ok(());
+        }
+        (None, Some(_)) => {
+            answer(ChatTaskStopReply::Stop(TaskStop::Refused(
+                "This agent can't stop one command".into(),
+            )));
+            return Ok(());
+        }
+        (Some(handle), Some(item)) => (handle, item),
+    };
+    std::thread::Builder::new()
+        .name(format!("cagentsd-stop-{client_id}"))
+        .spawn(move || {
+            answer(ChatTaskStopReply::Stop(match handle.stop_task(item) {
+                Ok(()) => TaskStop::Taken,
+                Err(Rejection::Refused(reason)) => TaskStop::Refused(reason),
+                Err(Rejection::Unacknowledged(_)) => TaskStop::Unanswered,
+            }));
+        })
+        .map(|_| ())
+        .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), true))
+}
+
 /// How long a conversation may take to finish pausing, or to be resumed by
 /// something else, before a request to resume it is refused.
 const CHANGING_HANDS: Duration = Duration::from_secs(6);

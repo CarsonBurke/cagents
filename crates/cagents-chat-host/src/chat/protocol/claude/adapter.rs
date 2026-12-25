@@ -70,6 +70,21 @@ impl Adapter for Claude {
         );
         Ok(step)
     }
+    fn stop_task(&mut self, item: &str) -> Result<Step, String> {
+        let task = self
+            .level_tasks
+            .iter()
+            .map(|(id, _)| id)
+            .find(|id| self.level_task_call(id) == Some(item))
+            .cloned()
+            .ok_or(chat::TASK_NOT_RUNNING)?;
+        let mut step =
+            self.control(json!({"subtype":"stop_task", "task_id":task, "_cagents_task":true}))?;
+        step.prompt_acknowledgement = step.writes[0]["request_id"]
+            .as_str()
+            .map(|request| PromptAcknowledgement::Pending(request.into()));
+        Ok(step)
+    }
     fn initialization_pending(&self) -> bool {
         !self.history_only && !self.ready
     }

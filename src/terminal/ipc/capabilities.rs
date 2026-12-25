@@ -93,6 +93,7 @@ pub enum Capability {
     AgentStandings,
     WatchFiles,
     SearchFiles,
+    ChatTaskStop,
 }
 
 impl Capability {
@@ -177,6 +178,7 @@ impl Capability {
         Self::AgentStandings,
         Self::WatchFiles,
         Self::SearchFiles,
+        Self::ChatTaskStop,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -263,6 +265,7 @@ impl Capability {
             Self::AgentStandings => "agent.standing.v1",
             Self::WatchFiles => "device.files.watch.v1",
             Self::SearchFiles => "device.files.search.v1",
+            Self::ChatTaskStop => "chat.stop_task.v1",
         }
     }
 

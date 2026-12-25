@@ -16838,6 +16838,76 @@ fn a_turn_that_ends_before_its_command_says_which_command_goes_on() {
     assert_eq!(says(&lead), (ActivityState::Idle, None));
 }
 
+/// Stopping one command names that task alone, and whoever asked hears what
+/// Claude Code says of it. The conversation reports no failure of its own.
+#[test]
+fn stopping_one_command_leaves_the_rest_running() {
+    let mut lead = Lead::default();
+    for (call, task, name) in [("serve", "bserve", "Serve"), ("log", "blog", "Follow")] {
+        lead.receive(json!({"type":"assistant","uuid":call,"message":{"id":call,"role":"assistant","content":[
+            {"type":"tool_use","id":call,"name":"Bash","input":{"command":name,"description":name,"run_in_background":true}}]}}));
+        lead.receive(json!({"type":"system","subtype":"task_started","uuid":task,"session_id":"00000000-0000-4000-8000-000000000001","task_id":task,
+            "tool_use_id":call,"task_type":"local_bash","description":name}));
+    }
+    lead.receive(background_level(json!([
+        {"task_id":"bserve","task_type":"local_bash","description":"Serve"},
+        {"task_id":"blog","task_type":"local_bash","description":"Follow"}
+    ])));
+    lead.receive(json!({"type":"result","subtype":"success","is_error":false,"uuid":"turn"}));
+    let listed = |lead: &Lead| {
+        let tasks = &lead.snapshot.left_running.listed;
+        tasks
+            .iter()
+            .map(|task| task.label.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed(&lead), ["Serve", "Follow"]);
+
+    for (answer, heard) in [
+        (
+            json!({"subtype":"error","error":"No task found"}),
+            Err("No task found".to_owned()),
+        ),
+        (json!({"subtype":"success"}), Ok(())),
+    ] {
+        let step = lead.adapter.stop_task("serve").unwrap();
+        assert_eq!(step.writes.len(), 1);
+        assert_eq!(step.writes[0]["type"], "control_request");
+        assert_eq!(
+            step.writes[0]["request"],
+            json!({"subtype":"stop_task","task_id":"bserve"})
+        );
+        let id = step.writes[0]["request_id"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            step.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Pending(request)) if request == id
+        ));
+        let mut response = answer;
+        response["request_id"] = json!(id);
+        let step = lead
+            .adapter
+            .receive(json!({"type":"control_response","response":response}))
+            .unwrap();
+        lead.snapshot.apply(step.events);
+        let Some(PromptAcknowledgement::Settled { request, result }) = step.prompt_acknowledgement
+        else {
+            panic!("whoever asked hears how it went");
+        };
+        assert_eq!((request, result), (id, heard));
+        assert_eq!(lead.snapshot.error, None);
+        assert_eq!(listed(&lead), ["Serve", "Follow"], "only the level says so");
+    }
+
+    lead.receive(background_level(
+        json!([{"task_id":"blog","task_type":"local_bash","description":"Follow"}]),
+    ));
+    assert_eq!(listed(&lead), ["Follow"]);
+    assert_eq!(
+        lead.adapter.stop_task("serve").err().as_deref(),
+        Some(chat::TASK_NOT_RUNNING)
+    );
+}
+
 /// A subagent that ended its turn while its command runs leaves the
 /// conversation waiting for that command, its own work still open.
 #[test]

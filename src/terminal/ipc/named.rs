@@ -649,6 +649,30 @@ impl Operation for ChatStop {
     type Reply = ChatStopReply;
 }
 
+/// Stops one task an agent left running in a conversation the client has
+/// attached, and nothing else that runs there: neither a turn nor another
+/// task. A daemon without this capability is never asked, and its chats show
+/// no control for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTaskStop {
+    pub chat: TerminalId,
+    /// The [`Task::item`](crate::agent::background::Task::item) of the task.
+    /// None only asks whether this conversation's agent can stop one.
+    pub item: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatTaskStopReply {
+    /// Whether one task can be stopped here.
+    Able(bool),
+    Stop(crate::chat::TaskStop),
+}
+
+impl Operation for ChatTaskStop {
+    const CAPABILITY: Capability = Capability::ChatTaskStop;
+    type Reply = ChatTaskStopReply;
+}
+
 /// Lists the agents a conversation started through cagents: those whose
 /// origin is its lineage, open or closed, newest first. The person's window
 /// may read any conversation's; an agent session only its own lineage's.
@@ -2207,6 +2231,18 @@ mod tests {
                 seen: 300,
             },
             &ChatStopReply { late: true },
+        );
+    }
+
+    #[test]
+    fn chat_task_stop_frames_match_the_recording() {
+        exchange_matches_its_recording(
+            330,
+            &ChatTaskStop {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+                item: Some("call".into()),
+            },
+            &ChatTaskStopReply::Stop(crate::chat::TaskStop::Refused("no".into())),
         );
     }
 

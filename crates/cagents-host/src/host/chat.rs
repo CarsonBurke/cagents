@@ -3301,6 +3301,29 @@ pub(super) fn stop_seen(
     Ok(late)
 }
 
+/// The conversation, if `client` can stop one task its agent left running.
+/// That neither ends a turn nor takes a cagents agent over from its owner,
+/// but only the person does it.
+pub(super) fn stops_tasks(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: TerminalId,
+) -> Result<Option<Handle>, ProtocolError> {
+    use super::agent_execution::terminals;
+    if terminals::acting_for(host, client).is_some() {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::PermissionDenied,
+            terminals::Guardrail::AgentTakeover.refusal(),
+            false,
+        ));
+    }
+    let (handle, provider) = host
+        .chat_presentation()
+        .command_target(client, chat_id, false)?;
+    let able = matches!(provider, Provider::Claude | Provider::Codex) && handle.stops_tasks();
+    Ok(able.then_some(handle))
+}
+
 /// Runs `apply` once `request` holds what a person's request to an agent
 /// takes, unless `came_late`; see
 /// [`interactive_unless`](super::agent_execution::interactive_unless).

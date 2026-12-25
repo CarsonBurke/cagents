@@ -13430,6 +13430,82 @@ fn a_command_left_running_is_named_until_it_ends() {
     assert_eq!(codex.row("one", "build"), Some(ToolStatus::Succeeded));
 }
 
+/// Stopping one command ends its process alone. Whoever asked hears what
+/// Codex says of it, and Codex is asked again what still runs.
+#[test]
+fn stopping_one_command_ends_its_process_and_no_other() {
+    let mut codex = Backgrounds::new();
+    codex.turn_starts("one");
+    codex.command("one", "server", "npm run dev", false);
+    codex.command("one", "log", "tail -f log", false);
+    let asked = codex.turn_ends("one", "completed").unwrap();
+    codex.receive(json!({"id":asked["id"],"result":{"data":[
+        {"itemId":"server","processId":"7","command":"npm run dev","cwd":"/tmp"},
+        {"itemId":"log","processId":"8","command":"tail -f log","cwd":"/tmp"}
+    ],"nextCursor":null}}));
+    let server = item_key("one", "server");
+    let unsupported = "This version of Codex can't stop one command";
+    for (answer, heard) in [
+        (
+            json!({"error":{"code":-32601,"message":"unknown"}}),
+            Err(unsupported.to_owned()),
+        ),
+        (
+            json!({"error":{"code":-32000,"message":"busy"}}),
+            Err("busy".to_owned()),
+        ),
+        (
+            json!({"result":{"terminated":false}}),
+            Err(chat::TASK_NOT_RUNNING.to_owned()),
+        ),
+        (json!({"result":{"terminated":true}}), Ok(())),
+    ] {
+        let step = codex.adapter.stop_task(&server).unwrap();
+        assert_eq!(step.writes.len(), 1);
+        let write = &step.writes[0];
+        assert_eq!(write["method"], "thread/backgroundTerminals/terminate");
+        assert_eq!(
+            write["params"],
+            json!({"threadId":"thread-exact","processId":"7"})
+        );
+        let id = write["id"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            &step.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Pending(request)) if *request == id
+        ));
+        let mut frame = answer;
+        frame["id"] = json!(id);
+        let step = codex.adapter.receive(frame).unwrap();
+        crate::chat::runtime::project_events_for_test(&mut codex.snapshot, step.events);
+        let Some(PromptAcknowledgement::Settled { request, result }) = step.prompt_acknowledgement
+        else {
+            panic!("whoever asked hears how it went");
+        };
+        assert_eq!((request, result), (id, heard));
+        assert_eq!(codex.snapshot.error, None);
+        // What still runs is Codex's to say.
+        let asked = step
+            .writes
+            .iter()
+            .find(|write| write["method"] == "thread/backgroundTerminals/list")
+            .expect("asks what still runs");
+        codex.receive(json!({"id":asked["id"],"result":{"data":[
+            {"itemId":"server","processId":"7","command":"npm run dev","cwd":"/tmp"},
+            {"itemId":"log","processId":"8","command":"tail -f log","cwd":"/tmp"}
+        ],"nextCursor":null}}));
+        assert_eq!(codex.snapshot.left_running.len(), 2);
+    }
+
+    codex.command("one", "server", "npm run dev", true);
+    let left = &codex.snapshot.left_running.listed;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].label, "tail -f log");
+    assert_eq!(
+        codex.adapter.stop_task(&server).err().as_deref(),
+        Some(chat::TASK_NOT_RUNNING)
+    );
+}
+
 /// A command whose end was never reported stops with its turn once Codex
 /// no longer lists it, whether that turn was stopped or not.
 #[test]

@@ -336,6 +336,9 @@ enum ActorCommand {
     InterruptTurn {
         generation: u64,
     },
+    /// Stops one task left running, by its `item`; see
+    /// [`super::protocol::Adapter::stop_task`].
+    StopTask(String),
 }
 
 struct SourceUpdate {
@@ -1147,6 +1150,9 @@ struct Actor {
     /// The interactive callers waiting for the provider's exact reply to
     /// their prompt, by its request, oldest first.
     prompt_replies: VecDeque<(String, CommandReply)>,
+    /// Those waiting to hear whether one task stopped, by the request, each
+    /// until it has waited [`COMMAND_ACKNOWLEDGEMENT`].
+    task_stops: Vec<(String, Instant, CommandReply)>,
     /// The courier waiting to hear whether the provider took its steer.
     courier_reply: Option<CommandReply>,
     /// The provider's output ended and every frame of it was read, so it

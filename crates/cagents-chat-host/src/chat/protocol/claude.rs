@@ -4,7 +4,7 @@
 //! https://unpkg.com/@anthropic-ai/claude-agent-sdk@0.3.236/sdk.d.ts
 use super::change_description;
 use super::saved_plan::SavedPlan;
-use super::{Adapter, EmbeddedFrame, ProcessSpec, QueuedInput, Step};
+use super::{Adapter, EmbeddedFrame, ProcessSpec, PromptAcknowledgement, QueuedInput, Step};
 use crate::account::{self, LiveReport};
 use crate::agent::Provider;
 use crate::agent::background::{Task, Tasks};

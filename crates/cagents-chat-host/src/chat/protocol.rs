@@ -1030,6 +1030,12 @@ pub trait Adapter: Send {
         None
     }
     fn command(&mut self, command: Command) -> Result<Step, String>;
+    /// Stops the one task [`super::Snapshot::left_running`] lists as `item`,
+    /// and nothing else that runs. The step's acknowledgement is
+    /// [`PromptAcknowledgement::Pending`] until the provider says how it went.
+    fn stop_task(&mut self, _item: &str) -> Result<Step, String> {
+        Err("This agent can't stop one command".into())
+    }
     /// A Stop requested through the chat surface. Adapters report reader
     /// attribution only for an exact Stop they can confirm.
     fn interrupt_by_reader(&mut self) -> Result<Step, String> {

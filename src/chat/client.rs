@@ -475,6 +475,10 @@ enum Answer {
     Terminal(Box<crate::model::TerminalSession>),
     /// The turn a Stop was for had ended, and the next one runs on.
     StopCameLate,
+    /// Whether one task left running can be stopped here.
+    StopsTasks(bool),
+    /// How stopping one went.
+    Task(super::TaskStop),
 }
 
 impl From<Option<crate::model::TerminalSession>> for Answer {
@@ -589,6 +593,11 @@ struct InnerPayload {
     can_find: bool,
     /// Whether the daemon takes a Stop that says what was on screen.
     can_stop_seen: bool,
+    /// Whether the daemon can be asked to stop one task left running.
+    can_stop_tasks: bool,
+    asked_stops_tasks: AtomicBool,
+    /// Whether it can for this chat's agent, once it has said.
+    stops_tasks: std::sync::OnceLock<bool>,
     text_copy_pending: TextCopyPending,
     text_copies: AtomicUsize,
     /// Wakes the worker that tells the daemon this window's visibility and
@@ -1182,6 +1191,9 @@ impl ClientHandle {
                     find_pending: Arc::default(),
                     can_find: false,
                     can_stop_seen: false,
+                    can_stop_tasks: false,
+                    asked_stops_tasks: AtomicBool::new(false),
+                    stops_tasks: std::sync::OnceLock::new(),
                     text_copy_pending: Arc::new(Mutex::new(BTreeMap::new())),
                     text_copies: AtomicUsize::new(0),
                     visibility_tx,
@@ -2679,6 +2691,9 @@ impl ClientHandle {
                 find_pending: find_pending.clone(),
                 can_find: capabilities.contains(ipc::named::ChatFind::CAPABILITY),
                 can_stop_seen: capabilities.contains(ipc::named::ChatStop::CAPABILITY),
+                can_stop_tasks: capabilities.contains(ipc::named::ChatTaskStop::CAPABILITY),
+                asked_stops_tasks: AtomicBool::new(false),
+                stops_tasks: std::sync::OnceLock::new(),
                 text_copy_pending: text_copy_pending.clone(),
                 text_copies: AtomicUsize::new(0),
                 visibility_tx,
@@ -2802,16 +2817,23 @@ impl ClientHandle {
                 Ok(mut queue_read) => loop {
                 let envelope: ServerEnvelope = match codec.read_decoding(&mut reader_stream, ipc::named::Frame::decode) {
                     Ok(Some(ipc::named::Frame::Baseline(envelope))) => envelope,
-                    // Only a search and a Stop are asked by name here, and
-                    // whoever asked may have stopped waiting.
+                    // Only a search and the two kinds of Stop are asked by
+                    // name here, and whoever asked may have stopped waiting.
                     Ok(Some(ipc::named::Frame::Named(answer))) => {
                         if answer.version != PROTOCOL_VERSION || answer.proof != proof { break "Chat daemon identity/version changed; refusing replacement".into(); }
                         if let Some(reply) = find_pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&answer.request_id) {
                             let found = answer.decode_payload::<ipc::named::ChatFindReply>();
                             let _ = reply.try_send(found.map(|found| found.0).map_err(|error| error.to_string()));
                         } else if let Some(command) = pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&answer.request_id) {
-                            let taken = answer.decode_payload::<ipc::named::ChatStopReply>();
-                            let _ = command.reply.try_send(taken.map(|taken| if taken.late { Answer::StopCameLate } else { Answer::Done }).map_err(|error| error.to_string().into()));
+                            let taken = if answer.capability() == Some(ipc::named::ChatTaskStop::CAPABILITY) {
+                                answer.decode_payload::<ipc::named::ChatTaskStopReply>().map(|reply| match reply {
+                                    ipc::named::ChatTaskStopReply::Able(able) => Answer::StopsTasks(able),
+                                    ipc::named::ChatTaskStopReply::Stop(outcome) => Answer::Task(outcome),
+                                })
+                            } else {
+                                answer.decode_payload::<ipc::named::ChatStopReply>().map(|taken| if taken.late { Answer::StopCameLate } else { Answer::Done })
+                            };
+                            let _ = command.reply.try_send(taken.map_err(|error| error.to_string().into()));
                         }
                         continue;
                     }
@@ -3734,23 +3756,87 @@ impl ClientHandle {
                 .send_from(place, Command::Interrupt, None)
                 .map(|()| false);
         }
-        self.await_reply(Some(place), false, false, |id| {
+        let stop = ipc::named::ChatStop {
+            chat: self.inner.id,
+            seen,
+        };
+        self.await_named(Some(place), false, stop)
+            .map(|answer| answer == Answer::StopCameLate)
+    }
+
+    /// [`Self::await_reply`] for a request the daemon took on by name.
+    fn await_named<O: ipc::named::Operation>(
+        &self,
+        place: Option<Place>,
+        uncertain: bool,
+        operation: O,
+    ) -> Result<Answer, StartFailure> {
+        self.await_reply(place, uncertain, false, |id| {
             let frame = ipc::named::NamedEnvelope::new(
                 PROTOCOL_VERSION,
                 id,
                 self.inner.proof.clone(),
-                ipc::named::ChatStop::CAPABILITY,
-                ipc::named::ChatStop {
-                    chat: self.inner.id,
-                    seen,
-                },
+                O::CAPABILITY,
+                operation,
             )
             .map_err(|error| error.to_string())?;
             let mut wire = self.inner.wire.lock().unwrap_or_else(|p| p.into_inner());
             wire.write_frame(&frame.wire())
                 .map_err(|error| error.to_string())
         })
-        .map(|answer| answer == Answer::StopCameLate)
+    }
+
+    /// Whether [`Self::stop_task`] can stop one task this chat's agent left
+    /// running, as far as [`Self::ask_stops_tasks`] has heard.
+    pub fn stops_tasks(&self) -> bool {
+        self.inner.stops_tasks.get() == Some(&true)
+    }
+
+    /// Whether the daemon has yet to say so, and can. Says it once for each
+    /// question, so whoever hears it asks.
+    pub fn should_ask_stops_tasks(&self) -> bool {
+        self.inner.can_stop_tasks
+            && self.inner.stops_tasks.get().is_none()
+            && !self.inner.asked_stops_tasks.swap(true, Ordering::AcqRel)
+    }
+
+    /// Asks the daemon whether one task can be stopped here. Call off the UI
+    /// thread.
+    pub fn ask_stops_tasks(&self) {
+        let question = ipc::named::ChatTaskStop {
+            chat: self.inner.id,
+            item: None,
+        };
+        match self.await_named(None, false, question) {
+            Ok(Answer::StopsTasks(able)) => {
+                let _ = self.inner.stops_tasks.set(able);
+            }
+            // The next change to what runs asks again.
+            _ => self.inner.asked_stops_tasks.store(false, Ordering::Release),
+        }
+    }
+
+    /// Stops the one task the snapshot's `left_running` lists as `item`.
+    /// Call off the UI thread.
+    pub fn stop_task(&self, item: String) -> super::TaskStop {
+        let stop = ipc::named::ChatTaskStop {
+            chat: self.inner.id,
+            item: Some(item),
+        };
+        match self.await_named(None, true, stop) {
+            Ok(Answer::Task(outcome)) => outcome,
+            Err(failure) if failure.message != super::failure::delivery::LOST_DELIVERY_OUTCOME => {
+                super::TaskStop::Refused(failure.message)
+            }
+            _ => super::TaskStop::Unanswered,
+        }
+    }
+
+    /// Lets a fixture's chat stop one task.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn fixture_stops_tasks(&self) {
+        let _ = self.inner.stops_tasks.set(true);
     }
     pub fn known_append(&self, previous: &Arc<super::Item>, current: &Arc<super::Item>) -> bool {
         self.inner

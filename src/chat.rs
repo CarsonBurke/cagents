@@ -2785,6 +2785,21 @@ pub struct ReviewedAnswer {
     pub expires_at_ms: u64,
 }
 
+/// How a request to stop one task left running went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskStop {
+    /// The agent took it. The task leaves
+    /// [`Snapshot::left_running`] once it has ended.
+    Taken,
+    /// It wasn't stopped, and why.
+    Refused(String),
+    /// Nobody said whether it was.
+    Unanswered,
+}
+
+/// Why one task left running wasn't stopped: it had ended by itself.
+pub const TASK_NOT_RUNNING: &str = "It's no longer running";
+
 /// Why a [`ReviewedAnswer`] was refused: its request is no longer pending
 /// as it was read.
 pub const REVIEW_SUPERSEDED: &str = "The request was already answered or has changed";

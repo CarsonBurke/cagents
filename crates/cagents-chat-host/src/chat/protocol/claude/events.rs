@@ -739,6 +739,24 @@ impl Claude {
                 let Some(request) = request else {
                     return Ok(step);
                 };
+                if request["_cagents_task"] == true {
+                    // Whoever asked to stop the command hears how it went;
+                    // the conversation did nothing wrong. The next level
+                    // says what still runs.
+                    let result = if string(response, "subtype") == "success" {
+                        Ok(())
+                    } else {
+                        Err(match response["error"].as_str().map(str::trim) {
+                            Some(reason) if !reason.is_empty() => reason.to_owned(),
+                            _ => "Claude Code gave no reason".into(),
+                        })
+                    };
+                    step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {
+                        request: id.into(),
+                        result,
+                    });
+                    return Ok(step);
+                }
                 let restoring_settings = request["_cagents_restore_setting"] == true;
                 let send_now = self
                     .send_now_request

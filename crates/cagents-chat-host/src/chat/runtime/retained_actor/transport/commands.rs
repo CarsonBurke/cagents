@@ -894,6 +894,12 @@ impl RemoteActor {
         self.request_stop(InputPayload::InterruptTurn { generation })
     }
 
+    /// Stops one task left running, for a helper that
+    /// [`stops_one_task`](super::Resident::stops_one_task).
+    pub fn stop_task(&self, item: String) -> Result<(), Rejection> {
+        self.request_stop(InputPayload::StopTask(item))
+    }
+
     fn request_stop(&self, payload: InputPayload) -> Result<(), Rejection> {
         let receiver = self.enqueue_payload(payload).map_err(Rejection::Refused)?;
         receiver
