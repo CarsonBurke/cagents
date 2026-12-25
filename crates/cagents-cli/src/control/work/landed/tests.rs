@@ -231,6 +231,7 @@ fn what_stays_is_explained_once() {
             path: "/repo/.worktrees/b".into(),
             reason: "it holds ignored files: .env".into(),
         }],
+        ..Sorted::default()
     };
     let human = |explained| cleared_human(&sorted, &Cleared::default(), "cagents", explained);
     assert!(human(true).ends_with("1 more landed but stays."));
@@ -270,6 +271,7 @@ fn the_plan_lists_what_goes_and_why_the_rest_stays() {
             path: "/repo/.worktrees/b".into(),
             reason: "it holds ignored files: .env".into(),
         }],
+        ..Sorted::default()
     };
     assert_eq!(
         sorted_human(&sorted),
@@ -282,6 +284,52 @@ fn the_plan_lists_what_goes_and_why_the_rest_stays() {
     assert_eq!(output.data["removed"], Value::Null);
     assert_eq!(output.data["plans"][0]["item"], "a");
     assert_eq!(output.data["kept"][0]["item"], "b");
+}
+
+/// With the setting on, a dry run adds why the daemon leaves a worktree, but
+/// doesn't repeat what the command says itself.
+#[test]
+fn a_dry_run_says_what_else_keeps_the_daemon_from_deleting() {
+    use cagents::work::StayingWorktree;
+
+    let kept = |item: &str, reason: &str| Kept {
+        item: item.into(),
+        path: format!("/repo/.worktrees/{item}").into(),
+        reason: reason.into(),
+    };
+    let ignored = "it holds ignored files: .env";
+    let mut sorted = Sorted {
+        clear: ["pinned", "unread", "new"]
+            .map(|name| plan(&format!("/repo/.worktrees/{name}")))
+            .into(),
+        kept: vec![kept("same", ignored), kept("other", ignored)],
+        ..Sorted::default()
+    };
+    let staying = |project: &str, item: &str, reason: Option<&str>| StayingWorktree {
+        project: project.into(),
+        item: item.into(),
+        reason: reason.map(str::to_owned),
+    };
+    let pinned = "you pinned its card on the Work board";
+    let left = Staying::Left(vec![
+        staying("/repo/.git", "pinned", Some(pinned)),
+        staying("/repo/.git", "unread", None),
+        staying("/else/.git", "new", Some("it is locked")),
+        staying("/repo/.git", "same", Some(ignored)),
+        staying("/repo/.git", "other", Some("it is locked")),
+    ]);
+    let project = Path::new("/repo/.git");
+    for nothing in [Staying::Off, Staying::NotLooked] {
+        assert_eq!(left_by_setting(&sorted, project, nothing), None);
+    }
+    sorted.left_by_setting = left_by_setting(&sorted, project, left);
+    let expected = vec![kept("pinned", pinned), kept("other", "it is locked")];
+    assert_eq!(sorted.left_by_setting, Some(expected));
+    assert!(sorted_human(&sorted).ends_with(
+        "\n\n2 worktrees left alone although \"Delete finished worktrees\" is on:\n  \
+         pinned: you pinned its card on the Work board\n  \
+         other: it is locked"
+    ));
 }
 
 /// Nothing that saves, discards or names one worktree applies to all of them.

@@ -2,7 +2,7 @@
 //! landed. The daemon judges each on its own plan and says which may go
 //! unreviewed, and each is removed as one card's removal is.
 use super::*;
-use cagents::work::{ClearingPlan, PlanClearing};
+use cagents::work::{ClearingPlan, PlanClearing, Staying};
 
 /// How often a long check says how far it is.
 const PROGRESS: usize = 25;
@@ -20,6 +20,9 @@ struct Kept {
 struct Sorted {
     clear: Vec<RemovalPlan>,
     kept: Vec<Kept>,
+    /// Those of both that the daemon leaves for a reason not said above, with
+    /// the setting to delete finished worktrees on. `None` if it is off.
+    left_by_setting: Option<Vec<Kept>>,
 }
 
 /// What a run removed, and what it was asked to remove but didn't.
@@ -90,6 +93,7 @@ fn sort(
     let mut sorted = Sorted {
         clear: Vec::new(),
         kept,
+        left_by_setting: None,
     };
     let total = ask.len();
     for (position, (item, name)) in ask.into_iter().enumerate() {
@@ -113,6 +117,41 @@ fn sort(
         });
     }
     Ok(sorted)
+}
+
+/// The worktrees of `project` in `sorted` that the daemon's last look left for
+/// another reason than this command gives, if it gives any.
+fn left_by_setting(sorted: &Sorted, project: &Path, staying: Staying) -> Option<Vec<Kept>> {
+    let Staying::Left(left) = staying else {
+        return None;
+    };
+    let reason = |item: &str, said: Option<&str>| {
+        left.iter()
+            .find(|staying| staying.project == project && staying.item == item)?
+            .reason
+            .clone()
+            .filter(|reason| said != Some(reason.as_str()))
+    };
+    let clear = sorted
+        .clear
+        .iter()
+        .map(|plan| (&plan.item, &plan.inspection.path, None::<&str>));
+    let kept = sorted
+        .kept
+        .iter()
+        .map(|kept| (&kept.item, &kept.path, Some(kept.reason.as_str())));
+    Some(
+        clear
+            .chain(kept)
+            .filter_map(|(item, path, said)| {
+                Some(Kept {
+                    reason: reason(item, said)?,
+                    item: item.clone(),
+                    path: path.clone(),
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Removes each planned worktree. One that is refused doesn't stop the
@@ -175,7 +214,8 @@ pub(super) fn remove(
     };
     // Progress is for a person waiting; with --json, only errors are said.
     let progress = super::super::human_output();
-    let sorted = sort(
+    let project = board.items.first().map(|item| item.project.clone());
+    let mut sorted = sort(
         board.items,
         local_directory().as_deref(),
         |position, total, item| {
@@ -187,6 +227,13 @@ pub(super) fn remove(
             daemon.plan_clearing(&scope, item, context)
         },
     )?;
+    if arguments.dry_run
+        && let Some(project) = project
+        // An aside, so the plan is shown without it if this fails.
+        && let Ok(Some(staying)) = daemon.client.staying_worktrees(BOARD_TIMEOUT)
+    {
+        sorted.left_by_setting = left_by_setting(&sorted, &project, staying);
+    }
     // Each removal asks on a connection of its own.
     drop(daemon);
     let program = super::super::format::program();
@@ -317,6 +364,7 @@ fn output(sorted: &Sorted, cleared: &Cleared, ran: Option<&str>, explained: bool
         data: json!({
             "plans": sorted.clear,
             "kept": sorted.kept,
+            "left_by_setting": sorted.left_by_setting,
             "removed": ran.map(|_| &cleared.removed),
             "failed": cleared.failed,
             "untried": cleared.untried,
@@ -359,6 +407,10 @@ fn sorted_human(sorted: &Sorted) -> String {
         ));
     }
     sections.extend(kept_human("landed but would stay:", &sorted.kept));
+    sections.extend(kept_human(
+        "left alone although \"Delete finished worktrees\" is on:",
+        sorted.left_by_setting.as_deref().unwrap_or_default(),
+    ));
     sections.join("\n\n")
 }
 
