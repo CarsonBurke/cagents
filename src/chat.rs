@@ -395,6 +395,9 @@ pub enum Recovery {
     /// time, so nothing was asked of it. As with [`Self::Busy`], the request
     /// changed nothing and may be sent again, but nothing says the daemon is
     /// finishing another operation: it may be hung.
+    /// A send's account switch says so too when it was asked, went unanswered,
+    /// and its conversation wasn't found on the other account: what the
+    /// original shows then says whether it goes on.
     Unresponsive,
     /// An account switch could not reach a daemon to ask anything of it: the
     /// socket could not be found or connected, the connection closed before
@@ -476,6 +479,12 @@ impl Recovery {
         )
     }
 }
+
+/// How long the daemon takes over an automatic account switch, from when it is
+/// asked until the conversation has opened on the other account and has the
+/// settings it had. The rest of what the client waits for the answer is for
+/// closing a process that didn't open it, and for a step that overruns.
+pub const ACCOUNT_SWITCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(55);
 
 /// The daemon's refusal of a retained Claude conversation whose earlier
 /// process ended without recording its close. Only a later boot proves that

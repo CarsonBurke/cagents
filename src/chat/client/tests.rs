@@ -1106,7 +1106,11 @@ fn switch_on(
             None,
             false,
             None,
-            Some((source, Some((7, cancel)))),
+            Some(AccountMove {
+                source,
+                automatic: Some((7, cancel)),
+                asked: &Cell::new(None),
+            }),
             None,
             |_| {},
         )
@@ -1191,6 +1195,118 @@ fn a_switch_cancelled_while_waiting_is_withdrawn_through_its_write_side() {
     assert_eq!(failure.message, WITHDRAWN);
     assert_eq!(cancel.cancel(), Cancelled::AfterAnswer);
     daemon.join().unwrap();
+}
+
+/// Only a daemon that answered says what became of a move. One whose
+/// connection ends without an answer may have made it.
+#[test]
+fn a_move_without_an_answer_is_told_from_one_that_was_refused() {
+    use ipc::{ProtocolError, ProtocolErrorCode, read_frame, write_frame};
+    for answers in [true, false] {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let (proceed, connected) = std::sync::mpsc::channel();
+        let daemon = switch_daemon(peer, connected, move |peer, proof| {
+            let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            if answers {
+                let refusal = ProtocolError::new(ProtocolErrorCode::NotAdmitted, "not now", true);
+                write_frame(
+                    peer,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(request.request_id),
+                        proof: proof.clone(),
+                        message: ServerMessage::Error(refusal),
+                    },
+                )
+                .unwrap();
+            }
+        });
+        proceed.send(()).unwrap();
+        let source = omp_card(Some(CONVERSATION), Some(host_proof("switch")));
+        let mut replacement = source.clone();
+        replacement.id = TerminalId::new();
+        replacement.proof = None;
+        let asked = Cell::new(None);
+        let failure = ClientHandle::connect_on(
+            crate::device::registry().primary(),
+            stream,
+            replacement,
+            Intent::Start,
+            None,
+            false,
+            None,
+            Some(AccountMove {
+                source,
+                automatic: Some((7, SwitchCancel::default())),
+                asked: &asked,
+            }),
+            None,
+            |_| {},
+        )
+        .err()
+        .expect("nothing was attached");
+        assert_eq!(asked.get().is_some(), !answers, "{failure:?}");
+        daemon.join().unwrap();
+    }
+}
+
+/// A move whose answer was lost is found by the conversation it opened, once
+/// that has. A process that hasn't opened it, or has ended, isn't it.
+#[test]
+fn a_move_whose_answer_was_lost_is_found_on_its_new_account() {
+    let mut source = omp_card(Some(CONVERSATION), Some(host_proof("switch")));
+    source.launch.provider = crate::agent::Provider::Codex;
+    let mut replacement = source.account_successor();
+    replacement
+        .launch
+        .recipe
+        .environment
+        .insert("CODEX_HOME".into(), "/alternate-account".into());
+    let shown = |session_id: Option<&str>, exited| Snapshot {
+        session_id: session_id.map(Into::into),
+        exited,
+        ..Snapshot::default()
+    };
+    let mut looks = VecDeque::from([
+        None,
+        Some(shown(None, false)),
+        Some(shown(Some(CONVERSATION), true)),
+        Some(shown(Some(CONVERSATION), false)),
+    ]);
+    let given = Arc::new(AtomicBool::new(false));
+    let mut look = || {
+        assert!(!given.load(Ordering::Acquire));
+        match looks.pop_front().expect("it was found before") {
+            Some(snapshot) => Ok((
+                ClientHandle::fixture(replacement.clone(), snapshot),
+                Arc::clone(&given),
+            )),
+            None => Err(StartFailure::retry("not hosted")),
+        }
+    };
+    let pause = Duration::from_millis(1);
+    let until = Instant::now() + Duration::from_secs(60);
+    let found = find_moved(&source, until, pause, &mut look).expect("it moved");
+    assert_eq!(found.session().id, replacement.id);
+    assert!(given.load(Ordering::Acquire), "the window hears of it");
+
+    let nowhere = find_moved(&source, Instant::now(), pause, || {
+        Err(StartFailure::retry("not hosted"))
+    });
+    assert!(nowhere.is_none());
+    let failure = |unanswered| MoveFailure {
+        failure: StartFailure::retry("the daemon did not answer within 70 s"),
+        unanswered,
+    };
+    // The window keeps the original, whose account isn't called removed.
+    assert_eq!(
+        failure(true).of_switch().recovery,
+        super::super::Recovery::Unresponsive
+    );
+    assert_eq!(
+        failure(false).of_switch().recovery,
+        super::super::Recovery::Retry
+    );
 }
 
 fn outdated_switch() -> StartFailure {

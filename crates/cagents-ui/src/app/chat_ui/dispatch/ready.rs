@@ -895,6 +895,8 @@ impl Cagents {
                 // nothing moved: the conversation is still on its own
                 // account and the candidate never started, so there
                 // is nothing to retire and no account to restore.
+                // One that went unanswered was looked for on the other
+                // account first, and what the original shows says the rest.
                 // A send the person cancelled was withdrawn as they
                 // asked, and needs no explanation.
                 tracing::info!(card = %target.card, recovery = ?failure.recovery, reason = %failure.message, "the background service did not admit an automatic account switch");

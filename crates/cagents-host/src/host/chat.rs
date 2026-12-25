@@ -2982,24 +2982,19 @@ impl RetainedStart {
         {
             action();
         }
-        let patience = if self.upgrade_restart {
-            OPENING_IN_UPDATE
+        let deadline = if self.upgrade_restart {
+            Instant::now() + OPENING_IN_UPDATE
         } else {
-            opening_patience(host, self.source.id)
+            opening_deadline(host, self.source.id)
         };
-        let ready = confirm_saved_conversation(
-            &self.handle,
-            &self.expected,
-            true,
-            Instant::now() + patience,
-            || {
+        let ready =
+            confirm_saved_conversation(&self.handle, &self.expected, true, deadline, || {
                 crate::daemon::termination_requested()
                     || host
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .shutting_down()
-            },
-        );
+            });
         self.finish(host, ready)
     }
 
@@ -3165,20 +3160,27 @@ fn saved_conversation_status(
 /// before the client that asked stops waiting for the reply; see
 /// `CHAT_ATTACH_TIMEOUT` in `chat::client`.
 const OPENING_SAVED: Duration = Duration::from_secs(55);
-/// The same for the successor of an automatic account switch, whose client has
-/// already waited up to `ACCOUNT_SWITCH_PATIENCE` for the original.
+/// The same for the successor of an account switch the daemon makes by itself.
+/// One that a client asked for has what is left of `ACCOUNT_SWITCH_LIMIT`.
 const OPENING_MOVED: Duration = Duration::from_secs(25);
 /// The same while an update restores its conversations one after another. No
 /// window can connect meanwhile, and the update counts 30 seconds for each.
 const OPENING_IN_UPDATE: Duration = Duration::from_secs(15);
 
-/// How long to wait for conversation `id` to open, by who waits for it.
-fn opening_patience(host: &SharedHost, id: TerminalId) -> Duration {
+/// Until when to wait for conversation `id` to open, by who waits for it.
+fn opening_deadline(host: &SharedHost, id: TerminalId) -> Instant {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if state.account_moves.values().any(|moved| *moved == id) {
-        OPENING_MOVED
-    } else {
-        OPENING_SAVED
+    let original = state
+        .account_moves
+        .iter()
+        .find_map(|(original, moved)| (*moved == id).then_some(original));
+    match original {
+        Some(original) => state
+            .account_move_deadlines
+            .get(original)
+            .copied()
+            .unwrap_or_else(|| Instant::now() + OPENING_MOVED),
+        None => Instant::now() + OPENING_SAVED,
     }
 }
 

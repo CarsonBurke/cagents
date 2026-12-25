@@ -210,6 +210,10 @@ impl AccountMove {
         let provider = directory.path().join("claude");
         std::fs::write(&provider, format!(r#"#!/bin/sh
 [ ! -e "$CLAUDE_CONFIG_DIR/refuses" ] || exit 1
+if [ -e "$CLAUDE_CONFIG_DIR/silent" ]; then
+    while IFS= read -r frame; do :; done
+    exit 0
+fi
 printf '%s\n' '{{"type":"system","subtype":"init","session_id":"{CONVERSATION}"}}'
 while IFS= read -r frame; do
     case "$frame" in *'"type":"user"'*) printf '%s\n' "$frame" >> "$CLAUDE_CONFIG_DIR/messages" ;; esac
@@ -425,21 +429,77 @@ fn the_slow_parts_of_a_move_hold_nobody_up() {
     chat.assert_moved(response);
 }
 
-/// Its client has already waited for the original, so the new process gets the
-/// rest of that time, and any other conversation all of it.
+/// Its client has waited since it asked, so the new process gets what is left
+/// of one limit for the whole switch, and any other conversation its own.
 #[test]
 fn a_moved_conversation_opens_within_what_its_client_has_left() {
     let chat = AccountMove::new(false);
     let host = Arc::clone(&chat.host);
     let (original, successor) = (chat.source.id, chat.replacement.id);
+    let before = Instant::now();
+    let mut first = None;
     let (response, steps) = chat.run(move |step| {
-        if step == Reached::Confirming {
-            assert_eq!(opening_patience(&host, successor), OPENING_MOVED);
-            assert_eq!(opening_patience(&host, original), OPENING_SAVED);
-        }
+        let deadline = opening_deadline(&host, successor);
+        assert!(deadline >= before + chat::ACCOUNT_SWITCH_LIMIT, "{step:?}");
+        // Every step has the same one, however late it comes.
+        assert_eq!(*first.get_or_insert(deadline), deadline, "{step:?}");
+        assert!(
+            deadline <= Instant::now() + chat::ACCOUNT_SWITCH_LIMIT,
+            "{step:?}"
+        );
+        let other = opening_deadline(&host, original);
+        assert!(other > Instant::now() + OPENING_SAVED - Duration::from_secs(5));
     });
     assert_eq!(steps, STEPS);
     chat.assert_moved(response);
+    let state = chat.host.lock().unwrap();
+    assert!(state.account_move_deadlines.is_empty());
+}
+
+/// A switch that waited long before the original closed answers in the time
+/// its client still has. The conversation keeps the mode it is owed, so what
+/// the person sends once it opens again runs in that one.
+#[test]
+fn a_switch_out_of_time_answers_and_still_owes_the_permission_mode() {
+    let mut chat = AccountMove::new(false);
+    chat.choose_mode("plan");
+    std::fs::write(chat.alternate_home.join("silent"), "").unwrap();
+    let after_close = chat::ACCOUNT_SWITCH_LIMIT - crate::host::client::ACCOUNT_SWITCH_PATIENCE;
+    let asked = Instant::now();
+    let failure = recover_account(
+        &chat.host,
+        1,
+        chat.source.clone(),
+        chat.replacement.clone(),
+        Some(AutomaticSwitch {
+            generation: chat.generation,
+            shared: None,
+            until: asked + Duration::from_secs(1) - after_close,
+            withdrawn: &|| false,
+            chosen: false,
+            keeps_settings: true,
+        }),
+        Default::default(),
+    )
+    .unwrap_err();
+    assert!(
+        asked.elapsed() < OPENING_MOVED,
+        "it took the whole of another step's time"
+    );
+    assert_ne!(failure.code, ProtocolErrorCode::NotAdmitted, "{failure:?}");
+    assert!(chat.handle.is_completed());
+    chat.assert_unreserved();
+
+    let mut again = chat.source.clone();
+    again.id = TerminalId::new();
+    again.proof = None;
+    let id = again.id;
+    start(&chat.host, 1, again, None, false, None, Default::default()).unwrap();
+    let reopened = chat.host.lock().unwrap().chats[&id].handle();
+    crate::test_timing::eventually("the reopened conversation", || reopened.is_ready());
+    send(&chat.host, id).unwrap();
+    assert_eq!(reopened.permission_mode().as_deref(), Some("plan"));
+    reopened.close().unwrap();
 }
 
 /// Only the conversation that moves waits, also between its two processes.

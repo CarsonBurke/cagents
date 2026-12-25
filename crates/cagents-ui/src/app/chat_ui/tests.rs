@@ -10733,31 +10733,35 @@ fn a_message_refused_between_two_processes_is_reported_as_held() {
 }
 
 /// A conversation whose provider exited during the wait keeps its exit as
-/// the reason, not advice to send again.
+/// the reason, not advice to send again, also where nothing answered.
 #[test]
 fn a_refusal_after_a_known_exit_leaves_the_exit_as_the_reason() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
-    let handle = chat_runtime(&app, card).handle().unwrap().clone();
-    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
-    let attempt = chat_runtime_attempt(&app, card);
-    // The provider exits while the switch waits; its wake goes unread
-    // while the switch is pending.
-    republish(&handle, |snapshot| snapshot.exited = true);
-    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
-    assert!(!chat_runtime(&app, card).snapshot.exited);
-    fail_start(
-        &mut app,
-        attempt,
-        crate::terminal_ipc::DAEMON_BUSY,
-        chat::Recovery::Busy,
-    );
-    let runtime = chat_runtime(&app, card);
-    assert!(runtime.snapshot.exited, "the refusal reads the exit");
-    assert_eq!(runtime.error, None);
-    assert_eq!(runtime.composer.text().trim(), "Keep this message");
-    assert!(!app.chat_ui.removed_accounts.contains(&card));
-    assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+    for (message, recovery) in [
+        (crate::terminal_ipc::DAEMON_BUSY, chat::Recovery::Busy),
+        // The switch closed the original, and its answer was lost.
+        (
+            "the daemon did not answer within 70 s",
+            chat::Recovery::Unresponsive,
+        ),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let attempt = chat_runtime_attempt(&app, card);
+        // The provider exits while the switch waits; its wake goes unread
+        // while the switch is pending.
+        republish(&handle, |snapshot| snapshot.exited = true);
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+        assert!(!chat_runtime(&app, card).snapshot.exited);
+        fail_start(&mut app, attempt, message, recovery);
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.snapshot.exited, "the refusal reads the exit");
+        assert_eq!(runtime.error, None);
+        assert_eq!(runtime.composer.text().trim(), "Keep this message");
+        assert!(!app.chat_ui.removed_accounts.contains(&card));
+        assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+    }
 }
 
 /// A switch that never reached a daemon able to answer it asked nothing,
