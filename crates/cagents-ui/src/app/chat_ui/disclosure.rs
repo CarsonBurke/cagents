@@ -639,6 +639,8 @@ pub(super) enum Headline {
     Path {
         verb: String,
         path: String,
+        /// Full absolute path shown in a hover tooltip when known.
+        full_path: Option<String>,
     },
 }
 
@@ -658,7 +660,7 @@ impl Headline {
             // The fade is in the glyphs themselves, so it is right on the
             // row's resting, hovered, pressed and focused paint alike.
             Self::Text(text) | Self::Line { text, .. } => line(text).width(Length::Fill).into(),
-            Self::Path { verb, path } => {
+            Self::Path { verb, path, .. } => {
                 // Uniform middle elision across every path-bearing tool row
                 // and edit card: keeps both the leading path prefix (`~/`,
                 // `/`, `.worktrees/...`) and the trailing file name intact,
@@ -684,7 +686,16 @@ impl Headline {
     pub(super) fn plain(&self) -> String {
         match self {
             Self::Text(text) | Self::Line { text, .. } => text.clone(),
-            Self::Path { verb, path } => format!("{verb} {path}"),
+            Self::Path { verb, path, .. } => format!("{verb} {path}"),
+        }
+    }
+
+    /// Hover tooltip text for the headline, if any (e.g. a file's full
+    /// absolute path).
+    pub(super) fn tooltip(&self) -> Option<&str> {
+        match self {
+            Self::Path { full_path, .. } => full_path.as_deref().filter(|path| !path.is_empty()),
+            Self::Text(_) | Self::Line { .. } => None,
         }
     }
 
@@ -697,7 +708,7 @@ impl Headline {
         match self {
             Self::Text(text) => line(text).into(),
             Self::Line { kept, .. } => line(kept).into(),
-            Self::Path { verb, path } => {
+            Self::Path { verb, path, .. } => {
                 widget::row::with_children(vec![line(verb).into(), line(path).into()])
                     .spacing(space::XS)
                     .into()
@@ -806,6 +817,7 @@ pub(super) fn row_beneath(
     beneath: Option<Element<'static, Message>>,
 ) -> Element<'static, Message> {
     let label = label.into();
+    let tooltip = label.tooltip().map(str::to_owned);
     let glyph = status_glyph(icon, status);
     let indicator = if failed(status) {
         widget::icon(glyph.handle())
@@ -901,15 +913,23 @@ pub(super) fn row_beneath(
                 .padding([step::GAP_XS as u16, step::TIMELINE_EDGE as u16])
                 .on_press(action(toggle)),
         );
+        let control = match tooltip {
+            Some(tip) => crate::interaction::tooltip(control, tip),
+            None => crate::interaction::tipless_tooltip(control),
+        };
         match owner {
             Some(owner) => crate::ui_controls::owned(owner, control),
             None => control,
         }
     } else {
-        widget::container(line)
+        let container: Element<'static, Message> = widget::container(line)
             .width(Length::Fill)
             .padding([step::GAP_XS as u16, step::TIMELINE_EDGE as u16])
-            .into()
+            .into();
+        match tooltip {
+            Some(tip) => crate::interaction::tooltip(container, tip),
+            None => crate::interaction::tipless_tooltip(container),
+        }
     }
 }
 
