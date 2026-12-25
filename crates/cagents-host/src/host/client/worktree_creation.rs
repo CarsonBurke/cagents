@@ -98,11 +98,16 @@ pub(super) fn answer(
         Request::Cancel { operation } => creations.cancel(operation).map(Reply::Progress),
         Request::Operations { settled } => creations.operations(settled).map(Reply::Operations),
         Request::PrepareSetup { operation, .. } => {
-            if creations.take_setup(operation) {
+            // A window whose connection dropped asks again while its first
+            // request may still be copying files.
+            let taken = abandonment::while_connected(stream, |cancel| {
+                creations.take_setup(operation, cancel)
+            });
+            if let Some(taken) = taken {
                 let prepared = carry_out(request, &CancellationToken::new());
                 // Only the answer says which commands the window is to run.
                 if request_abandoned(stream, true) {
-                    creations.return_setup(operation);
+                    taken.give_back();
                 }
                 prepared
             } else {

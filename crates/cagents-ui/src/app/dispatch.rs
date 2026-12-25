@@ -2657,7 +2657,20 @@ impl Cagents {
                 self.finish_worktree_setup_trust(dialog, fingerprint, result);
                 Task::none()
             }
-            Message::WorktreeSetupPrepared { worktree, result } => {
+            Message::DeviceSetupLost {
+                operation,
+                worktree,
+                intent,
+                reason,
+            } => self.lose_device_setup(operation, worktree, *intent, &reason),
+            Message::WorktreeSetupPrepared {
+                operation,
+                retried,
+                worktree,
+                result,
+            } => {
+                let skipped = result.as_ref().is_ok_and(|prepared| prepared.skipped);
+                self.settle_lost_device_setup(operation, retried, skipped);
                 self.finish_worktree_setup_prepare(worktree, result.map(|prep| *prep))
             }
             Message::WorktreeInputResolved {

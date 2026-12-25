@@ -732,7 +732,18 @@ pub enum Message {
         fingerprint: String,
         result: Result<(), String>,
     },
+    /// The device's answer about setting up what `operation` made was lost
+    /// with the connection.
+    DeviceSetupLost {
+        operation: crate::model::OperationId,
+        worktree: PathBuf,
+        intent: Box<crate::repository::WorktreeSetupIntent>,
+        reason: String,
+    },
     WorktreeSetupPrepared {
+        operation: crate::model::OperationId,
+        /// Asked for again, after [`Self::DeviceSetupLost`].
+        retried: bool,
         worktree: PathBuf,
         result: Result<Box<crate::worktree_setup::SetupPreparation>, String>,
     },
