@@ -589,6 +589,9 @@ pub(super) fn prepare_resume(
         // It never creates a successor from an unacknowledged launch.
         return Ok(source);
     }
+    // Startup may have given up on an exited helper that retired since. Its
+    // receipt is committed first, or the checks below find none.
+    retained_actor::finish_retired_cleanup(host, source.id).map_err(retryable_unavailable)?;
     // A card still attached to an actor whose provider exited under
     // this daemon resumes the same way as one a daemon stop ended:
     // the exited actor is retired as a stop first, so the checks

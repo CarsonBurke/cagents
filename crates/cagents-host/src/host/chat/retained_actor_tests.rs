@@ -4353,6 +4353,8 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
             "console-closed",
             "console-alive",
             "console-alive-retry",
+            "retirement-refused",
+            "retirement-refused-twice",
         ] {
             let directory = tempfile::tempdir_in("/var/tmp").unwrap();
             let root = directory.path();
@@ -4405,6 +4407,7 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
     let interrupted = mode != "healthy";
     let console_survives = mode.starts_with("console-alive");
     let retry = mode == "console-alive-retry";
+    let retirement_refused = mode.starts_with("retirement-refused");
     install_provider(&root.join("bin/claude"));
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     let proof = |incarnation| HostSessionProof {
@@ -4628,8 +4631,43 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
     if retry {
         retained_actor::paired_close_fault::arm(id);
     }
+    // The helper retires, but its receipt is not committed: once, so startup
+    // finishes it afterwards, or twice, so the pane's resume does.
+    let retirement_fault = retirement_refused.then(|| {
+        let fault = rusqlite::Connection::open(&registry_path).unwrap();
+        fault.execute_batch("CREATE TRIGGER reject_exit_retirement BEFORE INSERT ON native_actor_retirements BEGIN SELECT RAISE(ABORT, 'fixture exit retirement commit failure'); END;").unwrap();
+        fault
+    });
+    let commit_again = || {
+        if let Some(fault) = &retirement_fault {
+            fault
+                .execute_batch("DROP TRIGGER IF EXISTS reject_exit_retirement;")
+                .unwrap();
+        }
+    };
     super::restore_orphaned_native(&successor, &[]).unwrap();
+    if retirement_refused {
+        assert!(
+            successor.lock().unwrap().chats[&id]
+                .handle()
+                .is_close_only()
+        );
+        wait_until(
+            || {
+                matches!(
+                    chat::runtime::Handle::inspect_retained_retirement(&identity.record, &next),
+                    Ok(chat::runtime::RetirementInspection::Verified(_))
+                )
+            },
+            "the closed helper never retired",
+        );
+        if mode == "retirement-refused" {
+            commit_again();
+        }
+    }
+    // One chat that cannot be finished never fails startup for the others.
     retained_actor::reconcile_retired_actors(&successor).unwrap();
+    commit_again();
     // Startup's finish takes bounded waits, such as the paired console's
     // close receipt, which a loaded computer can outlast; `retry` forces that.
     // A failed finish may keep only a cleanup attachment of the closed helper,
@@ -4665,7 +4703,9 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
         assert!(state.chat_spawning.is_empty());
         !state.chats.is_empty()
     };
-    if retry {
+    if retirement_refused {
+        assert_eq!(left_for_cleanup, mode == "retirement-refused-twice");
+    } else if retry {
         assert!(
             !retained_actor::paired_close_fault::take(id),
             "startup's finish must reach the paired close the fault fails"

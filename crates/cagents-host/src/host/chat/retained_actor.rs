@@ -2184,6 +2184,54 @@ pub(in crate::host) fn finish_interrupted_exit_of_for_start(
     }
 }
 
+/// Finishes a cleanup attachment whose helper retired after the attempt that
+/// attached it gave up, as when the helper outlasted that attempt's wait or its
+/// receipt could not be committed. The helper is gone, so nothing asks it
+/// again: its verified receipt proves the end, and committing that receipt is
+/// what lets the pane resume.
+///
+/// Returns false, changing nothing, unless `id` has such an attachment.
+pub(in crate::host) fn finish_retired_cleanup(
+    host: &SharedHost,
+    id: TerminalId,
+) -> Result<bool, String> {
+    let (source, owner, target, proof) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = state
+            .chats
+            .get(&id)
+            .filter(|record| record.handle().is_close_only() && record.handle().is_completed())
+        else {
+            return Ok(false);
+        };
+        let Some(identity) = record.handle().actor_identity() else {
+            return Ok(false);
+        };
+        (
+            record.session(),
+            identity.record,
+            super::CloseTarget::from_record(record),
+            state.proof().clone(),
+        )
+    };
+    if !matches!(
+        Handle::inspect_retained_retirement(&owner, &proof)?,
+        RetirementInspection::Verified(_)
+    ) {
+        return Ok(false);
+    }
+    close_with_target(
+        host,
+        &source,
+        Some(owner),
+        Some(&target),
+        None,
+        Ending::Stopped,
+        restart_close_scope(host, id),
+    )?;
+    Ok(true)
+}
+
 /// Ends the exact hosted actor of `source` whose provider exited while this
 /// daemon kept running, as a stop rather than a close: its agent keeps its
 /// pane and channel and its final attention stays, as after a daemon stop.
