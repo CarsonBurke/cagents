@@ -38,6 +38,10 @@ use crate::chat::{
     ToolStatus, Usage,
 };
 
+mod live_ids;
+
+use live_ids::LiveIds;
+
 /// About how much of a rollout is read at a time for a page of a saved
 /// conversation. Turns stay whole, so one read can cover more.
 const PAGE_BYTES: u64 = 1024 * 1024;
@@ -102,14 +106,15 @@ impl Pages {
         self.remaining > 0
     }
 
-    /// The items before those already handed over, oldest first. A failed
-    /// read can be tried again.
+    /// The items before those already handed over, oldest first, under the IDs
+    /// the live chat gives them, so that a reader's place holds when it takes
+    /// over. A failed read can be tried again.
     pub fn earlier(&mut self) -> std::io::Result<Vec<Item>> {
         let mut remaining = self.remaining;
         let mut read = Vec::new();
         let (mut count, mut text) = (0, 0);
         while remaining > 0 && count < PAGE_ITEMS && text < PAGE_TEXT {
-            let items = self.rollout.replay(&self.batches[remaining - 1])?;
+            let items = self.rollout.replay_as_live(&self.batches[remaining - 1])?;
             remaining -= 1;
             count += items.len();
             text += items
@@ -318,8 +323,32 @@ impl Rollout {
 
     /// The descriptor and the batch table must have the same revision.
     pub fn replay(&self, batch: &Batch) -> std::io::Result<Vec<Item>> {
+        self.replay_with(batch, |reader| {
+            parse_from(reader, batch.start.line, &self.stopped_by_updates)
+        })
+    }
+
+    /// [`Self::replay`], under the IDs the live chat gives the items.
+    fn replay_as_live(&self, batch: &Batch) -> std::io::Result<Vec<Item>> {
+        self.replay_with(batch, |reader| {
+            let mut ids = LiveIds::default();
+            let rows = parse_rows(
+                reader,
+                batch.start.line,
+                &self.stopped_by_updates,
+                Some(&mut ids),
+            );
+            ids.apply(rows)
+        })
+    }
+
+    fn replay_with(
+        &self,
+        batch: &Batch,
+        parse: impl FnOnce(&mut std::io::Take<Positioned<'_>>) -> Vec<Item>,
+    ) -> std::io::Result<Vec<Item>> {
         let mut reader = self.span(batch.start.byte, batch.bytes());
-        let items = parse_from(&mut reader, batch.start.line, &self.stopped_by_updates);
+        let items = parse(&mut reader);
         if reader.limit() != 0 {
             return Err(short_read());
         }
@@ -1153,15 +1182,31 @@ fn parse(reader: impl Read) -> Vec<Item> {
     parse_from(reader, 0, &HashSet::new())
 }
 
-/// Parses rollout lines in one pass, the first of them line `first_line`. A
-/// line Codex is still writing, or one this version does not understand, is
-/// skipped rather than failing the conversation.
+/// The items of [`parse_rows`], under the IDs they have in the rollout.
 fn parse_from(
     reader: impl Read,
     first_line: usize,
     stopped_by_updates: &HashSet<String>,
 ) -> Vec<Item> {
+    parse_rows(reader, first_line, stopped_by_updates, None)
+        .into_iter()
+        .map(|(_, item)| item)
+        .collect()
+}
+
+/// Parses rollout lines in one pass, the first of them line `first_line`, into
+/// items, each with the line it was read from. A line Codex is still writing,
+/// or one this version does not understand, is skipped rather than failing the
+/// conversation. `live_ids` sees every record on the way.
+fn parse_rows(
+    reader: impl Read,
+    first_line: usize,
+    stopped_by_updates: &HashSet<String>,
+    mut live_ids: Option<&mut LiveIds>,
+) -> Vec<(usize, Item)> {
     let mut items = Vec::new();
+    // The line of each of `items`.
+    let mut lines = Vec::new();
     // Raw calls no item in their turn describes, each with its place in `items`.
     let mut raw_tools = Vec::new();
     let mut turn = RawTurn::default();
@@ -1208,7 +1253,11 @@ fn parse_from(
             mark_provider_error(Provider::Codex, &mut failure);
             failure
         };
-        match RecordKind::of(record["type"].as_str(), payload["type"].as_str()) {
+        let kind = RecordKind::of(record["type"].as_str(), payload["type"].as_str());
+        if let Some(ids) = &mut live_ids {
+            ids.observe(line, &kind, payload);
+        }
+        match kind {
             RecordKind::Message => {
                 if let Some(entry) = message(payload) {
                     let id = payload["id"]
@@ -1258,6 +1307,7 @@ fn parse_from(
                 placing.work();
                 turn.calls.push(RawCall {
                     at: items.len(),
+                    line,
                     item: item(line_id(), call),
                     call_id: payload["call_id"]
                         .as_str()
@@ -1358,21 +1408,20 @@ fn parse_from(
             )),
             RecordKind::Other => {}
         }
+        // A record adds at most one item.
+        lines.resize(items.len(), line);
     }
     turn.finish(&mut raw_tools);
-    if !raw_tools.is_empty() {
-        let mut merged = Vec::with_capacity(items.len() + raw_tools.len());
-        let mut raw_tools = raw_tools.into_iter().peekable();
-        for (index, item) in items.into_iter().enumerate() {
-            while let Some((_, tool)) = raw_tools.next_if(|(at, _)| *at == index) {
-                merged.push(tool);
-            }
-            merged.push(item);
+    let mut rows = Vec::with_capacity(items.len() + raw_tools.len());
+    let mut raw_tools = raw_tools.into_iter().peekable();
+    for (index, row) in lines.into_iter().zip(items).enumerate() {
+        while let Some((_, tool)) = raw_tools.next_if(|(at, _)| *at == index) {
+            rows.push(tool);
         }
-        merged.extend(raw_tools.map(|(_, tool)| tool));
-        items = merged;
+        rows.push(row);
     }
-    items
+    rows.extend(raw_tools.map(|(_, tool)| tool));
+    rows
 }
 
 /// One turn's raw tool calls. Codex writes a raw call for every tool the
@@ -1396,6 +1445,7 @@ struct RawTurn {
 
 struct RawCall {
     at: usize,
+    line: usize,
     item: Item,
     call_id: Option<String>,
     represented: bool,
@@ -1434,9 +1484,9 @@ impl RawCall {
 }
 
 impl RawCall {
-    /// The call as the chat shows it, with its place: one to another agent
-    /// says what it did, as it did live.
-    fn shown(mut self) -> (usize, Item) {
+    /// The call as the chat shows it, with its place and then its line: one to
+    /// another agent says what it did, as it did live.
+    fn shown(mut self) -> (usize, (usize, Item)) {
         if self.own
             && let ItemContent::Tool {
                 name,
@@ -1450,7 +1500,7 @@ impl RawCall {
             self.item.role = role;
             self.item.content = content;
         }
-        (self.at, self.item)
+        (self.at, (self.line, self.item))
     }
 }
 
@@ -1532,7 +1582,7 @@ impl RawTurn {
     }
 
     /// Ends this turn, keeping each raw call no turn item describes.
-    fn finish(&mut self, kept: &mut Vec<(usize, Item)>) {
+    fn finish(&mut self, kept: &mut Vec<(usize, (usize, Item))>) {
         self.call_ids.clear();
         self.edits.clear();
         kept.extend(
