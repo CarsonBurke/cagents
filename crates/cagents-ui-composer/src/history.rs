@@ -9,7 +9,7 @@ use cagents::{
 pub use cagents::{chat::unanswered::message_key, model::RecoveredChatPrompt as Prompt};
 
 /// Sent prompts, recoverable submissions, and the draft set aside during recall.
-pub struct History<Editor> {
+pub struct History<Editor, Mark = ()> {
     entries: Vec<Prompt>,
     recoverable: BTreeMap<RecoverySource, Vec<Prompt>>,
     checkpointed: BTreeMap<RecoveredChatPromptScope, Vec<Prompt>>,
@@ -17,7 +17,27 @@ pub struct History<Editor> {
     browse: Option<Browse<Editor>>,
     /// Drafts that edited prompts took the place of, oldest first. A walk
     /// meets them between the sent prompts and the recoverable submissions.
-    set_aside: Vec<Prompt>,
+    set_aside: Vec<SetAside<Mark>>,
+}
+
+/// A draft set aside while an edited prompt takes its place, together with
+/// whatever the owner keeps beside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetAside<Mark = ()> {
+    pub prompt: Prompt,
+    pub mark: Mark,
+}
+
+/// What [`History::adopt_recalled`] took out of the walk when an edit made a
+/// recalled prompt the draft.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Adopted<Mark = ()> {
+    /// The mark carried by the waiting draft that became the live draft, if
+    /// the edit adopted one from `set_aside`.
+    pub mark: Option<Mark>,
+    /// Whether the replaced draft's non-reference files went along with a
+    /// recalled sent prompt.
+    pub files_went_along: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,7 +81,7 @@ pub enum Step<'a, Editor> {
     Restore(Draft<Editor>),
 }
 
-impl<Editor> Default for History<Editor> {
+impl<Editor, Mark> Default for History<Editor, Mark> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
@@ -74,7 +94,7 @@ impl<Editor> Default for History<Editor> {
     }
 }
 
-impl<Editor> History<Editor> {
+impl<Editor, Mark> History<Editor, Mark> {
     pub fn is_browsing(&self) -> bool {
         self.browse.is_some()
     }
@@ -109,20 +129,23 @@ impl<Editor> History<Editor> {
     }
 
     /// Makes the recalled prompt the draft, as editing it does. The draft it
-    /// replaces joins those that wait. One recalled from among them, or from
-    /// the recoverable submissions, waits no longer.
-    pub fn adopt_recalled(&mut self, text: impl FnOnce(&Editor) -> String) {
-        let Some(Browse { index, draft }) = self.browse.take() else {
-            return;
-        };
+    /// replaces joins those that wait, carrying `mark`. One recalled from
+    /// among them, or from the recoverable submissions, waits no longer.
+    pub fn adopt_recalled(
+        &mut self,
+        text: impl FnOnce(&Editor) -> String,
+        mark: Mark,
+    ) -> Option<Adopted<Mark>> {
+        let Browse { index, draft } = self.browse.take()?;
         // Only a sent prompt is shown with the draft's own files.
         let files_went_along = index < self.entries.len();
+        let mut adopted_mark = None;
         if let Some(recovered) = index.checked_sub(self.first_recoverable()) {
             if let Some(prompts) = self.recoverable.get_mut(&self.recovery_source) {
                 prompts.remove(recovered);
             }
         } else if let Some(waiting) = index.checked_sub(self.entries.len()) {
-            self.set_aside.remove(waiting);
+            adopted_mark = Some(self.set_aside.remove(waiting).mark);
         }
         let prompt = Prompt {
             text: text(&draft.editor),
@@ -134,22 +157,51 @@ impl<Editor> History<Editor> {
                 .iter()
                 .any(|attachment| !files_went_along || attachment.reference.is_some())
         {
-            self.set_aside.push(prompt);
+            self.set_aside.push(SetAside { prompt, mark });
         }
+        Some(Adopted {
+            mark: adopted_mark,
+            files_went_along,
+        })
     }
 
     /// Drafts that wait for the prompts edited in their place to be sent,
     /// oldest first.
-    pub fn set_aside(&self) -> &[Prompt] {
+    pub fn set_aside(&self) -> &[SetAside<Mark>] {
         &self.set_aside
+    }
+
+    /// Mutable access to the waiting drafts, oldest first.
+    pub fn set_aside_mut(&mut self) -> &mut [SetAside<Mark>] {
+        &mut self.set_aside
+    }
+
+    /// The waiting draft currently shown by an active walk, if any.
+    pub fn recalled_set_aside(&self) -> Option<&SetAside<Mark>> {
+        let index = self
+            .browse
+            .as_ref()?
+            .index
+            .checked_sub(self.entries.len())?;
+        self.set_aside.get(index)
+    }
+
+    /// Mutable access to the waiting draft currently shown by an active walk.
+    pub fn recalled_set_aside_mut(&mut self) -> Option<&mut SetAside<Mark>> {
+        let index = self
+            .browse
+            .as_ref()?
+            .index
+            .checked_sub(self.entries.len())?;
+        self.set_aside.get_mut(index)
     }
 
     /// Takes back the draft set aside last, unless its files were all it had
     /// left and have been sent since.
-    pub fn take_set_aside(&mut self) -> Option<Prompt> {
-        while let Some(prompt) = self.set_aside.pop() {
-            if !prompt.text.trim().is_empty() || !prompt.attachments.is_empty() {
-                return Some(prompt);
+    pub fn take_set_aside(&mut self) -> Option<SetAside<Mark>> {
+        while let Some(waiting) = self.set_aside.pop() {
+            if !waiting.prompt.text.trim().is_empty() || !waiting.prompt.attachments.is_empty() {
+                return Some(waiting);
             }
         }
         None
@@ -378,7 +430,7 @@ impl<Editor> History<Editor> {
         for attachments in self
             .set_aside
             .iter_mut()
-            .map(|prompt| &mut prompt.attachments)
+            .map(|waiting| &mut waiting.prompt.attachments)
             .chain(draft.iter_mut().map(|draft| &mut draft.attachments))
         {
             attachments.retain(|attachment| {
@@ -423,6 +475,7 @@ impl<Editor> History<Editor> {
             let held = self
                 .set_aside
                 .get(unsent)
+                .map(|waiting| &waiting.prompt)
                 .unwrap_or_else(|| &self.current_recoverable()[unsent - self.set_aside.len()]);
             return Step::Recall {
                 text: &held.text,
@@ -692,7 +745,7 @@ mod tests {
             let sent_file = Attachment::file("/fixture/carry.txt");
             let kept_file = Attachment::file("/fixture/keep.txt");
             let editor = String::from("text that was never sent");
-            let mut history = History::default();
+            let mut history = History::<String>::default();
             assert!(matches!(
                 history.step(true, || unreachable!()),
                 Step::Unchanged
@@ -768,24 +821,24 @@ mod tests {
         };
         // Nothing but files, which went with the recalled prompt.
         assert_eq!(recall(&mut history, " ", 1), "sent");
-        history.adopt_recalled(String::clone);
+        history.adopt_recalled(String::clone, ());
         assert!(history.set_aside().is_empty());
 
         assert_eq!(recall(&mut history, "first", 1), "sent");
-        history.adopt_recalled(String::clone);
+        history.adopt_recalled(String::clone, ());
         assert_eq!(recall(&mut history, "second", 2), "sent");
-        history.adopt_recalled(String::clone);
+        history.adopt_recalled(String::clone, ());
         let waiting = |history: &History<String>| {
             let prompts = history.set_aside().iter();
             prompts
-                .map(|prompt| prompt.text.clone())
+                .map(|waiting| waiting.prompt.text.clone())
                 .collect::<Vec<_>>()
         };
         assert_eq!(waiting(&history), ["first", "second"]);
 
         // Writing on in one makes it the draft, and the other one waits.
         assert_eq!(recall(&mut history, "third", 2), "first");
-        history.adopt_recalled(String::clone);
+        history.adopt_recalled(String::clone, ());
         assert_eq!(waiting(&history), ["second", "third"]);
         assert!(!history.is_browsing());
 
@@ -807,10 +860,83 @@ mod tests {
         );
         let second = history.take_set_aside().unwrap();
         assert_eq!(
-            (second.text.as_str(), second.attachments.len()),
+            (second.prompt.text.as_str(), second.prompt.attachments.len()),
             ("second", 0)
         );
         assert!(history.take_set_aside().is_none());
+    }
+
+    #[test]
+    fn set_aside_marks_follow_their_drafts_through_recall_and_send() {
+        let mut history = History::<String, Option<&'static str>>::default();
+        history.remember("sent".into(), Vec::new());
+        let recall = |history: &mut History<String, Option<&'static str>>, draft: &str| {
+            let Step::Recall { text, .. } = history.step(true, || Draft {
+                editor: draft.to_owned(),
+                attachments: Vec::new(),
+            }) else {
+                panic!("something older to recall")
+            };
+            text.to_owned()
+        };
+
+        assert_eq!(recall(&mut history, "first"), "sent");
+        assert!(history.recalled_set_aside().is_none());
+        let adopted = history
+            .adopt_recalled(String::clone, Some("first-mark"))
+            .unwrap();
+        assert_eq!(
+            adopted,
+            Adopted {
+                mark: None,
+                files_went_along: true,
+            }
+        );
+
+        // Walking into set_aside exposes that waiting draft's mark, and
+        // adopting it returns its mark while parking the live draft's mark.
+        assert_eq!(recall(&mut history, "second"), "first");
+        assert_eq!(
+            history.recalled_set_aside().map(|waiting| waiting.mark),
+            Some(Some("first-mark"))
+        );
+        let adopted = history.adopt_recalled(String::clone, None).unwrap();
+        assert_eq!(
+            adopted,
+            Adopted {
+                mark: Some(Some("first-mark")),
+                files_went_along: false,
+            }
+        );
+        assert_eq!(
+            history
+                .set_aside()
+                .iter()
+                .map(|waiting| (waiting.prompt.text.as_str(), waiting.mark))
+                .collect::<Vec<_>>(),
+            [("second", None)]
+        );
+
+        // Dismissing a recalled waiting draft clears only its own mark.
+        assert_eq!(recall(&mut history, "first"), "second");
+        assert_eq!(
+            history.adopt_recalled(String::clone, Some("first-mark")),
+            Some(Adopted {
+                mark: Some(None),
+                files_went_along: false,
+            })
+        );
+        assert_eq!(recall(&mut history, "second"), "first");
+        history.recalled_set_aside_mut().unwrap().mark = None;
+        let Step::Restore(restored) = history.step(false, || unreachable!()) else {
+            panic!("restores parked draft")
+        };
+        assert_eq!(restored.editor, "second");
+        let waiting = history.take_set_aside().unwrap();
+        assert_eq!(
+            (waiting.prompt.text.as_str(), waiting.mark),
+            ("first", None)
+        );
     }
 
     #[test]
@@ -852,10 +978,10 @@ mod tests {
         // draft waits.
         let mut history = fixture();
         assert_eq!(shown(&mut history, true), "third");
-        history.adopt_recalled(String::clone);
+        history.adopt_recalled(String::clone, ());
         assert!(!history.waits_to_be_recalled("third"));
         assert!(history.waits_to_be_recalled("second"));
-        assert_eq!(history.set_aside()[0].text, "draft");
+        assert_eq!(history.set_aside()[0].prompt.text, "draft");
 
         // A draft of files alone waits too: they aren't shown with it.
         let mut history = fixture();
@@ -865,8 +991,8 @@ mod tests {
             attachments: vec![notes.clone()],
         });
         assert!(matches!(step, Step::Recall { attachments, .. } if attachments.is_empty()));
-        history.adopt_recalled(String::clone);
-        assert_eq!(history.set_aside()[0].attachments, [notes]);
+        history.adopt_recalled(String::clone, ());
+        assert_eq!(history.set_aside()[0].prompt.attachments, [notes]);
     }
 
     #[test]
