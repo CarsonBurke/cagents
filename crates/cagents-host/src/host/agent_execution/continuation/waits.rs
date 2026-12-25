@@ -1173,10 +1173,15 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
     let accounts = AccountSelection::current(host)?.unattended(wait.run.is_some());
     let model = super::super::settings::normalize_recorded_model(provider, wait.kept.model.clone());
     let (model, effort) = (model.as_deref(), wait.kept.reasoning.as_deref());
-    if let Some(own) = wait
+    let own = wait
         .on
         .as_ref()
-        .and_then(|on| accounts.account(provider, on))
+        .and_then(|on| accounts.account(provider, on));
+    // Its connection comes back whatever account it is on.
+    if own.is_none() && wait.stays_on_account() {
+        return Ok(wait.passed(&accounts, None, model, effort) == Some(true));
+    }
+    if let Some(own) = own
         && (wait
             .passed(&accounts, Some(&own), model, effort)
             .unwrap_or_else(|| here && accounts.has_room(&own, wait.stopped_ms, model, effort))
@@ -1187,7 +1192,7 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
     {
         return Ok(true);
     }
-    let Some(on) = &wait.on else {
+    let Some(on) = wait.on.as_ref().filter(|_| !wait.stays_on_account()) else {
         return Ok(false);
     };
     // Asked again also where it waited for its own alone: the person may

@@ -212,6 +212,9 @@ fi
 process_parent() {
     sed 's/.*) [^ ]* \([0-9]*\) .*/\1/' "/proc/$1/stat" 2>/dev/null
 }
+process_name() {
+    cat "/proc/$1/comm" 2>/dev/null
+}
 process_start() {
     sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d ' ' -f 20
 }
@@ -267,7 +270,7 @@ hosts_unknown() {
 
 # Who an instance belongs to: in a session cagents hosts, the process that
 # session runs, whose parent is one of the daemon's own processes; otherwise
-# the shell that ran this.
+# the shell that ran this, or that ran the mise task which did.
 owner_process() {
     process=$$
     while [ "${process:-0}" -gt 1 ]; do
@@ -278,7 +281,17 @@ owner_process() {
         fi
         process=$parent
     done
-    printf '%s\n' "$PPID"
+    # mise, and the shell it may run a task in, end with the task.
+    process=$PPID
+    while parent=$(process_parent "$process") && [ "${parent:-0}" -gt 1 ]; do
+        case $(process_name "$process") in
+            mise) ;;
+            sh | bash | dash | zsh | fish | ksh) [ "$(process_name "$parent")" = mise ] || break ;;
+            *) break ;;
+        esac
+        process=$parent
+    done
+    printf '%s\n' "$process"
 }
 
 # Kept in the session's runtime directory, which ends with it.
@@ -290,7 +303,7 @@ record_owner() {
         printf 'checkout=%s\n' "$root"
         printf 'owner=%s\n' "$owner"
         printf 'owner_start=%s\n' "$(process_start "$owner")"
-        printf 'owner_name=%s\n' "$(cat "/proc/$owner/comm" 2>/dev/null)"
+        printf 'owner_name=%s\n' "$(process_name "$owner")"
         if [ -n "${CAGENTS_AGENT_AUTHORITY+x}" ]; then
             printf 'hosted=true\n'
         fi
@@ -1421,7 +1434,7 @@ if [ "$stop_instance" = true ]; then
     fi
     printf '%s\n' "Stopping instance $instance stops its terminal/chat jobs and all their background subagents." >&2
     stop_instance_session
-    instance_log "$instance" "stopped: --stop-instance from $root by $(cat "/proc/$(owner_process)/comm" 2>/dev/null || echo unknown)"
+    instance_log "$instance" "stopped: --stop-instance from $root by $(process_name "$(owner_process)" || echo unknown)"
     printf '%s\n' "stopped instance $instance; its storage is kept"
     exit 0
 fi
@@ -1502,7 +1515,7 @@ os.execv(sys.argv[1], sys.argv[1:])' "$@"
         sessions_runtime=${XDG_RUNTIME_DIR-}
         XDG_RUNTIME_DIR=${sessions_runtime%/nh-*} setsid "$@" </dev/null >/dev/null 2>&1 &
     fi
-    instance_log "$instance" "started from $root by $(cat "/proc/$(owner_process)/comm" 2>/dev/null || echo unknown)"
+    instance_log "$instance" "started from $root by $(process_name "$(owner_process)" || echo unknown)"
     if [ "$keep_instance" = true ]; then
         lifetime_note="runs until you stop it"
     else

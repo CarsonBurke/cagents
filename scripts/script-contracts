@@ -441,6 +441,10 @@ JOBS = (
         Suite("Android builds on the build host", "tests/gradle_remote.py",
               sources=("scripts/gradle-remote", "mobile/gradlew"),
               syntax=(("bash", "scripts/gradle-remote"), ("sh", "mobile/gradlew"))),
+        Suite("phone emulator slot", "tests/mobile_emulator.py", sources=("scripts/mobile-emulator",),
+              syntax=(("bash", "scripts/mobile-emulator"),)),
+        Suite("phone pairing fixture", "tests/mobile_pair_fixture.py", sources=("scripts/mobile-pair-fixture",),
+              syntax=(("bash", "scripts/mobile-pair-fixture"),)),
         Suite("Android release packaging", "tests/package_android.py",
               sources=("scripts/package-android", "mobile/androidApp/build.gradle.kts")),
         # What every crate reads outside itself, by the repository's Rust.
@@ -849,7 +853,7 @@ UNREAD = ("src/**", "crates/**", "vendor/**", "examples/**", "tests/**.rs", "tes
 # and a suite whose own process comes to read one fails until it says so.
 UNTESTED = tuple(f"scripts/{name}" for name in (
     "benchmark-terminal", "darwin-ar", "generate-bundled-sqlite", "hot-development", "measure-cagents-memory",
-    "measure-idle-actors", "measure-idle-wakeups", "measure-watch-wakeups", "mobile-emulator", "mobile-pair-fixture",
+    "measure-idle-actors", "measure-idle-wakeups", "measure-watch-wakeups",
     "package-appimage", "package-ceditor-linux.sh", "package-portable-linux", "package-release-linux",
     "probe-editable-accessibility", "probe-terminal-accessibility", "qualify-macos-authorization.swift"))
 # The names above that only say what each suite is, or what the checks that
