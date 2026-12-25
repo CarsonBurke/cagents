@@ -308,10 +308,10 @@ pub(crate) fn reap_stale_device_windows(
             }
             continue;
         }
-        // A window starts with the chat drafts of the one it was opened from,
-        // so those can't keep it for good.
-        let chats = !is_older_than(directory.used, now, UNSENT_CHAT_RETENTION);
-        if may_hold_unsent_text(&path.join(WINDOW_DB_FILE), chats) {
+        // A window starts with the chat drafts and reviews of the one it was
+        // opened from, so those can't keep it for good.
+        let drafts = !is_older_than(directory.used, now, UNSENT_DRAFT_RETENTION);
+        if may_hold_unsent_text(&path.join(WINDOW_DB_FILE), drafts) {
             continue;
         }
         let mut removed_all = true;
@@ -331,9 +331,9 @@ pub(crate) fn reap_stale_device_windows(
     Ok(reaped)
 }
 
-/// How long a closed window is kept for what was typed in its chats, the same
-/// as a closed chat's draft is.
-const UNSENT_CHAT_RETENTION: Duration =
+/// How long a closed window is kept for what was typed in its chats and
+/// reviews, the same as a closed chat's draft is.
+const UNSENT_DRAFT_RETENTION: Duration =
     Duration::from_millis(crate::model::KeptChatDraft::RETENTION_MS.unsigned_abs());
 
 /// A private window directory with nothing in it but a window's database.
@@ -409,10 +409,10 @@ fn hold_closed_window(runtime: &Path, slot: &str) -> io::Result<[crate::instance
 }
 
 /// Whether the window database at `path` holds something typed and not sent,
-/// its reviews included and its chats too with `chats`, or can't be read to
-/// tell. One that is no database holds nothing.
+/// in its chats and reviews too with `drafts`, or can't be read to tell. One
+/// that is no database holds nothing.
 #[cfg(any(feature = "ui", feature = "host"))]
-fn may_hold_unsent_text(path: &Path, chats: bool) -> bool {
+fn may_hold_unsent_text(path: &Path, drafts: bool) -> bool {
     use rusqlite::{Connection, OpenFlags};
     use std::io::Read;
 
@@ -444,24 +444,7 @@ fn may_hold_unsent_text(path: &Path, chats: bool) -> bool {
         }) {
             return Ok(true);
         }
-        // Comments, replies and summaries wait with the pull request they are
-        // for. A window from before there were any has no table for them.
-        let reviews: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'review_cache')",
-            [],
-            |row| row.get(0),
-        )?;
-        if reviews
-            && connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM review_cache
-                 WHERE json_extract(record, '$.drafts') IS NOT NULL)",
-                [],
-                |row| row.get(0),
-            )?
-        {
-            return Ok(true);
-        }
-        if chats {
+        if drafts {
             let mut statement = connection.prepare(
                 "SELECT EXISTS(SELECT 1 FROM metadata
                  WHERE key LIKE 'workspace:%:navigation:' || ?1 AND value NOT IN ('{}', '[]'))",
@@ -470,6 +453,23 @@ fn may_hold_unsent_text(path: &Path, chats: bool) -> bool {
                 if statement.query_row([field], |row| row.get(0))? {
                     return Ok(true);
                 }
+            }
+            // Comments, replies and summaries wait with the pull request they
+            // are for. A window from before there were any has no table for
+            // them.
+            let reviews: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                 WHERE type = 'table' AND name = 'review_cache')",
+                [],
+                |row| row.get(0),
+            )?;
+            if reviews {
+                return connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM review_cache
+                     WHERE json_extract(record, '$.drafts') IS NOT NULL)",
+                    [],
+                    |row| row.get(0),
+                );
             }
         }
         Ok(false)
@@ -914,20 +914,24 @@ mod tests {
     }
 
     /// A review is saved in a table of its own, and one with nothing written
-    /// is only a copy of what GitHub has.
+    /// is only a copy of what GitHub has. As with a chat's draft, the window may
+    /// have only been copied it, so it isn't kept for good.
     #[cfg(any(feature = "ui", feature = "host"))]
     #[test]
-    fn a_window_with_an_unsent_review_is_not_reaped() {
+    fn a_window_with_an_unsent_review_is_kept_for_a_month() {
+        const HOUR: Duration = Duration::from_secs(3600);
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
         let data = private_tempdir();
         let runtime = private_tempdir();
-        let store = |record: &str| {
+        let store = |record: &str, closed: Duration| {
             let directory = data
                 .path()
                 .join("windows")
                 .join(super::super::fresh_window_slot());
             fs::create_dir_all(&directory).unwrap();
             fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
-            let store = rusqlite::Connection::open(directory.join(WINDOW_DB_FILE)).unwrap();
+            let database = directory.join(WINDOW_DB_FILE);
+            let store = rusqlite::Connection::open(&database).unwrap();
             store
                 .execute_batch(
                     "CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -937,21 +941,25 @@ mod tests {
             store
                 .execute("INSERT INTO review_cache VALUES(?1)", [record])
                 .unwrap();
+            drop(store);
+            for path in [&database, &directory] {
+                fs::File::open(path)
+                    .unwrap()
+                    .set_modified(SystemTime::now() - closed)
+                    .unwrap();
+            }
             directory
         };
-        let written = store(r#"{"drafts":{"comment":"this can be null"}}"#);
-        let unreadable = store("not a review");
-        let read_only = store(r#"{"drafts":null}"#);
-        let older = store("{}");
-        let reaped = reap_stale_device_windows(
-            data.path(),
-            runtime.path(),
-            Duration::ZERO,
-            Duration::ZERO,
-            &[],
-        )
-        .unwrap();
-        assert_eq!(reaped, 2);
+        let typed = r#"{"drafts":{"comment":"this can be null"}}"#;
+        let written = store(typed, 29 * DAY);
+        let forgotten = store(typed, 31 * DAY);
+        let unreadable = store("not a review", DAY);
+        let read_only = store(r#"{"drafts":null}"#, DAY);
+        let older = store("{}", DAY);
+        let reaped =
+            reap_stale_device_windows(data.path(), runtime.path(), HOUR, HOUR, &[]).unwrap();
+        assert_eq!(reaped, 3);
+        assert!(!forgotten.exists());
         assert!(written.join(WINDOW_DB_FILE).is_file());
         assert!(unreadable.join(WINDOW_DB_FILE).is_file());
         assert!(!read_only.exists());
