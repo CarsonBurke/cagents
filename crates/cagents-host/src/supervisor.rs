@@ -508,6 +508,11 @@ fn supervise() -> io::Result<()> {
     loop {
         let (mut lived, mut served, mut go) = match outcome {
             Outcome::Settled => return Ok(()),
+            Outcome::Died(Some(status)) if needs_newer(status) => {
+                // Starting it again wouldn't help. Whoever starts the next one
+                // is told so.
+                return Err(io::Error::other(NEEDS_NEWER));
+            }
             Outcome::Died(status) => (
                 service.started.elapsed(),
                 service.served,
@@ -1054,8 +1059,19 @@ fn trial() -> Duration {
         .map_or(TRIAL, Duration::from_secs)
 }
 
+/// How a daemon ended, for the end of a clause.
 fn how(status: Option<ExitStatus>) -> String {
-    status.map_or_else(String::new, |status| format!(" ({status})"))
+    match status {
+        Some(status) if needs_newer(status) => format!(": {NEEDS_NEWER}"),
+        Some(status) => format!(" ({status})"),
+        None => String::new(),
+    }
+}
+
+const NEEDS_NEWER: &str = "only a newer version can use what is saved here";
+
+fn needs_newer(status: ExitStatus) -> bool {
+    status.code() == Some(daemon::NEWER_STORE_EXIT.into())
 }
 
 /// Whether, and since when, a supervisor watches over a starting daemon.

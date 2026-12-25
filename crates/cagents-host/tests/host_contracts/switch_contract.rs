@@ -54,7 +54,7 @@ impl Version {
 
     fn that_ends_at_once() -> Self {
         Self::new(|program| {
-            fs::write(program, "#!/bin/sh\nexit 3\n").unwrap();
+            fs::write(program, "#!/bin/sh\nexit 1\n").unwrap();
             fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
         })
     }
