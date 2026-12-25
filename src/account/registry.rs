@@ -161,7 +161,8 @@ pub enum ArchiveState {
 /// What of the registry decides which accounts work may go to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choosable {
-    accounts: BTreeMap<Uuid, Option<ArchiveState>>,
+    /// Each with its login, whose allowance is the one it has.
+    accounts: BTreeMap<Uuid, (Identity, Option<ArchiveState>)>,
     defaults: BTreeMap<String, String>,
     project_defaults: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -446,7 +447,10 @@ impl Registry {
         let accounts = self.records.accounts.iter();
         Choosable {
             accounts: accounts
-                .map(|account| (account.key, self.archive_state(account.key)))
+                .map(|account| {
+                    let state = self.archive_state(account.key);
+                    (account.key, (account.identity(), state))
+                })
                 .collect(),
             defaults: self.defaults.clone(),
             project_defaults: self.project_defaults.clone(),

@@ -1502,14 +1502,17 @@ fn only_the_accounts_and_the_choices_change_what_work_may_use() {
 
     registry.set_label(&account, Some("Personal".into()));
     assert!(!changes(&registry));
-    assert!(registry.adopt_identity(
-        duplicate,
-        &Identity {
-            email: Some("own@example.com".into()),
-            ..Identity::default()
-        }
-    ));
-    assert!(!changes(&registry));
+    // Another login has an allowance of its own.
+    let mut login = Identity {
+        email: Some("own@example.com".into()),
+        organization: Some("Acme".into()),
+        ..Identity::default()
+    };
+    assert!(registry.adopt_identity(duplicate, &login));
+    assert!(changes(&registry));
+    login.organization = Some("Globex".into());
+    assert!(registry.adopt_identity(duplicate, &login));
+    assert!(changes(&registry));
 
     registry.set_default(&account);
     assert!(changes(&registry));
