@@ -5230,14 +5230,15 @@ fn requests_command_distinguishes_active_and_settled_decline_only_runs() {
     });
     session.summaries = Some(vec![entry]);
     session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
-    let refused = answer_command(
+    let Err(refused) = answer_command(
         &mut session,
         &agent_id.to_string(),
         "req-active".into(),
         "allow".into(),
         &[],
-    )
-    .unwrap_err();
+    ) else {
+        panic!("expected settled-run refusal");
+    };
     assert!(
         refused
             .message

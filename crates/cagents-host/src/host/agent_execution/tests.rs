@@ -7374,12 +7374,12 @@ fn settled_run_requests_offer_only_declines_and_refusal_tells_how_to_continue() 
     let [asked] = asked.as_slice() else {
         panic!("{asked:?}")
     };
-    let action_ids = |req: &chat::Request| -> Vec<&str> {
+    fn action_ids(req: &chat::Request) -> Vec<&str> {
         req.actions
             .iter()
             .map(|choice| choice.id.as_str())
             .collect()
-    };
+    }
     assert!(
         action_ids(asked).contains(&"allow") && action_ids(asked).contains(&"deny"),
         "active run should still offer allow and deny: {:?}",
