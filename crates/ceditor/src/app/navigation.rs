@@ -197,7 +197,7 @@ impl Editor {
                 return Task::none();
             }
             if tab.runtime.blocks_navigation() && !tab.runtime.save_releases_navigation() {
-                self.notice = Some(format!(
+                self.push_notice(format!(
                     "Save or discard changes in {} before navigating.",
                     tab.title
                 ));

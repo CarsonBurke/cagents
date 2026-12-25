@@ -2160,6 +2160,21 @@ impl SavedHistoryChat {
     }
 }
 
+/// What a window store saves of its chats, by navigation field, that can hold
+/// something typed there and not sent. Each is a map or a list, empty when
+/// nothing is.
+pub const UNSENT_CHAT_FIELDS: [&str; 9] = [
+    "chat_drafts",
+    "chat_draft_attachments",
+    "chat_waiting_messages",
+    "chat_update_held",
+    "chat_reader_held",
+    "chat_unconfirmed",
+    "recovered_chat_prompts",
+    "kept_chat_drafts",
+    "kept_chat_unconfirmed",
+];
+
 /// What a person typed in this window outside its chats and has not sent, so
 /// that it comes back however the window went.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
