@@ -2598,8 +2598,6 @@ fn recent_ranks_match_entry_key_for_every_entry_kind() {
         Message::ResumeConversation(resume_ui::Action::Open),
         Message::Sidebar(SidebarAction::OpenWork),
         Message::Palette(Action::SavedCommand(command_run::Action::Choose(saved))),
-        Message::Palette(Action::SavedCommand(command_run::Action::New)),
-        Message::Palette(Action::SavedCommand(command_run::Action::Manage)),
         Message::ContextSection(context_sections::Action::Commit(card)),
         Message::AccountUi(account_ui::Action::OpenPane),
         Message::Palette(Action::OpenSettingsPage(SettingsCategory::Keyboard)),

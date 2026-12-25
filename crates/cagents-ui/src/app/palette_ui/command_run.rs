@@ -713,7 +713,43 @@ impl Cagents {
     pub(in crate::app) fn command_context(&self, accepts: Accepts) -> Context {
         kind_taken(accepts)
             .and_then(|kind| self.open_item_context(kind))
-            .unwrap_or_else(|| self.workspace_context())
+            .unwrap_or_else(|| self.place_context())
+    }
+
+    /// The selected workspace or, with none, the project whose pull requests
+    /// are open in the focused pane, in the open one's worktree if it has one.
+    fn place_context(&self) -> Context {
+        let here = self.workspace_context();
+        if here.project.is_some() {
+            return here;
+        }
+        let focused = self.workspace.focused();
+        let Some(CardKind::PullRequests(view)) = focused
+            .and_then(|card| self.card_state(card))
+            .map(|card| &card.kind)
+        else {
+            return here;
+        };
+        let Some(project) = self
+            .sidebar_model
+            .projects
+            .iter()
+            .find(|project| project.repository == view.repository)
+        else {
+            return here;
+        };
+        match view.selected_number {
+            Some(number) => Context {
+                subject: None,
+                ..pull_request_context(project, number)
+            },
+            None => Context {
+                project: Some(project.repository.clone()),
+                repository: Some(project.repository.clone()),
+                label: Some(project.name.clone()),
+                subject: None,
+            },
+        }
     }
 
     /// The pull request or issue open in the focused pane: its number and

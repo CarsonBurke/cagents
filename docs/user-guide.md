@@ -2028,9 +2028,10 @@ open.
 A saved command is instructions you start an agent on again and again, such as
 "review this pull request" or "triage this issue". Press **Ctrl+P**, or the
 **Saved commands** button beside **Worktrees** at the top right, to open the palette
-on them. Choose one and press **Enter**: it runs in the current project, on the
-pull request of the current worktree when it needs one. A command that needs
-something the palette cannot tell from where you are, such as an issue number
+on them. Choose one and press **Enter**: it runs in the current project, or
+the open pull request's when none is selected. One that takes a pull request
+runs on the one open in the focused pane, or else the current worktree's. A
+command that needs something the palette cannot tell from where you are, such as an issue number
 or a note you type, asks for it in the palette first.
 
 Once started, the palette shows where the run went, as provider, account and
