@@ -1165,6 +1165,21 @@ impl Handle {
             Owner::Remote(remote) => remote.state().confirmed_session.clone(),
         }
     }
+    /// `source` under the conversation its provider confirmed, as whoever
+    /// holds the provider knows it. A helper recognizes only the recipe it was
+    /// started with, so just a provider held here has its conversation named
+    /// in its recipe too.
+    pub fn confirmed_source(&self, source: &chat::Session) -> Result<chat::Session, String> {
+        let mut confirmed = source.clone();
+        if let Some(session) = self.confirmed_session_id() {
+            confirmed.launch.session_id = Some(session);
+        }
+        confirmed.native_continuity = self.native_continuity();
+        if !self.is_remote() {
+            crate::chat::protocol::align_resume_identity(&mut confirmed.launch)?;
+        }
+        Ok(confirmed)
+    }
     pub fn launch_account_scope(&self) -> Result<&crate::account::scope::LaunchAccountScope, &str> {
         match &self.0 {
             Owner::Local(local) => local.launch_account_scope(),

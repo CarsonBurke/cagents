@@ -2673,12 +2673,7 @@ fn codex_terminal_view(
                     .shutdown()
                     .map_err(|error| unavailable(error.to_string()))?;
             }
-            let mut unpaired = session.clone();
-            unpaired.launch.session_id = handle
-                .confirmed_session_id()
-                .or_else(|| session.launch.session_id.clone());
-            chat::protocol::align_resume_identity(&mut unpaired.launch).map_err(unavailable)?;
-            unpaired.native_continuity = handle.native_continuity();
+            let mut unpaired = handle.confirmed_source(&session).map_err(unavailable)?;
             unpaired.terminal = None;
             handle
                 .update_native_source(unpaired.clone(), None, None)

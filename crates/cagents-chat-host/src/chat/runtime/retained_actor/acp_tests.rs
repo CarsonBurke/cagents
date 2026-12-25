@@ -19,6 +19,30 @@ impl Drop for Owner {
     }
 }
 
+impl Owner {
+    /// Asks the agent for `text` and waits for its answer.
+    fn ask(&self, text: &str) {
+        let prompt = Command::Prompt {
+            text: text.into(),
+            attachments: Vec::new(),
+            mode: chat::PromptMode::Send,
+        };
+        self.0.submit(None, prompt).unwrap();
+        eventually(&self.0, |state| state.finished_at.is_some());
+    }
+
+    /// Ends the helper once every outcome it has to tell is taken, as the
+    /// daemon does.
+    fn finish(&self) {
+        while let Some(last) = self.0.uncommitted_outcomes().unwrap().last() {
+            self.0
+                .call::<()>("ack_outbox", json!([last.sequence]))
+                .unwrap();
+        }
+        self.0.finish_close().unwrap();
+    }
+}
+
 /// Runs the calling test in a process of its own, with private directories.
 /// True in the processes that only started it.
 fn isolated() -> bool {
@@ -205,6 +229,8 @@ fn a_helper_writes_and_keeps_the_settings_its_antigravity_process_was_started_wi
     let restrictions = || owner.0.delegation_restrictions();
     assert_eq!(restrictions(), [Restriction::StrictReview]);
     assert!(owner.0.supports_provider_retirement());
+    // The agent keeps a conversation once something was said in it.
+    owner.ask("Remember this");
 
     // It switches to a process that approves everything and back to one that
     // asks under the same rules, each with only its own settings.
@@ -237,7 +263,7 @@ fn a_helper_writes_and_keeps_the_settings_its_antigravity_process_was_started_wi
     assert!(owner.0.supports_provider_retirement());
 
     owner.0.close().unwrap();
-    owner.0.finish_close().unwrap();
+    owner.finish();
     assert!(!second.exists());
 }
 
@@ -255,18 +281,7 @@ fn a_parked_conversation_goes_on_under_the_settings_it_had() {
     let _lease = crate::daemon::HostLease::acquire(&paths, source.proof.as_ref().unwrap()).unwrap();
     save_settings(&root, "strict");
     let owner = start(&source, || {}, |_| {});
-    owner
-        .0
-        .submit(
-            None,
-            Command::Prompt {
-                text: "Remember this".into(),
-                attachments: Vec::new(),
-                mode: chat::PromptMode::Send,
-            },
-        )
-        .unwrap();
-    eventually(&owner.0, |state| state.finished_at.is_some());
+    owner.ask("Remember this");
     let choose = |choice: Command, taken: fn(&Snapshot) -> bool| {
         owner.0.submit(None, choice).unwrap();
         eventually(&owner.0, |_| taken(&owner.0.snapshot(None).unwrap()));
@@ -294,7 +309,7 @@ fn a_parked_conversation_goes_on_under_the_settings_it_had() {
             .map_err(RetirementUnconfirmed::wait)
             .unwrap()
     });
-    owner.0.finish_close().unwrap();
+    owner.finish();
 
     // The account approves everything by the time the conversation goes on.
     save_settings(&root, "always-proceed");
@@ -410,7 +425,10 @@ fn a_helper_tells_whoever_lists_its_work_what_changed() {
         })
         .expect("the command and what it printed");
     assert!(read(&[]).is_empty());
-    assert_eq!(read(std::slice::from_ref(&command.id)), [command.clone()]);
+    assert_eq!(
+        read(std::slice::from_ref(&command.id)),
+        std::slice::from_ref(command)
+    );
 
     // Once it is closed there is no helper to ask, only what it left.
     owner.0.close().unwrap();
@@ -424,5 +442,5 @@ fn a_helper_tells_whoever_lists_its_work_what_changed() {
     assert_eq!(ids(&asked.items), HashSet::from([command.id.clone()]));
     assert_eq!(asked.gone, ["never-was"]);
     assert!(!busy);
-    owner.0.finish_close().unwrap();
+    owner.finish();
 }

@@ -6005,10 +6005,7 @@ fn create_console(
             .ok_or("The provider changed before opening its console")?;
         record.console_recipe = Some(recipe.clone());
     }
-    let mut retained_before = session.clone();
-    retained_before.launch.session_id = handle.confirmed_session_id();
-    chat::protocol::align_resume_identity(&mut retained_before.launch)?;
-    retained_before.native_continuity = handle.native_continuity();
+    let retained_before = handle.confirmed_source(session)?;
     let terminal = crate::model::TerminalSession {
         id: session.id,
         launch: recipe.clone(),

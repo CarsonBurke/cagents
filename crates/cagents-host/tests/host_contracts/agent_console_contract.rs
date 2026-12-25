@@ -1086,10 +1086,16 @@ fn turn_outlives_its_daemon(mut fixture: Fixture, peer: &HeldPeer) -> Session {
     let resumed = fixture.cli(&["resume", &id]);
     assert_eq!(resumed["sessions"][0]["state"], "resumed", "{resumed}");
     assert_eq!(resumed["sessions"][0]["agent"], agent, "{resumed}");
-    assert_eq!(resumed["sessions"][0]["running"], id, "{resumed}");
     assert!(resumed["sessions"][0]["note"].is_null(), "{resumed}");
+    // The helper that held the chat was killed with it, so another chat goes
+    // on with the conversation.
     let reopened = only_chat();
-    assert_eq!(reopened.id, original.id);
+    assert_ne!(reopened.id, original.id);
+    assert_eq!(
+        resumed["sessions"][0]["running"],
+        reopened.id.to_string(),
+        "{resumed}"
+    );
     assert_eq!(reopened.launch.session_id, original.launch.session_id);
     let last = "Continue the same conversation";
     let sent = fixture.cli(&["agent", "send", agent, last, "--wait", "--timeout", "10"]);
@@ -1382,7 +1388,11 @@ fn closed_direct_chat_input_survives_daemon_replacement_until_acknowledged() {
             assert!(sessions.is_empty());
             break session;
         }
-        assert!(Instant::now() < deadline, "the offline agent did not start");
+        assert!(
+            Instant::now() < deadline,
+            "the offline agent did not start: {}",
+            fixture.cli(&["agent", "list", "--json"])
+        );
         thread::sleep(Duration::from_millis(20));
     };
     let chat_id = session.id;

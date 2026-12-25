@@ -5794,7 +5794,7 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
     assert!(
         refused
             .message
-            .contains("may still be writing to this Claude conversation"),
+            .contains("may still be writing to this conversation"),
         "{}",
         refused.message
     );
@@ -5873,7 +5873,7 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
         assert!(
             refused
                 .message
-                .contains("may still be writing to this Claude conversation"),
+                .contains("may still be writing to this conversation"),
             "{}",
             refused.message
         );
