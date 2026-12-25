@@ -11660,6 +11660,13 @@ fn an_mcp_tool_can_be_allowed_for_as_long_as_codex_offers() {
         assert_eq!(adapter.plain_answer(&request, &action.id), None);
     }
     assert!(!adapter.answer_lasts(&request.id, "accept"));
+    // The file that remembers it may be linked into other accounts.
+    assert_eq!(
+        request.actions[2].description,
+        "Allows any further call of this tool, in this chat and new ones, and on any other \
+         account that shares this configuration. To take it back, remove the tool\u{2019}s \
+         approval_mode from the Codex config.toml that sets up its server."
+    );
 
     // Codex names the server, whatever the server's own words say.
     assert!(
