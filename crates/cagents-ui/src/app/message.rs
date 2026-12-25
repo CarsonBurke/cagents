@@ -692,6 +692,7 @@ pub enum Message {
         value: iced::runtime::clipboard::ReadResult<String>,
     },
     WorktreeBranchChanged(String),
+    WorktreePrefixChanged(String),
     WorktreeBaseChanged(String),
     WorktreeDestinationChanged(String),
     ToggleWorktreeAdvanced,

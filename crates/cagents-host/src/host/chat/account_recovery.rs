@@ -665,7 +665,7 @@ fn start_successor(
     if let Err(failure) = response {
         // Another client may have closed it while it was starting. This isn't
         // the person's close of the conversation, which stays theirs to resume.
-        if let Err(close) = commands::close_attached(host, client, id)
+        if let Err(close) = commands::close_attached(host, client, id, false)
             && !handle.is_completed()
         {
             return Err(unavailable(format!(

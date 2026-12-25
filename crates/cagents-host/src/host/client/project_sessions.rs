@@ -54,7 +54,7 @@ pub(super) fn remove_worktree(
         return Err(refusal(crate::worktree_cleanup::WORKTREE_CHANGED));
     }
     if close_sessions {
-        removal.ensure_removable().map_err(refusal)?;
+        removal.ensure_removable(deadline).map_err(refusal)?;
         discards::ensure_none_for_older_window(removal.checkout().path()).map_err(refusal)?;
         let scope = ProjectSessionScope::new(vec![reservation.path().to_owned()], Vec::new());
         // Launch ownership authorizes the close. A reported working
@@ -443,7 +443,7 @@ fn close_owned(
                 continue;
             }
         };
-        match chat::close_captured(host, target) {
+        match chat::close_for_good(host, target) {
             Err(error)
                 if host
                     .lock()

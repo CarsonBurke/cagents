@@ -734,3 +734,79 @@ fn sending_a_review_while_a_send_is_in_flight_leaves_the_open_editor_alone() {
     assert!(page.editing.is_some());
     assert_eq!(drafts(&page), [("src/lib.rs", 1, "First comment")]);
 }
+
+#[test]
+fn viewing_a_pull_request_carries_the_candidate_project_and_number() {
+    let candidate = candidate(1, "Fix", 100);
+    let project = candidate.project.clone();
+    let mut page = Page::new(candidate.id, Some(candidate), Vec::new());
+
+    let url = "https://github.com/acme/atlas/pull/42".to_owned();
+    let effects = page.update(
+        Action::ViewPullRequest {
+            number: Some(42),
+            url: url.clone(),
+        },
+        true,
+    );
+    assert!(
+        matches!(
+            &effects[..],
+            [Effect::OpenPullRequest {
+                project: Some(effect_project),
+                number: Some(42),
+                url: effect_url,
+            }] if *effect_project == project && *effect_url == url
+        ),
+        "{effects:?}"
+    );
+
+    // Promoted CTA and timeline PR links pass `number: None` and parse it from the URL.
+    let effects = page.update(
+        Action::ViewPullRequest {
+            number: None,
+            url: url.clone(),
+        },
+        true,
+    );
+    assert!(
+        matches!(
+            &effects[..],
+            [Effect::OpenPullRequest {
+                project: Some(effect_project),
+                number: Some(42),
+                url: effect_url,
+            }] if *effect_project == project && *effect_url == url
+        ),
+        "{effects:?}"
+    );
+
+    // Non-GitHub URLs still emit OpenPullRequest with `number: None`.
+    let custom = "https://example.com/pr".to_owned();
+    let effects = page.update(
+        Action::ViewPullRequest {
+            number: None,
+            url: custom.clone(),
+        },
+        true,
+    );
+    assert!(
+        matches!(
+            &effects[..],
+            [Effect::OpenPullRequest {
+                project: Some(effect_project),
+                number: None,
+                url: effect_url,
+            }] if *effect_project == project && *effect_url == custom
+        ),
+        "{effects:?}"
+    );
+
+    // Non-PR markdown links continue to use OpenUrl.
+    let docs = "https://example.com/docs".to_owned();
+    let effects = page.update(Action::OpenUrl(docs.clone()), true);
+    assert!(
+        matches!(&effects[..], [Effect::OpenUrl(effect_url)] if *effect_url == docs),
+        "{effects:?}"
+    );
+}

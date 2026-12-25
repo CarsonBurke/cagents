@@ -1339,6 +1339,18 @@ impl Cagents {
         self.focus_after_dialog()
     }
 
+    /// Takes over Tab again from a popup that closed under the reset
+    /// confirmation and recorded its suppressed traversal: `restore` is the
+    /// reader's choice.
+    pub(super) fn adopt_settings_reset_keyboard_nav(&mut self, restore: bool) -> bool {
+        if !self.settings_ui.reset_confirm {
+            return false;
+        }
+        self.settings_ui.reset_keyboard_nav = Some(restore);
+        self.core.set_keyboard_nav(false);
+        true
+    }
+
     /// Resets every setting once the file they are in has a copy beside it.
     /// Without the copy nothing is reset.
     pub(super) fn reset_settings(&mut self) -> Task<Message> {
