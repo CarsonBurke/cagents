@@ -671,9 +671,14 @@ struct Remote {
     desired_visible: Mutex<Option<bool>>,
     wake: Arc<push::Wake>,
     binary_codec: std::sync::OnceLock<bool>,
+    /// Whether the helper gives a reader a window of its own in the daemon's
+    /// encoding, or `None` when it predates that read.
+    own_window_codec: std::sync::OnceLock<Option<bool>>,
     /// Open inline frames for a helper built before their current format.
     frames: std::sync::OnceLock<Arc<crate::agent_execution::mailbox::Recognizer>>,
     receipt_presentation: Mutex<Arc<binary::ReceiptPresentation>>,
+    /// The same for the windows of readers' own.
+    receipt_own_window: Mutex<Arc<binary::ReceiptPresentation>>,
     /// The newest generation a snapshot read from the helper carried, which
     /// can be ahead of the last published state.
     presented_generation: std::sync::atomic::AtomicU64,
@@ -1060,6 +1065,7 @@ impl RemoteActor {
             recovery_environment: Default::default(),
             desired_visible: Mutex::new(None),
             binary_codec: std::sync::OnceLock::new(),
+            own_window_codec: std::sync::OnceLock::new(),
             frames: std::sync::OnceLock::new(),
             wake: Arc::new(push::Wake::new().unwrap()),
             desired_observe: AtomicBool::new(false),
@@ -1081,6 +1087,7 @@ impl RemoteActor {
             startup: Mutex::new(None),
             reread_at: Mutex::new(None),
             receipt_presentation: Mutex::default(),
+            receipt_own_window: Mutex::default(),
             presented_generation: Default::default(),
         }))
     }
@@ -2013,6 +2020,7 @@ impl RemoteActor {
             socket,
             desired_visible: Mutex::new(None),
             binary_codec: std::sync::OnceLock::new(),
+            own_window_codec: std::sync::OnceLock::new(),
             frames: std::sync::OnceLock::new(),
             wake: Arc::new(push::Wake::new()?),
             desired_observe: AtomicBool::new(false),
@@ -2040,6 +2048,7 @@ impl RemoteActor {
             startup: Mutex::new(startup),
             reread_at: Mutex::new(None),
             receipt_presentation: Mutex::default(),
+            receipt_own_window: Mutex::default(),
             presented_generation: Default::default(),
         }));
         let watch = remote.watch()?;

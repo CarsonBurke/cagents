@@ -109,6 +109,15 @@ pub(super) enum Answer {
     Value(Result<Value, String>),
     Watch(Result<UnixStream, String>),
     Binary(Result<Box<crate::terminal_ipc::ServerResponse>, String>),
+    OwnWindow(
+        Result<
+            Box<(
+                crate::chat::own_window::Scope,
+                crate::terminal_ipc::ServerResponse,
+            )>,
+            String,
+        >,
+    ),
     /// `pinned_directory` sends its directory descriptor beside the frame.
     Directory(Result<(DirectoryIdentity, Arc<File>), String>),
 }
@@ -499,6 +508,10 @@ fn respond(control: &UnixStream, answer: Answer) {
             let _ = send(control, &response, TIMEOUT);
         }
         Answer::Binary(response) => {
+            let _ =
+                super::deadline_io::send_binary_until(control, &response, Instant::now() + TIMEOUT);
+        }
+        Answer::OwnWindow(response) => {
             let _ =
                 super::deadline_io::send_binary_until(control, &response, Instant::now() + TIMEOUT);
         }

@@ -1788,6 +1788,17 @@ fn inspection_commits_the_exact_captured_alias_before_a_concurrent_reset() {
     );
 }
 
+pub(super) fn own_window(chat: crate::model::TerminalId, rows: u32) -> chat::own_window::Ask {
+    chat::own_window::Ask {
+        chat,
+        rows,
+        from: None,
+        before: None,
+        after: None,
+        more: false,
+    }
+}
+
 #[test]
 fn public_identity_responses_commit_aliases_before_returning_and_skip_unchanged_writes() {
     for method in [
@@ -1796,6 +1807,7 @@ fn public_identity_responses_commit_aliases_before_returning_and_skip_unchanged_
         "snapshot",
         "newest",
         "presentation",
+        "own_window",
         "resolve_source",
     ] {
         let mut fixture = resident_fixture();
@@ -1822,6 +1834,7 @@ fn public_identity_responses_commit_aliases_before_returning_and_skip_unchanged_
                 "state" => json!([0]),
                 "snapshot" => json!([null]),
                 "presentation" => json!([source.id, null]),
+                "own_window" => json!([own_window(source.id, 256)]),
                 "resolve_source" => json!([source]),
                 _ => unreachable!(),
             };
@@ -3949,6 +3962,22 @@ impl ServedHelper {
                         || *lacks.lock().unwrap() == Some(request.method.as_str())
                     {
                         Err(UNKNOWN_METHOD.into())
+                    } else if request.method == "own_window_binary" {
+                        let window = fixture.server.binary_own_window(request);
+                        let _ = deadline_io::send_binary_until(
+                            &control,
+                            &window,
+                            Instant::now() + TIMEOUT,
+                        );
+                        continue;
+                    } else if request.method == "presentation_binary" {
+                        let window = fixture.server.binary_presentation(request);
+                        let _ = deadline_io::send_binary_until(
+                            &control,
+                            &window,
+                            Instant::now() + TIMEOUT,
+                        );
+                        continue;
                     } else {
                         fixture.server.invoke(request)
                     };
@@ -3998,9 +4027,9 @@ impl Drop for ServedHelper {
         }
     }
 }
-#[test]
-fn the_newest_messages_are_read_from_a_helper_whose_window_is_elsewhere() {
-    let served = ServedHelper::new(|server| {
+/// A helper with 300 messages, whose readers are shown the earliest.
+fn helper_shown_elsewhere() -> ServedHelper {
+    ServedHelper::new(|server| {
         let mut store = server.actor.0.store.lock().unwrap();
         for n in 0..300 {
             store
@@ -4018,7 +4047,98 @@ fn the_newest_messages_are_read_from_a_helper_whose_window_is_elsewhere() {
                 .unwrap();
         }
         store.seek(50).unwrap();
-    });
+    })
+}
+/// A reader keeps a window of its own beside the one a helper's readers
+/// share, in both encodings a helper answers in.
+#[test]
+fn a_helper_gives_one_reader_a_window_of_its_own() {
+    use chat::own_window::{Ask, Scope};
+    for binary in [true, false] {
+        let served = helper_shown_elsewhere();
+        if !binary {
+            // As a helper of another protocol version answers.
+            served.actor.0.own_window_codec.set(Some(false)).unwrap();
+        }
+        let held = served.actor.snapshot(None).unwrap();
+        assert!(held.has_later);
+        let chat = served.actor.0.source.id;
+        let read = |ask: &Ask| {
+            let (scope, response) = served.actor.own_window(ask).unwrap();
+            let crate::terminal_ipc::ServerResponse::ChatSnapshot {
+                snapshot: Some(snapshot),
+                ..
+            } = response.decode().unwrap()
+            else {
+                panic!("a window of one's own is whole");
+            };
+            (scope, snapshot)
+        };
+        let (scope, own) = read(&Ask {
+            after: Some(held.generation),
+            ..own_window(chat, 128)
+        });
+        assert!(matches!(scope, Scope::Own { full: false, .. }));
+        assert_eq!(own.items.len(), 128);
+        assert_eq!(own.items.last().unwrap().id, "message-299");
+        let (_, own) = read(&own_window(chat, 256));
+        assert_eq!(own.items[0].id, "message-44");
+        assert_eq!(own.items.last().unwrap().id, "message-299");
+        assert_eq!(
+            served.actor.snapshot(None).unwrap().items,
+            held.items,
+            "the readers' window stays where it is"
+        );
+        let methods: Vec<_> = served
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, _)| method.clone())
+            .filter(|method| method.starts_with("own_window"))
+            .collect();
+        assert_eq!(
+            methods,
+            if binary {
+                vec!["own_window_codec", "own_window_binary", "own_window_binary"]
+            } else {
+                vec!["own_window", "own_window"]
+            }
+        );
+    }
+}
+/// A helper that predates a reader's own window gives the shared one, and
+/// says it is that, wherever it is.
+#[test]
+fn a_helper_without_own_windows_gives_the_one_its_readers_share() {
+    let served = helper_shown_elsewhere();
+    *served.lacks.lock().unwrap() = Some("own_window_codec");
+    let held = served.actor.snapshot(None).unwrap();
+    let ask = own_window(served.actor.0.source.id, 256);
+    for _ in 0..2 {
+        let (scope, response) = served.actor.own_window(&ask).unwrap();
+        assert_eq!(scope, chat::own_window::Scope::SharedOnly);
+        let crate::terminal_ipc::ServerResponse::ChatSnapshot {
+            snapshot: Some(shown),
+            ..
+        } = response.decode().unwrap()
+        else {
+            panic!("the shared window");
+        };
+        assert_eq!(shown.items, held.items);
+    }
+    let asked = served
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(method, _)| method == "own_window_codec")
+        .count();
+    assert_eq!(asked, 1, "a helper is asked what it has once");
+}
+#[test]
+fn the_newest_messages_are_read_from_a_helper_whose_window_is_elsewhere() {
+    let served = helper_shown_elsewhere();
     let shown = || {
         let window = served.actor.snapshot(None).unwrap();
         assert!(window.has_later);

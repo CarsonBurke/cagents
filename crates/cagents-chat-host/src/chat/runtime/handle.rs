@@ -1018,6 +1018,26 @@ impl Handle {
             Owner::Remote(remote) => remote.newest(),
         }
     }
+    /// What one reader wants to be shown of the conversation, wherever the
+    /// window [`Self::presentation_wire`] gives was moved to.
+    pub fn own_window(
+        &self,
+        ask: &chat::own_window::Ask,
+    ) -> Result<
+        (
+            chat::own_window::Scope,
+            crate::terminal_ipc::PreparedResponse,
+        ),
+        ReadFailure,
+    > {
+        match &self.0 {
+            Owner::Local(local) => {
+                let (scope, response) = local.own_window(ask)?;
+                Ok((scope, response.into()))
+            }
+            Owner::Remote(remote) => remote.own_window(ask),
+        }
+    }
     pub fn presentation_wire(
         &self,
         chat_id: crate::model::TerminalId,

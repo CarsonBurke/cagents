@@ -299,11 +299,7 @@ impl Server {
         }
         registered
     }
-    pub(super) fn presentation_response(
-        &mut self,
-        id: crate::model::TerminalId,
-        after: Option<u64>,
-    ) -> Result<Option<crate::terminal_ipc::ServerResponse>, String> {
+    fn check_presentable(&self, id: crate::model::TerminalId) -> Result<(), String> {
         if id != self.source.id {
             return Err("Retained presentation names another chat".into());
         }
@@ -318,6 +314,27 @@ impl Server {
         {
             return Err(loss.reason);
         }
+        Ok(())
+    }
+    /// What `ask` wants to be shown. Unlike a presentation of the shared
+    /// window, it is not kept for other readers.
+    pub(super) fn own_window(
+        &mut self,
+        ask: &chat::own_window::Ask,
+    ) -> Result<(chat::own_window::Scope, crate::terminal_ipc::ServerResponse), String> {
+        self.check_presentable(ask.chat)?;
+        let (scope, response) = self.actor.own_window(ask)?;
+        if let Some(snapshot) = presentation_metadata(&response) {
+            self.remember_publication(snapshot.session_id.as_deref(), &snapshot.native_continuity)?;
+        }
+        Ok((scope, response))
+    }
+    pub(super) fn presentation_response(
+        &mut self,
+        id: crate::model::TerminalId,
+        after: Option<u64>,
+    ) -> Result<Option<crate::terminal_ipc::ServerResponse>, String> {
+        self.check_presentable(id)?;
         let reset = self.actor.0.cache_reader.epoch();
         let response = self.actor.presentation(id, after);
         if let Some(snapshot) = response.as_ref().and_then(presentation_metadata) {
@@ -794,7 +811,7 @@ impl Server {
                     .transpose()?;
                 value!(digest)
             }
-            "presentation_codec" => {
+            "presentation_codec" | "own_window_codec" => {
                 let (version,) = decode!((u16,));
                 value!(version == crate::terminal_ipc::PROTOCOL_VERSION)
             }
@@ -1181,6 +1198,10 @@ impl Server {
                 let (id, after) = decode!((crate::model::TerminalId, Option<u64>));
                 let response = self.presentation_response(id, after)?;
                 value!(response)
+            }
+            "own_window" => {
+                let (ask,) = decode!((chat::own_window::Ask,));
+                value!(self.own_window(&ask)?)
             }
             "text_copy" => {
                 let (source, offset) = decode!((chat::TextCopySource, u64));
@@ -1747,6 +1768,12 @@ impl Server {
                 if request.method == "presentation_binary" {
                     let response = self.binary_presentation(request).map(Box::new);
                     reply.send(connections::Answer::Binary(response));
+                    orphans.run();
+                    continue;
+                }
+                if request.method == "own_window_binary" {
+                    let response = self.binary_own_window(request).map(Box::new);
+                    reply.send(connections::Answer::OwnWindow(response));
                     orphans.run();
                     continue;
                 }
