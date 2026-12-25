@@ -1078,7 +1078,7 @@ impl Successor {
             listener: listener.try_clone()?,
             lock: self.kept.lock.try_clone()?,
         };
-        if let Err(error) = self.channel.send(Word::default(), &kept) {
+        if let Err(error) = self.channel.hand_over(Word::default(), &kept) {
             tracing::warn!(%error, "the supervisor doesn't have the new listener");
         }
         Ok(listener)
