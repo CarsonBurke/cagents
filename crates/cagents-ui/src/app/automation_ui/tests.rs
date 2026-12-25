@@ -200,7 +200,7 @@ fn opening_receipt_only_acknowledges_evidence_it_covers() {
     for newer_kind in [Kind::Waiting, Kind::Succeeded] {
         let mut app = open_automations();
         let host = host("receipt-host");
-        drop(app.update_notifications(NotificationAction::HostBound(host.clone())));
+        drop(app.update_notifications(NotificationAction::HostBound(host.clone().into())));
         let mut older = receipt();
         run_notice(&mut older, 3, Kind::Waiting);
         let mut newer = older.clone();
@@ -224,7 +224,7 @@ fn automatic_and_manual_receipt_refreshes_preserve_unread_attention() {
     for refresh in [Action::Tick, Action::Refresh] {
         let mut app = open_automations();
         let host = host("receipt-host");
-        drop(app.update_notifications(NotificationAction::HostBound(host.clone())));
+        drop(app.update_notifications(NotificationAction::HostBound(host.clone().into())));
         let mut detail = receipt();
         drop(app.update_automation_ui(Action::Run(detail.firing.id)));
         reply(&mut app, 1, detail.clone(), &host);
@@ -270,11 +270,11 @@ fn notice_activation_acknowledges_late_evidence_from_the_receipt_host() {
         drop(app.update_automation_ui(Action::Run(other.firing.id)));
         reply(&mut app, 2, other, &receipt_host);
 
-        drop(app.update_notifications(NotificationAction::HostBound(host("other-host"))));
+        drop(app.update_notifications(NotificationAction::HostBound(host("other-host").into())));
         observe(&mut app, &notice);
         assert!(!app.notification_ui.acknowledged_for_test(notice.id));
 
-        drop(app.update_notifications(NotificationAction::HostBound(receipt_host)));
+        drop(app.update_notifications(NotificationAction::HostBound(receipt_host.into())));
         notice.event.source_session = Some(session);
         observe(&mut app, &notice);
         assert!(app.notification_ui.acknowledged_for_test(notice.id));
@@ -286,7 +286,7 @@ fn notice_activation_acknowledges_late_evidence_from_the_receipt_host() {
 fn receipt_with_a_lagging_status_preserves_the_outcome_notice() {
     let mut app = open_automations();
     let host = host("receipt-host");
-    drop(app.update_notifications(NotificationAction::HostBound(host.clone())));
+    drop(app.update_notifications(NotificationAction::HostBound(host.clone().into())));
     let mut detail = receipt();
     let notice = run_notice(&mut detail, 3, Kind::Succeeded);
     detail.firing.state = FiringState::Running;
@@ -301,7 +301,7 @@ fn an_explicit_receipt_waits_for_pane_focus_and_an_uncovered_window() {
     let mut app = open_automations();
     let automation_card = app.workspace.focused().unwrap();
     let host = host("receipt-host");
-    drop(app.update_notifications(NotificationAction::HostBound(host.clone())));
+    drop(app.update_notifications(NotificationAction::HostBound(host.clone().into())));
     let mut detail = receipt();
     let notice = run_notice(&mut detail, 3, Kind::Waiting);
     observe(&mut app, &notice);
@@ -351,7 +351,7 @@ fn an_explicit_receipt_waits_for_the_focused_pane_to_enter_the_viewport() {
     scroll(&mut app, 0.0);
     assert!(app.workspace.is_in_viewport(automation_card));
     let host = host("receipt-host");
-    drop(app.update_notifications(NotificationAction::HostBound(host.clone())));
+    drop(app.update_notifications(NotificationAction::HostBound(host.clone().into())));
     let mut detail = receipt();
     let notice = run_notice(&mut detail, 3, Kind::Waiting);
     observe(&mut app, &notice);
@@ -374,7 +374,7 @@ fn an_explicit_receipt_waits_for_the_focused_pane_to_enter_the_viewport() {
 fn replacing_a_hidden_receipt_discards_its_unseen_read_without_acking_new_evidence() {
     let mut app = open_automations();
     let host = host("receipt-host");
-    drop(app.update_notifications(NotificationAction::HostBound(host.clone())));
+    drop(app.update_notifications(NotificationAction::HostBound(host.clone().into())));
     let mut detail = receipt();
     let first = run_notice(&mut detail, 3, Kind::Waiting);
     let mut refreshed = detail.clone();
@@ -402,7 +402,7 @@ fn a_delayed_receipt_cannot_mark_attention_read_in_a_replacement_pane() {
     let mut app = open_automations();
     let original = app.workspace.focused().unwrap();
     let host = host("receipt-host");
-    drop(app.update_notifications(NotificationAction::HostBound(host.clone())));
+    drop(app.update_notifications(NotificationAction::HostBound(host.clone().into())));
     let mut detail = receipt();
     let notice = run_notice(&mut detail, 3, Kind::Waiting);
     observe(&mut app, &notice);
@@ -565,7 +565,7 @@ fn opening_shows_the_list_read_ahead_without_waiting() {
     app.refresh_ui.focused = true;
     app.automation_ui.changed();
     assert_eq!(app.automation_subscription().units(), 0, "no daemon yet");
-    drop(app.update_notifications(NotificationAction::HostBound(host("ahead"))));
+    drop(app.update_notifications(NotificationAction::HostBound(host("ahead").into())));
     drop(app.update_notifications(NotificationAction::AutomationsChanged));
     assert_ne!(app.automation_subscription().units(), 0);
     drop(app.update_automation_ui(Action::Tick));

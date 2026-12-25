@@ -330,7 +330,7 @@ fn serve(
         Daemon::of(&control),
     );
     if welcome.features.contains(&api::Feature::MessageKeys) {
-        welcome.service = sent::service(control.proof());
+        welcome.service = sent::service(control.run());
     }
     if introducible {
         welcome.computers = computers().unwrap_or_default();

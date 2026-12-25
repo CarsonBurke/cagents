@@ -216,7 +216,7 @@ pub(super) fn sent(
         .services()
         .chat_deliveries()
         .map_or(crate::chat::sent::Became::Unknown, |deliveries| {
-            deliveries.became(question.key, question.service == *proof)
+            deliveries.became(question.key, question.service == host.run())
         });
     reply::<ChatSent>(frame, proof, ChatSentReply(became), Vec::new())
 }

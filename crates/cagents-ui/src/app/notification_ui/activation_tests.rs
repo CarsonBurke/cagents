@@ -167,7 +167,7 @@ fn locally_read_session_stays_read_after_stale_snapshot_without_acknowledging_au
 #[test]
 fn automations_counts_unread_automation_notices() {
     let mut app = super::super::tests::context_inspector_test_app(false);
-    drop(app.update_notifications(Action::HostBound(proof("automation-count"))));
+    drop(app.update_notifications(Action::HostBound(proof("automation-count").into())));
     let snapshot = |app: &mut Cagents, notices| {
         drop(app.update_notifications(Action::Snapshot(Snapshot {
             notices,
@@ -191,7 +191,7 @@ fn automations_counts_failed_runs_that_no_pane_shows() {
     use crate::notifications::{Evidence, Kind};
     let mut app = super::super::tests::context_inspector_test_app(true);
     let shown = card_session(&app.durable.cards[0]).unwrap();
-    drop(app.update_notifications(Action::HostBound(proof("failed-runs"))));
+    drop(app.update_notifications(Action::HostBound(proof("failed-runs").into())));
     let run = |id: u128, kind, source_session| {
         let run = RunId::from_uuid(uuid::Uuid::from_u128(id));
         let mut notice = notice(id);
@@ -237,7 +237,7 @@ fn automations_counts_failed_runs_that_no_pane_shows() {
 #[test]
 fn opening_a_paused_automation_acknowledges_its_pauses() {
     let mut app = super::super::tests::context_inspector_test_app(false);
-    drop(app.update_notifications(Action::HostBound(proof("automation-opened"))));
+    drop(app.update_notifications(Action::HostBound(proof("automation-opened").into())));
     let mut again = notice(0);
     again.id = uuid::Uuid::from_u128(100);
     again.event.target = Target::Automation {
