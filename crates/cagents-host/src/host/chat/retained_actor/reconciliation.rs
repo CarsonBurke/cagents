@@ -341,23 +341,26 @@ pub(super) fn reconcile_startup_loss(
         &mut execution_owner,
     )?;
     let required = target.required_identity(execution, None);
-    let changed = {
+    let (changed, freed) = {
         let mut registry = lock_for_owner_check(registry);
         require_execution_owner(&registry, owner, execution, || {
             target.confirmed_projection()
         })?;
         require_published_identity(&registry, identity.instance, required.as_deref())?;
-        registry.commit_native_actor_loss(
+        registry.commit_native_actor_loss_with_provider_end(
             identity.instance,
             &identity.record,
             source,
             &loss.affected_runs,
             &loss.reason,
             chat::now_ms().unwrap_or(0),
+            handle.provider_confirmed_stopped(),
         )?
     };
     if changed {
         crate::host::agent_execution::announce(host, registry);
+    } else if freed {
+        crate::host::agent_execution::wake_slot_waiters(host);
     }
     target
         .require_current(host)
@@ -724,6 +727,12 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                 // not make unrelated agents or daemon startup unavailable.
                 // Do not enter the live cleanup branch or commit retirement.
                 tracing::warn!(actor=%ownership.actor(), "Retained helper exited without verified retirement; exact ownership remains retained");
+                if Handle::inspect_abandoned_actor(ownership.owner(), &proof).unwrap_or(false) {
+                    crate::host::agent_execution::note_interrupted_provider_ended(
+                        host,
+                        ownership.source(),
+                    );
+                }
                 continue;
             }
             if matches!(retirement, RetirementInspection::Running) {

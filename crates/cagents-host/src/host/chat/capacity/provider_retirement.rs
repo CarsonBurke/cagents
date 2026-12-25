@@ -376,6 +376,9 @@ impl Retirement {
         }
         match retired {
             Ok(true) => {
+                if self.candidate.handle.provider_confirmed_stopped() {
+                    agent_execution::note_interrupted_provider_ended(host, self.fence.source());
+                }
                 if self.candidate.outdated_actor {
                     match retained_actor::finish_outdated_exited_attachment(
                         host,

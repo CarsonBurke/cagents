@@ -7395,7 +7395,15 @@ fn shared_websocket_disconnect_preserves_unfinished_steps_and_edits() {
 
     disconnect.send(()).unwrap();
     let after = until(&handle, |snapshot| snapshot.exited && handle.is_completed());
+    assert!(
+        !handle.provider_confirmed_stopped(),
+        "a shared websocket disconnect does not prove the shared server stopped"
+    );
     handle.close().unwrap();
+    assert!(
+        !handle.provider_confirmed_stopped(),
+        "closing a disconnected shared websocket client still does not prove the shared server stopped"
+    );
     finish.send(()).unwrap();
     server.join().unwrap();
 
@@ -15335,6 +15343,54 @@ fn staged_flush_target_prefers_last_non_expendable_write() {
     pending.push_back(write(b"metadata", true));
     let target = Actor::staged_flush_target(&mut pending, pending_before).unwrap();
     assert_eq!(target.bytes, b"second");
+}
+
+#[test]
+fn provider_confirmed_stopped_tracks_confirmed_exit_and_excludes_history() {
+    let directory = tempfile::tempdir().unwrap();
+
+    let history_spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::History,
+        program: "unused-history-reader".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&history_spec, &mut initial).unwrap();
+    let history =
+        Handle::start(history_spec, Box::new(Echo), initial, store, None, |_| {}).unwrap();
+    assert!(!history.provider_confirmed_stopped());
+    history.close().unwrap();
+    assert!(
+        !history.provider_confirmed_stopped(),
+        "read-only history attachments must never report a confirmed provider stop"
+    );
+
+    let direct_spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&direct_spec, &mut initial).unwrap();
+    let direct = Handle::start(direct_spec, Box::new(Echo), initial, store, None, |_| {}).unwrap();
+    assert!(!direct.provider_confirmed_stopped());
+    direct.close().unwrap();
+    assert!(direct.is_completed());
+    assert!(direct.provider_confirmed_stopped());
 }
 
 #[test]

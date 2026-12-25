@@ -56,6 +56,9 @@ pub(in crate::host) struct ChatStream {
     /// The terminal such a chat still waits for: one that started, but
     /// couldn't be shown in the chat's place.
     pub(in crate::host) returning_to: Option<crate::model::TerminalId>,
+    /// Whether this attachment has already queued a `provider_ended` update
+    /// for its confirmed provider exit or retirement.
+    pub(in crate::host) provider_end_noted: bool,
     /// Whether this daemon knows which permission mode the person last chose:
     /// it opened the process, or has read the mode since. An earlier daemon
     /// can have opened it and kept nothing of that.
@@ -83,6 +86,7 @@ impl ChatStream {
             observations,
             returning_terminal: false,
             returning_to: None,
+            provider_end_noted: false,
             mode_known: false,
             starts_unnoted: false,
         }
@@ -1239,7 +1243,9 @@ impl Record {
 
     #[cfg(test)]
     pub(in crate::host) fn set_handle_for_test(&mut self, handle: Handle) {
-        self.stream().handle = handle;
+        let mut stream = self.stream();
+        stream.handle = handle;
+        stream.provider_end_noted = false;
     }
 
     #[cfg(test)]

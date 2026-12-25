@@ -47,7 +47,7 @@ pub(super) mod observations;
 pub(super) mod owed_modes;
 mod ownership;
 pub(super) mod presenter;
-pub(super) use observations::{flush_observations, observed};
+pub(super) use observations::{flush_observations, note_provider_ended, observed};
 pub(super) mod prompt_cache;
 mod resume;
 pub(super) mod sandbox;
@@ -3926,6 +3926,38 @@ pub(super) fn publish_automation_pane(
     drop(removed);
     announce(host, registry);
     Ok(())
+}
+
+pub(super) fn wake_slot_waiters(host: &SharedHost) {
+    super::automations::wake(host);
+    mailbox::wake(host);
+}
+
+/// Records that the provider process of `session` has exited or been retired,
+/// freeing any concurrency slot held by an unacknowledged interruption on that
+/// exact process without recording full attachment teardown (`process_end`).
+pub(in crate::host) fn note_interrupted_provider_ended(host: &SharedHost, session: &chat::Session) {
+    let Ok(registry) = registry(host) else {
+        return;
+    };
+    let freed = match registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .note_interrupted_process_gone(&HostedSession::Chat(session.clone()))
+    {
+        Ok(freed) => freed,
+        Err(error) => {
+            tracing::warn!(
+                chat = %session.id,
+                %error,
+                "cannot record that an interrupted agent's provider ended"
+            );
+            return;
+        }
+    };
+    if freed {
+        wake_slot_waiters(host);
+    }
 }
 
 pub(super) fn announce(host: &SharedHost, registry: &SharedRegistry) {
