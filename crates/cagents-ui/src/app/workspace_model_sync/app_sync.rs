@@ -1590,7 +1590,6 @@ impl Cagents {
             proof.filter(|_| self.durable.workspace_model_identity == Some(model.identity)),
         );
         self.shared_views.registry_unavailable = false;
-        self.browser_agents.reconnected();
         if let Some(trust) = &mut self.settings_ui.device_trust {
             trust.reconnected();
         }
