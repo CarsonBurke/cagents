@@ -129,6 +129,11 @@ finds only the run that `agent list` shows.
 An interrupt also stops a turn the agent began by itself, such as when its
 background work ended, although no run of yours is active.
 
+A command the agent started in the background, such as a dev server, can outlive
+the interrupt. `agent interrupt` waits up to two seconds for the turn to end and
+then names what is still running, as `agent status` does. With `--json` that is
+`data.background`, left out when nothing is known to run.
+
 From Claude Code 2.1.323, an interrupt ends the turn and leaves its background
 subagents running; `--including-subagents` stops them with it, or stops those it
 left running once the turn has ended. With Codex it stops each of them as well

@@ -543,6 +543,11 @@ fn taken_over_note(agents: &[String]) -> Option<String> {
     ))
 }
 
+/// How long an interrupt that was taken may wait for its turn to end, which
+/// is when what the agent left running is known, and how often it looks.
+const INTERRUPTED_TIMEOUT: Duration = Duration::from_secs(2);
+const INTERRUPTED_INTERVAL: Duration = Duration::from_millis(200);
+
 /// How long naming an accepted run may wait on the agent list.
 const HANDLES_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -2041,6 +2046,17 @@ pub(super) fn execute_with_context(
                 data["withdrawn"] = json!(interrupted.withdrawn);
                 data["next"] = json!(interrupted.next);
             }
+            let member = once_interrupted(
+                || session.members(&[agent]).pop(),
+                INTERRUPTED_INTERVAL,
+                INTERRUPTED_TIMEOUT,
+            );
+            tell_left_running(
+                &mut human,
+                &mut data,
+                member.as_ref(),
+                super::sessions::now_ms(),
+            );
             Ok(CommandOutput {
                 command: "agent.interrupt",
                 data,
@@ -2103,6 +2119,61 @@ fn interrupted_queue(
         ));
     }
     said
+}
+
+/// The interrupted agent as `read` finds it once its turn has ended, or as it
+/// is after `timeout`. One at rest with nothing left running is read twice in
+/// a row: Codex is asked what still runs only as the turn ends. `None` where
+/// it can't be read, which is no failure of the interrupt.
+fn once_interrupted(
+    mut read: impl FnMut() -> Option<Member>,
+    interval: Duration,
+    timeout: Duration,
+) -> Option<Member> {
+    use cagents::agent::{ActivityState, standing::Standing};
+    let deadline = Instant::now() + timeout;
+    let mut rested = false;
+    loop {
+        let member = read()?;
+        let ending = match member.session.state {
+            // Other work that goes on, such as a message that ran next, is
+            // not waited for. A daemon that predates standings can't tell.
+            ActivityState::Working => member
+                .standing
+                .is_none_or(|standing| standing == Standing::Stopping),
+            ActivityState::Background => true,
+            _ => false,
+        };
+        let known = !ending && (member.background.is_some() || rested);
+        if known || Instant::now() + interval >= deadline {
+            return Some(member);
+        }
+        rested = !ending;
+        thread::sleep(interval);
+    }
+}
+
+/// Adds what an interrupted agent left running, or that its turn hasn't ended,
+/// in the words and fields of `agent status`.
+fn tell_left_running(human: &mut String, data: &mut Value, member: Option<&Member>, now: u64) {
+    use cagents::agent_execution::directory::Shown;
+    let Some(member) = member else {
+        return;
+    };
+    if member.shown() == Some(Shown::Stopping)
+        && let Some(line) = provider_line(member)
+    {
+        human.push('\n');
+        human.push_str(line);
+    }
+    if let Some(standing) = member.standing {
+        data["standing"] = json!(standing.name());
+    }
+    if let Some(left) = super::sessions::left_going(member, now) {
+        human.push('\n');
+        human.push_str(&left);
+        data["background"] = json!(left);
+    }
 }
 
 /// What an agent's settings are now, and when they apply.
