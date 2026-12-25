@@ -1780,21 +1780,22 @@ impl RemoteActor {
             .spawn(move || {
                 if let Ok(mut child) = incoming.recv() {
                     let status = child.wait();
-                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-                    if let Some(observed) = reaped {
-                        let waited = status.as_ref().copied().map_err(ToString::to_string);
-                        let _ = observed.try_send(startup_observation::Event::Reaped(waited));
-                    }
-                    if let Ok(status) = status {
+                    if let Ok(status) = &status {
                         let mut progress =
                             watcher.progress.lock().unwrap_or_else(|p| p.into_inner());
                         progress.reaped = true;
-                        progress.exit = HelperExit::from_status(status);
+                        progress.exit = HelperExit::from_status(*status);
                         if progress.exit.is_some() {
                             progress.outcome = chat::protocol::LaunchOutcome::TeardownProved;
                         }
                         drop(progress);
                         crate::daemon::wake();
+                    }
+                    // Only now can who waits for it ask how it ended.
+                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+                    if let Some(observed) = reaped {
+                        let waited = status.map_err(|error| error.to_string());
+                        let _ = observed.try_send(startup_observation::Event::Reaped(waited));
                     }
                     watcher.finished.notify_all();
                 }

@@ -532,6 +532,7 @@ impl Runtime {
             return false;
         }
         let changed = draft.changed;
+        self.withdraw_dictated_send();
         if !edited {
             self.mutate_attachment_draft(draft_input::Mutation::Attachments);
         }
@@ -797,7 +798,8 @@ impl Runtime {
         if self.has_unsent_words_or_attachments() || self.history.is_browsing() {
             self.history.remember_recoverable(text, attachments);
             self.note(
-                "At the start of the composer, press Up to recall the refused prompt.".into(),
+                "At the start of the composer, press Up to recall the message that wasn't sent."
+                    .into(),
             );
         } else {
             self.show_refused_prompt(text, attachments);
@@ -1982,8 +1984,10 @@ impl Runtime {
             self.end_colour_waits();
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
-            self.attachment_inserts.keep_reopened();
-            self.mutate_attachment_draft(draft_input::Mutation::Replace(target.into()));
+            self.keep_reopened_attachments();
+            // The draft stays as it is, and so does a Send waiting for the
+            // last dictated words, unless something it was to carry goes.
+            self.follow_draft_change(draft_input::Mutation::Replace(target.into()));
             if self.draft_permission.pending.is_some() {
                 // A failed first send can restore this recipe under the new
                 // target. The old target's worker cannot answer it.

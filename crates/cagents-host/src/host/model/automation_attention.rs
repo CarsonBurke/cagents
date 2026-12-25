@@ -1281,10 +1281,9 @@ mod tests {
                             .map(|state| rusqlite::types::Value::Text(state.into()))
                             .iter()
                             .any(|state| run.contains(state));
-                        assert_eq!(
-                            stop_asked,
-                            Some(rusqlite::types::Value::Integer(under_way.into()))
-                        );
+                        // 2 says that nobody knows.
+                        let expected = if under_way { 2 } else { 0 };
+                        assert_eq!(stop_asked, Some(rusqlite::types::Value::Integer(expected)));
                     }
                 }
                 // Schema 60 adds the built-in an automation is, which none of
