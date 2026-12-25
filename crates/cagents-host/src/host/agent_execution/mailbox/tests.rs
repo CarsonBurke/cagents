@@ -1943,7 +1943,23 @@ fn an_accepted_handover_does_not_wait_for_the_registry_lock() {
 
 #[test]
 fn a_courier_that_stops_settles_what_a_conversation_took() {
-    let fixture = Delivering::new(&["Accepted"]);
+    assert_settled_at_the_end(|fixture| {
+        fixture.courier.0.state.lock().unwrap().stopped = true;
+    });
+}
+
+#[test]
+fn a_courier_whose_host_is_gone_settles_what_a_conversation_took() {
+    assert_settled_at_the_end(|fixture| {
+        fixture.host = crate::host::service::test_host();
+        assert!(fixture.courier.0.host.upgrade().is_none());
+    });
+}
+
+/// The courier saves what a conversation took also where `end` ends it before
+/// storage that was busy is asked again.
+fn assert_settled_at_the_end(end: impl FnOnce(&mut Delivering)) {
+    let mut fixture = Delivering::new(&["Accepted"]);
     let now = super::super::now();
     let claim = fixture
         .registry
@@ -1963,10 +1979,11 @@ fn a_courier_that_stops_settles_what_a_conversation_took() {
     fixture
         .courier
         .queue_claim_retries([settlement], true, now + 60_000);
-    fixture.courier.0.state.lock().unwrap().stopped = true;
-    fixture
-        .courier
-        .run_with(|| Ok(()), |_| panic!("a stopped courier delivers nothing"));
+    end(&mut fixture);
+    fixture.courier.run_with(
+        || Ok(()),
+        |_| panic!("a courier that ended delivers nothing"),
+    );
     fixture
         .registry
         .lock()

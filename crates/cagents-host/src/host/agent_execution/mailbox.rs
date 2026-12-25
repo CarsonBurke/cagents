@@ -2027,6 +2027,7 @@ impl Handle {
                 state.generation
             };
             let Some(host) = self.0.host.upgrade() else {
+                self.retry_claim_settlements(u64::MAX);
                 return;
             };
             let pass = crate::host::service::attempt("message delivery", || deliver(&host));
