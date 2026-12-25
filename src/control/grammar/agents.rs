@@ -1,6 +1,6 @@
 #[cfg(any(test, feature = "ui", feature = "test-support"))]
 use super::standard_input;
-use super::{FIELDS_HELP, PathBuf, Subcommand, parse_positive_seconds};
+use super::{FIELDS_HELP, Handle, PathBuf, Subcommand, parse_positive_seconds};
 use crate::{
     account::reference::AccountRef,
     agent::Provider,
@@ -20,6 +20,7 @@ pub enum AgentCommand {
     },
     /// Start an agent on one prompt, accepted durably.
     #[command(
+        aliases = ["start", "create", "new"],
         after_help = "Without --channel or --worktree, the agent joins the caller's channel \
         or worktree, or the channel its lineage last belonged to when that is missing or \
         ambiguous. An agent for another project, or for a caller that never belonged to a \
@@ -43,9 +44,10 @@ pub enum AgentCommand {
         /// else the current directory.
         #[arg(long)]
         directory: Option<PathBuf>,
-        /// Place the agent in this channel; the default is below.
+        /// Place the agent in this channel, by its title, its ID or at least
+        /// four characters of that; the default is below.
         #[arg(long)]
-        channel: Option<ChannelId>,
+        channel: Option<Handle<ChannelId>>,
         /// Place the agent among the panes of the project's folder or of
         /// this worktree, instead of a channel; also the working
         /// directory unless --directory names another.
@@ -218,7 +220,12 @@ pub struct PromptArgs {
     #[arg(value_name = "PROMPT", allow_hyphen_values = true)]
     pub text: Option<String>,
     /// Read the prompt from this file, or from standard input for `-`.
-    #[arg(long, value_name = "FILE", conflicts_with = "text")]
+    #[arg(
+        long,
+        visible_alias = "file",
+        value_name = "FILE",
+        conflicts_with = "text"
+    )]
     pub prompt_file: Option<PathBuf>,
     /// Legacy named prompt; prefer the positional prompt or --prompt-file.
     #[arg(long = "prompt", hide = true, conflicts_with_all = ["text", "prompt_file"])]

@@ -1898,9 +1898,11 @@ replies again.
 
 **Restart background service** asks first. Its chats and terminals close, and what
 their agents are doing stops, with any subagents and commands. You can resume a
-chat afterwards if its agent saved it. Files and drafts are kept. cagents never
-restarts it by itself because it doesn't reply. From a terminal, use
-`cagents daemon restart`.
+chat afterwards if its agent saved it. Agents given a task by another agent, the
+command line or a phone may go on by themselves, in the mode they had
+([Results and retries](agent-execution.md#results-and-retries)). Files and drafts
+are kept. cagents never restarts it by itself because it doesn't reply. From a
+terminal, use `cagents daemon restart`.
 
 ### Alerts while windows are closed
 
@@ -2138,6 +2140,11 @@ under **Settings → Closing & restarting → When this computer restarts**
 computer the window runs on. For another computer, such as one no one logs in
 to, run `cagents daemon boot enable --resume-sessions` there, for example over
 SSH: it also starts that computer's daemon when it starts.
+
+Agents given a task by another agent, the command line or a phone need no
+setting: one cut off in the middle of it goes on by itself, in the mode it had
+([Results and retries](agent-execution.md#results-and-retries)). Agent
+apps in terminals, such as Claude Code, aren't reopened.
 
 After a restart, every stopped chat and agent is resumed, as
 `cagents resume --all` would, also those that had stopped before the restart. It
@@ -2586,7 +2593,8 @@ path.
   ends them with the turn, so Escape asks for a second press first. `Ctrl+End` returns to the latest messages;
   **New activity** indicates messages received while reading earlier history.
 - Relative file links resolve from the chat's working directory.
-  Links such as `src/main.rs:42:5` open the editor at that line and column.
+  Links such as `src/main.rs:42:5` open the editor at that line and column, and
+  `src/main.rs:42-50` or `src/main.rs#L42-L50` at the first line of the range.
 - **Tab** and **Shift+Tab** also move through links in messages, and in plans,
   side answers, comments and previewed files. **Enter** opens the focused link.
   On a pull request in a message, **Space** or the **Menu** key shows its card
