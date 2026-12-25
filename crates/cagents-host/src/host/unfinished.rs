@@ -652,13 +652,17 @@ impl Handle {
     }
 
     pub(super) fn at(path: &Path) -> Result<(Self, Writer), String> {
-        let (store, entries, halted, latest) = super::damaged::open_or_repair(path, |path| {
-            let mut store = store::Store::open(path)?;
-            let entries = store.load(now())?;
-            let halted = store.load_halted()?;
-            let latest = store.load_latest(now())?;
-            Ok::<_, String>((store, entries, halted, latest))
-        })?;
+        let (store, entries, halted, latest) = super::damaged::open_or_repair(
+            path,
+            |_, _| Ok(()),
+            |path| {
+                let mut store = store::Store::open(path)?;
+                let entries = store.load(now())?;
+                let halted = store.load_halted()?;
+                let latest = store.load_latest(now())?;
+                Ok::<_, String>((store, entries, halted, latest))
+            },
+        )?;
         let halted = halted
             .into_iter()
             .map(|(id, who)| {

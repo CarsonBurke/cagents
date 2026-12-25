@@ -13,13 +13,18 @@ use rusqlite::{
 use crate::damaged_database;
 
 /// Opens the store at `path` as `open` does, which best reads what it needs
-/// too, since damage shows only where something is read. One that is damaged, or was when
-/// last [looked](look) at, is first replaced by what can still be read of it.
-/// Nothing may write to it meanwhile.
+/// too, since damage shows only where something is read. One that is damaged,
+/// or was when last [looked](look) at, is first replaced by what can still be
+/// read of it. Nothing may write to it meanwhile.
+///
+/// `settle` changes what the rows that are left would do without the others.
+/// It is given the tables of which some are lost.
 pub(super) fn open_or_repair<T, E: From<String> + std::fmt::Display>(
     path: &Path,
+    settle: impl Fn(&Connection, &[String]) -> rusqlite::Result<()>,
     open: impl Fn(&Path) -> Result<T, E>,
 ) -> Result<T, E> {
+    let repair = |path| repair(path, &settle);
     let finish = || damaged_database::finish(path).map_err(|error| E::from(error.to_string()));
     finish()?;
     if damaged_database::noted(path).is_some()
@@ -54,7 +59,10 @@ pub(super) fn look(path: &Path) -> Result<(), String> {
 
 /// Replaces the store at `path` by what can be read of it, if it is damaged.
 /// Returns whether it was.
-fn repair(path: &Path) -> Result<bool, String> {
+fn repair(
+    path: &Path,
+    settle: impl Fn(&Connection, &[String]) -> rusqlite::Result<()>,
+) -> Result<bool, String> {
     let Some(damage) = damaged_database::find(path).map_err(|error| error.to_string())? else {
         return Ok(false);
     };
@@ -68,6 +76,12 @@ fn repair(path: &Path) -> Result<bool, String> {
     create()?;
     match copy(path, &replacement) {
         Ok(lost) => {
+            Connection::open(&replacement)
+                .and_then(|db| {
+                    settle(&db, &lost)?;
+                    db.close().map_err(|(_, error)| error)
+                })
+                .map_err(|error| error.to_string())?;
             tracing::warn!(tables = ?lost, database = %path.display(), "copied a damaged database but for rows of these tables");
         }
         // Without its list of tables nothing in it can be found. The store
@@ -141,6 +155,19 @@ pub(super) fn copy(from: &Path, into: &Path) -> rusqlite::Result<Vec<String>> {
     Ok(lost)
 }
 
+/// Deletes every row of those of `tables` that are there.
+pub(super) fn empty(db: &Connection, tables: &[&str]) -> rusqlite::Result<()> {
+    for table in tables {
+        let there = db
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1")?
+            .exists([table])?;
+        if there {
+            db.execute(&format!("DELETE FROM {}", quoted(table)), [])?;
+        }
+    }
+    Ok(())
+}
+
 /// Something a database's list of tables names.
 struct Object {
     kind: String,
@@ -181,13 +208,18 @@ fn damaged_trees(from: &Connection) -> BTreeSet<i64> {
 /// The columns that hold JSON, in one table or in any. Damage SQLite can't
 /// notice can leave some that isn't, and reading one such row would fail that
 /// of all beside it.
-const JSON: [(Option<&str>, &str); 6] = [
+const JSON: [(Option<&str>, &str); 11] = [
     (None, "record"),
     (Some("agent_runs"), "request"),
     (Some("automation_revisions"), "definition"),
     (Some("automation_revisions"), "target_identity"),
     (Some("panes"), "descriptor"),
     (Some("native_actor_ownerships"), "ownership"),
+    (Some("notices"), "event"),
+    (Some("attention_notices"), "event"),
+    (Some("review_notice_points"), "point"),
+    (Some("review_censuses"), "census"),
+    (Some("review_census_stamps"), "stamp"),
 ];
 
 /// Copies the rows of `table` before the first damage in it, then those after

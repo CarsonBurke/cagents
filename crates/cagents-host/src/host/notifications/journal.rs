@@ -96,7 +96,7 @@ impl Journal {
     /// As [`Self::open`] for the broker, which alone writes to it. A reader
     /// that has the damaged file open goes on reading that one.
     fn open_or_repair(path: &Path) -> Result<Self, OpenError> {
-        crate::host::damaged::open_or_repair(path, Self::open)
+        crate::host::damaged::open_or_repair(path, |db, _| rollback::count_on(db), Self::open)
     }
 
     pub fn open(path: &Path) -> Result<Self, OpenError> {

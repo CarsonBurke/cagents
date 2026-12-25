@@ -1025,10 +1025,7 @@ impl Service {
             .ok_or("the data directory is unavailable")?
             .data_dir()
             .join(FILE_NAME);
-        Self::start_with(
-            host,
-            super::damaged::open_or_repair(&path, store::Store::open),
-        )
+        Self::start_with(host, store::Store::open_or_repair(&path))
     }
 
     fn start_with(host: &SharedHost, store: Result<store::Store, String>) -> Result<Self, String> {

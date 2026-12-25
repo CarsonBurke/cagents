@@ -443,11 +443,15 @@ impl Handle {
 
     /// [`Self::open`] with the `wake` its thread waits on.
     fn open_with(host: Weak<HostLock>, path: &Path, wake: Arc<Wake>) -> Result<Self, String> {
-        let (store, schedules) = super::damaged::open_or_repair(path, |path| {
-            let store = Store::open(path)?;
-            let schedules = store.load()?;
-            Ok::<_, String>((store, schedules))
-        })?;
+        let (store, schedules) = super::damaged::open_or_repair(
+            path,
+            |_, _| Ok(()),
+            |path| {
+                let store = Store::open(path)?;
+                let schedules = store.load()?;
+                Ok::<_, String>((store, schedules))
+            },
+        )?;
         Ok(Self(Arc::new(Inner {
             host,
             work: Mutex::new(Work {

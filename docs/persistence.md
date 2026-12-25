@@ -497,9 +497,12 @@ where the damaged file is kept. The first window on this computer to join takes
 it and tells the person.
 
 `chats.sqlite3`, `schedules.sqlite3`, `work.sqlite3` and `agent-attention.sqlite3`
-are repaired the same way, each on its own, and only the log says so. Their rows
-don't refer to each other, so nothing else has to change. What can't be told is
-which chats a person had stopped, if those rows are lost.
+are repaired the same way, each on its own, and only the log says so. An
+update doesn't put that off. Without the rows that say what an agent was told of
+its pull request, no agent counts as handed one, so none is told twice. If some
+of what was read from transcripts is lost, all of it is read again. What can't be
+told is which chats a person had stopped and which alerts were already shown, if
+those rows are lost.
 
 ## Conversation history retention
 

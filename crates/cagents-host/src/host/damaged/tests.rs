@@ -82,7 +82,7 @@ fn a_store_that_opens_but_cannot_be_read_keeps_its_other_rows() {
     std::fs::write(&path, bytes).unwrap();
     assert!(open(&path).is_err());
 
-    let (db, lines) = open_or_repair(&path, open).unwrap();
+    let (db, lines) = open_or_repair(&path, |_, _| Ok(()), open).unwrap();
     assert!((56..64).contains(&lines.len()), "{}", lines.len());
     assert!(lines.iter().all(|line| saved.contains(line)));
     assert_eq!((&lines[0], lines.last()), (&saved[0], saved.last()));
@@ -98,9 +98,11 @@ fn a_store_that_is_not_damaged_is_never_replaced() {
     drop(open(&path).unwrap());
     let bytes = std::fs::read(&path).unwrap();
     look(&path).unwrap();
-    let refused = open_or_repair(&path, |_| {
-        Err::<(), _>("made by a newer version".to_owned())
-    });
+    let refused = open_or_repair(
+        &path,
+        |_, _| Ok(()),
+        |_| Err::<(), _>("made by a newer version".to_owned()),
+    );
     assert_eq!(refused.unwrap_err(), "made by a newer version");
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
