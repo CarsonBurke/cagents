@@ -3696,7 +3696,24 @@ fn replacing_a_missing_worktree_never_moves_a_branch_checked_out_meanwhile() {
 /// the next one starts from.
 #[cfg(feature = "ui")]
 fn interrupted_checkout(gate: &'static str) -> (Fixture, CreateWorktreeRequest, Oid, StateStore) {
+    interrupted_update(gate, |producer| {
+        fs::write(producer.join("added"), "pushed too\n").unwrap();
+    })
+}
+
+/// The same for a pull request that also makes the changes of `update`.
+#[cfg(feature = "ui")]
+fn interrupted_update(
+    gate: &'static str,
+    update: impl FnOnce(&Path),
+) -> (Fixture, CreateWorktreeRequest, Oid, StateStore) {
     let mut fixture = Fixture::new(false);
+    fs::create_dir(fixture.root.join("folder")).unwrap();
+    fs::write(fixture.root.join("folder/old"), "old\n").unwrap();
+    run_git(&fixture.root, &["add", "folder"]);
+    run_git(&fixture.root, &["commit", "-qm", "folder"]);
+    run_git(&fixture.root, &["push", "origin", "feature"]);
+    fixture.original = Oid::parse_object(git_text(&fixture.root, &["rev-parse", "HEAD"])).unwrap();
     let (request, _, store) = creation_request(&fixture, true);
     run_git(
         &fixture.root,
@@ -3704,7 +3721,7 @@ fn interrupted_checkout(gate: &'static str) -> (Fixture, CreateWorktreeRequest, 
     );
     let head = fixture.advance(|producer| {
         fs::write(producer.join("file"), "pushed\n").unwrap();
-        fs::write(producer.join("added"), "pushed too\n").unwrap();
+        update(producer);
     });
     fixture.intercept(move |command| {
         assert!(
@@ -3920,6 +3937,50 @@ fn a_pr_checkout_interrupted_while_its_branch_moved_is_finished() {
             git_text(destination, &["status", "--porcelain"]),
             "?? notes"
         );
+    }
+}
+
+/// Git replaces ignored files without a word unless it is told not to.
+#[test]
+#[cfg(feature = "ui")]
+fn finishing_a_pr_checkout_never_replaces_ignored_files() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::finishing_a_pr_checkout_never_replaces_ignored_files"
+    )) {
+        return;
+    }
+    for (theirs, blocked, folder_replaced) in [
+        ("secret", "secret", false),
+        ("folder/secret", "folder", true),
+    ] {
+        let (fixture, request, head, store) = interrupted_update("merge", |producer| {
+            if folder_replaced {
+                fs::remove_dir_all(producer.join("folder")).unwrap();
+                fs::write(producer.join("folder"), "a file now\n").unwrap();
+            } else {
+                fs::create_dir(producer.join("secret")).unwrap();
+                fs::write(producer.join("secret/added"), "pushed too\n").unwrap();
+                run_git(producer, &["add", "--force", "secret/added"]);
+            }
+        });
+        let destination = &request.destination;
+        fs::write(destination.join("file"), "pushed\n").unwrap();
+        fs::write(destination.join(theirs), "theirs\n").unwrap();
+
+        let kept = release_interrupted(&fixture, &store).unwrap();
+        assert!(kept.contains(&format!("in: {blocked}.")), "{kept}");
+        assert_eq!(fs::read(destination.join(theirs)).unwrap(), b"theirs\n");
+        assert_eq!(
+            git_text(destination, &["rev-parse", "HEAD"]),
+            fixture.original.as_str()
+        );
+
+        let elsewhere = fixture.temporary.path().join("moved");
+        fs::rename(destination.join(theirs), elsewhere).unwrap();
+        assert_eq!(release_interrupted(&fixture, &store), None);
+        assert_eq!(git_text(destination, &["rev-parse", "HEAD"]), head.as_str());
+        assert_eq!(git_text(destination, &["status", "--porcelain"]), "");
     }
 }
 

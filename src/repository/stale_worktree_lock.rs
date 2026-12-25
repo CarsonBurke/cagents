@@ -19,6 +19,33 @@ struct StaleLock {
     admin: fs_safety::Root,
 }
 
+/// The first few of `paths`, and how many more there are.
+fn named(paths: impl ExactSizeIterator<Item = impl Into<String>>) -> String {
+    const SHOWN: usize = 3;
+    let more = paths.len().saturating_sub(SHOWN);
+    let shown = paths
+        .take(SHOWN)
+        .map(Into::into)
+        .collect::<Vec<String>>()
+        .join(", ");
+    if more == 0 {
+        shown
+    } else {
+        format!("{shown} and {more} more")
+    }
+}
+
+/// The files and folders for which Git refused to update a worktree. It lists
+/// each on a line of its own, after a tab.
+fn in_the_way(failure: &ProcessFailure) -> Vec<String> {
+    failure
+        .stderr
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| line.strip_prefix(b"\t"))
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect()
+}
+
 /// A file that differs between two commits, with its mode and object in each
 /// that has it.
 struct UpdatedFile {
@@ -447,20 +474,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             }
         }
         if !unknown.is_empty() {
-            let named = unknown
-                .iter()
-                .take(3)
-                .map(|path| path.display())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let more = match unknown.len().saturating_sub(3) {
-                0 => String::new(),
-                more => format!(" and {more} more"),
-            };
+            let named = named(unknown.iter().map(|path| path.display()));
             return Ok(Some(format!(
                 "The checkout at {place} stopped before its files were updated to the pull \
                  request, and it can't be told whether these are part of that or your own changes: \
-                 {named}{more}. Everything was kept. Move them out of that folder, then check the \
+                 {named}. Everything was kept. Move them out of that folder, then check the \
                  pull request out again."
             )));
         }
@@ -482,6 +500,15 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         match finished {
             Ok(()) => Ok(None),
             Err(error) if cancellation.is_cancelled() => Err(error),
+            Err(RepositoryError::Process(failure)) if !in_the_way(&failure).is_empty() => {
+                let named = named(in_the_way(&failure).into_iter());
+                Ok(Some(format!(
+                    "The checkout at {place} stopped before its files were updated to the pull \
+                     request. Finishing that would replace files of yours, also ones that Git \
+                     ignores, so everything was kept. They are at, or in: {named}. Move them out \
+                     of that folder, then check the pull request out again."
+                )))
+            }
             Err(error) => Ok(Some(format!(
                 "The checkout at {place} stopped before its files were updated to the pull \
                  request, and that couldn't be finished, so everything was kept: {error}"

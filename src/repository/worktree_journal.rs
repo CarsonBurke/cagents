@@ -1426,7 +1426,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
     }
 
-    /// Moves the branch checked out in `worktree` forward to `oid`.
+    /// Moves the branch checked out in `worktree` forward to `oid`. Git
+    /// refuses if that would replace a file it doesn't track, ignored or not.
     pub(super) fn advance_command(&self, worktree: &Path, oid: &str) -> CommandSpec {
         checking_out(self.git_mutation(
             worktree,
@@ -1439,6 +1440,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 "merge",
                 "--ff-only",
                 "--no-edit",
+                "--no-overwrite-ignore",
                 oid,
             ],
         ))
