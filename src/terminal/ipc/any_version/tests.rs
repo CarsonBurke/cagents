@@ -1,6 +1,7 @@
 use std::{
+    ffi::OsString,
     io::{Read, Write},
-    os::unix::net::UnixStream,
+    os::unix::{ffi::OsStringExt, net::UnixStream},
     thread,
     time::{Duration, Instant},
 };
@@ -52,7 +53,33 @@ fn what_a_release_wrote_is_read_and_written_alike() {
 }
 
 #[test]
+fn a_path_that_isnt_unicode_costs_an_answer_only_itself() {
+    let path = Some(PathBuf::from(OsString::from_vec(vec![b'/', 0xff])));
+    let answer = Answer {
+        status: Some(Status {
+            updating: path.clone(),
+            update_failed: Some(UpdateFailed {
+                to: path.clone(),
+                why: "it wasn't ready in time".into(),
+            }),
+            next: Some(Next {
+                version: "0.2.21".into(),
+                tree: path,
+            }),
+            ..Status::default()
+        }),
+        ..Answer::default()
+    };
+    let read: Answer = serde_json::from_slice(&serde_json::to_vec(&answer).unwrap()).unwrap();
+    let status = read.status.unwrap();
+    assert_eq!(status.updating, None);
+    assert_eq!(status.update_failed.unwrap().to, None);
+    assert_eq!(status.next.unwrap().version, "0.2.21");
+}
+
+#[test]
 fn a_later_release_may_say_more_or_less() {
+    // It stops at once, which is why a stop with a condition can't be this one.
     let ask: Ask = serde_json::from_str(r#"{"ask":"stop","when":"tonight"}"#).unwrap();
     assert_eq!(ask, Ask::new(STOP));
     let answer: Answer =

@@ -155,14 +155,9 @@ fn tree() -> Option<PathBuf> {
         if bin.file_name()? != "bin" {
             return None;
         }
-        in_json(bin.parent()?.to_owned())
+        Some(bin.parent()?.to_owned())
     })
     .clone()
-}
-
-/// JSON has no way to say a path that isn't Unicode.
-fn in_json(path: PathBuf) -> Option<PathBuf> {
-    path.to_str().is_some().then_some(path)
 }
 
 fn status(host: &SharedHost) -> Status {
@@ -284,7 +279,7 @@ fn work(host: &SharedHost) -> Work {
                 }),
                 state: states.get(&live.id).map(|&state| state.to_owned()),
                 agent: live.provider.map(|provider| provider.label().to_owned()),
-                directory: in_json(live.directory),
+                directory: Some(live.directory),
             })
             .collect(),
         more: more as u64,

@@ -11,7 +11,7 @@ use crate::{
     terminal::RenderStreamFixture,
     terminal_ipc::{
         ServerEnvelope, ServerMessage, TerminalDescriptor,
-        any_version::{Ask, ask_on},
+        any_version::{Ask, PREPARE, UPDATE, ask_on},
     },
 };
 
