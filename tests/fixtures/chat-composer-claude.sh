@@ -579,6 +579,9 @@ plan_answered() {
 # the turn at its next line, as Claude Code takes it at the turn's next step;
 # "later" input waits for the turn's end.
 frames_file=$config/fixture-frames.jsonl
+# The last background_tasks_changed the frames sent, which a Stop for one of
+# its tasks sends again without that task.
+running_tasks=
 frames_ended=0
 # Keep IDs as JSON strings so all characters survive shell handling.
 open_controls=()
@@ -743,6 +746,9 @@ frames_turn() {
             control_request) track_open_control "$frame" ;;
             control_cancel_request) settle_control "$(jq -c '.request_id' <<< "$frame")" ;;
             result) open_controls=() ;;
+            system)
+                [ "$(jq -r '.subtype' <<< "$frame")" != background_tasks_changed ] || running_tasks=$frame
+                ;;
         esac
         if [ "$(printf '%s' "$frame" | jq -r '._live // false')" = true ]; then
             printf '%s\n' "$frame" | jq -c 'del(._live)'
@@ -883,9 +889,11 @@ fi
 # advertises interrupt_send_now_v1, as Claude Code 2.1.296 does, and an
 # interrupt asking to send the queue now hands the messages queued during the
 # busy turn to it rather than stopping it. The file's first line is the answer
-# (delivering, the default; stopped; or nothing_waiting) and its second the
-# seconds to wait after answering before the turn makes way, so the state in
-# between can be seen.
+# (delivering, the default; stopped; nothing_waiting; or lost) and its second
+# the seconds to wait after answering before the turn makes way, so the state
+# in between can be seen. With lost, the turn makes way as for delivering, and
+# then nothing starts: the fixture goes idle without the queued messages, and
+# refuses to give one back as Claude Code does one it no longer has.
 send_now=0
 send_now_answer=delivering
 send_now_delay=0
@@ -898,9 +906,9 @@ if [ -e "$config/fixture-send-now" ]; then
         send_now_delay=${send_now_delay:-0}
     fi
     case $send_now_answer in
-        delivering | stopped | nothing_waiting) ;;
+        delivering | stopped | nothing_waiting | lost) ;;
         *)
-            printf '%s\n' "fixture: fixture-send-now must answer delivering, stopped or nothing_waiting, not '$send_now_answer'" >&2
+            printf '%s\n' "fixture: fixture-send-now must answer delivering, stopped, nothing_waiting or lost, not '$send_now_answer'" >&2
             exit 2
             ;;
     esac
@@ -911,6 +919,8 @@ if [ -e "$config/fixture-send-now" ]; then
 fi
 # The user frames queued during the busy turn, in order, one per line.
 queued_frames=()
+# Set once a Send now answered as lost has dropped what was queued.
+queue_lost=0
 
 # Optional turn log: while fixture-turns.jsonl exists, each turn appends a line
 # when it starts and one when it ends, with the time, this provider's process,
@@ -1089,7 +1099,8 @@ handle_control() {
     # Optional: while fixture-keep-queued exists, every take-back is refused
     # the way Claude Code refuses one for a message it has already picked up,
     # and the message stays queued.
-    if [ "$subtype" = cancel_async_message ] && [ -e "$config/fixture-keep-queued" ]; then
+    if [ "$subtype" = cancel_async_message ] &&
+        { [ "$queue_lost" = 1 ] || [ -e "$config/fixture-keep-queued" ]; }; then
         jq -cn --arg id "$id" \
             '{type:"control_response",response:{subtype:"error",request_id:$id,error:"Message not found in queue"}}'
         return 0
@@ -1108,7 +1119,8 @@ handle_control() {
             cancel_open_controls
             answer=stopped
         fi
-        metadata=$(printf '%s\n' "${queued_frames[@]}" | jq -sc --arg answer "$answer" \
+        # Claude Code says delivering whatever becomes of them.
+        metadata=$(printf '%s\n' "${queued_frames[@]}" | jq -sc --arg answer "${answer/#lost/delivering}" \
             '{still_queued: map(select(type == "object") | .uuid), send_now: $answer}')
     elif [ "$subtype" = interrupt ]; then
         cancel_open_controls
@@ -1224,6 +1236,17 @@ handle_control() {
             ;;
         stop_task)
             task=$(printf '%s' "$frame" | jq -r '.request.task_id')
+            # Optional slow end: while fixture-stop-task-seconds holds
+            # seconds, the task ends only that long after the answer, as a
+            # command slow to exit does. Nothing else is read meanwhile.
+            if [ -s "$config/fixture-stop-task-seconds" ]; then
+                late=$(head -n 1 "$config/fixture-stop-task-seconds")
+                if ! [[ $late =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]]; then
+                    printf '%s\n' "fixture: fixture-stop-task-seconds must hold seconds, such as 4 or 2.5, not '$late'" >&2
+                    exit 2
+                fi
+                sleep "$late"
+            fi
             case " $background_agents " in
                 *" ${task#fixture-task-} "*) stop_agent "${task#fixture-task-}" ;;
                 # Any other task, such as one fixture-frames.jsonl
@@ -1232,7 +1255,14 @@ handle_control() {
                 # own background work by patching it killed, with no
                 # further notice.
                 *) jq -cn --arg task "$task" \
-                    '{type:"system",subtype:"task_updated",uuid:("fixture-"+$task+"-killed"),task_id:$task,patch:{status:"killed"}}' ;;
+                    '{type:"system",subtype:"task_updated",uuid:("fixture-"+$task+"-killed"),task_id:$task,patch:{status:"killed"}}'
+                    # A command also leaves the list of what still runs.
+                    if [ -n "$running_tasks" ]; then
+                        running_tasks=$(jq -c --arg task "$task" \
+                            '.uuid += "-stopped" | .tasks |= map(select(.task_id != $task))' <<< "$running_tasks")
+                        printf '%s\n' "$running_tasks"
+                    fi
+                    ;;
             esac
             ;;
         interrupt)
@@ -1283,6 +1313,14 @@ handle_control() {
                     '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,
                       terminal_reason:"aborted_streaming",stop_reason:"tool_use",session_id:$session}'
                 session_idle
+            fi
+            if [ "$answer" = lost ]; then
+                queued_frames=()
+                queue_lost=1
+                # Said even without fixture-session-idle: it is the only word
+                # that nothing more is coming.
+                [ -e "$config/fixture-session-idle" ] || emit_idle
+                return 0
             fi
             deliver_queued send_now
             ;;
@@ -1368,6 +1406,10 @@ deliver_queued() {
 # the session_state_changed idle frame Claude Code 2.1 sends once it is idle.
 session_idle() {
     [ -e "$config/fixture-session-idle" ] || return 0
+    emit_idle
+}
+
+emit_idle() {
     jq -cn --arg session "$session" \
         '{type:"system",subtype:"session_state_changed",state:"idle",session_id:$session}'
 }
