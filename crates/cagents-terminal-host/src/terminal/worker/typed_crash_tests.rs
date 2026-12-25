@@ -98,6 +98,7 @@ fn daemon(directory: &Path) -> ! {
                     execution,
                     writer,
                     number,
+                    after: 0,
                     first,
                 },
             )
@@ -146,6 +147,7 @@ impl Daemon {
             writer,
             number,
             first,
+            ..
         } = number;
         let request = serde_json::to_string(&(input, execution, writer, number, first)).unwrap();
         writeln!(self.process.stdin.as_ref().unwrap(), "{request}").unwrap();
@@ -226,6 +228,7 @@ fn what_is_typed_survives_killed_daemons_exactly_once() {
             execution: None,
             writer,
             number: 0,
+            after: 0,
             first,
         };
         host.send(None, number);

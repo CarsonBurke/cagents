@@ -158,6 +158,7 @@ pub(super) fn typing(
                 execution: input.execution,
                 writer,
                 number: input.number,
+                after: input.after,
                 first,
             }),
         )?

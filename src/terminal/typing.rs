@@ -60,6 +60,10 @@ pub struct Typing {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NumberedInput {
     pub number: u64,
+    /// The one typed before it that the writer still keeps, 0 for none. If
+    /// the daemon turned that one away, it does the same with this one, which
+    /// would otherwise overtake it.
+    pub after: u64,
     /// What the terminal ran when this was typed, for which alone it is
     /// meant. None is whatever the terminal runs now.
     pub execution: Option<Uuid>,
@@ -130,6 +134,7 @@ mod tests {
                 first: 299,
                 input: input.map(|input| NumberedInput {
                     number: 300,
+                    after: 299,
                     execution: Some(execution),
                     input,
                 }),

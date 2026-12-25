@@ -33,7 +33,7 @@ use std::{
 
 use uuid::Uuid;
 
-use crate::terminal::{TerminalSendError, typing::Known};
+use crate::terminal::{TerminalSendError, holder, typing::Known};
 
 /// How far a writer's numbers may run ahead of the oldest one that isn't
 /// settled. More than the commands a terminal accepts at once.
@@ -57,6 +57,8 @@ pub struct InputNumber {
     pub execution: Option<Uuid>,
     pub writer: Uuid,
     pub number: u64,
+    /// The one before it that the writer still keeps, 0 for none.
+    pub after: u64,
     /// The lowest number the writer still keeps. It will never send a lower
     /// one again.
     pub first: u64,
@@ -64,7 +66,10 @@ pub struct InputNumber {
 
 impl InputNumber {
     fn is_valid(self) -> bool {
-        !self.writer.is_nil() && (1..=HIGHEST).contains(&self.number) && self.first <= HIGHEST
+        !self.writer.is_nil()
+            && (1..=HIGHEST).contains(&self.number)
+            && self.after < self.number
+            && self.first <= HIGHEST
     }
 }
 
@@ -78,7 +83,7 @@ pub(super) enum Claim {
     New(Arc<Typed>),
     /// Written, dropped or still waiting to be written.
     Taken,
-    /// Too far ahead of what is settled, or no writer's number.
+    /// Too far ahead of what is settled or taken, or no writer's number.
     Full,
     /// Meant for another execution, or for the daemon after this one.
     Closed,
@@ -136,6 +141,11 @@ impl Writer {
     fn is_settled(&self, number: u64) -> bool {
         let (word, bit) = Self::bit(number);
         number <= self.through || number <= self.through + WINDOW && self.later[word] & bit != 0
+    }
+
+    /// Whether this one needn't come any more.
+    fn has(&self, number: u64) -> bool {
+        self.is_settled(number) || self.pending.contains(&number)
     }
 
     /// Takes the settled numbers that follow `through` into it.
@@ -411,8 +421,8 @@ impl State {
 
 #[derive(Debug)]
 pub(super) struct Ledger {
-    /// Names the program's execution, alike for every daemon that takes it
-    /// up. Input meant for another one is never written to it.
+    /// Names what the terminal runs. Input meant for another execution is
+    /// never written to it.
     execution: Uuid,
     state: Mutex<State>,
 }
@@ -431,16 +441,17 @@ impl Ledger {
         })
     }
 
-    /// Goes on with what an earlier daemon recorded for this execution. Only
-    /// the terminal's one owner may call this.
-    pub(super) fn open(path: &Path, execution: Uuid) -> Arc<Self> {
+    /// Goes on with what an earlier daemon recorded for this execution of
+    /// what `holder` holds. Only the terminal's one owner may call this.
+    pub(super) fn open(path: &Path, holder: Uuid, execution: Uuid) -> Arc<Self> {
         let ledger = Self::memory(execution);
-        let opened = match read(path, execution) {
+        let header = header(holder, execution);
+        let opened = match read(path, &header) {
             Ok(Some((file, writers))) => Ok((file, writers)),
-            Ok(None) => create(path, execution).map(|file| (file, Vec::new())),
+            Ok(None) => create(path, &header).map(|file| (file, Vec::new())),
             Err(error) => {
                 tracing::debug!(%error, "Started a new record of what is typed into a terminal");
-                create(path, execution).map(|file| (file, Vec::new()))
+                create(path, &header).map(|file| (file, Vec::new()))
             }
         };
         match opened {
@@ -519,9 +530,9 @@ impl Ledger {
         state.use_now(index);
         let writer = &mut state.writers[index];
         let moved = writer.forget_below(input.first.min(input.number));
-        let claim = if writer.is_settled(input.number) || writer.pending.contains(&input.number) {
+        let claim = if writer.has(input.number) {
             Claim::Taken
-        } else if input.number > writer.through + WINDOW {
+        } else if input.number > writer.through + WINDOW || !writer.has(input.after) {
             Claim::Full
         } else {
             writer.pending.insert(input.number);
@@ -659,11 +670,37 @@ impl Drop for Typed {
     }
 }
 
-fn header(execution: Uuid) -> [u8; SLOT] {
+fn header(holder: Uuid, execution: Uuid) -> [u8; SLOT] {
     let mut header = Encoder::new();
     header.bytes(&MAGIC);
+    header.bytes(holder.as_bytes());
     header.bytes(execution.as_bytes());
     header.finish()
+}
+
+/// What the daemon before this one called the execution behind `socket`. Its
+/// next worker takes the name over, since a view keeps its picture and its
+/// input only for as long as the name stays.
+pub(super) fn execution_behind(socket: &Path) -> Option<Uuid> {
+    let record = holder::execution_record(socket).ok()??;
+    let held = record.execution();
+    let recorded = || -> io::Result<Option<Uuid>> {
+        let mut stored = [0; SLOT];
+        let Some(file) = open(&holder::typed(
+            socket.parent().unwrap_or(Path::new("")),
+            record.terminal,
+        ))?
+        else {
+            return Ok(None);
+        };
+        file.read_exact_at(&mut stored, 0)?;
+        let mut fields = Decoder::check(&stored).ok_or(io::ErrorKind::InvalidData)?;
+        let same = fields.bytes::<8>() == MAGIC && Uuid::from_bytes(fields.bytes()) == held;
+        Ok(same.then(|| Uuid::from_bytes(fields.bytes())))
+    };
+    // Without its ledger it gets the one name that every later daemon can
+    // find without one.
+    Some(recorded().ok().flatten().unwrap_or(held))
 }
 
 fn options() -> OpenOptions {
@@ -675,7 +712,7 @@ fn options() -> OpenOptions {
     options
 }
 
-fn read(path: &Path, execution: Uuid) -> io::Result<Option<(File, Vec<Writer>)>> {
+fn open(path: &Path) -> io::Result<Option<File>> {
     let file = match options().open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -690,10 +727,17 @@ fn read(path: &Path, execution: Uuid) -> io::Result<Option<(File, Vec<Writer>)>>
     {
         return Err(io::Error::other("not a private ledger"));
     }
+    Ok(Some(file))
+}
+
+fn read(path: &Path, header: &[u8; SLOT]) -> io::Result<Option<(File, Vec<Writer>)>> {
+    let Some(file) = open(path)? else {
+        return Ok(None);
+    };
     let mut bytes = vec![0; LENGTH as usize];
     file.read_exact_at(&mut bytes, 0)?;
     let (stored, slots) = bytes.split_at(SLOT);
-    if stored != header(execution) {
+    if stored != header {
         return Err(io::Error::other("another execution's or version's ledger"));
     }
     // A slot's place is its writer's index, so an unreadable one keeps its
@@ -706,7 +750,7 @@ fn read(path: &Path, execution: Uuid) -> io::Result<Option<(File, Vec<Writer>)>>
     Ok(Some((file, writers)))
 }
 
-fn create(path: &Path, execution: Uuid) -> io::Result<File> {
+fn create(path: &Path, header: &[u8; SLOT]) -> io::Result<File> {
     match std::fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
@@ -714,9 +758,10 @@ fn create(path: &Path, execution: Uuid) -> io::Result<File> {
     let file = options().create_new(true).mode(0o600).open(path)?;
     // The umask may have taken the owner's own access.
     file.set_permissions(Permissions::from_mode(0o600))?;
-    // Slots stay holes until their writer comes.
-    file.set_len(LENGTH)?;
-    file.write_all_at(&header(execution), 0)?;
+    // All of its space at once, so that no key ever waits for more.
+    let mut bytes = vec![0; LENGTH as usize];
+    bytes[..SLOT].copy_from_slice(header);
+    file.write_all_at(&bytes, 0)?;
     Ok(file)
 }
 
@@ -726,6 +771,7 @@ mod tests {
 
     struct Terminal {
         directory: tempfile::TempDir,
+        holder: Uuid,
         execution: Uuid,
     }
 
@@ -733,6 +779,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 directory: crate::test_fixture::tempdir().unwrap(),
+                holder: Uuid::new_v4(),
                 execution: Uuid::new_v4(),
             }
         }
@@ -742,7 +789,7 @@ mod tests {
         }
 
         fn open(&self) -> Arc<Ledger> {
-            Ledger::open(&self.path(), self.execution)
+            Ledger::open(&self.path(), self.holder, self.execution)
         }
     }
 
@@ -752,6 +799,7 @@ mod tests {
             execution: None,
             writer,
             number,
+            after: 0,
             first,
         }
     }
@@ -824,6 +872,28 @@ mod tests {
         inputs[3] = None;
         assert_eq!(ledger.known(writer).through, 5);
         assert_eq!(ledger.state().writers[0].later, [0; WINDOW_WORDS]);
+    }
+
+    #[test]
+    fn an_input_never_overtakes_one_that_was_turned_away() {
+        let ledger = Ledger::memory(Uuid::new_v4());
+        let writer = Uuid::new_v4();
+        let after = |index: u64, after: u64| InputNumber {
+            after,
+            ..number(writer, index, 1)
+        };
+        let first = take(&ledger, after(1, 0));
+        first.refuse();
+        drop(first);
+        assert!(matches!(ledger.claim(after(2, 1)), Claim::Full));
+        let first = take(&ledger, after(1, 0));
+        // On its way is far enough, and so is given up.
+        let second = take(&ledger, after(2, 1));
+        assert!(matches!(ledger.claim(after(4, 3)), Claim::Full));
+        let fourth = take(&ledger, after(4, 2));
+        assert!(matches!(ledger.claim(after(5, 5)), Claim::Full));
+        drop((first, second, fourth));
+        assert_eq!(ledger.known(writer).through, 2);
     }
 
     #[test]
@@ -1062,6 +1132,9 @@ mod tests {
         };
         assert!(matches!(damaged.claim(elsewhere), Claim::Closed));
 
+        terminal.holder = Uuid::new_v4();
+        assert!(terminal.open().state().writers.is_empty());
+        assert!(!terminal.open().begin(writer, 1).unwrap().before);
         terminal.execution = Uuid::new_v4();
         assert!(terminal.open().state().writers.is_empty());
         std::fs::remove_file(terminal.path()).unwrap();

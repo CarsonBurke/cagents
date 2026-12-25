@@ -778,10 +778,11 @@ impl Worker {
             drop(self.test_startup_queue.take());
             self.holder.finish_fresh_start();
             // Only now is no other daemon writing to this terminal.
+            let execution = self.published.execution_instance;
             let typed = self
                 .holder
-                .typed()
-                .unwrap_or_else(|| typed::Ledger::memory(self.published.execution_instance));
+                .typed(execution)
+                .unwrap_or_else(|| typed::Ledger::memory(execution));
             let _ = self.published.typed.set(typed);
         }
         retained

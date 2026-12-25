@@ -1323,11 +1323,12 @@ impl Holder {
     }
     /// What was typed into the terminal, recorded for as long as its record
     /// lets a later daemon find it.
-    pub(super) fn typed(&self) -> Option<Arc<super::typed::Ledger>> {
+    pub(super) fn typed(&self, execution: uuid::Uuid) -> Option<Arc<super::typed::Ledger>> {
         let (record, directory) = (self.record.as_ref()?, self.directory.as_ref()?);
         Some(super::typed::Ledger::open(
             &registry::typed(directory, record.terminal),
             record.execution(),
+            execution,
         ))
     }
     pub(super) fn prove_cleanup(&mut self) {

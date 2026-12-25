@@ -221,10 +221,11 @@ impl TerminalHandle {
         // are low-volume metadata; an unbounded queue avoids either dropping a
         // terminal exit/error or deadlocking teardown behind the UI receiver.
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
-        let published = Arc::new(PublishedState::new(
-            config.initially_visible,
-            Arc::new(wake),
-        ));
+        let mut published = PublishedState::new(config.initially_visible, Arc::new(wake));
+        if let Some(execution) = config.adoption.as_deref().and_then(typed::execution_behind) {
+            published.execution_instance = execution;
+        }
+        let published = Arc::new(published);
         // Cleanup capacity/service failure refuses before any actual worker,
         // holder or provider exists. A retired screen does not retain admission.
         let join_owner = joins::JoinOwner::new(
@@ -871,6 +872,8 @@ impl TerminalHandle {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    /// Names what this terminal runs, alike for every daemon that takes it up
+    /// after this one.
     pub fn execution_instance(&self) -> uuid::Uuid {
         self.inner.published.execution_instance
     }

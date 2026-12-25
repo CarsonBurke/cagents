@@ -466,8 +466,8 @@ impl Record {
         Ok(zombies)
     }
 
-    /// Names what this holder runs, alike for every daemon that reads the
-    /// record. A later execution of the same terminal has another name.
+    /// Names this holder and what it runs, alike for every daemon that reads
+    /// the record.
     #[cfg(feature = "host")]
     pub fn execution(&self) -> uuid::Uuid {
         use sha2::{Digest, Sha256};
