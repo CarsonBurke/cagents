@@ -491,7 +491,7 @@ pub(crate) fn read_file_at(
             if interrupted::bring_back(
                 &root,
                 relative,
-                unsaved::find(&worktree.join(relative)).map(|unsaved| unsaved.base),
+                unsaved::find(&worktree.join(relative), None).map(|unsaved| unsaved.base),
             ) =>
         {
             read()
@@ -532,15 +532,26 @@ pub(crate) fn read_file_at(
     let unsaved = match &result {
         Ok(LoadedFile {
             source,
-            content: FileContent::Editable { text, .. },
-        }) => unsaved::find(&worktree.join(source)).and_then(|unsaved| {
-            if unsaved.text == *text {
-                unsaved.discard();
-                return None;
-            }
-            Some(unsaved)
-        }),
-        Err(FileIoError::Missing(_)) => unsaved::find(&worktree.join(relative)),
+            content: FileContent::Editable {
+                text, content_hash, ..
+            },
+        }) => {
+            // Better to ask about text that is saved than to hide any.
+            let modified = fs_safety::metadata_beneath(&root, source)
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            unsaved::find(&worktree.join(source), Some((*content_hash, modified))).and_then(
+                |unsaved| {
+                    if unsaved.text == *text {
+                        unsaved.discard();
+                        return None;
+                    }
+                    Some(unsaved)
+                },
+            )
+        }
+        Err(FileIoError::Missing(_)) => unsaved::find(&worktree.join(relative), None),
         _ => None,
     };
     Ok(FileRead {
