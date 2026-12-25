@@ -473,6 +473,16 @@ impl RowCommand {
     }
 }
 
+/// Where there is something to list, when the list has nothing.
+#[derive(Debug, PartialEq, Eq)]
+struct Elsewhere {
+    place: Filter,
+    /// How many rows it has.
+    found: usize,
+    /// Whether they are all finished worktrees, there being no work.
+    finished: bool,
+}
+
 /// What only the application can do for this view.
 #[derive(Debug, Clone)]
 pub enum Effect {
@@ -754,13 +764,13 @@ impl State {
     }
 
     /// The tab chosen last, or Branches where the project shown has branches
-    /// and no pull request, unless the person asked to see that it has none.
+    /// or finished worktrees and no pull request, unless the person asked to
+    /// see that it has none.
     fn tab_to_show(&self) -> PullRequestFilter {
         if let Some(chosen) = self.chosen_tab {
             return chosen;
         }
-        let shown =
-            || (self.rows.iter()).filter(|row| self.filter.has_project(row) && !row.is_finished());
+        let shown = || (self.rows.iter()).filter(|row| self.filter.has_project(row));
         let only_branches = self.tab == PullRequestFilter::With
             && shown().next().is_some()
             && !shown().any(|row| row.pull_request)
@@ -794,9 +804,9 @@ impl State {
             .any(is)
     }
 
-    /// Where the work is that the list has none of: under the other tab, or
-    /// else in the other projects, and how much there is.
-    fn elsewhere(&self) -> Option<(Filter, usize)> {
+    /// Where there is something to list while the list has nothing: under the
+    /// other tab, or else in the other projects.
+    fn elsewhere(&self) -> Option<Elsewhere> {
         let here = &self.filter;
         let other = match here.pull_requests {
             PullRequestFilter::Without => PullRequestFilter::With,
@@ -817,13 +827,20 @@ impl State {
                 ..all_projects()
             });
         }
-        places
-            .into_iter()
-            .map(|place| {
-                let found = place.finds(&self.rows);
-                (place, found)
+        places.into_iter().find_map(|place| {
+            let work = place.finds(&self.rows);
+            let finished = work == 0;
+            let found = if finished {
+                place.finds_finished(&self.rows)
+            } else {
+                work
+            };
+            (found > 0).then_some(Elsewhere {
+                place,
+                found,
+                finished,
             })
-            .find(|(_, found)| *found > 0)
+        })
     }
 
     /// Whether Git reads run on this computer, where the candidates are.
@@ -1503,9 +1520,15 @@ impl State {
                 vec![Effect::SavePullRequestFilter(self.tab)]
             }
             Action::ShowElsewhere => {
-                let Some((place, _)) = self.elsewhere() else {
+                let Some(Elsewhere {
+                    place, finished, ..
+                }) = self.elsewhere()
+                else {
                     return Vec::new();
                 };
+                if finished {
+                    self.unfolded.insert(Fold::Finished, true);
+                }
                 // Looking further under the tab shown stays on it here, and
                 // the settings keep theirs, which may be the other.
                 let same_tab = place.pull_requests == self.filter.pull_requests;

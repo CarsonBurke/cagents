@@ -881,12 +881,13 @@ Inspector → Mentioned pull requests** is on.
 
 ## Candidates
 
-Candidates is one list of the work there is to go through, in every open
-project. **Pull requests** has your open ones, drafts too, and **Branches** the
-branches with commits of their own or uncommitted changes that have no pull
-request yet. Your choice of the two is remembered. A project with
-branches and no pull request opens on its branches. The **Candidates** button at
-the top right of the tab bar opens the list, as do the one in the sidebar,
+Candidates is one list of the work there is to go through, in every open project.
+**Pull requests** has your open ones, drafts too, and **Branches** the branches
+with commits of their own or uncommitted changes that have no pull request yet.
+Beneath the branches, one line has the worktrees with nothing left to review; the
+number on **Branches** leaves those out. Your choice of the two is remembered. A
+project with no open pull request opens on **Branches**. The **Candidates** button
+at the top right of the tab bar opens the list, as do the one in the sidebar,
 `Ctrl+Shift+K` or `Ctrl+Shift+E` (`Cmd+Shift+K` or `Cmd+Shift+E` on macOS) and
 **Candidates** in the command palette, which also finds it as "work" or
 "worktrees".

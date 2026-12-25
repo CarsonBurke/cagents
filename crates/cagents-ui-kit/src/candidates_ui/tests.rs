@@ -568,6 +568,44 @@ fn a_project_without_a_pull_request_opens_on_its_branches() {
     }
 }
 
+/// Finished worktrees are found when they are all there is, or all there is to
+/// show in place of pull requests, and the figure on their tab says that it
+/// leaves them out.
+#[test]
+fn finished_worktrees_are_found_where_there_is_no_work() {
+    let merged = |name: &str, number| {
+        let mut item = branch("atlas", name, name, 1);
+        item.pull_request = Some(work::PullRequest {
+            state: work::PullRequestState::Merged,
+            ..pull_request(number, name)
+        });
+        item
+    };
+    let done = board(&["atlas"], vec![merged("One", 1), merged("Two", 2)]);
+    let mut state = viewing(done, Vec::new());
+    state.set_pull_request_filter(PullRequestFilter::With);
+    assert_eq!(state.pull_request_filter(), PullRequestFilter::Without);
+    assert_eq!(shown(&state), ["2 finished"]);
+    assert!(says(
+        &state,
+        "Branches without a pull request, and 2 finished worktrees not counted: 0"
+    ));
+
+    state.update(Action::PullRequests(PullRequestFilter::With));
+    assert!(says(&state, "No open pull requests"));
+    assert!(says(&state, "Show 2 finished worktrees"));
+    state.update(Action::ShowElsewhere);
+    assert_eq!(shown(&state), ["2 finished", "One", "Two"]);
+
+    // Work comes before them.
+    let items = vec![merged("One", 1), branch("atlas", "a", "First", 2)];
+    let mut state = viewing(board(&["atlas"], items), Vec::new());
+    state.update(Action::PullRequests(PullRequestFilter::With));
+    assert!(says(&state, "Show 1 in Branches"));
+    state.update(Action::Query("one".into()));
+    assert!(says(&state, "Show 1 finished worktree"));
+}
+
 /// With nothing listed, the view says what there is none of. Work under the
 /// other tab or in another project is one press away, and what is typed
 /// stays.

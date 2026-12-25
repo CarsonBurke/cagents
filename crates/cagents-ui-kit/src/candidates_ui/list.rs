@@ -17,7 +17,7 @@ use cosmic::{
 };
 
 use super::{
-    Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, RowCommand,
+    Action, CHAT_KEY, Cursor, Elsewhere, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, RowCommand,
     STEWARD_KEY, State, candidates, files, fold_id,
     outbox::{self, Standing},
     row_id,
@@ -182,27 +182,35 @@ impl<'a> View<'a> {
     /// Work with a pull request, and work that is only a branch yet.
     fn tabs(&self) -> Element<'a, Action> {
         let state = self.state;
-        let tab = |label: &'static str, description: &'static str, count: usize, tab| {
+        let tab = |label: &'static str, description: Cow<'static, str>, count: usize, tab| {
             ui_controls::ViewTab {
                 label: label.into(),
-                description: description.into(),
+                description,
                 count: Some((count.to_string().into(), ui_controls::CountTone::Neutral)),
                 selected: state.filter.pull_requests == tab,
                 id: None,
                 on_press: self.gated(Action::PullRequests(tab)),
             }
         };
+        // The figure is of work, so the rest of what is there is said.
+        let branches = match state.counts.finished {
+            0 => "Branches without a pull request".to_owned(),
+            finished => format!(
+                "Branches without a pull request, and {} not counted",
+                finished_worktrees(finished)
+            ),
+        };
         ui_controls::view_tabs(
             vec![
                 tab(
                     PULL_REQUESTS,
-                    PULL_REQUESTS,
+                    PULL_REQUESTS.into(),
                     state.counts.pull_requests,
                     PullRequestFilter::With,
                 ),
                 tab(
                     BRANCHES,
-                    "Branches without a pull request",
+                    branches.into(),
                     state.counts.local,
                     PullRequestFilter::Without,
                 ),
@@ -498,9 +506,16 @@ impl<'a> View<'a> {
         if unread && !query.is_empty() {
             nothing = nothing.detail("The pull requests couldn’t be read.");
         }
-        if let Some((place, found)) = state.elsewhere() {
+        if let Some(Elsewhere {
+            place,
+            found,
+            finished,
+        }) = state.elsewhere()
+        {
             let show = if place.project != state.filter.project {
                 "Look in all projects".to_owned()
+            } else if finished {
+                format!("Show {}", finished_worktrees(found))
             } else if place.pull_requests == PullRequestFilter::With {
                 format!("Show {found} in {PULL_REQUESTS}")
             } else {
@@ -1746,6 +1761,13 @@ fn picked_style(current: bool) -> cosmic::theme::Button {
 /// The tabs, as the header and the way to them from an empty list name them.
 const PULL_REQUESTS: &str = "Pull requests";
 const BRANCHES: &str = "Branches";
+
+fn finished_worktrees(count: usize) -> String {
+    match count {
+        1 => "1 finished worktree".to_owned(),
+        count => format!("{count} finished worktrees"),
+    }
+}
 
 #[cfg(test)]
 mod tests {

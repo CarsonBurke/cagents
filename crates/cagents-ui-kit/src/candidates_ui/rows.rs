@@ -427,6 +427,14 @@ impl Filter {
         }
     }
 
+    /// How many finished worktrees it lets through, which are no work.
+    pub fn finds_finished(&self, rows: &[Row]) -> usize {
+        rows.iter()
+            .zip(self.matches(rows))
+            .filter(|(row, found)| *found && row.is_finished())
+            .count()
+    }
+
     pub fn has_project(&self, row: &Row) -> bool {
         self.project
             .as_ref()
@@ -619,21 +627,23 @@ pub fn lines(listing: &Listing, unfolds: impl Fn(Fold) -> bool) -> Vec<Line> {
 /// before what is typed narrows them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
+    /// Work without a pull request.
     pub local: usize,
     pub pull_requests: usize,
+    /// The worktrees listed beneath the branches that are no work, which
+    /// neither tab's figure has.
+    pub finished: usize,
 }
 
 impl Counts {
     pub fn of(rows: &[Row], filter: &Filter) -> Self {
         let mut counts = Self::default();
-        for row in rows
-            .iter()
-            .filter(|row| row.fold.is_none() && filter.has_project(row))
-        {
-            if row.pull_request {
-                counts.pull_requests += 1;
-            } else {
-                counts.local += 1;
+        for row in rows.iter().filter(|row| filter.has_project(row)) {
+            match row.fold {
+                Some(Fold::Finished) => counts.finished += 1,
+                Some(Fold::Old) => {}
+                None if row.pull_request => counts.pull_requests += 1,
+                None => counts.local += 1,
             }
         }
         counts
@@ -898,8 +908,14 @@ pub(super) mod tests {
             "folded away until asked for"
         );
         assert_eq!(branches.finds(&rows), 0);
-        assert_eq!(Counts::of(&rows, &branches), Counts::default());
+        assert_eq!(branches.finds_finished(&rows), 2);
+        let none_but_finished = Counts {
+            finished: 2,
+            ..Counts::default()
+        };
+        assert_eq!(Counts::of(&rows, &branches), none_but_finished);
         let pull_requests = under(PullRequestFilter::With);
+        assert_eq!(pull_requests.finds_finished(&rows), 0);
         assert_eq!(
             Listing::of(&rows, &board, &pull_requests, None),
             Listing::default()
