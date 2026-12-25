@@ -602,3 +602,98 @@ fn the_composers_ring_makes_way_for_the_line() {
     answer(&mut app, target, Ok(vec![overdue]));
     assert!(ring(&app), "the line says that usage came back");
 }
+
+/// The daemon says that `target`'s chat was cut off and waits to go on, or
+/// waits no more.
+fn told_waiting(app: &mut Cagents, target: Target, waits: bool) {
+    use chat::unfinished::{CUT_OFF, Chat, Fact, Reply};
+    let session = app.chat_runtime(target).unwrap().session.clone();
+    let waiting = waits.then(|| Chat {
+        session: session.id,
+        provider: session.launch.provider,
+        conversation: None,
+        title: None,
+        fact: Fact {
+            kind: CUT_OFF.into(),
+            words: "cut off".into(),
+            unfinished: true,
+            at_ms: Some(1),
+            restarted_at_ms: None,
+            detail: Some("1 command was still running: Run the suite".into()),
+            pull_request: None,
+        },
+    });
+    drop(
+        app.update_notifications(crate::app::notification_ui::Action::Unfinished(Reply {
+            waiting: waiting.into_iter().collect(),
+            ..Reply::default()
+        })),
+    );
+}
+
+/// A chat whose run was cut off and goes on by itself says so, also where
+/// nobody knows how its last turn ended, and one press leaves it stopped.
+#[test]
+fn a_chat_that_waits_to_go_on_after_it_was_cut_off_can_be_left_stopped() {
+    use super::super::tests::{history_app_for, publish, text, visible_text};
+    let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_earlier = false;
+        snapshot.turn_generation = 1;
+        snapshot.items = vec![super::super::tests::item(
+            "ask:0",
+            chat::Role::User,
+            text("Run the suite"),
+        )];
+        snapshot.finished_at = chat::now_ms();
+        snapshot.detail = chat::TURN_OUTCOME_UNKNOWN.into();
+    });
+    let says = |app: &Cagents, words: &str| {
+        visible_text(app, card)
+            .iter()
+            .any(|text| text.contains(words))
+    };
+    assert!(says(&app, "without reporting whether its work finished"));
+
+    told_waiting(&mut app, target, true);
+    assert!(says(&app, "Claude Code was cut off"));
+    assert!(says(&app, "Run the suite. It continues by itself."));
+    assert!(says(&app, "Don’t continue"));
+    assert!(!says(&app, "without reporting whether its work finished"));
+    assert!(!says(&app, view::CHECK_AND_CONTINUE_LABEL));
+    // It is held up, which is no failure of its row.
+    let session = app.chat_runtime(target).unwrap().session.clone();
+    assert!(app.left_unfinished(&session).is_none());
+
+    let stop = |app: &mut Cagents| {
+        drop(app.handle_chat_ui(Action::ChangeLimitWait(target, LimitWaitChange::Stop)));
+        assert!(app.chat_runtime(target).unwrap().limit_wait.is_changing());
+    };
+    stop(&mut app);
+    answer(&mut app, target, Err("The daemon is busy".into()));
+    answer(&mut app, target, Ok(Vec::new()));
+    assert!(says(&app, "The daemon is busy"));
+    stop(&mut app);
+    assert!(!says(&app, "The daemon is busy"));
+    answer(&mut app, target, Ok(Vec::new()));
+    told_waiting(&mut app, target, false);
+    assert!(says(&app, "Claude Code won't continue by itself."));
+    assert!(!says(&app, "Don’t continue"));
+    assert!(says(&app, "without reporting whether its work finished"));
+}
+
+/// It says so only until it goes on.
+#[test]
+fn a_chat_that_went_on_after_it_was_cut_off_no_longer_waits() {
+    use super::super::tests::{history_app_for, publish, visible_text};
+    let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+    told_waiting(&mut app, target, true);
+    let waits = |app: &Cagents| {
+        visible_text(app, card)
+            .iter()
+            .any(|text| text == "Don’t continue")
+    };
+    assert!(waits(&app));
+    publish(&mut app, target, &handle, |snapshot| snapshot.busy = true);
+    assert!(!waits(&app));
+}

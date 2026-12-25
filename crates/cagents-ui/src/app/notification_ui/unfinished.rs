@@ -17,12 +17,21 @@ pub(in crate::app) struct Unfinished {
     conversations: HashMap<String, usize>,
     /// Those the person marked as done, until each one's next turn.
     settled: HashSet<TerminalId>,
+    /// Those that were cut off and wait to go on by themselves.
+    waiting: Vec<Chat>,
 }
 
 impl Unfinished {
-    fn new(Reply { chats, settled, .. }: Reply) -> Self {
+    fn new(reply: Reply) -> Self {
+        let Reply {
+            chats,
+            settled,
+            waiting,
+            ..
+        } = reply;
         let mut unfinished = Self {
             settled: settled.into_iter().collect(),
+            waiting,
             ..Self::default()
         };
         for (index, chat) in chats.iter().enumerate() {
@@ -138,6 +147,23 @@ impl Cagents {
     /// What `session`, or an earlier one of its conversation, left unfinished.
     pub(in crate::app) fn left_unfinished(&self, session: &Session) -> Option<&Fact> {
         Some(&self.notification_ui.unfinished.chat(session)?.fact)
+    }
+
+    /// How `session`, or an earlier one of its conversation, was cut off,
+    /// while it waits to go on by itself.
+    pub(in crate::app) fn waits_after_cut(&self, session: &Session) -> Option<&Fact> {
+        let conversation = session.launch.session_id.as_ref();
+        self.notification_ui
+            .unfinished
+            .waiting
+            .iter()
+            .find(|chat| {
+                chat.session == session.id
+                    || chat.provider == session.launch.provider
+                        && conversation.is_some()
+                        && chat.conversation.as_ref() == conversation
+            })
+            .map(|chat| &chat.fact)
     }
 
     /// Every open chat whose last run went wrong, and how, until it is

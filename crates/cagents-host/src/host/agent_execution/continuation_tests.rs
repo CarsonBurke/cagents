@@ -3877,6 +3877,84 @@ fn an_agent_cut_off_by_a_reboot_goes_on_with_what_it_had() {
     assert_eq!(opened.permission_mode().as_deref(), Some("plan"));
 }
 
+/// The person stops a run that was cut off before it goes on, whoever started
+/// its agent. It stays stopped with the next courier, and its owner learns what
+/// it had done.
+#[test]
+fn a_run_cut_off_that_the_person_stops_does_not_go_on() {
+    if isolated("host::agent_execution::continuation::tests::a_run_cut_off_that_the_person_stops_does_not_go_on").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let accounts = &agent.chat.accounts;
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    let run = agent.at_work();
+    agent.name_conversation();
+    agent.chat.courier = None;
+    cut_off_at_exit(&agent.chat.host);
+    crate::host::finish_chat_shutdown(&agent.chat.host).unwrap();
+    let (next, _, path) = fixture_after_a_reboot();
+    crate::host::model::Registry::at(&path)
+        .unwrap()
+        .interrupt_unproven_agent_runs(now())
+        .unwrap();
+    next.lock().unwrap().register_client(WINDOW);
+    agent.chat.host = next;
+    let host = &agent.chat.host;
+    let chat = session(host, agent.agent);
+    let waits = || {
+        agent.registry(|registry| {
+            let runs = registry.cut_off_runs_going_on().unwrap();
+            runs.iter().any(|cut| cut.run == run && cut.waits)
+        })
+    };
+    assert!(waits());
+
+    let stop = || super::super::ownership::stop_cut_run(host, chat);
+    assert_eq!(
+        super::super::ownership::stop_cut_run(host, TerminalId::new()),
+        Ok(false)
+    );
+    assert!(waits());
+    assert_eq!(stop(), Ok(true));
+    let ended = run_ended(host, run);
+    assert_eq!(ended.state, RunState::Cancelled, "{ended:?}");
+    assert_eq!(ended.result.text, "Read the code.");
+    assert!(!waits());
+    assert_eq!(stop(), Ok(false), "nothing waits any more");
+
+    agent.chat.courier = Some(Courier::start(host).unwrap());
+    for _ in 0..3 {
+        agent.chat.scan();
+    }
+    assert!(agent.chat.running().is_empty());
+    assert_eq!(agent.chat.prompts().len(), 2, "it is asked nothing more");
+}
+
+/// Stopped as its dispatcher waits for the provider, it is not sent.
+#[test]
+fn a_run_cut_off_that_the_person_stops_as_it_is_sent_does_not_go_on() {
+    if isolated("host::agent_execution::continuation::tests::a_run_cut_off_that_the_person_stops_as_it_is_sent_does_not_go_on").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let run = agent.at_work();
+    agent.name_conversation();
+    agent.chat.courier = None;
+    cut_off_at_exit(&agent.chat.host);
+    let host = &agent.chat.host;
+    let chat = session(host, agent.agent);
+    let control = host.lock().unwrap().control_gate.clone();
+    let gate = super::super::agent_gate(host, agent.agent);
+    *gate.lock().unwrap() = Some(super::super::Undelivered {
+        run,
+        admission: Some(control.shared().retain(std::sync::Arc::clone(&control))),
+    });
+    assert_eq!(super::super::ownership::stop_cut_run(host, chat), Ok(true));
+    *gate.lock().unwrap() = None;
+    assert_eq!(run_ended(host, run).state, RunState::Cancelled);
+}
+
 /// Its owner still learns what it had done where its conversation can't be
 /// opened again.
 #[test]
