@@ -4567,7 +4567,15 @@ fn original_launch_directory_survives_rename_and_replacement_without_recapture()
             snapshot.items.iter().any(|item|
             matches!(&item.content, ItemContent::Text { text, .. } if text.contains("original cwd")))
         });
+        #[cfg(target_os = "macos")]
+        if traverse_only {
+            std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o311)).unwrap();
+        }
         std::fs::rename(&original, &moved).unwrap();
+        #[cfg(target_os = "macos")]
+        if traverse_only {
+            std::fs::set_permissions(&moved, std::fs::Permissions::from_mode(0o111)).unwrap();
+        }
         std::fs::create_dir(&original).unwrap();
         std::fs::write(original.join("marker"), "replacement").unwrap();
         let (identity, pin) = handle.pinned_launch_directory().unwrap();
@@ -5308,7 +5316,16 @@ fn at_edge_pagination_is_idempotent_without_asking_the_provider_or_failing() {
             messages: None,
             unset_environment: Default::default(),
             transport: TransportSpec::JsonLines,
-            program: if exited { "/bin/true" } else { "/bin/cat" }.into(),
+            program: if exited {
+                if cfg!(target_os = "macos") {
+                    "/usr/bin/true"
+                } else {
+                    "/bin/true"
+                }
+            } else {
+                "/bin/cat"
+            }
+            .into(),
             arguments: Vec::new(),
             working_directory: std::env::temp_dir(),
             environment: BTreeMap::new(),
@@ -5376,7 +5393,16 @@ fn at_edge_pagination_is_idempotent_without_asking_the_provider_or_failing() {
             messages: None,
             unset_environment: Default::default(),
             transport: TransportSpec::JsonLines,
-            program: if exited { "/bin/true" } else { "/bin/cat" }.into(),
+            program: if exited {
+                if cfg!(target_os = "macos") {
+                    "/usr/bin/true"
+                } else {
+                    "/bin/true"
+                }
+            } else {
+                "/bin/cat"
+            }
+            .into(),
             arguments: Vec::new(),
             working_directory: std::env::temp_dir(),
             environment: BTreeMap::new(),
@@ -12070,10 +12096,15 @@ fn direct_provider_group_cleanup_retains_descendants_and_refuses_lost_ownership(
 
 #[test]
 fn pipe_eof_waits_for_exact_exit_but_preserves_unobservable_writers() {
+    // Close stdout and sleep in-process rather than forking `/bin/sleep` after
+    // EOF, so loaded macOS runners do not spend `PROTOCOL_EXIT_GRACE` on exec.
     for (tail, expected) in [
-        ("sleep 0.02; exit 0", None),
-        ("sleep 0.02; exit 7", Some("Provider exited with")),
-        ("sleep 5", Some("unobservable writer")),
+        ("time.sleep(0.01); sys.exit(0)", None),
+        (
+            "time.sleep(0.01); sys.exit(7)",
+            Some("Provider exited with"),
+        ),
+        ("time.sleep(5)", Some("unobservable writer")),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let spec = ProcessSpec {
@@ -12083,8 +12114,12 @@ fn pipe_eof_waits_for_exact_exit_but_preserves_unobservable_writers() {
             messages: None,
             unset_environment: Default::default(),
             transport: TransportSpec::JsonLines,
-            program: "/bin/sh".into(),
-            arguments: vec!["-c".into(), format!("read -r init; exec 1>&-; {tail}")],
+            program: "/usr/bin/python3".into(),
+            arguments: vec![
+                "-u".into(),
+                "-c".into(),
+                format!("import os, sys, time; sys.stdin.readline(); os.close(1); {tail}"),
+            ],
             working_directory: directory.path().into(),
             environment: BTreeMap::new(),
         };
