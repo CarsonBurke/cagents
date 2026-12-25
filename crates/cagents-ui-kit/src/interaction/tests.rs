@@ -2,7 +2,9 @@
 /// other press ends that, and a Space, which types, never rests.
 #[test]
 fn a_resting_key_does_nothing_until_another_is_pressed() {
-    use super::{answer_key_pressed_last, answer_key_rests, note_answer_key, rest_answer_key};
+    use super::{
+        AnswerKey, answer_key_pressed_last, answer_key_rests, note_answer_key, rest_answer_key,
+    };
     use cosmic::iced::keyboard::{self, Key, key::Named};
     use cosmic::iced::{Event, mouse};
     use std::time::Duration;
@@ -32,7 +34,7 @@ fn a_resting_key_does_nothing_until_another_is_pressed() {
         assert!(!answer_key_rests(&named(other)));
         note(press(Key::Character("x".into()), false));
         assert!(!answer_key_rests(&named(key)), "typing ended it");
-        assert!(!answer_key_pressed_last());
+        assert_eq!(answer_key_pressed_last(), None);
     }
 
     // Once it is over, only the key still held down rests.
@@ -43,7 +45,7 @@ fn a_resting_key_does_nothing_until_another_is_pressed() {
 
     let space = press(Key::Character(" ".into()), false);
     note(space.clone());
-    assert!(answer_key_pressed_last());
+    assert_eq!(answer_key_pressed_last(), Some(AnswerKey::Space));
     rest_answer_key(second_press);
     assert!(!answer_key_rests(&space));
 
@@ -52,7 +54,8 @@ fn a_resting_key_does_nothing_until_another_is_pressed() {
         mouse::Button::Left,
     )));
     rest_answer_key(second_press);
-    assert!(!answer_key_pressed_last() && !answer_key_rests(&named(Named::Enter)));
+    assert_eq!(answer_key_pressed_last(), None);
+    assert!(!answer_key_rests(&named(Named::Enter)));
 }
 
 /// Whichever press came last, a key's or the pointer's or a finger's or

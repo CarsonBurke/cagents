@@ -508,6 +508,8 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for CardOverlay<'_, Mes
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
     ) {
+        // The window never sees a press the card takes.
+        super::note_answer_key(event);
         // What follows the event that closed it is for what is beneath.
         if *self.dismissed {
             return;
@@ -1006,6 +1008,8 @@ mod tests {
         let mut shown = Shown::new(HoverCard::opened_by_key(Instant::now()).on_escape(CLOSED));
         assert_eq!(shown.escapes(), (vec![CLOSED], true));
         assert!(shown.card.on_escape.is_none());
+        let last = crate::interaction::answer_key_pressed_last();
+        assert_eq!(last, Some(crate::interaction::AnswerKey::Escape));
 
         let mut shown = Shown::new(HoverCard::new(Instant::now() - OPEN_DELAY));
         assert_eq!(shown.escapes(), (Vec::new(), true));

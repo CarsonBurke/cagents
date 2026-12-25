@@ -7,10 +7,12 @@
 //! focused, and Escape refuses.
 //!
 //! A key pressed twice does nothing the second time. Its first press may have
-//! moved the keyboard, so the second lands somewhere it wasn't meant for.
+//! moved the keyboard, so the second lands somewhere it wasn't meant for. Any
+//! other key, and the pointer, counts at once.
 
 use super::request_card::{Card, refusal};
 use super::*;
+use crate::interaction::AnswerKey;
 
 /// How long after a key did something on a card a second press of it is taken
 /// for the same one. As long as a card stands before its answers take a
@@ -19,6 +21,19 @@ use super::*;
 pub(in crate::app) const SECOND_PRESS: Duration = Duration::from_millis(500);
 #[cfg(test)]
 pub(in crate::app) const SECOND_PRESS: Duration = Duration::from_secs(60);
+
+/// The keys that do nothing in a chat for now, because of what they did last.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct KeyRest {
+    /// The key that closed or answered something. Pressed again, it does
+    /// nothing in the composer, on a card or on the controls beside them.
+    key: Option<AnswerKey>,
+    /// Whether the composer ignores Enter and Escape whichever was pressed:
+    /// something else moved the keyboard there, and either may have been on
+    /// its way to where that was.
+    every: bool,
+    until: Instant,
+}
 
 /// What on a card's answers has the keyboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,7 +88,9 @@ impl Runtime {
             .is_some_and(|(serial, _)| self.request_cards.made(*serial).is_none());
         if gone {
             self.keyboard_card = None;
-            self.rest_composer_keys();
+            if key_moved_keyboard() {
+                self.rest_keys(None);
+            }
         }
     }
 
@@ -93,20 +110,41 @@ impl Runtime {
         }
     }
 
-    /// Has the composer ignore Enter and Escape for as long as a second press
-    /// may take, after a key that brought the keyboard to it. After a press of
-    /// the mouse the next key is one of its own. What is typed there still
-    /// arrives.
+    /// Has a second press of the key that brought the keyboard here do
+    /// nothing, for as long as one may take. Where that was no Enter, Escape
+    /// or Space, or it isn't known which, the composer ignores Enter and
+    /// Escape both. After a press of the mouse the next key is one of its
+    /// own. What is typed in the composer still arrives.
     pub(in crate::app) fn rest_composer_keys(&self) {
         if key_moved_keyboard() {
-            self.composer_rests.set(Some(Instant::now() + SECOND_PRESS));
+            self.rest_keys(crate::interaction::answer_key_pressed_last());
         }
     }
 
-    /// Whether they are ignored still. That ends with a message rather than
-    /// at a time: keys pressed while the window hangs are heard before it.
+    /// Rests `key`, or else every key in the composer. What rests already
+    /// goes on resting.
+    fn rest_keys(&self, key: Option<AnswerKey>) {
+        let resting = self.composer_rests.get();
+        self.composer_rests.set(Some(KeyRest {
+            key: key.or(resting.and_then(|rest| rest.key)),
+            every: key.is_none() || resting.is_some_and(|rest| rest.every),
+            until: Instant::now() + SECOND_PRESS,
+        }));
+    }
+
+    /// Whether the composer ignores the Enter or Escape being pressed. That
+    /// ends with a message rather than at a time: keys pressed while the
+    /// window hangs are heard before it.
     pub(super) fn composer_keys_rest(&self) -> bool {
-        self.composer_rests.get().is_some()
+        self.composer_rests.get().is_some_and(|rest| rest.every) || self.pressed_again()
+    }
+
+    /// Whether what is being done was asked for by the key that just closed
+    /// or answered something, pressed again. The pointer is never that key.
+    pub(super) fn pressed_again(&self) -> bool {
+        self.composer_rests.get().is_some_and(|rest| {
+            rest.key.is_some() && rest.key == crate::interaction::answer_key_pressed_last()
+        })
     }
 
     /// Notes that the composer takes every key again, once it is time.
@@ -114,7 +152,7 @@ impl Runtime {
         if self
             .composer_rests
             .get()
-            .is_some_and(|until| until <= Instant::now())
+            .is_some_and(|rest| rest.until <= Instant::now())
         {
             self.composer_rests.set(None);
         }
@@ -124,33 +162,24 @@ impl Runtime {
     pub(super) fn composer_rest_subscription(&self) -> Option<Subscription<Message>> {
         self.composer_rests
             .get()
-            .map(|until| request_card::settles(self.target, until))
-    }
-
-    /// Has the cards as well as the composer ignore a second press of the key
-    /// that brought the keyboard back to the pane: it may be on an answer. See
-    /// [`Self::rest_composer_keys`].
-    pub(in crate::app) fn rest_returned_keys(&mut self) {
-        if key_moved_keyboard() {
-            self.rest_all_keys();
-        }
-    }
-
-    /// Has a second press of the key that just closed something do nothing,
-    /// on the cards or in the composer.
-    pub(super) fn rest_all_keys(&mut self) {
-        self.request_cards.settle(SECOND_PRESS);
-        self.rest_composer_keys();
+            .map(|rest| request_card::settles(self.target, rest.until))
     }
 }
 
 /// Whether a key, rather than the pointer, brought the keyboard to where it is.
 /// The window may not have seen the one that answered a dialog.
 fn key_moved_keyboard() -> bool {
-    !crate::interaction::pointer_pressed_last() || crate::interaction::answer_key_pressed_last()
+    !crate::interaction::pointer_pressed_last()
+        || crate::interaction::answer_key_pressed_last().is_some()
 }
 
 impl Cagents {
+    /// [`Runtime::pressed_again`] in the chat of `target`.
+    pub(super) fn pressed_again(&self, target: Target) -> bool {
+        self.chat_runtime(target)
+            .is_some_and(Runtime::pressed_again)
+    }
+
     /// Moves the keyboard from the composer to the first request that waits.
     pub(super) fn focus_request(&self, target: Target) -> Task<Message> {
         let Some((_, control)) = self
@@ -193,7 +222,7 @@ impl Cagents {
             return Task::none();
         };
         runtime.denial_notes.remove(request);
-        runtime.rest_all_keys();
+        runtime.rest_composer_keys();
         let composer = card_control_id(target.card, "chat-composer");
         let opener = runtime.request_cards.get(request).map_or_else(
             || composer.clone(),
@@ -210,23 +239,24 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
-        // A dialog and a picker close themselves with the key.
-        if blocked || runtime.open_picker_opener().is_some() {
+        // Pressed twice, the key that closed something refuses nothing. A
+        // dialog and a picker close themselves with it.
+        if runtime.pressed_again() || blocked || runtime.open_picker_opener().is_some() {
             return Task::none();
         }
         if runtime.has_open_menu() {
-            runtime.rest_all_keys();
+            runtime.rest_composer_keys();
             return self.handle_chat_ui(Action::ComposerActions(target, false));
         }
         if runtime.image_viewer.is_some() {
-            runtime.rest_all_keys();
+            runtime.rest_composer_keys();
             return self.handle_chat_ui(Action::CloseImage(images::ViewerHost::Pane(target)));
         }
         let Some(card) = runtime.request_cards.made(serial) else {
             return Task::none();
         };
         if card.request.kind == chat::RequestKind::Question {
-            runtime.rest_all_keys();
+            runtime.rest_composer_keys();
             return iced::widget::operation::focus(self.card_keyboard_focus(target.card))
                 .map(cosmic::Action::App);
         }
@@ -1191,7 +1221,11 @@ mod tests {
         assert!(runtime.composer_keys_rest(), "for an earlier press");
         assert!(runtime.composer_rest_subscription().is_some());
 
-        runtime.composer_rests.set(Some(Instant::now()));
+        let resting = runtime.composer_rests.get().unwrap();
+        runtime.composer_rests.set(Some(KeyRest {
+            until: Instant::now(),
+            ..resting
+        }));
         assert!(runtime.composer_keys_rest());
         runtime.composer_rested();
         assert!(!runtime.composer_keys_rest());

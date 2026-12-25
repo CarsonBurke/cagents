@@ -4722,9 +4722,9 @@ pub(super) struct Runtime {
     /// The card whose answers have the keyboard, and which of them, as it
     /// last said.
     keyboard_card: Option<(u64, request_keys::CardFocus)>,
-    /// Until when the composer ignores Enter and Escape: see
+    /// The keys that do nothing pressed again, and until when: see
     /// [`request_keys::SECOND_PRESS`].
-    composer_rests: std::cell::Cell<Option<Instant>>,
+    composer_rests: std::cell::Cell<Option<request_keys::KeyRest>>,
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,

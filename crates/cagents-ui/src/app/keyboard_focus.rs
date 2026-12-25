@@ -969,9 +969,9 @@ impl Cagents {
     /// dialog over it: the keyboard may be there by now, and an Enter meant for
     /// the menu must not send a draft, give a permission or answer the program
     /// in a terminal. After the pointer the next key is one of its own.
-    pub(super) fn rest_pane_keys(&mut self, card: CardId) {
-        match self.cards.get_mut(&card) {
-            Some(CardRuntime::Chat(runtime)) => runtime.rest_returned_keys(),
+    pub(super) fn rest_pane_keys(&self, card: CardId) {
+        match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => runtime.rest_composer_keys(),
             Some(CardRuntime::Terminal(_)) => {
                 crate::interaction::rest_answer_key(chat_ui::SECOND_PRESS);
             }
@@ -981,8 +981,8 @@ impl Cagents {
 
     /// [`Self::rest_pane_keys`] where the keyboard may as well have come by a
     /// step between panes or a shortcut, whose next key is one of its own.
-    pub(super) fn rest_after_answer_key(&mut self, card: CardId) {
-        if crate::interaction::answer_key_pressed_last() {
+    pub(super) fn rest_after_answer_key(&self, card: CardId) {
+        if crate::interaction::answer_key_pressed_last().is_some() {
             self.rest_pane_keys(card);
         }
     }

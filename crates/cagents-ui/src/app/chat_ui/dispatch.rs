@@ -1709,6 +1709,9 @@ impl Cagents {
                 }
             }
             Action::SubmitControl(target, mode) => {
+                if self.pressed_again(target) {
+                    return Task::none();
+                }
                 let was_current = self.chat_card_runtime_mut(target).is_some();
                 let submitted = self.handle_chat_ui(Action::Submit(target, mode));
                 // A picker the draft named, `/permissions` or `/resume`, takes
@@ -1773,6 +1776,9 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                if runtime.pressed_again() {
+                    return Task::none();
+                }
                 runtime.drop_waiting_message_note();
                 // From its row, where a second press would send it again. Up
                 // in the composer names no message.
@@ -1898,6 +1904,9 @@ impl Cagents {
                     let Some(runtime) = self.chat_runtime_mut(target) else {
                         return Task::none();
                     };
+                    if runtime.pressed_again() {
+                        return Task::none();
+                    }
                     runtime.drop_waiting_message_note();
                     // The keyboard goes from its row to the composer, where a
                     // second press would send what is written.
@@ -1921,6 +1930,9 @@ impl Cagents {
                     let Some(runtime) = self.chat_runtime_mut(target) else {
                         return Task::none();
                     };
+                    if runtime.pressed_again() {
+                        return Task::none();
+                    }
                     runtime.drop_waiting_message_note();
                     runtime.rest_composer_keys();
                     // One already leaving says so on its own row.
@@ -2227,6 +2239,9 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                if matches!(command, Command::StopSubagent { .. }) && self.pressed_again(target) {
+                    return Task::none();
+                }
                 if matches!(command, Command::Compact | Command::Branch { .. })
                     && let Some(runtime) = self.chat_runtime_mut(target)
                 {
@@ -2326,6 +2341,9 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                if runtime.pressed_again() {
+                    return Task::none();
+                }
                 if runtime.provider_stopped() {
                     let provider = runtime.session.launch.provider.label();
                     runtime.note_while(
@@ -2393,6 +2411,9 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                if runtime.pressed_again() {
+                    return Task::none();
+                }
                 runtime.rest_composer_keys();
                 if !runtime.can_send_now() {
                     // The control was drawn before the queue or the chat
@@ -4608,7 +4629,7 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     // Only a key says so. Pressed twice, it refuses nothing.
                     if event == request_card::FileEvent::Patch(patch_view::Event::Unselect) {
-                        runtime.rest_all_keys();
+                        runtime.rest_composer_keys();
                     }
                     let place = runtime.patch_place();
                     return runtime
@@ -4703,6 +4724,9 @@ impl Cagents {
                 }
             }
             Action::Answer(submission) => {
+                if self.pressed_again(submission.target) {
+                    return Task::none();
+                }
                 return self.answer_request(*submission).unwrap_or_else(Task::none);
             }
             Action::CloseDenialNote(target, request) => {
@@ -4718,7 +4742,7 @@ impl Cagents {
             Action::RevealRequestAnswer(target) => return self.reveal_request_answer(target),
             Action::LinkCardClosed(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.rest_all_keys();
+                    runtime.rest_composer_keys();
                 }
             }
             Action::RequestKeyIgnored => {}

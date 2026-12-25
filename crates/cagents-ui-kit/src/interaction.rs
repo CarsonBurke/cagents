@@ -1269,7 +1269,7 @@ thread_local! {
 /// A key that answers or closes what has the keyboard. Pressed twice, it
 /// reaches whatever has the keyboard next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AnswerKey {
+pub enum AnswerKey {
     Enter,
     Escape,
     Space,
@@ -1312,11 +1312,12 @@ fn note_answer_key(event: &Event) {
     }
 }
 
-/// Whether the last press was of Enter, Escape or Space, which answer or close
+/// The last press, if it was of Enter, Escape or Space, which answer or close
 /// what has the keyboard, rather than of the pointer or of another key, such
-/// as one that steps between panes.
-pub fn answer_key_pressed_last() -> bool {
-    ANSWER_KEY_LAST.get().is_some()
+/// as one that steps between panes. While a press is being answered, it is
+/// that one.
+pub fn answer_key_pressed_last() -> Option<AnswerKey> {
+    ANSWER_KEY_LAST.get()
 }
 
 /// Has the Enter or Escape just pressed do nothing if it comes again within
