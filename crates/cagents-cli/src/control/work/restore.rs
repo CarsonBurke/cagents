@@ -63,7 +63,7 @@ pub(super) fn restore(
         Ok(None) => {
             return Err(AppError::new(
                 "unsupported",
-                "The running background service is older than this command. Restart cagents to update it",
+                older_service("The running background service is older than this command."),
             ));
         }
         Err(error) => return Err(unanswered(error)),
