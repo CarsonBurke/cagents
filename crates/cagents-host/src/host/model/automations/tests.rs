@@ -5997,6 +5997,7 @@ fn an_answer_is_dropped_with_its_question() {
     assert_eq!(detail.prompt.as_deref(), Some("Tidy everything"));
 }
 
+/// Enabling an automation that is on already, as whoever changes its command
 /// has it done, agrees to the change and leaves the rest as it was.
 #[test]
 fn an_enabled_automation_goes_on_with_a_change_once_agreed_to() {

@@ -1518,7 +1518,8 @@ mod tests {
             !Request::ResolveProposal {
                 id: id.parse().unwrap(),
                 revision: 1,
-                approved: true
+                approved: true,
+                shown_command: None,
             }
             .allowed_from_hosted_conversation()
         );

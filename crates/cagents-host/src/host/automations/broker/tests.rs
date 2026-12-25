@@ -854,6 +854,7 @@ fn a_first_command_that_never_started_fails_without_blocking_its_automation() {
                 Uuid::new_v4(),
                 None,
                 true,
+                None,
                 &AccountRoute::Saved,
                 200,
             )
