@@ -990,10 +990,21 @@ impl Act {
         request: &'static str,
         subject: String,
     ) -> Self {
+        let lineage = connection_authority(host, client_id)
+            .ok()
+            .and_then(|(lineage, _)| lineage);
+        Self::by(lineage, request, subject)
+    }
+
+    /// The act of the agent `lineage`, or of the person, for a handler that
+    /// admitted its caller by the authority it presented.
+    pub(in crate::host) fn by(
+        lineage: Option<Lineage>,
+        request: &'static str,
+        subject: String,
+    ) -> Self {
         Self {
-            lineage: connection_authority(host, client_id)
-                .ok()
-                .and_then(|(lineage, _)| lineage),
+            lineage,
             request,
             subject,
         }

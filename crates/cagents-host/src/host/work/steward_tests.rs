@@ -9,7 +9,7 @@ use crate::{
     },
     host::candidates::{
         steward::process,
-        tests::{USER, as_agent, close_shell, shell_in},
+        tests::{USER, act_line, acts, as_agent, close_shell, shell_in},
     },
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
     work::ItemKey,
@@ -124,10 +124,16 @@ fn a_full_agent_changes_the_queue_as_itself_and_a_limited_one_does_not() {
     let id = entry.id;
     let moved = Request::Move { id, before: None };
     refused(moved.clone());
-    ask(&full, moved).unwrap();
+    let log = acts(|| {
+        ask(&full, moved).unwrap();
+    });
+    assert_eq!(log, [act_line("move_in_steward_queue", id, "done")]);
     let removed = Request::Remove { ids: vec![id] };
     refused(removed.clone());
-    assert!(ask(&full, removed).unwrap().entries.is_empty());
+    let log = acts(|| {
+        assert!(ask(&full, removed).unwrap().entries.is_empty());
+    });
+    assert_eq!(log, [act_line("remove_from_steward_queue", id, "done")]);
 
     let queue = ask(&Authority::default(), marked(Mode::Soft)).unwrap();
     assert_eq!(queue.entries[0].queued_by, None);

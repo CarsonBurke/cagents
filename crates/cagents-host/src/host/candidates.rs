@@ -34,7 +34,13 @@ use crate::{
     workspace_model::ModelEdit,
 };
 
-use super::{agent_execution, client, model::Registry, state::SharedHost, workspace};
+use super::{
+    agent_execution::{self, terminals::Act},
+    client,
+    model::Registry,
+    state::SharedHost,
+    workspace,
+};
 
 #[derive(Clone)]
 pub(super) struct Handle(Arc<Inner>);
@@ -491,15 +497,8 @@ impl Handle {
         client::ensure_control_open(host)?;
         let actor = actor(host, &authority)?;
         let closing = matches!(request, Request::Discard { .. } | Request::Promote { .. });
-        // The timeline says that these happened, but not by whom.
-        let unsigned = match &request {
-            Request::Update { .. } => Some("UpdateCandidate"),
-            Request::Discard { .. } => Some("DiscardCandidate"),
-            Request::Promote { .. } => Some("PromoteCandidate"),
-            Request::EnsureChannel { .. } => Some("OpenCandidateChannel"),
-            _ => None,
-        };
-        let candidate = match request {
+        let act = self.unsigned_act(actor, &request);
+        let result = match request {
             Request::Update {
                 id,
                 title,
@@ -562,7 +561,8 @@ impl Handle {
                 actor.require_reviewer().map_err(permission_denied)?;
                 let _pending = self.reserve_handoff(id)?;
                 let candidate = self.store().candidate(id).map_err(invalid)?;
-                self.channel(host, &candidate).map_err(invalid)?;
+                self.channel(host, &candidate, actor.agent())
+                    .map_err(invalid)?;
                 self.store().candidate(id)
             }
             Request::Feedback {
@@ -591,12 +591,11 @@ impl Handle {
             | Request::Queue { .. }
             | Request::FinishStewarding { .. } => unreachable!("handled above"),
         }
-        .map_err(invalid)?;
-        if let (Actor::Full { lineage, .. }, Some(request)) = (actor, unsigned)
-            && actor.require_authorship(&candidate).is_err()
-        {
-            agent_execution::terminals::attribute(lineage, request, None);
+        .map_err(invalid);
+        if let Some(act) = act {
+            act.end_with(&result);
         }
+        let candidate = result?;
         drop(_admitted);
         let candidate = if closing {
             self.observe(host, &candidate);
@@ -605,6 +604,24 @@ impl Handle {
             candidate
         };
         Ok(read_candidate(host, candidate))
+    }
+
+    /// What the daemon's log says of a change to a candidate that isn't the
+    /// agent's own: the timeline says that it happened, but not by whom.
+    fn unsigned_act(&self, actor: Actor, request: &Request) -> Option<Act> {
+        let Actor::Full { lineage, .. } = actor else {
+            return None;
+        };
+        let (name, id) = match request {
+            Request::Update { id, .. } => ("update_candidate", *id),
+            Request::Discard { id } => ("discard_candidate", *id),
+            Request::Promote { id, .. } => ("promote_candidate", *id),
+            Request::EnsureChannel { id } => ("open_candidate_channel", *id),
+            _ => return None,
+        };
+        let candidate = self.store().candidate(id);
+        let own = candidate.is_ok_and(|candidate| actor.require_authorship(&candidate).is_ok());
+        (!own).then(|| Act::by(Some(lineage), name, id.to_string()))
     }
 
     fn edit_as_participant(
@@ -989,7 +1006,7 @@ impl Handle {
             return Ok(delivery);
         }
         git::check_worktree_branch(&candidate.project, &candidate.worktree, &candidate.branch)?;
-        let channel = self.channel(host, candidate)?;
+        let channel = self.channel(host, candidate, sent.by)?;
         let candidate = self.store().candidate(candidate.id)?;
         agent_execution::candidates::deliver_new(
             host, &candidate, channel, sent, text, provider, account,
@@ -1008,7 +1025,14 @@ impl Handle {
         Ok(Handoff { handle: self, id })
     }
 
-    fn channel(&self, host: &SharedHost, candidate: &Candidate) -> Result<ChannelId, String> {
+    /// The candidate's channel, opened `by` an agent or the person if it has
+    /// none.
+    fn channel(
+        &self,
+        host: &SharedHost,
+        candidate: &Candidate,
+        by: Option<Reviewer>,
+    ) -> Result<ChannelId, String> {
         let registry = agent_execution::registry(host)?;
         let reservation = self.store().candidate(candidate.id)?.channel;
         let (project_open, usable) = {
@@ -1056,7 +1080,11 @@ impl Handle {
                 id: channel,
                 repository: candidate.project.clone(),
                 title: candidate.title.clone(),
-                title_source: ChannelTitleSource::Manual,
+                title_source: if by.is_some() {
+                    ChannelTitleSource::Agent
+                } else {
+                    ChannelTitleSource::Manual
+                },
                 checkout: Some(candidate.worktree.clone()),
             })?;
             // Advance the revision after CreateChannel commits so watchers are

@@ -8,8 +8,7 @@ use crate::{
         Comment, ItemRecord, ItemRef, ItemRequest, Look, MAX_ITEMS, MAX_QUOTE_BYTES, Place,
     },
     github_identity::PullRequestKey,
-    host::{agent_execution::terminals, client, control_gate, state::SharedHost},
-    model::TerminalId,
+    host::{agent_execution::terminals::Act, client, control_gate, state::SharedHost},
     repository::Oid,
     terminal_ipc::ProtocolError,
     work::ItemKey,
@@ -55,9 +54,14 @@ impl Handle {
                 head,
             } => {
                 let comment = new_comment(id, text, place, head).map_err(invalid)?;
-                self.review_item(host, &authority, &item, |store, item, by| {
-                    store.keep_comment(item, &Comment { by, ..comment })
-                })
+                let subject = subject(&item).map_err(invalid)?;
+                let (_admitted, by) = admit_reviewer(host, &authority, NOT_A_REVIEWER)?;
+                let by = by.map(|agent| agent.session);
+                let record = self
+                    .store()
+                    .keep_comment(&subject, &Comment { by, ..comment })
+                    .map_err(invalid)?;
+                Ok(vec![record])
             }
             ItemRequest::Reword {
                 item,
@@ -66,27 +70,44 @@ impl Handle {
                 text,
             } => {
                 check_words(&text).map_err(invalid)?;
-                self.review_item(host, &authority, &item, |store, item, by| {
-                    store.reword_comment(item, id, revision, &text, by)
-                })
+                let subject = subject(&item).map_err(invalid)?;
+                let (_admitted, by) = admit_reviewer(host, &authority, NOT_A_REVIEWER)?;
+                let session = by.map(|agent| agent.session);
+                let mut store = self.store();
+                // The words of whoever wrote it are gone once it is reworded.
+                let own = store.item_record(&subject).is_ok_and(|record| {
+                    let mut comments = record.comments.iter();
+                    comments.any(|comment| comment.id == id && comment.by == session)
+                });
+                let act = (!own).then(|| act(by, "reword_comment", [id]));
+                let result = store
+                    .reword_comment(&subject, id, revision, &text, session)
+                    .map_err(invalid);
+                if let Some(act) = act {
+                    act.end_with(&result);
+                }
+                Ok(vec![result?])
             }
             ItemRequest::Remove { item, id, revision } => {
                 let subject = subject(&item).map_err(invalid)?;
                 let (_admitted, by) = admit_reviewer(host, &authority, NOT_A_REVIEWER)?;
-                let record = self
+                let act = act(by, "remove_comment", [id]);
+                let result = self
                     .store()
                     .remove_comment(&subject, id, revision, now_ms())
-                    .map_err(invalid)?;
-                attribute(by, "RemoveComment");
-                Ok(vec![record])
+                    .map_err(invalid);
+                act.end_with(&result);
+                Ok(vec![result?])
             }
             ItemRequest::Give { comments, session } => {
                 let (_admitted, by) = admit_reviewer(host, &authority, NOT_A_REVIEWER)?;
-                self.store()
+                let act = act(by, "give_comments", comments.iter().map(|given| given.id));
+                let result = self
+                    .store()
                     .give_comments(&comments, session, now_ms())
-                    .map_err(invalid)?;
-                attribute(by, "GiveComments");
-                Ok(Vec::new())
+                    .map_err(invalid);
+                act.end_with(&result);
+                result.map(|()| Vec::new())
             }
             ItemRequest::Seen {
                 item,
@@ -126,25 +147,6 @@ impl Handle {
                 Ok(record)
             })
             .collect()
-    }
-
-    /// Writes a comment, as the person's or as the agent's it is given.
-    fn review_item(
-        &self,
-        host: &SharedHost,
-        authority: &Authority,
-        item: &ItemRef,
-        write: impl FnOnce(
-            &mut super::store::Store,
-            &Subject,
-            Option<TerminalId>,
-        ) -> Result<ItemRecord, String>,
-    ) -> Result<Vec<ItemRecord>, ProtocolError> {
-        let subject = subject(item).map_err(invalid)?;
-        let (_admitted, by) = admit_reviewer(host, authority, NOT_A_REVIEWER)?;
-        let by = by.map(|agent| agent.session);
-        let record = write(&mut self.store(), &subject, by).map_err(invalid)?;
-        Ok(vec![record])
     }
 
     /// Files the comments on branches in `project` that were in no pull
@@ -209,12 +211,15 @@ pub(super) fn admit_reviewer<'a>(
     Ok((admitted, actor.agent()))
 }
 
-/// Names the agent `by`, if one did, in the daemon's log, for what no record
-/// says who did.
-pub(super) fn attribute(by: Option<Reviewer>, request: &str) {
-    if let Some(agent) = by {
-        terminals::attribute(agent.lineage, request, None);
-    }
+/// What the daemon's log says that `by` did to the comments or queue items
+/// `ids`, as no record of theirs says who did.
+pub(super) fn act(
+    by: Option<Reviewer>,
+    request: &'static str,
+    ids: impl IntoIterator<Item = uuid::Uuid>,
+) -> Act {
+    let ids: Vec<_> = ids.into_iter().map(|id| id.to_string()).collect();
+    Act::by(by.map(|agent| agent.lineage), request, ids.join(" "))
 }
 
 fn admit<'a>(

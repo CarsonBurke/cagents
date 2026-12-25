@@ -15,7 +15,7 @@ use crate::{
 
 use super::{
     invalid,
-    items::{admit_reviewer, attribute, now_ms, subject},
+    items::{act, admit_reviewer, now_ms, subject},
 };
 
 const NOT_A_REVIEWER: &str = "Only the person and agents with Full approvals can change the steward queue. \
@@ -48,20 +48,22 @@ pub(in crate::host) fn process(
         }
         Request::Move { id, before } => {
             let (_admitted, by) = admit_reviewer(host, authority, NOT_A_REVIEWER)?;
-            registry()
+            let act = act(by, "move_in_steward_queue", [id]);
+            let result = registry()
                 .move_in_steward_queue(id, before)
-                .map_err(invalid)?;
-            attribute(by, "MoveInStewardQueue");
+                .map_err(invalid);
+            act.end_with(&result);
+            result?;
         }
         Request::Remove { ids } => {
             if ids.len() > MAX_ITEMS {
                 return Err(invalid(format!("Take at most {MAX_ITEMS} off at once")));
             }
             let (_admitted, by) = admit_reviewer(host, authority, NOT_A_REVIEWER)?;
-            registry()
-                .remove_from_steward_queue(&ids)
-                .map_err(invalid)?;
-            attribute(by, "RemoveFromStewardQueue");
+            let act = act(by, "remove_from_steward_queue", ids.iter().copied());
+            let result = registry().remove_from_steward_queue(&ids).map_err(invalid);
+            act.end_with(&result);
+            result?;
         }
     }
     let mut queue = registry().steward_queue().map_err(invalid)?;

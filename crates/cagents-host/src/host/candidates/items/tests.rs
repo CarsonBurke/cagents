@@ -15,7 +15,7 @@ use crate::{
         items::{GivenComment, Lines, Side, Spot},
     },
     control::{ControlClient, ControlError},
-    host::candidates::tests::{as_agent, close_shell, fixture, hosted_shell},
+    host::candidates::tests::{act_line, acts, as_agent, close_shell, fixture, hosted_shell},
     terminal_ipc::ProtocolErrorCode,
 };
 
@@ -859,8 +859,15 @@ fn a_full_agents_comments_name_its_session() {
     assert_eq!(desk.waiting(None)[0].comments[1].by, Some(shell));
 
     // Whoever says it anew, the words are theirs.
-    ask(&Authority::default(), reword(theirs, 0)).unwrap();
-    ask(&full, reword(person, 0)).unwrap();
+    let log = acts(|| {
+        ask(&full, reword(theirs, 0)).unwrap();
+    });
+    assert!(log.is_empty(), "its own to change: {log:?}");
+    ask(&Authority::default(), reword(theirs, 1)).unwrap();
+    let log = acts(|| {
+        ask(&full, reword(person, 0)).unwrap();
+    });
+    assert_eq!(log, [act_line("reword_comment", person, "done")]);
     assert_eq!((by(theirs), by(person)), (None, Some(shell)));
 
     let seen = ItemRequest::Seen {
@@ -883,8 +890,27 @@ fn a_full_agents_comments_name_its_session() {
     };
     let refused = ask(&limited, remove(person)).unwrap_err();
     assert_eq!(refused.code, ProtocolErrorCode::PermissionDenied);
-    ask(&full, remove(person)).unwrap();
-    assert_eq!(desk.comments(&item), ["Take 0"]);
+    let given = ItemRequest::Give {
+        comments: vec![GivenComment {
+            id: person,
+            revision: 1,
+        }],
+        session: None,
+    };
+    let log = acts(|| {
+        ask(&full, given).unwrap();
+        ask(&full, remove(theirs)).unwrap_err();
+        ask(&full, remove(person)).unwrap();
+    });
+    assert_eq!(
+        log,
+        [
+            act_line("give_comments", person, "done"),
+            act_line("remove_comment", theirs, "refused"),
+            act_line("remove_comment", person, "done"),
+        ]
+    );
+    assert_eq!(desk.comments(&item), ["Take 1"]);
     close_shell(&desk.host, shell);
     let ended = ask(&full, remove(theirs)).unwrap_err();
     assert_eq!(ended.code, ProtocolErrorCode::PermissionDenied);

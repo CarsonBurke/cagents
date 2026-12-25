@@ -167,6 +167,23 @@ fn feedback_of_a_full_agent_is_kept_shown_and_delivered_as_its_own() {
     send(host, feedback(id, Uuid::new_v4()));
     let events = timeline(host, id, None, 50).events;
     assert!(matches!(events[2].kind, EventKind::Feedback { .. }));
+
+    // A damaged record of who sent it neither hides the timeline nor makes it
+    // the person's.
+    rusqlite::Connection::open(sessions._temp.path().join("candidates.sqlite3"))
+        .unwrap()
+        .execute("UPDATE candidate_feedback_agents SET session='?'", [])
+        .unwrap();
+    let events = timeline(host, id, None, 50).events;
+    assert_eq!(events.len(), 3);
+    assert!(
+        matches!(
+            events[1].kind,
+            EventKind::Comment { session: Some(session), .. } if session != sessions.shell
+        ),
+        "{:?}",
+        events[1].kind
+    );
     chat.close();
     close_shell(host, sessions.shell);
 }
@@ -179,17 +196,42 @@ fn a_full_agent_settles_any_candidate_and_leaves_it_unread() {
     sessions.authenticate(&sessions.full);
     let ask = |request| sessions.ask(&sessions.full, request).unwrap();
     send(host, look(&kept));
-    ask(update(kept.id));
-    ask(Request::Comment {
-        id: kept.id,
-        text: "Looks right".into(),
+    let log = acts(|| {
+        ask(update(kept.id));
+        ask(Request::Comment {
+            id: kept.id,
+            text: "Looks right".into(),
+        });
+        ask(Request::EnsureChannel { id: kept.id });
+        ask(promote(kept.id));
+        ask(Request::Discard { id: dropped.id });
+        sessions
+            .ask(&sessions.full, promote(dropped.id))
+            .unwrap_err();
     });
-    ask(Request::EnsureChannel { id: kept.id });
-    ask(promote(kept.id));
-    ask(Request::Discard { id: dropped.id });
+    // What the timeline doesn't say the agent did, the log does.
+    assert_eq!(
+        log,
+        [
+            act_line("update_candidate", kept.id, "done"),
+            act_line("open_candidate_channel", kept.id, "done"),
+            act_line("promote_candidate", kept.id, "done"),
+            act_line("discard_candidate", dropped.id, "done"),
+            act_line("promote_candidate", dropped.id, "refused"),
+        ]
+    );
     let now = show(host, Request::Show { id: kept.id });
     assert_eq!(now.title, "Revised");
-    assert!(now.channel.is_some());
+    // The channel's name is the agent's, not one the person chose.
+    let channel = agent_execution::registry(host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .channel(now.channel.unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(channel.title, "Revised");
+    assert_eq!(channel.title_source, ChannelTitleSource::Agent);
     assert!(matches!(now.state, State::Promoted { .. }));
     assert_eq!(
         show(host, Request::Show { id: dropped.id }).state,
@@ -214,6 +256,10 @@ fn a_full_agent_settles_any_candidate_and_leaves_it_unread() {
     // Feedback to itself would only come back to it.
     let own = sessions.candidate();
     mine(&sessions, &own);
+    let log = acts(|| {
+        ask(update(own.id));
+    });
+    assert!(log.is_empty(), "its own to change: {log:?}");
     let error = sessions
         .ask(&sessions.full, feedback(own.id, Uuid::new_v4()))
         .unwrap_err();

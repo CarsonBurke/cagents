@@ -13,7 +13,7 @@ use crate::{
         AuthorIdentity, Candidate, CandidateId, DiffStat, Event, EventKind, FeedbackDelivery,
         FeedbackReceipt, ListFilter, ListPage, ListState, State, TimelinePage,
     },
-    model::ChannelId,
+    model::{ChannelId, TerminalId},
 };
 
 use super::{Reviewer, git::Observation};
@@ -732,21 +732,26 @@ fn write_diff_stat(
     .map_err(database)
 }
 
+/// The agent that sent the feedback, or `None` for the person. One whose
+/// damaged IDs can't be read stays an agent nobody knows, so that it neither
+/// hides the timeline nor reads as the person's.
 fn feedback_agent(db: &Connection, sequence: i64) -> Result<Option<Reviewer>> {
-    db.prepare_cached("SELECT lineage, session FROM candidate_feedback_agents WHERE event=?1")
+    let id = |id: String| {
+        id.parse()
+            .unwrap_or_else(|_| TerminalId::from_uuid(Uuid::nil()))
+    };
+    let agent = db
+        .prepare_cached("SELECT lineage, session FROM candidate_feedback_agents WHERE event=?1")
         .map_err(database)?
         .query_row([sequence], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
         .optional()
-        .map_err(database)?
-        .map(|(lineage, session)| {
-            Ok(Reviewer {
-                lineage: Lineage(lineage.parse().map_err(database)?),
-                session: session.parse().map_err(database)?,
-            })
-        })
-        .transpose()
+        .map_err(database)?;
+    Ok(agent.map(|(lineage, session)| Reviewer {
+        lineage: Lineage(id(lineage)),
+        session: id(session),
+    }))
 }
 
 fn read_event(row: &Row<'_>) -> rusqlite::Result<Event> {

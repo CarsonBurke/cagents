@@ -3,7 +3,14 @@
 //! either for an agent that another agent starts.
 
 use super::*;
-use crate::settings::{AppSettings, StartWith};
+use crate::{
+    candidates::{Candidate, FeedbackDelivery},
+    host::candidates::{Reviewer, SentFeedback},
+    model::ChannelId,
+    settings::{AppSettings, StartWith},
+};
+
+const COMMENT: &str = "Please simplify this.";
 
 /// What an agent was started with: its model, effort and permission mode.
 type Named = (Option<String>, Option<String>, Option<String>);
@@ -73,20 +80,25 @@ impl Starts {
     /// As "New session" does with a comment.
     fn comment(&self) -> Agent {
         let (candidate, channel) = candidate_in_a_channel(&self.host, &self.project);
-        let crate::candidates::FeedbackDelivery::Started { agent, .. } = candidates::deliver_new(
-            &self.host,
-            &candidate,
-            channel,
-            &crate::host::candidates::SentFeedback {
-                id: uuid::Uuid::new_v4(),
-                by: None,
-                authority: &Authority::default(),
-            },
-            "Please simplify this.".into(),
-            None,
-            None,
-        )
-        .unwrap() else {
+        let sent = SentFeedback {
+            id: uuid::Uuid::new_v4(),
+            by: None,
+            authority: &Authority::default(),
+        };
+        self.commented(&candidate, channel, &sent)
+    }
+
+    fn commented(
+        &self,
+        candidate: &Candidate,
+        channel: ChannelId,
+        sent: &SentFeedback<'_>,
+    ) -> Agent {
+        let text = COMMENT.to_owned();
+        let FeedbackDelivery::Started { agent, .. } =
+            candidates::deliver_new(&self.host, candidate, channel, sent, text, None, None)
+                .unwrap()
+        else {
             panic!("the comment's agent didn't start");
         };
         self.finished(agent)
@@ -204,6 +216,60 @@ fn a_default_the_person_set_reaches_every_start_of_theirs_and_no_agent_s() {
     crate::settings::save(&path, &settings).unwrap();
     let again = starts.command_line();
     assert_eq!((again.id, named(&again)), (command.id, set));
+}
+
+/// An agent's feedback to a new session starts an agent of its own, once, that
+/// may do no more than the sender, however free the person's own default.
+#[test]
+fn an_agents_feedback_starts_one_agent_of_its_own_within_its_mode() {
+    if isolated("host::agent_execution::tests::new_chat_defaults::an_agents_feedback_starts_one_agent_of_its_own_within_its_mode").is_some() {
+        return;
+    }
+    let starts = Starts::new(|settings| settings.new_agents.start_with = StartWith::Fixed);
+    for mode in ["acceptEdits", "bypassPermissions"] {
+        let person = Authority::default();
+        let sender = starts.start(&person, mode, Unnamed::Chosen, Some(mode));
+        let authority = agent_authority(&starts.host, sender.id);
+        let (origin, session) = caller(&starts.host, &authority).unwrap();
+        let (Origin::Child { parent }, Some(session)) = (origin.clone(), session) else {
+            panic!("{mode} isn't a session here: {origin:?}");
+        };
+        let by = Some(Reviewer {
+            lineage: parent,
+            session,
+        });
+        let sent = SentFeedback {
+            id: uuid::Uuid::new_v4(),
+            by,
+            authority: &authority,
+        };
+        let (candidate, channel) = candidate_in_a_channel(&starts.host, &starts.project);
+        let started = starts.commented(&candidate, channel, &sent);
+        assert_eq!(started.origin, origin);
+        assert_eq!(named(&started), (None, None, Some(mode.into())));
+        assert_eq!(started.spec.target.channel(), Some(channel));
+
+        // A retry finds that agent, and nobody else's does.
+        let again = starts.commented(&candidate, channel, &sent);
+        assert_eq!(again.id, started.id);
+        let previous = |by| {
+            candidates::previous_new_feedback(
+                &starts.host,
+                &candidate,
+                by,
+                sent.id,
+                COMMENT,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            previous(by),
+            Some(FeedbackDelivery::Started { agent, .. }) if agent == started.id
+        ));
+        assert_eq!(previous(None), None);
+    }
 }
 
 /// "Make default" in a chat's menu names one choice, and never lets an agent

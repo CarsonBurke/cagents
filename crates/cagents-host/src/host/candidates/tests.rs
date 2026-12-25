@@ -1576,6 +1576,27 @@ pub(in crate::host) fn as_agent(
     authority
 }
 
+/// What the daemon's log says agents did as the person may while `run` runs:
+/// the request, what it was about and what came of it, as [`act_line`] has it.
+pub(in crate::host) fn acts(run: impl FnOnce()) -> Vec<String> {
+    let log = tempfile::NamedTempFile::new_in("/var/tmp").unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(Arc::new(log.reopen().unwrap()))
+        .finish();
+    crate::test_tracing::with_thread_subscriber(subscriber, run);
+    std::fs::read_to_string(log.path())
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("acted as the person may"))
+        .map(|line| line.split_once(" request=").unwrap().1.to_owned())
+        .collect()
+}
+
+pub(in crate::host) fn act_line(request: &str, id: Uuid, outcome: &str) -> String {
+    format!("\"{request}\" subject=\"{id}\" outcome=\"{outcome}\"")
+}
+
 pub(in crate::host) fn close_shell(host: &SharedHost, terminal_id: TerminalId) {
     let _ = client::process_request(host, USER, ClientRequest::ShutdownTerminal { terminal_id });
 }
