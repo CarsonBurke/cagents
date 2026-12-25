@@ -933,7 +933,7 @@ impl State {
     pub fn items(&self) -> Vec<ItemRef> {
         self.rows
             .iter()
-            .filter(|row| !row.is_finished())
+            .filter(|row| row.is_work())
             .filter_map(|row| Some(look_name(row, self.item(row)?)))
             .collect()
     }
@@ -943,7 +943,7 @@ impl State {
     fn find_unread(&mut self) {
         let mut unread = HashSet::new();
         let mut unasked = false;
-        for row in self.rows.iter().filter(|row| !row.is_finished()) {
+        for row in self.rows.iter().filter(|row| row.is_work()) {
             let item = self.item(row).map(|item| (item, look_name(row, item)));
             if let (Some(looks), Some((_, item))) = (&self.looks, &item) {
                 unasked |= !looks.contains_key(item);
@@ -1324,13 +1324,11 @@ impl State {
     /// The agent on `row` that needs the person: one that waits for them, or
     /// that stopped.
     fn chat_to_help(&self, row: &Row) -> Option<TerminalId> {
-        let waits = |session: &&crate::work::Session| {
-            session.is_agent()
-                && AttentionState::of_activity(session.state)
-                    .is_some_and(AttentionState::waits_on_user)
-        };
         self.item(row)
-            .and_then(|item| work_ui::urgent_sessions(item).into_iter().find(waits))
+            .and_then(|item| {
+                (work_ui::urgent_sessions(item).into_iter())
+                    .find(|session| rows::waits_for_person(session))
+            })
             .map(|session| session.id)
             .or_else(|| self.halt(row).map(|(chat, _)| chat))
     }
@@ -2456,11 +2454,12 @@ impl State {
     }
 
     /// The selected branches whose worktrees can be asked about. A pull
-    /// request's is still needed until that is merged or closed.
+    /// request's is still needed until that is merged or closed, and one where
+    /// an agent waits for the person, until it is answered.
     fn clearable(&self) -> impl Iterator<Item = Clearable> + '_ {
         self.selected_rows()
             .into_iter()
-            .filter(|row| !row.pull_request && !self.deletes_worktree(row))
+            .filter(|row| !row.pull_request && !row.waits && !self.deletes_worktree(row))
             .filter_map(|row| Some((row, self.item(row)?)))
             .filter(|(_, item)| rows::has_linked_worktree(item))
             .filter_map(|(row, item)| {
@@ -2482,6 +2481,7 @@ impl State {
     fn targets(&self, admits: fn(&CandidateState) -> bool) -> Vec<&Candidate> {
         self.selected_rows()
             .into_iter()
+            .filter(|row| !row.waits)
             .filter_map(|row| self.candidates.get(row.filed?))
             .filter(|candidate| admits(&candidate.state))
             .collect()

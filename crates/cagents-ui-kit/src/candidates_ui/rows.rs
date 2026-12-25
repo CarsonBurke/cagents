@@ -14,7 +14,11 @@ use std::{
 use crate::{
     candidates::{Candidate, State as CandidateState},
     settings::PullRequestFilter,
-    work::{Board, Column, DAY_MS, Forge, Item, ItemKey, PullRequestState, Size},
+    sidebar::AttentionState,
+    work::{
+        Board, Column, DAY_MS, Forge, Item, ItemKey, PullRequestState, Session, Size,
+        WorkSession as _,
+    },
     work_ui::CardRef,
 };
 
@@ -35,6 +39,9 @@ pub struct Row {
     pub namesake: bool,
     /// Whether it has an open pull request, rather than being only here.
     pub pull_request: bool,
+    /// Whether it is no work, and listed only while an agent there waits for
+    /// the person.
+    pub waits: bool,
     /// Why the list folds it away, if it does.
     pub fold: Option<Fold>,
     /// When it last changed, or zero when nothing says.
@@ -62,6 +69,11 @@ impl Fold {
 impl Row {
     pub fn is_finished(&self) -> bool {
         self.fold == Some(Fold::Finished)
+    }
+
+    /// Whether it is work to go through.
+    pub fn is_work(&self) -> bool {
+        !self.waits && !self.is_finished()
     }
 
     /// The row's identity among the list's widgets.
@@ -96,8 +108,16 @@ pub fn is_open(state: &CandidateState) -> bool {
     matches!(state, CandidateState::Open | CandidateState::Queued { .. })
 }
 
+/// Whether `session` is an agent that waits for the person.
+pub fn waits_for_person(session: &Session) -> bool {
+    session.is_agent()
+        && AttentionState::of_activity(session.state).is_some_and(AttentionState::waits_on_user)
+}
+
 /// Every piece of work to go through: the board's candidates, with what was
-/// filed about them, and the filed ones the board has no card for.
+/// filed about them, and the filed ones the board has no card for. What is no
+/// work is there to be cleared away, or while an agent in it waits for the
+/// person, who may have nowhere else to see that.
 ///
 /// `summaries` holds what each filed candidate's description opens with, by its
 /// position in `candidates`.
@@ -124,7 +144,8 @@ pub fn rows(board: &Board, candidates: &[Candidate], summaries: &[Option<String>
             .get(item.project.as_path())
             .is_some_and(|project| item.is_candidate(project));
         let finished = !listed(item, is_candidate, filed.map(|filed| &candidates[filed]));
-        if finished && !can_be_cleared(item) {
+        let waits = finished && item.sessions.iter().any(waits_for_person);
+        if finished && !waits && !can_be_cleared(item) {
             continue;
         }
         let summary = filed.and_then(|filed| summaries.get(filed)?.as_deref());
@@ -135,7 +156,8 @@ pub fn rows(board: &Board, candidates: &[Candidate], summaries: &[Option<String>
             summary,
         );
         if finished {
-            row.fold = Some(Fold::Finished);
+            row.waits = waits;
+            row.fold = (!waits).then_some(Fold::Finished);
             row.size = Size::default();
         }
         rows.push(row);
@@ -277,6 +299,7 @@ fn of_item(
         title,
         namesake: false,
         pull_request,
+        waits: false,
         fold: (item.column == Column::Stale).then_some(Fold::Old),
         touched_ms: item.touched_at_unix_ms().unwrap_or_default(),
         size,
@@ -299,6 +322,7 @@ fn of_candidate(
         title: candidate.title.clone(),
         namesake: false,
         pull_request: false,
+        waits: false,
         fold: (candidate.updated_ms < old_before).then_some(Fold::Old),
         touched_ms: candidate.updated_ms,
         size: Size::default(),
@@ -688,10 +712,7 @@ pub(super) mod tests {
         agent::{ActivityState, Provider},
         candidates::StewardMode,
         model::TerminalId,
-        work::{
-            Activity, ActivitySource, Comparison, Dirty, Head, Project, PullRequest, Session,
-            Worktree,
-        },
+        work::{Activity, ActivitySource, Comparison, Dirty, Head, Project, PullRequest, Worktree},
     };
 
     pub const NOW: u64 = 1_800_000_000_000;

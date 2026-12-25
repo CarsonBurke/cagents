@@ -905,7 +905,9 @@ at the end of the list.
 A row also says when the agent was cut off, or is out of usage, and until when if
 the provider says. Usage shows only for chats this window has loaded. Press
 **Open chat**, or `C` on the row, to carry on there, or to answer an agent that
-waits for you. If there is nothing left to do, select the row and press **Mark as
+waits for you. An agent that waits is under **Branches** even where it has changed
+nothing or works in the project's main checkout; that worktree can't be deleted
+from here until you answer. If there is nothing left to do, select the row and press **Mark as
 done**.
 
 To have an automation look after work, press **Steward** on its row, or `S`; do

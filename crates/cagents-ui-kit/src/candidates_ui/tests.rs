@@ -606,6 +606,57 @@ fn finished_worktrees_are_found_where_there_is_no_work() {
     assert!(says(&state, "Show 1 finished worktree"));
 }
 
+/// An agent that waits for the person is under Branches wherever it is, with
+/// its chat a key away, though what it is in is no work and can't be deleted
+/// from under it.
+#[test]
+fn an_agent_that_waits_is_listed_where_there_is_no_work() {
+    let doing = |name: &str, state| {
+        let mut item = branch("atlas", name, name, 1);
+        item.comparison.as_mut().unwrap().ahead = 0;
+        item.sessions = vec![work::Session {
+            id: session(7),
+            provider: Some(Provider::Claude),
+            title: None,
+            state,
+            background: None,
+            standing: None,
+        }];
+        item
+    };
+    let on_main = |state| {
+        let mut item = doing("main", state);
+        item.worktree.as_mut().unwrap().primary = true;
+        item
+    };
+    for waiting in [
+        on_main(ActivityState::Approval),
+        doing("idea", ActivityState::Approval),
+    ] {
+        let mut state = viewing(board(&["atlas"], vec![waiting]), Vec::new());
+        state.set_pull_request_filter(PullRequestFilter::With);
+        assert_eq!(state.pull_request_filter(), PullRequestFilter::Without);
+        assert_eq!(shown(&state).len(), 1);
+        assert!(!state.rows[0].is_finished());
+        let name = row_name(&state);
+        assert!(name.contains("Waiting for your permission"), "{name}");
+        assert!(state.items().is_empty(), "it is no work to have looked at");
+
+        state.update(Action::Step(ListStep::Next));
+        let opens = state.key(&pressing("c", Modifiers::empty()));
+        assert!(matches!(opens, Some(Action::OpenChat(chat)) if chat == session(7)));
+        state.update(Action::SelectAll);
+        assert_eq!(picked(&state).len(), 1);
+        assert_eq!(state.clearable().count(), 0);
+        assert!(state.update(Action::DeleteSelected).is_empty());
+    }
+    let at_work = vec![
+        on_main(ActivityState::Working),
+        doing("idea", ActivityState::Working),
+    ];
+    assert!(shown(&viewing(board(&["atlas"], at_work), Vec::new())).is_empty());
+}
+
 /// With nothing listed, the view says what there is none of. Work under the
 /// other tab or in another project is one press away, and what is typed
 /// stays.

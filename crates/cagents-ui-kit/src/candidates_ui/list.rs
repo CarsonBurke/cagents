@@ -779,7 +779,7 @@ impl<'a> View<'a> {
         if let Some(item) = entry.item {
             button = context_menu_lazy(button, move || {
                 let mut choices = row_choices(state, row);
-                let queue = state.steward.as_deref().filter(|_| !row.is_finished());
+                let queue = state.steward.as_deref().filter(|_| row.is_work());
                 if queue.is_some() && !choices.is_empty() {
                     choices.push(menu::Item::Divider);
                 }
