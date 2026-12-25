@@ -1338,6 +1338,7 @@ struct Session {
     context: ServiceRequestContext,
     connection: Option<ControlClient>,
     summaries: Option<Vec<Summary>>,
+    reaches_any: Option<bool>,
 }
 
 impl Session {
@@ -1346,7 +1347,31 @@ impl Session {
             context: context.clone(),
             connection: None,
             summaries: None,
+            reaches_any: None,
         }
+    }
+
+    /// Whether this caller reaches any agent on this daemon — the person, or a
+    /// local agent with Full approvals — so settled runs are not restricted to
+    /// declining only. Cached per session.
+    ///
+    /// Probes Full approvals on a separate disposable connection rather than
+    /// authenticating `self.connection`, because `Authenticate` permanently
+    /// binds a session lineage onto a socket and blocks subsequent scoped
+    /// operations on it.
+    fn reaches_any(&mut self) -> bool {
+        if let Some(reaches) = self.reaches_any {
+            return reaches;
+        }
+        let reaches = if !self.context.hosted_agent() {
+            true
+        } else if cagents::device::is_remote() {
+            false
+        } else {
+            super::caller_has_full_approvals()
+        };
+        self.reaches_any = Some(reaches);
+        reaches
     }
 
     /// Selects an endpoint on first use under the original caller's policy.
@@ -2343,15 +2368,7 @@ pub(super) fn execute_with_context(
         AgentCommand::Requests { agent: None, all } => all_requests(&mut session, all),
         AgentCommand::Requests {
             agent: Some(agent), ..
-        } => {
-            let agent = session.any_agent(&agent)?.id();
-            let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
-            Ok(CommandOutput {
-                command: "agent.requests",
-                human: requests_lines(agent, &requests, session.handles_about(agent, None)),
-                data: json!({"agent": agent, "requests": requests}),
-            })
-        }
+        } => requests_command(&mut session, &agent),
         AgentCommand::Answer {
             agent,
             request,
@@ -2521,6 +2538,32 @@ fn wait_command(
     })
 }
 
+fn requests_command(session: &mut Session, agent: &str) -> Result<CommandOutput, AppError> {
+    let named = session.any_agent(agent)?;
+    let agent = named.id();
+    let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
+    let decline_only = match named {
+        Named::Agent(agent) => settled_decline_only(session, agent, &requests),
+        Named::Chat(_) => None,
+    };
+    let mut data = json!({"agent": agent, "requests": requests});
+    if let Some(state) = decline_only {
+        let has_actions = requests.iter().any(|request| !request.actions.is_empty());
+        data["decline_only"] = json!(true);
+        data["decline_only_reason"] = json!(settled_decline_only_note(state, has_actions));
+    }
+    Ok(CommandOutput {
+        command: "agent.requests",
+        human: requests_lines_for_run(
+            agent,
+            &requests,
+            decline_only,
+            session.handles_about(agent, None),
+        ),
+        data,
+    })
+}
+
 fn answer_command(
     session: &mut Session,
     agent: &str,
@@ -2528,7 +2571,8 @@ fn answer_command(
     action: String,
     fields: &[String],
 ) -> Result<CommandOutput, AppError> {
-    let agent = session.any_agent(agent)?.id();
+    let named = session.any_agent(agent)?;
+    let agent = named.id();
     if let Some(field) = fields.iter().find(|field| !field.contains('=')) {
         return Err(AppError::new(
             "agent.answer",
@@ -2569,17 +2613,28 @@ fn answer_command(
         }
     };
     let mut human = answered_line(title.as_deref(), &request, &action);
+    let mut data = json!({"agent": agent, "requests": requests});
     if !requests.is_empty() {
+        let decline_only = match named {
+            Named::Agent(agent) => settled_decline_only(session, agent, &requests),
+            Named::Chat(_) => None,
+        };
+        if let Some(state) = decline_only {
+            let has_actions = requests.iter().any(|request| !request.actions.is_empty());
+            data["decline_only"] = json!(true);
+            data["decline_only_reason"] = json!(settled_decline_only_note(state, has_actions));
+        }
         human.push_str("\n\n");
-        human.push_str(&requests_lines(
+        human.push_str(&requests_lines_for_run(
             agent,
             &requests,
+            decline_only,
             session.handles_about(agent, None),
         ));
     }
     Ok(CommandOutput {
         command: "agent.answer",
-        data: json!({"agent": agent, "requests": requests}),
+        data,
         human,
     })
 }
@@ -2780,18 +2835,18 @@ fn settings_line(name: &str, applied: &cagents::agent_execution::AppliedSettings
 /// every session's agent and chat. One whose requests can't be read here,
 /// such as a terminal's, says why and hides none of the others.
 fn all_requests(session: &mut Session, all: bool) -> Result<CommandOutput, AppError> {
-    let waiting: Vec<(AgentId, String)> = if all {
+    let waiting: Vec<(AgentId, String, bool)> = if all {
         session
             .listing()?
             .iter()
             .filter(|member| member.session.relation != Relation::Myself && !member.exited)
             .filter(|member| member.request.is_some() || member.session.state.waits_on_user())
             .map(|member| {
-                let agent = member.session.delegation.as_ref().map_or_else(
-                    || AgentId::from_uuid(member.session.id.as_uuid()),
-                    |delegation| delegation.agent,
-                );
-                (agent, super::sessions::format_member_line(member))
+                let (agent, is_agent) = match member.session.delegation.as_ref() {
+                    Some(delegation) => (delegation.agent, true),
+                    None => (AgentId::from_uuid(member.session.id.as_uuid()), false),
+                };
+                (agent, super::sessions::format_member_line(member), is_agent)
             })
             .collect()
     } else {
@@ -2806,13 +2861,13 @@ fn all_requests(session: &mut Session, all: bool) -> Result<CommandOutput, AppEr
             .into_iter()
             .map(|(agent, name)| {
                 let name = name.map(|name| format!(" {name}")).unwrap_or_default();
-                (agent, format!("agent {}{name}", handles.name(agent)))
+                (agent, format!("agent {}{name}", handles.name(agent)), true)
             })
             .collect()
     };
     let mut asked = Vec::with_capacity(waiting.len());
     let mut blocks = Vec::with_capacity(waiting.len());
-    for (agent, line) in waiting {
+    for (agent, line, is_agent) in waiting {
         let read = session
             .call(Operation::Requests(agent))
             .and_then(requests_reply);
@@ -2820,12 +2875,22 @@ fn all_requests(session: &mut Session, all: bool) -> Result<CommandOutput, AppEr
             // Answered since the listing.
             Ok(requests) if requests.is_empty() => {}
             Ok(requests) => {
+                let decline_only = is_agent
+                    .then(|| settled_decline_only(session, agent, &requests))
+                    .flatten();
                 let handles = session.handles_about(agent, None);
                 blocks.push(format!(
                     "{line}\n{}",
-                    requests_lines(agent, &requests, handles)
+                    requests_lines_for_run(agent, &requests, decline_only, handles)
                 ));
-                asked.push(json!({"agent": agent, "requests": requests}));
+                let mut entry = json!({"agent": agent, "requests": requests});
+                if let Some(state) = decline_only {
+                    let has_actions = requests.iter().any(|request| !request.actions.is_empty());
+                    entry["decline_only"] = json!(true);
+                    entry["decline_only_reason"] =
+                        json!(settled_decline_only_note(state, has_actions));
+                }
+                asked.push(entry);
             }
             Err(error) => {
                 blocks.push(format!("{line}\nCan't be answered here: {}", error.message));
@@ -3881,7 +3946,80 @@ fn runs_steps(
         .collect()
 }
 
+/// When every action returned for `agent` is a declining action (or none
+/// remain), checks whether the agent's standing run has already settled so
+/// `agent requests` can explain why only declining is accepted and how to
+/// continue.
+fn settled_decline_only(
+    session: &mut Session,
+    agent: AgentId,
+    requests: &[cagents::chat::Request],
+) -> Option<State> {
+    if !requests_are_decline_only(requests) || session.reaches_any() {
+        return None;
+    }
+    session
+        .call(Operation::Status(agent))
+        .and_then(status_reply)
+        .ok()
+        .filter(|status| status.run.state.is_terminal())
+        .map(|status| status.run.state)
+}
+
+/// Whether every action offered across `requests` is a declining action (or no
+/// actions remain), as the daemon returns when a caller may only decline a
+/// settled run's pending requests.
+fn requests_are_decline_only(requests: &[cagents::chat::Request]) -> bool {
+    !requests.is_empty()
+        && requests
+            .iter()
+            .all(|request| request.actions.iter().all(action_reads_as_decline))
+}
+
+fn action_reads_as_decline(action: &cagents::chat::Choice) -> bool {
+    if cagents::chat::declines(&action.id)
+        || action.description == cagents::chat::ACP_REJECT_ONCE_DESCRIPTION
+    {
+        return true;
+    }
+    // Providers with opaque action IDs (such as Codex `decision-1` or ACP
+    // option IDs) only reach this check after the daemon has already filtered
+    // non-declining choices out; checking the label lets the CLI still explain
+    // why only declining is offered without using labels for authorization.
+    let label = action.label.trim().to_ascii_lowercase();
+    label == "deny"
+        || label == "decline"
+        || label == "reject"
+        || label == "cancel"
+        || label == "abort"
+        || label.starts_with("deny ")
+        || label.starts_with("decline ")
+        || label.starts_with("reject ")
+        || label.starts_with("cancel ")
+}
+
+fn settled_decline_only_note(state: State, has_actions: bool) -> String {
+    if has_actions {
+        format!(
+            "This agent's run already ended ({state:?}), so only declining is accepted here. Decline it, then start the agent again, or ask the person or an agent with Full approvals to answer it."
+        )
+    } else {
+        format!(
+            "This agent's run already ended ({state:?}), and no declining action is available to give here. Ask the person or an agent with Full approvals to answer it in cagents."
+        )
+    }
+}
+
 fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: Handles) -> String {
+    requests_lines_for_run(agent, requests, None, handles)
+}
+
+fn requests_lines_for_run(
+    agent: AgentId,
+    requests: &[cagents::chat::Request],
+    settled_decline_only: Option<State>,
+    handles: Handles,
+) -> String {
     if requests.is_empty() {
         return format!("Agent {} is not waiting on anything", handles.name(agent));
     }
@@ -3896,10 +4034,14 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
                 .lines()
                 .map(|line| format!("  {line}").trim_end().to_owned()),
         );
-        lines.push("  actions:".into());
-        for action in &request.actions {
-            // What each does, where it says more than its ID.
-            lines.push(choice_line(action));
+        if request.actions.is_empty() {
+            lines.push("  actions: (none accepted here)".into());
+        } else {
+            lines.push("  actions:".into());
+            for action in &request.actions {
+                // What each does, where it says more than its ID.
+                lines.push(choice_line(action));
+            }
         }
         for (field, key, used_label) in request.displayed_field_keys() {
             // A key beginning with '-' needs '=' so clap does not see another flag.
@@ -3933,23 +4075,49 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
             }
         }
     }
-    let request = match requests {
-        [only] => super::format::shell_word(&only.id),
-        _ => "REQUEST".into(),
-    };
-    let fields = if requests.iter().any(|request| !request.fields.is_empty()) {
-        " --field FIELD=VALUE"
-    } else {
-        ""
-    };
-    lines.push(super::format::hint(&[(
-        format!(
-            "{} agent answer {} {request} ACTION{fields}",
-            super::format::program(),
-            handles.name(agent)
-        ),
-        "answers it",
-    )]));
+    let has_actions = requests.iter().any(|request| !request.actions.is_empty());
+    let name = handles.name(agent);
+    let program = super::format::program();
+    if let Some(state) = settled_decline_only {
+        lines.push(settled_decline_only_note(state, has_actions));
+        if has_actions {
+            let request = match requests {
+                [only] => super::format::shell_word(&only.id),
+                _ => "REQUEST".into(),
+            };
+            let action = match requests {
+                [only] => match only.actions.as_slice() {
+                    [choice] => super::format::shell_word(&choice.id),
+                    _ => "ACTION".into(),
+                },
+                _ => "ACTION".into(),
+            };
+            lines.push(super::format::hint(&[
+                (
+                    format!("{program} agent answer {name} {request} {action}"),
+                    "declines it",
+                ),
+                (
+                    format!("{program} agent send {name} PROMPT"),
+                    "starts a new run afterwards",
+                ),
+            ]));
+        }
+    } else if has_actions {
+        let request = match requests {
+            [only] => super::format::shell_word(&only.id),
+            _ => "REQUEST".into(),
+        };
+        let fields = if requests.iter().any(|request| !request.fields.is_empty()) {
+            " --field FIELD=VALUE"
+        } else {
+            ""
+        };
+        lines.push(super::format::hint(&[(
+            format!("{program} agent answer {name} {request} ACTION{fields}"),
+            "answers it",
+        )]));
+    }
     printable_lines(&lines.join("\n"))
 }
 
@@ -4033,7 +4201,8 @@ fn answered_line(title: Option<&str>, request: &str, action: &str) -> String {
 }
 
 /// A refused answer to `agent`, saying how to read what it asks now when the
-/// prompt it was for is gone.
+/// prompt it was for is gone, or how to proceed when the agent's run has
+/// already settled.
 fn unanswered(mut error: AppError, agent: &str) -> AppError {
     if error.message.contains(cagents::chat::PROMPT_GONE) {
         error.message.push_str("\n\n");
@@ -4041,6 +4210,22 @@ fn unanswered(mut error: AppError, agent: &str) -> AppError {
             format!("{} agent requests {agent}", super::format::program()),
             "lists what it asks now",
         )]));
+    } else if error
+        .message
+        .contains(cagents::chat::SETTLED_RUN_DECLINE_ONLY)
+    {
+        let program = super::format::program();
+        error.message.push_str("\n\n");
+        error.message.push_str(&super::format::hint(&[
+            (
+                format!("{program} agent requests {agent}"),
+                "lists the declining actions accepted here",
+            ),
+            (
+                format!("{program} agent send {agent} PROMPT"),
+                "starts a new run after declining",
+            ),
+        ]));
     }
     error
 }

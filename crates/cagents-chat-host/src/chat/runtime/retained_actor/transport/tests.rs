@@ -5193,9 +5193,15 @@ fn a_helpers_reading_of_its_requests_reaches_the_daemon() {
     resident.requests = vec![request.clone()];
     resident.request_readings =
         std::collections::BTreeMap::from([(request.id.clone(), reading.clone())]);
+    resident.request_declines =
+        std::collections::BTreeMap::from([(request.id.clone(), vec!["deny".to_owned()])]);
     let sent = serde_json::to_value(&resident).unwrap();
     let received: Resident = serde_json::from_value(sent.clone()).unwrap();
     assert_eq!(received.request_readings.get("toolu_1"), Some(&reading));
+    assert_eq!(
+        received.request_declines.get("toolu_1"),
+        Some(&vec!["deny".to_owned()])
+    );
     let summary = request
         .summary(None, received.request_readings.get("toolu_1"))
         .unwrap();
@@ -5203,8 +5209,10 @@ fn a_helpers_reading_of_its_requests_reaches_the_daemon() {
 
     let mut old = sent;
     old.as_object_mut().unwrap().remove("request_readings");
+    old.as_object_mut().unwrap().remove("request_declines");
     let received: Resident = serde_json::from_value(old).unwrap();
     assert!(received.request_readings.is_empty());
+    assert!(received.request_declines.is_empty());
 }
 
 /// A helper that shows its provider's own ids has them replaced before anyone

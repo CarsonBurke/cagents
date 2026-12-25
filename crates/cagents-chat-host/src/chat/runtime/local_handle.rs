@@ -1830,6 +1830,15 @@ impl LocalHandle {
             .get(action)
             .copied()
     }
+    /// Whether the provider read `action` as declining pending request
+    /// `request_id` when it asked it, or `None` when no reading was recorded.
+    pub(crate) fn answer_declines(&self, request_id: &str, action: &str) -> Option<bool> {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .request_declines
+            .get(request_id)
+            .map(|declines| declines.iter().any(|id| id == action))
+    }
 
     pub fn snapshot(&self, after: Option<u64>) -> Option<Snapshot> {
         let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());

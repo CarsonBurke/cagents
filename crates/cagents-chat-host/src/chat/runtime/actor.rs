@@ -1113,6 +1113,7 @@ impl Actor {
         }
         state.requests.clear();
         state.request_readings.clear();
+        state.request_declines.clear();
         state.generation = state.generation.saturating_add(1);
         self.dirty = true;
         self.resident_dirty = true;
@@ -3211,6 +3212,12 @@ impl Actor {
                             .map(|reading| (action.id.clone(), reading))
                     })
                     .collect();
+                let declines: Vec<String> = request
+                    .actions
+                    .iter()
+                    .filter(|action| self.adapter.answer_declines(&request.id, &action.id))
+                    .map(|action| action.id.clone())
+                    .collect();
                 let reading = crate::chat::RequestReading {
                     line: self.adapter.approval_line(request),
                     answers,
@@ -3229,6 +3236,7 @@ impl Actor {
                 // size.
                 self.change_files.carry(request, &state.requests);
                 state.request_readings.insert(request.id.clone(), reading);
+                state.request_declines.insert(request.id.clone(), declines);
             }
             Event::RequestResolved { id } => match self.request_ids.resolve(id) {
                 Some(shown) => *id = shown,
@@ -3283,6 +3291,12 @@ impl Actor {
             let requests = &state.requests;
             state
                 .request_readings
+                .retain(|id, _| requests.iter().any(|request| &request.id == id));
+        }
+        if !state.request_declines.is_empty() {
+            let requests = &state.requests;
+            state
+                .request_declines
                 .retain(|id, _| requests.iter().any(|request| &request.id == id));
         }
         name_changed

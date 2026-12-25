@@ -260,7 +260,7 @@ pub fn await_history_release(directory: &std::path::Path) {
 
 /// The refusal of a decline-only answer whose action the provider doesn't
 /// read as turning the request down, or whose request is no longer pending.
-pub const NOT_A_DECLINE: &str = "A settled run may only decline a current pending request";
+pub const NOT_A_DECLINE: &str = crate::chat::SETTLED_RUN_DECLINE_ONLY;
 
 #[derive(Clone, Copy)]
 enum IdleClose {

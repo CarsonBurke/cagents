@@ -5305,12 +5305,22 @@ pub(super) fn process(
             account_info::read(host, &authority, query, false).map(Reply::AccountInfo)
         }
         Operation::Requests(id) => {
-            let handle = match plain_chat(host, &authority, id)? {
-                Some((_, handle)) => handle,
-                None => answerable_provider(host, &authority, id)?.2,
+            let (handle, decline_only) = match plain_chat(host, &authority, id)? {
+                Some((_, handle)) => (handle, None),
+                None => {
+                    let (agent, run, handle) = answerable_provider(host, &authority, id)?;
+                    let answerer = Answerer::of(host, &authority)?;
+                    let decline_only = (run.state.is_terminal() && !answerer.reaches_any())
+                        .then_some(agent.spec.provider);
+                    (handle, decline_only)
+                }
             };
             refresh_retained_requests(&handle);
-            Ok(Reply::Requests(displayed_requests(&handle)))
+            let requests = match decline_only {
+                Some(provider) => displayed_decline_only_requests(&handle, provider),
+                None => displayed_requests(&handle),
+            };
+            Ok(Reply::Requests(requests))
         }
         Operation::Control { agent, command } => {
             control(host, &authority, agent, command).map(|(requests, _)| Reply::Requests(requests))
@@ -5641,6 +5651,66 @@ fn displayed_requests(handle: &chat::runtime::Handle) -> Vec<chat::Request> {
     let mut requests = handle.requests();
     hide_secrets(&mut requests);
     requests
+}
+
+/// Pending requests for a caller that may only decline them (because the
+/// agent's standing run has already settled): keeps only actions the provider
+/// reads as declining and that do not outlast the chat.
+fn displayed_decline_only_requests(
+    handle: &chat::runtime::Handle,
+    provider: crate::agent::Provider,
+) -> Vec<chat::Request> {
+    let mut requests = displayed_requests(handle);
+    for request in &mut requests {
+        let request_id = &request.id;
+        let kind = request.kind;
+        request.actions.retain(|choice| {
+            action_declines(handle, provider, request_id, kind, choice)
+                && !crate::automations::prompts::outlasts_chat(choice)
+        });
+    }
+    requests
+}
+
+/// Whether `choice` is an action the provider reads as declining `request_id`.
+/// Uses the provider adapter's exact `answer_declines` reading when recorded;
+/// falls back only when a retained helper predates recording it.
+fn action_declines(
+    handle: &chat::runtime::Handle,
+    provider: crate::agent::Provider,
+    request_id: &str,
+    kind: chat::RequestKind,
+    choice: &chat::Choice,
+) -> bool {
+    if let Some(declines) = handle.answer_declines(request_id, &choice.id) {
+        return declines;
+    }
+    match handle.plain_answer(request_id, &choice.id) {
+        Some(chat::PlainAnswer::Refuse) => true,
+        Some(chat::PlainAnswer::Allow) => false,
+        None => {
+            if provider == crate::agent::Provider::Codex && kind == chat::RequestKind::Question {
+                false
+            } else if provider.speaks_acp() && kind == chat::RequestKind::Approval {
+                choice.id == "cancel"
+            } else {
+                chat::declines(&choice.id)
+            }
+        }
+    }
+}
+
+/// Why a non-declining answer to a settled run's pending request was refused,
+/// and how the caller can proceed.
+fn settled_run_refusal(target: &Target) -> String {
+    let state = match target {
+        Target::Agent(_, run) => format!(" (latest run is {:?})", run.state),
+        Target::Chat(_) => String::new(),
+    };
+    format!(
+        "{}{state}. Decline it, then start the agent again with `cagents agent send`, or ask the person or an agent with Full approvals to answer it.",
+        chat::runtime::NOT_A_DECLINE
+    )
 }
 
 fn hide_secrets(requests: &mut [chat::Request]) {
@@ -6131,7 +6201,7 @@ fn control(
                     }
                     withheld
                         .or_else(|| ceiling.as_ref().map(refusal))
-                        .unwrap_or(error)
+                        .unwrap_or_else(|| settled_run_refusal(&target))
                 })?;
             } else if limited {
                 handle.answer_by_agent(command)?;
@@ -6149,7 +6219,16 @@ fn control(
     };
     // An answered request is no longer the caller's to answer, even before the
     // provider has dropped it.
-    let mut requests = handle.as_ref().map(displayed_requests).unwrap_or_default();
+    let mut requests = handle
+        .as_ref()
+        .map(|handle| {
+            if target.is_settled() && !answerer.reaches_any() {
+                displayed_decline_only_requests(handle, target.provider())
+            } else {
+                displayed_requests(handle)
+            }
+        })
+        .unwrap_or_default();
     requests.retain(|request| Some(&request.id) != answered.as_ref());
     Ok((requests, interrupted))
 }

@@ -4717,3 +4717,536 @@ fn never_started_cancelled_agent_omits_transcript_hint() {
         "hint: `cagents transcript 99998888` reads its chat"
     );
 }
+
+#[test]
+fn requests_command_distinguishes_active_and_settled_decline_only_runs() {
+    use cagents::chat::{Choice, Request, RequestKind};
+    use cagents::terminal::ipc::ProtocolError;
+
+    let entry = summary(
+        "11111111-0000-4000-8000-000000000001",
+        "22222222-0000-4000-8000-000000000001",
+    );
+    let agent_id = entry.agent.id;
+    let choice = |id: &str, label: &str| Choice {
+        id: id.into(),
+        label: label.into(),
+        description: String::new(),
+    };
+    let capacity_ok = || ServerResponse::ChatCapacity {
+        capacity: cagents::terminal::ipc::ChatCapacity {
+            used: 0,
+            resident: 0,
+            spawning: 0,
+            limit: 1,
+            residents: Vec::new(),
+            omitted_residents: 0,
+        },
+        persistence_warning: None,
+    };
+    let active_request = Request {
+        kind: RequestKind::Approval,
+        id: "req-active".into(),
+        title: "Allow Bash?".into(),
+        description: "cargo test".into(),
+        fields: Vec::new(),
+        actions: vec![choice("allow", "Allow"), choice("deny", "Deny")],
+        subject: None,
+    };
+
+    // Active run: offers both allow and deny with the normal answer hint and no Status probe.
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let active_reply = active_request.clone();
+    let server = thread::spawn(move || {
+        answer(&mut server_stream, |_| true, connected());
+        answer(
+            &mut server_stream,
+            |request| {
+                matches!(
+                    request,
+                    ClientRequest::Agent {
+                        operation: Operation::Requests(id),
+                        ..
+                    } if *id == agent_id
+                )
+            },
+            ServerResponse::Agent(Reply::Requests(vec![active_reply])),
+        );
+        assert!(
+            read_frame::<ClientEnvelope>(&mut server_stream)
+                .unwrap()
+                .is_none()
+        );
+    });
+    let mut session = Session::new(&ServiceRequestContext {
+        authority: Authority::session("limited-agent".into()),
+        person_in_shell: Some(false),
+    });
+    session.summaries = Some(vec![entry.clone()]);
+    session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+    let output = requests_command(&mut session, &agent_id.to_string()).unwrap();
+    assert!(output.human.contains("\n    allow\n"), "{}", output.human);
+    assert!(output.human.contains("\n    deny\n"), "{}", output.human);
+    assert!(!output.human.contains("already ended"), "{}", output.human);
+    assert!(output.data["decline_only"].is_null(), "{}", output.data);
+    drop(session);
+    server.join().unwrap();
+
+    // Settled run (Succeeded) for a limited hosted agent with only a declining
+    // action: explains why and how to continue without ever authenticating
+    // `Session`'s command socket.
+    let decline_only_request = Request {
+        actions: vec![choice("deny", "Deny")],
+        ..active_request.clone()
+    };
+    let settled_agent = entry.agent.clone();
+    let settled_run = Run {
+        id: entry.run,
+        agent: agent_id,
+        state: State::Succeeded,
+        revision: 1,
+        accepted_ms: 0,
+        started_ms: Some(1),
+        finished_ms: Some(2),
+        provider_key: None,
+        result: Default::default(),
+    };
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let settled_agent_reply = settled_agent.clone();
+    let settled_run_reply = settled_run.clone();
+    let decline_only_reply = decline_only_request.clone();
+    let server = thread::spawn(move || {
+        answer(&mut server_stream, |_| true, connected());
+        answer(
+            &mut server_stream,
+            |request| {
+                matches!(
+                    request,
+                    ClientRequest::Agent {
+                        operation: Operation::Requests(id),
+                        ..
+                    } if *id == agent_id
+                )
+            },
+            ServerResponse::Agent(Reply::Requests(vec![decline_only_reply])),
+        );
+        answer(
+            &mut server_stream,
+            |request| {
+                matches!(
+                    request,
+                    ClientRequest::Agent {
+                        operation: Operation::Status(id),
+                        ..
+                    } if *id == agent_id
+                )
+            },
+            ServerResponse::Agent(Reply::Status {
+                agent: settled_agent_reply,
+                run: settled_run_reply,
+            }),
+        );
+        assert!(
+            read_frame::<ClientEnvelope>(&mut server_stream)
+                .unwrap()
+                .is_none()
+        );
+    });
+    let mut session = Session::new(&ServiceRequestContext {
+        authority: Authority::session("limited-agent".into()),
+        person_in_shell: Some(false),
+    });
+    session.summaries = Some(vec![entry.clone()]);
+    session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+    session.reaches_any = Some(false);
+    let output = requests_command(&mut session, &agent_id.to_string()).unwrap();
+    assert!(!output.human.contains("\n    allow"), "{}", output.human);
+    assert!(output.human.contains("\n    deny\n"), "{}", output.human);
+    assert!(
+        output
+            .human
+            .contains("already ended (Succeeded), so only declining is accepted here"),
+        "{}",
+        output.human
+    );
+    assert!(
+        output
+            .human
+            .contains("agent answer 11111111 req-active deny` declines it"),
+        "{}",
+        output.human
+    );
+    assert!(
+        output
+            .human
+            .contains("agent send 11111111 PROMPT` starts a new run afterwards"),
+        "{}",
+        output.human
+    );
+    assert_eq!(output.data["decline_only"], json!(true));
+    assert!(
+        output.data["decline_only_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("Succeeded") && reason.contains("Decline it")),
+        "{}",
+        output.data
+    );
+    drop(session);
+    server.join().unwrap();
+
+    // Settled run with an ACP `reject_once` option carrying a custom label:
+    // recognized via `ACP_REJECT_ONCE_DESCRIPTION`.
+    let acp_custom_decline = Request {
+        actions: vec![Choice {
+            id: "opt-refuse".into(),
+            label: "Don't allow".into(),
+            description: cagents::chat::ACP_REJECT_ONCE_DESCRIPTION.into(),
+        }],
+        ..active_request.clone()
+    };
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let settled_agent_reply = settled_agent.clone();
+    let settled_run_reply = settled_run.clone();
+    let server = thread::spawn(move || {
+        answer(&mut server_stream, |_| true, connected());
+        answer(
+            &mut server_stream,
+            |request| {
+                matches!(
+                    request,
+                    ClientRequest::Agent {
+                        operation: Operation::Requests(id),
+                        ..
+                    } if *id == agent_id
+                )
+            },
+            ServerResponse::Agent(Reply::Requests(vec![acp_custom_decline])),
+        );
+        answer(
+            &mut server_stream,
+            |request| {
+                matches!(
+                    request,
+                    ClientRequest::Agent {
+                        operation: Operation::Status(id),
+                        ..
+                    } if *id == agent_id
+                )
+            },
+            ServerResponse::Agent(Reply::Status {
+                agent: settled_agent_reply,
+                run: settled_run_reply,
+            }),
+        );
+        assert!(
+            read_frame::<ClientEnvelope>(&mut server_stream)
+                .unwrap()
+                .is_none()
+        );
+    });
+    let mut session = Session::new(&ServiceRequestContext {
+        authority: Authority::session("limited-agent".into()),
+        person_in_shell: Some(false),
+    });
+    session.summaries = Some(vec![entry.clone()]);
+    session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+    session.reaches_any = Some(false);
+    let output = requests_command(&mut session, &agent_id.to_string()).unwrap();
+    assert_eq!(output.data["decline_only"], json!(true));
+    assert!(
+        output
+            .human
+            .contains("agent answer 11111111 req-active opt-refuse` declines it"),
+        "{}",
+        output.human
+    );
+    drop(session);
+    server.join().unwrap();
+
+    // Settled run with no declining actions available for a limited hosted agent:
+    // omits the answer hint.
+    let no_actions_request = Request {
+        actions: Vec::new(),
+        ..active_request
+    };
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let settled_agent_reply = settled_agent;
+    let settled_run_reply = settled_run;
+    let no_actions_reply = no_actions_request.clone();
+    let server = thread::spawn(move || {
+        answer(&mut server_stream, |_| true, connected());
+        answer(
+            &mut server_stream,
+            |request| {
+                matches!(
+                    request,
+                    ClientRequest::Agent {
+                        operation: Operation::Requests(id),
+                        ..
+                    } if *id == agent_id
+                )
+            },
+            ServerResponse::Agent(Reply::Requests(vec![no_actions_reply])),
+        );
+        answer(
+            &mut server_stream,
+            |request| {
+                matches!(
+                    request,
+                    ClientRequest::Agent {
+                        operation: Operation::Status(id),
+                        ..
+                    } if *id == agent_id
+                )
+            },
+            ServerResponse::Agent(Reply::Status {
+                agent: settled_agent_reply,
+                run: settled_run_reply,
+            }),
+        );
+        assert!(
+            read_frame::<ClientEnvelope>(&mut server_stream)
+                .unwrap()
+                .is_none()
+        );
+    });
+    let mut session = Session::new(&ServiceRequestContext {
+        authority: Authority::session("limited-agent".into()),
+        person_in_shell: Some(false),
+    });
+    session.summaries = Some(vec![entry.clone()]);
+    session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+    session.reaches_any = Some(false);
+    let output = requests_command(&mut session, &agent_id.to_string()).unwrap();
+    assert!(
+        output.human.contains("actions: (none accepted here)"),
+        "{}",
+        output.human
+    );
+    assert!(
+        output
+            .human
+            .contains("already ended (Succeeded), and no declining action is available"),
+        "{}",
+        output.human
+    );
+    assert!(!output.human.contains("agent answer"), "{}", output.human);
+    drop(session);
+    server.join().unwrap();
+
+    // The person (`Authority::default()`) reaches any agent and is never flagged
+    // `decline_only: true` or told to ask the person, even with empty/decline actions.
+    for person_request in [decline_only_request.clone(), no_actions_request] {
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            answer(&mut server_stream, |_| true, connected());
+            answer(
+                &mut server_stream,
+                |request| {
+                    matches!(
+                        request,
+                        ClientRequest::Agent {
+                            operation: Operation::Requests(id),
+                            ..
+                        } if *id == agent_id
+                    )
+                },
+                ServerResponse::Agent(Reply::Requests(vec![person_request])),
+            );
+            assert!(
+                read_frame::<ClientEnvelope>(&mut server_stream)
+                    .unwrap()
+                    .is_none()
+            );
+        });
+        let mut session = Session::new(&ServiceRequestContext {
+            authority: Authority::default(),
+            person_in_shell: Some(false),
+        });
+        session.summaries = Some(vec![entry.clone()]);
+        session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+        let output = requests_command(&mut session, &agent_id.to_string()).unwrap();
+        assert!(output.data["decline_only"].is_null(), "{}", output.data);
+        assert!(!output.human.contains("already ended"), "{}", output.human);
+        assert!(!output.human.contains("ask the person"), "{}", output.human);
+        drop(session);
+        server.join().unwrap();
+    }
+
+    // A local Full-approvals agent reaches any agent (probed on its own
+    // disposable connection via `has_full_approvals`) and is not flagged
+    // `decline_only: true` either.
+    for allows in [true, false] {
+        let (probe_client, mut probe_server) = UnixStream::pair().unwrap();
+        let capacity_reply = capacity_ok();
+        let probe = thread::spawn(move || {
+            answer(&mut probe_server, |_| true, connected());
+            answer(
+                &mut probe_server,
+                |request| matches!(request, ClientRequest::Authenticate { .. }),
+                ServerResponse::Accepted,
+            );
+            if allows {
+                answer(
+                    &mut probe_server,
+                    |request| matches!(request, ClientRequest::ChatCapacityInspect),
+                    capacity_reply,
+                );
+            } else {
+                let req: ClientEnvelope = read_frame(&mut probe_server).unwrap().unwrap();
+                assert!(matches!(req.request, ClientRequest::ChatCapacityInspect));
+                write_frame(
+                    &mut probe_server,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(req.request_id),
+                        proof: proof(),
+                        message: ServerMessage::Error(ProtocolError::new(
+                            ProtocolErrorCode::PermissionDenied,
+                            "limited agent",
+                            false,
+                        )),
+                    },
+                )
+                .unwrap();
+            }
+            assert!(
+                read_frame::<ClientEnvelope>(&mut probe_server)
+                    .unwrap()
+                    .is_none()
+            );
+        });
+        assert_eq!(
+            super::super::has_full_approvals(
+                ControlClient::from_stream(probe_client).unwrap(),
+                Authority::session("probe-agent".into()),
+            ),
+            allows
+        );
+        probe.join().unwrap();
+    }
+
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        answer(&mut server_stream, |_| true, connected());
+        answer(
+            &mut server_stream,
+            |request| {
+                matches!(
+                    request,
+                    ClientRequest::Agent {
+                        operation: Operation::Requests(id),
+                        ..
+                    } if *id == agent_id
+                )
+            },
+            ServerResponse::Agent(Reply::Requests(vec![decline_only_request])),
+        );
+        assert!(
+            read_frame::<ClientEnvelope>(&mut server_stream)
+                .unwrap()
+                .is_none()
+        );
+    });
+    let mut session = Session::new(&ServiceRequestContext {
+        authority: Authority::session("full-agent".into()),
+        person_in_shell: Some(false),
+    });
+    session.summaries = Some(vec![entry.clone()]);
+    session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+    session.reaches_any = Some(true);
+    let output = requests_command(&mut session, &agent_id.to_string()).unwrap();
+    assert!(output.data["decline_only"].is_null(), "{}", output.data);
+    assert!(!output.human.contains("already ended"), "{}", output.human);
+    drop(session);
+    server.join().unwrap();
+
+    // Settled-run refusal on `agent answer … allow` adds actionable decline + send hints.
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        answer(&mut server_stream, |_| true, connected());
+        loop {
+            let req: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+            match req.request {
+                ClientRequest::Agent {
+                    operation: Operation::Requests(id),
+                    ..
+                } if id == agent_id => {
+                    write_frame(
+                        &mut server_stream,
+                        &ServerEnvelope {
+                            version: PROTOCOL_VERSION,
+                            request_id: Some(req.request_id),
+                            proof: proof(),
+                            message: ServerMessage::Response {
+                                response: ServerResponse::Agent(Reply::Requests(Vec::new())),
+                            },
+                        },
+                    )
+                    .unwrap();
+                }
+                ClientRequest::Agent {
+                    operation:
+                        Operation::Control {
+                            agent,
+                            command:
+                                Control::Answer {
+                                    request_id, action, ..
+                                },
+                        },
+                    ..
+                } if agent == agent_id && request_id == "req-active" && action == "allow" => {
+                    write_frame(
+                        &mut server_stream,
+                        &ServerEnvelope {
+                            version: PROTOCOL_VERSION,
+                            request_id: Some(req.request_id),
+                            proof: proof(),
+                            message: ServerMessage::Error(ProtocolError::new(
+                                ProtocolErrorCode::InvalidRequest,
+                                format!(
+                                    "{} (latest run is Succeeded). Decline it, then start the agent again with `cagents agent send`, or ask the person or an agent with Full approvals to answer it.",
+                                    cagents::chat::SETTLED_RUN_DECLINE_ONLY
+                                ),
+                                false,
+                            )),
+                        },
+                    )
+                    .unwrap();
+                    break;
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+        assert!(
+            read_frame::<ClientEnvelope>(&mut server_stream)
+                .unwrap()
+                .is_none()
+        );
+    });
+    let mut session = Session::new(&ServiceRequestContext {
+        authority: Authority::default(),
+        person_in_shell: Some(false),
+    });
+    session.summaries = Some(vec![entry]);
+    session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+    let refused = answer_command(
+        &mut session,
+        &agent_id.to_string(),
+        "req-active".into(),
+        "allow".into(),
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        refused
+            .message
+            .contains(cagents::chat::SETTLED_RUN_DECLINE_ONLY)
+            && refused.message.contains("agent requests 11111111")
+            && refused.message.contains("agent send 11111111 PROMPT"),
+        "{}",
+        refused.message
+    );
+    drop(session);
+    server.join().unwrap();
+}
