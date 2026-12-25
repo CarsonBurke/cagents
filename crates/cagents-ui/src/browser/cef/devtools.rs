@@ -24,7 +24,7 @@ use std::{
 };
 
 use crate::{
-    browser_agent::devtools::{self, Kind, Notice, PipeMessages, Report},
+    browser_agent::devtools::{self, Kind, Notice, PipeMessage, PipeMessages, Report},
     model::BrowserId,
 };
 
@@ -395,6 +395,18 @@ impl Thread {
         // With no daemon there is no one to tell; a message still drains
         // whole, so the next one starts clean.
         self.messages.push(&buffer[..count], |message| {
+            let error;
+            let message = match message {
+                PipeMessage::Whole(message) => message,
+                PipeMessage::Oversized(head) => {
+                    let Some(answer) = devtools::oversized_answer(head) else {
+                        tracing::warn!("dropped a DevTools message larger than 64 MiB");
+                        return;
+                    };
+                    error = answer;
+                    error.as_bytes()
+                }
+            };
             if let Some(link) = link {
                 link.queue(Kind::Cdp, message);
             }

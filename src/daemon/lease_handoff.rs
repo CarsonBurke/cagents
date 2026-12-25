@@ -26,7 +26,7 @@ pub struct LeaseHandoff {
 }
 
 /// Read the last owner without disturbing the cursor shared with the standby.
-#[cfg(any(target_os = "macos", all(test, feature = "host")))]
+#[cfg(any(target_os = "macos", feature = "host"))]
 pub(crate) fn recorded_owner(lock: &File) -> io::Result<(HostSessionProof, u32)> {
     decode_owner(&read_owner_bytes(lock)?)
 }
@@ -36,7 +36,16 @@ pub(crate) fn recorded_owner(lock: &File) -> io::Result<(HostSessionProof, u32)>
 pub(crate) fn observe_owner(
     paths: &RuntimePaths,
 ) -> Result<crate::pinned_process::PinnedProcess, PlatformError> {
-    let (proof, expected) = recorded_owner(&open_lock(paths)?)?;
+    #[derive(serde::Deserialize)]
+    struct Owner {
+        proof: HostSessionProof,
+        pid: u32,
+    }
+    let mut lock = open_lock(paths)?;
+    let Owner {
+        proof,
+        pid: expected,
+    } = read_lock_metadata_while_held(&mut lock)?;
     let (owner, process) = crate::daemon::lease_owner_process(&paths.lock, &proof)?;
     if owner != expected {
         return Err(io::Error::other("daemon lease owner changed").into());
@@ -44,7 +53,7 @@ pub(crate) fn observe_owner(
     Ok(process)
 }
 
-#[cfg(any(target_os = "macos", all(test, feature = "host")))]
+#[cfg(any(target_os = "macos", feature = "host"))]
 pub(crate) fn decode_owner(bytes: &[u8]) -> io::Result<(HostSessionProof, u32)> {
     #[derive(serde::Deserialize)]
     struct Owner {
@@ -55,7 +64,7 @@ pub(crate) fn decode_owner(bytes: &[u8]) -> io::Result<(HostSessionProof, u32)> 
     Ok((owner.proof, owner.pid))
 }
 
-#[cfg(any(target_os = "macos", all(test, feature = "host")))]
+#[cfg(any(target_os = "macos", feature = "host", feature = "test-support"))]
 pub(crate) fn read_owner_bytes(lock: &File) -> io::Result<Vec<u8>> {
     use std::os::unix::fs::FileExt;
 

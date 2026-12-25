@@ -219,7 +219,11 @@ fn process_user(
                 .map(|detail| Response::Detail(Box::new(detail)))
                 .map_err(Into::into);
         }
-        Request::Create { definition } => Response::Automation(Box::new(create(host, definition)?)),
+        Request::Create { id, definition } => Response::Automation(Box::new(create_as(
+            host,
+            id.unwrap_or_else(Uuid::new_v4),
+            definition,
+        )?)),
         Request::Edit {
             id,
             revision,
@@ -235,10 +239,8 @@ fn process_user(
                 handle()?;
             }
             let automation = enabled(host, id, revision, value, confirmed)?;
-            if !value {
-                // A run of it that waits to go on no longer does.
-                agent_execution::mailbox::wake(host);
-            }
+            // A run of it that waits to go on may no longer do so.
+            agent_execution::mailbox::wake(host);
             Response::Automation(Box::new(automation))
         }
         Request::Remove { id, revision } => {
@@ -417,15 +419,21 @@ fn proposals_changed(host: &SharedHost, repository: &std::path::Path) {
     host.watchers().automation_proposals_changed(repository);
 }
 
+#[cfg(test)]
 pub(in crate::host) fn create(
     host: &SharedHost,
     definition: Definition,
 ) -> Result<Automation, String> {
+    create_as(host, Uuid::new_v4(), definition)
+}
+
+/// Creates it under `id`, or returns what `id` already made of `definition`.
+fn create_as(host: &SharedHost, id: Uuid, definition: Definition) -> Result<Automation, String> {
     let (definition, identity) = prepare(host, definition, None)?;
     agent_execution::registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .create_automation(definition, now()?, identity)
+        .create_automation_as(id, definition, now()?, identity)
 }
 
 pub(super) fn edit(
@@ -638,10 +646,34 @@ pub(super) fn enabled(
     } else {
         None
     };
-    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    if automation.definition.when.is_event() {
+    if automation.definition.when.answers_prompts() {
+        let waiting = super::prompts::waiting_prompts(host);
+        let waiting = if waiting.is_empty() {
+            Vec::new()
+        } else {
+            let projects = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .projects()?;
+            waiting
+                .into_iter()
+                .map(|(session, directory, requests)| {
+                    crate::host::model::automation_prompts::WaitingSession {
+                        session,
+                        project: crate::project_location::place_among(&directory, &projects)
+                            .project,
+                        requests,
+                    }
+                })
+                .collect()
+        };
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry.set_prompt_automation_enabled(id, revision, enabled, confirmed, &waiting, now)
+    } else if automation.definition.when.is_event() {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         registry.set_event_automation_enabled(id, revision, enabled, confirmed, now)
     } else {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         registry.set_automation_enabled(id, revision, next, confirmed, now)
     }
 }
@@ -838,6 +870,7 @@ fn proposal_refusal((why, problem): target::Refusal) -> String {
     match problem {
         StartProblem::FolderUnconfirmed => "cagents can't tell whether the folder is still the one this request named. Decline it, then ask the agent to prepare it again.".into(),
         StartProblem::FolderDifferent => "A different folder is now where this request's folder was. Decline it, then ask the agent to prepare it again.".into(),
+        StartProblem::Folder if why == StartProblem::Folder.why_paused() => "This request's folder isn't there: it may have been moved or deleted. Decline it, then ask the agent to prepare it again.".into(),
         _ => why,
     }
 }
@@ -967,12 +1000,14 @@ mod tests {
     #[test]
     fn a_request_whose_folder_is_in_doubt_says_to_prepare_it_again() {
         for doubt in [
+            StartProblem::Folder,
             StartProblem::FolderUnconfirmed,
             StartProblem::FolderDifferent,
         ] {
             let refusal = proposal_refusal((doubt.why_paused().into(), doubt));
             assert!(refusal.ends_with("ask the agent to prepare it again."));
             assert!(!refusal.contains("confirm"), "it has no page to do it on");
+            assert!(!refusal.contains("Edit"), "nor one to change it on");
         }
         assert_eq!(
             proposal_refusal(("Another reason".into(), StartProblem::Folder)),
@@ -1106,6 +1141,40 @@ mod tests {
             .automation(automation.id)
             .unwrap();
         assert!(!saved.enabled);
+    }
+
+    #[test]
+    fn a_create_request_sent_again_makes_no_second_automation() {
+        use crate::automations::Response;
+        let name = "host::automations::service::tests::a_create_request_sent_again_makes_no_second_automation";
+        if crate::host::agent_execution::tests::isolated(name).is_some() {
+            return;
+        }
+        let (host, request, _) = crate::host::agent_execution::tests::fixture();
+        let crate::agent_execution::Destination::New(agent) = request.destination else {
+            unreachable!()
+        };
+        let definition: Definition = serde_json::from_value(serde_json::json!({
+            "name": "Daily check", "prompt": "Fixture prompt", "agent": agent,
+            "schedule": {"pattern": {"daily": {"hour": 9, "minute": 0}}, "timezone": "UTC"},
+            "session_mode": "fresh", "precheck": null
+        }))
+        .unwrap();
+        let id = Uuid::new_v4();
+        let create = |id| {
+            let request = Request::Create {
+                id,
+                definition: definition.clone(),
+            };
+            match process_under_control(&host, Authority::default(), request).unwrap() {
+                Response::Automation(automation) => automation.id,
+                other => panic!("expected the automation, got {other:?}"),
+            }
+        };
+        assert_eq!(create(Some(id)), id);
+        assert_eq!(create(Some(id)), id);
+        // An older app names none.
+        assert_ne!(create(None), id);
     }
 
     #[test]

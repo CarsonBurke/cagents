@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     work::{Activity, Column, Head, ItemKey, PullRequest},
-    worktree_content::{IgnoredEntry, Inspection},
+    worktree_content::IgnoredEntry,
 };
 
 /// A plan by which removing the worktree loses nothing.

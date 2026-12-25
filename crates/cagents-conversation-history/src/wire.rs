@@ -7,6 +7,7 @@ use crate::account::{
     probe::conversations::{Listed, Unlisted},
 };
 use crate::chat;
+use crate::conversation_search::Unsearched;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -103,6 +104,27 @@ pub struct Messages {
     pub failed: bool,
 }
 
+impl Messages {
+    /// Why this isn't all that was said.
+    pub fn unsearched(&self) -> Option<Unsearched> {
+        if self.reading && much_left(self.read, self.total) {
+            Some(Unsearched::Reading)
+        } else if self.failed {
+            Some(Unsearched::Partly)
+        } else {
+            self.reading.then_some(Unsearched::Latest)
+        }
+    }
+}
+
+/// Whether so many of `total` transcripts are still to be read that it is
+/// worth telling of: the chats at work always have something new. Before they
+/// are counted, all of them are.
+pub fn much_left(read: usize, total: usize) -> bool {
+    const FEW: usize = 10;
+    total == 0 || total.saturating_sub(read) > FEW.max(total / 100)
+}
+
 /// What was said in a conversation of a query's words.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Heard {
@@ -187,6 +209,27 @@ pub const EXPIRED: &str = "The list of conversations went out of date before it 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messages_say_why_they_are_not_all_that_was_said() {
+        let of = |read, total, reading, failed| {
+            Messages {
+                heard: Vec::new(),
+                read,
+                total,
+                reading,
+                failed,
+            }
+            .unsearched()
+        };
+        assert_eq!(of(900, 900, false, false), None);
+        // Nothing has been counted yet.
+        assert_eq!(of(0, 0, true, false), Some(Unsearched::Reading));
+        assert_eq!(of(40, 900, true, true), Some(Unsearched::Reading));
+        assert_eq!(of(890, 900, true, false), Some(Unsearched::Latest));
+        assert_eq!(of(890, 900, true, true), Some(Unsearched::Partly));
+        assert_eq!(of(900, 900, false, true), Some(Unsearched::Partly));
+    }
 
     #[test]
     fn draft_permission_requests_keep_the_legacy_preview_wire_shape() {

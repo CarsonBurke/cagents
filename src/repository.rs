@@ -18,6 +18,9 @@ pub use isolated_git::IsolatedGitChild;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use managed_worktrees::{isolated_git_test, retained_managed_fixture_directory};
+#[cfg(feature = "host")]
+pub use missing_worktree::may_be_disconnected;
+pub use missing_worktree::{MissingWorktree, RecordedWork};
 mod operation_store;
 mod parse;
 #[cfg(target_os = "macos")]
@@ -60,13 +63,15 @@ use worktree_journal::{
     WorktreeJournal, canonical_future_path, canonical_managed_directory,
     destination_within_managed_root, inherited_worktree_lease, journal_identity,
 };
-#[cfg(feature = "ui")]
-use worktree_journal::{lease_file_identity, lock_worktree_lease, open_worktree_lease};
+#[cfg(any(feature = "ui", feature = "host"))]
+use worktree_journal::{
+    is_recorded_lease, lease_file_identity, lock_worktree_lease, open_worktree_lease,
+};
 mod private_index;
 pub use private_index::{IndexCopy, PrivateIndexes};
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 mod stale_worktree_lock;
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 pub use stale_worktree_lock::WorktreeLockStatus;
 mod stashed_work;
 mod worktree_setup_intent;
@@ -90,12 +95,16 @@ use std::{
 mod complete_inventory;
 mod created_base;
 mod default_branch;
-pub use default_branch::is_ref_of_branch;
+pub use default_branch::{KEEPING_REFS, is_ref_of_branch};
+pub mod conflict;
+pub use conflict::{Conflict, ConflictSide, IndexVersion, ResolveConflictRequest, ShownConflict};
 mod discard_checkout;
 pub use discard_checkout::DiscardCheckout;
 #[cfg(feature = "host")]
 pub use discard_checkout::check_checkout_location;
 mod base_refresh;
+mod publishing;
+pub use publishing::{NoPushPlace, PushPlace, push_place, remote_branch, split_remote};
 mod push_preview;
 pub use push_preview::{PushPreview, RemoteBranch, submodules_unpushed};
 mod mention_files;
@@ -134,7 +143,9 @@ use crate::fs_safety;
 use crate::model::{OperationId, WorktreeId};
 #[cfg(all(test, feature = "ui"))]
 use crate::persistence::StateStore;
-pub use cagents_repository::git::{RemoteRecord, ValidatedBranchName, ValidationError};
+pub use cagents_repository::git::{
+    RemoteRecord, ValidatedBranchName, ValidationError, preferred_remote, preferred_remote_name,
+};
 #[doc(hidden)]
 pub use cagents_repository::git_read;
 use serde::{Deserialize, Serialize};
@@ -1475,6 +1486,17 @@ impl OperationKind {
             Self::Revert => "revert",
         }
     }
+
+    /// The short status phrase naming this in-progress operation, such as
+    /// `"Merge in progress"`.
+    pub const fn in_progress(self) -> &'static str {
+        match self {
+            Self::Merge => "Merge in progress",
+            Self::Rebase => "Rebase in progress",
+            Self::CherryPick => "Cherry-pick in progress",
+            Self::Revert => "Revert in progress",
+        }
+    }
 }
 
 /// The operation a worktree is in the middle of, read from the state files
@@ -1794,6 +1816,10 @@ pub enum DiffContent {
         ours: DiffSide,
         theirs: DiffSide,
         worktree: DiffSide,
+        /// What choosing a side takes, read before the sides. `None` when it
+        /// couldn't be read, or from a device that predates it.
+        #[serde(default)]
+        conflict: Option<Box<Conflict>>,
     },
 }
 
@@ -2600,6 +2626,18 @@ pub struct CreateWorktreeRequest {
     pub replaces_missing: bool,
 }
 
+impl CreateWorktreeRequest {
+    /// Whether it checks out a branch that exists, here or on a remote, rather
+    /// than making one. A new branch neither tracks nor starts from itself.
+    pub fn checks_out_existing(&self) -> bool {
+        self.track || matches!(&self.base, BaseRevision::LocalBranch(base) if *base == self.branch)
+    }
+}
+
+/// How the refusal of a base for an existing branch goes on after its name. A
+/// form knows the refusal by it.
+pub const BASE_OF_EXISTING_BRANCH: &str = " already exists, and Base branch is only for a new branch; clear Base branch or enter a new name";
+
 /// Whether Git registers `worktree` at `destination` while its folder is gone.
 fn missing_registration(worktree: &WorktreeRecord, destination: &Path) -> bool {
     worktree.path == destination
@@ -2810,6 +2848,10 @@ pub enum RepositoryError {
     /// reviewing. The private ref now names `actual`; nothing else moved.
     #[error("pull request head moved from {expected} to {actual}")]
     PullRequestHeadMoved { expected: Oid, actual: Oid },
+    /// A new worktree would need the record of a missing one gone that may
+    /// hold work, in words for the person who asked.
+    #[error("{0}")]
+    ReplacesWork(String),
     /// An editor pane's file could not be read or saved, in words for the
     /// person who asked.
     #[error("{0}")]
@@ -2945,7 +2987,9 @@ fn argv_summary(command: &CommandSpec) -> String {
 /// `git diff`: a refresh loop that spins Git processes for as long as the
 /// window is open.
 /// The comparison itself is unaffected, because a diff reads content rather
-/// than trusting the stat cache.
+/// than trusting the stat cache. Only `--name-only`, `--name-status` and
+/// `--raw` don't: against the working tree they also name files that were
+/// written again with the same content.
 ///
 /// [`git_read`] says what the rest is for.
 #[doc(hidden)]
@@ -3014,12 +3058,36 @@ fn pathspec_arguments<'a>(
     arguments
 }
 
+/// How a Git repository stores its references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefStorage {
+    Files,
+    Reftable,
+    Unsupported,
+}
+
+impl RefStorage {
+    /// Classifies the output of `git config --get extensions.refStorage`.
+    pub fn from_config_value(value: Option<&[u8]>) -> Self {
+        match value.map(trim_one_line_ending) {
+            None | Some(b"files") => Self::Files,
+            Some(b"reftable") => Self::Reftable,
+            Some(_) => Self::Unsupported,
+        }
+    }
+}
+
 /// A cooperative lock for the linked checkout's HEAD.
 pub struct WorktreeHeadLock(GitFileLock);
 
 impl WorktreeHeadLock {
     pub fn check(&self) -> Result<(), String> {
         self.0.check()
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn file(&self) -> &GitFileLock {
+        &self.0
     }
 
     /// Successful removal already took the containing directory.

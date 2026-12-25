@@ -30,8 +30,8 @@ pub struct Segment<'a, Message> {
     pub name: Option<Cow<'a, str>>,
     /// Optional hover tooltip text.
     pub tooltip: Option<Cow<'a, str>>,
-    /// Accessible description (defaults to `"Selected"` when `selected` is true
-    /// and no explicit description is provided).
+    /// Accessible description. A selected segment is announced as
+    /// `"Selected"` ahead of it, so it need not say so.
     pub description: Option<Cow<'a, str>>,
     pub selected: bool,
     pub id: Option<widget::Id>,
@@ -298,9 +298,9 @@ fn build_segment<'a, Message: Clone + 'a>(
         (None, None) => label.clone(),
     };
     let accessible_description: Option<Cow<'a, str>> = match description {
-        Some(desc) => Some(desc),
+        Some(description) if selected => Some(Cow::Owned(format!("Selected. {description}"))),
         None if selected => Some(Cow::Borrowed("Selected")),
-        None => None,
+        description => description,
     };
 
     let inner: Element<'a, Message> = if let Some(count) = count {
@@ -398,5 +398,50 @@ mod tests {
             assert_eq!(hovered.text_color, selected.text_color);
             assert!(hovered.background.is_some());
         }
+    }
+
+    #[test]
+    fn a_selected_segment_says_so_with_or_without_a_description() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+        use iced_accessibility::accesskit::Role;
+
+        let segment = |label: &'static str, selected: bool| {
+            Segment::<'static, ()>::new(label, selected).on_press(())
+        };
+        let mut element = segmented_full_width(
+            vec![
+                segment("Mode", true).description("Permissions"),
+                segment("Rules", false).description("Tool rules"),
+                segment("Low", true),
+                segment("High", false),
+            ],
+            false,
+        );
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(600.0, 80.0)),
+        );
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let description = |label: &str| {
+            nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .map(|node| node.node())
+                .find(|node| node.role() == Role::Button && node.label() == Some(label))
+                .unwrap_or_else(|| panic!("no segment named {label}"))
+                .description()
+        };
+        assert_eq!(description("Mode"), Some("Selected. Permissions"));
+        assert_eq!(description("Rules"), Some("Tool rules"));
+        assert_eq!(description("Low"), Some("Selected"));
+        assert_eq!(description("High"), None);
     }
 }

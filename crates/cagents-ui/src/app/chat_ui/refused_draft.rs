@@ -5,7 +5,28 @@
 
 use super::*;
 
+/// The permission mode picked for a draft, as far as its launch can't say:
+/// that someone picked it, and what plan mode replaced.
+pub(super) struct PickedMode {
+    chosen: bool,
+    before_plan: Option<String>,
+}
+
 impl Runtime {
+    pub(super) fn picked_mode(&self) -> PickedMode {
+        PickedMode {
+            chosen: self.draft_mode_chosen,
+            before_plan: self.mode_before_plan.clone(),
+        }
+    }
+
+    /// Takes over the pick of the draft this one replaces, which has the same
+    /// provider and starts in the same mode.
+    pub(super) fn carry_picked_mode(&mut self, mode: PickedMode) {
+        self.draft_mode_chosen = mode.chosen;
+        self.mode_before_plan = mode.before_plan;
+    }
+
     /// Whether the draft storage refused here can move to a new chat now:
     /// there is one, and all of it is in the composer.
     pub(super) fn can_move_draft(&self) -> bool {
@@ -49,8 +70,7 @@ impl Cagents {
         let text = runtime.composer.text();
         let attachments = runtime.attachments.clone();
         let unsent = runtime.attachment_inserts.left_unsent();
-        let mode_chosen = runtime.draft_mode_chosen;
-        let mode_before_plan = runtime.mode_before_plan.clone();
+        let mode = runtime.picked_mode();
         let may_have_arrived = runtime.may_have_arrived();
         // A new identity is what storage takes; everything else the chat
         // would have started with stays as it was chosen.
@@ -72,8 +92,7 @@ impl Cagents {
         moved.replace_draft(composer);
         moved.replace_attachments(attachments);
         moved.attachment_inserts.unsent = unsent;
-        moved.draft_mode_chosen = mode_chosen;
-        moved.mode_before_plan = mode_before_plan;
+        moved.carry_picked_mode(mode);
         if may_have_arrived {
             moved.note_may_have_arrived(false);
         }

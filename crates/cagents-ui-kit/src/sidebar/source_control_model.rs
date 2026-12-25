@@ -875,10 +875,15 @@ pub(super) fn file_rows_from_tree(entries: Vec<crate::repository::FileTreeEntry>
     entries
         .into_iter()
         .map(|entry| {
-            let kind = if entry.directory { "folder" } else { "file" };
+            // A folder's row says whether it is open.
+            let kind = if entry.directory {
+                "Folder"
+            } else {
+                "Open file"
+            };
             let chrome = FileRowChrome {
                 folded: fold(&entry.path.display()),
-                accessible_name: format!("Open {kind} {}", entry.path.display()).into_boxed_str(),
+                accessible_name: format!("{kind} {}", entry.path.display()).into_boxed_str(),
                 label: entry.label.into_boxed_str(),
             };
             FileRow {
@@ -1188,13 +1193,14 @@ pub(super) fn change_kind_label(kind: ChangeKind) -> String {
     }
 }
 
+/// Not Git's "us" and "them", which a rebase swaps.
 pub(super) fn conflict_label(conflict: ConflictKind) -> String {
     match conflict {
         ConflictKind::BothDeleted => "both deleted",
-        ConflictKind::AddedByUs => "added by us",
-        ConflictKind::DeletedByThem => "deleted by them",
-        ConflictKind::AddedByThem => "added by them",
-        ConflictKind::DeletedByUs => "deleted by us",
+        ConflictKind::AddedByUs => "added on one side",
+        ConflictKind::DeletedByThem => "deleted on one side",
+        ConflictKind::AddedByThem => "added on one side",
+        ConflictKind::DeletedByUs => "deleted on one side",
         ConflictKind::BothAdded => "both added",
         ConflictKind::BothModified => "both modified",
     }

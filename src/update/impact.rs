@@ -25,6 +25,10 @@ pub enum SessionKind {
 /// the update carries. Waiting never clears them; only a service stop installs.
 pub const UNRESOLVED_CHECKPOINT: &str = "An earlier update's checkpoint is unresolved.";
 pub const PRESERVATION_UNAVAILABLE: &str = "Terminal preservation is unavailable.";
+/// A source's blockers while a chat or terminal closes or opens. They clear by
+/// themselves, and the source names no session with them.
+pub const SESSION_CLOSING: &str = "Wait for native provider cleanup to finish.";
+pub const SESSION_OPENING: &str = "Wait for starting sessions to finish opening.";
 const CLEARED_ONLY_BY_SERVICE_STOP: &[&str] = &[UNRESOLVED_CHECKPOINT, PRESERVATION_UNAVAILABLE];
 
 /// A conversation has a delivery in flight: a run its dispatcher claimed but
@@ -325,6 +329,8 @@ pub struct SessionReview {
     pub warns_about_agent_run: bool,
     /// It waits for background tasks nothing the update sends can stop.
     pub waits_for_tasks: bool,
+    /// Its provider stopped before the update, which starts and stops nothing.
+    pub already_stopped: bool,
 }
 
 impl SessionReview {
@@ -333,6 +339,8 @@ impl SessionReview {
             "Waits for input"
         } else if self.waits_for_tasks {
             "Waits for tasks"
+        } else if self.already_stopped {
+            "Already stopped"
         } else {
             self.disposition.label()
         }
@@ -410,9 +418,16 @@ impl SessionImpact {
     /// Whether the source's checkpoint must carry this owner. Only a
     /// conversation whose provider already ended is reviewed without one.
     pub fn checkpointed(&self) -> bool {
-        !(self.kind == SessionKind::NativeChat
+        !self.already_stopped()
+    }
+
+    /// Whether this chat's provider stopped before the update. Its row says
+    /// [`Disposition::Resumes`], as it always has, but whether it starts again
+    /// by itself afterwards depends on its provider, so no review promises it.
+    pub fn already_stopped(&self) -> bool {
+        self.kind == SessionKind::NativeChat
             && self.disposition == Disposition::Resumes
-            && self.reason == SessionCause::ProviderEnded)
+            && self.reason == SessionCause::ProviderEnded
     }
 
     pub fn review(&self) -> SessionReview {
@@ -460,6 +475,9 @@ impl SessionImpact {
                 SessionKind::NativeChat if warns_about_agent_run => "The chat keeps running.".into(),
                 SessionKind::NativeChat => "The chat and its running work stay alive.".into(),
             },
+            Disposition::Resumes if self.already_stopped() => {
+                "Its provider already stopped. The saved chat is kept.".into()
+            }
             Disposition::Resumes => "Restarts on its recorded chat.".into(),
             Disposition::WaitsForIdle => {
                 if wait_reason == Some(WaitReason::PendingDelivery) {
@@ -495,7 +513,7 @@ impl SessionImpact {
             Disposition::Blocked => match &self.reason {
                 SessionCause::BackgroundWork => BACKGROUND_WORK.into(),
                 SessionCause::UnsettledProvider => "Its provider stopped with unfinished work. Close this chat before updating.".into(),
-                SessionCause::ReturningToTerminal => "Finish returning to the terminal or close this chat before updating.".into(),
+                SessionCause::ReturningToTerminal => "This chat is opening in a terminal. Wait for it to finish, or close the chat, before updating.".into(),
                 SessionCause::ProviderStarting => "Its provider is still starting. Wait for it to finish, then try the update again.".into(),
                 SessionCause::UnrecordedConversation => "This chat has not been recorded yet. Send it a message or close it before updating.".into(),
                 SessionCause::TerminalCannotCarry => "Its running processes cannot be preserved through this update. Finish their work or close this terminal before updating.".into(),
@@ -551,6 +569,7 @@ impl SessionImpact {
             reason,
             warns_about_agent_run,
             waits_for_tasks: self.waits_for_tasks(),
+            already_stopped: self.already_stopped(),
         }
     }
 }
@@ -681,20 +700,32 @@ impl DaemonImpact {
         }
     }
 
+    /// Whether `observed` is blocked anew, and only while a chat or terminal
+    /// closes or opens.
+    pub fn only_passing_blockers_added(&self, observed: &Self) -> bool {
+        let mut added = observed
+            .blockers
+            .iter()
+            .filter(|blocker| !self.blockers.contains(blocker))
+            .peekable();
+        added.peek().is_some()
+            && added.all(|blocker| matches!(blocker.as_str(), SESSION_CLOSING | SESSION_OPENING))
+    }
+
     /// Compatibility protocols carry free-form diagnostics. Only known fixed
     /// messages have specific recovery instructions; never echo unknown text.
     pub fn review_notices(&self) -> Vec<String> {
         let mut notices = Vec::new();
         for blocker in &self.blockers {
             let notice = match blocker.as_str() {
-                "Wait for native provider cleanup to finish." => {
+                SESSION_CLOSING => {
                     "A chat is still closing. Wait for it to finish before updating."
                 }
-                "Wait for starting sessions to finish opening." => {
+                SESSION_OPENING => {
                     "Chats and terminals are still starting. Wait for them to finish opening before updating."
                 }
                 "Finish saving the pending return to terminal." => {
-                    "Finish saving the pending return to terminal."
+                    "A chat opened in a terminal is not saved yet. Wait for it to save before updating."
                 }
                 "Additional agent launches must settle before updating" => {
                     "Agents are still starting. Wait for them to finish opening before updating."
@@ -906,8 +937,21 @@ impl DaemonImpact {
     /// finish, and waiting stops nothing. Only the wait itself may widen so:
     /// a step past it takes a working conversation as a change, and choosing
     /// to interrupt instead needs a review that lists the new tasks.
+    ///
+    /// Under either policy a chat or terminal that has closed since is left
+    /// out: nothing is done to it any more. One that replaced it has its own
+    /// ID or identity, and still needs an answer. So does one this update
+    /// would have ended: its review only asked to see the list of what stops,
+    /// and nobody has said yet that the rest may go ahead.
     pub fn waiting_again(&self, observed: &Self) -> Self {
         let mut waits = self.clone();
+        waits.sessions.retain(|session| {
+            session.disposition == Disposition::Blocked
+                || observed
+                    .sessions
+                    .iter()
+                    .any(|current| current.id == session.id && current.kind == session.kind)
+        });
         if self.policy != Policy::WhenIdle {
             return waits;
         }
@@ -1141,11 +1185,16 @@ impl DaemonImpact {
                     && current.reason == SessionCause::BackgroundUnstoppable))
             || !permitted_disposition
         {
+            let now = current.review();
             Some(format!(
                 "{title} went from \"{}\" to \"{}\": {}",
-                previous.disposition.label(),
-                current.disposition.label(),
-                current.reason
+                previous.review().label(),
+                now.label(),
+                if now.already_stopped {
+                    now.reason.as_str()
+                } else {
+                    current.reason.as_str()
+                }
             ))
         } else {
             None
@@ -2156,6 +2205,41 @@ pub(super) mod tests {
         }
     }
 
+    /// A chat whose provider crashed is said to have stopped, not to restart,
+    /// while the wire keeps the words older windows and updaters know.
+    #[test]
+    fn a_chat_whose_provider_already_stopped_is_not_said_to_restart() {
+        let mut chat = waiting().sessions.remove(0);
+        chat.disposition = Disposition::Resumes;
+        assert_eq!(chat.review().label(), "Resumes");
+        chat.reason = SessionCause::ProviderEnded;
+        let review = chat.review();
+        assert_eq!(review.label(), "Already stopped");
+        assert_eq!(
+            review.reason,
+            "Its provider already stopped. The saved chat is kept."
+        );
+        let wire = serde_json::to_value(&chat).unwrap();
+        assert_eq!(wire["disposition"], "resumes");
+        assert_eq!(wire["reason"], PROVIDER_ENDED);
+    }
+
+    /// A provider that crashes while a confirmed update waits for its turn, or
+    /// after the review of an idle chat, asks nothing again.
+    #[test]
+    fn a_provider_that_stops_after_the_review_stays_covered() {
+        for reviewed in [Disposition::WaitsForIdle, Disposition::Resumes] {
+            let mut approved = preview_with_daemon(waiting());
+            approved.daemon.as_mut().unwrap().sessions[0].disposition = reviewed;
+            let mut ended = approved.clone();
+            let session = &mut ended.daemon.as_mut().unwrap().sessions[0];
+            session.disposition = Disposition::Resumes;
+            session.reason = SessionCause::ProviderEnded;
+            assert_eq!(approved.uncovered(&ended), None, "{reviewed:?}");
+            assert!(approved.preserves_consent(&ended), "{reviewed:?}");
+        }
+    }
+
     #[test]
     fn preview_activity_settlement_cannot_hide_changed_review_content_or_owners() {
         let approved = preview_with_daemon(waiting());
@@ -2537,8 +2621,9 @@ impl Preview {
 
     /// The commands stopping `session`'s provider ends, in words. A blocked
     /// one stops only once the person says so, which names them then.
+    /// One whose provider already stopped has none left for the update to end.
     pub fn stopped_commands(&self, session: &SessionImpact) -> Option<String> {
-        if session.disposition == Disposition::Continues {
+        if session.disposition == Disposition::Continues || session.already_stopped() {
             return None;
         }
         crate::chat::running_commands::will_stop(self.labels.running_commands.get(&session.id)?)
@@ -2626,7 +2711,7 @@ impl Preview {
         observed
     }
 
-    /// See [`DaemonImpact::covers`].
+    /// See [`DaemonImpact::covers`]. A reviewed owner's new title is covered.
     pub fn covers(&self, observed: &Self) -> bool {
         self.consents(observed, Stage::Confirmed)
     }
@@ -2703,8 +2788,14 @@ impl Preview {
                 };
                 // The daemon comparison above proved these are the same owners
                 // and only permitted activity settlement or shrinking task sets.
-                // Keep titles, other source reasons, saved outcomes and notices
-                // so settling work cannot conceal any other change to the review.
+                // Keep other source reasons, saved outcomes and notices so
+                // settling work cannot conceal any other change to the review.
+                // A title is part of a review until it is answered. From then
+                // on it only names the same owner, and a chat can get one
+                // whenever its turn ends.
+                if stage == Stage::Confirmed {
+                    session.title.clone_from(&now.title);
+                }
                 session.disposition = now.disposition;
                 session.paired_input_pending = now.paired_input_pending;
                 // A wait doesn't approve interruption. For work that will
@@ -2720,6 +2811,10 @@ impl Preview {
                     // delays carrying it.
                     || now.reason == SessionCause::TerminalInputSettling
                     || session.reason == SessionCause::TerminalInputSettling
+                    // Nor does a provider that stopped by itself, which
+                    // leaves the update less to stop.
+                    || now.already_stopped()
+                    || session.reason == SessionCause::ProviderEnded
                 {
                     session.reason.clone_from(&now.reason);
                 }

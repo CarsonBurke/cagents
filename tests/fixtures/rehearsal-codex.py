@@ -150,6 +150,7 @@ def scenario_class(peer, storage, listener):
     class RecordedScenario(peer.Scenario):
         def __init__(self):
             super().__init__()
+            self.saved = {}
             if index.exists() or index.is_symlink():
                 self.load(index)
 
@@ -161,7 +162,7 @@ def scenario_class(peer, storage, listener):
                     or not {"thread", "child", "latest"} <= set(state)
                     or set(state) - {"thread", "child", "grandchild", "second", "latest",
                                      "child_latest", "second_latest", "child_turns", "earlier", "interrupting",
-                                     "model", "reasoning", "goal", "goal_turns"}):
+                                     "model", "reasoning", "permissions", "goal", "goal_turns"}):
                 raise ValueError("invalid persisted rehearsal app-server state")
             model = state.get("model", "fixture-mini")
             reasoning = state.get("reasoning")
@@ -169,6 +170,14 @@ def scenario_class(peer, storage, listener):
                 raise ValueError("invalid persisted rehearsal model")
             if reasoning is not None and (not isinstance(reasoning, str) or not reasoning):
                 raise ValueError("invalid persisted rehearsal reasoning effort")
+            permissions = state.get("permissions", {})
+            # The peer keeps whichever of these a request named.
+            settings = {"approvalPolicy": str, "approvalsReviewer": str, "sandbox": dict,
+                        "activePermissionProfile": (dict, type(None))}
+            if not isinstance(permissions, dict) or not all(
+                    name in settings and isinstance(value, settings[name])
+                    for name, value in permissions.items()):
+                raise ValueError("invalid persisted rehearsal permissions")
             thread_path(state["thread"])
             thread_path(state["child"])
             for thread in ("grandchild", "second"):
@@ -193,15 +202,18 @@ def scenario_class(peer, storage, listener):
             self.restore(state)
 
         def save(self):
-            state = self.state()
+            # Every request ends here, and a long thread's state is large.
+            state = json.dumps(self.state(), sort_keys=True) + "\n"
             for path in (index, thread_path(self.thread), thread_path(self.child)):
+                if self.saved.get(path) == state:
+                    continue
                 temporary = storage / f".state-{uuid.uuid4()}.tmp"
                 descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 try:
                     with os.fdopen(descriptor, "w") as stream:
-                        json.dump(state, stream, sort_keys=True)
-                        stream.write("\n")
+                        stream.write(state)
                     temporary.replace(path)
+                    self.saved[path] = state
                 finally:
                     temporary.unlink(missing_ok=True)
 

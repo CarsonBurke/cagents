@@ -304,6 +304,12 @@ pub(super) enum NamedTurnBoundary {
     #[default]
     Vacant,
     Retired(String),
+    /// The provider reported an error in this turn, which ended its activity.
+    /// Its completion still says how it ended, unless other work comes first.
+    Errored {
+        turn: String,
+        last_started: Option<String>,
+    },
     Adopted {
         current: String,
         last_started: Option<String>,
@@ -315,14 +321,24 @@ impl NamedTurnBoundary {
     pub(super) fn current(&self) -> Option<&str> {
         match self {
             Self::Adopted { current, .. } | Self::Started(current) => Some(current),
-            Self::Vacant | Self::Retired(_) => None,
+            Self::Vacant | Self::Retired(_) | Self::Errored { .. } => None,
+        }
+    }
+
+    /// The turn an error ended, while its completion is still to come.
+    pub(super) fn errored(&self) -> Option<&str> {
+        match self {
+            Self::Errored { turn, .. } => Some(turn),
+            _ => None,
         }
     }
 
     pub(super) fn last_started(&self) -> Option<&str> {
         match self {
             Self::Started(id) | Self::Retired(id) => Some(id),
-            Self::Adopted { last_started, .. } => last_started.as_deref(),
+            Self::Adopted { last_started, .. } | Self::Errored { last_started, .. } => {
+                last_started.as_deref()
+            }
             Self::Vacant => None,
         }
     }
@@ -357,11 +373,29 @@ impl NamedTurnBoundary {
         *self = self.take_last_started().map_or(Self::Vacant, Self::Retired);
     }
 
+    /// Retires the current turn, keeping its name for its completion.
+    pub(super) fn end_on_error(&mut self) {
+        *self = match std::mem::take(self) {
+            Self::Started(id) => Self::Errored {
+                turn: id.clone(),
+                last_started: Some(id),
+            },
+            Self::Adopted {
+                current,
+                last_started,
+            } => Self::Errored {
+                turn: current,
+                last_started,
+            },
+            ended => ended,
+        };
+    }
+
     fn take_last_started(&mut self) -> Option<String> {
         match std::mem::take(self) {
             Self::Vacant => None,
             Self::Started(id) | Self::Retired(id) => Some(id),
-            Self::Adopted { last_started, .. } => last_started,
+            Self::Adopted { last_started, .. } | Self::Errored { last_started, .. } => last_started,
         }
     }
 }

@@ -79,9 +79,6 @@ questions! {
     /// Closing a tab whose first message couldn't start: the unsent message
     /// is gone for good.
     DiscardUnsentMessage,
-    /// Closing a chat before its computer received every attachment: what it
-    /// didn't receive is discarded, whatever else unsent is kept.
-    DiscardUnsentAttachments,
     /// Closing a terminal whose processes are still running; the pane can be
     /// opened again.
     CloseActiveTerminal,
@@ -195,7 +192,6 @@ impl Question {
             Self::SwitchWorkingChat
             | Self::StopSendingFirstMessage
             | Self::DiscardUnsentMessage
-            | Self::DiscardUnsentAttachments
             | Self::LeaveTerminalProcessesRunning
             | Self::CloseWithUnsavedWork
             | Self::DiscardAutomationDraft
@@ -223,7 +219,6 @@ impl Question {
             | Self::SwitchWorkingChat
             | Self::StopSendingFirstMessage
             | Self::DiscardUnsentMessage
-            | Self::DiscardUnsentAttachments
             | Self::CloseActiveTerminal
             | Self::LeaveTerminalProcessesRunning
             | Self::TerminalPaneKept

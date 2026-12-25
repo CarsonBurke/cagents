@@ -147,7 +147,7 @@ impl Context {
         let activity = Activity::automation(&request);
         let scoped = self.is_scoped();
         self.connect(activity)?
-            .request(request)
+            .request_with_visibility(request)
             .map_err(|error| super::super::request_failure::message(error, activity, scoped))
     }
 
@@ -181,11 +181,6 @@ impl Context {
                 })
             },
         )
-    }
-
-    /// Notification reads observe the selected host and never start one.
-    pub(in crate::app) fn connect_existing(self) -> Result<Connection, String> {
-        self.connect_existing_for(Activity::ViewLifecycle)
     }
 
     /// A background read for `activity`, from the selected host only.

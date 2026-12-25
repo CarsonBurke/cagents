@@ -101,6 +101,15 @@ fn read_model(peer: &mut UnixStream, model: &WorkspaceModel) {
     model_reply(peer, &request, model.clone());
 }
 
+/// Answers the reads a close makes of what runs: nothing does.
+fn read_no_sessions(peer: &mut UnixStream) {
+    for _ in 0..3 {
+        let request = next(peer);
+        let response = closing::tests::nothing_running(&request.request);
+        reply(peer, &request, ServerMessage::Response { response });
+    }
+}
+
 /// Every accept/read/write is bounded. Drop joins even on an assertion failure;
 /// no detached thread, helper process, production socket, or ambient token.
 struct Peer {
@@ -346,9 +355,13 @@ fn first_edit(peer: &mut UnixStream, verb: &str, model: &WorkspaceModel) -> Clie
         "project-close" => {
             read_model(peer, model);
             read_model(peer, model);
+            read_no_sessions(peer);
         }
         "move" => read_model(peer, model),
-        "channel-close" => {}
+        "channel-close" => {
+            read_model(peer, model);
+            read_no_sessions(peer);
+        }
         _ => panic!("unknown verb"),
     }
     let request = next(peer);
@@ -793,6 +806,9 @@ fn public_path_validation_and_project_confirmation_remain_effective() {
         let peer = Peer::new(connected(), move |peer| {
             read_model(peer, &model);
             read_model(peer, &model);
+            if channels != "none" {
+                read_no_sessions(peer);
+            }
             if !asks {
                 let request = next(peer);
                 let mut ids = model.channels.clone();
@@ -1183,6 +1199,7 @@ fn actual_run_from_captures_scoped_writes_before_staged_lookup_without_user_fall
     let peer = Peer::bound(directory, socket, connected(), move |peer| {
         auth(peer, &expected, scoped);
         if scoped {
+            read_model(peer, &WorkspaceModel::default());
             let request = next(peer);
             assert_eq!(
                 request.request,

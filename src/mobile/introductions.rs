@@ -12,6 +12,12 @@
 //! anything, so losing it loses offers. A file that can't be read is left as
 //! it is and refuses every change.
 //!
+//! What takes something from a phone is done whenever it arrives, and is asked
+//! for again until it is. Letting one in or allowing it more is only ever
+//! asked by the person, for what the phone may do on the device as they saw it:
+//! the device names each such state by a token ([`Present`]), and refuses a
+//! request made for another.
+//!
 //! A phone let in this way is known only to the devices the person ticked:
 //! none of them lets it in elsewhere, nor tells it of other computers.
 
@@ -27,6 +33,7 @@ use std::{
 
 use cagents_mobile_api::IntroducedComputer;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use uuid::Uuid;
 
 use super::{
     access::{Allowed, Claim, is_fingerprint, standing},
@@ -41,6 +48,11 @@ use crate::{
 };
 
 const VERSION: u32 = 1;
+/// The version of a request that goes by tokens. A cagents from before them
+/// refuses it as [`OLDER`] says, and does nothing: it would let in whatever
+/// asks again.
+const TOKENS: u32 = 2;
+const OLDER: &str = "Its cagents is older than the request. Update it.";
 /// The longest request a device reads.
 pub const MAX_REQUEST: usize = 16 * 1024;
 /// The most computers a phone is told of, and addresses of each: a phone
@@ -51,8 +63,9 @@ const MAX_USER: usize = 64;
 /// How much of a device's own words about a failure is shown.
 const MAX_REASON: usize = 200;
 
-/// How long a device whose answer was lost may still be letting the phone in:
-/// longer than it is waited for.
+/// How long a device from before tokens whose answer was lost may still be
+/// letting the phone in, and how long one is asked for the same choice by the
+/// person: longer than it is waited for.
 const LATE: Duration = Duration::from_secs(120);
 
 const INTRODUCE: &str = "--json mobile introduce";
@@ -62,7 +75,7 @@ const WITHDRAW: &str = "--json mobile withdraw";
 // What the two computers say to each other
 // ---------------------------------------------------------------------------
 
-/// Asks a device to let a phone in.
+/// Asks a device to let a phone in, and to allow it no more than this.
 #[derive(Serialize, Deserialize)]
 struct IntroduceRequest {
     version: u32,
@@ -71,6 +84,14 @@ struct IntroduceRequest {
     key: String,
     name: String,
     allowed: Allowed,
+    /// The state the person asks this for, as the device named it. `None` for
+    /// a phone the device was never heard to know, which it answers with
+    /// [`Received::first`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<Uuid>,
+    /// Asked by cagents itself, which lets nothing in and allows no more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    repeat: bool,
 }
 
 /// Asks a device to let a phone in no longer.
@@ -133,6 +154,16 @@ impl Reach {
     }
 }
 
+/// What a phone may do on a device, until something is asked or done there
+/// about it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Present {
+    pub token: Uuid,
+    /// `None` for a phone that isn't allowed there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed: Option<Allowed>,
+}
+
 /// A device's answer to being asked to let a phone in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Received {
@@ -140,6 +171,19 @@ pub struct Received {
     pub reach: Reach,
     /// Whether the phone was already paired there on its own.
     pub known: bool,
+    /// Whether the phone may do less there than asked, because the request
+    /// wasn't for its present state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
+    /// Whether `present` is the first this device names for the phone, or for
+    /// one it lost its notes of. It lets the phone in once asked with that, so
+    /// that a first request that arrives late, after the phone was removed,
+    /// doesn't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first: bool,
+    /// `None` from and to a cagents from before tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub present: Option<Present>,
 }
 
 /// A device's answer to being asked to let a phone in no longer.
@@ -150,6 +194,9 @@ pub struct Withdrawn {
     /// Whether the phone is allowed there still, having been paired there on
     /// its own.
     pub allowed: bool,
+    /// As in [`Present`]. `None` from a cagents from before tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<Uuid>,
 }
 
 /// Whether a phone can use `host`: a DNS name, or an address that means the
@@ -208,8 +255,17 @@ pub struct Introductions {
     /// Phones another computer introduced here, by key fingerprint. Pairing
     /// one here, or allowing it here by hand, takes it out.
     received: BTreeSet<String>,
+    /// What each phone that was asked about or removed here may do here, by
+    /// key fingerprint. Kept once the phone is gone, to refuse what was asked
+    /// before.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    present: BTreeMap<String, Present>,
     /// Phones this computer introduced, by key fingerprint.
     given: BTreeMap<String, Given>,
+    /// The tokens for phones that devices removed when asked from here, for
+    /// the person to let them in again.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    removed: BTreeMap<String, BTreeMap<DeviceId, Uuid>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +296,10 @@ enum State {
     Introduced(Reach),
     /// The person removed the phone; the device hasn't said it did too.
     Withdrawing,
+    /// The person let the phone in once more, and the device hasn't said that
+    /// it may do just that there. It is asked to allow no more than that until
+    /// it does, and the person to allow the rest.
+    Waiting,
 }
 
 /// Where this is kept.
@@ -248,14 +308,18 @@ pub fn path() -> Option<PathBuf> {
         .map(|directories| directories.data_dir().join("phone-introductions.json"))
 }
 
-fn unreadable(error: impl std::fmt::Display) -> String {
-    format!("Couldn't read which devices phones were let in on: {error}")
-}
-
 impl Introductions {
     pub fn load(path: &Path) -> Result<Self, String> {
-        match push::read_private(path).map_err(unreadable)? {
-            Some(contents) => serde_json::from_slice(&contents).map_err(unreadable),
+        fn unreadable(path: &Path, error: impl std::fmt::Display) -> String {
+            format!(
+                "Couldn't read which devices phones were let in on, in {}: {error}",
+                path.display()
+            )
+        }
+        match push::read_private(path).map_err(|error| unreadable(path, error))? {
+            Some(contents) => {
+                serde_json::from_slice(&contents).map_err(|error| unreadable(path, error))
+            }
             None => Ok(Self::default()),
         }
     }
@@ -284,15 +348,109 @@ impl Introductions {
         Ok(result)
     }
 
+    /// Names what `phone` may do here from now on, so that nothing asked for
+    /// what it could before lets it do more. Without `remember`, only for one
+    /// that was named already.
+    fn note(&mut self, phone: &str, allowed: Option<Allowed>, remember: bool) -> Option<Present> {
+        if !remember && !self.present.contains_key(phone) {
+            return None;
+        }
+        let present = Present {
+            token: Uuid::new_v4(),
+            allowed,
+        };
+        self.present.insert(phone.to_owned(), present.clone());
+        Some(present)
+    }
+
+    /// Whether `token` is for what `phone` may do here now. The daemon's record
+    /// may have changed without this file, as by an older cagents.
+    fn is_present(&self, phone: &str, token: Option<Uuid>, recorded: Option<&Allowed>) -> bool {
+        self.present.get(phone).is_some_and(|present| {
+            token == Some(present.token) && present.allowed.as_ref() == recorded
+        })
+    }
+
+    /// This, with a phone that is set up here no more to be removed from its
+    /// devices too: removing it wasn't noted if this couldn't be saved, or an
+    /// older cagents did it. `daemon` is this computer's.
+    #[must_use]
+    pub fn caught_up<D: AccessRecord>(
+        mut self,
+        daemon: impl FnOnce() -> Result<D, String>,
+        keys: &AuthorizedKeys,
+    ) -> Self {
+        let settled = |given: &Given| {
+            let mut devices = given.devices.values();
+            devices.all(|to| to.state == State::Withdrawing)
+        };
+        if self.given.values().all(settled) {
+            return self;
+        }
+        // Whatever can't be read says nothing of a phone being gone.
+        let (Ok(recorded), Ok(lines)) = (
+            daemon().and_then(|mut daemon| phones::recorded(&mut daemon)),
+            keys.phones(),
+        ) else {
+            return self;
+        };
+        for (phone, given) in &mut self.given {
+            if recorded.iter().any(|recorded| recorded.phone == *phone)
+                || lines.iter().any(|line| line.key.fingerprint() == *phone)
+            {
+                continue;
+            }
+            for to in given.devices.values_mut() {
+                to.state = State::Withdrawing;
+            }
+        }
+        self
+    }
+
     /// The names of the devices `phone` was let in on from here, or may have
-    /// been.
+    /// been, except those that [`Self::left`] names.
     pub fn devices(&self, phone: &str) -> Vec<&str> {
         self.given
             .get(phone)
             .into_iter()
             .flat_map(|given| given.devices.values())
+            .filter(|to| !matches!(to.state, State::Withdrawing | State::Waiting))
             .map(|to| to.device.name.as_str())
             .collect()
+    }
+
+    /// The devices `phone` was let in on from here, or may have been, and that
+    /// aren't to remove it, with their names.
+    fn letting_in(&self, phone: &str) -> Vec<(DeviceId, String)> {
+        let devices = self.given.get(phone).into_iter();
+        devices
+            .flat_map(|given| &given.devices)
+            .filter(|(_, to)| to.state != State::Withdrawing)
+            .map(|(id, to)| (*id, to.device.name.clone()))
+            .collect()
+    }
+
+    /// Whether `device` lets `phone` in, as far as is known. `None` for one it
+    /// wasn't let in on from here, or that has removed it since.
+    pub fn lets_in(&self, phone: &str, device: DeviceId) -> Option<LetsIn> {
+        let to = self.given.get(phone)?.devices.get(&device)?;
+        Some(match to.state {
+            State::Introduced(_) => LetsIn::Yes,
+            State::Asked | State::Withdrawing | State::Waiting => LetsIn::Perhaps,
+        })
+    }
+
+    /// Whether `device` lets `phone` in, or may, and isn't to remove it.
+    pub fn keeps(&self, phone: &str, device: DeviceId) -> bool {
+        self.given
+            .get(phone)
+            .and_then(|given| given.devices.get(&device))
+            .is_some_and(|to| to.state != State::Withdrawing)
+    }
+
+    /// Whether any device lets `phone` in from here, or may.
+    pub fn knows(&self, phone: &str) -> bool {
+        self.given.contains_key(phone)
     }
 
     fn introduction(&mut self, phone: &str, device: DeviceId) -> Option<&mut Introduction> {
@@ -315,7 +473,8 @@ impl Introductions {
     }
 
     /// The devices among `known` that the phone with this key can be let in
-    /// on and isn't. None for one that another computer introduced here.
+    /// on: not those that did, nor those [`Self::left`] names for it. None for
+    /// one that another computer introduced here.
     pub fn offers(&self, key: &PublicKey, known: &[(DeviceId, Device)]) -> Vec<Offer> {
         let phone = key.fingerprint();
         if !key.is_ed25519() || self.received.contains(&phone) {
@@ -329,31 +488,56 @@ impl Introductions {
                     given
                         .devices
                         .get(id)
-                        .is_some_and(|to| matches!(to.state, State::Introduced(_)))
+                        .is_some_and(|to| matches!(to.state, State::Introduced(_) | State::Waiting))
                 })
             })
-            .map(|(id, device)| Offer {
-                id: *id,
-                device: device.clone(),
-            })
+            .map(|(id, device)| self.offer(&phone, *id, device))
             .collect()
     }
 
-    /// Where a phone the person removed may still be let in.
+    /// All of `known`, for the person who pairs the phone with this key here:
+    /// those that let it in already too, since pairing it again takes it from
+    /// the ones not chosen. See [`on_its_own`].
+    pub fn choices(&self, key: &PublicKey, known: &[(DeviceId, Device)]) -> Vec<Offer> {
+        if !key.is_ed25519() {
+            return Vec::new();
+        }
+        let phone = key.fingerprint();
+        known
+            .iter()
+            .map(|(id, device)| self.offer(&phone, *id, device))
+            .collect()
+    }
+
+    fn offer(&self, phone: &str, id: DeviceId, device: &Device) -> Offer {
+        let removed = self.removed.get(phone);
+        Offer {
+            id,
+            device: device.clone(),
+            token: removed.and_then(|devices| devices.get(&id)).copied(),
+        }
+    }
+
+    /// The devices that haven't said they do what the person last chose for a
+    /// phone.
     pub fn left(&self) -> Vec<Left> {
         self.given
             .iter()
             .flat_map(|(phone, given)| {
-                given
-                    .devices
-                    .iter()
-                    .filter(|(_, to)| to.state == State::Withdrawing)
-                    .map(|(id, to)| Left {
+                given.devices.iter().filter_map(|(id, to)| {
+                    let what = match to.state {
+                        State::Withdrawing => Unsettled::Removal,
+                        State::Waiting => Unsettled::AllowedAgain,
+                        State::Asked | State::Introduced(_) => return None,
+                    };
+                    Some(Left {
                         phone: phone.clone(),
                         phone_name: given.name.clone(),
                         id: *id,
                         device: to.device.name.clone(),
+                        what,
                     })
+                })
             })
             .collect()
     }
@@ -380,7 +564,7 @@ impl Introductions {
                         hosts: reach.hosts,
                     })
                 }
-                State::Asked | State::Withdrawing => None,
+                State::Asked | State::Withdrawing | State::Waiting => None,
             })
             .take(MAX_COMPUTERS)
             .collect()
@@ -424,8 +608,8 @@ fn request<T: DeserializeOwned>(
     }
     let request: T = serde_json::from_slice(input).map_err(|_| UNREADABLE)?;
     let (version, device, text) = parts(&request);
-    if version != VERSION {
-        return Err("Its cagents is older than the request. Update it.".into());
+    if !(VERSION..=TOKENS).contains(&version) {
+        return Err(OLDER.into());
     }
     if own != Some(device) {
         return Err("This isn't the computer that was saved. Connect to it again first.".into());
@@ -439,8 +623,10 @@ fn request<T: DeserializeOwned>(
 /// Lets in a phone that another of the person's computers introduces, as
 /// `input` asks. It can be asked again after being cut off anywhere.
 ///
-/// A phone paired or allowed here on its own keeps exactly what it has, and
-/// [`give_up`] leaves it.
+/// A phone introduced before may do no more than this request allows from now
+/// on. It is let in, or may do more than before, only if the request is for
+/// what it may do here at present: see [`Present`]. One paired or allowed here
+/// on its own keeps exactly what it has, and [`give_up`] leaves it.
 pub fn receive(
     path: &Path,
     mut daemon: impl AccessRecord,
@@ -461,47 +647,97 @@ pub fn receive(
     // Before looking at the network, which takes a while: being asked to give
     // the phone up meanwhile waits for this.
     let _changing = changing_phones(path)?;
-    let reach = Reach::of(network())?;
-    let command = pairing::bridge_command(cli, &key)?;
-    let name = pairing::device_name(&request.name);
     let phone = key.fingerprint();
-
-    let introduced = Introductions::load(path)?.received.contains(&phone);
-    let recorded = phones::recorded(&mut daemon)?
+    let introductions = Introductions::load(path)?;
+    let introduced = introductions.received.contains(&phone);
+    let mut recorded = phones::recorded(&mut daemon)?
         .into_iter()
         .find(|recorded| recorded.phone == phone)
         .map(|recorded| recorded.allowed);
+    let known = recorded.is_some() && !introduced;
+    let tokens = request.version >= TOKENS;
+    let unnamed = !introductions.present.contains_key(&phone);
+    // A cagents from before tokens can't ask again with one.
+    let for_present = !request.repeat
+        && (introductions.is_present(&phone, request.token, recorded.as_ref())
+            || unnamed && !tokens);
+    let asked = request.allowed.both(&Allowed::asked());
+    // What this takes away is taken whatever state it was asked for, and
+    // before anything else can fail.
+    if introduced && let Some(before) = &recorded {
+        let less = before.both(&asked);
+        if less != *before {
+            phones::allow(&mut daemon, &phone, &less)?;
+            recorded = Some(less);
+        }
+    }
+    let reach = Reach::of(network())?;
+    if !for_present {
+        let refused = !known && recorded.as_ref().is_none_or(|now| !now.includes(&asked));
+        let present = Introductions::update(path, |introductions| {
+            Ok(introductions.note(&phone, recorded, tokens))
+        })?;
+        if refused && !tokens {
+            return Err(
+                "Update cagents on the computer that asked it to let the phone in first.".into(),
+            );
+        }
+        return Ok(Received {
+            reach,
+            known,
+            refused,
+            first: unnamed,
+            present,
+        });
+    }
+    let command = pairing::bridge_command(cli, &key)?;
+    let name = pairing::device_name(&request.name);
     let paired = keys
         .phones()
         .map_err(|error| format!("Couldn't read {}: {error}", keys.path().display()))?
-        .iter()
-        .any(|line| line.key == key && standing(line, recorded.clone()).is_some());
-    if paired {
-        return Ok(Received {
-            reach,
-            known: !introduced,
-        });
-    }
-    let asked = request.allowed.both(&Allowed::asked());
-    let (allowed, known) = match recorded {
-        // The person allowed it here, and only its line is missing.
-        Some(recorded) if !introduced => (recorded, true),
-        _ => (asked, false),
+        .into_iter()
+        .find(|line| line.key == key && standing(line, recorded.clone()).is_some());
+    let allowed = match &recorded {
+        Some(recorded) if known => recorded.clone(),
+        _ => asked,
     };
-    if !known {
-        Introductions::update(path, |introductions| {
+    let record = &mut daemon;
+    let present = Introductions::update(path, |introductions| {
+        // A removal here that wasn't noted shows no more once it is let in.
+        *introductions = std::mem::take(introductions).caught_up(move || Ok(record), keys);
+        if !known {
             introductions.received.insert(phone.clone());
-            Ok(())
-        })?;
-    }
-    phones::pair(&mut daemon, &phone, &allowed, || {
-        keys.add_phone(&key, &name, &command)
+        }
+        Ok(introductions.note(&phone, Some(allowed.clone()), tokens))
     })?;
-    Ok(Received { reach, known })
+    match paired {
+        Some(_) if known => {}
+        // Introduced again, it may do what the person allows it this time.
+        Some(line) => {
+            if recorded.as_ref() != Some(&allowed)
+                || standing(&line, recorded.clone()).as_ref() != Some(&allowed)
+            {
+                phones::allow_paired(&mut daemon, keys, &line, &allowed, cli)?;
+            }
+        }
+        // The person may have allowed it here, with only its line missing.
+        None => {
+            phones::pair(&mut daemon, &phone, &allowed, || {
+                keys.add_phone(&key, &name, &command)
+            })?;
+        }
+    }
+    Ok(Received {
+        reach,
+        known,
+        refused: false,
+        first: false,
+        present,
+    })
 }
 
-/// Removes the phone `input` names, if it was introduced here. Also returns
-/// that phone.
+/// Removes the phone `input` names, if it was introduced here, whatever was
+/// asked for it before. Also returns that phone.
 pub fn give_up(
     path: &Path,
     mut daemon: impl AccessRecord,
@@ -515,47 +751,121 @@ pub fn give_up(
     phones::recorded(&mut daemon)?;
     let phone = key.fingerprint();
     let _changing = changing_phones(path)?;
-    if !Introductions::load(path)?.received.contains(&phone) {
-        let allowed = phones::recorded(&mut daemon)?
-            .iter()
-            .any(|recorded| recorded.phone == phone);
-        let withdrawn = Withdrawn {
-            removed: false,
-            allowed,
-        };
-        return Ok((key, withdrawn));
+    let removed = Introductions::load(path)?.received.contains(&phone);
+    let kept = if removed {
+        None
+    } else {
+        phones::recorded(&mut daemon)?
+            .into_iter()
+            .find(|recorded| recorded.phone == phone)
+            .map(|recorded| recorded.allowed)
+    };
+    let allowed = kept.is_some();
+    if removed {
+        phones::unpair(Ok(daemon), keys, &key)?;
     }
-    phones::unpair(Ok(daemon), keys, &key)?;
-    Introductions::update(path, |introductions| {
+    // Also for a phone not known here: a request to let it in may be on its
+    // way still.
+    let present = Introductions::update(path, |introductions| {
         introductions.received.remove(&phone);
-        Ok(())
+        Ok(introductions.note(&phone, kept, true))
     })?;
     let withdrawn = Withdrawn {
-        removed: true,
-        allowed: false,
+        removed,
+        allowed,
+        token: present.map(|present| present.token),
     };
     Ok((key, withdrawn))
 }
 
 /// Does `work`, which pairs or allows this phone here for the person. It is
 /// then paired here on its own, whoever introduced it before.
-pub fn on_its_own<T>(
+///
+/// `chosen` are the devices the person chose for a phone they pair. Any other
+/// that lets it in, or may, is to remove it. So is every one if the phone was
+/// removed here without that being noted: see [`Introductions::caught_up`].
+/// This is noted first, as nothing would tell afterwards, and nothing is done
+/// if it can't be.
+pub fn on_its_own<D: AccessRecord, T>(
     path: Option<&Path>,
+    mut daemon: D,
+    keys: &AuthorizedKeys,
     phone: &str,
-    work: impl FnOnce() -> Result<T, String>,
+    chosen: Option<&[DeviceId]>,
+    work: impl FnOnce(D) -> Result<T, String>,
 ) -> Result<T, String> {
-    // What the person does here never waits on this file being usable.
-    let _changing = path.and_then(|path| changing_phones(path).ok());
-    let done = work()?;
-    if let Some(path) = path
-        && let Err(error) = Introductions::update(path, |introductions| {
-            introductions.received.remove(phone);
-            Ok(())
+    let Some(path) = path else {
+        return work(daemon);
+    };
+    let _changing = changing_phones(path).ok();
+    let kept = match Introductions::load(path) {
+        Ok(kept) => kept,
+        Err(error) if chosen.is_some() => {
+            return Err(format!(
+                "The phone wasn't paired, as it may be allowed on devices you didn't choose. \
+                 {error}"
+            ));
+        }
+        // Allowing it may be to allow it less, which waits on nothing.
+        Err(_) => Introductions::default(),
+    };
+    let mut removing = kept.letting_in(phone);
+    let record = &mut daemon;
+    let gone = !removing.is_empty()
+        && kept
+            .caught_up(move || Ok(record), keys)
+            .letting_in(phone)
+            .is_empty();
+    removing.retain(|(id, _)| gone || chosen.is_some_and(|chosen| !chosen.contains(id)));
+    let mut before = Vec::new();
+    if !removing.is_empty() {
+        // The daemon refuses an agent here, before anything is written.
+        phones::recorded(&mut daemon)?;
+        before = Introductions::update(path, |introductions| {
+            let states = removing.iter().filter_map(|(id, _)| {
+                let to = introductions.introduction(phone, *id)?;
+                Some((*id, std::mem::replace(&mut to.state, State::Withdrawing)))
+            });
+            Ok(states.collect())
         })
-    {
+        .map_err(|error| {
+            let names: Vec<_> = removing.iter().map(|(_, name)| name.as_str()).collect();
+            format!(
+                "Nothing was changed. The phone may still be allowed on {}, and that it is to be \
+                 removed there couldn't be noted. {error}",
+                names.join(", ")
+            )
+        })?;
+    }
+    let done = work(daemon);
+    let noted = Introductions::update(path, |introductions| {
+        if done.is_err() {
+            // It is allowed here as before, and there too. One that was gone
+            // stays to be removed.
+            for (id, state) in before.into_iter().filter(|_| !gone) {
+                if let Some(to) = introductions.introduction(phone, id)
+                    && to.state == State::Withdrawing
+                {
+                    to.state = state;
+                }
+            }
+            return Ok(());
+        }
+        introductions.received.remove(phone);
+        // Chosen again, it is no longer to be removed there.
+        for id in chosen.unwrap_or_default() {
+            if let Some(to) = introductions.introduction(phone, *id)
+                && to.state == State::Withdrawing
+            {
+                to.state = State::Waiting;
+            }
+        }
+        Ok(())
+    });
+    if let Err(error) = noted {
         tracing::warn!("{error}");
     }
-    Ok(done)
+    done
 }
 
 // ---------------------------------------------------------------------------
@@ -567,9 +877,21 @@ pub fn on_its_own<T>(
 pub struct Offer {
     pub id: DeviceId,
     pub device: Device,
+    /// The state of the phone there that the person is shown, or `None` if the
+    /// device hasn't said.
+    pub token: Option<Uuid>,
 }
 
-/// A device where a phone the person removed may still be let in.
+/// Whether a device lets in a phone it was asked to from here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LetsIn {
+    /// It said it does, and nothing was asked of it since.
+    Yes,
+    /// It hasn't answered what it was asked last.
+    Perhaps,
+}
+
+/// A device that hasn't said it does what the person last chose for a phone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Left {
     /// The phone's key fingerprint.
@@ -578,19 +900,30 @@ pub struct Left {
     pub id: DeviceId,
     /// The device's name.
     pub device: String,
+    pub what: Unsettled,
+}
+
+/// What a device named in [`Left`] hasn't done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsettled {
+    /// It is to remove the phone.
+    Removal,
+    /// It is to allow the phone what it may do here now. cagents itself only
+    /// asks it to allow no more than that.
+    AllowedAgain,
 }
 
 impl Left {
     /// What to say of a device that has the phone paired with itself.
     pub fn paired_separately(&self) -> String {
         format!(
-            "Still allowed on {}, where it was paired separately. Remove it there.",
-            self.device
+            "{} is still allowed on {}, where it was paired separately. Remove it there.",
+            self.phone_name, self.device
         )
     }
 }
 
-/// What came of asking devices to remove a phone.
+/// What came of asking the devices [`Introductions::left`] names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Withdrawal {
     /// Those that haven't, and what to say of each.
@@ -598,6 +931,9 @@ pub struct Withdrawal {
     /// Those the phone was paired with separately, which keep it and aren't
     /// asked again.
     pub separate: Vec<Left>,
+    /// Those that answered that the phone may do less there than the person
+    /// chose, who is to allow it there again.
+    pub less: Vec<(Left, Present)>,
 }
 
 /// Runs `cagents ARGUMENTS` on a device; see [`crate::device::run_cli`].
@@ -665,6 +1001,10 @@ fn ask<T: DeserializeOwned>(
         (Some(2), Some(reason)) if reason.kind == "usage" => {
             Err(Refusal::Unable(format!("Update cagents on {name} first.")))
         }
+        (_, Some(reason)) if reason.message == OLDER => Err(Refusal::Unable(format!(
+            "cagents on {name} is too old to change what the phone may do there. Update it, or \
+             remove the phone there."
+        ))),
         (Some(126 | 127), None) => Err(Refusal::Unable(format!("cagents isn't on {name}."))),
         (_, Some(reason)) => Err(Refusal::Failed(format!(
             "{name}: {}",
@@ -713,16 +1053,38 @@ pub struct Here<'a> {
     pub host_key: Option<&'a str>,
 }
 
+/// The phone with this key fingerprint, and what it may do here now. An ability
+/// only a newer cagents knows, which the person can't have been told of here,
+/// isn't passed on.
+fn allowed_here(
+    daemon: &mut impl AccessRecord,
+    keys: &AuthorizedKeys,
+    phone: &str,
+) -> Result<(pairing::Phone, Allowed), String> {
+    let lines = keys
+        .phones()
+        .map_err(|error| format!("Couldn't read {}: {error}", keys.path().display()))?;
+    phones::paired(daemon, lines)?
+        .into_iter()
+        .find(|paired| paired.phone.key.fingerprint() == phone)
+        .and_then(|paired| Some((paired.phone, paired.allowed?.both(&Allowed::asked()))))
+        .ok_or_else(|| "The phone is no longer allowed on this computer.".into())
+}
+
 /// Has `offer`'s device let in the phone with this key fingerprint, with
-/// what it may do here now. An ability only a newer cagents knows, which the
-/// person can't have been told of here, isn't passed on.
+/// what it may do here now. With `repeat`, only has one that waits allow the
+/// phone no more than that.
+///
+/// Returns what the phone may do there if that is less, which is for the
+/// person to allow.
 fn introduce(
     here: Here<'_>,
     daemon: &mut impl AccessRecord,
     phone: &str,
     offer: &Offer,
+    repeat: bool,
     run: &impl Run,
-) -> Result<(), String> {
+) -> Result<Option<Present>, String> {
     let Here {
         path,
         keys,
@@ -730,24 +1092,24 @@ fn introduce(
         host_key,
     } = here;
     let name = &offer.device.name;
+    let chosen = now_ms();
     // The daemon refuses an agent here, before anything is written.
     phones::recorded(daemon)?;
     let _asking = asking(path, offer.id)?;
     // Removing the phone comes either before this, which then sees it, or
     // after the device is noted as asked, and withdraws that too.
     let changing = changing_phones(path)?;
-    let lines = keys
-        .phones()
-        .map_err(|error| format!("Couldn't read {}: {error}", keys.path().display()))?;
-    let (known_as, allowed) = phones::paired(daemon, lines)?
-        .into_iter()
-        .find(|paired| paired.phone.key.fingerprint() == phone)
-        .and_then(|paired| Some((paired.phone, paired.allowed?)))
-        .ok_or("The phone is no longer allowed on this computer.")?;
+    let (known_as, allowed) = allowed_here(daemon, keys, phone)?;
     if !known_as.key.is_ed25519() {
         return Err(format!("This phone's key can't be used on {name}."));
     }
     let anew = Introductions::update(path, |introductions| {
+        let before = introductions
+            .introduction(phone, offer.id)
+            .map(|to| to.state.clone());
+        if repeat && before != Some(State::Waiting) {
+            return Ok(None);
+        }
         if introductions.received.contains(phone) {
             return Err("Another computer let this phone in here. Pair it here first.".into());
         }
@@ -760,16 +1122,21 @@ fn introduce(
                 devices: BTreeMap::new(),
             });
         given.name.clone_from(&known_as.name);
-        let before = given.devices.insert(
+        let anew = before.is_none();
+        given.devices.insert(
             offer.id,
             Introduction {
                 device: offer.device.clone(),
-                state: State::Asked,
+                // It may still allow what it was asked to before.
+                state: if anew { State::Asked } else { State::Waiting },
                 asked: Some(now_ms()),
             },
         );
-        Ok(before.is_none())
+        Ok(Some(anew))
     })?;
+    let Some(anew) = anew else {
+        return Ok(None);
+    };
     drop(changing);
     let not_asked = |error: String| {
         if anew {
@@ -780,18 +1147,33 @@ fn introduce(
         }
         error
     };
-    let request = IntroduceRequest {
-        version: VERSION,
+    let mut request = IntroduceRequest {
+        version: TOKENS,
         device: offer.id,
         key: known_as.key.openssh(),
         name: known_as.name.clone(),
-        allowed: allowed.both(&Allowed::asked()),
+        allowed,
+        token: offer.token.filter(|_| !repeat),
+        repeat,
     };
-    let answer = match ask::<Received>(&offer.device, INTRODUCE, &request, run) {
-        Ok(answer) => answer,
-        Err(Refusal::Unable(message)) => return Err(not_asked(message)),
-        Err(refusal) => return Err(refusal.message()),
+    let ask_with = |request: &IntroduceRequest| {
+        ask::<Received>(&offer.device, INTRODUCE, request, run).map_err(|refusal| match refusal {
+            Refusal::Unable(message) => not_asked(message),
+            Refusal::Failed(message) => message,
+        })
     };
+    let mut answer = ask_with(&request)?;
+    // Asked once more, for the person who just chose this: not once this
+    // computer slept meanwhile, or they chose otherwise.
+    if answer.first
+        && !repeat
+        && request.token.is_none()
+        && u128::from(now_ms().abs_diff(chosen)) < LATE.as_millis()
+        && allowed_here(daemon, keys, phone).is_ok_and(|(_, now)| now == request.allowed)
+    {
+        request.token = answer.present.map(|present| present.token);
+        answer = ask_with(&request)?;
+    }
     let reach = answer
         .reach
         .usable()
@@ -799,6 +1181,43 @@ fn introduce(
     if host_key == Some(reach.host_key.as_str()) {
         return Err(format!("{name} has this computer's own SSH host key."));
     }
+    let Some(present) = answer.present else {
+        return Err(format!("{name} gave an answer cagents can't read."));
+    };
+    let more = present
+        .allowed
+        .as_ref()
+        .is_some_and(|there| !request.allowed.includes(there));
+    if more && !(anew && answer.known) {
+        return Err(format!(
+            "The phone was also paired with {name} itself, and may do more there than you \
+             allowed. Remove it there, or allow it less there."
+        ));
+    }
+    if answer.refused {
+        Introductions::update(path, |introductions| {
+            if let Some(to) = introductions.introduction(phone, offer.id)
+                && to.state == State::Asked
+            {
+                to.state = State::Waiting;
+            }
+            Ok(())
+        })?;
+        return Ok(Some(present));
+    }
+    // One that did as it was asked goes on waiting if the person has chosen
+    // otherwise since.
+    let _changing = if anew {
+        None
+    } else {
+        let changing = changing_phones(path)?;
+        if allowed_here(daemon, keys, phone)?.1 != request.allowed {
+            return Err(format!(
+                "What the phone may do was changed before {name} answered."
+            ));
+        }
+        Some(changing)
+    };
     Introductions::update(path, |introductions| {
         // Two computers a phone can't tell apart: one may be posing as the
         // other. One no longer saved isn't told to a phone.
@@ -815,10 +1234,10 @@ fn introduce(
             return Err(format!("{name} has the same SSH host key as {twin}."));
         }
         match introductions.introduction(phone, offer.id) {
-            Some(to) if to.state == State::Asked => {
+            Some(to) if matches!(to.state, State::Asked | State::Waiting) => {
                 to.state = State::Introduced(reach);
                 to.asked = None;
-                Ok(())
+                Ok(None)
             }
             _ => Err(format!("The phone was removed before {name} answered.")),
         }
@@ -840,17 +1259,25 @@ pub fn introduce_all<D: AccessRecord>(
             .iter()
             .map(|offer| {
                 let introduced =
-                    scope.spawn(move || introduce(here, &mut daemon()?, phone, offer, run));
+                    scope.spawn(move || introduce(here, &mut daemon()?, phone, offer, false, run));
                 (offer, introduced)
             })
             .collect();
         asked
             .into_iter()
             .filter_map(|(offer, introduced)| {
-                introduced
+                let name = &offer.device.name;
+                match introduced
                     .join()
-                    .unwrap_or_else(|_| Err(format!("{} couldn't be asked.", offer.device.name)))
-                    .err()
+                    .unwrap_or_else(|_| Err(format!("{name} couldn't be asked.")))
+                {
+                    Ok(None) => None,
+                    Ok(Some(_)) => Some(format!(
+                        "What the phone may do on {name} was changed since. See what that is \
+                         now, and allow it there again if you still want to."
+                    )),
+                    Err(error) => Some(error),
+                }
             })
             .collect()
     })
@@ -880,6 +1307,7 @@ pub fn remove<D: AccessRecord>(
             if removed {
                 introductions.received.remove(phone);
             }
+            introductions.note(phone, None, true);
             if let Some(given) = introductions.given.get_mut(phone) {
                 for to in given.devices.values_mut() {
                     to.state = State::Withdrawing;
@@ -893,8 +1321,27 @@ pub fn remove<D: AccessRecord>(
     let _ = withdrawn(false);
     work(daemon)?;
     withdrawn(true).map_err(|error| {
+        let Ok(kept) = Introductions::load(path) else {
+            return format!(
+                "The phone can no longer connect here, but it may still be allowed elsewhere. \
+                 {error}"
+            );
+        };
+        let devices: Vec<_> = kept
+            .given
+            .get(phone)
+            .into_iter()
+            .flat_map(|given| given.devices.values())
+            .map(|to| to.device.name.as_str())
+            .collect();
+        if devices.is_empty() {
+            return format!("The phone can no longer connect. {error}");
+        }
+        // See `Introductions::caught_up`.
         format!(
-            "The phone can no longer connect here, but it may still be allowed elsewhere. {error}"
+            "The phone can no longer connect here. It may still be allowed on {}, until the \
+             cagents app, while it is open, has had it removed there. {error}",
+            devices.join(", ")
         )
     })
 }
@@ -910,58 +1357,130 @@ pub fn withdraw_left(
     let left: Vec<Left> = Introductions::load(path)?
         .left()
         .into_iter()
-        .filter(|left| phone.is_none_or(|phone| left.phone == phone))
+        .filter(|left| {
+            left.what == Unsettled::Removal && phone.is_none_or(|phone| left.phone == phone)
+        })
         .collect();
-    Ok(thread::scope(|scope| {
+    Ok(ask_each(left, |left| {
+        withdraw(path, left, known, |kept| kept, run)
+    }))
+}
+
+/// Has every device [`Introductions::left`] names allow a phone no more than
+/// the person last chose, all at the same time.
+pub fn ask_left<D: AccessRecord>(
+    here: Here<'_>,
+    daemon: impl Fn() -> Result<D, String> + Sync,
+    run: &impl Run,
+) -> Result<Withdrawal, String> {
+    let caught_up = |kept: Introductions| kept.caught_up(&daemon, here.keys);
+    let left = caught_up(Introductions::load(here.path)?).left();
+    Ok(ask_each(left, |left| match left.what {
+        Unsettled::Removal => withdraw(here.path, left, here.known, caught_up, run),
+        Unsettled::AllowedAgain => introduce_again(here, &mut daemon()?, left, run),
+    }))
+}
+
+/// How a device that answered stands to what the person last chose.
+enum Outcome {
+    Settled,
+    /// It has the phone paired with itself, and keeps it.
+    Separate,
+    Less(Present),
+}
+
+fn ask_each(left: Vec<Left>, ask: impl Fn(&Left) -> Result<Outcome, String> + Sync) -> Withdrawal {
+    let ask = &ask;
+    thread::scope(|scope| {
         let asked: Vec<_> = left
             .into_iter()
             .map(|left| {
                 let of = left.clone();
-                (left, scope.spawn(move || withdraw(path, &of, known, run)))
+                (left, scope.spawn(move || ask(&of)))
             })
             .collect();
         let mut withdrawal = Withdrawal::default();
-        for (left, withdrawn) in asked {
-            match withdrawn
+        for (left, answered) in asked {
+            match answered
                 .join()
                 .unwrap_or_else(|_| Err(format!("{} couldn't be asked.", left.device)))
             {
-                Ok(true) => withdrawal.separate.push(left),
-                Ok(false) => {}
+                Ok(Outcome::Settled) => {}
+                Ok(Outcome::Separate) => withdrawal.separate.push(left),
+                Ok(Outcome::Less(present)) => withdrawal.less.push((left, present)),
                 Err(why) => withdrawal.left.push((left, why)),
             }
         }
         withdrawal
-    }))
+    })
 }
 
-/// Stops asking a device to remove a phone, which it may still let in.
+/// Stops asking a device, which may still allow the phone what it did. One the
+/// phone was let in on again is still asked to remove it once the phone is
+/// removed here.
 pub fn forget(path: &Path, left: &Left) -> Result<(), String> {
     Introductions::update(path, |introductions| {
-        introductions.forget_withdrawing(left);
+        match left.what {
+            Unsettled::Removal => introductions.forget_withdrawing(left),
+            Unsettled::AllowedAgain => {
+                if let Some(to) = introductions.introduction(&left.phone, left.id)
+                    && to.state == State::Waiting
+                {
+                    to.state = State::Asked;
+                }
+            }
+        }
         Ok(())
     })
 }
 
-/// Returns whether the device still allows the phone, which was paired there
-/// separately.
+fn introduce_again(
+    here: Here<'_>,
+    daemon: &mut impl AccessRecord,
+    left: &Left,
+    run: &impl Run,
+) -> Result<Outcome, String> {
+    let mut introductions = Introductions::load(here.path)?;
+    let Some(to) = introductions.introduction(&left.phone, left.id) else {
+        return Ok(Outcome::Settled);
+    };
+    let saved = here.known.iter().find(|(id, _)| *id == left.id);
+    let offer = Offer {
+        id: left.id,
+        device: saved.map_or(&to.device, |(_, device)| device).clone(),
+        token: None,
+    };
+    let less = introduce(here, daemon, &left.phone, &offer, true, run)?;
+    Ok(less.map_or(Outcome::Settled, Outcome::Less))
+}
+
+/// Has a device remove a phone, if it still is to by what is kept once
+/// `caught_up`.
 fn withdraw(
     path: &Path,
     left: &Left,
     known: &[(DeviceId, Device)],
+    caught_up: impl FnOnce(Introductions) -> Introductions,
     run: &impl Run,
-) -> Result<bool, String> {
+) -> Result<Outcome, String> {
     let _asking = asking(path, left.id)?;
     // It may have been withdrawn, or allowed again, while this waited.
-    let introductions = Introductions::load(path)?;
+    let introductions = caught_up(Introductions::load(path)?);
     let Some((given, to)) = introductions
         .given
         .get(&left.phone)
         .and_then(|given| Some((given, given.devices.get(&left.id)?)))
         .filter(|(_, to)| to.state == State::Withdrawing)
     else {
-        return Ok(false);
+        return Ok(Outcome::Settled);
     };
+    // Noted now, if it wasn't. While it can't be, the device is asked anyway.
+    let _ = Introductions::update(path, |introductions| {
+        if let Some(to) = introductions.introduction(&left.phone, left.id) {
+            to.state = State::Withdrawing;
+        }
+        Ok(())
+    });
     let device = known
         .iter()
         .find(|(id, _)| *id == left.id)
@@ -972,8 +1491,10 @@ fn withdraw(
         key: given.key.clone(),
     };
     let answer: Withdrawn = ask(device, WITHDRAW, &request, run).map_err(Refusal::message)?;
-    // Cut off as it was asked, it may let the phone in only after this.
-    if !answer.removed
+    // Cut off as it was asked, one from before tokens may let the phone in
+    // only after this.
+    if answer.token.is_none()
+        && !answer.removed
         && !answer.allowed
         && to
             .asked
@@ -984,8 +1505,25 @@ fn withdraw(
             device.name
         ));
     }
-    forget(path, left)?;
-    Ok(!answer.removed && answer.allowed)
+    Introductions::update(path, |introductions| {
+        introductions.forget_withdrawing(left);
+        if let Some(token) = answer.token {
+            let devices = introductions.removed.entry(left.phone.clone()).or_default();
+            devices.insert(left.id, token);
+        }
+        Ok(())
+    })
+    .map_err(|error| {
+        format!(
+            "{} was asked to remove it, and is asked again until that can be saved. {error}",
+            device.name
+        )
+    })?;
+    Ok(if !answer.removed && answer.allowed {
+        Outcome::Separate
+    } else {
+        Outcome::Settled
+    })
 }
 
 fn now_ms() -> u64 {
