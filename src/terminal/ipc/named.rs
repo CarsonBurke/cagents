@@ -391,6 +391,18 @@ impl Operation for crate::work::PlanClearing {
     }
 }
 
+/// Checks whether the card's worktree is currently blocked from removal by
+/// hosted work or a running process, attributed to the requesting caller with
+/// the same rules as `work::Request::Remove`.
+impl Operation for crate::work::RemovalBlocker {
+    const CAPABILITY: Capability = Capability::WorktreeRemovalBlocker;
+    type Reply = Option<String>;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
 /// Makes a removed worktree again from the snapshot its removal kept.
 impl Operation for crate::work::Restore {
     const CAPABILITY: Capability = Capability::WorktreeRestore;
@@ -6921,6 +6933,16 @@ mod tests {
             note: Some("moved".into()),
         };
         exchange_matches_its_recording(329, &request, &reply);
+    }
+
+    #[test]
+    fn worktree_removal_blocker_frames_match_the_recording() {
+        let request = crate::work::RemovalBlocker {
+            scope: crate::work::Scope::Project("/project".into()),
+            item: "/project/.worktrees/feature".into(),
+        };
+        let reply = Some(String::from("blocked"));
+        exchange_matches_its_recording(332, &request, &reply);
     }
 
     #[test]
