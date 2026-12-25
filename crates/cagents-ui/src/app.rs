@@ -2429,6 +2429,7 @@ impl Application for Cagents {
         let bar = self
             .status_bar()
             .unwrap_or_else(|| iced::widget::Space::new().height(Length::Shrink).into());
+        let (switch, switch_advice) = self.device_switch_said();
         let surface: Element<'_, Message> = widget::column::with_children(vec![
             surface,
             self.operation_recovery_banner(),
@@ -2437,6 +2438,16 @@ impl Application for Cagents {
             self.update_resume_banner(),
             self.dictation_banner(),
             bar,
+            crate::interaction::said(
+                widget::Id::new("device.update.said"),
+                self.device_update_said(),
+            ),
+            crate::interaction::said(widget::Id::new("device.switch.said"), switch),
+            // Chats that start and panes that save hold it for a moment each.
+            crate::interaction::said_on_change(
+                widget::Id::new("device.switch.advice.said"),
+                switch_advice,
+            ),
         ])
         .width(Length::Fill)
         .height(Length::Fill)

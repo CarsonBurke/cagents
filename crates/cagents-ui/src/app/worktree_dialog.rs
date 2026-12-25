@@ -1364,11 +1364,15 @@ pub(super) fn field<'a>(
 }
 
 pub(super) fn error_note(message: &str) -> Element<'_, Message> {
+    design::announced(error_text(message)).into()
+}
+
+/// [`error_note`], but for what a region beside it says.
+pub(super) fn error_text(message: &str) -> iced::widget::Text<'_, cosmic::Theme, cosmic::Renderer> {
     widget::text::caption(message)
         .size(design::TEXT_CAPTION)
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
         .class(cosmic::theme::Text::Custom(design::destructive_text))
-        .into()
 }
 
 /// The worktree dialog's first field, focused when it opens.
@@ -1636,6 +1640,23 @@ mod tests {
         WorktreeProgressStage,
     };
     use crate::worktree_creation::{Project, Setup};
+
+    /// What is wrong with a field is drawn beneath it with the keyboard still
+    /// in the field, so a screen reader says it.
+    #[test]
+    fn what_is_wrong_with_a_field_is_said() {
+        let nodes = crate::app::tests::accessible_nodes(
+            &mut error_note("Enter an SSH host."),
+            &crate::app::tests::headless_renderer(),
+            iced::Size::new(400.0, 200.0),
+        );
+        assert!(
+            nodes
+                .iter()
+                .map(|node| node.node())
+                .any(|node| node.label() == Some("Enter an SSH host.") && node.live().is_some())
+        );
+    }
 
     struct Fixture {
         app: Cagents,

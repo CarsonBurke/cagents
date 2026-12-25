@@ -575,6 +575,7 @@ fn an_update_that_could_not_start_says_so_in_plain_words() {
     let summary = app.summarize_updates(false);
     assert_eq!(summary.status, "Could not check for updates");
     assert!(!summary.status.contains("curl"));
+    assert!(!summary.noticed, "only About says it");
 }
 
 #[test]
@@ -613,7 +614,8 @@ fn a_background_check_that_cannot_connect_stays_quiet_and_backs_off() {
     assert!(app.update_ui.check_error.is_some());
     // The header control that sent it is gone, so a notice says why.
     assert!(app.status.is_some());
-    assert!(app.summarize_updates(false).failed);
+    let summary = app.summarize_updates(false);
+    assert!(summary.failed && summary.noticed);
     assert_eq!(app.update_ui.check_origin, CheckOrigin::Background);
 
     // Success clears both the failure and the backoff.

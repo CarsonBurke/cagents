@@ -305,7 +305,8 @@ impl Cagents {
                     Ok(Success { unchanged, note }) => {
                         state.release.older = None;
                         // Its new cagents may answer what the old one couldn't.
-                        let reread = self.device_updated_github();
+                        let reread =
+                            Task::batch([self.device_updated_github(), self.leave_device_banner()]);
                         let summary = if unchanged {
                             format!(
                                 "{} already had a cagents this computer can use.",
@@ -367,9 +368,44 @@ impl Cagents {
                     state.release.dismissed = true;
                 }
                 state.run = None;
-                Task::none()
+                self.leave_device_banner()
             }
         }
+    }
+
+    /// How `device`'s update stands, once one has started.
+    fn device_update_status(&self, device: &str) -> Option<&RunStatus> {
+        self.device_update_ui
+            .run
+            .as_ref()
+            .filter(|run| run.device == device)
+            .map(|run| &run.status)
+    }
+
+    /// What [`Self::device_update_banner`] tells a screen reader as it comes
+    /// over the status bar. An update under way changes its line too often to
+    /// be read out, and one that succeeds has a notice.
+    pub(super) fn device_update_said(&self) -> Option<String> {
+        let subject = self.device_update_subject()?;
+        let status = self.device_update_status(subject.device);
+        if matches!(status, Some(RunStatus::Running(_))) {
+            return None;
+        }
+        Some(
+            match strip_words(subject.device, &subject.need, subject.blocked, status) {
+                (heading, Some(detail)) => format!("{heading}. {detail}"),
+                (heading, None) => heading,
+            },
+        )
+    }
+
+    /// The keyboard once a banner over the status bar goes along with the
+    /// control it was on: the focused pane's, unless it is elsewhere by now.
+    pub(super) fn leave_device_banner(&mut self) -> Task<Message> {
+        if crate::interaction::pointer_pressed_last() {
+            return Task::none();
+        }
+        self.focus_pane_keyboard_on_activation()
     }
 
     /// The strip for a device whose cagents this computer cannot use, or
@@ -377,12 +413,7 @@ impl Cagents {
     pub(super) fn device_update_banner(&self) -> Option<Element<'_, Message>> {
         let subject = self.device_update_subject()?;
         let device = subject.device;
-        let status = self
-            .device_update_ui
-            .run
-            .as_ref()
-            .filter(|run| run.device == device)
-            .map(|run| &run.status);
+        let status = self.device_update_status(device);
         let enabled = !self.modal_is_open();
         let running = matches!(status, Some(RunStatus::Running(_)));
         Some(strip(
@@ -398,24 +429,17 @@ impl Cagents {
     }
 }
 
-/// Says which side is older, or that `device` has no cagents, and offers to
-/// send this computer's there: `start` begins it, and `dismiss`, when given,
-/// adds a close button (enabled when it holds a message). `status` follows
-/// the update once it has started. A window's strip and the screen a device
-/// window shows when it cannot reopen both show this.
-pub(super) fn strip<'a, M: Clone + 'static>(
+/// What a [`strip`] says: which side is older, or how the update stands, and
+/// what comes of it or can be done.
+fn strip_words(
     device: &str,
     need: &Need,
     blocked: Option<&str>,
     status: Option<&RunStatus>,
-    start: Option<M>,
-    dismiss: Option<Option<M>>,
-) -> Element<'a, M> {
+) -> (String, Option<String>) {
     let ours = crate::terminal_ipc::PROTOCOL_VERSION;
     let installing = *need == Need::Install;
-    let sendable = need.sendable() && blocked.is_none();
-    let running = matches!(status, Some(RunStatus::Running(_)));
-    let (heading, detail): (String, Option<String>) = match (status, need) {
+    let (heading, detail) = match (status, need) {
         (Some(RunStatus::Running(line)), _) => (
             if installing {
                 format!("Installing cagents on {device}")
@@ -473,6 +497,26 @@ pub(super) fn strip<'a, M: Clone + 'static>(
         (None, Some(blocked)) if need.sendable() => Some(blocked.to_owned()),
         _ => detail,
     };
+    (heading, detail)
+}
+
+/// Says which side is older, or that `device` has no cagents, and offers to
+/// send this computer's there: `start` begins it, and `dismiss`, when given,
+/// adds a close button (enabled when it holds a message). `status` follows
+/// the update once it has started. A window's strip and the screen a device
+/// window shows when it cannot reopen both show this.
+pub(super) fn strip<'a, M: Clone + 'static>(
+    device: &str,
+    need: &Need,
+    blocked: Option<&str>,
+    status: Option<&RunStatus>,
+    start: Option<M>,
+    dismiss: Option<Option<M>>,
+) -> Element<'a, M> {
+    let installing = *need == Need::Install;
+    let sendable = need.sendable() && blocked.is_none();
+    let running = matches!(status, Some(RunStatus::Running(_)));
+    let (heading, detail) = strip_words(device, need, blocked, status);
     let mut text = vec![design::heading(heading).into()];
     if let Some(detail) = detail {
         text.push(design::caption(detail).into());
