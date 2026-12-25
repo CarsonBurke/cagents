@@ -1309,11 +1309,11 @@ impl<'a> DisabledReason<'a> {
     }
 }
 
-/// `content` in the tooltip wrapper a [`disabled_tooltip`] puts it in, with
-/// no tip. A control that wraps itself in one only while disabled takes this
-/// while it can be pressed, so its widget tree keeps one shape and the
-/// keyboard stays on it when it greys out.
-pub(crate) fn tipless_tooltip<'a, Message: 'a>(
+/// `content` in the tooltip wrapper a [`tooltip`] or [`disabled_tooltip`] puts
+/// it in, with no tip. A control that carries a tooltip only in some states
+/// takes this otherwise, so its widget tree keeps one shape and hover/keyboard
+/// focus stays on it across transitions.
+pub fn tipless_tooltip<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     Effect {
