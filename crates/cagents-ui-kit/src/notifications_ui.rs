@@ -9,16 +9,17 @@ use std::time::{Duration, Instant};
 /// restart or an update is normally over well within it.
 const LASTING_OUTAGE: Duration = Duration::from_secs(60);
 
-/// Consecutive failures to watch the daemon's notifications.
+/// Consecutive failures to reach the daemon about notifications. A success
+/// starts a new one.
 #[derive(Default)]
-struct Outage {
+pub struct Outage {
     since: Option<Instant>,
     told: bool,
 }
 
 impl Outage {
     /// Counts a failure at `now`; true once per outage, when it has lasted.
-    fn failed(&mut self, now: Instant) -> bool {
+    pub fn failed(&mut self, now: Instant) -> bool {
         let since = *self.since.get_or_insert(now);
         if self.told || now.duration_since(since) < LASTING_OUTAGE {
             return false;

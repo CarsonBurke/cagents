@@ -6615,6 +6615,7 @@ fn a_finished_git_action_clears_only_its_own_worktrees_git_notice() {
 #[test]
 fn a_message_joins_the_unread_ones_and_is_not_repeated_beside_them() {
     let mut app = editor();
+    let card = add(&mut app, "/workspace", None);
     app.push_notice("An earlier save failed".into());
     for _ in 0..2 {
         drop(app.update(Message::Opened(0, Err("No such file".into()))));
@@ -6624,9 +6625,36 @@ fn a_message_joins_the_unread_ones_and_is_not_repeated_beside_them() {
             "locked".into(),
         )))),
     );
+    drop(
+        app.update(Message::Repository(RepositoryAction::LinesRefused {
+            card,
+            reason: "Those lines changed",
+        })),
+    );
     assert_eq!(
         app.notices_text().as_deref(),
-        Some("An earlier save failed\nNo such file\nWorktree creation unavailable: locked")
+        Some(
+            "An earlier save failed\nNo such file\n\
+             Worktree creation unavailable: locked\nThose lines changed."
+        )
+    );
+}
+
+/// Trying again answers for the last try, and for nothing else.
+#[test]
+fn a_success_replaces_the_failure_of_the_same_action() {
+    use cagents_ui_kit::file_manager::RevealOutcome;
+    let mut app = editor();
+    app.push_notice("An earlier save failed".into());
+    drop(app.update(Message::FileRevealed(Err("no file manager".into()))));
+    drop(app.update(Message::ImageEncoded(
+        app.clipboard_copy,
+        Err("too large".into()),
+    )));
+    drop(app.update(Message::FileRevealed(Ok(RevealOutcome::Selected))));
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("An earlier save failed\nCould not copy the image: too large\nShown in file manager")
     );
 }
 
@@ -6757,6 +6785,36 @@ fn a_review_alert_outage_is_told_once_and_goes_when_the_daemon_is_back() {
     drop(app.update(Message::Dismiss));
     observe(&mut app, failed());
     assert_eq!(app.notices_text(), None);
+}
+
+#[test]
+fn a_failed_review_report_is_told_only_when_failures_last() {
+    use notification_ui::Action;
+    let mut app = editor();
+    let report = |app: &mut Editor, result| {
+        drop(app.update(Message::Notification(Action::Reported(result))));
+    };
+    let failed = || Err("connection closed".into());
+    report(&mut app, failed());
+    report(&mut app, failed());
+    assert_eq!(app.notices_text(), None, "a daemon still restarting");
+
+    // Reports have been failing for a minute.
+    let mut outage = cagents_ui_kit::notifications_ui::Outage::default();
+    outage.failed(Instant::now().checked_sub(Duration::from_secs(60)).unwrap());
+    app.notifications.report_outage = outage;
+    report(&mut app, failed());
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("Review alerts: connection closed")
+    );
+    drop(app.update(Message::Dismiss));
+    report(&mut app, failed());
+    assert_eq!(app.notices_text(), None);
+
+    report(&mut app, Ok(()));
+    report(&mut app, failed());
+    assert_eq!(app.notices_text(), None, "a new outage starts over");
 }
 
 #[test]
@@ -9943,9 +10001,9 @@ fn copy_image_copies_the_pixels_a_tab_shows() {
         .into_rgba8();
     assert_eq!(decoded.dimensions(), (3, 2));
     assert!(decoded.pixels().all(|pixel| pixel.0 == [10, 20, 30, 200]));
-    assert_eq!(app.notice.as_deref(), Some("Copied image"));
+    assert_eq!(app.notices_text().as_deref(), Some("Copied image"));
 
-    app.notice = None;
+    drop(app.update(Message::Dismiss));
     let stale = app.clipboard_copy - 1;
     drop(app.update(Message::ImageEncoded(stale, Ok(png))));
     assert_eq!(app.notices_text(), None);

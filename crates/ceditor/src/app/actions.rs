@@ -683,11 +683,17 @@ impl Editor {
                 .update(RepositoryAction::CloseToolbarOverflow { card: id }),
         );
         let Some(image) = image else {
-            self.push_notice("That image is no longer shown. Open it again to copy it.".into());
+            self.set_notice(
+                NoticeSource::ImageCopy,
+                Some("That image is no longer shown. Open it again to copy it.".into()),
+            );
             return close;
         };
         if !image_clipboard::supported() {
-            self.push_notice(image_clipboard::UNSUPPORTED.into());
+            self.set_notice(
+                NoticeSource::ImageCopy,
+                Some(image_clipboard::UNSUPPORTED.into()),
+            );
             return close;
         }
         self.clipboard_copy += 1;

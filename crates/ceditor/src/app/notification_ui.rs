@@ -20,6 +20,8 @@ pub(super) struct State {
     snapshot: notifications::Snapshot,
     pending: Option<ReviewRequest>,
     verifying: bool,
+    /// Failures in a row to pass on the review requests this window found.
+    pub report_outage: notifications_ui::Outage,
 }
 
 impl Editor {
@@ -60,10 +62,18 @@ impl Editor {
                 Task::none()
             }
             Action::Reported(Err(error)) => {
-                self.announce(
-                    NoticeSource::ReviewReport,
-                    format!("Review alerts: {error}"),
-                );
+                // As for the watch: a restarting daemon is not worth a notice.
+                tracing::warn!(%error, "review requests were not reported");
+                if self
+                    .notifications
+                    .report_outage
+                    .failed(std::time::Instant::now())
+                {
+                    self.set_notice(
+                        NoticeSource::ReviewReport,
+                        Some(format!("Review alerts: {error}")),
+                    );
+                }
                 Task::none()
             }
             Action::Verified { request, result } => {
@@ -83,6 +93,7 @@ impl Editor {
                 }
             }
             Action::Reported(Ok(())) => {
+                self.notifications.report_outage = Default::default();
                 self.set_notice(NoticeSource::ReviewReport, None);
                 Task::none()
             }

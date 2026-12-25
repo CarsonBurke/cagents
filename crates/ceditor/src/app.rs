@@ -352,6 +352,10 @@ enum NoticeSource {
     ReviewReport,
     /// The shortcut being typed in Settings.
     Shortcut,
+    /// Copying an image: that it worked, or why not.
+    ImageCopy,
+    /// Showing a file in the file manager: that it worked, or why not.
+    FileReveal,
 }
 
 struct SourcedNotice {

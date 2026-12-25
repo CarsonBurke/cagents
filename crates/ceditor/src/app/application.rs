@@ -1039,7 +1039,7 @@ impl Application for Editor {
                         return self.stage_part(id, staging, *stage);
                     }
                     if let RepositoryAction::LinesRefused { reason, .. } = action {
-                        self.notice = Some(format!("{reason}."));
+                        self.push_notice(format!("{reason}."));
                         return Task::none();
                     }
                     if let RepositoryAction::RefreshFiles { .. } = action {
@@ -1759,9 +1759,10 @@ impl Application for Editor {
                         SidebarAction::FileCommand { path, command, .. } => match command {
                             FileCommand::RevealInFileManager => {
                                 if cagents::device::is_remote() {
-                                    self.push_notice(
-                                        "This computer's file manager can't show files on another computer."
-                                            .into(),
+                                    self.set_notice(
+                                        NoticeSource::FileReveal,
+                                        Some("This computer's file manager can't show files on another computer."
+                                            .into()),
                                     );
                                     return Task::none();
                                 }
@@ -2273,18 +2274,22 @@ impl Application for Editor {
                 }
                 Message::ImageEncoded(copy, _) if copy != self.clipboard_copy => Task::none(),
                 Message::ImageEncoded(_, Ok(png)) => {
-                    self.push_notice("Copied image".into());
+                    self.set_notice(NoticeSource::ImageCopy, Some("Copied image".into()));
                     iced::clipboard::write_data(png).map(cosmic::Action::App)
                 }
                 Message::ImageEncoded(_, Err(error)) => {
-                    self.push_notice(format!("Could not copy the image: {error}"));
+                    self.set_notice(
+                        NoticeSource::ImageCopy,
+                        Some(format!("Could not copy the image: {error}")),
+                    );
                     Task::none()
                 }
                 Message::FileRevealed(result) => {
-                    self.push_notice(match result {
+                    let notice = match result {
                         Ok(outcome) => outcome.notice().to_owned(),
                         Err(error) => error,
-                    });
+                    };
+                    self.set_notice(NoticeSource::FileReveal, Some(notice));
                     Task::none()
                 }
                 Message::SettingsSaved(result) => {
