@@ -610,7 +610,7 @@ impl Cagents {
                 Task::none()
             }
             SidebarAction::DragWindow => Task::done(cosmic::Action::Cosmic(cosmic::app::Action::Drag)),
-            SidebarAction::MaximizeWindow => Task::done(cosmic::Action::Cosmic(cosmic::app::Action::Maximize)),
+            SidebarAction::MaximizeWindow => self.native_window_action(cosmic::app::Action::Maximize),
             SidebarAction::WindowMenu => Task::done(cosmic::Action::Cosmic(cosmic::app::Action::ShowWindowMenu)),
             SidebarAction::ReorderMember { project, source, before } => self.reorder_sidebar_member(project, source, before),
             SidebarAction::ReorderProject { project, before } => self.reorder_sidebar_project(project, before),
