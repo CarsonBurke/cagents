@@ -644,6 +644,33 @@ exit 1''')
         )
         self.assertEqual(sorted(p.name for p in ui_timed.iterdir()), ["cagents-ui"])
         self.assertEqual(sorted(p.name for p in core_timed.iterdir()), ["cagents", "cagents-dictate", "cagentsd"])
+        # Embedded Info.plists live at content-hashed paths inside CARGO_TARGET_DIR so
+        # unchanged builds keep their link argument and mtime while changed plist content
+        # moves to a new path (forcing a relink) and cleans up stale files.
+        plist_dir = cargo_target / "cagents-macos-plist"
+        [ui_plist] = list(plist_dir.glob("dev.cagents.Cagents-*.plist"))
+        [dictate_plist] = list(plist_dir.glob("dev.cagents.Cagents.Dictate-*.plist"))
+        self.assertTrue(ui_plist.is_file())
+        self.assertTrue(dictate_plist.is_file())
+        ui_plist_mtime = ui_plist.stat().st_mtime_ns
+        ui_timed_again = self.home / "timed-ui-again"
+        again = subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--stage-only", str(ui_timed_again), "--subset", "ui"],
+            env=timed_env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(list(plist_dir.glob("dev.cagents.Cagents-*.plist")), [ui_plist])
+        self.assertEqual(ui_plist.stat().st_mtime_ns, ui_plist_mtime)
+        ui_timed_next = self.home / "timed-ui-next"
+        next_ver = subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--stage-only", str(ui_timed_next), "--subset", "ui"],
+            env=dict(timed_env, VERSION="9.9.10"), text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(next_ver.returncode, 0, next_ver.stdout + next_ver.stderr)
+        [ui_plist_next] = list(plist_dir.glob("dev.cagents.Cagents-*.plist"))
+        self.assertNotEqual(ui_plist_next, ui_plist)
+        self.assertFalse(ui_plist.exists())
+        self.assertTrue(dictate_plist.exists())
         for bad_timings in (
             f"{symlink}/",
             str(regular_file),

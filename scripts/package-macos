@@ -150,12 +150,26 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 # The Info.plist AppKit and the privacy prompts read for an executable that
-# runs outside a bundle, linked into it as __TEXT,__info_plist.
+# runs outside a bundle, linked into it as __TEXT,__info_plist. Keyed by a
+# content hash inside TARGET_DIR so unchanged plists keep Cargo fresh across
+# warm builds while any edit to embedded-Info.plist or VERSION forces relink.
 embedded_plist() {
+    plist_dir=$TARGET_DIR/cagents-macos-plist
+    plist_tmp=$WORK_DIR/$1.plist
     sed -e "s/@IDENTIFIER@/$1/" -e "s/@VERSION@/$BUNDLE_VERSION/" \
-        "$ROOT_DIR/packaging/macos/embedded-Info.plist" > "$WORK_DIR/$1.plist"
-    plutil -lint -s "$WORK_DIR/$1.plist" || fail "invalid embedded Info.plist for $1"
-    printf '%s\n' "$WORK_DIR/$1.plist"
+        "$ROOT_DIR/packaging/macos/embedded-Info.plist" > "$plist_tmp"
+    plutil -lint -s "$plist_tmp" || fail "invalid embedded Info.plist for $1"
+    plist_hash=$(shasum -a 256 "$plist_tmp" | awk '{print substr($1, 1, 16)}')
+    [ -n "$plist_hash" ] || fail "could not hash embedded Info.plist for $1"
+    plist_path=$plist_dir/$1-$plist_hash.plist
+    install -d -m 0755 "$plist_dir"
+    if [ ! -f "$plist_path" ] || ! cmp -s "$plist_tmp" "$plist_path"; then
+        for stale in "$plist_dir/$1-"*.plist; do
+            [ -e "$stale" ] && [ "$stale" != "$plist_path" ] && rm -f -- "$stale" || :
+        done
+        cp -- "$plist_tmp" "$plist_path"
+    fi
+    printf '%s\n' "$plist_path"
 }
 
 # Builds one executable with `cargo rustc`, which passes LINK_ARGS to the
@@ -242,6 +256,27 @@ else
     unset CAGENTS_BUILD_METADATA_SUPPLIED
     MACOSX_DEPLOYMENT_TARGET=$MINIMUM_SYSTEM_VERSION
     export MACOSX_DEPLOYMENT_TARGET
+    if [ -z "${CARGO_BUILD_JOBS:-}" ]; then
+        # Release ThinLTO holds bitcode alongside its LLVM workers; allow one
+        # job per 2 GiB of RAM up to the core count (3 on 7 GiB hosted runners,
+        # overriding .cargo/config.toml's workstation cap of 2 while keeping
+        # ThinLTO strictly jobserver-bounded).
+        ram_bytes=$(sysctl -n hw.memsize 2>/dev/null || printf '0')
+        ncpu=$(sysctl -n hw.logicalcpu 2>/dev/null || printf '1')
+        case $ram_bytes in ''|*[!0-9]*) ram_bytes=0 ;; esac
+        case $ncpu in ''|*[!0-9]*|0) ncpu=1 ;; esac
+        ram_gib=$((ram_bytes / 1073741824))
+        if [ "$ram_gib" -gt 0 ]; then
+            mem_jobs=$((ram_gib / 2))
+            [ "$mem_jobs" -ge 1 ] || mem_jobs=1
+            if [ "$mem_jobs" -lt "$ncpu" ]; then
+                CARGO_BUILD_JOBS=$mem_jobs
+            else
+                CARGO_BUILD_JOBS=$ncpu
+            fi
+            export CARGO_BUILD_JOBS
+        fi
+    fi
     TARGET_DIR=${CARGO_TARGET_DIR:-"$ROOT_DIR/target"}
     TIMINGS_DIR=
     if [ -n "${CAGENTS_RELEASE_CARGO_TIMINGS_DIR:-}" ]; then

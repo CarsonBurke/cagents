@@ -19,6 +19,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import lane_manifest
+import warm_target
 HANG_GUARD = 60
 VERSION = "0.2.5"
 TARGET = "x86_64-unknown-linux-gnu"
@@ -168,8 +169,8 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("needs.admit.result == 'success'", linux_shard)
         self.assertIn("needs.admit.outputs.prepared_linux == ''", linux_shard)
         self.assertNotIn("RELEASE_SIGNING_KEY", linux_shard)
-        for shard in ("full-ui", "core", "editor"):
-            self.assertIn(f"shard: {shard}", linux_shard)
+        self.assertIn("shard: [full-ui, core, editor]", linux_shard)
+        self.assertIn("actions: read", linux_shard)
         self.assertIn("needs: [admit, qualify, build-linux-shard]", build)
         self.assertIn("needs.admit.result == 'success'", build)
         self.assertIn("needs: [admit, build, build-macos, build-macos-fallback, files]", sign)
@@ -363,8 +364,6 @@ class ReleaseWorkflow(unittest.TestCase):
                     self.assertNotIn("needs.admit.result == 'skipped'", job)
                     checkout = job.split("uses: actions/checkout@", 1)[1].split("      - name:", 1)[0]
                     self.assertRegex(checkout, r"\n          ref: \$\{\{ .*needs\.qualify\.outputs\.commit \}\}\n")
-                    for key in re.findall(r"^ +key: (.*sccache.*)$", job, re.MULTILINE):
-                        self.assertTrue(key.endswith("-" + chosen), key)
         self.assertIn(f"REF: {chosen}", release_jobs["build-linux-shard"])
         self.assertIn(f"REF: {chosen}", release_jobs["build"])
         for name in (*MACOS_SHARD_JOBS, "build-macos", "build-macos-fallback", "files"):
@@ -420,7 +419,8 @@ class ReleaseWorkflow(unittest.TestCase):
             (
                 job_name,
                 (
-                    "release-macos-sccache-v2-",
+                    f"release-macos-cargo-v1-{'ui' if '-ui-' in job_name else 'core'}-"
+                    f"{'macos-15' if job_name.endswith('-15') else 'macos-26'}-",
                     *(
                         ("release-macos-ghostty-vt-v1-zig0.17.1-", "install-macos.sh", "release-macos-sherpa-onnx-v1-")
                         if "-core-" in job_name
@@ -433,7 +433,7 @@ class ReleaseWorkflow(unittest.TestCase):
         for job_name, expected_keys in (
             ("build-linux-shard", (
                 "release-linux-rootfs-v1-",
-                "release-linux-sccache-v2-",
+                "release-linux-cargo-v1-${{ matrix.shard }}-",
                 "release-linux-ghostty-vt-v1-",
                 "release-linux-cef-v1-",
                 "release-linux-sherpa-onnx-v1-",
@@ -442,7 +442,7 @@ class ReleaseWorkflow(unittest.TestCase):
                 "release-smoke-rootfs-v1-",
                 "release-linux-rootfs-v1-",
                 "release-linux-cef-v1-",
-                "release-linux-sccache-v1-",
+                "release-linux-cargo-v1-monolithic-",
             )),
             *macos_shard_cache_expectations,
             ("publish", ("release-smoke-rootfs-v1-",)),
@@ -450,28 +450,61 @@ class ReleaseWorkflow(unittest.TestCase):
             job_text = jobs()[job_name]
             for key_prefix in expected_keys:
                 self.assertIn(key_prefix, job_text)
+            self.assertNotIn("sccache", job_text)
+            if job_name in MACOS_SHARD_JOBS:
+                install_block = job_text.split("- name: Install the release build toolchains", 1)[1].split("      - name:", 1)[0]
+                self.assertIn("USE_SCCACHE: 'false'", install_block)
             for block in job_text.split("      - name:")[1:]:
                 if "actions/cache/" in block:
                     self.assertIn("continue-on-error: true", block)
                     self.assertIn("@55cc8345863c7cc4c66a329aec7e433d2d1c52a9", block)
                     if job_name == "build":
                         self.assertIn("steps.reuse.outputs.valid != 'true'", block)
+
+        # Warm build outputs fail open, match warm_target.artifact_name, and are written
+        # only by main's qualification dispatches.
+        warm_expectations = [
+            ("build-linux-shard", "linux-full-ui", "release-warm-linux-${{ matrix.shard }}"),
+            ("build", "linux-monolithic", "release-warm-linux-monolithic"),
+            *(
+                (
+                    job_name,
+                    f"macos-{'15' if job_name.endswith('-15') else '26'}-{'ui' if '-ui-' in job_name else 'core'}",
+                    f"release-warm-macos-{'15' if job_name.endswith('-15') else '26'}-{'ui' if '-ui-' in job_name else 'core'}",
+                )
+                for job_name in MACOS_SHARD_JOBS
+            ),
+        ]
+        for job_name, sample_shard, expected_name in warm_expectations:
+            job_text = jobs()[job_name]
+            self.assertIn("actions: read", job_text)
+            start_block = job_text.split("- name: Start from main's build output", 1)[1].split("      - name:", 1)[0]
+            self.assertIn("continue-on-error: true", start_block)
+            self.assertIn("scripts/release-warm start", start_block)
+            pack_block = job_text.split("- name: Pack the build output for later runs", 1)[1].split("      - name:", 1)[0]
+            self.assertIn("continue-on-error: true", pack_block)
+            self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'", pack_block)
+            self.assertIn("scripts/release-warm keep", pack_block)
+            keep_block = job_text.split("- name: Keep the build output", 1)[1].split("      - name:", 1)[0]
+            self.assertIn("continue-on-error: true", keep_block)
+            self.assertIn(f"name: {expected_name}\n", keep_block)
+            self.assertIn("retention-days: 1", keep_block)
+            self.assertEqual(
+                expected_name.replace("${{ matrix.shard }}", sample_shard.split("-", 1)[1]),
+                warm_target.artifact_name(sample_shard, warm_target.RELEASE_WORKFLOW),
+            )
         self.assertIn("run: .github/release-runner-setup\n", jobs()["build-linux-shard"])
+        self.assertIn('rm -rf -- "$work/release-cache"\n', jobs()["build-linux-shard"])
+        self.assertIn("CAGENTS_RELEASE_TARGET_DIR: ${{ env.CAGENTS_WORK_ROOT }}/warm-target", jobs()["build-linux-shard"])
         self.assertIn("--build-shard \"$SHARD\" --timings-dir \"$TIMINGS_DIR\"", jobs()["build-linux-shard"])
         self.assertIn("name: linux-shard-${{ matrix.shard }}\n", jobs()["build-linux-shard"])
         self.assertIn("name: linux-cargo-timings-${{ matrix.shard }}\n", jobs()["build-linux-shard"])
         self.assertIn("overwrite: true", jobs()["build-linux-shard"])
         self.assertIn("--assemble-shards \"$SHARDS_DIR\"", jobs()["build"])
+        self.assertIn('rm -rf -- "$work/release-cache"\n', jobs()["build"])
+        self.assertIn("CAGENTS_RELEASE_TARGET_DIR:", jobs()["build"])
         for shard in ("full-ui", "core", "editor"):
             self.assertIn(f"name: linux-shard-{shard}\n", jobs()["build"])
-        self.assertIn(
-            "CAGENTS_RELEASE_SCCACHE_BIN: ${{ needs.build-linux-shard.result != 'success' && format('{0}/sccache-bin/sccache', env.CAGENTS_WORK_ROOT) || '' }}",
-            jobs()["build"],
-        )
-        self.assertIn(
-            "CAGENTS_RELEASE_SCCACHE_DIR: ${{ needs.build-linux-shard.result != 'success' && format('{0}/sccache', env.CAGENTS_WORK_ROOT) || '' }}",
-            jobs()["build"],
-        )
         self.assertIn("run: .github/release-runner-setup\n", jobs()["build"])
         for job_name in MACOS_SHARD_JOBS:
             shard_text = jobs()[job_name]
@@ -2393,6 +2426,194 @@ class ReleaseActions(unittest.TestCase):
         self.assertIn("!cancelled()", block)
         self.assertIn("needs.admit.result == 'success'", block)
         self.assertIn("needs.sign.result == 'success'", block)
+
+
+class ReleaseWarm(unittest.TestCase):
+    """Exercise release warm-start (`scripts/release-warm` and `scripts/warm_target.py`):
+    exported-source dating, builder invalidation, fallback shards, and trust boundaries."""
+
+    HOUR = 3600 * 10 ** 9
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="release-warm-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.now = 10 ** 18
+        self.runs = {}
+        self.git("init", "-q", "-b", "main")
+        self.write({"Cargo.toml": "v1\n", "src/lib.rs": "a\n", "src/unchanged.rs": "u\n"})
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+             "-c", "commit.gpgsign=false", *args],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def write(self, files):
+        for rel, content in files.items():
+            path = self.repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change")
+        return self.git("rev-parse", "HEAD")
+
+    def fake_github(self):
+        runs = self.runs
+
+        class Fake:
+            workflow = warm_target.RELEASE_WORKFLOW
+
+            def newest(self, lane, branch):
+                if lane not in runs:
+                    raise warm_target.Cold(f"no {lane}")
+                return runs[lane]
+
+            def download(self, kept, path):
+                import zipfile
+                with zipfile.ZipFile(path, "w") as packed:
+                    for file in kept.iterdir():
+                        packed.write(file, file.name)
+
+        return Fake()
+
+    def test_release_warm_dates_exported_source_reuses_target_and_invalidates_on_builder_change(self):
+        from unittest import mock
+        sha1 = self.git("rev-parse", "HEAD")
+        with mock.patch.object(warm_target.time, "time_ns", lambda: self.now):
+            t1, s1 = self.root / "t1", self.root / "s1/warm.json"
+            said1 = warm_target.start(
+                self.repo, t1, s1, "macos-15-ui", self.fake_github(),
+                renews=True, ref=sha1, date_root=False, builder="rustc-1.93 sdk-15", check_settings=False,
+            )
+            self.assertIn("building from nothing", said1)
+            (t1 / "release").mkdir(parents=True)
+            artifact = t1 / "release/cagents-ui"
+            artifact.write_text("bin")
+            os.utime(artifact, ns=(self.now + 10, self.now + 10))
+            (t1 / "cargo-timings").mkdir()
+            (t1 / "cargo-timings/report.html").write_text("timing")
+            kept1 = self.root / "kept-1"
+            warm_target.keep(t1, s1, kept1, sha1, left_out=("cargo-timings", "cargo-timings/*"))
+            self.runs["macos-15-ui"] = kept1
+
+            self.now += self.HOUR
+            sha2 = self.write({"src/lib.rs": "b\n"})
+            t2, s2 = self.root / "t2", self.root / "s2/warm.json"
+            said2 = warm_target.start(
+                self.repo, t2, s2, "macos-15-ui", self.fake_github(),
+                renews=True, ref=sha2, date_root=False, builder="rustc-1.93 sdk-15", check_settings=False,
+            )
+            self.assertIn(f"starting from main's output at {sha1}", said2)
+            self.assertTrue((t2 / "release/cagents-ui").is_file())
+            self.assertFalse((t2 / "cargo-timings").exists())
+
+            # Exported source gets dated via `scripts/release-warm date`: unchanged files stay older
+            # than the cached binary, while modified src/lib.rs is newer.
+            exported = self.root / "export"
+            exported.mkdir()
+            archive = subprocess.run(["git", "-C", str(self.repo), "archive", sha2], check=True, capture_output=True)
+            subprocess.run(["tar", "-xmf", "-", "-C", str(exported)], input=archive.stdout, check=True)
+            res = subprocess.run(
+                [sys.executable, "-I", "-B", str(ROOT / "scripts/release-warm"), "date", str(exported), str(s2)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            built_ns = (t2 / "release/cagents-ui").stat().st_mtime_ns
+            self.assertLess((exported / "src/unchanged.rs").stat().st_mtime_ns, built_ns)
+            self.assertLess((exported / "Cargo.toml").stat().st_mtime_ns, built_ns)
+            self.assertGreater((exported / "src/lib.rs").stat().st_mtime_ns, built_ns)
+
+            # Fallback shard lets linux-monolithic reuse linux-full-ui when no monolithic cache exists.
+            t3, s3 = self.root / "t3", self.root / "s3/warm.json"
+            said3 = warm_target.start(
+                self.repo, t3, s3, "linux-monolithic", self.fake_github(),
+                renews=True, ref=sha2, date_root=False, builder="rustc-1.93 sdk-15",
+                check_settings=False, fallback_lanes=("macos-15-ui",),
+            )
+            self.assertIn(f"starting from main's output at {sha1}", said3)
+            self.assertTrue((t3 / "release/cagents-ui").is_file())
+
+            # Builder change refuses without unpacking, falls through to a matching fallback,
+            # and clears any pre-existing target directory on a cold start.
+            t4, s4 = self.root / "t4", self.root / "s4/warm.json"
+            t4.mkdir()
+            (t4 / "stale").write_text("old")
+            with mock.patch.object(warm_target, "unpack", wraps=warm_target.unpack) as unpack_spy:
+                said4 = warm_target.start(
+                    self.repo, t4, s4, "macos-15-ui", self.fake_github(),
+                    renews=True, ref=sha2, date_root=False, builder="rustc-1.93 sdk-26", check_settings=False,
+                )
+            self.assertEqual(unpack_spy.call_count, 0)
+            self.assertIn("building from nothing: the builder changed", said4)
+            self.assertFalse(t4.exists())
+
+            # When primary shard has a mismatched builder, start falls through to fallback_lanes
+            # without unpacking the mismatched primary shard.
+            t_other, s_other = self.root / "t-other", self.root / "s-other/warm.json"
+            warm_target.start(
+                self.repo, t_other, s_other, "linux-monolithic", self.fake_github(),
+                renews=True, ref=sha1, date_root=False, builder="rustc-1.93 sdk-26", check_settings=False,
+            )
+            (t_other / "release").mkdir(parents=True)
+            (t_other / "release/other").write_text("sdk26")
+            kept_other = self.root / "kept-other"
+            warm_target.keep(t_other, s_other, kept_other, sha1)
+            self.runs["linux-monolithic"] = kept_other
+
+            t5, s5 = self.root / "t5", self.root / "s5/warm.json"
+            with mock.patch.object(warm_target, "unpack", wraps=warm_target.unpack) as unpack_spy:
+                said5 = warm_target.start(
+                    self.repo, t5, s5, "linux-monolithic", self.fake_github(),
+                    renews=True, ref=sha2, date_root=False, builder="rustc-1.93 sdk-15",
+                    check_settings=False, fallback_lanes=("macos-15-ui",),
+                )
+            self.assertEqual(unpack_spy.call_count, 1)
+            self.assertIn(f"starting from main's output at {sha1}", said5)
+            self.assertTrue((t5 / "release/cagents-ui").is_file())
+            self.assertFalse((t5 / "release/other").exists())
+
+            # Unsafe traversal paths and intermediate symlinks in warm state are refused.
+            bad_state = self.root / "bad.json"
+            bad_state.write_text(json.dumps({"format": warm_target.FORMAT, "files": {"../escape": ["id", self.now]}}))
+            with self.assertRaises(ValueError):
+                warm_target.give_state(exported, bad_state)
+
+            outside = self.root / "outside"
+            outside.mkdir()
+            (outside / "victim").write_text("v")
+            (exported / "linkdir").symlink_to(outside)
+            link_state = self.root / "link.json"
+            link_state.write_text(json.dumps({"format": warm_target.FORMAT, "files": {"linkdir/victim": ["id", self.now]}}))
+            with self.assertRaises(ValueError):
+                warm_target.give_state(exported, link_state)
+
+    def test_release_warm_github_accepts_only_main_workflow_dispatch_from_release_workflow(self):
+        artifact = {"id": 7, "expired": False, "created_at": "2026-12-25T10:00:00Z",
+                    "workflow_run": {"id": 9, "head_branch": "main", "repository_id": 1, "head_repository_id": 1}}
+        run = {"event": "workflow_dispatch", "path": f"{warm_target.RELEASE_WORKFLOW}@refs/heads/main"}
+
+        def newest(art, meta):
+            gh = warm_target.GitHub("o/r", warm_target.RELEASE_WORKFLOW)
+            gh.read = lambda path: meta if path == "actions/runs/9" else {"artifacts": [art]}
+            return gh.newest("macos-15-ui", "main")
+
+        self.assertEqual(newest(artifact, run)["id"], 7)
+        of = artifact["workflow_run"]
+        for bad_art, bad_run in (
+            (artifact | {"expired": True}, run),
+            (artifact | {"workflow_run": of | {"head_branch": "feature"}}, run),
+            (artifact | {"workflow_run": of | {"head_repository_id": 2}}, run),
+            (artifact | {"workflow_run": of | {"repository_id": None, "head_repository_id": None}}, run),
+            (artifact, run | {"event": "pull_request"}),
+            (artifact, run | {"event": "push"}),
+            (artifact, run | {"path": ".github/workflows/rust.yml"}),
+        ):
+            with self.assertRaises(warm_target.Cold):
+                newest(bad_art, bad_run)
 
 
 if __name__ == "__main__":

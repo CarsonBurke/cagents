@@ -76,6 +76,7 @@ verify_prepared() {
 
 install_toolchains() {
     local install_zig=${INSTALL_ZIG:-true}
+    local use_sccache=${USE_SCCACHE:-true}
     local sccache_size=${SCCACHE_SIZE:-1500M}
     local zig_name archive sccache_name sccache_archive
     test "$(uname -m)" = arm64
@@ -85,8 +86,8 @@ install_toolchains() {
         "$(xcrun --show-sdk-version 2>/dev/null || echo unknown)" \
         "$(sed -n 's/^MINIMUM_MACOS_MAJOR=//p' install-macos.sh)"
     cargo --version  # rustup reads the pinned rust-toolchain.toml
-    if [[ ${MACOS_SCCACHE_OUTCOME:-} != success ]]; then
-        rm -rf -- "$RUNNER_TEMP/sccache-cache" ~/.cargo/registry/cache ~/.cargo/registry/index ~/.cargo/git/db
+    if [[ ${MACOS_CARGO_OUTCOME:-${MACOS_SCCACHE_OUTCOME:-}} != success ]]; then
+        rm -rf -- ~/.cargo/registry/cache ~/.cargo/registry/index ~/.cargo/registry/src ~/.cargo/git/db ~/.cargo/git/checkouts
     fi
     if [[ $install_zig == true ]]; then
         if [[ ${MACOS_GHOSTTY_OUTCOME:-} != success ]]; then
@@ -105,22 +106,27 @@ install_toolchains() {
         printf '%s\n' "$RUNNER_TEMP/$zig_name" >> "$GITHUB_PATH"
         rm -f -- "$archive"
     fi
-    sccache_name="sccache-v$SCCACHE_VERSION-aarch64-apple-darwin"
-    sccache_archive="$RUNNER_TEMP/$sccache_name.tar.gz"
-    curl --disable --proto '=https' --tlsv1.2 --fail --location \
-        "https://github.com/mozilla/sccache/releases/download/v$SCCACHE_VERSION/$sccache_name.tar.gz" \
-        --output "$sccache_archive"
-    printf '%s  %s\n' "$SCCACHE_SHA256" "$sccache_archive" | shasum -a 256 --check --strict
-    mkdir -p "$RUNNER_TEMP/sccache-bin" "$RUNNER_TEMP/sccache-cache"
-    tar -xzf "$sccache_archive" -C "$RUNNER_TEMP/sccache-bin" --strip-components=1 "$sccache_name/sccache"
-    chmod 0755 "$RUNNER_TEMP/sccache-bin/sccache"
-    rm -f -- "$sccache_archive"
-    {
-        printf 'RUSTC_WRAPPER=%s\n' "$RUNNER_TEMP/sccache-bin/sccache"
-        printf 'SCCACHE_DIR=%s\n' "$RUNNER_TEMP/sccache-cache"
-        printf 'SCCACHE_CACHE_SIZE=%s\n' "$sccache_size"
-        printf 'SCCACHE_IDLE_TIMEOUT=0\n'
-    } >> "$GITHUB_ENV"
+    if [[ $use_sccache == true ]]; then
+        if [[ ${MACOS_SCCACHE_OUTCOME:-} != success ]]; then
+            rm -rf -- "$RUNNER_TEMP/sccache-cache"
+        fi
+        sccache_name="sccache-v$SCCACHE_VERSION-aarch64-apple-darwin"
+        sccache_archive="$RUNNER_TEMP/$sccache_name.tar.gz"
+        curl --disable --proto '=https' --tlsv1.2 --fail --location \
+            "https://github.com/mozilla/sccache/releases/download/v$SCCACHE_VERSION/$sccache_name.tar.gz" \
+            --output "$sccache_archive"
+        printf '%s  %s\n' "$SCCACHE_SHA256" "$sccache_archive" | shasum -a 256 --check --strict
+        mkdir -p "$RUNNER_TEMP/sccache-bin" "$RUNNER_TEMP/sccache-cache"
+        tar -xzf "$sccache_archive" -C "$RUNNER_TEMP/sccache-bin" --strip-components=1 "$sccache_name/sccache"
+        chmod 0755 "$RUNNER_TEMP/sccache-bin/sccache"
+        rm -f -- "$sccache_archive"
+        {
+            printf 'RUSTC_WRAPPER=%s\n' "$RUNNER_TEMP/sccache-bin/sccache"
+            printf 'SCCACHE_DIR=%s\n' "$RUNNER_TEMP/sccache-cache"
+            printf 'SCCACHE_CACHE_SIZE=%s\n' "$sccache_size"
+            printf 'SCCACHE_IDLE_TIMEOUT=0\n'
+        } >> "$GITHUB_ENV"
+    fi
 }
 
 export_clean_source() {
@@ -135,8 +141,24 @@ export_clean_source() {
     if [[ -z ${CAGENTS_SHERPA_ONNX_CACHE_DIR:-} ]]; then unset CAGENTS_SHERPA_ONNX_CACHE_DIR; fi
     if [[ -z ${CAGENTS_RELEASE_CARGO_TIMINGS_DIR:-} ]]; then unset CAGENTS_RELEASE_CARGO_TIMINGS_DIR; fi
     source="$RUNNER_TEMP/macos-source"
+    rm -rf -- "$source"
     mkdir "$source"
-    git archive "$COMMIT" | tar -xf - -C "$source"
+    # Extract with current wall-clock mtimes (-m) so a missing or failed warm
+    # state fails safe into a full rebuild rather than reusing older artifacts
+    # against historical git-archive committer timestamps.
+    git archive "$COMMIT" | tar -xmf - -C "$source"
+    if [[ -n ${CAGENTS_RELEASE_WARM_STATE:-} ]]; then
+        if [[ -f $CAGENTS_RELEASE_WARM_STATE ]]; then
+            if ! python3 -I -B scripts/release-warm date "$source" "$CAGENTS_RELEASE_WARM_STATE"; then
+                printf '%s: warning: could not apply warm source times; discarding warm target\n' "$PROGRAM" >&2
+                if [[ -n ${CARGO_TARGET_DIR:-} ]]; then
+                    rm -rf -- "$CARGO_TARGET_DIR"
+                fi
+            fi
+        elif [[ -n ${CARGO_TARGET_DIR:-} && -d $CARGO_TARGET_DIR ]]; then
+            rm -rf -- "$CARGO_TARGET_DIR"
+        fi
+    fi
     EXPORTED_VERSION=$version
     EXPORTED_SOURCE=$source
 }
@@ -148,6 +170,7 @@ build_shard() {
         cd "$EXPORTED_SOURCE"
         VERSION="$EXPORTED_VERSION" scripts/package-macos --stage-only "$RUNNER_TEMP/macos-shard" --subset "$SHARD"
     )
+    sysctl vm.swapusage 2>/dev/null || :
 }
 
 package_release() {
@@ -162,7 +185,15 @@ package_release() {
             VERSION="$EXPORTED_VERSION" scripts/package-macos --dmg --output "$RUNNER_TEMP/macos-dist"
         fi
     )
+    sysctl vm.swapusage 2>/dev/null || :
     echo "version=$EXPORTED_VERSION" >> "$GITHUB_OUTPUT"
+}
+
+warm_builder() {
+    local floor sdk
+    floor=$(sed -n 's/^MINIMUM_MACOS_MAJOR=//p' install-macos.sh)
+    sdk=$(xcrun --show-sdk-version 2>/dev/null || sw_vers -productVersion)
+    printf '%s macos-floor-%s sdk-%s\n' "$(rustc --version)" "$floor" "$sdk"
 }
 
 verify_dmg() {
@@ -173,8 +204,9 @@ case ${1:-} in
     verify-prepared) (($# == 1)) || fail 'usage: verify-prepared'; verify_prepared ;;
     _verify-prepared-inner) (($# == 1)) || fail 'usage: _verify-prepared-inner'; verify_prepared_inner ;;
     install-toolchains) (($# == 1)) || fail 'usage: install-toolchains'; install_toolchains ;;
+    warm-builder) (($# == 1)) || fail 'usage: warm-builder'; warm_builder ;;
     build-shard) (($# == 1)) || fail 'usage: build-shard'; build_shard ;;
     package) (($# == 1)) || fail 'usage: package'; package_release ;;
     verify-dmg) (($# == 1)) || fail 'usage: verify-dmg'; verify_dmg ;;
-    *) fail 'usage: release-macos-steps <verify-prepared|install-toolchains|build-shard|package|verify-dmg>' ;;
+    *) fail 'usage: release-macos-steps <verify-prepared|install-toolchains|warm-builder|build-shard|package|verify-dmg>' ;;
 esac
