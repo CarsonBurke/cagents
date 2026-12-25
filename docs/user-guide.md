@@ -2770,8 +2770,8 @@ scripts/run-ceditor-development /path/to/project   # isolated development identi
   manager, opens its paths in that window and raises it instead of starting
   a second editor. A file or folder already open comes forward in its tab.
   `ceditor --wait` (`-w`, or `--new-instance`) opens its paths in a window of
-  their own and returns when that closes, which it does with its last tab. The
-  window doesn't reopen or save the saved tabs, takes no later launch's paths,
+  their own and returns when that closes, which it does with its last tab, or
+  once you dismiss a notice that came up meanwhile. The window doesn't reopen or save the saved tabs, takes no later launch's paths,
   and asks about unsaved files and untitled notes before it closes. A tool that
   waits for its editor to close, such as `git commit` through `EDITOR` or
   `GIT_EDITOR`, needs `ceditor --wait`, since a plain `ceditor` returns once the
