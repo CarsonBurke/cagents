@@ -228,7 +228,10 @@ impl Page {
             format!("This may have been sent: {UNHEARD}")
         } else {
             // The answer can be what was lost, once it had arrived.
-            format!("This may not have arrived: {}", design::failure_cause(error))
+            format!(
+                "This may not have arrived: {}",
+                design::failure_cause(error)
+            )
         };
         let mut row = vec![
             design::caption(trouble)
