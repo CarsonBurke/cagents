@@ -936,7 +936,7 @@ fn list(
     let named = arguments
         .project
         .as_ref()
-        .map(|project| super::format::shell_word(&project.display().to_string()));
+        .map(|project| project.display().to_string());
     let scope = match (arguments.project, placed.clone()) {
         (Some(project), _) => Scope::Project(super::project_argument(project)?),
         (None, Some(repository)) => Scope::Project(repository),
@@ -1054,7 +1054,7 @@ struct Listing<'a> {
     column: Option<Column>,
     limit: usize,
     program: &'a str,
-    /// `--project`'s value, quoted for the shell.
+    /// `--project`'s value, as given to the command.
     project: Option<&'a str>,
     all: bool,
     placed: bool,
@@ -1519,9 +1519,13 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
             None => format!("(project {name})"),
         });
     }
+    let format_project = |value: &str| {
+        let separator = if value.starts_with('-') { '=' } else { ' ' };
+        format!(" --project{separator}{}", super::format::shell_word(value))
+    };
     let program = listing.program;
     let projects = match (listing.project, listing.all) {
-        (Some(project), _) => format!(" --project {project}"),
+        (Some(project), _) => format_project(project),
         (None, true) => " --all".into(),
         (None, false) => String::new(),
     };
@@ -1546,12 +1550,33 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
             "lists a whole column",
         )),
     }
-    // A command looks for a card in this directory's project unless told
-    // otherwise.
+    let project_flag = |project: &cagents::work::Project| {
+        let value = if board
+            .projects
+            .iter()
+            .filter(|other| other.name.eq_ignore_ascii_case(&project.name))
+            .count()
+            > 1
+        {
+            project
+                .root
+                .as_deref()
+                .unwrap_or(project.repository.as_path())
+                .display()
+                .to_string()
+        } else {
+            project.name.clone()
+        };
+        format_project(&value)
+    };
+    // `work show` and `work rm CARD` look in this directory's project when
+    // placed, or across every open project otherwise (which is unambiguous only
+    // when just one project is open). `work rm --landed` refuses to run without
+    // a project unless placed in one or given `--project`.
     let project = match (single, listing.project) {
-        (_, Some(project)) => format!(" --project {project}"),
-        (Some(project), None) if listing.all => {
-            format!(" --project {}", super::format::shell_word(&project.name))
+        (_, Some(project)) => format_project(project),
+        (Some(project), None) if listing.all || (!listing.placed && board.projects.len() > 1) => {
+            project_flag(project)
         }
         (Some(_), None) => String::new(),
         (None, None) => " --project PROJECT".into(),
@@ -1568,16 +1593,22 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
     if columns.contains(&Column::Landed) {
         let landed = |item: &&Item| item.column == Column::Landed && item.worktree.is_some();
         let several = board.items.iter().filter(landed).count() > 1;
-        steps.push(if several && single.is_some() {
-            (
-                format!("{program} work rm --landed{project} --dry-run"),
-                "shows which landed worktrees can all go",
-            )
-        } else {
-            (
+        steps.push(match (several, single) {
+            (true, Some(only)) => {
+                let landed_project = match listing.project {
+                    Some(project) => format_project(project),
+                    None if listing.placed => String::new(),
+                    None => project_flag(only),
+                };
+                (
+                    format!("{program} work rm --landed{landed_project} --dry-run"),
+                    "shows which landed worktrees can all go",
+                )
+            }
+            _ => (
                 format!("{program} work rm CARD{project} --dry-run"),
                 "shows what removing a landed worktree loses",
-            )
+            ),
         });
     }
     if !notes.is_empty() {
