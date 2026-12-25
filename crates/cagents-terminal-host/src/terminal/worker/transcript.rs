@@ -12,23 +12,85 @@ use std::{
 /// never stops printing doesn't keep the disk busy.
 const FULL_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How much of a transcript's end is looked up in what its terminal printed.
+/// Only a program that prints the same over and over repeats that much. Then
+/// the last repeat counts as recorded, so none is recorded twice.
+const COMPARED: usize = 4 << 10;
+/// Has that much in it whatever sizes it names in between.
+const COMPARED_READ: u64 = 64 << 10;
+
 pub(super) struct TranscriptOptions {
     pub(super) path: PathBuf,
     pub(super) max_bytes: u64,
 }
 
+/// The newest output of a terminal that another process had before this one.
+pub(super) struct Printed {
+    pub(super) bytes: Vec<u8>,
+    /// Older output than `bytes` is no longer known.
+    pub(super) cut: bool,
+}
+
 impl TranscriptOptions {
+    /// Records first what is missing of `printed`: whoever had the terminal
+    /// may have ended with it still in its hands.
     pub(super) fn start(
         self,
         terminal: TerminalId,
         published: &PublishedState,
+        printed: Option<Printed>,
     ) -> Result<TranscriptWriter, String> {
+        let path = self.path.clone();
         let mut writer = TranscriptWriter::start(self.path, terminal, self.max_bytes)?;
         if let Some(location) = writer.location.take() {
             let _ = published.transcript_location.set(location);
         }
+        if let Some(printed) = printed {
+            match prior_output::last_recorded(&path, COMPARED_READ) {
+                Ok((cut, recorded)) => match unrecorded(&recorded, cut, &printed) {
+                    Some(missing) if missing.is_empty() => {}
+                    Some(missing) => {
+                        tracing::info!(%terminal, bytes = missing.len(), "recording terminal output that the daemon before this one didn't get to");
+                        let _ = writer.send(missing);
+                    }
+                    None => {
+                        tracing::debug!(%terminal, "can't tell where recorded terminal output ends");
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(%error, %terminal, "could not read recorded terminal output");
+                }
+            }
+        }
         Ok(writer)
     }
+}
+
+/// What of `printed` came after `recorded`, the end of the terminal's
+/// transcript, which lacks its start if `cut`. `None` if that can't be told.
+fn unrecorded(recorded: &[u8], cut: bool, printed: &Printed) -> Option<Vec<u8>> {
+    // The transcript names the terminal's sizes in between.
+    let recorded = without_sizes(recorded);
+    let mut bytes = without_sizes(&printed.bytes);
+    let (recorded, cut) = match recorded.strip_prefix(TRANSCRIPT_TRUNCATED_MARKER) {
+        Some(rest) => (rest, true),
+        None => (recorded.as_slice(), cut),
+    };
+    let end = &recorded[recorded.len().saturating_sub(COMPARED)..];
+    let both_whole = !cut && !printed.cut && end.len() == recorded.len();
+    let through = if both_whole && bytes.starts_with(end) {
+        end.len()
+    } else if let Some(at) = memchr::memmem::rfind(&bytes, end) {
+        at + end.len()
+    } else if !printed.cut {
+        // It may open with output from before `printed` began.
+        (1..=end.len().min(bytes.len()))
+            .rev()
+            .find(|&shared| end.ends_with(&bytes[..shared]))?
+    } else {
+        return None;
+    };
+    Some(bytes.split_off(through))
 }
 
 pub(super) struct TranscriptWriter {
@@ -75,6 +137,20 @@ pub(super) fn opening_size(printed: &[u8]) -> Option<(usize, (u16, u16))> {
     let (columns, rows) = std::str::from_utf8(&size[..end]).ok()?.split_once('x')?;
     let within = |text: &str| text.parse().ok().filter(|size| (1..=2000).contains(size));
     Some((SIZE.len() + end + 1, (within(columns)?, within(rows)?)))
+}
+
+/// `printed` without the sizes it names.
+fn without_sizes(printed: &[u8]) -> Vec<u8> {
+    let mut text = Vec::with_capacity(printed.len());
+    let mut from = 0;
+    for at in memchr::memmem::find_iter(printed, SIZE) {
+        if let Some((length, _)) = opening_size(&printed[at..]) {
+            text.extend_from_slice(&printed[from..at]);
+            from = at + length;
+        }
+    }
+    text.extend_from_slice(&printed[from..]);
+    text
 }
 
 /// The last size `printed` names, as it names it.
@@ -478,6 +554,212 @@ impl Log<'_> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_transcript_lacks_what_follows_its_end_in_what_was_printed() {
+        let lines = |lines: std::ops::Range<usize>| -> Vec<u8> {
+            lines
+                .flat_map(|line| format!("line {line}\r\n").into_bytes())
+                .collect()
+        };
+        let missing = |recorded: &[u8], cut, bytes: &[u8], older| {
+            let printed = Printed {
+                bytes: bytes.to_vec(),
+                cut: older,
+            };
+            unrecorded(recorded, cut, &printed).map(|missing| String::from_utf8(missing).unwrap())
+        };
+        let text = |bytes: Vec<u8>| Some(String::from_utf8(bytes).unwrap());
+        let nothing = Some(String::new());
+        let all = lines(0..3000);
+
+        // Its start is long gone on both sides, or on one.
+        assert_eq!(missing(&lines(900..3000), true, &all, true), nothing);
+        assert_eq!(
+            missing(&lines(900..2990), true, &all, true),
+            text(lines(2990..3000))
+        );
+        assert_eq!(
+            missing(&lines(0..2990), false, &all, false),
+            text(lines(2990..3000))
+        );
+        // The end of a line was written, and a size and a cut on the way.
+        let half = lines(0..2990).len() - 4;
+        assert_eq!(
+            missing(&all[..half], false, &all, true),
+            text(all[half..].to_vec())
+        );
+        let sized = [
+            TRANSCRIPT_TRUNCATED_MARKER,
+            b"\x1b]7717;cagents-size=80x24\x07",
+            &lines(2900..2950),
+            b"\x1b]7717;cagents-size=100x30\x07",
+            &lines(2950..2990),
+            b"\x1b]7717;cagents-size=80x24\x07",
+        ]
+        .concat();
+        assert_eq!(missing(&sized, false, &all, true), text(lines(2990..3000)));
+
+        // All a terminal ever printed, which ends as it began.
+        let prompts = b"$ ls\r\na\r\n$ ";
+        assert_eq!(missing(b"", false, prompts, false), text(prompts.to_vec()));
+        assert_eq!(
+            missing(b"$ ", false, prompts, false),
+            text(prompts[2..].to_vec())
+        );
+        assert_eq!(missing(prompts, false, prompts, false), nothing);
+        // It was recorded before the output that is known began.
+        let earlier = [b"earlier\r\n".as_slice(), &prompts[..6]].concat();
+        assert_eq!(
+            missing(&earlier, false, prompts, false),
+            text(prompts[6..].to_vec())
+        );
+
+        // Whatever can't be placed isn't recorded twice.
+        assert_eq!(missing(b"something else\r\n", false, &all, true), None);
+        assert_eq!(missing(b"something else", false, &all, false), None);
+        assert_eq!(missing(b"", false, &all, true), nothing);
+        assert_eq!(
+            missing(&lines(0..500), true, &lines(1000..3000), true),
+            None
+        );
+    }
+
+    /// A full transcript is written every few seconds, so a daemon that is
+    /// killed has the newest output still in its hands.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_next_daemon_records_what_a_killed_one_had_in_its_hands() {
+        use super::super::{
+            tests::{shell_session, wait_for_text},
+            typed_crash_tests::Holders,
+        };
+        const FIXTURE: &str = "CAGENTS_TRANSCRIPT_CRASH_FIXTURE";
+        const NAME: &str = "terminal::worker::transcript::tests::the_next_daemon_records_what_a_killed_one_had_in_its_hands";
+
+        if let Some(directory) = std::env::var_os(FIXTURE) {
+            let directory = PathBuf::from(directory);
+            let path = directory.join("terminal.log");
+            let name = Uuid::new_v4().to_string();
+            let proof = crate::model::HostSessionProof {
+                host_session_id: crate::model::HostSessionId::new(name.clone()),
+                boot_id: crate::daemon::read_boot_id().unwrap(),
+                host_incarnation: crate::model::HostIncarnation::new(name),
+            };
+            let paths = crate::daemon::RuntimePaths::discover().unwrap();
+            let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+            let holders = paths.directory.join("holders");
+            let records = crate::terminal::holder::discover(&holders, &proof.boot_id).unwrap();
+            let (mut recovery, adoption) = if let [record] = records.as_slice() {
+                let socket = crate::terminal::holder::socket(&holders, record.terminal);
+                let (mut recovery, _) = holder::inspect(&socket, record, &proof).unwrap();
+                recovery.previous_sources.push(recovery.source.clone());
+                (recovery, Some(socket))
+            } else {
+                let mut source = shell_session(
+                    "stty -echo; echo ready; i=0; while read -r last; do \
+                     while [ $i -lt $last ]; do i=$((i+1)); echo \"line $i\"; done; done",
+                );
+                source.transcript_path = Some(path.clone());
+                (
+                    crate::terminal::holder::Recovery {
+                        source,
+                        previous_sources: Vec::new(),
+                        relaunches: Vec::new(),
+                        options: crate::terminal::TerminalSpawnOptions::default(),
+                        execution_environment: None,
+                        execution_recipe: None,
+                        archived_history: None,
+                    },
+                    None,
+                )
+            };
+            recovery.source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+                host_session_id: proof.host_session_id,
+                boot_id: proof.boot_id,
+                host_incarnation: proof.host_incarnation,
+            };
+            let first = adoption.is_none();
+            let handle = TerminalHandle::spawn(
+                recovery.source.clone(),
+                TerminalConfig {
+                    holder_recovery: Some(recovery),
+                    adoption,
+                    transcript_max_bytes: 8192,
+                    ..TerminalConfig::default()
+                },
+                |_| {},
+            )
+            .unwrap();
+            if first {
+                wait_for_text(&handle, "ready");
+                handle.input(b"2000\n").unwrap();
+                crate::test_timing::eventually("a full transcript", || {
+                    fs::read(&path)
+                        .is_ok_and(|recorded| recorded.starts_with(TRANSCRIPT_TRUNCATED_MARKER))
+                });
+                handle.input(b"2020\n").unwrap();
+                wait_for_text(&handle, "line 2020");
+                fs::write(directory.join("shown"), "").unwrap();
+                loop {
+                    thread::park();
+                }
+            }
+            wait_for_text(&handle, "line 2020");
+            handle.input(b"2040\n").unwrap();
+            wait_for_text(&handle, "line 2040");
+            handle.preserve_for_restart().unwrap();
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let _holders = Holders::under(directory.path());
+        let daemon = || {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", directory.path())
+                .env("XDG_RUNTIME_DIR", directory.path())
+                .env(FIXTURE, directory.path())
+                .spawn()
+                .unwrap()
+        };
+        let recorded = || {
+            let recorded = fs::read(directory.path().join("terminal.log")).unwrap();
+            String::from_utf8(without_sizes(&recorded)).unwrap()
+        };
+        let mut killed = daemon();
+        let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+        while !directory.path().join("shown").exists() {
+            let ended = killed.try_wait().unwrap();
+            if ended.is_some() || Instant::now() >= deadline {
+                let _ = killed.kill();
+                let _ = killed.wait();
+                panic!("the first daemon never showed its output: {ended:?}");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        killed.kill().unwrap();
+        killed.wait().unwrap();
+        println!(
+            "the killed daemon {} its last line",
+            if recorded().contains("line 2020\r\n") {
+                "recorded"
+            } else {
+                "didn't record"
+            }
+        );
+
+        assert!(daemon().wait().unwrap().success());
+        let recorded = recorded();
+        let kept = recorded
+            .strip_prefix(std::str::from_utf8(TRANSCRIPT_TRUNCATED_MARKER).unwrap())
+            .unwrap();
+        let printed: String = (1..=2040).map(|line| format!("line {line}\r\n")).collect();
+        assert!(kept.contains("line 2000\r\n"));
+        assert!(printed.ends_with(kept), "{kept}");
+    }
 
     #[test]
     fn crash_between_write_and_truncate_recovers_staged_and_preserves_inode() {
