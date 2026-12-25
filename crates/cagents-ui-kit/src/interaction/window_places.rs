@@ -16,7 +16,7 @@ use std::{
 };
 
 use cosmic::iced::advanced::{
-    Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
+    Clipboard, Layout, Shell, Widget, input_method, layout, overlay, renderer,
     widget::{Id, Operation, Tree, operation, tree},
 };
 use cosmic::iced::{Event, Length, Rectangle, Size, Vector, keyboard, mouse, touch, window};
@@ -181,7 +181,7 @@ struct Visit<'a, F> {
     see: &'a mut F,
 }
 
-impl<F: FnMut(Seen<'_>)> Operation for Visit<'_, F> {
+impl<F: FnMut(Seen<'_>) + Send> Operation for Visit<'_, F> {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
         if !std::mem::take(&mut self.skipping) {
             operate(self);
@@ -226,7 +226,7 @@ impl<Message> WindowPlaces<'_, Message> {
         tree: &mut Tree,
         layout: Layout<'_>,
         renderer: &Renderer,
-        mut see: impl FnMut(Seen<'_>),
+        mut see: impl FnMut(Seen<'_>) + Send,
     ) {
         self.content.as_widget_mut().operate(
             &mut tree.children[0],
@@ -328,16 +328,23 @@ impl<Message> WindowPlaces<'_, Message> {
 /// Whether the person does something with `event` that a list or the keyboard
 /// could move by.
 fn uses(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::Keyboard(keyboard::Event::KeyPressed { .. })
-            | Event::Mouse(
-                mouse::Event::WheelScrolled { .. }
-                    | mouse::Event::ButtonPressed(_)
-                    | mouse::Event::ButtonReleased(_)
-            )
-            | Event::Touch(touch::Event::FingerPressed { .. } | touch::Event::FingerLifted { .. })
-    )
+    match event {
+        // Without a word, an input method says only that it is there.
+        Event::InputMethod(input_method::Event::Preedit(text, _)) => !text.is_empty(),
+        event => matches!(
+            event,
+            Event::Keyboard(keyboard::Event::KeyPressed { .. })
+                | Event::InputMethod(input_method::Event::Commit(_))
+                | Event::Mouse(
+                    mouse::Event::WheelScrolled { .. }
+                        | mouse::Event::ButtonPressed(_)
+                        | mouse::Event::ButtonReleased(_)
+                )
+                | Event::Touch(
+                    touch::Event::FingerPressed { .. } | touch::Event::FingerLifted { .. }
+                )
+        ),
+    }
 }
 
 /// Whether a list or the keyboard may have moved once `event` was handled. A
@@ -347,6 +354,7 @@ fn may_move(event: &Event) -> bool {
         Event::Keyboard(keyboard::Event::KeyPressed { text, .. }) => {
             (text.as_ref()).is_none_or(|text| text.chars().all(char::is_control))
         }
+        Event::InputMethod(_) => false,
         event => uses(event),
     }
 }

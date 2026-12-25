@@ -2,9 +2,12 @@
 //! too, but only after a second or so, and in two separate saves.
 
 use super::*;
+use crate::model::ChannelId;
 
 /// A [`Carry`].
 pub(super) const VIEW: &str = "window.view";
+/// A [`Strip`]. Apart from the view, as it moves with every frame of a scroll.
+pub(super) const STRIP: &str = "window.strip";
 
 #[derive(Serialize)]
 struct Carry<'a> {
@@ -17,6 +20,15 @@ struct Carry<'a> {
 struct Found {
     view: Option<serde_json::Value>,
     place: Place,
+}
+
+/// How far the strip that the window shows is scrolled.
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Strip {
+    offset: Option<f32>,
+    /// It is the workspace's, and not the channel's or worktree's.
+    slots: bool,
 }
 
 /// Which strip the window shows, and the panes focused in it.
@@ -86,9 +98,21 @@ impl State {
         if missed {
             return None;
         }
-        let view = WindowView::read(found.view?)
-            .inspect_err(|error| tracing::warn!(%error, "could not read a carried window view"))
+        let mut view = WindowView::read(found.view?)
+            .inspect_err(|error| {
+                // Its words would quote the view.
+                let (line, column) = (error.line(), error.column());
+                tracing::warn!(line, column, "could not read a carried window view");
+            })
             .ok()?;
+        if let Some((strip, false)) = self.found.take::<Strip>(CarriedKey::Window, STRIP)
+            && let Some(offset) = strip.offset
+        {
+            let Place {
+                channel, worktree, ..
+            } = &found.place;
+            view.scroll_strip(strip.slots, *channel, worktree.as_deref(), offset);
+        }
         found.place.show(workspace);
         Some(view)
     }
@@ -96,12 +120,19 @@ impl State {
 
 impl Cagents {
     pub(super) fn carry_view(&mut self) {
+        let strip = Strip {
+            offset: Some(self.workspace.camera().offset()),
+            slots: self.slots_ui.installed,
+        };
+        if self.carried.strip.replace(strip) != Some(strip) {
+            self.carried.set(CarriedKey::Window, STRIP, Some(&strip));
+        }
         let stamp = self.window_view_stamp();
         let same = self.carried.view.replace(stamp) == Some(stamp);
         if same && cfg!(not(test)) {
             return;
         }
-        let view = self.capture_window_view();
+        let view = self.capture_view_but_strip();
         let carry = Carry {
             view: Whole(&view),
             place: self.shown_place(),
@@ -190,6 +221,10 @@ mod tests {
         assert_eq!(view.settings_search, "theme");
         assert_eq!(workspace.active_channel, Some(channel));
         assert_eq!(workspace.focused, Some(in_channel));
+        assert_eq!(
+            view.channel_offsets.get(&channel),
+            Some(&app.workspace.camera().offset())
+        );
 
         // The store has the channel by now, and the window goes on to a
         // worktree.
