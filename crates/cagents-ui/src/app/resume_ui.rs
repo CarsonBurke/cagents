@@ -44,6 +44,8 @@ pub(super) struct State {
     /// What was said of it, beyond what the rows keep.
     listening: heard::Listening,
     rows: Vec<Row>,
+    /// What this window's terminals held when the listing began.
+    in_terminals: HashSet<(Identity, PathBuf)>,
     /// Indices of the rows the query and scope admit, best first.
     visible: Vec<usize>,
     /// How many rows the query admits at each reach, for the scope choice.
@@ -247,8 +249,8 @@ struct Row {
     open: bool,
     /// Whether it is open in another window, which this one can't go to.
     elsewhere: bool,
-    /// Whether a process outside this window holds the conversation now, by
-    /// its agent's lock on it.
+    /// Whether some process holds the conversation now, by its agent's lock
+    /// on it: another program, another window, or a chat still closing here.
     held: bool,
     /// Where it ran, as the reader knows it: its project, then its branch
     /// or worktree.
@@ -1962,6 +1964,7 @@ impl Cagents {
                     .iter()
                     .map(|seed| self.resume_account_label(seed))
                     .collect();
+                self.resume_ui.in_terminals = self.conversations_in_terminals();
                 let asked_from = self.resume_ui.asked_from;
                 let mut rows = Vec::with_capacity(entries.len());
                 for (entry, identity) in entries {
@@ -1973,8 +1976,16 @@ impl Cagents {
                     let place =
                         self.resume_place(&entry.session.launch.recipe.working_directory, None);
                     let elsewhere = self.open_outside_window(&entry);
+                    // Choosing a kept queue opens a new draft, not the
+                    // conversation the terminal is running.
+                    let in_terminal = self.recoverable_queued_draft(&entry).is_none()
+                        && self.open_in_terminal(
+                            &identity,
+                            &entry.session.launch.recipe.working_directory,
+                        );
                     let mut row = Row::saved(entry, account, place);
                     row.elsewhere = elsewhere;
+                    row.open |= in_terminal;
                     // The store keeps the conversation's own title; show the
                     // pane's display name (including cross-window names and
                     // channel/agent titles) instead (#7854).
@@ -2075,7 +2086,14 @@ impl Cagents {
                     let account = self.resume_ui.seed_accounts[found.seed].clone();
                     let place =
                         self.resume_place(found.directory(), found.summary.branch.as_deref());
-                    rows.push(Row::found(found, provider, account, place));
+                    let identity = (
+                        provider,
+                        Some(found.id().to_owned()),
+                        self.resume_ui.seed_homes[found.seed].1.clone(),
+                    );
+                    let mut row = Row::found(found, provider, account, place);
+                    row.open = self.open_in_terminal(&identity, &row.directory);
+                    rows.push(row);
                 }
                 let state = &mut self.resume_ui;
                 state.rows.extend(rows);
@@ -2332,6 +2350,7 @@ impl Cagents {
             let place = self.resume_place(&listed.directory, None);
             let mut row = Row::listed(card, seed, listed, provider, account.clone(), place);
             row.held = held;
+            row.open = self.open_in_terminal(&key, &row.directory);
             rows.push(row);
         }
         let state = &mut self.resume_ui;
@@ -2438,6 +2457,35 @@ impl Cagents {
         state.counts = counts;
     }
 
+    /// The conversations this window's open terminals hold, which choosing
+    /// one of their rows goes to, each with the directory it runs in.
+    fn conversations_in_terminals(&self) -> HashSet<(Identity, PathBuf)> {
+        self.durable
+            .cards
+            .iter()
+            .filter(|card| self.holds_conversation(card))
+            .filter_map(|card| {
+                let CardKind::Terminal(terminal) = &card.kind else {
+                    return None;
+                };
+                let launch = chat_ui::conversion(terminal).ok()?.launch;
+                let id = launch.session_id.as_deref()?;
+                Some((
+                    identity(launch.provider, Some(id), &launch.recipe),
+                    launch.recipe.working_directory,
+                ))
+            })
+            .collect()
+    }
+
+    /// Whether a terminal of this window held `conversation` in `directory`
+    /// when the listing began.
+    fn open_in_terminal(&self, conversation: &Identity, directory: &Path) -> bool {
+        let terminals = &self.resume_ui.in_terminals;
+        !terminals.is_empty()
+            && terminals.contains(&(conversation.clone(), directory.to_path_buf()))
+    }
+
     /// Whether `entry` is open where this window can't go to it, so that
     /// resuming it here is refused.
     fn open_outside_window(&self, entry: &SavedConversation) -> bool {
@@ -2474,27 +2522,38 @@ impl Cagents {
         session: &chat::Session,
         accepts: impl Fn(&CardState) -> bool,
     ) -> Option<CardId> {
+        // Two chats their agent hasn't named yet, on the same account and in
+        // the same folder, are not one conversation.
+        let same = |current: &chat::Session| {
+            same_conversation(current, session)
+                && (session.launch.session_id.is_some() || current.id == session.id)
+        };
         self.durable
             .cards
             .iter()
             .find(|card| {
                 accepts(card)
-                    && card.existence.is_open()
-                    && !self.chat_awaiting_admission(card.id)
-                    // A closed pane a shared view put back, kept out of sight
-                    // until it goes, holds nothing to go to.
-                    && !self.returned_close_is_hidden(card.id)
+                    && self.holds_conversation(card)
                     && match &card.kind {
-                        CardKind::Chat(current) => same_conversation(current, session),
+                        CardKind::Chat(current) => same(current),
                         CardKind::Terminal(terminal) => {
-                            !self.only_relaunches(card.id)
-                                && chat_ui::conversion(terminal)
-                                    .is_ok_and(|current| same_conversation(&current, session))
+                            chat_ui::conversion(terminal).is_ok_and(|current| same(&current))
                         }
                         _ => false,
                     }
             })
             .map(|card| card.id)
+    }
+
+    /// Whether `card` is an open pane that holds the conversation it names,
+    /// rather than one that waits for it, goes, or could only start it again.
+    fn holds_conversation(&self, card: &CardState) -> bool {
+        card.existence.is_open()
+            && !self.chat_awaiting_admission(card.id)
+            // A closed pane a shared view put back, kept out of sight until
+            // it goes, holds nothing to go to.
+            && !self.returned_close_is_hidden(card.id)
+            && !(matches!(card.kind, CardKind::Terminal(_)) && self.only_relaunches(card.id))
     }
 
     /// The other open pane that holds the conversation `card` holds, or which

@@ -565,7 +565,7 @@ impl Cagents {
         } else if self.resume_ui.missing.contains(&row.directory) {
             Some(("Folder missing", design::warning_text))
         } else if row.held {
-            Some(("Open elsewhere", design::warning_text))
+            Some(("In use", design::warning_text))
         } else {
             None
         }
@@ -1024,7 +1024,7 @@ pub(super) fn resume_warning(row: &Row, now: i64, missing: bool) -> Option<Strin
         // activity alone does not.
         return row.held.then(|| {
             format!(
-                "{} has it open in another window or terminal now.",
+                "{} is using this chat now, perhaps in another terminal. Resuming it may not work until that ends.",
                 row.provider.label()
             )
         });

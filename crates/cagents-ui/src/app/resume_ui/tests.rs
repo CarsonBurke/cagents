@@ -3609,6 +3609,141 @@ fn an_empty_list_denies_no_chat_while_chats_are_still_being_read() {
     assert_eq!(app.resume_empty_reason(), "No chats in shop yet.");
 }
 
+/// Choosing a chat that runs in a terminal of this window goes to that
+/// terminal, so its row says it is open, however the row was found. One whose
+/// agent ended there is not.
+#[test]
+fn a_chat_running_in_a_terminal_here_is_listed_as_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = saved(directory.path());
+    let mut seed = entry.session.clone();
+    seed.launch.session_id = None;
+    let mut transcript = found(directory.path(), "Found", 5);
+    let mut summary = (*transcript.summary).clone();
+    summary.id = entry.session.launch.session_id.clone().unwrap();
+    transcript.summary = Arc::new(summary);
+    let recipe = entry.session.launch.terminal_recipe().unwrap();
+    let source = crate::app::terminal_session_with_id(recipe, TerminalId::new());
+    drop(app.insert_terminal_card(source, None));
+    let terminal = app.workspace.focused().unwrap();
+    app.cards.insert(terminal, CardRuntime::Completed);
+    app.set_presence(terminal, Exposure::Visible, Residency::Hibernated);
+
+    for ended in [false, true] {
+        if ended {
+            let CardKind::Terminal(session) = &mut app.card_state_mut(terminal).unwrap().kind
+            else {
+                unreachable!();
+            };
+            session.continuity = TerminalContinuity::Exited {
+                last_exit: crate::model::TerminalExit {
+                    code: Some(0),
+                    signal: None,
+                    occurred_at_unix_ms: 1,
+                },
+            };
+        }
+        assert_eq!(
+            app.existing_conversation_card(&entry.session, None),
+            (!ended).then_some(terminal)
+        );
+        for from_history in [false, true] {
+            let generation = reopen(&mut app);
+            let entries = if from_history {
+                Vec::new()
+            } else {
+                vec![entry.clone()]
+            };
+            let _ = app.update_resume(Action::Indexed(
+                generation,
+                Progress::saved(entries, vec![seed.clone()]),
+            ));
+            if from_history {
+                let _ = app.update_resume(Action::Indexed(
+                    generation,
+                    Progress::Found {
+                        conversations: vec![transcript.clone()],
+                        titles: Vec::new(),
+                        matched: Vec::new(),
+                        read: 1,
+                    },
+                ));
+            }
+            let [row] = &app.resume_ui.rows[..] else {
+                panic!("one row lists the chat")
+            };
+            assert_eq!(row.open, !ended, "from history: {from_history}");
+            assert!(!row.elsewhere);
+        }
+    }
+}
+
+/// Choosing a chat whose waiting messages were kept opens them as a new draft,
+/// so its row doesn't say open while a terminal runs the conversation itself.
+#[test]
+fn a_kept_queue_is_not_listed_as_open_beside_its_running_terminal() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let kept = retained(directory.path());
+    let queued = chat::QueuedMessage::new("archived".into(), "Review the saved change".into());
+    assert!(app.keep_reopened_queue(
+        kept.card,
+        &kept.session,
+        &chat::ExitedQueue {
+            messages: vec![queued],
+            account_scope: None,
+            confirmed_session: kept.session.launch.session_id.clone(),
+        },
+    ));
+    let ordinary = saved(directory.path());
+    let recipe = ordinary.session.launch.terminal_recipe().unwrap();
+    let source = crate::app::terminal_session_with_id(recipe, TerminalId::new());
+    drop(app.insert_terminal_card(source, None));
+    let terminal = app.workspace.focused().unwrap();
+    app.cards.insert(terminal, CardRuntime::Completed);
+    app.set_presence(terminal, Exposure::Visible, Residency::Hibernated);
+
+    let mut seed = ordinary.session.clone();
+    seed.launch.session_id = None;
+    let generation = reopen(&mut app);
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![kept.clone(), ordinary.clone()], vec![seed]),
+    ));
+    let open = |card| {
+        app.resume_ui
+            .rows
+            .iter()
+            .find(|row| row.card == card)
+            .expect("both are listed")
+            .open
+    };
+    assert!(!open(kept.card));
+    assert!(open(ordinary.card));
+}
+
+/// Two chats in one folder that their agent hasn't named are two chats:
+/// reopening one never goes to the other.
+#[test]
+fn an_unnamed_chat_is_open_only_in_its_own_pane() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let open = super::super::chat_ui::tests::live_chat_in(
+        &mut app,
+        Provider::Claude,
+        directory.path(),
+        None,
+    );
+    let CardKind::Chat(unnamed) = app.card_state(open).unwrap().kind.clone() else {
+        unreachable!()
+    };
+    assert_eq!(app.existing_conversation_card(&unnamed, None), Some(open));
+    let mut other = unnamed;
+    other.id = TerminalId::new();
+    assert_eq!(app.existing_conversation_card(&other, None), None);
+}
+
 /// Resuming a chat another window has open is refused, so its row says where
 /// it is rather than that resuming switches to it.
 #[test]
@@ -4396,7 +4531,9 @@ fn an_agent_lists_its_conversations_and_says_which_are_held() {
     // Active this very moment, but held by nothing: no warning.
     assert_eq!(
         resume_warning(&state.rows[0], now, false).as_deref(),
-        Some("Antigravity has it open in another window or terminal now.")
+        Some(
+            "Antigravity is using this chat now, perhaps in another terminal. Resuming it may not work until that ends."
+        )
     );
     assert_eq!(resume_warning(&state.rows[1], now, false), None);
     let outside = state.rows[0].card;
