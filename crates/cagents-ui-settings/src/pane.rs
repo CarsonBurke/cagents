@@ -2067,21 +2067,20 @@ fn settings_layout<'a>(
         5.0 * design::GRID_UNIT
     };
 
-    let mut search = ui_controls::field::search("Search settings", query)
-        .id(settings_widgets::search_id())
-        .on_input(Action::SettingsSearchChanged)
-        .width(Length::Fill);
-    if !query.is_empty() {
-        search = search.trailing_icon(ui_controls::field::clear(Action::SettingsSearchChanged(
-            String::new(),
-        )));
-    }
+    let search = ui_controls::field::clearable(
+        ui_controls::field::search("Search settings", query)
+            .id(settings_widgets::search_id())
+            .on_input(Action::SettingsSearchChanged)
+            .width(Length::Fill),
+        query,
+        Some(Action::SettingsSearchChanged(String::new())),
+    );
     // Whether the page was saved is reported beside whatever names the page:
     // its title, or in a narrow pane the category picker, so the report never
     // adds a row that pushes the settings down under the pointer.
     let mut status = save_status(feedback, invalid.len());
     let navigation: Element<'a, Action> = if narrow {
-        let mut rows: Vec<Element<'a, Action>> = vec![search.into()];
+        let mut rows: Vec<Element<'a, Action>> = vec![search];
         // Search results span every category, so the picker gives its room
         // to them while a query is active.
         if !searching {
@@ -5863,6 +5862,119 @@ mod keyboard_table_tests {
                     .any(|control| control.name.contains(field.label())),
                 "{query:?} no longer finds {:?}: {found:#?}",
                 field.label()
+            );
+        }
+    }
+
+    #[test]
+    fn escape_clears_settings_search_when_non_empty_and_propagates_when_empty() {
+        use iced::advanced::{
+            clipboard,
+            widget::{Id, Operation, operation},
+        };
+        use iced::runtime::{UserInterface, user_interface::Cache};
+        use iced::{Event, Rectangle, Size, mouse};
+
+        #[derive(Debug, Clone)]
+        enum Out {
+            Setting(Action),
+            Outer,
+        }
+
+        #[derive(Default)]
+        struct Focused(Option<Id>);
+        impl Operation for Focused {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&Id>,
+                _: Rectangle,
+                state: &mut dyn operation::Focusable,
+            ) {
+                if state.is_focused() {
+                    self.0 = id.cloned();
+                }
+            }
+        }
+
+        let escape = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let context = test_context(&invalid, DictationSettings::default());
+        let mut renderer = ui_controls::accessibility_probe::headless_renderer();
+
+        for width in [400.0, 900.0] {
+            let size = Size::new(width, 800.0);
+            let build = |query: &'static str| {
+                interaction::focused_unclaimed_key(
+                    settings_layout(SettingsCategory::Appearance, &draft, query, &context, width)
+                        .map(Out::Setting),
+                    |event| {
+                        matches!(
+                            event,
+                            keyboard::Event::KeyPressed {
+                                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                                ..
+                            }
+                        )
+                        .then_some(Out::Outer)
+                    },
+                )
+            };
+
+            let mut ui = UserInterface::build(build("theme"), size, Cache::new(), &mut renderer);
+            ui.operate(
+                &renderer,
+                &mut operation::focusable::focus::<()>(settings_widgets::search_id()),
+            );
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                std::slice::from_ref(&escape),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert!(
+                matches!(
+                    messages.as_slice(),
+                    [Out::Setting(Action::SettingsSearchChanged(value))] if value.is_empty()
+                ),
+                "width {width}: {messages:?}"
+            );
+            let mut focused = Focused::default();
+            ui.operate(&renderer, &mut focused);
+            assert_eq!(
+                focused.0,
+                Some(settings_widgets::search_id()),
+                "width {width}: focus stays in Search settings after clearing"
+            );
+
+            let cache = ui.into_cache();
+            let mut ui = UserInterface::build(build(""), size, cache, &mut renderer);
+            messages.clear();
+            let _ = ui.update(
+                std::slice::from_ref(&escape),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert!(
+                matches!(messages.as_slice(), [Out::Outer]),
+                "width {width}: empty Escape should propagate: {messages:?}"
             );
         }
     }
