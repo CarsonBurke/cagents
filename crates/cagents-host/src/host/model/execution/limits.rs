@@ -958,13 +958,12 @@ pub(super) fn went_down(db: &Connection, run: &Run, now_ms: u64) -> Result<bool,
     {
         return Ok(false);
     }
-    let began = left.and_then(|left| left.went_on_ms).or(run.started_ms);
-    // A test's times are its own, so when this computer started says nothing.
     #[cfg(test)]
-    let went_down = WENT_DOWN.get() && began <= Some(now_ms);
-    #[cfg(not(test))]
-    let went_down = started_since(began, now_ms);
-    Ok(went_down)
+    if let Some(went_down) = WENT_DOWN.get() {
+        return Ok(went_down);
+    }
+    let began = left.and_then(|left| left.went_on_ms).or(run.started_ms);
+    Ok(started_since(began, now_ms))
 }
 
 /// Whether the computer started after `then_ms`, if that is known.
@@ -1009,8 +1008,9 @@ fn told_to_end() -> bool {
 thread_local! {
     /// Has the registry of a test act as the computer's word to end would.
     static TOLD_TO_END: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Has what the registry of a test finds lost be lost to a power cut.
-    static WENT_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether what the registry of a test finds lost was lost to a power cut.
+    /// Unset, this computer's start says so, which only fits times of its own.
+    static WENT_DOWN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether someone is known to have asked that `run` stop, which it had not
@@ -1900,9 +1900,9 @@ impl Registry {
     /// Settles what is under way as the next daemon does after a power cut.
     #[cfg(test)]
     pub(in crate::host) fn lose_power(&mut self, now_ms: u64) -> Result<(), String> {
-        WENT_DOWN.set(true);
+        WENT_DOWN.set(Some(true));
         let settled = self.interrupt_unproven_agent_runs(now_ms);
-        WENT_DOWN.set(false);
+        WENT_DOWN.set(None);
         settled
     }
 

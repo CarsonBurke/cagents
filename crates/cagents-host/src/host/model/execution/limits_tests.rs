@@ -1241,9 +1241,9 @@ fn a_run_the_computer_went_down_under_twice_is_left_to_someone() {
     {
         let (mut registry, _directory, spawn) = fixture();
         let (run, _queued) = at_work(&mut registry, &spawn);
-        WENT_DOWN.set(true);
+        WENT_DOWN.set(Some(true));
         registry.interrupt_unproven_agent_runs(5).unwrap();
-        WENT_DOWN.set(false);
+        WENT_DOWN.set(None);
         let cut = registry.agent_run_cut(run).unwrap().unwrap();
         assert!(cut.went_down && cut.is_pending());
         assert!(claim(&mut registry, run, 6));
@@ -1268,9 +1268,9 @@ fn a_run_the_computer_went_down_under_twice_is_left_to_someone() {
             }
         }
 
-        WENT_DOWN.set(down_again);
+        WENT_DOWN.set(Some(down_again));
         registry.interrupt_unproven_agent_runs(20).unwrap();
-        WENT_DOWN.set(false);
+        WENT_DOWN.set(None);
         let after = registry.agent_run(run).unwrap();
         if down_again {
             assert_eq!(after.state, State::Interrupted, "{between:?}");
@@ -1452,7 +1452,11 @@ fn only_a_young_conversation_can_be_lost_with_the_power() {
             "killed soon" | "killed soon, from the history" => {
                 registry.interrupt_unproven_agent_runs(5).unwrap()
             }
-            "killed later" => registry.interrupt_unproven_agent_runs(long).unwrap(),
+            "killed later" => {
+                WENT_DOWN.set(Some(false));
+                registry.interrupt_unproven_agent_runs(long).unwrap();
+                WENT_DOWN.set(None);
+            }
             "power" => registry.lose_power(5).unwrap(),
             "power, found later" => registry.lose_power(long).unwrap(),
             "power in a later run" => {
@@ -1476,11 +1480,11 @@ fn only_a_young_conversation_can_be_lost_with_the_power() {
 fn a_run_that_has_yet_to_go_on_did_not_take_the_computer_down() {
     let (mut registry, _directory, spawn) = fixture();
     let (run, _queued) = at_work(&mut registry, &spawn);
-    WENT_DOWN.set(true);
+    WENT_DOWN.set(Some(true));
     registry.interrupt_unproven_agent_runs(5).unwrap();
     assert!(claim(&mut registry, run, 6));
     registry.interrupt_unproven_agent_runs(7).unwrap();
-    WENT_DOWN.set(false);
+    WENT_DOWN.set(None);
     assert_eq!(
         registry.agent_run_cut(run).unwrap(),
         Some(CutOff {
