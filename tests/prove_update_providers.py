@@ -542,7 +542,8 @@ class OhMyPiTests(LinesConversation, PrivateRoot):
     def test_a_stop_hands_back_what_was_not_read(self):
         self.open()
         ended = self.prompt("Hold [torture-prompt: A steps=2 sleep=2]")
-        self.await_event("prompt_start", "A")
+        # Before its first command runs, the turn would still read the mail.
+        self.client.wait(lambda frame: frame["type"] == "tool_execution_start")
         self.client.request({"type": "steer", "message": "Mail [torture-mail: M]"})
         reply = self.client.request({"type": "abort_and_restore_queue"})
         self.assertEqual(reply["data"], {"steering": [{"text": "Mail [torture-mail: M]"}], "followUp": []})
