@@ -48,9 +48,8 @@ pub(super) fn terminal_switch_progress_view() -> Element<'static, Message> {
 }
 
 pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for your projects to load";
-/// Why a Codex CLI running on its own in a terminal can't switch to chat, and
-/// what the person can do instead. The daemon gives the same reason when
-/// such a switch reaches it.
+/// Why a Codex CLI running on its own in a terminal can't switch to chat where
+/// the daemon is too old to end it, and what the person can do instead.
 pub(super) const CODEX_TERMINAL_KEEPS_CONVERSATION: &str = "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex and open the chat from Resume chat.";
 /// What a conversation's controls say while the shared workspace holds
 /// what they start or change back.
@@ -156,11 +155,12 @@ mod agents;
 pub(in crate::app) mod blocked_recovery_tests;
 pub(in crate::app) mod carried_look;
 mod changes;
-pub(in crate::app) use changes::Follow as FollowChanges;
+pub(in crate::app) use changes::{Follow as FollowChanges, HeldEdit, OpenedEdit};
 mod close_refusal;
 #[cfg(test)]
 pub(in crate::app) use close_refusal::{close_refusal_dismiss_id, close_refusal_end_id};
 mod closed_draft;
+mod codex_takeover;
 mod commands;
 pub(in crate::app) mod composer_box;
 use commands::ChosenModel;
@@ -259,6 +259,7 @@ mod saved_view;
 mod scroll;
 mod selectable_prose;
 mod selection;
+mod sending_now;
 mod side_question;
 mod start_line;
 mod status;
@@ -1313,6 +1314,9 @@ pub(super) struct State {
     /// A card in this set has no chat runtime to hold the offer, because its
     /// start never produced one, so the failed card itself has to carry it.
     fresh_offers: HashSet<CardId>,
+    /// The terminals whose Codex the daemon is ending, for its conversation to
+    /// go on in chat, until it answers.
+    ending_codex: HashMap<CardId, TerminalId>,
     /// Capacity failures before a chat runtime exists (saved-pane hydration).
     capacity_offers: HashSet<CardId>,
     /// Starts refused as nonretryable before a runtime exists.
@@ -1442,6 +1446,7 @@ impl Default for State {
             unsent_answers: Vec::new(),
             parked: HashMap::new(),
             fresh_offers: HashSet::new(),
+            ending_codex: HashMap::new(),
             capacity_offers: HashSet::new(),
             blocked_starts: HashMap::new(),
             held_ready: Vec::new(),
@@ -1536,6 +1541,7 @@ impl State {
             confirmed_losses,
             parked,
             fresh_offers,
+            ending_codex,
             blocked_starts,
             agent_project_reopens,
             blocked_details,
@@ -1631,6 +1637,7 @@ impl State {
         confirmed_losses.remove(&card);
         parked.remove(&card);
         fresh_offers.remove(&card);
+        ending_codex.remove(&card);
         blocked_starts.remove(&card);
         agent_project_reopens.remove(&card);
         blocked_details.remove(&card);
@@ -4607,6 +4614,11 @@ pub(super) struct Runtime {
     /// or this chat's next connection, with the start it waits for. `None` is
     /// whichever start brings back a chat that reconnects quietly.
     idle_resume: Option<(Option<Target>, IdleResumeAction)>,
+    /// Whether Stop was pressed while this chat reconnects quietly and waits
+    /// for its connection to come back. Kept apart from `idle_resume` so the
+    /// composer stays editable, a draft submitted meanwhile does not collide
+    /// with it, and ending the quiet window clears it without a refusal note.
+    stop_on_return: bool,
     /// The first message of a draft, while its conversation starts.
     queued: Option<Queued>,
     /// Messages held here for the next turn, oldest first.
@@ -4689,6 +4701,9 @@ pub(super) struct Runtime {
     /// which new conversations of its provider start in once it does.
     mode_to_remember: Option<String>,
     branch_picker: bool,
+    /// How a Send now whose messages read as being sent stands, and since
+    /// when it has.
+    sending_now: Option<(chat::SendNow, Instant)>,
     /// The scheduled work the reader asked the agent to stop, each a job or
     /// the wakeup: its row says it is stopping while it is still scheduled
     /// and the turn that is to stop it has yet to end.

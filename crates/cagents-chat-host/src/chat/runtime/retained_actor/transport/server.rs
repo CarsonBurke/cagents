@@ -404,7 +404,7 @@ impl Server {
         let usage = state.usage.clone();
         let requests = state.open_requests().to_vec();
         let request_readings = state.request_readings.clone();
-        let request_declines = state.request_declines.clone();
+        let request_asked_at = state.request_asked_at.clone();
         let active_model = state.active_model.clone();
         let active_model_revision = state.active_model_revision;
         let background = state.background();
@@ -492,7 +492,7 @@ impl Server {
             usage,
             requests,
             request_readings,
-            request_declines,
+            request_asked_at,
             binds_requests: true,
             raw_requests: Default::default(),
             notification_content: Vec::new(),
@@ -1793,10 +1793,12 @@ impl Server {
                 revents: 0,
             }];
             if !self.installed {
-                // Hangup is always reported; no other startup event matters.
+                // XNU only registers the read filter when a read or hangup
+                // event is requested; Linux ignores POLLHUP in `events` and
+                // always reports hangup in `revents`.
                 events.push(libc::pollfd {
                     fd: startup.as_raw_fd(),
-                    events: 0,
+                    events: libc::POLLHUP,
                     revents: 0,
                 });
             }

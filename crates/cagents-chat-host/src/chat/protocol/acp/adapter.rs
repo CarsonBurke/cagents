@@ -559,7 +559,10 @@ impl Adapter for Acp {
         self.was_ready && !self.mode_pending()
     }
 
-    fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
+    fn delegation_restrictions(
+        &self,
+        _process: &ProcessSpec,
+    ) -> Vec<crate::agent_execution::permission::Restriction> {
         self.permission_settings
             .as_ref()
             .map(|settings| settings.delegation_restrictions.clone())

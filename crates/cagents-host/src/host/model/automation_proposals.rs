@@ -247,6 +247,7 @@ impl Registry {
         }
         Ok(askers)
     }
+
     /// Oldest first, a page at a time: `after` is the last proposal of the
     /// page before, which may have been resolved since.
     pub(crate) fn pending_automation_proposals(

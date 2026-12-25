@@ -5,6 +5,8 @@ added are closed agents and their finished runs, copies of ones the run itself h
 under names and IDs of their own.
 """
 
+from __future__ import annotations
+
 import json
 import sqlite3
 import uuid

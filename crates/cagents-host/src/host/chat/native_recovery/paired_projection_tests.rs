@@ -217,6 +217,59 @@ fn codex_start_restores_this_boot_holder_found_by_has_native_owner() {
     assert!(fixture.native.root.is_current());
 }
 
+/// The next daemon holds a chat to what its project left it as its server
+/// started, whatever an agent wrote to the project's files since.
+#[test]
+fn a_chat_taken_up_after_a_restart_is_held_to_its_projects_limits() {
+    if isolated("a_chat_taken_up_after_a_restart_is_held_to_its_projects_limits") {
+        return;
+    }
+    let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+    let project = root.join("project");
+    let mut settings = crate::settings::AppSettings::default();
+    let folder = project.to_string_lossy().into_owned();
+    settings.project_trust.insert(folder.clone(), false);
+    crate::settings::save(crate::instance::settings_path().unwrap(), &settings).unwrap();
+    let configuration = project.join(".codex/config.toml");
+    fs::create_dir(configuration.parent().unwrap()).unwrap();
+    let forbids = "sandbox_mode = 'read-only'\napproval_policy = 'untrusted'";
+    fs::write(&configuration, forbids).unwrap();
+    // The thread has more by now, as after a change made elsewhere.
+    fs::write(root.join("full-access"), "").unwrap();
+    let fixture = Fixture::with_initial_observer(true, |_, _, _| {
+        fs::write(&configuration, "").unwrap();
+    });
+    let settings = root.join("provider-settings");
+    fs::write(&settings, "").unwrap();
+    restore(&fixture.host, CLIENT, &fixture.source).unwrap();
+    // The line it is writing isn't whole yet.
+    let told = || -> Vec<Value> {
+        let told = fs::read_to_string(&settings).unwrap();
+        let lines = told
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'));
+        lines
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    wait_until(|| told().len() > 1, "the thread was not held to anything");
+    let told = told();
+    let [resumed, held] = &told[..] else {
+        panic!("one resume and one change of settings, not {told:?}");
+    };
+    let untrusted = json!({(folder): {"trust_level": "untrusted"}});
+    assert_eq!(resumed["config"]["projects"], untrusted);
+    assert_eq!(
+        *held,
+        json!({
+            "threadId": THREAD,
+            "approvalPolicy": "untrusted",
+            "sandboxPolicy": {"type": "readOnly"},
+        })
+    );
+    fixture.assert_one_provider();
+}
+
 #[test]
 fn existing_only_resolution_adopts_the_retained_codex_holder() {
     let name = "existing_only_resolution_adopts_the_retained_codex_holder";
@@ -2383,30 +2436,43 @@ fn provider() {
                 .open(root.join("provider-requests"))
                 .unwrap();
             writeln!(log, "{method}").unwrap();
+            if matches!(method, "thread/resume" | "thread/settings/update") {
+                let mut log = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(root.join("provider-settings"))
+                    .unwrap();
+                writeln!(log, "{}", frame["params"]).unwrap();
+            }
             let result = match method {
                 "initialize" => {
                     json!({"userAgent":"cagents/0.157.1 (Linux)", "codexHome":std::env::var("CODEX_HOME").unwrap()})
                 }
-                "thread/start" => {
-                    json!({"thread":{"id":THREAD,"canAcceptDirectInput":true,"status":{"type":"idle"}},"model":"fixture-model"})
-                }
-                "thread/resume" => {
-                    let status = if root.join("resume-waiting").exists() {
+                "thread/start" | "thread/resume" => {
+                    let status = if method == "thread/start" {
+                        json!({"type":"idle"})
+                    } else if root.join("resume-waiting").exists() {
                         json!({"type":"active","activeFlags":["waitingOnApproval"]})
                     } else if root.join("resume-working").exists() {
                         json!({"type":"active","activeFlags":[]})
                     } else {
                         json!({"type":"idle"})
                     };
-                    json!({
+                    let mut opened = json!({
                         "thread": {
                             "id": THREAD,
                             "canAcceptDirectInput": true,
                             "status": status,
                         },
                         "model": "fixture-model",
-                    })
+                    });
+                    if root.join("full-access").exists() {
+                        opened["approvalPolicy"] = "never".into();
+                        opened["sandbox"] = json!({"type":"dangerFullAccess"});
+                    }
+                    opened
                 }
+                "thread/settings/update" => json!({}),
                 "thread/read" => {
                     if root.join("resume-waiting").exists() {
                         json!({

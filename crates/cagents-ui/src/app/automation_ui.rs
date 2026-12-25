@@ -698,9 +698,19 @@ impl Cagents {
     ) -> Option<Task<Message>> {
         let card = CardId::from_uuid(agent.id.as_uuid());
         // One a save only left out is shown again like one never shown.
+        let returning_as_chat = matches!(
+            agent.session,
+            Some(crate::agent_execution::HostedSession::Chat(_))
+        ) && agent.console.is_none();
         if let Some(closed) = self
             .closed_pane(card)
-            .filter(|closed| !cagents_window_store::chat_may_return(closed))
+            .filter(|closed| {
+                !(if returning_as_chat {
+                    cagents_window_store::card_may_return_as_chat(closed)
+                } else {
+                    cagents_window_store::chat_may_return(closed)
+                })
+            })
             .cloned()
         {
             return self.reopen_closed_chat(&closed, remains);

@@ -827,7 +827,10 @@ pub(super) fn cut_off(
     lost: Lost,
     now_ms: u64,
 ) -> Result<Option<Run>, ExecutionError> {
-    if run.provider_key.is_none() || continuation_forgone(tx, run.id)? || stop_asked(tx, run.id)? {
+    if run.provider_key.is_none()
+        || continuation_forgone(tx, run.id)?
+        || stop_not_ruled_out(tx, run.id)?
+    {
         return Ok(None);
     }
     let agent = read_agent(tx, run.agent)?;
@@ -956,8 +959,8 @@ pub(super) fn went_down(db: &Connection, run: &Run, now_ms: u64) -> Result<bool,
         return Ok(false);
     }
     #[cfg(test)]
-    if WENT_DOWN.get() {
-        return Ok(true);
+    if let Some(went_down) = WENT_DOWN.get() {
+        return Ok(went_down);
     }
     let began = left.and_then(|left| left.went_on_ms).or(run.started_ms);
     Ok(started_since(began, now_ms))
@@ -1005,22 +1008,32 @@ fn told_to_end() -> bool {
 thread_local! {
     /// Has the registry of a test act as the computer's word to end would.
     static TOLD_TO_END: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Has what the registry of a test finds lost be lost to a power cut.
-    static WENT_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether what the registry of a test finds lost was lost to a power cut.
+    /// Unset, this computer's start says so, which only fits times of its own.
+    static WENT_DOWN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether someone asked that `run` stop, or [may have](STOP_NOT_KNOWN), which
-/// it had not when last heard of.
+/// Whether someone is known to have asked that `run` stop, which it had not
+/// when last heard of.
 pub(super) fn stop_asked(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
     Ok(db.query_row(
-        "SELECT stop_asked FROM agent_runs WHERE id = ?1",
+        "SELECT stop_asked = 1 FROM agent_runs WHERE id = ?1",
+        [run.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
+/// Whether someone asked that `run` stop, or [may have](STOP_NOT_KNOWN).
+fn stop_not_ruled_out(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+    Ok(db.query_row(
+        "SELECT stop_asked != 0 FROM agent_runs WHERE id = ?1",
         [run.to_string()],
         |row| row.get(0),
     )?)
 }
 
 /// Notes that nobody had asked `run` to stop, where that wasn't known.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn nobody_asked_to_stop(db: &Connection, run: RunId) -> Result<(), String> {
     db.execute(
         "UPDATE agent_runs SET stop_asked = 0 WHERE id = ?1 AND stop_asked = ?2",
@@ -1114,7 +1127,10 @@ pub(super) fn cut_and_over(
     lost: Lost,
     now_ms: u64,
 ) -> Result<Option<String>, ExecutionError> {
-    if run.provider_key.is_none() || continuation_forgone(db, run.id)? || stop_asked(db, run.id)? {
+    if run.provider_key.is_none()
+        || continuation_forgone(db, run.id)?
+        || stop_not_ruled_out(db, run.id)?
+    {
         return Ok(None);
     }
     let agent = read_agent(db, run.agent)?;
@@ -1476,6 +1492,22 @@ impl Registry {
     /// The runs that were cut off and that the daemon has go on by themselves,
     /// this one or a later version once it is back.
     pub(in crate::host) fn cut_off_runs_going_on(&self) -> Result<Vec<CutRun>, String> {
+        self.cut_off_runs(false)
+    }
+
+    /// Every unfinished run that was cut off and may still go on by itself,
+    /// including one already running again in the same session ID.
+    pub(in crate::host) fn cut_off_runs_active(&self) -> Result<Vec<CutRun>, String> {
+        self.cut_off_runs(true)
+    }
+
+    fn cut_off_runs(&self, include_same_session: bool) -> Result<Vec<CutRun>, String> {
+        let active = if include_same_session {
+            "r.state IN ('accepted', 'running', 'waiting')"
+        } else {
+            "(r.state = 'accepted'
+              OR r.state IN ('running', 'waiting') AND a.session_id IS NOT l.session)"
+        };
         let rows = self
             .db
             .prepare_cached(&format!(
@@ -1483,8 +1515,7 @@ impl Registry {
                         r.state = 'accepted' AND {newer}, a.id FROM agent_run_limits l
                  JOIN agent_runs r ON r.id = l.run JOIN live_agents a ON a.id = r.agent
                  WHERE l.cut IN ({CUT}, {CUT_COUNTED})
-                   AND (r.state = 'accepted'
-                        OR r.state IN ('running', 'waiting') AND a.session_id IS NOT l.session)",
+                   AND {active}",
                 newer = holds::WAITS_FOR_NEWER,
             ))
             .map_err(|error| error.to_string())?
@@ -1854,24 +1885,38 @@ impl Registry {
 
     /// Notes that `run` is about to give its conversation its prompt again, so
     /// that the turn it begins next is the one to look for later. Until that
-    /// begins, the last one stands for it.
+    /// begins, the last one stands for it. Clears any retained-send attempt
+    /// sidecar so a deliberate ask-again mints a fresh `Once` name.
     pub(in crate::host) fn ask_agent_run_again(&mut self, run: RunId) -> Result<(), String> {
-        self.db
-            .execute(
-                "UPDATE agent_run_limits SET result = json_remove(result, '$.prompt_key')
-                 WHERE run = ?1",
-                [run.to_string()],
-            )
-            .map(drop)
-            .map_err(|error| error.to_string())
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let id = run.to_string();
+        tx.execute(
+            "UPDATE agent_run_limits SET result = json_remove(result, '$.prompt_key')
+             WHERE run = ?1",
+            [&id],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE agent_runs
+             SET request = CASE WHEN json_valid(request)
+                           THEN json_remove(request, '$.retained_send_attempt')
+                           ELSE request END
+             WHERE id = ?1",
+            [&id],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
     }
 
     /// Settles what is under way as the next daemon does after a power cut.
     #[cfg(test)]
     pub(in crate::host) fn lose_power(&mut self, now_ms: u64) -> Result<(), String> {
-        WENT_DOWN.set(true);
+        WENT_DOWN.set(Some(true));
         let settled = self.interrupt_unproven_agent_runs(now_ms);
-        WENT_DOWN.set(false);
+        WENT_DOWN.set(None);
         settled
     }
 

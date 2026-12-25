@@ -507,7 +507,13 @@ impl Continuations {
                 let Some(turn) = Turn::of(host, chat) else {
                     return Ok(Look::At(Some(after(now, RETRY))));
                 };
+                let phase = wait.phase;
                 match self.at_the_stop(host, &mut wait, chat, turn, availability, &handle)? {
+                    Some(true) if wait.phase != phase => {
+                        // The windows still say that it goes on by itself.
+                        self.stops_giving_way(wait.lineage);
+                        courier.plan_changed(sessions(host, &wait)?);
+                    }
                     Some(true) => {}
                     Some(false) => return Ok(Look::Over(wait.into(), None)),
                     None => return Ok(Look::At(Some(after(now, RETRY)))),
@@ -1999,7 +2005,7 @@ pub(in crate::host) fn choosing_mode(
         return Err(MODE_NOT_SAVED.into());
     }
     if let Some(chats) = host.services().unfinished() {
-        let before = chats.pick_mode(&conversation, mode);
+        let before = chats.pick_mode(chat, &conversation, mode);
         choosing.picked = Some((conversation, before));
     }
     Ok(choosing)
@@ -2155,9 +2161,16 @@ pub(super) fn mode_arrived(
     let Some(held) = modes.hold(&place.name, Duration::ZERO) else {
         return false;
     };
-    // They can have chosen another since.
-    if modes.get(&place.name).is_some() || !has() {
+    // They can have chosen another since. And nothing was noted above while
+    // someone still held the mode, as who chose it does at first.
+    if modes.get(&place.name).is_some() || modes.awaits_wider(&place.name, place.instance) || !has()
+    {
         return false;
+    }
+    // A mode that nobody chose, such as the one an agent plans in, isn't kept,
+    // so there can have been none for this one to take the place of.
+    if modes.row(&place.name).is_none() && super::starts_in_more(host, chat, mode) {
+        held.has(mode, place.instance, true, None);
     }
     if place.provider == Provider::Codex {
         held.confirms(mode.to_owned());
@@ -2222,14 +2235,30 @@ pub(in crate::host) fn plan(
     request: &LimitWaits,
 ) -> Result<LimitWaitsReply, ProtocolError> {
     if let Some(change) = request.change {
-        let courier = host
-            .services()
-            .mailbox()
-            .ok_or_else(|| refused("The daemon is not ready to carry conversations on"))?;
-        for chat in &request.chats {
-            decide(&courier, host, *chat, change).map_err(refused)?;
+        let mut remaining = Vec::new();
+        for &chat in &request.chats {
+            // One that was cut off waits for no usage, and can be stopped
+            // before the mailbox courier is running.
+            if change == LimitWaitChange::Stop
+                && ownership::stop_cut_run(host, chat).map_err(refused)?
+            {
+                continue;
+            }
+            remaining.push(chat);
         }
-        courier.wake();
+        if !remaining.is_empty() {
+            let courier = host.services().mailbox().ok_or_else(|| {
+                if host.lifecycle().taking_up().is_open() {
+                    refused("The daemon is not ready to carry conversations on")
+                } else {
+                    crate::host::taking_up::ask_again()
+                }
+            })?;
+            for chat in remaining {
+                decide(&courier, host, chat, change).map_err(refused)?;
+            }
+            courier.wake();
+        }
     }
     views(host, &request.chats).map_err(refused)
 }
@@ -2240,10 +2269,6 @@ fn decide(
     chat: TerminalId,
     change: LimitWaitChange,
 ) -> Result<(), String> {
-    // One that was cut off waits for no usage, and has a row of its own.
-    if change == LimitWaitChange::Stop && ownership::stop_cut_run(host, chat)? {
-        return Ok(());
-    }
     let stops = unfinished::stops(host);
     let lineage = lineage_of(host, chat)?;
     let continuations = courier.continuations();
