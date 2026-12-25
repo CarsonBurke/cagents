@@ -12,11 +12,13 @@
 //! didn't get to.
 
 use super::{
+    agent_execution::continuation,
     delivery::{InHand, Outbound},
-    state::SharedHost,
+    state::{HostState, SharedHost},
     taking_up::is_here,
 };
 use crate::{
+    chat::NativeContinuity,
     daemon::{
         holder_registry::{self, Kind, holding_process},
         supervision::SERVICE,
@@ -37,6 +39,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -217,7 +220,7 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
 
     // Before they hear the last word, after which they leave.
     let connected = host.client_standing().connected_pids();
-    let (deliveries, terminals, mut sessions) = {
+    let (deliveries, terminals, mut sessions, ending) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let deliveries: Vec<_> = state.clients.values().cloned().collect();
         let terminals: Vec<TerminalHandle> = state
@@ -227,8 +230,9 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
             .filter(|handle| !handle.is_completed())
             .collect();
         let sessions = held_sessions(&state);
-        (deliveries, terminals, sessions)
+        (deliveries, terminals, sessions, ending_chats(&state))
     };
+    let modes = (!ending.is_empty()).then(|| save_modes(host, ending));
     for delivery in &deliveries {
         delivery.part(host.proof());
     }
@@ -255,6 +259,10 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
         .services()
         .unfinished()
         .is_none_or(|unfinished| unfinished.written_by(deadline));
+    let modes_saved = modes.is_none_or(|saved| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        saved.recv_timeout(left).is_ok()
+    });
     let note = Note {
         sessions: sessions.into_iter().map(TerminalId::as_uuid).collect(),
         windows: connected
@@ -277,6 +285,7 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
         unwritten_terminals = typing.len(),
         unfinished_connections = unheard,
         remembered,
+        modes_saved,
         "let go for the daemon that takes this one's place"
     );
     // The next one goes on with it, and it is never free on the way: whoever
@@ -286,7 +295,7 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
 }
 
 /// The conversations and terminals that go on in processes of their own.
-fn held_sessions(state: &super::state::HostState) -> Vec<TerminalId> {
+fn held_sessions(state: &HostState) -> Vec<TerminalId> {
     let chats = state
         .chats
         .iter()
@@ -300,6 +309,41 @@ fn held_sessions(state: &super::state::HostState) -> Vec<TerminalId> {
         })
         .map(|(id, _)| *id);
     chats.chain(terminals).collect()
+}
+
+/// The conversations whose process ends with this daemon.
+fn ending_chats(state: &HostState) -> Vec<TerminalId> {
+    state
+        .chats
+        .iter()
+        .filter(|(_, record)| {
+            let handle = record.handle();
+            handle.owns_work()
+                && !handle.is_completed()
+                && handle.native_continuity() == NativeContinuity::ReconnectOnly
+        })
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// Saves the permission mode each of `chats` has now, for its next process.
+/// Says so once that is done: the disk can take longer than there is time.
+fn save_modes(host: &SharedHost, chats: Vec<TerminalId>) -> mpsc::Receiver<()> {
+    let (done, saved) = mpsc::channel();
+    let host = Arc::clone(host);
+    let saving = thread::Builder::new()
+        .name("last-modes".into())
+        .spawn(move || match continuation::last_looks(&host, &chats) {
+            // Nobody waits for it any more where it took too long.
+            Ok(()) => drop(done.send(())),
+            Err(error) => {
+                tracing::warn!(%error, "cannot save the permission modes chats had last");
+            }
+        });
+    if let Err(error) = saving {
+        tracing::warn!(%error, "the permission modes chats had last aren't saved");
+    }
+    saved
 }
 
 /// The saved projects and chats.
@@ -544,7 +588,6 @@ mod tests {
             named::{Frame, read_response},
         },
     };
-    use std::sync::mpsc;
 
     fn queue() -> Arc<DeliveryQueue> {
         Arc::new(DeliveryQueue::new(1, 8))

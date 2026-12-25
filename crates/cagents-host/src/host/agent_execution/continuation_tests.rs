@@ -10017,6 +10017,35 @@ fn a_mode_still_on_its_way_at_an_update_is_kept_once_it_arrives() {
     assert_eq!(chat.mode_kept(&conversation).as_deref(), Some("plan"));
 }
 
+/// Its process ends with this daemon, and the next one opens it again.
+#[test]
+fn a_mode_changed_just_before_an_update_is_kept() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_mode_changed_just_before_an_update_is_kept",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    chat.courier = None;
+    let id = chat.chat.id;
+    let conversation = chat.named(id);
+    chat.choose_mode(id, "plan");
+    eventually("the chosen mode being kept", || {
+        last_look(&chat.host, id);
+        chat.mode_kept(&conversation).as_deref() == Some("plan")
+    });
+    chat.takes_mode_unseen("acceptEdits");
+    assert_eq!(chat.mode_kept(&conversation).as_deref(), Some("plan"));
+    let gone = parting::let_go(&chat.host);
+    assert!(matches!(gone, crate::supervisor::LetGo::Done(..)));
+    assert_eq!(
+        chat.mode_kept(&conversation).as_deref(),
+        Some("acceptEdits")
+    );
+}
+
 /// Its provider can start in another mode than its launch names, which nobody
 /// chose.
 #[test]
