@@ -343,7 +343,9 @@ and essential Git operations. The device's `gh` reads each project's GitHub
 repository and pull requests, so the sidebar shows a checkout's pull request
 and checks as a local window does, and **Open or create pull request…**
 creates one with the device's `gh`. Reviewing one reads it with the device's
-`gh` and Git. A device whose cagents predates this says to update it. Every
+`gh` and Git. Review requests are the ones for the account signed in to the
+device's `gh`, looked for about every five minutes. A device whose cagents
+predates this says to update it. Every
 checkout's row shows its changes and its commits ahead and behind. They are
 read again with the project, less often when the device takes long to read them. Language
 servers and the local history resume picker are not remote services yet;

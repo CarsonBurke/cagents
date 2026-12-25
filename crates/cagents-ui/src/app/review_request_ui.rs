@@ -363,7 +363,7 @@ impl Cagents {
     }
 
     /// Whether the window looks for review requests in `repository`'s
-    /// project. A device window's projects aren't watched.
+    /// project.
     pub(super) fn tracks_review_requests(&self, repository: &std::path::Path) -> bool {
         self.sidebar_model.projects.iter().any(|project| {
             project.repository == repository
@@ -429,7 +429,32 @@ impl Cagents {
             .and_then(|(_, snapshot)| snapshot.confirmed_at_unix_ms)
     }
 
+    /// The device checkout that reads each watched repository's review
+    /// requests: the main one of the first project of it that can be reached.
+    pub(super) fn device_review_checkouts(&self) -> HashMap<GitHubRepoKey, PathBuf> {
+        let mut checkouts = HashMap::new();
+        for project in self.sidebar_model.projects.iter() {
+            if project.unreachable.is_none()
+                && let Some(watch) = self.repository_load.review_watches.get(&project.id)
+            {
+                checkouts
+                    .entry(watch.repository.clone())
+                    .or_insert_with(|| project.primary_worktree().to_path_buf());
+            }
+        }
+        checkouts
+    }
+
     pub(super) fn update_review_requests(&mut self, action: Action) -> Task<Message> {
+        if crate::device::is_remote() {
+            // A device that is away is asked nothing until it is back.
+            let checkouts = if crate::daemon_health::current().unavailable() {
+                HashMap::new()
+            } else {
+                self.device_review_checkouts()
+            };
+            self.refresh_ui.review_requests.read_on_device(checkouts);
+        }
         let revision = self.refresh_ui.review_requests.revision();
         let task = self
             .refresh_ui
