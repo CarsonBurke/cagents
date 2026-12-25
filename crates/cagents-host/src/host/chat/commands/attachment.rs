@@ -10,15 +10,14 @@ pub(super) fn attach(
     if let Some(response) = upgrade_resolution::attach(host, client, &session)? {
         return Ok(response);
     }
-    // Until a change of account has ended, the conversation's new process is
-    // closed again if it doesn't open it, and may lack the settings it had.
-    // The process is hosted only once the change is on record.
+    // Until a change of account has opened the conversation, its new process
+    // is closed again if it doesn't, and may lack the settings it had. The
+    // process is hosted only once the change is on record.
     let moving = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .account_moves
-            .values()
-            .any(|moved| *moved == session.id)
+        state.account_moves.iter().any(|(original, moved)| {
+            *moved == session.id && !state.account_moves_opened.contains(original)
+        })
     };
     if moving {
         return Err(retryable_unavailable(

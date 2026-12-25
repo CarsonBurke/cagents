@@ -691,6 +691,17 @@ fn start_successor(
         return Err(failure);
     }
     if let Ok(ServerResponse::ChatAttached { session, .. }) = &response {
+        // Windows attach as soon as they hear where the agent went, which is
+        // before the move ends. It can't end first: closing the agent waits
+        // for it, and in between would leave this process to nobody.
+        {
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state.account_moves.contains_key(&source.id) {
+                state.account_moves_opened.insert(source.id);
+            }
+        }
+        #[cfg(test)]
+        reached(Reached::Opened);
         crate::host::agent_execution::follow_restart(host, session);
     }
     response
@@ -1078,6 +1089,9 @@ pub(in crate::host) enum Reached {
     Closed,
     /// Outside the control gate, about to wait for the successor's provider.
     Confirming,
+    /// The successor has opened the conversation, and its agent is about to
+    /// follow it there.
+    Opened,
 }
 
 #[cfg(test)]

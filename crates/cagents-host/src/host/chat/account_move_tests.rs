@@ -407,11 +407,12 @@ done
     }
 }
 
-const STEPS: [Reached; 4] = [
+const STEPS: [Reached; 5] = [
     Reached::Staging,
     Reached::Closing,
     Reached::Closed,
     Reached::Confirming,
+    Reached::Opened,
 ];
 
 /// Copying the history and opening it again take seconds. Whoever types, opens
@@ -644,15 +645,23 @@ fn nothing_else_opens_a_conversation_between_its_accounts() {
 }
 
 /// A window whose answer was lost looks for the conversation on its new
-/// account. Until the move has ended, the process there may still be closed
-/// again, and lacks the settings the conversation had.
+/// account. Until that has opened it, the process there may still be closed
+/// again, and lacks the settings the conversation had. Another window attaches
+/// as soon as it hears where the agent went, which is before the move ends.
 #[test]
-fn a_moved_conversation_is_attached_only_once_its_move_has_ended() {
+fn a_moved_conversation_is_attached_only_once_it_has_opened() {
     let chat = AccountMove::new(false);
     let host = Arc::clone(&chat.host);
     let mut moved = chat.replacement.clone();
     moved.proof = chat.source.proof.clone();
     let (response, steps) = chat.run(move |step| {
+        if step == Reached::Opened {
+            let session = host.lock().unwrap().chats[&moved.id].current_session();
+            process(&host, 2, ClientRequest::ChatAttach { session })
+                .expect("the window that hears of it attaches");
+            let chat_id = moved.id;
+            process(&host, 2, ClientRequest::ChatDetach { chat_id }).unwrap();
+        }
         if step != Reached::Confirming {
             return;
         }
@@ -1152,7 +1161,7 @@ fn a_daemon_that_exits_after_the_close_keeps_the_successor_hosted() {
             host.lock().unwrap().request_shutdown();
         }
     });
-    assert_eq!(steps, STEPS);
+    assert_eq!(steps, STEPS[..4]);
     assert_eq!(
         response.unwrap_err().code,
         ProtocolErrorCode::DaemonShutdownCommitted
