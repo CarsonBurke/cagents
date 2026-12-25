@@ -26,6 +26,7 @@ use unicode_casefold::UnicodeCaseFold;
 use url::Url;
 
 use crate::{
+    agent::Provider,
     design::{self, NavigationLayout, STATUS_ICON_SIZE, space},
     github::PullRequest,
     model::{CardId, ChannelId, ProjectId, ProjectKind, UnsentCommit, WorktreeId},
@@ -709,7 +710,8 @@ impl SidebarModel {
                             card.terminal,
                             card.worktree,
                             card.summary,
-                        ),
+                        )
+                        .with_provider(card.provider),
                     })
                 })
                 .collect();
@@ -1397,6 +1399,7 @@ pub struct SidebarCard {
     pub id: CardId,
     pub title: String,
     pub terminal: bool,
+    pub provider: Option<Provider>,
     pub worktree: Option<WorktreeId>,
     pub attention: AttentionSummary,
     folded_title: Box<str>,
@@ -1414,12 +1417,18 @@ impl SidebarCard {
         Self {
             id,
             terminal,
+            provider: None,
             worktree,
             attention,
             folded_title: fold(&title),
             open_id: card_open_id(id),
             title,
         }
+    }
+
+    pub fn with_provider(mut self, provider: Option<Provider>) -> Self {
+        self.provider = provider;
+        self
     }
 
     fn icon(&self) -> Icon {
@@ -1435,6 +1444,7 @@ impl SidebarCard {
         self.id == card.card
             && self.title == title
             && self.terminal == card.terminal
+            && self.provider == card.provider
             && self.worktree == card.worktree
             && self.attention == card.summary
     }
@@ -3646,6 +3656,7 @@ struct ProjectedCard {
     project: ProjectId,
     worktree: Option<WorktreeId>,
     terminal: bool,
+    provider: Option<Provider>,
     summary: AttentionSummary,
 }
 

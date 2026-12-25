@@ -1616,7 +1616,7 @@ impl SidebarState {
         // Each conversation's first open chat or terminal card outside every
         // channel, by workspace position, with whether any of its cards is in
         // a channel: the channel's row speaks for those.
-        let mut panes: Vec<(usize, _, CardId, bool)> = Vec::new();
+        let mut panes: Vec<(usize, _, CardId, bool, Option<Provider>)> = Vec::new();
         let mut seen = BTreeSet::new();
         let mut channeled = BTreeSet::new();
         // Which conversation each channel holds, with the channel's project.
@@ -1684,7 +1684,18 @@ impl SidebarState {
             if channels.contains_key(&card.id) {
                 channeled.insert(resource);
             } else if card.pane.is_pane() && seen.insert(resource) {
-                panes.push((position, resource, card.id, card.pane.is_terminal()));
+                let provider = card.pane.provider().or_else(|| {
+                    self.agent_activity
+                        .get(&card.id)
+                        .map(|e| e.activity.provider)
+                });
+                panes.push((
+                    position,
+                    resource,
+                    card.id,
+                    card.pane.is_terminal(),
+                    provider,
+                ));
             }
             conversations
                 .entry(resource)
@@ -1739,13 +1750,24 @@ impl SidebarState {
                 })
                 .or_insert(Some((owner, Some(worktree))));
             if seen.insert(resource) {
-                panes.push((position, resource, card.id, card.pane.is_terminal()));
+                let provider = card.pane.provider().or_else(|| {
+                    self.agent_activity
+                        .get(&card.id)
+                        .map(|e| e.activity.provider)
+                });
+                panes.push((
+                    position,
+                    resource,
+                    card.id,
+                    card.pane.is_terminal(),
+                    provider,
+                ));
             }
         }
         panes.sort_by_key(|(position, ..)| *position);
         let mut cards = Vec::new();
         let mut rows = BTreeMap::new();
-        for (_, resource, card, terminal) in panes {
+        for (_, resource, card, terminal, provider) in panes {
             if channeled.contains(&resource) {
                 continue;
             }
@@ -1763,6 +1785,7 @@ impl SidebarState {
                 project,
                 worktree,
                 terminal,
+                provider,
                 summary,
             });
         }
