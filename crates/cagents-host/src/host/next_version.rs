@@ -8,7 +8,7 @@
 //! moment. What it achieved is on disk, see [`crate::install`].
 
 use std::{
-    io::{self, BufRead as _, BufReader, Read as _},
+    io::{self, Read as _},
     os::{fd::AsFd as _, unix::process::CommandExt as _},
     path::Path,
     process::{Command, ExitCode, Stdio},
@@ -48,7 +48,10 @@ const UNSELECTED: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 *
 /// A nap shorter than this leaves the network as it was.
 const NAP: Duration = Duration::from_secs(60);
 /// A line is one event, and what a broken program prints is none.
-const LINE_LIMIT: u64 = 1 << 20;
+const LINE_LIMIT: usize = 1 << 20;
+/// How long one attempt to find, fetch and try out a version may run before it
+/// is ended so later looks can resume from what already arrived.
+const LOOK_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// Why a version was taken back is one sentence.
 const ANSWER_LIMIT: usize = 16 << 10;
 
@@ -598,7 +601,11 @@ fn wait(shared: &Shared, observed: u64, limit: Duration) -> Turn {
 }
 
 /// Lets a process of its own look once, and passes on what it says.
-fn look(shared: &Shared, mut cagentsd: Command) -> Looked {
+fn look(shared: &Shared, cagentsd: Command) -> Looked {
+    look_within(shared, cagentsd, LOOK_LIMIT)
+}
+
+fn look_within(shared: &Shared, mut cagentsd: Command, limit: Duration) -> Looked {
     let first = shared.first().clone();
     let mut child = match cagentsd
         .arg(PREPARE)
@@ -619,32 +626,86 @@ fn look(shared: &Shared, mut cagentsd: Command) -> Looked {
     if shared.wake.generation().is_none() {
         shared.end_process();
     }
+    let deadline = Instant::now() + limit;
+    let mut timed_out = false;
     let mut last = None;
-    if let Some(output) = child.stdout.take() {
-        let mut output = BufReader::new(output);
+    let mut handle_line = |bytes: &[u8]| {
+        if let Ok(event) = serde_json::from_slice::<Event>(bytes) {
+            let event = match (event, &first) {
+                // Whoever asked for one learns what became of it.
+                (Event::Current, Some(first))
+                    if cagents_stage::newer(first, crate::version()).unwrap_or(true) =>
+                {
+                    Event::Failed {
+                        reason: format!("cagents {first} is not available for this computer"),
+                        detail: String::new(),
+                    }
+                }
+                (event, _) => event,
+            };
+            shared.say(&event);
+            last = Some(event);
+        }
+    };
+    if let Some(mut output) = child.stdout.take() {
+        let mut chunk = [0_u8; 4096];
         let mut line = Vec::new();
-        while let Ok(1..) = (&mut output).take(LINE_LIMIT).read_until(b'\n', &mut line) {
-            if let Ok(event) = serde_json::from_slice::<Event>(&line) {
-                let event = match (event, &first) {
-                    // Whoever asked for one learns what became of it.
-                    (Event::Current, Some(first))
-                        if cagents_stage::newer(first, crate::version()).unwrap_or(true) =>
-                    {
-                        Event::Failed {
-                            reason: format!("cagents {first} is not available for this computer"),
-                            detail: String::new(),
+        let mut oversized = false;
+        loop {
+            match wait_for_activity(output.as_fd(), libc::POLLIN, Some(deadline)) {
+                Ok(false) => {
+                    timed_out = true;
+                    break;
+                }
+                Ok(true) => match output.read(&mut chunk) {
+                    Ok(0) => {
+                        if !oversized && !line.is_empty() {
+                            handle_line(&line);
+                        }
+                        break;
+                    }
+                    Ok(count) => {
+                        let mut rest = &chunk[..count];
+                        while let Some(newline) = rest.iter().position(|&byte| byte == b'\n') {
+                            let part = &rest[..newline];
+                            if !oversized && line.len() + part.len() <= LINE_LIMIT {
+                                line.extend_from_slice(part);
+                                handle_line(&line);
+                            }
+                            line.clear();
+                            oversized = false;
+                            rest = &rest[newline + 1..];
+                        }
+                        if !oversized {
+                            if line.len() + rest.len() <= LINE_LIMIT {
+                                line.extend_from_slice(rest);
+                            } else {
+                                line.clear();
+                                oversized = true;
+                            }
                         }
                     }
-                    (event, _) => event,
-                };
-                shared.say(&event);
-                last = Some(event);
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                },
+                Err(_) => break,
             }
-            line.clear();
         }
     }
-    *shared.process() = None;
+    if timed_out {
+        shared.end_process();
+    }
     let ended = child.wait();
+    *shared.process() = None;
+    if timed_out && shared.wake.generation().is_some() {
+        tracing::warn!(?ended, "looking for a new version took too long");
+        shared.say(&Event::Offline {
+            reason: "looking for a new version took too long".into(),
+            detail: String::new(),
+            pause: None,
+        });
+        return Looked::Offline;
+    }
     if matches!(
         last,
         Some(Event::Ready { .. } | Event::Current | Event::Failed { .. })
@@ -910,7 +971,6 @@ sleep 60"#,
             unsafe { libc::kill(process, 0) != 0 }
         });
     }
-
     #[test]
     fn settle_retries_when_disk_is_full_and_gives_up_on_permanent_errors() {
         let io_err = |kind| install::Error::Io {
@@ -943,5 +1003,40 @@ sleep 60"#,
             Err(install::Error::NotInstalled),
             &mut warned
         ));
+    }
+
+    #[test]
+    fn a_stalled_look_is_ended_so_later_looks_can_go_on() {
+        let folder = tempfile::tempdir().unwrap();
+        let script = folder.path().join("cagentsd");
+        fs::write(
+            &script,
+            r#"echo $$ > "${0%/*}/number.new"
+mv "${0%/*}/number.new" "${0%/*}/number"
+echo '{"event":"fetching","version":"0.2.21","received":1,"size":100}'
+sleep 0.05
+echo '{"event":"fetching","version":"0.2.21","received":2,"size":100}'
+exec sleep 60"#,
+        )
+        .unwrap();
+        let shared = Arc::new(Shared::default());
+        let mut command = Command::new("/bin/sh");
+        command.arg(&script);
+        let started = Instant::now();
+        let outcome = look_within(&shared, command, Duration::from_millis(200));
+        assert_eq!(outcome, Looked::Offline);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let preparing = shared.preparing().clone().unwrap();
+        assert_eq!(preparing.state, Preparing::OFFLINE);
+        assert_eq!(preparing.version.as_deref(), Some("0.2.21"));
+        let process: libc::pid_t = fs::read_to_string(folder.path().join("number"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        until("the stalled process goes on", || {
+            // SAFETY: signal 0 only asks whether the process is there.
+            unsafe { libc::kill(process, 0) != 0 }
+        });
     }
 }
