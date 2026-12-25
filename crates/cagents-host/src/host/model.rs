@@ -87,7 +87,8 @@ pub(in crate::host) mod usage;
 pub(super) use native_actor::NativeActorEvent;
 pub(in crate::host) use native_actor_collection::collectable as collectable_native_actors;
 pub(super) use native_actor_retirement::{
-    ActorCensus, NativeActorOwnership, NativeActorRetirement,
+    ActorCensus, NativeActorOwnership, NativeActorRetirement, PreparedNativeActorOwnership,
+    unknown_providers_owner,
 };
 pub(crate) use pane_chat_starts::Succession;
 pub(super) use pane_chat_starts::{

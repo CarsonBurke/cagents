@@ -130,9 +130,10 @@ pub(super) enum Admission {
     /// Another session is dialling the device; its master or its record
     /// answers soon.
     Wait,
-    /// The device was found down and is not due another try. Its waiting
-    /// connections fail as the dial that found it did.
-    Down(UnreachableReason),
+    /// The device was found down and is not due another try until the
+    /// recorded time. Its waiting connections fail as the dial that found it
+    /// did.
+    Down(UnreachableReason, SystemTime),
 }
 
 /// How a session connects.
@@ -301,7 +302,9 @@ impl Destination {
                     unattended
                         || waiting_since.is_some_and(|since| millis(down.dialled) >= millis(since))
                 })
-                .map(|down| Admission::Down(UnreachableReason::Reported(down.reason)))
+                .map(|down| {
+                    Admission::Down(UnreachableReason::Reported(down.reason), down.retry_after)
+                })
         };
         if let Some(down) = held_back() {
             return down;
@@ -1275,7 +1278,7 @@ mod tests {
 
     fn reported(admission: Admission) -> Option<String> {
         match admission {
-            Admission::Down(UnreachableReason::Reported(reason)) => Some(reason),
+            Admission::Down(UnreachableReason::Reported(reason), _) => Some(reason),
             _ => None,
         }
     }

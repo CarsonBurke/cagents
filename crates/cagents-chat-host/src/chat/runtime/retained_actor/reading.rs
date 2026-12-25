@@ -19,7 +19,7 @@ use crate::{
     agent_execution::{ResultSummary, State, Update},
     chat::{
         Item, ItemContent, Phase, Request, RequestReading, Role, SkillReach, Snapshot, Subject,
-        Usage, presentation::Presentation, subject::UNREAD_ITEM,
+        ToolStatus, Usage, own_window::Scope, presentation::Presentation, subject::UNREAD_ITEM,
     },
     model::TerminalId,
     terminal_ipc::ServerResponse,
@@ -115,9 +115,7 @@ impl Told for Snapshot {
     fn read_known(mut told: Value) -> Result<Self, String> {
         read_requests(&mut told);
         read_items(&mut told);
-        if let Some(Value::Array(subagents)) = told.get_mut("subagents") {
-            subagents.iter_mut().for_each(read_items);
-        }
+        read_subagents(&mut told);
         leave_out(&mut told, SNAPSHOT_ESSENTIAL)
     }
 }
@@ -186,6 +184,23 @@ fn read_items(told: &mut Value) {
             leave_out::<Item>(item, &["id"]).is_ok()
                 || unread_item(item).map(|unread| *item = unread).is_some()
         });
+    }
+}
+
+/// A subagent stays when its status is a word this version doesn't know: what
+/// changes names each of them, as it does the messages. It counts as working,
+/// as one does for a window that doesn't know how it waits.
+fn read_subagents(told: &mut Value) {
+    if let Some(Value::Array(subagents)) = told.get_mut("subagents") {
+        for subagent in subagents {
+            read_items(subagent);
+            if let Some(status) = subagent.get_mut("status")
+                && ToolStatus::deserialize(&*status).is_err()
+            {
+                note("subagents.status");
+                *status = "Running".into();
+            }
+        }
     }
 }
 
@@ -408,8 +423,19 @@ fn read_change(told: &RawValue) -> Option<Presentation> {
     let mut told: Value = serde_json::from_str(told.get()).ok()?;
     let metadata = told.get_mut("metadata")?;
     read_requests(metadata);
+    read_subagents(metadata);
     leave_out::<Snapshot>(metadata, SNAPSHOT_ESSENTIAL).ok()?;
     Presentation::deserialize(told).ok()
+}
+
+/// Which window a helper says it shows, or `None` where this version doesn't
+/// know that kind.
+pub(super) struct Shown(pub(super) Option<Scope>);
+
+impl<'de> Deserialize<'de> for Shown {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Value::deserialize(deserializer).map(|told| Self(Scope::deserialize(told).ok()))
+    }
 }
 
 /// For `#[serde(deserialize_with)]` on a conversation's newest messages, which

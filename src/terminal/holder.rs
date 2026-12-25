@@ -100,7 +100,8 @@ impl Recovery {
                 .previous_sources
                 .last()
                 .ok_or("The terminal holder lineage is missing its immediate source")?;
-            return store.verifies_holder_edge(reference, prior, immediate);
+            return Ok(immediate.same_ownership(&current.source)
+                && store.verifies_holder_edge(reference, prior, immediate)?);
         }
 
         // One migration from a legacy inline holder or an old rollback

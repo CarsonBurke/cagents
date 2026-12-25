@@ -1925,10 +1925,13 @@ impl SidebarState {
     pub(super) fn is_primary_worktree(&self, key: &ActiveWorktreeKey) -> bool {
         match self.active_worktree.as_ref() {
             Some(active) => active.canonical_path == key.canonical_path,
-            None => !self
-                .secondary_worktrees
-                .iter()
-                .any(|secondary| secondary.canonical_path == key.canonical_path),
+            None => {
+                !self.parked_commit_drafts.contains_key(&key.canonical_path)
+                    && !self
+                        .secondary_worktrees
+                        .iter()
+                        .any(|secondary| secondary.canonical_path == key.canonical_path)
+            }
         }
     }
 
