@@ -2235,14 +2235,27 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 // index read, even if that pathname is replaced afterward.
                 let root = fs_safety::Root::open(worktree);
                 let stages = self.index_entries(worktree, old_path, cancellation)?;
+                let stage = |number: u8| stages.iter().find(|entry| entry.stage == number);
+                let unmerged = stage(0).is_none() && (1..=3).any(|number| stage(number).is_some());
+                // The sides are still worth showing when this can't be read:
+                // only choosing one isn't offered.
+                #[cfg(any(feature = "ui", feature = "host"))]
+                let conflict = match &root {
+                    Ok(root) if unmerged => self
+                        .named_conflict(root, &request.path, &stages, cancellation)
+                        .ok()
+                        .map(Box::new),
+                    _ => None,
+                };
+                #[cfg(not(any(feature = "ui", feature = "host")))]
+                let conflict = None;
                 let mut worktree_side = match root {
                     Ok(root) => read_worktree_side(&root, &request.path),
                     Err(error) => DiffSide::Unreadable {
                         reason: error.to_string(),
                     },
                 };
-                let stage = |number: u8| stages.iter().find(|entry| entry.stage == number);
-                if stage(0).is_none() && (1..=3).any(|number| stage(number).is_some()) {
+                if unmerged {
                     // An unmerged path has no stage 0. Treating that absence as
                     // an empty old side would claim the file was added, so the
                     // three conflict stages are reported instead.
@@ -2251,6 +2264,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                         ours: self.entry_side(worktree, stage(2), cancellation)?,
                         theirs: self.entry_side(worktree, stage(3), cancellation)?,
                         worktree: worktree_side,
+                        conflict,
                     });
                 }
                 let staged = self.entry_side(worktree, stage(0), cancellation)?;

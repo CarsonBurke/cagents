@@ -322,7 +322,11 @@ fn merge_conflicts_expose_index_stages_and_conflict_kinds() {
             ours,
             theirs,
             worktree,
+            conflict,
         } => {
+            let conflict = conflict.expect("a conflict that can be resolved");
+            assert_eq!(conflict.ours, "main (this branch)");
+            assert_eq!(conflict.theirs, "theirs (being merged)");
             assert_eq!(text_side(&base), "base\n");
             assert_eq!(text_side(&ours), "ours\n");
             assert_eq!(text_side(&theirs), "theirs\n");

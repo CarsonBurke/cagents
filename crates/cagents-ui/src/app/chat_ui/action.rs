@@ -389,7 +389,8 @@ pub enum Action {
     /// Brings forward the tab of the agent whose ID starts with the given
     /// one, as the CLI printed it when a conversation started the agent.
     OpenAgent(String),
-    SessionResolved(Result<session_links::Destination, String>),
+    /// Where the session that the link's ID, or start of one, names is.
+    SessionResolved(String, Result<session_links::Destination, String>),
     SessionLinkOpened(Result<(), String>),
     SessionLinkWindowBackend(String, TerminalId, bool),
     SessionLinkToken(String, TerminalId, Option<String>),
@@ -712,6 +713,8 @@ pub enum Action {
     ComposerUndo(Target, bool),
     /// The composer's selection is about to be copied or cut.
     ComposerCopied(Target),
+    /// Copies what is selected in the composer, or cuts it when `true`.
+    CopyFromComposer(Target, bool),
     /// Opens the tray's `index`th image in the image viewer.
     OpenAttachment(Target, usize),
     /// The full-size pixels of a draft image the tray asked to open.
@@ -1264,6 +1267,7 @@ impl Action {
             Self::ToggleLocalQuote(..) => "ToggleLocalQuote",
             Self::ComposerUndo(..) => "ComposerUndo",
             Self::ComposerCopied(..) => "ComposerCopied",
+            Self::CopyFromComposer(..) => "CopyFromComposer",
             Self::OpenAttachment(..) => "OpenAttachment",
             Self::AttachmentOpened(..) => "AttachmentOpened",
             Self::Model(..) => "Model",

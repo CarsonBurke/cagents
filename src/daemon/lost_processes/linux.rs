@@ -262,11 +262,13 @@ mod tests {
         assert_eq!(found[0].name, "odd ) name");
         assert_eq!(found[0].command, "tool --flag");
 
-        // Linux cuts a name at 15 bytes, which can split a character.
-        let status = root.path().join("200/status");
-        let named = std::fs::read(&status).unwrap();
-        std::fs::write(&status, [&b"Name:\t\xd0\n"[..], &named].concat()).unwrap();
-        assert_eq!(census_in(root.path(), &helper, &provider).unwrap(), found);
+        // Linux cut a tool's name inside a character.
+        let uid = crate::daemon::current_uid();
+        let mut status = b"Name:\tabc\xd0\n".to_vec();
+        status.extend(format!("Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n").bytes());
+        std::fs::write(root.path().join("201/status"), status).unwrap();
+        let found = census_in(root.path(), &helper, &provider).unwrap();
+        assert!(found.iter().find(|s| s.pid == 201).unwrap().proved);
 
         // Something that started before the provider can't be its child.
         stat(root.path(), 202, 101, 202, 55);
