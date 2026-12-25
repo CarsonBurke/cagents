@@ -334,10 +334,7 @@ impl WorkIndex {
 fn work(projects: &[SidebarProject]) -> HashMap<Id, Arc<[Place]>> {
     let mut work = HashMap::<Id, Vec<Place>>::new();
     for project in projects {
-        let main = project
-            .device_primary
-            .as_deref()
-            .unwrap_or(&project.repository);
+        let main = project.primary.as_deref().unwrap_or(&project.repository);
         for worktree in &project.worktrees {
             let Some(id) = worktree
                 .pull_request()

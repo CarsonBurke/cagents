@@ -219,7 +219,7 @@ impl Draft {
                 .push(self.run_settings());
         }
         let saving = if self.base.is_some() {
-            "Changing what starts it or how it runs pauses it until you enable it again."
+            "Changing its instructions, what starts it or how it runs pauses it until you enable it again."
         } else {
             "It's saved paused. Enable it to start its runs."
         };
@@ -386,6 +386,13 @@ impl Draft {
                 .name("Worktree"),
             ));
         }
+        // Runs from the steward queue have their item's worktree where there
+        // is one, and those that answer requests only read.
+        if !self.stewards() && !self.answers_prompts() {
+            column = column.push(crate::design::caption(
+                "Runs work directly in the project or worktree chosen here, as it is when they start, including any uncommitted changes.",
+            ));
+        }
         column.into()
     }
 
@@ -546,7 +553,7 @@ impl Draft {
                     .on_toggle(Action::ShowAgent),
             )
             .push(crate::design::caption(
-                "When off, you can still open its runs from Run history.",
+                "When off, a run appears only if it stops to ask you something. Find the others in Run history.",
             ));
         if self.takes_precheck() {
             runs = runs

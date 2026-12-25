@@ -15,7 +15,7 @@ mod stash;
 pub mod upstream;
 
 #[cfg(all(test, target_os = "linux"))]
-use cagents::process;
+use cagents::{process, test_fixture};
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../../tests/support/isolated_git.rs"]
 mod isolated_git;
@@ -33,7 +33,8 @@ pub use index::Index;
 use cagents::github::{GitHubAvailability, GitHubService};
 use cagents::repository::{
     CancellationToken, GitHubRead, ProcessExecutor, RepositoryError, RepositoryReply,
-    RepositoryRequest, RepositoryService, SnapshotRead, ValidationError, WorkingFiles,
+    RepositoryRequest, RepositoryService, SnapshotRead, StatusSnapshot, ValidationError,
+    WorkingFiles,
 };
 
 /// How many saved discards one answer lists, each with all its paths.
@@ -213,6 +214,9 @@ fn run<E: ProcessExecutor>(
             &branches,
             cancellation,
         )),
+        RepositoryRequest::Statuses { checkouts, .. } => {
+            RepositoryReply::Statuses(read_statuses(service, &checkouts, cancellation))
+        }
         RepositoryRequest::FileInventory { worktree, previous } => RepositoryReply::FileInventory(
             service.file_inventory(&worktree, previous, cancellation)?,
         ),
@@ -251,6 +255,40 @@ fn run<E: ProcessExecutor>(
     })
 }
 
+/// How many checkouts [`read_statuses`] reads at once.
+const STATUS_READERS: usize = 4;
+
+/// [`RepositoryRequest::Statuses`]. A checkout that can't be read is left
+/// out, so it doesn't keep the others from being shown.
+fn read_statuses<E: ProcessExecutor>(
+    service: &RepositoryService<E>,
+    checkouts: &[std::path::PathBuf],
+    cancellation: &CancellationToken,
+) -> Vec<(std::path::PathBuf, StatusSnapshot)> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let read = || {
+        let mut statuses = Vec::new();
+        while let Some(checkout) =
+            checkouts.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        {
+            if let Ok(mut status) = service.status_with_untracked(checkout, false, cancellation) {
+                status.entries = Vec::new();
+                statuses.push((checkout.clone(), status));
+            }
+        }
+        statuses
+    };
+    std::thread::scope(|scope| {
+        let readers = (0..STATUS_READERS.min(checkouts.len()))
+            .map(|_| scope.spawn(read))
+            .collect::<Vec<_>>();
+        readers
+            .into_iter()
+            .flat_map(|reader| reader.join().unwrap_or_default())
+            .collect()
+    })
+}
+
 /// [`RepositoryRequest::GitHub`]: the repository `worktree`'s remotes name,
 /// as a project load reads it, and where each checkout's branch pushes.
 fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
@@ -284,6 +322,15 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
     }
 }
 
+/// Learns where the tools are that hooks and filters may run for `request`.
+/// Saving a file runs none, and doesn't wait.
+#[cfg(feature = "ui")]
+fn find_tools(request: &RepositoryRequest) {
+    if request.mutates() && !matches!(request, RepositoryRequest::WriteFile(_)) {
+        cagents::account::probe::ask_shell();
+    }
+}
+
 /// As [`answer_repository`] for a repository on this computer, but with the
 /// usual time limit on Git's hooks, for a caller that can't cancel them.
 #[cfg(feature = "ui")]
@@ -291,6 +338,7 @@ pub fn answer_within_limit(
     request: RepositoryRequest,
     cancellation: &CancellationToken,
 ) -> Result<RepositoryReply, String> {
+    find_tools(&request);
     run(
         request,
         &RepositoryService::system("git"),
@@ -309,6 +357,7 @@ pub fn answer_repository(
     cancellation: &CancellationToken,
 ) -> Result<RepositoryReply, String> {
     if !cagents::device::is_remote() {
+        find_tools(&request);
         return run(
             request,
             &RepositoryService::system("git").waits_for_hooks(),

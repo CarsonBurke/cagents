@@ -1,7 +1,7 @@
 //! Connect a window with a renderer.
 use wgpu::Backends;
 
-use crate::core::Color;
+use crate::core::{Color, Size};
 use crate::graphics::color;
 use crate::graphics::compositor;
 use crate::graphics::error;
@@ -23,6 +23,8 @@ pub struct Compositor {
     /// Whether surfaces may be presented as opaque; see [`Surface`].
     opaque_supported: bool,
     engine: Engine,
+    /// The longest side of a texture, and so of a surface, the device takes.
+    max_dimension: u32,
     settings: Settings,
 }
 
@@ -313,6 +315,9 @@ impl Compositor {
         let limits = limits.into_iter().map(|limits| wgpu::Limits {
             max_bind_groups: 2,
             max_non_sampler_bindings: 2048,
+            // cagents: a window across several monitors can be wider than
+            // the 8192 pixels asked for by default.
+            max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d,
             ..limits
         });
 
@@ -343,6 +348,8 @@ impl Compositor {
 
             match result {
                 Ok((device, queue)) => {
+                    let max_dimension =
+                        device.limits().max_texture_dimension_2d;
                     let engine = Engine::new(
                         &adapter,
                         device,
@@ -359,6 +366,7 @@ impl Compositor {
                         alpha_mode,
                         opaque_supported,
                         engine,
+                        max_dimension,
                         settings,
                     });
                 }
@@ -560,6 +568,11 @@ impl graphics::Compositor for Compositor {
         width: u32,
         height: u32,
     ) {
+        // cagents: a larger surface would end the application.
+        let Size { width, height } = Viewport::size_within(
+            Size::new(width, height),
+            self.max_dimension,
+        );
         surface.raw.configure(
             &self.engine.device,
             &wgpu::SurfaceConfiguration {
@@ -592,10 +605,11 @@ impl graphics::Compositor for Compositor {
         background_color: Color,
         on_pre_present: impl FnOnce(),
     ) -> Result<(), compositor::SurfaceError> {
+        let within = viewport.within(self.max_dimension);
         present(
             renderer,
             &mut surface.raw,
-            viewport,
+            within.as_ref().unwrap_or(viewport),
             background_color,
             on_pre_present,
         )

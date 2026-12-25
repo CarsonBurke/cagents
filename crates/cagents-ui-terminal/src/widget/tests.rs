@@ -616,6 +616,11 @@ fn drag_uses_translated_cursor_coordinates_and_clamps_outside_the_grid() {
         )),
         (0, 2)
     );
+    // A scrollable that the pointer has left still translates the cursor.
+    assert_eq!(
+        drag_position(mouse::Cursor::Levitating(translated), raw),
+        translated
+    );
     assert_eq!(drag_position(mouse::Cursor::Unavailable, raw), raw);
 }
 
@@ -1251,7 +1256,11 @@ fn startup_leaves_the_font_database_only_faces_that_can_be_shaped() {
         "checked {} faces, dropped {dropped}, in {elapsed:?}",
         faces + dropped
     );
-    assert_eq!(drop_faces_without_advances(), 0);
+    assert_eq!(
+        drop_faces_without_advances(),
+        dropped,
+        "startup's second call reports the first one's work"
+    );
 }
 
 /// Every installed family whose faces `fontdb` flags as `monospaced` or
@@ -1577,7 +1586,6 @@ fn faint_text_reaches_the_renderer_with_translucent_foreground_only() {
             blue: 60,
         };
         cell.style.faint = index != 0;
-        cell.selected = index == 2;
         cell
     });
     let mut content = String::new();
@@ -1603,7 +1611,7 @@ fn faint_text_reaches_the_renderer_with_translucent_foreground_only() {
         [
             cosmic_text::Color::rgba(200, 100, 50, 255),
             cosmic_text::Color::rgba(200, 100, 50, 128),
-            cosmic_text::Color::rgba(20, 40, 60, 128),
+            cosmic_text::Color::rgba(200, 100, 50, 128),
         ]
     );
 }

@@ -65,11 +65,25 @@ pub struct LoadedRepository {
     pub(super) project: ProjectState,
     pub(super) name_from_checkout: bool,
     pub(super) repository: Option<RepositoryInfo>,
+    /// The main checkout of a project whose key doesn't name it, or the key
+    /// when it couldn't be found. See [`SidebarProject::primary`].
+    ///
+    /// [`SidebarProject::primary`]: crate::sidebar::SidebarProject::primary
+    pub(super) primary: Option<PathBuf>,
     pub(super) worktrees: Vec<(WorktreeRecord, Option<StatusSnapshot>)>,
     pub(super) canonical_paths: HashMap<PathBuf, Option<PathBuf>>,
     pub(super) github: GitHubAvailability,
     pub(super) review_binding: Option<review_request_ui::RepositoryBinding>,
     pub(super) head_repositories: HashMap<crate::model::WorktreeId, GitHubRepoKey>,
+}
+
+impl LoadedRepository {
+    /// The main checkout, where it was found away from the project's key.
+    pub(super) fn relocated_checkout(&self) -> Option<&Path> {
+        self.primary
+            .as_deref()
+            .filter(|primary| *primary != self.project.repository)
+    }
 }
 
 /// A branch's pull request, and when and as whom it was read.
@@ -515,7 +529,7 @@ pub(super) fn apply_attached_worktree_prs(
         } else if let Some(association) = first_archived.or_else(|| valid_archived().next()) {
             let pr = &association.pull_request;
             row.set_archived_pull_request(
-                SidebarPullRequest::from_github(project.id, pr, &[]).read_by(association.read),
+                SidebarPullRequest::from_github(project.id, pr).read_by(association.read),
             );
         } else if row.archived_pull_request().is_some_and(|shown| {
             candidates().any(|association| association.pull_request.url == shown.url)

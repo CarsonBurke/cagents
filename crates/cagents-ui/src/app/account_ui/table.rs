@@ -368,10 +368,13 @@ fn model_pools_of(account: &AccountState) -> Vec<&str> {
 fn order(state: &State, sort: Sort, left: &AccountState, right: &AccountState) -> Ordering {
     let name = |account: &AccountState| state.display_name(account).to_lowercase();
     let by_name = || name(left).cmp(&name(right));
-    // Rows with no figures go last in either figure order.
-    let last = |left: Option<f64>, right: Option<f64>, descending: bool| match (left, right) {
+    // Rows with no figures go last in either figure order, and so does one
+    // whose figure isn't a number: calling it equal to every other would
+    // leave no order for the sort to find.
+    let figure = |value: Option<f64>| value.filter(|value| !value.is_nan());
+    let last = |left, right, descending: bool| match (figure(left), figure(right)) {
         (Some(left), Some(right)) => {
-            let ordering = left.partial_cmp(&right).unwrap_or(Ordering::Equal);
+            let ordering = left.total_cmp(&right);
             if descending {
                 ordering.reverse()
             } else {
@@ -718,11 +721,24 @@ fn use_provider(provider: Provider, used: bool) -> Message {
     }
 }
 
+/// Installs `provider`, or says that it is being installed and shows where.
+fn install_button<'a>(state: &State, provider: Provider) -> Element<'a, Message> {
+    let installing = state.installing(provider);
+    let button = crate::ui_controls::button::secondary(format!("Install {}", provider.label()))
+        .instead("Installing…", installing)
+        .on_press(Message::AccountUi(Action::Install(provider)));
+    if installing {
+        crate::interaction::tooltip(button, "Show its tab")
+    } else {
+        button.into()
+    }
+}
+
 /// The ways to add an account, for each provider in use that accounts can
 /// be added to.
 fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
     let action = |action| Message::AccountUi(action);
-    let missing = |provider| state.installed.get(&provider) == Some(&false);
+    let missing = |provider| state.cli_missing(provider);
     let device = crate::device::selected();
     let existing_home = |provider: Provider| -> Cow<'static, str> {
         match device {
@@ -778,7 +794,7 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
                 } else {
                     "ChatGPT (Codex)"
                 },
-                if device.is_some() && missing(Provider::Codex) {
+                if missing(Provider::Codex) {
                     state.provider_settings_status(Provider::Codex)
                 } else if device.is_some() {
                     "Sign in on another device with a one-time code".into()
@@ -792,7 +808,7 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
                     device: false,
                 }),
             )
-            .on_press_maybe((!browser_busy).then(|| {
+            .on_press_maybe((!browser_busy || missing(Provider::Codex)).then(|| {
                 action(if missing(Provider::Codex) {
                     Action::Install(Provider::Codex)
                 } else {
@@ -805,19 +821,15 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
             .into(),
         );
         // A device always signs in with a code, which the item above does.
-        if device.is_none() {
+        if device.is_none() && !missing(Provider::Codex) {
             items.push(
                 crate::ui_controls::popover_item(
                     crate::ui_controls::provider_icon(Provider::Codex),
                     "ChatGPT (Codex) with a code",
                     "Sign in on another device with a one-time code",
-                    action(if missing(Provider::Codex) {
-                        Action::Install(Provider::Codex)
-                    } else {
-                        Action::Add {
-                            provider: Provider::Codex,
-                            device: true,
-                        }
+                    action(Action::Add {
+                        provider: Provider::Codex,
+                        device: true,
                     }),
                 )
                 .into(),
@@ -979,7 +991,7 @@ fn heading<'a>(
     let state = &app.account_ui;
     let action = |action| Message::AccountUi(action);
     let collapsed = state.table.collapsed.contains(&provider);
-    let missing = state.installed.get(&provider) == Some(&false);
+    let missing = state.cli_missing(provider);
     let leading: Element<'a, Message> = if notice.is_some() {
         iced::widget::Space::new().into()
     } else {
@@ -1012,11 +1024,7 @@ fn heading<'a>(
     if let Some(notice) = notice {
         name.push(crate::ui_controls::FadeText::caption(notice).into());
         if missing {
-            name.push(
-                crate::ui_controls::button::secondary(format!("Install {}", provider.label()))
-                    .on_press(action(Action::Install(provider)))
-                    .into(),
-            );
+            name.push(install_button(state, provider));
         }
     }
     let name = widget::row::with_children(name)
@@ -1150,7 +1158,7 @@ fn group<'a>(
     let count = rows.len();
     // A provider that isn't installed here and has no accounts is a line,
     // not a card: what it lacks, and the way to get it, in its heading.
-    let missing = state.installed.get(&provider) == Some(&false);
+    let missing = state.cli_missing(provider);
     if missing
         && count == 0
         && logins.is_empty()
@@ -1221,11 +1229,11 @@ fn group<'a>(
             ),
             None if missing => match crate::device::selected() {
                 Some(device) => format!(
-                    "{}. Install it there; Accounts will pick it up automatically.",
+                    "{}. Install runs its maker's own command there.",
                     super::missing_device_cli(provider, &device.name)
                 ),
                 None => format!(
-                    "{} CLI not found on PATH. Install it; Accounts will pick it up automatically.",
+                    "{} isn't installed on this computer. Install runs its maker's own command in a terminal.",
                     probe::cli_name(provider)
                 ),
             },
@@ -1242,11 +1250,7 @@ fn group<'a>(
                 .into(),
         ];
         if missing {
-            notice.push(
-                crate::ui_controls::button::secondary(format!("Install {}", provider.label()))
-                    .on_press(Message::AccountUi(Action::Install(provider)))
-                    .into(),
-            );
+            notice.push(install_button(state, provider));
         }
         lines.push(
             widget::container(

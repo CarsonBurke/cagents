@@ -459,23 +459,28 @@ fn permission_retry_promotes_recalled_text_for_navigation_and_persistence() {
         assert_eq!(runtime.attachments.len(), 1);
         assert!(runtime.commands.is_idle());
         assert!(runtime.followups.is_empty());
-        assert_eq!(app.persistent_workspace().chat_drafts[&card], prepared);
+        // The draft that waits is saved ahead of it.
+        let unsent = format!("original unsent draft\n{prepared}");
+        assert_eq!(app.persistent_workspace().chat_drafts[&card], unsent);
 
-        // Down cannot recover the pre-retry stash, including after a
-        // fresh Up/Down visit to the sent history.
+        // Up brings the original draft back, and Down the prepared retry.
         drop(app.handle_chat_ui(Action::HistoryNewer(target)));
         assert_eq!(chat_runtime(&app, card).composer.text(), prepared);
         drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+        assert_eq!(
+            chat_runtime(&app, card).composer.text(),
+            "original unsent draft"
+        );
         drop(app.handle_chat_ui(Action::HistoryNewer(target)));
         assert_eq!(chat_runtime(&app, card).composer.text(), prepared);
 
         let session = chat_runtime(&app, card).session.clone();
         app.chat_forget(card);
-        assert_eq!(app.chat_ui.drafts[&card], prepared);
+        assert_eq!(app.chat_ui.drafts[&card], unsent);
         let saved = app.persistent_workspace();
         app.chat_ui = State::with_drafts(saved.chat_drafts.clone());
         drop(app.open_chat_draft(card, session));
-        assert_eq!(chat_runtime(&app, card).composer.text(), prepared);
+        assert_eq!(chat_runtime(&app, card).composer.text(), unsent);
     }
 }
 
@@ -3796,6 +3801,41 @@ fn a_picture_loading_into_an_empty_draft_follows_all_that_returns() {
     });
 }
 
+/// The editor begins a line at a carriage return on its own, so what comes
+/// back holding one leaves the caret where typing goes on.
+#[test]
+fn typing_goes_on_after_text_that_came_back_with_a_lone_carriage_return() {
+    let exclaim = |runtime: &mut Runtime| {
+        runtime
+            .composer
+            .perform(text_editor::Action::Edit(text_editor::Edit::Insert('!')));
+        runtime.composer.text()
+    };
+    for (draft, expected) in [("", "100%\rDone!"), ("later", "100%\rDone!\nlater")] {
+        let (mut app, card, target) = draft_app();
+        write(&mut app, card, draft);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.prepend_to_draft("100%\rDone", Vec::new());
+        assert_eq!(exclaim(runtime), expected);
+    }
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = provider_queue(
+        &mut app,
+        vec![
+            provider_message("a", "100%\rDone"),
+            provider_message("b", "beta"),
+        ],
+    );
+    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+    for _ in 0..2 {
+        settle(&mut app, card, Ok(()));
+    }
+    provider_drops(&mut app, target, &handle, "a", Some(true));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(exclaim(runtime), "100%\rDone!");
+}
+
 /// A Send that waits for a picture was for the draft as it stood: whatever
 /// comes back meanwhile, even without words of its own, asks for another.
 #[test]
@@ -4417,7 +4457,10 @@ fn upgrade_gate_requires_all_hundred_saved_panes_and_preserves_their_composers()
     runtime.disconnected = true;
     runtime.error = Some("Upgrade replacement changed configuration".into());
     let reason = app.startup_pane_check().unwrap_err();
-    let title = app.card_display_title(app.card_state(card).unwrap());
+    // As its tab does, which numbers panes titled alike.
+    let title = app
+        .repository_chrome(app.card_state(card).unwrap())
+        .into_owned();
     assert!(
         reason.starts_with(&format!(
             "1 saved pane could not reconnect: \u{201c}{title}\u{201d}."
@@ -6350,6 +6393,37 @@ fn a_new_seek_runs_after_an_earlier_seek_fails() {
     assert!(runtime.commands.in_flight().unwrap().seeks());
 }
 
+/// The newest window comes for one the chat went on without, unless they
+/// went to read elsewhere before it was asked for.
+#[test]
+fn the_newest_window_comes_only_for_one_who_still_catches_up() {
+    for stays in [true, false] {
+        let (mut app, card, target, handle) = history_app();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_later = true;
+            snapshot.history.before = 40;
+            snapshot.history.after = 20;
+        });
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.scroll_memory.request_edge(None, scroll::Edge::End);
+        runtime.scroll_memory.catch_up();
+        runtime.deferred_page = Some(HistoryNavigation::CatchUp);
+        if !stays {
+            runtime.scroll_memory.land(45, 0.0);
+        }
+        drop(app.resume_history_navigation(target));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.deferred_page, None);
+        assert_eq!(
+            runtime
+                .commands
+                .in_flight()
+                .and_then(|pending| pending.page),
+            stays.then_some(view::Page::Latest)
+        );
+    }
+}
+
 #[test]
 fn seeking_earlier_supersedes_a_queued_or_failed_latest_request() {
     for running in [false, true] {
@@ -6807,6 +6881,48 @@ fn a_message_sent_from_a_subagent_leaves_its_transcript_in_place() {
     assert!(runtime.commands.outgoing().next().is_some());
     assert_eq!(runtime.scroll_memory.edge(Some(CHILD)), None);
     assert_eq!(runtime.scroll_memory.edge(None), Some(scroll::Edge::Latest));
+}
+
+/// Choosing a Find match outside the loaded part, or scrolling far back,
+/// moves the window. More items follow it there, and its newest item is one
+/// not shown before once it is back at the end, though nothing arrived.
+#[test]
+fn moving_the_window_through_an_idle_chat_is_not_new_activity() {
+    let (mut app, card, target, handle) = history_app();
+    let show = |app: &mut Cagents, first: u64, after: u64| {
+        publish(app, target, &handle, |snapshot| {
+            snapshot.has_earlier = first > 0;
+            snapshot.has_later = after > 0;
+            snapshot.history = chat::HistoryExtent {
+                before: first,
+                after,
+                unfetched: Some(0),
+            };
+            snapshot.items = (first..first + 3)
+                .map(|index| presentation_text(&format!("step-{index}"), "Ran 2 commands"))
+                .collect();
+        });
+    };
+    show(&mut app, 200, 0);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.scroll = view::Scroll::new(200.0, 1000.0, 400.0);
+    runtime.unseen_activity = false;
+    drop(app.chat_send(target, Command::Seek { index: 51 }, false));
+    assert!(chat_runtime(&app, card).window_held);
+
+    show(&mut app, 50, 150);
+    assert!(!chat_runtime(&app, card).unseen_activity, "moved back");
+    show(&mut app, 200, 0);
+    assert!(
+        !chat_runtime(&app, card).unseen_activity,
+        "moved to the end"
+    );
+    show(&mut app, 50, 150);
+    show(&mut app, 50, 151);
+    assert!(
+        chat_runtime(&app, card).unseen_activity,
+        "an item arriving after a window that stays put is new"
+    );
 }
 
 #[test]
@@ -10084,6 +10200,10 @@ fn a_busy_refusal_gives_way_to_an_exit_reported_after_it() {
     assert_eq!(
         chat_runtime(&app, card).error.as_deref(),
         Some(chat::failure::delivery::ACCOUNT_SWITCH_BUSY)
+    );
+    assert!(
+        app.sidebar_state.card_activity(card).is_some(),
+        "it is still connected, so what it does is known"
     );
     republish(&handle, |snapshot| snapshot.exited = true);
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
@@ -14937,6 +15057,112 @@ fn native_composer_up_collapses_a_selection_before_starting_history() {
     assert_eq!(chat_runtime(&app, card).composer.text(), "sent prompt");
 }
 
+/// A word deletion takes what is selected, or the word beside the caret, and
+/// at either end of the draft nothing.
+#[test]
+fn word_deletions_in_the_composer_take_the_selection_or_one_word() {
+    use keyboard::key::Named;
+    const DRAFT: &str = "one two three";
+    const LESS_TWO: &str = "one  three";
+    let word = if cfg!(target_os = "macos") {
+        keyboard::Modifiers::ALT
+    } else {
+        keyboard::Modifiers::CTRL
+    };
+    let renderer = crate::app::tests::headless_renderer();
+    let at = |column| text_editor::Position { line: 0, column };
+    let both = [Named::Backspace, Named::Delete];
+    for (keys, caret, anchor, double_clicked, expected) in [
+        (&both[..], 13, Some(0), false, ""),
+        (&both[..], 7, Some(4), false, LESS_TWO),
+        (&both[..], 4, Some(7), false, LESS_TWO),
+        (&both[..], 5, None, true, LESS_TWO),
+        (&both[..1], 7, None, false, LESS_TWO),
+        (&both[1..], 4, None, false, LESS_TWO),
+        (&both[..1], 0, None, false, DRAFT),
+        (&both[1..], 13, None, false, DRAFT),
+    ] {
+        for key in keys {
+            let (mut app, card, target) = live_app(Some("word-deletion"));
+            write(&mut app, card, DRAFT);
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            runtime.composer.move_to(text_editor::Cursor {
+                position: at(caret),
+                selection: anchor.map(at),
+            });
+            if double_clicked {
+                runtime.composer_action(text_editor::Action::SelectWord);
+            }
+            for message in
+                composer_key_messages(&app, card, 420.0, permission_key(*key, word), &renderer)
+            {
+                drop(app.update(message));
+            }
+            assert_eq!(
+                chat_runtime(&app, card).composer.text(),
+                expected,
+                "{key:?} at {caret}, selected from {anchor:?}"
+            );
+        }
+    }
+}
+
+/// The first Ctrl+Shift+arrow after a double or triple click moves the edge
+/// that click showed, not the caret hidden inside it. An empty line's double
+/// click selects nothing, so a word deletion there still deletes.
+#[test]
+fn a_double_clicked_word_extends_from_its_edge_in_the_composer() {
+    use keyboard::key::Named;
+    const DRAFT: &str = "one two three\n";
+    let word = if cfg!(target_os = "macos") {
+        keyboard::Modifiers::ALT
+    } else {
+        keyboard::Modifiers::CTRL
+    };
+    let renderer = crate::app::tests::headless_renderer();
+    let pressed = |click, line, column, key, modifiers| {
+        let (mut app, card, target) = live_app(Some("double-click"));
+        write(&mut app, card, DRAFT);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.composer.move_to(text_editor::Cursor {
+            position: text_editor::Position { line, column },
+            selection: None,
+        });
+        runtime.composer_action(click);
+        for message in
+            composer_key_messages(&app, card, 420.0, permission_key(key, modifiers), &renderer)
+        {
+            drop(app.update(message));
+        }
+        let composer = &chat_runtime(&app, card).composer;
+        (composer.text(), composer.selection())
+    };
+    for (click, key, expected) in [
+        (
+            text_editor::Action::SelectWord,
+            Named::ArrowRight,
+            "two three",
+        ),
+        (text_editor::Action::SelectWord, Named::ArrowLeft, "one two"),
+        (
+            text_editor::Action::SelectLine,
+            Named::ArrowRight,
+            "one two three\n",
+        ),
+    ] {
+        let (_, selection) = pressed(click, 0, 5, key, word | keyboard::Modifiers::SHIFT);
+        assert_eq!(selection.as_deref(), Some(expected), "{key:?}");
+    }
+    let (text, _) = pressed(
+        text_editor::Action::SelectWord,
+        1,
+        0,
+        Named::Backspace,
+        word,
+    );
+    assert_eq!(text, "one two three");
+}
+
 #[test]
 fn native_composer_up_keeps_whitespace_drafts_out_of_queue_take_back() {
     let renderer = crate::app::tests::headless_renderer();
@@ -15150,12 +15376,14 @@ fn appended_provider_draft_leaves_history_and_persists_the_visible_text() {
     assert_eq!(runtime.composer.text(), expected);
     assert_eq!(runtime.unsent_text(), expected);
     assert!(!runtime.history.is_browsing());
-    assert_eq!(app.persistent_workspace().chat_drafts[&card], expected);
+    let unsent = format!("original unsent draft\n{expected}");
+    assert_eq!(runtime.unsent_drafts_text(), unsent);
+    assert_eq!(app.persistent_workspace().chat_drafts[&card], unsent);
 
     drop(app.update(Message::ChatUi(Action::HistoryNewer(target))));
     assert_eq!(chat_runtime(&app, card).composer.text(), expected);
     app.chat_forget(card);
-    assert_eq!(app.chat_ui.drafts[&card], expected);
+    assert_eq!(app.chat_ui.drafts[&card], unsent);
 }
 
 #[test]
@@ -15196,7 +15424,10 @@ fn dropped_mentions_restart_completion_and_promote_the_recalled_prompt() {
         "the dropped mention already requested a listing"
     );
     assert!(!runtime.history.is_browsing());
-    assert_eq!(app.persistent_workspace().chat_drafts[&card], "@src");
+    assert_eq!(
+        app.persistent_workspace().chat_drafts[&card],
+        "original unsent draft\n@src"
+    );
 }
 
 /// What a drop leaves out is said at the composer it was dropped on, not
@@ -15323,6 +15554,87 @@ fn editing_a_recalled_prompt_makes_it_the_draft_and_keeps_undo() {
     assert_eq!(runtime.unsent_text(), "sent prompt!");
     assert!(runtime.undo_composer(false));
     assert_eq!(runtime.unsent_text(), "sent prompt");
+}
+
+/// Changing a recalled message in any way keeps the draft it replaced: it is
+/// saved, Up shows it, and it returns by itself once the message is sent.
+#[test]
+fn a_draft_survives_changing_a_recalled_prompt() {
+    chat::attachment_assets::with_test_image(|image| {
+        let draft = format!("long draft {}", image.reference.as_ref().unwrap().token());
+        let notes = Attachment::file("/fixture/notes.txt");
+        let both = [image.clone(), notes.clone()];
+        let typed = || text_editor::Action::Edit(text_editor::Edit::Insert('!'));
+        for (typing, edited) in [(true, "!sent prompt"), (false, "sent prompt")] {
+            for looks_first in [false, true] {
+                let (mut app, card, target) = live_app(Some("changed-recall"));
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                runtime.remember("sent prompt".into());
+                runtime.replace_draft(text_editor::Content::with_text(&draft));
+                runtime.replace_attachments(both.to_vec());
+                drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                assert_eq!(runtime.attachments, std::slice::from_ref(&notes));
+                if typing {
+                    runtime.composer_action(typed());
+                } else {
+                    assert!(runtime.remove_attachment(0));
+                }
+                assert!(!runtime.history.is_browsing());
+                assert_eq!(runtime.unsent_text(), edited);
+                let (saved, _) = runtime.persistent_draft();
+                assert_eq!(saved, format!("{draft}\n{edited}"));
+
+                if looks_first {
+                    drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+                    let runtime = chat_runtime(&app, card);
+                    assert_eq!(runtime.composer.text(), draft);
+                    assert_eq!(runtime.attachments, both);
+                    drop(app.handle_chat_ui(Action::HistoryNewer(target)));
+                    assert_eq!(chat_runtime(&app, card).composer.text(), edited);
+                }
+
+                submit(&mut app, card);
+                let runtime = chat_runtime(&app, card);
+                assert_eq!(runtime.composer.text(), draft);
+                // The file went with the message, unless it was taken off it.
+                assert_eq!(runtime.attachments, both[..if typing { 1 } else { 2 }]);
+                assert!(runtime.history.set_aside().is_empty());
+            }
+        }
+    });
+}
+
+/// Writing on in a draft that waits makes it the draft again, with the arrow
+/// keys its own, and the message edited meanwhile is the one that waits.
+#[test]
+fn a_waiting_draft_that_is_written_on_changes_places() {
+    let (mut app, card, target) = live_app(Some("changed-places"));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.remember("sent prompt".into());
+    let typed = || text_editor::Action::Edit(text_editor::Edit::Insert('!'));
+    write(&mut app, card, "long draft");
+    for _ in 0..2 {
+        drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .composer_action(typed());
+    }
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.unsent_text(), "!long draft");
+    assert!(!runtime.history.is_browsing());
+    submit(&mut app, card);
+    assert_eq!(chat_runtime(&app, card).composer.text(), "!sent prompt");
+
+    // Closed in another window, nothing more is sent from here, so all of it
+    // is in the composer to copy or discard.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.remember("newest prompt".into());
+    runtime.recall(true);
+    runtime.composer_action(typed());
+    runtime.return_set_aside();
+    assert_eq!(runtime.composer.text(), "!sent prompt\n!newest prompt");
+    assert!(runtime.history.set_aside().is_empty());
 }
 
 /// Sends what the composer of `card` holds.
@@ -15807,6 +16119,18 @@ fn a_device_transfer_reports_its_progress_until_its_attachment_settles() {
         runtime.attachment_loading_caption().as_deref(),
         Some("Pasting…")
     );
+    // Send pressed meanwhile says the message waits, on this computer too.
+    assert!(
+        runtime
+            .attachment_inserts
+            .admission
+            .defer_send(PromptMode::Send, 0)
+    );
+    assert_eq!(
+        runtime.attachment_loading_caption().as_deref(),
+        Some("Pasting… Your message sends when it's done.")
+    );
+    runtime.attachment_inserts.admission.cancel_send();
     let _ = app.handle_chat_ui(Action::AttachmentProgress(ticket.id(), 1 << 20, 4 << 20));
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(
@@ -18412,6 +18736,21 @@ fn a_chat_awaiting_admission_still_reads_its_work() {
     let target = chat_runtime(&app, card).target;
     app.chat_runtime_mut(target).unwrap().connection = Connection::AwaitingAdmission;
     assert!(app.inspector_watches(conversation));
+    // Nothing was lost: this window has yet to open it.
+    app.observe_agent_activity_for_card(card, None);
+    assert_eq!(
+        app.card_agent(app.card_state(card).unwrap()),
+        Some((Provider::Codex, crate::agent::standing::Standing::Starting))
+    );
+    // One held back until the reader acts isn't on its way.
+    app.shared_views.quarantined.insert(card);
+    assert_eq!(
+        app.card_agent(app.card_state(card).unwrap()),
+        Some((
+            Provider::Codex,
+            crate::agent::standing::Standing::NotConnected
+        ))
+    );
 }
 
 /// A chat labels the pull requests its conversation named from what was
@@ -18615,20 +18954,26 @@ fn a_conversations_activity_projects_nothing() {
     let card = live_chat(&mut app, Some("session"));
     app.open_pane_inspector_now(card);
     let conversation = chat_runtime(&app, card).session.id;
-    let listing = Arc::new(crate::app::chat_activity::Listing {
-        children_truncated: true,
-        ..Default::default()
-    });
+    let read = |app: &mut Cagents, children_truncated| {
+        let listing = Arc::new(crate::app::chat_activity::Listing {
+            children_truncated,
+            ..Default::default()
+        });
+        let before = projections();
+        drop(
+            app.update(Message::ChatActivity(crate::app::chat_activity::Read {
+                conversation,
+                listing: listing.clone(),
+            })),
+        );
+        assert!(Arc::ptr_eq(&chat_runtime(app, card).activity, &listing));
+        projections() - before
+    };
 
-    let before = projections();
-    drop(
-        app.update(Message::ChatActivity(crate::app::chat_activity::Read {
-            conversation,
-            listing: listing.clone(),
-        })),
-    );
-    assert!(Arc::ptr_eq(&chat_runtime(&app, card).activity, &listing));
-    assert_eq!(projections(), before);
+    // Opening the inspector outside an update left its projection owed, which
+    // the first update of any kind pays.
+    assert_eq!(read(&mut app, false), 1);
+    assert_eq!(read(&mut app, true), 0);
 }
 
 #[test]
@@ -19234,6 +19579,85 @@ fn a_refused_first_prompt_name_is_offered_again_from_a_chat_on_no_screen() {
     );
 }
 
+/// An agent working in a terminal left of the chat names a named channel, so
+/// the window neither offers nor promises the chat's name. Beside a terminal
+/// whose agent may be stopped, only the daemon's answer renames the row, and
+/// beside one in an unnamed channel the chat's name shows at once.
+#[test]
+fn a_terminals_agent_left_of_the_chat_names_the_channel_first() {
+    use crate::model::{
+        ChannelId,
+        ChannelTitleSource::{Manual, Provider as FromProvider},
+        ProjectChannel, ProjectId,
+    };
+    use crate::workspace_model::{
+        ModelEdit,
+        views::{Pane, Scope, View},
+    };
+    const NAME: &str = "Plan the quarterly roadmap review";
+    for (title, agent) in [
+        ("", false),
+        ("Fix the parser", false),
+        ("Fix the parser", true),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let terminal = app.durable.cards[0].id;
+        let chat = live_chat_for_provider(&mut app, Provider::Claude, None);
+        let target = chat_runtime(&app, chat).target;
+        let id = ChannelId::new();
+        Arc::make_mut(&mut app.durable).channels = vec![ProjectChannel {
+            id,
+            project_id: ProjectId::new(),
+            title: title.into(),
+            title_source: if title.is_empty() {
+                Manual
+            } else {
+                FromProvider
+            },
+            ordinal: 0,
+            shared: true,
+            cards: vec![terminal, chat],
+            focused: Some(chat),
+            checkout: None,
+        }];
+        let panes = [terminal, chat].map(|card| {
+            Pane::from_card(app.card_state(card).unwrap(), Some("/repo".into())).unwrap()
+        });
+        app.workspace_model.views = vec![View {
+            scope: Scope::Channel(id),
+            revision: 1,
+            panes: panes.to_vec(),
+            retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
+        }];
+        if agent {
+            app.sidebar_state.set_card_activity(
+                terminal,
+                crate::agent::Activity::new(Provider::Claude, crate::agent::ActivityState::Idle),
+            );
+        }
+        let (tx, requests) = super::super::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = tx;
+        app.chat_ui.channel_names.insert(
+            target,
+            ChannelNameObservation {
+                title: Some((NAME.into(), FromProvider)),
+                pending: true,
+                ..Default::default()
+            },
+        );
+        app.publish_observed_channel_name(target, NAME.into(), FromProvider);
+        let offered = std::iter::from_fn(|| requests.try_recv().ok())
+            .filter(|edit| matches!(edit, ModelEdit::SuggestConversationTitle { .. }))
+            .count();
+        assert_eq!(offered, usize::from(!agent), "{title:?}");
+        let shown = if title.is_empty() { NAME } else { title };
+        assert_eq!(app.durable.channels[0].title, shown);
+        let promised = (!agent).then_some(NAME);
+        assert_eq!(app.automatic_channel_name(id), promised);
+    }
+}
+
 #[test]
 fn a_cleared_channel_name_takes_its_conversation_name_again() {
     use super::super::chrome_ui::Action as Chrome;
@@ -19302,7 +19726,7 @@ fn a_cleared_channel_name_takes_its_conversation_name_again() {
         (placeholder.as_ref(), caption, submit),
         (
             NAME,
-            "The channel takes its chat's name.",
+            "The channel takes its conversation's name.",
             Some("Use automatic name")
         )
     );
@@ -44715,4 +45139,56 @@ fn an_opened_step_is_drawn_again_once_its_colours_are_read() {
     let moved = app.chat_ui.next_target(card);
     app.chat_runtime_mut(target).unwrap().retarget(moved);
     assert!(colours(&app).is_some());
+}
+
+/// Switching a chat to its terminal ends its turn, so one that is working
+/// asks first. An idle chat, and a Codex thread, which goes on in its
+/// terminal, switch at once.
+#[test]
+fn switching_a_working_chat_to_its_terminal_asks_before_ending_its_turn() {
+    let returning = |app: &Cagents, card: CardId| {
+        matches!(app.chat_ui.phases.get(&card), Some(Phase::Returning { .. }))
+    };
+    let app = || crate::app::tests::context_inspector_test_app(false);
+
+    let mut asked = app();
+    let card = working_chat(&mut asked, KNOWN_THREAD);
+    drop(asked.update(Message::ChatUi(Action::Switch(card))));
+    assert!(asked.chat_close_dialog_visible());
+    assert!(!returning(&asked, card));
+    drop(asked.update(Message::CancelChatClose));
+    assert!(!asked.chat_close_dialog_visible());
+    assert!(!returning(&asked, card), "it stays in chat");
+    drop(asked.update(Message::ChatUi(Action::Switch(card))));
+    drop(asked.update(Message::ConfirmChatClose));
+    assert!(!asked.chat_close_dialog_visible());
+    assert!(returning(&asked, card));
+
+    let mut idle = app();
+    let card = live_chat_for_provider(&mut idle, Provider::Claude, Some(KNOWN_THREAD));
+    drop(idle.update(Message::ChatUi(Action::Switch(card))));
+    assert!(!idle.chat_close_dialog_visible());
+    assert!(returning(&idle, card));
+
+    let mut codex = app();
+    let card = live_chat_for_provider(&mut codex, Provider::Codex, Some(KNOWN_THREAD));
+    let handle = chat_runtime(&codex, card).handle().unwrap();
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.busy = true;
+    handle.publish_snapshot_for_test(snapshot);
+    drop(codex.update(Message::ChatUi(Action::Switch(card))));
+    assert!(!codex.chat_close_dialog_visible());
+    assert!(returning(&codex, card));
+
+    // Out of the daemon's reach it can't be handed over, and nobody can say
+    // whether its turn is still running.
+    let mut lost = app();
+    let card = live_chat_for_provider(&mut lost, Provider::Codex, Some(KNOWN_THREAD));
+    let target = chat_runtime(&lost, card).target;
+    lost.chat_runtime_mut(target).unwrap().disconnected = true;
+    drop(lost.chat_connection_lost(card, std::time::Instant::now()));
+    assert!(lost.chat_out_of_reach(card));
+    drop(lost.update(Message::ChatUi(Action::Switch(card))));
+    assert!(lost.chat_close_dialog_visible());
+    assert!(!returning(&lost, card));
 }

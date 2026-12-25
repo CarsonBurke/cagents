@@ -219,6 +219,7 @@ impl Listing {
                         }),
                         request: None,
                         background: None,
+                        standing: None,
                     }]
                 } else {
                     vec![]
@@ -424,6 +425,7 @@ impl Listing {
                         last_state: None,
                         waiting: None,
                         blocked: None,
+                        paused_because: None,
                         visibility: automations::Visibility::Headless,
                         event: None,
                         builtin: None,
@@ -462,6 +464,7 @@ impl Listing {
                         skipped_occurrences: None,
                         account: None,
                         said: None,
+                        stopped_by: None,
                     }]
                 } else {
                     vec![]
@@ -1557,6 +1560,7 @@ fn account_sessions() -> Vec<agent_execution::directory::Member> {
             context: None,
             request: None,
             background: None,
+            standing: None,
         }
     })
     .collect()
@@ -1667,6 +1671,7 @@ fn large_sessions() -> Vec<agent_execution::directory::Member> {
                 context: None,
                 request: None,
                 background: None,
+                standing: None,
             }
         })
         .collect()

@@ -1,7 +1,9 @@
 //! Immutable native diff models computed away from the application update thread.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
+    hash::{Hash, Hasher},
     ops::Range,
     path::Path,
     sync::{Arc, LazyLock, Weak},
@@ -126,6 +128,18 @@ pub enum PatchTarget {
     After,
 }
 
+/// What comparing lines without their whitespace left out of a [`DiffModel`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IgnoredWhitespace {
+    /// The unchanged split rows whose sides differ in whitespace, in order.
+    pub hidden: Vec<usize>,
+    /// The 0-based new-side lines that an exact comparison counts as added.
+    pub added: Vec<usize>,
+    /// Whether an exact comparison has other hunks: it shows hidden changes,
+    /// and can take another line for the one that moved.
+    pub other_hunks: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffModel {
     /// Complete line extents, retained for constant-time review anchor checks.
@@ -143,6 +157,8 @@ pub struct DiffModel {
     pub absent: [bool; 2],
     /// Whether the mode of `[before, after]` lets the file be run.
     pub executable: [bool; 2],
+    /// Set when the lines were compared without their whitespace.
+    pub ignored_whitespace: Option<IgnoredWhitespace>,
     pub inline_rows: Vec<InlineDiffRow>,
     pub split_rows: Vec<SplitDiffRow>,
     pub inline_change_starts: Vec<usize>,
@@ -1412,6 +1428,63 @@ fn highlight_comparison_inner(
     })
 }
 
+/// A source line compared without its leading, trailing and repeated ASCII
+/// whitespace. Joining two words is still a change, and so is a final newline,
+/// which a patch has to carry.
+#[derive(Debug, Clone, Copy, Default)]
+struct Unspaced<'a>(&'a str);
+
+/// What [`Unspaced`] ignores; other Unicode spaces are text.
+const IGNORED_WHITESPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+
+impl<'a> Unspaced<'a> {
+    fn words(self) -> impl Iterator<Item = &'a str> {
+        self.0
+            .split(IGNORED_WHITESPACE)
+            .filter(|word| !word.is_empty())
+    }
+
+    fn terminated(self) -> bool {
+        self.0.ends_with('\n')
+    }
+}
+
+impl PartialEq for Unspaced<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+            || (self.terminated() == other.terminated() && self.words().eq(other.words()))
+    }
+}
+
+impl Eq for Unspaced<'_> {}
+
+impl Hash for Unspaced<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.words().for_each(|word| word.hash(state));
+        self.terminated().hash(state);
+    }
+}
+
+/// The line as written, whose indentation decides where a hunk is best split.
+impl AsRef<[u8]> for Unspaced<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+/// Which lines of `input` changed.
+fn line_diff<T: AsRef<[u8]> + Eq + Hash>(
+    input: &InternedInput<T>,
+    cancellation: &CancellationToken,
+) -> Result<Diff, Cancelled> {
+    check_cancelled(cancellation)?;
+    let mut diff = Diff::compute(Algorithm::Histogram, input);
+    check_cancelled(cancellation)?;
+    diff.postprocess_lines(input);
+    check_cancelled(cancellation)?;
+    Ok(diff)
+}
+
 /// Computes 0-based source line indices in `after` that are added or modified
 /// relative to `before`. Runs only the line diff — no row construction,
 /// intraline alignment, syntax highlighting, or text shaping.
@@ -1424,12 +1497,7 @@ pub fn diff_added_source_lines(
     if before == after {
         return Ok(Vec::new());
     }
-    let input = InternedInput::new(before, after);
-    check_cancelled(cancellation)?;
-    let mut diff = Diff::compute(Algorithm::Histogram, &input);
-    check_cancelled(cancellation)?;
-    diff.postprocess_lines(&input);
-    check_cancelled(cancellation)?;
+    let diff = line_diff(&InternedInput::new(before, after), cancellation)?;
     let mut additions = Vec::new();
     for hunk in diff.hunks() {
         check_cancelled(cancellation)?;
@@ -1459,9 +1527,10 @@ fn build_plain_diff(
     after: Arc<str>,
     theme: crate::settings::SyntaxTheme,
     font: cosmic::iced::Font,
+    ignore_whitespace: bool,
     cancellation: &CancellationToken,
 ) -> Option<DiffModel> {
-    let mut model = build_diff_rows(&before, &after, cancellation).ok()?;
+    let mut model = build_diff_rows(&before, &after, ignore_whitespace, cancellation).ok()?;
     model.syntax.theme = theme;
     measure_diff(&mut model, font, cancellation).ok()?;
     check_cancelled(cancellation).ok()?;
@@ -1507,10 +1576,29 @@ pub fn build_document_diff(
     font: cosmic::iced::Font,
     cancellation: &CancellationToken,
 ) -> Option<DiffModel> {
-    check_cancelled(cancellation).ok()?;
-    let before = before.into();
-    let after = after.into();
-    let mut model = build_diff_rows(&before, &after, cancellation).ok()?;
+    build_working_diff(
+        before.into(),
+        after.into(),
+        path,
+        theme,
+        font,
+        false,
+        cancellation,
+    )
+}
+
+/// [`build_document_diff`], with the reader's choice of whether changes in
+/// whitespace count.
+pub(crate) fn build_working_diff(
+    before: Arc<str>,
+    after: Arc<str>,
+    path: &Path,
+    theme: crate::settings::SyntaxTheme,
+    font: cosmic::iced::Font,
+    ignore_whitespace: bool,
+    cancellation: &CancellationToken,
+) -> Option<DiffModel> {
+    let mut model = build_diff_rows(&before, &after, ignore_whitespace, cancellation).ok()?;
     model.syntax =
         highlight_comparison_inner(Some(&before), &before, &after, path, theme, cancellation)
             .ok()?;
@@ -1522,8 +1610,13 @@ pub fn build_document_diff(
 /// The lines of two short texts compared, without syntax colors or widths,
 /// for a surface that wraps them as prose.
 pub fn compare_text(before: &str, after: &str) -> DiffModel {
-    build_diff_rows(&before.into(), &after.into(), &CancellationToken::new())
-        .unwrap_or_else(|_| unreachable!("a fresh token is never cancelled"))
+    build_diff_rows(
+        &before.into(),
+        &after.into(),
+        false,
+        &CancellationToken::new(),
+    )
+    .unwrap_or_else(|_| unreachable!("a fresh token is never cancelled"))
 }
 
 #[inline]
@@ -1862,13 +1955,14 @@ impl<'a> ShapeKey<'a> {
     }
 
     fn native_width(&self, shaper: &mut WorkerShaper, base_font: cosmic::iced::Font) -> f32 {
+        let text = one_line(self.text);
         if self.fonts.len() <= 1 {
             return shaper.shape_plain(
-                self.text,
+                &text,
                 self.fonts.first().map_or(base_font, |(_, font)| *font),
             );
         }
-        shaper.shape_spans(self.text, &self.fonts, base_font)
+        shaper.shape_spans(&text, &self.fonts, base_font)
     }
 }
 
@@ -2052,7 +2146,8 @@ fn measure_diff(
         let skip_new = row.kind == DiffRowKind::Context
             && model
                 .syntax
-                .context_sides_share_syntax(row.old_line, row.new_line);
+                .context_sides_share_syntax(row.old_line, row.new_line)
+            && !model.hides_whitespace_in(row);
         let sides: [(bool, Option<u32>, Option<&str>); 2] = [
             (true, row.old_line, model.split_old_text(row)),
             (
@@ -2100,6 +2195,45 @@ fn measure_diff(
 impl DiffModel {
     pub fn is_empty(&self) -> bool {
         self.additions == 0 && self.deletions == 0
+    }
+
+    /// How many lines read as unchanged although their whitespace changed.
+    pub fn hidden_whitespace(&self) -> u32 {
+        self.ignored_whitespace
+            .as_ref()
+            .map_or(0, |ignored| ignored.hidden.len() as u32)
+    }
+
+    /// How many of `rows`, which are in run `run` of `mode`'s
+    /// [`Self::unchanged_runs`], read as unchanged although their whitespace
+    /// changed.
+    pub fn hidden_whitespace_in(&self, mode: DiffMode, run: usize, rows: &Range<usize>) -> usize {
+        let Some(ignored) = &self.ignored_whitespace else {
+            return 0;
+        };
+        // The run holds the same lines in both layouts, from another row on.
+        let start = self.unchanged_runs(mode)[run].start;
+        let split = self.unchanged_runs(DiffMode::Split)[run].start;
+        let before = |row: usize| {
+            let row = split + (row - start);
+            ignored.hidden.partition_point(|hidden| *hidden < row)
+        };
+        before(rows.end) - before(rows.start)
+    }
+
+    /// Whether the hunks are those of an exact comparison. Others would stage
+    /// or revert something else than what the file's changes are.
+    pub fn has_exact_hunks(&self) -> bool {
+        self.ignored_whitespace
+            .as_ref()
+            .is_none_or(|ignored| !ignored.other_hunks)
+    }
+
+    /// Whether `row` reads as unchanged although its sides show different text.
+    pub(crate) fn hides_whitespace_in(&self, row: &SplitDiffRow) -> bool {
+        row.kind == DiffRowKind::Context
+            && self.hidden_whitespace() > 0
+            && self.split_old_text(row) != self.split_new_text(row)
     }
 
     /// Resolves a [`DiffLineText`] reference into its displayed text slice.
@@ -2399,15 +2533,24 @@ impl RenderedDiff {
     }
 
     /// [`Self::from_content`] without the colours, which
-    /// [`Self::colored`] adds.
+    /// [`Self::colored`] adds, and with the reader's choice of whether changes
+    /// in whitespace count.
     pub(crate) fn plain(
         content: DiffContent,
         theme: crate::settings::SyntaxTheme,
         font: cosmic::iced::Font,
+        ignore_whitespace: bool,
         cancellation: &CancellationToken,
     ) -> Self {
         Self::build(content, cancellation, |before, after| {
-            build_plain_diff(before.into(), after.into(), theme, font, cancellation)
+            build_plain_diff(
+                before.into(),
+                after.into(),
+                theme,
+                font,
+                ignore_whitespace,
+                cancellation,
+            )
         })
     }
 
@@ -2559,7 +2702,7 @@ pub(crate) fn diff_request(
 ) -> Result<DiffRequest, String> {
     Ok(DiffRequest {
         worktree: worktree.to_path_buf(),
-        basis: basis.clone(),
+        basis: basis.to_read(),
         path: RepoPath::parse(relative_path).map_err(|error| error.to_string())?,
         old_path: previous_path
             .map(RepoPath::parse)
@@ -2572,8 +2715,8 @@ pub fn build_diff(before: &str, after: &str) -> DiffModel {
     let cancellation = CancellationToken::new();
     let before: Arc<str> = Arc::from(before);
     let after: Arc<str> = Arc::from(after);
-    let mut model =
-        build_diff_rows(&before, &after, &cancellation).expect("local token is not cancelled");
+    let mut model = build_diff_rows(&before, &after, false, &cancellation)
+        .expect("local token is not cancelled");
     measure_diff(&mut model, cosmic::iced::Font::MONOSPACE, &cancellation)
         .expect("local token is not cancelled");
     model
@@ -2582,6 +2725,7 @@ pub fn build_diff(before: &str, after: &str) -> DiffModel {
 fn build_diff_rows(
     before: &Arc<str>,
     after: &Arc<str>,
+    ignore_whitespace: bool,
     cancellation: &CancellationToken,
 ) -> Result<DiffModel, Cancelled> {
     check_cancelled(cancellation)?;
@@ -2603,6 +2747,7 @@ fn build_diff_rows(
             hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
+            ignored_whitespace: ignore_whitespace.then(IgnoredWhitespace::default),
             inline_rows: Vec::with_capacity(ranges.len()),
             split_rows: Vec::with_capacity(ranges.len()),
             inline_change_starts: Vec::new(),
@@ -2633,43 +2778,19 @@ fn build_diff_rows(
         check_cancelled(cancellation)?;
         return Ok(model);
     }
-    let input = InternedInput::new(before.as_ref(), after.as_ref());
-    check_cancelled(cancellation)?;
-    let mut diff = Diff::compute(Algorithm::Histogram, &input);
-    check_cancelled(cancellation)?;
-    diff.postprocess_lines(&input);
-    check_cancelled(cancellation)?;
-
-    let mut before_offset = 0usize;
-    let mut before_lines = Vec::with_capacity(input.before.len());
-    let mut before_ranges = Vec::with_capacity(input.before.len());
-    for token in &input.before {
-        check_cancelled(cancellation)?;
-        let raw = input.interner[*token];
-        let line = display_line(raw);
-        debug_assert_eq!(
-            &before[before_offset..before_offset + line.text.len()],
-            line.text
-        );
-        before_ranges.push((before_offset, before_offset + line.text.len()));
-        before_lines.push(line);
-        before_offset += raw.len();
-    }
-    let mut after_offset = 0usize;
-    let mut after_lines = Vec::with_capacity(input.after.len());
-    let mut after_ranges = Vec::with_capacity(input.after.len());
-    for token in &input.after {
-        check_cancelled(cancellation)?;
-        let raw = input.interner[*token];
-        let line = display_line(raw);
-        debug_assert_eq!(
-            &after[after_offset..after_offset + line.text.len()],
-            line.text
-        );
-        after_ranges.push((after_offset, after_offset + line.text.len()));
-        after_lines.push(line);
-        after_offset += raw.len();
-    }
+    let diff = if ignore_whitespace {
+        let mut input = InternedInput::default();
+        input.update_before(before.split_inclusive('\n').map(Unspaced));
+        input.update_after(after.split_inclusive('\n').map(Unspaced));
+        line_diff(&input, cancellation)?
+    } else {
+        line_diff(
+            &InternedInput::new(before.as_ref(), after.as_ref()),
+            cancellation,
+        )?
+    };
+    let (before_lines, before_ranges) = source_lines(before, cancellation)?;
+    let (after_lines, after_ranges) = source_lines(after, cancellation)?;
     let mut inline_rows = Vec::with_capacity(before_lines.len().max(after_lines.len()));
     let mut split_rows = Vec::with_capacity(before_lines.len().max(after_lines.len()));
     let mut inline_change_starts = Vec::new();
@@ -2679,6 +2800,11 @@ fn build_diff_rows(
     let mut new_cursor = 0usize;
     let mut before_endings = HashMap::<&str, u8>::new();
     let mut after_endings = HashMap::<&str, u8>::new();
+    // Whether every line's ending changed. Ignoring whitespace ignores that.
+    let converted = !ignore_whitespace
+        && common_ending(&before_lines)
+            .zip(common_ending(&after_lines))
+            .is_some_and(|(before, after)| before != after);
     let mut intraline_budget = 4_000_000usize;
     let mut pairing_budget = 1_000_000usize;
     let mut hunks = Vec::new();
@@ -2723,7 +2849,9 @@ fn build_diff_rows(
         }
         for (offset, line) in before_lines[old_start..old_end].iter().enumerate() {
             check_cancelled(cancellation)?;
-            let ending_changed = line.ending_differs(&after_endings);
+            let ending_changed = line.ending_differs(&after_endings)
+                || (converted && line.ending != LineEnding::None)
+                || line.alone_unended(&after_lines);
             let (start, end) = before_ranges[old_start + offset];
             inline_rows.push(InlineDiffRow {
                 old_line: Some((old_start + offset + 1) as u32),
@@ -2739,7 +2867,9 @@ fn build_diff_rows(
         }
         for (offset, line) in after_lines[new_start..new_end].iter().enumerate() {
             check_cancelled(cancellation)?;
-            let ending_changed = line.ending_differs(&before_endings);
+            let ending_changed = line.ending_differs(&before_endings)
+                || (converted && line.ending != LineEnding::None)
+                || line.alone_unended(&before_lines);
             let (start, end) = after_ranges[new_start + offset];
             inline_rows.push(InlineDiffRow {
                 old_line: None,
@@ -2785,12 +2915,24 @@ fn build_diff_rows(
             let new_str = new_display
                 .as_ref()
                 .map_or("", |text| text.as_str(before, after));
-            let (old_changed, new_changed) = if similar {
+            let (mut old_changed, mut new_changed) = if similar {
                 intraline_changes(old_str, new_str, &mut intraline_budget)
             } else {
                 // Adjacency is not evidence of a corresponding edited line.
                 (whole_line_change(old_str), whole_line_change(new_str))
             };
+            if ignore_whitespace {
+                let has_words = |text: &str, range: &Range<usize>| {
+                    Unspaced(&text[range.clone()]).words().next().is_some()
+                };
+                // A line split or joined by a space has no other mark.
+                if old_changed.iter().any(|range| has_words(old_str, range))
+                    || new_changed.iter().any(|range| has_words(new_str, range))
+                {
+                    old_changed.retain(|range| has_words(old_str, range));
+                    new_changed.retain(|range| has_words(new_str, range));
+                }
+            }
             if let Some(index) = old_index {
                 inline_rows[inline_start + index]
                     .changed
@@ -2837,6 +2979,38 @@ fn build_diff_rows(
         cancellation,
     )?;
 
+    let ignored_whitespace = if ignore_whitespace {
+        let differs = |row: &SplitDiffRow| {
+            row.kind == DiffRowKind::Context
+                && row.old_line.zip(row.new_line).is_some_and(|(old, new)| {
+                    before_lines[old as usize - 1] != after_lines[new as usize - 1]
+                })
+        };
+        let exact = line_diff(
+            &InternedInput::new(before.as_ref(), after.as_ref()),
+            cancellation,
+        )?;
+        Some(IgnoredWhitespace {
+            hidden: split_rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| differs(row))
+                .map(|(index, _)| index)
+                .collect(),
+            added: exact
+                .hunks()
+                .flat_map(|hunk| hunk.after)
+                .map(|line| line as usize)
+                .collect(),
+            other_hunks: !exact
+                .hunks()
+                .map(|hunk| (hunk.before, hunk.after))
+                .eq(diff.hunks().map(|hunk| (hunk.before, hunk.after))),
+        })
+    } else {
+        None
+    };
+
     Ok(DiffModel {
         line_counts: [before_lines.len(), after_lines.len()],
         before: Arc::clone(before),
@@ -2844,6 +3018,7 @@ fn build_diff_rows(
         hunks,
         absent: [false; 2],
         executable: [false; 2],
+        ignored_whitespace,
         inline_rows,
         split_rows,
         inline_change_starts,
@@ -2854,6 +3029,27 @@ fn build_diff_rows(
         max_line_width: [0; 2],
         syntax: DiffSyntax::default(),
     })
+}
+
+/// The lines of `text` as they are drawn, each with its byte range there.
+///
+/// They come from the text itself: lines that compare equal need not be the
+/// same.
+fn source_lines<'a>(
+    text: &'a str,
+    cancellation: &CancellationToken,
+) -> Result<(Vec<DisplayLine<'a>>, Vec<(usize, usize)>), Cancelled> {
+    let mut offset = 0;
+    let mut lines = Vec::new();
+    let mut ranges = Vec::new();
+    for raw in text.split_inclusive('\n') {
+        check_cancelled(cancellation)?;
+        let line = display_line(raw);
+        ranges.push((offset, offset + line.text.len()));
+        lines.push(line);
+        offset += raw.len();
+    }
+    Ok((lines, ranges))
 }
 
 /// The byte offset line `line` (0-based) starts at; the text's length for
@@ -3067,6 +3263,23 @@ impl DiffPalette {
     }
 }
 
+/// `text` as the shaper is given it, byte for byte as long. A separator inside
+/// a line, such as a progress bar's carriage return, would start a paragraph
+/// below the row's one line, so a space that doesn't takes its place.
+fn one_line(text: &str) -> Cow<'_, str> {
+    let drawn = |character: char| match character {
+        '\r' | '\u{1c}'..='\u{1e}' => ' ',
+        '\u{85}' => '\u{a0}',
+        '\u{2029}' => '\u{2007}',
+        _ => character,
+    };
+    if text.chars().all(|character| drawn(character) == character) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.chars().map(drawn).collect())
+    }
+}
+
 /// One diff row's text as drawn: syntax colour corrected to stay readable on
 /// the row's tint, and the words that changed emphasised.
 ///
@@ -3091,6 +3304,9 @@ pub fn styled_line_spans<'a, Link>(
     let emphasis = palette.emphasis(kind);
     let mut spans = line_spans(text, changed, syntax, emphasis);
     for span in &mut spans {
+        if let Cow::Borrowed(text) = span.text {
+            span.text = one_line(text);
+        }
         if let (Some(font), Some(family)) = (&mut span.font, family) {
             font.family = family;
         }
@@ -3179,19 +3395,101 @@ pub(crate) fn diff_row_background(theme: &cosmic::Theme, kind: DiffRowKind) -> c
     }
 }
 
-/// Find corresponding changed lines without using indentation or punctuation
-/// as evidence. A bounded weighted sequence alignment keeps matches monotonic,
-/// allowing leading insertions/deletions without shifting every intraline pair.
-/// Oversized or exhausted hunks conservatively remain whole-line changes.
+/// The largest hunk whose every pair of lines [`similar_lines`] weighs at
+/// once. Weighing them finds the better correspondence, but one large hunk
+/// would spend the budget of the whole file.
+const WEIGHED_WHOLE_PAIRS: usize = 48 * 48;
+/// The largest stretch of lines [`similar_lines`] weighs at all.
+const MAX_WEIGHED_PAIRS: usize = 16_384;
+
+/// The changed lines that correspond, in order, as indices into both sides.
+///
+/// A large hunk, such as a block that moved into a new scope, is first split
+/// at the lines that differ only in indentation; what lies between those is
+/// weighed on its own.
 pub fn replacement_matches(
     before: &[DisplayLine<'_>],
     after: &[DisplayLine<'_>],
     budget: &mut usize,
     cancellation: &CancellationToken,
 ) -> Result<Vec<(usize, usize)>, Cancelled> {
+    if before.len().saturating_mul(after.len()) <= WEIGHED_WHOLE_PAIRS {
+        return similar_lines(before, after, budget, cancellation);
+    }
+    let mut matches = Vec::new();
+    let (mut old, mut new) = (0, 0);
+    let end = (before.len()..before.len(), after.len()..after.len());
+    let runs = reindented_runs(before, after, budget, cancellation)?;
+    for (old_run, new_run) in runs.into_iter().chain([end]) {
+        let between = similar_lines(
+            &before[old..old_run.start],
+            &after[new..new_run.start],
+            budget,
+            cancellation,
+        )?;
+        matches.extend(between.into_iter().map(|pair| (old + pair.0, new + pair.1)));
+        (old, new) = (old_run.end, new_run.end);
+        matches.extend(old_run.zip(new_run));
+    }
+    Ok(matches)
+}
+
+/// Runs of lines that are the same on both sides but for the whitespace
+/// around them. A run of only blank lines or brackets is no evidence that its
+/// neighbours correspond, so it is left out.
+#[allow(clippy::type_complexity)]
+fn reindented_runs(
+    before: &[DisplayLine<'_>],
+    after: &[DisplayLine<'_>],
+    budget: &mut usize,
+    cancellation: &CancellationToken,
+) -> Result<Vec<(Range<usize>, Range<usize>)>, Cancelled> {
+    let bytes: usize = before.iter().chain(after).map(|line| line.text.len()).sum();
+    if bytes > *budget {
+        return Ok(Vec::new());
+    }
+    *budget -= bytes;
+    let mut input = InternedInput::default();
+    input.update_before(before.iter().map(|line| line.text.trim()));
+    input.update_after(after.iter().map(|line| line.text.trim()));
+    check_cancelled(cancellation)?;
+    let diff = Diff::compute(Algorithm::Histogram, &input);
+    check_cancelled(cancellation)?;
+    let mut runs = Vec::new();
+    let (mut old, mut new) = (0, 0);
+    let end = (before.len()..before.len(), after.len()..after.len());
+    let changes = diff.hunks().map(|hunk| {
+        (
+            hunk.before.start as usize..hunk.before.end as usize,
+            hunk.after.start as usize..hunk.after.end as usize,
+        )
+    });
+    for (old_change, new_change) in changes.chain([end]) {
+        let run = (old..old_change.start, new..new_change.start);
+        if before[run.0.clone()]
+            .iter()
+            .any(|line| line.text.contains(char::is_alphanumeric))
+        {
+            runs.push(run);
+        }
+        (old, new) = (old_change.end, new_change.end);
+    }
+    Ok(runs)
+}
+
+/// Find corresponding changed lines without using indentation or punctuation
+/// as evidence. A bounded weighted sequence alignment keeps matches monotonic,
+/// allowing leading insertions/deletions without shifting every intraline pair.
+/// Oversized or exhausted hunks conservatively remain whole-line changes.
+fn similar_lines(
+    before: &[DisplayLine<'_>],
+    after: &[DisplayLine<'_>],
+    budget: &mut usize,
+    cancellation: &CancellationToken,
+) -> Result<Vec<(usize, usize)>, Cancelled> {
     let columns = after.len() + 1;
-    let cells = (before.len() + 1).checked_mul(columns);
-    if before.is_empty() || after.is_empty() || cells.is_none_or(|cells| cells > 16_384) {
+    let cells = (before.len() + 1).saturating_mul(columns);
+    if before.is_empty() || after.is_empty() || cells > MAX_WEIGHED_PAIRS {
         return Ok(Vec::new());
     }
     let mut bytes = 0usize;
@@ -3215,7 +3513,6 @@ pub fn replacement_matches(
         words.push(line_words);
     }
     let (old_words, new_words) = words.split_at(before.len());
-    let cells = cells.expect("bounded matrix");
     let mut scores = vec![0u32; cells];
     let mut directions = vec![0u8; cells];
     for (old, old_words) in old_words.iter().enumerate() {
@@ -3459,10 +3756,12 @@ fn append_context(
                 &after[new_start..new_end_byte],
             )
         };
+        // Where whitespace is ignored the sides can differ, and one row for
+        // both shows the file as it is now.
         inline.push(InlineDiffRow {
             old_line: Some(old_line as u32),
             new_line: Some(new_line as u32),
-            text: old_text.clone(),
+            text: new_text.clone(),
             kind: DiffRowKind::Context,
             changed: Vec::new(),
         });
@@ -3518,6 +3817,15 @@ impl DisplayLine<'_> {
             .is_some_and(|endings| endings & !self.ending.bit() != 0)
     }
 
+    /// Whether this line, the last of its file, has no newline although the
+    /// last of `other`, the other file's lines, has one.
+    fn alone_unended(&self, other: &[DisplayLine<'_>]) -> bool {
+        self.ending == LineEnding::None
+            && other
+                .last()
+                .is_some_and(|line| line.ending != LineEnding::None)
+    }
+
     fn changed_text(&self) -> String {
         let [lf, crlf, none] = LINE_ENDING_MARKS;
         let ending = match self.ending {
@@ -3527,6 +3835,16 @@ impl DisplayLine<'_> {
         };
         format!("{} {ending}", self.text)
     }
+}
+
+/// The ending all `lines` have that have one, unless they differ.
+fn common_ending(lines: &[DisplayLine<'_>]) -> Option<LineEnding> {
+    let mut endings = lines
+        .iter()
+        .map(|line| line.ending)
+        .filter(|ending| *ending != LineEnding::None);
+    let first = endings.next()?;
+    endings.all(|ending| ending == first).then_some(first)
 }
 
 pub fn display_line(line: &str) -> DisplayLine<'_> {

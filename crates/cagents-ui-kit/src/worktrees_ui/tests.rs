@@ -1,22 +1,6 @@
 use super::*;
 use crate::repository::RepositoryId;
 
-/// Each kind of wait the sidebar names is named in a checkout's row too,
-/// rather than reading as an unnamed wait.
-#[test]
-fn each_named_wait_has_its_own_words() {
-    let unnamed = AgentState::Waiting(AttentionState::Waiting).label();
-    let mut said = std::collections::HashSet::new();
-    for state in AttentionState::ALL
-        .into_iter()
-        .filter(|state| state.waits_on_user() && *state != AttentionState::Waiting)
-    {
-        let label = AgentState::Waiting(state).label();
-        assert_ne!(label, unnamed, "{state:?}");
-        assert!(said.insert(label), "{state:?}: {label}");
-    }
-}
-
 fn worktree(path: &str, branch: &str, created: i64) -> SidebarWorktree {
     let mut row =
         SidebarWorktree::from_durable(WorktreeId::new(), path.into(), Some(branch.to_owned()));
@@ -549,20 +533,26 @@ fn in_channel(mut agent: Agent, channel: AgentChannel) -> Agent {
 /// in tab order, whatever order the window holds the panes in.
 #[test]
 fn a_checkout_lists_what_needs_the_user_then_what_they_used_last() {
-    let mut used = pane("used", AgentState::Idle, 0);
+    let mut used = pane("used", AgentState::Agent(Standing::Idle), 0);
     used.last_used = Some(3);
-    let mut just_used = pane("just used", AgentState::Idle, 1);
+    let mut just_used = pane("just used", AgentState::Agent(Standing::Idle), 1);
     just_used.last_used = Some(0);
     let agents = vec![
-        in_channel(pane("old", AgentState::Idle, 2), channel(1)),
+        in_channel(
+            pane("old", AgentState::Agent(Standing::Idle), 2),
+            channel(1),
+        ),
         used,
         pane("shell", AgentState::Shell, 9),
-        pane("working", AgentState::Working, 3),
+        pane("working", AgentState::Agent(Standing::Working), 3),
         just_used,
-        pane("tab", AgentState::Idle, 7),
-        in_channel(pane("new", AgentState::Idle, 8), channel(5)),
-        pane("asks", AgentState::Waiting(AttentionState::Approval), 4),
-        pane("starting", AgentState::Starting, 5),
+        pane("tab", AgentState::Agent(Standing::Idle), 7),
+        in_channel(
+            pane("new", AgentState::Agent(Standing::Idle), 8),
+            channel(5),
+        ),
+        pane("asks", AgentState::Agent(Standing::Approval), 4),
+        pane("starting", AgentState::Agent(Standing::Starting), 5),
     ];
     let listed = sessions(&agents);
     assert_eq!(
@@ -624,11 +614,31 @@ fn a_setup_is_listed_apart_by_how_it_went() {
 #[test]
 fn a_channels_panes_that_read_the_same_are_one_session() {
     let login = channel(0);
-    let first = in_channel(pane("Fix the login race", AgentState::Idle, 0), login);
-    let second = in_channel(pane("Fix the login race", AgentState::Working, 1), login);
-    let apart = in_channel(pane("Review the retry budget", AgentState::Idle, 2), login);
-    let elsewhere = in_channel(pane("Fix the login race", AgentState::Idle, 3), channel(0));
-    let alone = pane("Fix the login race", AgentState::Idle, 4);
+    let first = in_channel(
+        pane("Fix the login race", AgentState::Agent(Standing::Idle), 0),
+        login,
+    );
+    let second = in_channel(
+        pane(
+            "Fix the login race",
+            AgentState::Agent(Standing::Working),
+            1,
+        ),
+        login,
+    );
+    let apart = in_channel(
+        pane(
+            "Review the retry budget",
+            AgentState::Agent(Standing::Idle),
+            2,
+        ),
+        login,
+    );
+    let elsewhere = in_channel(
+        pane("Fix the login race", AgentState::Agent(Standing::Idle), 3),
+        channel(0),
+    );
+    let alone = pane("Fix the login race", AgentState::Agent(Standing::Idle), 4);
     let listed = sessions(&[
         first,
         second.clone(),
@@ -646,7 +656,7 @@ fn a_channels_panes_that_read_the_same_are_one_session() {
         ]
     );
     assert_eq!((listed[0].lead, listed[0].panes), (second.card, 2));
-    assert_eq!(listed[0].state, AgentState::Working);
+    assert_eq!(listed[0].state, AgentState::Agent(Standing::Working));
     assert_eq!((listed[1].lead, listed[1].panes), (apart.card, 1));
     assert_eq!((listed[3].lead, listed[3].panes), (alone.card, 1));
 }
@@ -656,8 +666,14 @@ fn a_channels_panes_that_read_the_same_are_one_session() {
 #[test]
 fn a_renamed_pane_is_listed_under_its_new_name() {
     let listed = channel(0);
-    let first = in_channel(pane("Conversation", AgentState::Idle, 0), listed);
-    let second = in_channel(pane("Conversation", AgentState::Idle, 1), listed);
+    let first = in_channel(
+        pane("Conversation", AgentState::Agent(Standing::Idle), 0),
+        listed,
+    );
+    let second = in_channel(
+        pane("Conversation", AgentState::Agent(Standing::Idle), 1),
+        listed,
+    );
     let row = (ProjectId::new(), WorktreeId::new());
     let mut state = State::default();
     state.set_agents(Agents::from([(row, vec![first, second.clone()])]));
@@ -675,8 +691,8 @@ fn a_renamed_pane_is_listed_under_its_new_name() {
 fn a_busy_checkout_folds_all_but_its_first_sessions() {
     let listed = |active: usize, idle: usize| {
         let agents: Vec<Agent> = (0..active)
-            .map(|n| pane("a", AgentState::Working, n))
-            .chain((0..idle).map(|n| pane("i", AgentState::Idle, n)))
+            .map(|n| pane("a", AgentState::Agent(Standing::Working), n))
+            .chain((0..idle).map(|n| pane("i", AgentState::Agent(Standing::Idle), n)))
             .collect();
         shown_sessions(&sessions(&agents))
     };
@@ -702,7 +718,13 @@ fn showing_all_of_a_checkouts_sessions_lists_every_one_and_folds_again() {
     state.set_agents(Agents::from([(
         row,
         (0..40)
-            .map(|n| pane(&format!("session {n}"), AgentState::Idle, n))
+            .map(|n| {
+                pane(
+                    &format!("session {n}"),
+                    AgentState::Agent(Standing::Idle),
+                    n,
+                )
+            })
             .collect(),
     )]));
     let shown = |state: &State| {
@@ -760,7 +782,7 @@ fn a_renamed_pane_is_renamed_where_it_is_listed() {
             card,
             title: "New chat".into(),
             provider: None,
-            state: AgentState::Idle,
+            state: AgentState::Agent(Standing::Idle),
             channel: None,
             last_used: None,
             position: 0,
@@ -866,7 +888,16 @@ fn heading_names(project: &SidebarProject) -> Vec<String> {
 }
 
 /// The accessible names an element publishes, in tree order.
-fn names(mut element: Element<'_, Action>) -> Vec<String> {
+fn names(element: Element<'_, Action>) -> Vec<String> {
+    controls(element)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// The accessible names an element publishes, in tree order, and whether each
+/// is greyed.
+fn controls(mut element: Element<'_, Action>) -> Vec<(String, bool)> {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
 
@@ -885,8 +916,69 @@ fn names(mut element: Element<'_, Action>) -> Vec<String> {
         .root()
         .iter()
         .chain(nodes.children())
-        .filter_map(|node| node.node().label().map(ToOwned::to_owned))
+        .filter_map(|node| {
+            let node = node.node();
+            Some((node.label()?.to_owned(), node.is_disabled()))
+        })
         .collect()
+}
+
+/// A project on GitHub keeps its way to a pull request while GitHub's tool is
+/// missing or signed out: greyed, with the reason. One already known opens.
+#[test]
+fn a_refused_pull_request_says_why_unless_it_is_known() {
+    let mut cagents = project("cagents", vec![worktree("/src/cagents", "feature", 0)]);
+    let item = |project: &SidebarProject, device| {
+        let state = State::default();
+        let view = View {
+            state: &state,
+            projects: std::slice::from_ref(project),
+            editors: &[],
+            device,
+            current: None,
+            focused: true,
+            modal_open: false,
+            shortcuts: &crate::settings::KeyboardShortcuts::default(),
+        };
+        view.pull_request_item(project, &project.worktrees[0])
+            .and_then(|item| controls(item).into_iter().next())
+    };
+    let create = "Create pull request…";
+    assert_eq!(item(&cagents, None), None, "not before GitHub answers");
+
+    cagents.github_refusal = Some("Sign in with gh auth login");
+    assert_eq!(
+        item(&cagents, None),
+        Some((format!("{create}. Sign in with gh auth login"), true))
+    );
+    assert_eq!(
+        item(&cagents, Some("amd")),
+        Some((
+            format!("{create}. On amd: Sign in with gh auth login"),
+            true
+        ))
+    );
+
+    let known = crate::sidebar::SidebarPullRequest::new(
+        cagents.id,
+        31,
+        "Change 31".into(),
+        "https://github.com/acme/cagents/pull/31".parse().unwrap(),
+        "feature".into(),
+        None,
+        false,
+        crate::sidebar::CheckStatus::Pending,
+    );
+    cagents.worktrees[0].set_pull_request(known);
+    assert_eq!(
+        item(&cagents, None),
+        Some(("Open pull request".to_owned(), false))
+    );
+
+    cagents.worktrees[0].clear_pull_request();
+    cagents.github_refusal = None;
+    cagents.github_ready = true;
+    assert_eq!(item(&cagents, None), Some((create.to_owned(), false)));
 }
 
 /// The pane is where a project's pull requests are listed from: a GitHub

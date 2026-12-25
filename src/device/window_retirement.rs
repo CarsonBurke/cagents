@@ -625,6 +625,7 @@ mod tests {
                     uuid::Uuid::from_u128(1),
                     crate::commands::UnsentRun {
                         subject: None,
+                        held: false,
                         input: "why is CI red".into(),
                         project: None,
                         unconfirmed: None,

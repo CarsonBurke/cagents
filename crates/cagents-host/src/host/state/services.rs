@@ -3,7 +3,7 @@
 //! `prompt_answering`, `merge_automations`, `browser_cdp`, `mobile_relay`, `prompt_cache`,
 //! `owed_modes`, `chat_deliveries`, `background_chat_closes`, `delivered_frames`,
 //! `channel_titles`, `workspace_registry`, `execution_registry`, `mailbox`,
-//! `mailbox_seal`, and `notifications`).
+//! `mailbox_seal`, `notifications`, `worktree_creations` and `checkout_watches`).
 //!
 //! # Lock order
 //!
@@ -45,6 +45,8 @@ struct Inner {
     mailbox_seal: Option<Arc<crate::agent_execution::mailbox::Seal>>,
     notifications: Option<super::super::notifications::Handle>,
     sandbox_approvals: Arc<super::super::sandbox_approvals::SandboxApprovals>,
+    worktree_creations: Arc<super::super::worktree_creation::Creations>,
+    checkout_watches: Arc<super::super::checkout_watch::CheckoutWatches>,
 }
 
 impl Default for Inner {
@@ -79,6 +81,8 @@ impl Default for Inner {
             sandbox_approvals: Arc::new(
                 super::super::sandbox_approvals::SandboxApprovals::default(),
             ),
+            worktree_creations: Arc::default(),
+            checkout_watches: Arc::default(),
         }
     }
 }
@@ -152,6 +156,30 @@ impl ServiceHandles {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .sandbox_approvals,
+        )
+    }
+
+    pub(in crate::host) fn worktree_creations(
+        &self,
+    ) -> Arc<super::super::worktree_creation::Creations> {
+        Arc::clone(
+            &self
+                .0
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .worktree_creations,
+        )
+    }
+
+    pub(in crate::host) fn checkout_watches(
+        &self,
+    ) -> Arc<super::super::checkout_watch::CheckoutWatches> {
+        Arc::clone(
+            &self
+                .0
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .checkout_watches,
         )
     }
 

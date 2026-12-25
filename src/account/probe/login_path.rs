@@ -34,7 +34,7 @@ use super::{
 /// `[ "$XDG_VTNR" = 1 ] && exec sway` that starts a compositor from a login on
 /// the first virtual terminal, which a daemon started inside that session
 /// would otherwise satisfy, its display variables being scrubbed.
-const LOGIN_SESSION_ENVIRONMENT: &[&str] = &[
+pub(in crate::account) const LOGIN_SESSION_ENVIRONMENT: &[&str] = &[
     "SSH_CONNECTION",
     "SSH_CLIENT",
     "SSH_TTY",
@@ -227,6 +227,25 @@ fn merged(current: Option<&OsStr>, login: &OsStr) -> Option<OsString> {
             .filter(|directory| directory.is_absolute()),
         std::env::split_paths(login).filter(|directory| directory.is_absolute()),
     )
+}
+
+/// `shell`, after the directories only `own` names, so that every program found
+/// on `own` still is, though where both have one the shell's order decides, as
+/// in a terminal. Relative and empty entries name the repository itself, whose
+/// files must not stand in for the person's programs: the shell's are left out,
+/// and `own`'s go last.
+pub(super) fn added_to_own(own: Option<&OsStr>, shell: &OsStr) -> Option<OsString> {
+    let (absolute, relative): (Vec<_>, Vec<_>) = own
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .partition(|directory| directory.is_absolute());
+    merge_paths(
+        absolute.into_iter(),
+        std::env::split_paths(shell)
+            .filter(|directory| directory.is_absolute())
+            .chain(relative),
+    )
+    .filter(|path| !path.is_empty())
 }
 
 /// A recorded selection keeps its order and gains any missing absolute
@@ -568,6 +587,34 @@ mod tests {
         assert_eq!(launched_with(script, remembered), script);
         assert_eq!(launched_with(remembered, None), remembered);
         assert_eq!(launched_with(None, None), None);
+    }
+
+    #[test]
+    fn the_shells_tools_are_added_without_losing_one_of_this_process() {
+        let added = |own: Option<&str>, shell: &str| {
+            added_to_own(own.map(OsStr::new), OsStr::new(shell)).unwrap()
+        };
+        assert_eq!(
+            added(
+                Some("/fixture/bin:node_modules/.bin:/usr/bin:/bin"),
+                "/home/dev/node/bin:/usr/bin:/bin"
+            ),
+            "/fixture/bin:/home/dev/node/bin:/usr/bin:/bin:node_modules/.bin"
+        );
+        assert_eq!(added(None, "/opt/bin:/bin"), "/opt/bin:/bin");
+        assert_eq!(added_to_own(None, OsStr::new("node_modules/.bin:")), None);
+        // The shell's own relative and empty entries.
+        assert_eq!(
+            added(Some("/usr/bin"), "./node_modules/.bin::/opt/bin:/usr/bin:"),
+            "/opt/bin:/usr/bin"
+        );
+        assert_eq!(
+            added(
+                Some("node_modules/.bin:/usr/bin"),
+                "node_modules/.bin:/usr/bin"
+            ),
+            "/usr/bin:node_modules/.bin"
+        );
     }
 
     #[cfg(target_os = "linux")]

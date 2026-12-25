@@ -50,6 +50,25 @@ pub struct Candidate {
     version: FileVersion,
 }
 
+#[cfg(feature = "host")]
+impl Candidate {
+    /// The file system it is on, and which file there it is.
+    pub(crate) fn file(&self) -> (u64, u64) {
+        (self.version.device, self.version.inode)
+    }
+
+    /// The version of the file it was found as, to tell whether it changed.
+    pub(crate) fn stamp(&self) -> Vec<u8> {
+        self.version.stamp()
+    }
+}
+
+/// The [`Candidate::stamp`] of the file `metadata` is of.
+#[cfg(feature = "host")]
+pub(crate) fn stamp(metadata: &std::fs::Metadata) -> Vec<u8> {
+    FileVersion::new(metadata).stamp()
+}
+
 /// A saved conversation as listed, without the session it would resume as.
 /// The session is built only for the one the reader chooses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +109,11 @@ struct FileVersion {
     changed: (i64, i64),
 }
 impl FileVersion {
+    #[cfg(feature = "host")]
+    fn stamp(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).unwrap_or_default()
+    }
+
     /// Whether both versions are of the same file, however it changed, so a
     /// transcript replaced at its path is read from its start. Only a
     /// heuristic: a file deleted and created again can reuse the inode, so a
@@ -382,7 +406,7 @@ fn collect(
     }
 }
 
-fn modified_ms(metadata: &std::fs::Metadata) -> Option<i64> {
+pub(crate) fn modified_ms(metadata: &std::fs::Metadata) -> Option<i64> {
     metadata
         .modified()
         .ok()?
@@ -1991,13 +2015,15 @@ mod tests {
         let deletes: Vec<_> = (1..=130)
             .map(|idx| PathBuf::from(format!("/blocked/transcript-{idx:04}.jsonl")))
             .collect();
-        let err = sqlite_store::save_incremental(
+        // The reader never lets go, so waiting longer for it proves nothing.
+        let err = sqlite_store::save_waiting(
             &path,
             &[],
             &deletes,
             CACHE_LIMIT,
             file_limit,
             file_limit,
+            std::time::Duration::from_millis(10),
         )
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);

@@ -185,6 +185,18 @@ it was first placed, without being slid or flipped again;
 close a popup it would have moved. Remove this backport when the pinned
 dependency checks the version itself.
 
+## One update batch per winit iteration
+
+The SCTK thread queued an `AboutToWait` for the shell on every turn of its loop,
+including turns that read nothing for it. The shell drains its queue inside one
+winit callback, so each of them that found a message waiting ran another update
+batch before winit could deliver the next redraw or key.
+
+`handoff::hand_over` now queues only what a turn read and then wakes winit once
+for all of it. Winit ends each iteration with its own `about_to_wait`, which is
+the only source of `Event::AboutToWait`. `crates/iced-contracts/tests/platform_handoff.rs` covers
+the hand-over; `Control` having no variant that runs a batch covers the rest.
+
 ## Popups that take their toplevel's keys without a grab
 
 While a grabbing popup is open, keys delivered to its toplevel go to the
@@ -201,6 +213,14 @@ copy in the toplevel holds the focus until the popup has opened and the
 focus has moved to it, so no key typed meanwhile is lost. `platform_specific::popups_available` tells the
 application whether the shell bound xdg_wm_base, and so can show popups at
 all. Remove this when the pinned dependency offers equivalent routing.
+
+A screen reader hears focus only from the surface that says it is focused, so
+a popup the toplevel's keys are routed to says so in the toplevel's stead for
+as long as either has the platform's keyboard (`a11y::HostFocus`,
+`Control::RoutesKeyboard`), and the last of several does. Without that a
+reader stayed on the control behind a dialog or the command palette. In a
+tree, an open list inside a modal dialog holds the reader's focus rather than
+the dialog (`modal_focus`).
 
 The runner drops the application's `run_instance` future when it completes and
 then ignores further events, including those `process_event` delivers to

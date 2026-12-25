@@ -17,6 +17,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// A record longer than this is skipped: it is tool output or an attachment,
 /// never a name, a prompt worth showing, or a declaration.
 const MAX_LINE_BYTES: usize = 256 * 1024;
+/// As [`MAX_LINE_BYTES`], for reading everything that was said: a prompt may
+/// hold a long paste, or carry pictures.
+#[cfg(feature = "host")]
+const MAX_SAID_BYTES: usize = 32 << 20;
+/// How much of one part of a message is read.
+const PART_BYTES: usize = 256 * 1024;
 /// Bytes compared before a scan's offset to confirm the file only grew.
 const BOUNDARY_BYTES: u64 = 256;
 /// How much of a prompt or reply is kept for the preview.
@@ -27,6 +33,10 @@ const READ_CHUNK: usize = 1 << 20;
 /// Transcripts larger than this are dropped from the page cache once read,
 /// so indexing a large history does not push out what the desktop is using.
 const UNCACHE_BYTES: u64 = 16 << 20;
+/// As [`UNCACHE_BYTES`], for reading everything that was said: that goes
+/// through every transcript there is, most of them never read again.
+#[cfg(feature = "host")]
+const UNCACHE_SAID_BYTES: u64 = 1 << 20;
 
 /// What the picker shows of a conversation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,7 +58,8 @@ pub struct Summary {
     /// Messages the reader wrote, and replies the provider gave.
     pub prompts: u32,
     pub replies: u32,
-    /// What the reader asked across the conversation, bounded, for search.
+    /// What the reader asked across the conversation, a message to a line,
+    /// bounded, for search.
     pub asked: String,
 }
 
@@ -97,6 +108,12 @@ impl Scan {
     /// conversation, such as a subagent's, so nothing it adds can change that.
     fn settled_negative(&self) -> bool {
         matches!(self.identity, Some(None))
+    }
+
+    /// The conversation's ID, once declared as one that resumes.
+    #[cfg(feature = "host")]
+    pub(crate) fn conversation(&self) -> Option<&str> {
+        self.identity.as_ref()?.as_ref().map(|(id, _)| id.as_str())
     }
 
     #[cfg(test)]
@@ -153,6 +170,112 @@ pub fn scan(
         uncache(&file);
     }
     Some(scan)
+}
+
+/// A message as it was written, by the reader or by the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Said {
+    pub by_reader: bool,
+    pub text: String,
+}
+
+/// Where reading what was said in a transcript stopped, and in which file.
+#[cfg(feature = "host")]
+#[derive(Debug)]
+pub(crate) struct Place {
+    pub scan: Scan,
+    pub inode: u64,
+    pub modified_ms: i64,
+}
+
+#[cfg(feature = "host")]
+impl Place {
+    /// Whether what `file` says up to here was read. Another file in its
+    /// place can differ anywhere, and so can one that was written to without
+    /// growing.
+    fn holds(&self, file: &mut std::fs::File, metadata: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        self.inode == metadata.ino()
+            && (self.scan.offset < metadata.len()
+                || crate::catalog::modified_ms(metadata) == Some(self.modified_ms))
+            && continues(file, metadata.len(), &self.scan)
+    }
+}
+
+/// What was said in the next stretch of a transcript.
+#[cfg(feature = "host")]
+#[derive(Debug)]
+pub(crate) struct Stretch {
+    /// Where it stopped, to go on from.
+    pub place: Scan,
+    /// The file as it was opened for this: later versions are still to be read.
+    pub file: std::fs::Metadata,
+    pub said: Vec<Said>,
+    /// Whether it began at the start, so what was read before no longer counts.
+    pub anew: bool,
+    /// Whether nothing more is there to read.
+    pub ended: bool,
+}
+
+/// Reads what was said in the transcript at `path` after `previous`, in about
+/// `length` bytes of it, with the picker's rules for what is a message.
+/// `None` means it was cancelled or the file could not be read.
+#[cfg(feature = "host")]
+pub(crate) fn listen(
+    provider: Provider,
+    path: &Path,
+    previous: Option<&Place>,
+    length: u64,
+    cancel: &AtomicBool,
+) -> Option<Stretch> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    let len = metadata.len();
+    let previous = previous.filter(|previous| previous.holds(&mut file, &metadata));
+    let anew = previous.is_none();
+    let mut scan = previous.map_or_else(Scan::default, |previous| previous.scan.clone());
+    if scan.settled_negative() {
+        return Some(Stretch {
+            place: scan,
+            file: metadata,
+            said: Vec::new(),
+            anew,
+            ended: true,
+        });
+    }
+    if len >= UNCACHE_SAID_BYTES {
+        read_uncached(&file);
+    }
+    let from = scan.offset;
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut reader = Records::new(provider, path, &mut scan);
+    reader.said = Some(Vec::new());
+    let stopped = read_records(
+        &mut file,
+        &mut reader,
+        (from, len),
+        (READ_CHUNK, MAX_SAID_BYTES),
+        cancel,
+        |reader| reader.scan.settled_negative() || reader.scan.offset - from >= length,
+    )?;
+    let said = reader.said.take().unwrap_or_default();
+    // Only what going on needs: the excerpts are the picker's, and add up.
+    let mut place = Scan {
+        offset: scan.offset,
+        identity: scan.identity,
+        ..Scan::default()
+    };
+    place.boundary = boundary(&mut file, &place)?;
+    if len >= UNCACHE_SAID_BYTES {
+        uncache(&file);
+    }
+    Some(Stretch {
+        ended: !stopped || place.offset >= len || place.settled_negative(),
+        place,
+        file: metadata,
+        said,
+        anew,
+    })
 }
 
 /// What [`read_records`] feeds.
@@ -376,6 +499,8 @@ struct Records<'a> {
     /// The whole text of the prompt the last record held, when a reader
     /// wants each prompt as it is found rather than only the excerpts.
     newest_prompt: Option<Option<(String, bool)>>,
+    /// Every message as it was written, when a reader wants them all.
+    said: Option<Vec<Said>>,
     finder: Finders,
 }
 
@@ -403,7 +528,7 @@ struct Finders {
     text: Field,
     queued: Field,
     tool_result: memmem::Finder<'static>,
-    titles: [memmem::Finder<'static>; 4],
+    titles: [memmem::Finder<'static>; 3],
     title_types: [Field; 2],
     codex_meta: memmem::Finder<'static>,
     codex_context: memmem::Finder<'static>,
@@ -430,7 +555,6 @@ impl Finders {
                 memmem::Finder::new(b"\"custom-title\""),
                 memmem::Finder::new(b"\"ai-title\""),
                 memmem::Finder::new(b"\"session_info\""),
-                memmem::Finder::new(b"\"thread_name_updated\""),
             ],
             title_types: [Field::new("type", "title"), Field::new("type", "summary")],
             codex_meta: memmem::Finder::new(b"\"session_meta\""),
@@ -473,6 +597,7 @@ impl<'a> Records<'a> {
             scan,
             reply: None,
             newest_prompt: None,
+            said: None,
             finder: Finders::new(),
         }
     }
@@ -494,6 +619,7 @@ impl<'a> Records<'a> {
                 let reply = self.finder.assistant.within(line) && self.finder.text.within(line);
                 if reply && declared {
                     self.scan.found.replies += 1;
+                    self.hear_claude(line);
                     let kept = self.reply.get_or_insert_default();
                     kept.clear();
                     kept.extend_from_slice(line);
@@ -573,6 +699,11 @@ impl<'a> Records<'a> {
                     }
                     Some("assistant") => {
                         self.scan.found.replies += 1;
+                        if self.said.is_some()
+                            && let Some(reply) = content_text(&message["content"])
+                        {
+                            self.hear(false, &reply);
+                        }
                         let kept = self.reply.get_or_insert_default();
                         kept.clear();
                         kept.extend_from_slice(line);
@@ -723,6 +854,7 @@ impl<'a> Records<'a> {
                     Some("AgentMessage") => {
                         self.scan.found.replies += 1;
                         if let Some(reply) = content_text(&item["content"]) {
+                            self.hear(false, &reply);
                             self.scan.found.last_reply = Some(excerpt(&reply));
                         }
                     }
@@ -741,6 +873,7 @@ impl<'a> Records<'a> {
             (Some("event_msg"), Some("agent_message")) => {
                 self.scan.found.replies += 1;
                 if let Some(reply) = text(&payload["message"]) {
+                    self.hear(false, &reply);
                     self.scan.found.last_reply = Some(excerpt(&reply));
                 }
             }
@@ -753,7 +886,35 @@ impl<'a> Records<'a> {
         }
     }
 
+    fn hear(&mut self, by_reader: bool, text: &str) {
+        if let Some(said) = &mut self.said {
+            said.push(Said {
+                by_reader,
+                text: text.trim().to_owned(),
+            });
+        }
+    }
+
+    /// Hears the reply in `line`, unless it is a subagent's or only says that
+    /// the provider could not answer.
+    fn hear_claude(&mut self, line: &[u8]) {
+        if self.said.is_none() {
+            return;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
+        if value["type"] == "assistant"
+            && value["isSidechain"] != true
+            && value["isApiErrorMessage"] != true
+            && let Some(reply) = content_text(&value["message"]["content"])
+        {
+            self.hear(false, &reply);
+        }
+    }
+
     fn prompt(&mut self, prompt: String, has_image: bool) {
+        self.hear(true, &prompt);
         if let Some(newest) = &mut self.newest_prompt {
             *newest = Some((prompt.clone(), has_image));
         }
@@ -769,7 +930,11 @@ impl<'a> Records<'a> {
             if !found.asked.is_empty() {
                 found.asked.push('\n');
             }
-            found.asked.extend(prompt.chars().take(room.min(240)));
+            // A prompt to a line, so that a search tells them apart.
+            let mut prompt = prompt.split_whitespace();
+            let first = prompt.next().unwrap_or_default().chars();
+            let rest = prompt.flat_map(|word| std::iter::once(' ').chain(word.chars()));
+            found.asked.extend(first.chain(rest).take(room.min(240)));
         }
         found.last_prompt = Some(excerpt);
     }
@@ -886,7 +1051,7 @@ fn content_text(content: &Value) -> Option<String> {
         if !joined.is_empty() {
             joined.push('\n');
         }
-        joined.push_str(&text[..text.floor_char_boundary(text.len().min(32 * 1024))]);
+        joined.push_str(&text[..text.floor_char_boundary(text.len().min(PART_BYTES))]);
     }
     (!joined.trim().is_empty()).then_some(joined)
 }

@@ -7,50 +7,125 @@ use crate::{
         request_failure::Activity,
         work_ui::transport::{Context, Purpose},
     },
-    pull_request_review::{Action as ReviewAction, AgentAsk, discussion_ui},
+    pull_request_review::{Action as ReviewAction, AgentAsk, ReviewTarget, discussion_ui},
     work::show::{Asked, Subject},
 };
 
-/// How long the page waits to hear whose work a pull request is before the
-/// question goes in a new chat instead.
+/// How long a question waits to hear whose work it is about before it goes
+/// where it would with no one known.
 const LOOKUP: Duration = Duration::from_secs(3);
 
 impl Cagents {
     /// Looks up, off the UI thread, whose work the pull request is, for
     /// [`Self::put_in_agents_chat`].
     pub(in crate::app) fn ask_agent_about(&self, card: CardId, ask: AgentAsk) -> Task<Message> {
-        let context = Context::capture();
+        let workers = workers_on(pull_request(&ask.target));
         cosmic::task::future(async move {
-            let asked = Asked {
-                scope: crate::work::Scope::All,
-                subject: Subject::PullRequest {
-                    repository: Some(ask.target.repository.clone()),
-                    number: ask.target.pull_request.number,
-                },
-            };
-            let lookup = tokio::task::spawn_blocking(move || workers(&context, asked));
-            let workers = tokio::time::timeout(LOOKUP, lookup)
-                .await
-                .map_err(|elapsed| elapsed.to_string())
-                .and_then(|joined| joined.unwrap_or_else(|error| Err(error.to_string())))
-                .unwrap_or_else(|error| {
-                    // A new chat can answer just as well.
-                    tracing::debug!(%error, "could not look up who worked on a pull request");
-                    Vec::new()
-                });
             Message::AgentAsked {
                 card,
                 ask: Box::new(ask),
-                workers,
+                workers: workers.await,
             }
         })
     }
 
-    /// Puts `ask` in the first chat of `workers` that is open in this window
-    /// and can take a message, or else in one that works on the pull request's
-    /// branch, or else in a new one, unless the page has gone
-    /// on to something else since. The page keeps it if the person went to
-    /// another pane meanwhile. Nothing is sent.
+    /// The same for `quote`, lines of the pull request selected on `card`,
+    /// for [`Self::put_lines_in_agents_chat`]. Asked again before that is
+    /// known, they still go there once.
+    pub(super) fn ask_agent_about_lines(&mut self, card: CardId, quote: String) -> Task<Message> {
+        let focused = self.workspace.focused();
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
+            return Task::none();
+        };
+        let Some(target) = pane.review.target().cloned() else {
+            return Task::none();
+        };
+        if pane.asking_about.contains(&quote) {
+            return Task::none();
+        }
+        pane.asking_about.push(quote.clone());
+        let workers = workers_on(pull_request(&target));
+        cosmic::task::future(async move {
+            Message::LinesAsked {
+                card,
+                focused,
+                quote,
+                target: Box::new(target),
+                workers: workers.await,
+            }
+        })
+    }
+
+    /// Puts `quote` in the chat [`Self::chat_working_on`] the pull request, or
+    /// else in one beside `card` in the checkout it is read from, or else in a
+    /// new one there. Whoever went on to something else since is not taken
+    /// from it. Nothing is sent.
+    pub(in crate::app) fn put_lines_in_agents_chat(
+        &mut self,
+        card: CardId,
+        focused: Option<CardId>,
+        quote: String,
+        target: ReviewTarget,
+        workers: &[TerminalId],
+    ) -> Task<Message> {
+        let mut still_there = false;
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
+            pane.asking_about.retain(|asked| *asked != quote);
+            still_there = pane.review.target().is_some_and(|shown| {
+                shown.repository == target.repository
+                    && shown.pull_request.number == target.pull_request.number
+            });
+        }
+        let working = self.chat_working_on(&target, workers);
+        let to = working
+            .as_ref()
+            .map(|(chat, _)| *chat)
+            .or_else(|| self.chat_beside(card, &target.worktree));
+        if !still_there || self.went_on(focused, to) {
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                format!(
+                    "You left pull request #{} before its lines were added to a chat. Select them there to ask again.",
+                    target.pull_request.number
+                ),
+            ));
+            return Task::none();
+        }
+        let Some((chat, session)) = working else {
+            return self.quote_beside(card, to, target.worktree, quote);
+        };
+        self.quote_in_open_chat(chat, &session, quote)
+    }
+
+    /// The first chat of `workers` that is open in this window and can take a
+    /// message, or else one that works on the pull request's branch.
+    fn chat_working_on(
+        &self,
+        target: &ReviewTarget,
+        workers: &[TerminalId],
+    ) -> Option<(CardId, chat::Session)> {
+        // One it has no record of may have the branch checked out.
+        self.open_chat_of(workers).or_else(|| {
+            let now = crate::live_read::now_ms();
+            self.open_chats()
+                .filter_map(|(chat, session)| {
+                    let relation = self.pull_request_memory.works_on(
+                        session.id,
+                        &target.repository,
+                        target.pull_request.number,
+                        now,
+                    )?;
+                    Some((relation, chat, session))
+                })
+                .min_by_key(|(relation, ..)| *relation)
+                .map(|(_, chat, session)| (chat, session.clone()))
+        })
+    }
+
+    /// Puts `ask` in the chat [`Self::chat_working_on`] the pull request, or
+    /// else in a new one, unless the page has gone on to something else since.
+    /// The page keeps it if the person went to another pane meanwhile. Nothing
+    /// is sent.
     pub(in crate::app) fn put_in_agents_chat(
         &mut self,
         card: CardId,
@@ -73,38 +148,7 @@ impl Cagents {
             .repository
             .pull_request_url(target.pull_request.number);
         let message = format!("{about}\n\n{text}");
-        let open = |card: &CardState| match &card.kind {
-            CardKind::Chat(session) if card.existence.is_open() && self.takes_messages(card.id) => {
-                Some((card.id, session.clone()))
-            }
-            _ => None,
-        };
-        let named = workers.iter().find_map(|worker| {
-            self.durable
-                .cards
-                .iter()
-                .filter_map(open)
-                .find(|(_, session)| session.id == *worker)
-        });
-        // One it has no record of may have the branch checked out.
-        let chat = named.or_else(|| {
-            let now = crate::live_read::now_ms();
-            self.durable
-                .cards
-                .iter()
-                .filter_map(open)
-                .filter_map(|chat| {
-                    let relation = self.pull_request_memory.works_on(
-                        chat.1.id,
-                        &target.repository,
-                        target.pull_request.number,
-                        now,
-                    )?;
-                    Some((relation, chat))
-                })
-                .min_by_key(|(relation, _)| *relation)
-                .map(|(_, chat)| chat)
-        });
+        let chat = self.chat_working_on(&target, workers);
         let (handed, shown) = match chat {
             Some((chat, session)) => {
                 let (revealed, shown) = self.reveal_conversation_card(chat, &session);
@@ -152,8 +196,36 @@ impl Cagents {
     }
 }
 
-/// The sessions that made the pull request's changes and still remember it,
-/// the one that has it now first.
+fn pull_request(target: &ReviewTarget) -> Subject {
+    Subject::PullRequest {
+        repository: Some(target.repository.clone()),
+        number: target.pull_request.number,
+    }
+}
+
+/// [`workers`] on `subject`, or none if that isn't known soon.
+pub(super) fn workers_on(subject: Subject) -> impl Future<Output = Vec<TerminalId>> + Send {
+    let context = Context::capture();
+    let asked = Asked {
+        scope: crate::work::Scope::All,
+        subject,
+    };
+    async move {
+        let lookup = tokio::task::spawn_blocking(move || workers(&context, asked));
+        tokio::time::timeout(LOOKUP, lookup)
+            .await
+            .map_err(|elapsed| elapsed.to_string())
+            .and_then(|joined| joined.unwrap_or_else(|error| Err(error.to_string())))
+            .unwrap_or_else(|error| {
+                // Another chat can answer just as well.
+                tracing::debug!(%error, "could not look up whose work a question is about");
+                Vec::new()
+            })
+    }
+}
+
+/// The sessions that made the changes asked about and still remember them,
+/// the one that has the work now first.
 fn workers(context: &Context, asked: Asked) -> Result<Vec<TerminalId>, String> {
     // With no daemon running there is no agent to ask either.
     let mut client = context.connect_for(false, Purpose::Read, Activity::ViewWork)?;
@@ -383,6 +455,86 @@ mod tests {
         assert_eq!(
             runtime.composer.text().trim_end(),
             format!("{ABOUT}\n\nWhy two reads?")
+        );
+    }
+
+    /// Lines selected in its changes go to whoever made them, not to the chat
+    /// used last, which can be about something else altogether.
+    #[test]
+    fn lines_of_a_pull_request_go_to_the_chat_that_made_it() {
+        const LINES: &str = "About src/a.rs:6, in pull request #7:\n\n```rs\nlet a;\n```\n\n";
+        let (mut app, card, ask) = asking("");
+        let (folder, runtime) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        app.worktree_protections
+            .use_fixture_runtime(runtime.path().to_owned());
+        let maker = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("maker"));
+        let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
+        write(&mut app, maker, "First this.");
+        app.workspace.focus(card).unwrap();
+        let workers = [session(&app, maker)];
+        let target = ask.target.clone();
+        drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), target, &workers));
+        assert_eq!(
+            chat_runtime(&app, maker).composer.text().trim_end(),
+            format!("{LINES}First this.")
+        );
+        assert_eq!(chat_runtime(&app, other).composer.text().trim(), "");
+        assert_eq!(chats(&app), 2);
+
+        // More lines asked about before that took the person to the chat
+        // still follow.
+        app.workspace.focus(maker).unwrap();
+        let more = LINES.replace(":6", ":9");
+        drop(app.put_lines_in_agents_chat(card, Some(card), more, ask.target, &workers));
+        let written = chat_runtime(&app, maker).composer.text();
+        assert!(written.contains("a.rs:6") && written.contains("a.rs:9"));
+    }
+
+    #[test]
+    fn lines_begin_a_new_chat_when_no_chat_made_the_pull_request() {
+        const LINES: &str = "About src/a.rs:6, in pull request #7:\n\n```rs\nlet a;\n```\n\n";
+        let (mut app, card, ask) = asking("");
+        let folder = tempfile::tempdir().unwrap();
+        let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
+        app.workspace.focus(card).unwrap();
+        let workers = [TerminalId::new()];
+        drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), ask.target, &workers));
+        assert_eq!(chat_runtime(&app, other).composer.text().trim(), "");
+        assert_eq!(chats(&app), 2);
+    }
+
+    #[test]
+    fn lines_go_nowhere_once_the_person_left_their_pull_request() {
+        const LINES: &str = "About src/a.rs:6, in pull request #7:\n\n```rs\nlet a;\n```\n\n";
+        let (mut app, card, ask) = asking("");
+        let folder = tempfile::tempdir().unwrap();
+        let maker = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("maker"));
+        let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
+        let workers = [session(&app, maker)];
+        app.workspace.focus(card).unwrap();
+        // Pressed twice, they are on their way once.
+        for _ in 0..2 {
+            drop(app.ask_about_lines(card, LINES.into()));
+            let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+                panic!("a pull request pane");
+            };
+            assert_eq!(pane.asking_about, [LINES]);
+        }
+        drop(app.workspace.focus(other));
+        drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), ask.target, &workers));
+        assert_eq!(app.workspace.focused(), Some(other));
+        assert_eq!(chat_runtime(&app, maker).composer.text().trim(), "");
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|notice| notice.message.contains("You left pull request #7"))
+        );
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+            panic!("a pull request pane");
+        };
+        assert!(
+            pane.asking_about.is_empty(),
+            "they can be asked about again"
         );
     }
 
