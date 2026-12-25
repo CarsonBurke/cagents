@@ -47,6 +47,43 @@ fn same_removal_source(captured: &CardKind, current: &CardKind) -> bool {
     }
 }
 
+/// Asks for a folder on this computer, beginning at `start` if it is there and
+/// in the home folder otherwise. `None` for a picker that was closed.
+pub(super) async fn pick_folder(
+    title: &'static str,
+    start: Option<PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    let mut dialog = file_chooser::open::Dialog::new().title(title);
+    if let Some(start) = start
+        .filter(|path| path.is_dir())
+        .or_else(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().to_owned()))
+    {
+        dialog = dialog.directory(start);
+    }
+    match dialog.open_folder().await {
+        Ok(response) => response
+            .url()
+            .to_file_path()
+            .map(Some)
+            .map_err(|()| "It isn't on this computer.".into()),
+        Err(file_chooser::Error::Cancelled) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+impl Cagents {
+    /// The folder the latest project is in: projects tend to sit side by
+    /// side. `None` before the first one, and in a device's window, whose
+    /// projects aren't on this computer.
+    pub(super) fn folder_beside_projects(&self) -> Option<PathBuf> {
+        (!crate::device::is_remote())
+            .then(|| self.sidebar_model.projects.last())
+            .flatten()
+            .and_then(|project| project.folder().parent())
+            .map(Path::to_owned)
+    }
+}
+
 fn removal_device_key() -> Option<(String, String, String)> {
     crate::device::selected().map(|device| {
         (

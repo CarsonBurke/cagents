@@ -190,14 +190,16 @@ impl Cagents {
     /// Storing it would blank the card header, the card's accessible name and
     /// the window title all at once, so the card keeps the name it already had.
     ///
-    /// A sign-in keeps the name it was opened with, which says what it is for;
-    /// its program would only name itself and where it runs.
+    /// A sign-in, an install and a clone keep the name they were opened with,
+    /// which says what they are for; what runs there would only name itself,
+    /// or the shell it was started from, and a folder.
     pub(super) fn apply_reported_title(&mut self, id: CardId, title: String) -> bool {
         if self.card_signs_in_to(id).is_some()
             || self.shared_views.reopening.is_some()
-            || self
-                .card_state(id)
-                .is_some_and(|card| self.managed_agent_title(card).is_some())
+            || self.card_state(id).is_some_and(|card| {
+                matches!(&card.kind, CardKind::Terminal(session) if runs_errand(&session.launch))
+                    || self.managed_agent_title(card).is_some()
+            })
         {
             return false;
         }
@@ -1629,7 +1631,12 @@ impl Cagents {
             Some(CardKind::Terminal(session))
                 if crate::account::install::installs(&session.launch).is_some()
         );
-        if !already_ended && !intentional && !installs && (exit_code != 0 || signal.is_some()) {
+        let ended_unasked = !already_ended && !intentional;
+        if self.card_clones(card) {
+            if ended_unasked {
+                self.clone_ended(card);
+            }
+        } else if ended_unasked && !installs && (exit_code != 0 || signal.is_some()) {
             match self.card_signs_in_to(card) {
                 // In view, it says so itself, with the way to start it over.
                 Some(_) if self.workspace.visibility(card) == Some(VisibilityClass::Visible) => {}

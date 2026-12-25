@@ -1054,8 +1054,10 @@ impl Cagents {
             let plan = relaunch_plan;
             let sign_in = crate::account::login::is_sign_in(&entry.source.launch);
             let install = crate::account::install::installs(&entry.source.launch).is_some();
+            let clone = crate::clone_recipe::folder(&entry.source.launch).is_some();
             let label = match plan {
                 _ if install => super::terminal_end_ui::TerminalRelaunch::InstallAgain.label(),
+                _ if clone => super::terminal_end_ui::TerminalRelaunch::CloneAgain.label(),
                 _ if sign_in => super::terminal_end_ui::TerminalRelaunch::SignInAgain.label(),
                 Ok(super::Relaunch::Resume) => "Resume chat",
                 Ok(super::Relaunch::Picker(_)) => "Choose chat",
@@ -1063,7 +1065,7 @@ impl Cagents {
             };
             let relaunch = crate::ui_controls::button::secondary(label)
                 .id(control_id("relaunch"))
-                .name(if sign_in || install {
+                .name(if sign_in || install || clone {
                     label
                 } else {
                     "Explicitly relaunch the saved terminal"
