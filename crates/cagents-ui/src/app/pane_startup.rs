@@ -556,6 +556,7 @@ impl Cagents {
                 // commands, which could otherwise mask a permanent failure
                 // as a closed visibility channel.
                 self.cards.insert(card, CardRuntime::Terminal(handle));
+                tasks.push(self.terminal_returned(card, requested && started.spawned));
                 tasks.push(self.drain_terminal(card, 0));
                 if self.ended_terminal(card).is_some() {
                     if let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) {
