@@ -150,21 +150,57 @@ struct Running {
     /// It has said that it closes the window, and may have something to write.
     closing: bool,
     /// It's killed if it's still there then.
-    until: Option<Instant>,
-    /// The same if it still hasn't got a window then, having taken its own away.
+    until: Until,
+}
+
+/// How long a program has, for each reason it has to end.
+#[derive(Default)]
+struct Until {
+    /// It was told to.
+    told: Option<Instant>,
+    /// It has left the display.
+    left: Option<Instant>,
+    /// It has taken its window away and still hasn't got another one.
     apart: Option<Instant>,
+}
+
+impl Until {
+    fn first(&self) -> Option<Instant> {
+        [self.told, self.left, self.apart]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// It has left the display, and nobody draws the window it had if `stands`.
+    fn leaves(&mut self, now: Instant, stands: bool, closing: bool) {
+        // Such a window is there to be seen; a program that was told to leave, or whose window
+        // is gone, may still have something to write.
+        let writes = !stands || closing || self.told.is_some();
+        self.left = Some(now + if writes { TO_END_ASKED } else { TO_END });
+    }
+
+    /// It says that it closes its window. Said on another connection, that may come after it
+    /// has left. What it was told isn't changed by it.
+    fn closes(&mut self, now: Instant) {
+        if let Some(left) = &mut self.left {
+            *left = now + TO_END_ASKED;
+        }
+    }
 }
 
 impl Running {
     fn deadline(&self) -> Option<Instant> {
-        self.until.into_iter().chain(self.apart).min()
+        self.until.first()
     }
 
     fn end_if_late(&mut self, now: Instant) {
         if self.deadline().is_some_and(|until| now >= until) {
             self.program.kill();
-            self.until = Some(now + TO_END);
-            self.apart = None;
+            self.until = Until {
+                told: Some(now + TO_END),
+                ..Until::default()
+            };
         }
     }
 }
@@ -217,7 +253,7 @@ impl Keeper {
                     } else {
                         running.program.signal(signal);
                     }
-                    running.until.get_or_insert(until);
+                    running.until.told.get_or_insert(until);
                 }
             }
         }
@@ -237,18 +273,12 @@ impl Keeper {
         for running in self.programs.values_mut() {
             if left.contains(&running.client) {
                 running.connected = false;
-                // A window nobody draws any more is there to be seen; a program whose window
-                // is gone may still have something to write.
-                let to_end = if stands && !running.closing {
-                    TO_END
-                } else {
-                    TO_END_ASKED
-                };
-                running.until.get_or_insert(now + to_end);
+                running.until.leaves(now, stands, running.closing);
             }
             // It may still make itself a new one.
             let apart = running.connected && falls_apart == Some(running.client);
-            running.apart = apart.then(|| running.apart.unwrap_or(now + TO_END_ASKED));
+            let since = running.until.apart.unwrap_or(now + TO_END_ASKED);
+            running.until.apart = apart.then_some(since);
         }
         for id in self.programs.keys().copied().collect::<Vec<_>>() {
             if let Some(end) = self.hear(id) {
@@ -300,9 +330,8 @@ impl Keeper {
             }
             running.speaks = true;
             running.closing |= closing;
-            // Said on another connection, it may come after what it's about.
-            if let Some(until) = running.until.as_mut().filter(|_| closing) {
-                *until = (*until).max(Instant::now() + TO_END_ASKED);
+            if closing {
+                running.until.closes(Instant::now());
             }
             let todo = self.course.said(id, &word, Instant::now());
             // They belong to this word only if someone is told of it.
@@ -418,8 +447,7 @@ impl Keeper {
                 connected: true,
                 speaks: false,
                 closing: false,
-                until: None,
-                apart: None,
+                until: Until::default(),
             },
         );
         Ok(self.started)
@@ -428,7 +456,7 @@ impl Keeper {
     fn say(&mut self, id: Id, word: &Value, fds: Vec<OwnedFd>) {
         if let Some(running) = self.programs.get_mut(&id) {
             if word.get("end").is_some() {
-                running.until = Some(Instant::now() + TO_END);
+                running.until.told = Some(Instant::now() + TO_END);
             }
             running.program.words.say(word, fds);
         }
@@ -496,7 +524,9 @@ impl Keeper {
     fn finish(&mut self) {
         let until = Instant::now() + TO_END;
         for running in self.programs.values_mut() {
-            running.until.get_or_insert(until);
+            if running.until.left.is_none() {
+                running.until.told.get_or_insert(until);
+            }
         }
         self.wait_for_all();
     }
