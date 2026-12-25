@@ -434,6 +434,15 @@ cagents agent close build-host:AGENT
 `send`, `ask`, `transcript`, `compact`, `resume` or `agent` takes a session, agent
 or run. Without either, it is looked up on this computer only.
 
+Allowing agents on a device also gives this computer the list of its sessions:
+`cagents ls --all` shows them beside the ones here, each with its device and a
+handle such as `build-host:7c0fba49` that those commands take. The device
+decides what the list says: each session's ID, provider, state, title, project
+name, whether it is a terminal, and whether it is a person's, one of this
+computer's agents or somebody else's, but not where it works or whose agent
+another computer's is. It leaves out the agents of automations that answer
+permission prompts, whose titles quote other sessions' requests.
+
 On the device, the session has a session's scope: it may start, message, wait
 for and close its own agents and terminals there, and message other sessions.
 Like a session on the device, it can also read every terminal's screen and
@@ -475,11 +484,21 @@ device stays out of reach, and at once when you link or allow it again. Denying 
 the connection; a computer the device forgets can no longer collect its mail
 there.
 
+The list of the device's sessions comes down the same connection as it
+changes, at most every two seconds, and only a connection the link's key
+proved is given it. This computer's daemon keeps it in memory, never on disk,
+and drops it as soon as agents are denied, the device is unlinked, or it goes
+out of reach; `ls --all` then says which device it could not list. It cuts and
+strips the titles and names it receives, whatever the device sent, and names
+the device as its link does. It gives the list to this computer's own sessions
+and people, not to a computer linked to this one. A device whose cagents
+predates the list still relays mail, and the listing says to update it.
+
 | Command | What it does |
 | --- | --- |
 | `cagents device list` | Saved devices, whether each is linked, whether agents here may use it, and each mail relay's link state (`connected`, `connecting`, `backing off (<reason>)`, or `waiting for update`). |
 | `cagents device link NAME [--allow-agents]` | Links a saved device. Linking again replaces its key; the agents sessions here started on the device stay theirs. |
-| `cagents device allow-agents NAME` | Lets sessions on this computer use a linked device. |
+| `cagents device allow-agents NAME` | Lets sessions on this computer use a linked device and list the sessions running there. |
 | `cagents device deny-agents NAME` | Stops them. Agents they already started there keep running. |
 | `cagents device unlink NAME` | Forgets the link here and on the device. |
 
