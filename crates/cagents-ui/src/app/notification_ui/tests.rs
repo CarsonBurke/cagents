@@ -2636,6 +2636,68 @@ fn every_way_to_a_closed_agent_gives_the_same_answer() {
     }
 }
 
+/// A chat closed before its agent named it is worth reopening only for the
+/// message it kept, which comes back with it by its alert, row and link.
+#[test]
+fn a_closed_chat_never_started_comes_back_with_its_unsent_message() {
+    type Way = fn(&mut Cagents, &CardState);
+    let ways: [Way; 3] = [
+        |app, closed| {
+            let session = card_session(closed).unwrap();
+            drop(app.update_notifications(Action::Activated(Target::Session(session))));
+        },
+        |app, closed| {
+            let target = chat_ui::Target {
+                card: CardId::new(),
+                generation: 0,
+            };
+            let agent = crate::model::AgentId::from_uuid(closed.id.as_uuid());
+            drop(app.handle_chat_ui(chat_ui::Action::OpenStartedAgent(target, agent)));
+        },
+        |app, closed| {
+            drop(app.handle_chat_ui(chat_ui::Action::OpenAgent(closed.id.to_string())));
+        },
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    for open in ways {
+        for kept in [false, true] {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            app.workspace_model.identity = uuid::Uuid::new_v4();
+            let mut closed = closed_chat(&root);
+            if let CardKind::Chat(session) = &mut closed.kind {
+                session.launch.session_id = None;
+                session.proof = None;
+                assert!(session.is_unstarted());
+            }
+            let durable = Arc::make_mut(&mut app.durable);
+            durable.cards.push(closed.clone());
+            if kept {
+                durable.kept_chat_drafts.insert(
+                    closed.id,
+                    crate::model::KeptChatDraft {
+                        text: "Plan the garden".into(),
+                        closed_at_unix_ms: unix_millis(),
+                        ..Default::default()
+                    },
+                );
+            }
+            let agent = crate::model::AgentId::from_uuid(closed.id.as_uuid());
+            assert_eq!(app.closed_agent_reopens(agent), kept);
+
+            open(&mut app, &closed);
+            assert_eq!(open_panes_of(&app, &closed), usize::from(kept));
+            assert_eq!(said(&app) == Some(CLOSED_HERE), !kept);
+            if kept {
+                let card = app.workspace.focused().unwrap();
+                let text = app.chat_composer_text(card).unwrap();
+                assert_eq!(text.trim(), "Plan the garden");
+                assert!(app.kept_chat_entry(closed.id).is_none());
+            }
+        }
+    }
+}
+
 /// A shortened ID opens a closed agent only while nothing else goes by it.
 #[test]
 fn a_shortened_link_two_closed_agents_share_opens_neither() {

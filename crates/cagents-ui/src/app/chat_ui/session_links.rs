@@ -233,7 +233,8 @@ impl Cagents {
             }
             let closed = known.into_iter().next();
             if let Some(closed) = closed.and_then(|card| self.closed_pane(card)).cloned() {
-                if self.session_link_held() {
+                if let Some(why) = self.session_link_held() {
+                    self.status = Some(TransientNotice::warning(Raised::Asked, why));
                     return Task::none();
                 }
                 return self

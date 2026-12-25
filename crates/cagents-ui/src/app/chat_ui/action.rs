@@ -1478,6 +1478,7 @@ impl Action {
             | Self::ToggleQueue(..)
             | Self::RemoveQueued(..)
             | Self::SendQueuedNow(..)
+            | Self::SendQueueByKey(..)
             | Self::DismissRestoredWaiting(..)
             | Self::DismissComposerNote(..)
             | Self::ChangeLimitWait(..)
