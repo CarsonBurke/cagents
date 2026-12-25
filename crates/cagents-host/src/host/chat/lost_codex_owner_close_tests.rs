@@ -1488,7 +1488,9 @@ fn close_failed_owned_startup(root: &std::path::Path, from_pane: bool) {
     // Lose the uninstalled handle. The launch cleanup owner requests teardown
     // through its original channel and consumes the holder's exact receipt.
     started.holder.take().unwrap().preserve();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // The holder gives the provider time to end, and up to 15 seconds to the
+    // receipt it saves on a busy disk.
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         match started.context.reconcile_cleanup().unwrap() {
             LaunchOutcome::TeardownProved => break,

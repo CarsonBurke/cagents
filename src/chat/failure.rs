@@ -243,7 +243,79 @@ pub mod actor_transport {
 /// conversation. It still gets its notice in the transcript, but the
 /// conversation's state does not become an error.
 pub fn is_notice(message: &str) -> bool {
-    reports_command_out_of_memory(message.trim_start()) || answers_one_send(message)
+    without_mode_notice(message).is_none_or(|message| {
+        reports_command_out_of_memory(message.trim_start())
+            || answers_one_send(message)
+            || says_mode_set(message)
+    })
+}
+
+/// How a report begins that the chat has the permission mode chosen, though
+/// not all that goes with it.
+pub const MODE_SET: &str = "The permission mode is set, but";
+
+/// Whether `message` is a [`MODE_SET`] report, which is why nothing failed.
+pub fn says_mode_set(message: &str) -> bool {
+    message.starts_with(MODE_SET)
+}
+
+/// How the daemon's word that a chat has yet to get its permission mode ends.
+/// It is the last line of the chat's error, under what the provider reported,
+/// and goes once the mode is there.
+pub const MODE_UNTAKEN: &str = "Nothing new starts until it is. Choose a permission mode to go on.";
+
+/// The two parts of [`mode_unconfirmed`] around the first mode it names.
+const MODE_UNCONFIRMED: &str = " didn't confirm ";
+const MODE_KEPT: &str = ", so this chat still has ";
+
+/// The daemon's word that a chat goes on in the mode `in_force`, since its
+/// provider refused `asked`, or didn't answer. It stands where the
+/// [`MODE_UNTAKEN`] line does, until the chat has another mode or process.
+pub fn mode_unconfirmed(provider: Provider, asked: &str, in_force: &str) -> String {
+    let asked = super::permission_mode::label(provider, asked);
+    let in_force = super::permission_mode::label(provider, in_force);
+    let provider = provider.label();
+    format!(
+        "{provider}{MODE_UNCONFIRMED}{asked}{MODE_KEPT}{in_force}. To clear this, choose any permission mode."
+    )
+}
+
+/// The two parts of [`mode_used_last`] that name no mode.
+const MODE_USED_LAST: &str = "This chat was last used with ";
+const MODE_GO_BACK: &str = ", so it has that now. To go back to ";
+
+/// The daemon's word that a chat has the mode `in_force`, which allows less than
+/// `before`, since it was given that outside cagents. `None` where no mode
+/// stands for what it may do. It stands where the [`MODE_UNTAKEN`] line does,
+/// until the person chooses a mode.
+pub fn mode_used_last(provider: Provider, in_force: Option<&str>, before: &str) -> String {
+    let in_force = in_force.map_or_else(
+        || super::permission_mode::own(provider),
+        |mode| super::permission_mode::label(provider, mode).to_owned(),
+    );
+    let before = super::permission_mode::label(provider, before);
+    format!("{MODE_USED_LAST}{in_force}{MODE_GO_BACK}{before}, choose it.")
+}
+
+/// The daemon's word that a fork couldn't get what the chat it was made from may
+/// do, for which no mode stands. It stands where the [`MODE_UNTAKEN`] line does,
+/// until the person chooses a mode.
+pub const FORK_WITH_LESS: &str = "This fork couldn't get the permissions of the chat it was made from, so it has Read only. To allow more, choose a permission mode.";
+
+/// The error in `message` that the provider reported, without the daemon's
+/// [`MODE_UNTAKEN`], [`mode_unconfirmed`], [`mode_used_last`] or
+/// [`FORK_WITH_LESS`] line, which says nothing of a turn or a message sent.
+pub fn without_mode_notice(message: &str) -> Option<&str> {
+    let last = message.rsplit('\n').next().unwrap_or(message);
+    let unconfirmed = last
+        .split_once(MODE_UNCONFIRMED)
+        .is_some_and(|(_, modes)| modes.contains(MODE_KEPT));
+    let used_last = last.starts_with(MODE_USED_LAST) && last.contains(MODE_GO_BACK);
+    let untaken = message.ends_with(MODE_UNTAKEN);
+    if !untaken && !unconfirmed && !used_last && last != FORK_WITH_LESS {
+        return Some(message);
+    }
+    message.rsplit_once('\n').map(|(reported, _)| reported)
 }
 
 /// Whether `message` answers one send and leaves the conversation as it
@@ -1643,6 +1715,44 @@ mod tests {
             connection_cause(Provider::Claude, &claude),
             "Claude Code isn't installed."
         );
+    }
+
+    /// The provider's report above it still counts as it did alone.
+    #[test]
+    fn a_permission_mode_still_to_come_is_no_failure_of_the_conversation() {
+        let unconfirmed = mode_unconfirmed(Provider::Codex, "readOnly", "yolo");
+        assert_eq!(
+            unconfirmed,
+            "Codex didn't confirm Read only, so this chat still has YOLO. To clear this, choose any permission mode."
+        );
+        let untaken = format!("This chat's permission mode should be Plan. {MODE_UNTAKEN}");
+        let used_last = mode_used_last(Provider::Codex, Some("readOnly"), "workspaceWrite");
+        assert_eq!(
+            used_last,
+            "This chat was last used with Read only, so it has that now. To go back to Workspace write, choose it."
+        );
+        let own = mode_used_last(Provider::Codex, None, "yolo");
+        for says in [untaken, unconfirmed, used_last, own, FORK_WITH_LESS.into()] {
+            assert_eq!(without_mode_notice(&says), None);
+            assert!(is_notice(&says));
+            let both = format!("It broke\nbadly\n{says}");
+            assert_eq!(without_mode_notice(&both), Some("It broke\nbadly"));
+            assert!(!is_notice(&both));
+        }
+        assert_eq!(without_mode_notice("It broke"), Some("It broke"));
+    }
+
+    #[test]
+    fn a_permission_mode_that_is_set_is_no_failure_of_the_conversation() {
+        let set = format!("{MODE_SET} a part of it isn't applied (one\ntwo). Choose it again.");
+        assert!(says_mode_set(&set) && is_notice(&set));
+        assert!(!answers_one_send(&set));
+        // Another one is to come since.
+        let both = format!("{set}\nThis chat's permission mode should be Plan. {MODE_UNTAKEN}");
+        assert_eq!(without_mode_notice(&both), Some(set.as_str()));
+        assert!(is_notice(&both));
+        assert!(!is_notice("The permission mode wasn't changed."));
+        assert!(!is_notice(&format!("Codex said: {set}")));
     }
 
     /// The message stays in the composer, and the answer above it is as

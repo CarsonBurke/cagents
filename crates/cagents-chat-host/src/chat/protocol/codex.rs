@@ -10,6 +10,7 @@ use super::{
 };
 use crate::account::{self, LiveReport};
 use crate::chat::activity::{NamedTurnBoundary, ParentActivity, RunActivity, TurnBoundary};
+use crate::chat::draft_permission::{PermissionPreview, recipe_permission_mode};
 use crate::chat::json_size::encoded_len;
 use crate::chat::{
     self, Answer, Attachment, Capabilities, ChangeKind, Choice, Command, CommandAction, Event,
@@ -26,19 +27,31 @@ use std::{
 
 mod adapter;
 mod auto_review;
+mod confirmed;
 mod errors;
 mod events;
+mod fork;
 mod goal;
 mod hooks;
 mod images;
+mod left_to_do;
+mod mode_in_force;
+mod mode_switch;
 mod outage;
+mod paused_goal;
 mod recorded_agents;
 mod reports;
 mod reroute;
+mod resume_settings;
 pub mod rollout;
 mod session;
 mod terminals;
 mod terms;
+
+pub use confirmed::ThreadPolicy;
+#[cfg(test)]
+pub(crate) use resume_settings::answer_until_resume;
+pub use resume_settings::{RecordedMode, recorded_mode, unrecorded_since};
 
 /// The Codex configuration key for a thread's reasoning effort. A launch
 /// recipe names it as `--config model_reasoning_effort=<effort>`, the way the
@@ -482,7 +495,7 @@ pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String
 pub fn create_for_start(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    create_inner(launch, None, None)
+    create_inner(launch, None, None, None)
 }
 
 #[cfg(test)]
@@ -511,12 +524,38 @@ pub fn create_with_listener_for_start(
     launch: &Launch,
     socket: PathBuf,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    if !owned_listener_path_fits(&socket) {
-        return Err(super::SetupError::Invalid(format!(
-            "Owned Codex listener requires a nonempty, UTF-8, NUL-free Unix socket path shorter than {OWNED_LISTENER_PATH_CAPACITY} bytes; use a shorter UTF-8 temporary directory"
-        )));
+    require_owned_listener_path(&socket)?;
+    create_inner(launch, Some(socket), None, None)
+}
+
+/// Take up the thread of a server that crashed, with the policy and model it
+/// last had. If the server gives another policy, nothing starts in the thread
+/// until the person chooses a mode, and at another speed it closes again.
+/// `held` names the queued messages the stopped chat still holds.
+pub fn create_with_listener_after_crash(
+    launch: &Launch,
+    socket: PathBuf,
+    policy: ThreadPolicy,
+    model: Option<String>,
+    reasoning: Option<String>,
+    held: BTreeSet<String>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
+    require_owned_listener_path(&socket)?;
+    if launch.session_id.is_none() {
+        return Err("Reopening a Codex conversation requires its exact thread ID".into());
     }
-    create_inner(launch, Some(socket), None)
+    let restore = confirmed::Restore::new(policy, model, reasoning, held)
+        .ok_or("The permissions this Codex conversation had cannot be restored")?;
+    create_inner(launch, Some(socket), None, Some(restore))
+}
+
+fn require_owned_listener_path(socket: &std::path::Path) -> Result<(), super::SetupError> {
+    if owned_listener_path_fits(socket) {
+        return Ok(());
+    }
+    Err(super::SetupError::Invalid(format!(
+        "Owned Codex listener requires a nonempty, UTF-8, NUL-free Unix socket path shorter than {OWNED_LISTENER_PATH_CAPACITY} bytes; use a shorter UTF-8 temporary directory"
+    )))
 }
 
 /// Only authenticated holder recovery supplies this identity. The runtime
@@ -531,13 +570,14 @@ pub fn create_restored_for_start(
     if recovery.server_process.is_none() {
         return Err("Missing retained app-server process identity".into());
     }
-    create_inner(&recovery.source.launch, None, Some(confirmed))
+    create_inner(&recovery.source.launch, None, Some(confirmed), None)
 }
 
 fn create_inner(
     launch: &Launch,
     owned_socket: Option<PathBuf>,
     retained_identity: Option<ServerIdentity>,
+    restore: Option<confirmed::Restore>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
     if launch
         .session_id
@@ -633,6 +673,10 @@ fn create_inner(
             }
         }
     }
+    let launch_mode = match recipe_permission_mode(&launch.recipe, crate::agent::Provider::Codex) {
+        PermissionPreview::Known(mode) if launch.session_id.is_some() => mode,
+        _ => None,
+    };
     let home = account_home(&spec)?;
     let expected_home = if let Some(identity) = &retained_identity {
         identity.canonical_home.clone()
@@ -739,7 +783,25 @@ fn create_inner(
         spec,
         Box::new(Codex {
             permission_mode: None,
+            confirmed_policy: confirmed::ConfirmedPolicy::default(),
+            switch: None,
+            settling: None,
+            next_mode_told: None,
+            left_told: String::new(),
+            unarchives: false,
+            awaited_mode: None,
+            awaited_is_most: false,
+            recorded: None,
+            mode_left: None,
+            forks: Vec::new(),
+            restore,
             mode_unreported: None,
+            opening: None,
+            unconfirmed: None,
+            unloaded: false,
+            launch_mode,
+            launch_counts: None,
+            by_agent: false,
             cache_reading_total: 0,
             context_config: ContextConfig::default(),
             usage: None,
@@ -839,6 +901,7 @@ fn create_inner(
             child_names: BTreeMap::new(),
             branch_points: Vec::new(),
             is_child: false,
+            began_here: false,
             child_failure: None,
             outage: None,
             reroute: None,
@@ -850,6 +913,7 @@ fn create_inner(
             listed_unloaded: BTreeMap::new(),
             idle_retirement: IdleRetirement::default(),
             goals: goal::Goals::default(),
+            named_turn: None,
             retired_children: VecDeque::new(),
             spawn_calls: std::collections::BTreeSet::new(),
             turn_diffs: BTreeMap::new(),
@@ -988,6 +1052,24 @@ enum Pending {
         revision: u64,
     },
     Initialize,
+    /// What a crashed server left queued, read before a new one resumes the
+    /// thread.
+    LeftQueue,
+    LeftQueueDelete,
+    /// The goal it left, read and paused before the thread resumes, and set
+    /// going again once the thread is as it was. Neither is waited for longer
+    /// than `until`.
+    LeftGoal {
+        until: std::time::Instant,
+    },
+    LeftGoalPause {
+        until: std::time::Instant,
+    },
+    GoalOn,
+    /// The pause of a goal that rests while the permission mode changes.
+    GoalRest,
+    /// A permission mode that Codex reported without ever answering for it.
+    ReportedMode,
     IdleGoal {
         revision: u64,
     },
@@ -1045,6 +1127,10 @@ enum Pending {
         /// Whether the mode does more than the project's limits.
         beyond_limits: bool,
     },
+    /// The permission profile named on the way to a mode.
+    Profile,
+    /// A saved thread, read to show it without loading it.
+    Unloaded,
     /// The model and effort asked for the rest of `turn`, whose answer says
     /// whether Codex took them into it.
     TurnModel {
@@ -1085,7 +1171,9 @@ enum Pending {
     /// queue took it.
     QueueAdd(std::time::Instant),
     /// Starting the turn of a message the queue already holds.
-    QueueStart(std::time::Instant),
+    /// With the ID of the message where cagents goes on with the queue by
+    /// itself, and not the reader.
+    QueueStart(std::time::Instant, Option<String>),
     /// The effective configuration, for where the conversation compacts.
     Config,
     /// Removing the named entry, whose answer says whether it left the queue
@@ -1125,6 +1213,23 @@ enum Pending {
     },
     Prediction,
     Fork,
+    /// This chat's permission mode for the fork `id`, which opens once Codex has
+    /// answered.
+    ForkMode {
+        id: String,
+    },
+    /// The pause of that fork's goal.
+    ForkGoal {
+        id: String,
+    },
+    /// What frees that fork for the server it opens on.
+    ForkFrees {
+        id: String,
+        frees: fork::Frees,
+    },
+    /// Bringing back this thread, a fork left archived, before what Codex
+    /// refused for that is asked again.
+    Unarchive(Box<Pending>),
 }
 
 /// How long an unanswered queue request holds update readiness. Local queue
@@ -1136,7 +1241,7 @@ impl Pending {
     fn queue_since(&self) -> Option<std::time::Instant> {
         match self {
             Self::QueueAdd(since)
-            | Self::QueueStart(since)
+            | Self::QueueStart(since, _)
             | Self::QueueDelete { since, .. }
             | Self::QueueList(since) => Some(*since),
             _ => None,
@@ -1174,6 +1279,9 @@ fn looser(modes: &[&str], limit: &str, current: &Value) -> bool {
         .and_then(rank)
         .is_some_and(|current| rank(limit).is_some_and(|limit| limit < current))
 }
+
+/// Codex's setting for what the workspace-write sandbox gives beyond its name.
+const WORKSPACE_WRITE: &str = "sandbox_workspace_write";
 
 /// The limits of `trust`, those of a project that is off, that a thread with
 /// `approval` and `sandbox` does more than, as Codex's settings.
@@ -1255,6 +1363,30 @@ fn permission_settings(mode: &str) -> Option<(&str, &'static str)> {
         .contains(&approval)
         .then_some((approval, *sandbox))
 }
+
+/// Whether a thread's approval policy and sandbox are known to allow no more
+/// than `mode`.
+fn policy_within(approval: &Value, sandbox: &Value, mode: &str) -> bool {
+    if let Some(has) = permission_mode(approval, sandbox) {
+        return crate::agent_execution::permission::allows_no_more(
+            crate::agent::Provider::Codex,
+            mode,
+            &has,
+        );
+    }
+    let Some((most_approval, most_sandbox)) = permission_settings(mode) else {
+        return false;
+    };
+    let rank = |kind: &str| SANDBOXES.iter().position(|(_, known)| *known == kind);
+    // A granular policy asks or refuses where `on-request` asks.
+    approval["granular"].is_object()
+        && most_approval != "untrusted"
+        && sandbox["type"]
+            .as_str()
+            .and_then(rank)
+            .is_some_and(|sandbox| Some(sandbox) <= rank(most_sandbox))
+}
+
 struct PendingRequest {
     frame: Value,
     actions: BTreeMap<String, Value>,
@@ -1355,6 +1487,14 @@ pub struct IdleResumePolicy {
     service_tier: Value,
 }
 
+impl IdleResumePolicy {
+    /// Whether a thread that opens with this is known to allow no more than
+    /// `mode`, also where no mode stands for what it allows.
+    pub fn allows_no_more_than(&self, mode: &str) -> bool {
+        policy_within(&self.approval, &self.sandbox, mode)
+    }
+}
+
 impl IdleRetirement {
     fn policy_confirmed(&self) -> bool {
         !self.launch_approval.is_null() && self.launch_sandbox.is_object()
@@ -1380,12 +1520,57 @@ impl IdleRetirement {
 struct Codex {
     idle_retirement: IdleRetirement,
     goals: goal::Goals,
+    /// The turn Codex named for a message, until it starts. Another can run
+    /// before it. With since when it could have started.
+    named_turn: Option<(String, std::time::Instant)>,
     /// The thread's permission mode, as [`permission_mode`] names it.
     permission_mode: Option<String>,
+    confirmed_policy: confirmed::ConfirmedPolicy,
+    /// The change of permission mode under way, where one update isn't enough.
+    switch: Option<mode_switch::Switch>,
+    /// The narrower mode Codex took last, until no turn can have the one before.
+    settling: Option<mode_in_force::Settling>,
+    /// What [`Event::NextPermissionMode`] last said.
+    next_mode_told: Option<String>,
+    /// What [`Event::LeftToDo`] last said, here or in the process before.
+    left_told: String,
+    /// Whether this is a fork that the process which made it can have left
+    /// archived, until it is loaded.
+    unarchives: bool,
+    /// The mode this thread is still to be given before its goal goes on.
+    awaited_mode: Option<String>,
+    /// Whether a thread that opened with less than that has what it waits for.
+    awaited_is_most: bool,
+    /// That one, where nobody is known to have chosen it.
+    recorded: Option<mode_switch::Recorded>,
+    /// The mode this thread had under the account it left, until the person is
+    /// told that it has another now.
+    mode_left: Option<String>,
+    /// Forks Codex made that are yet to open.
+    forks: Vec<fork::NewFork>,
+    /// What to take the thread up with after a crash, until it is.
+    restore: Option<confirmed::Restore>,
     /// The mode Codex last took without reporting it yet, and when. Its
     /// answer comes before the report, which may never come when the choice
     /// changed nothing, so this counts only for [`MODE_REPORT_WAIT`].
     mode_unreported: Option<(String, std::time::Instant)>,
+    /// What the thread is resumed with, until Codex answers that. For a
+    /// subagent it is set only where its server has yet to load it.
+    opening: Option<resume_settings::ResumeSettings>,
+    /// Why the thread's permission mode isn't confirmed. The chat can be read,
+    /// and nothing starts in it until Codex takes a mode.
+    unconfirmed: Option<String>,
+    /// The chat shows what is saved of the thread, which isn't loaded.
+    unloaded: bool,
+    /// The mode the launch of a saved thread names, for one never used. For
+    /// one started `by_agent`, no more than the mode it was started in.
+    launch_mode: Option<String>,
+    /// That mode, or read-only where it names none, where the chat opens in it as
+    /// what Codex recorded can't be read, until the person is told.
+    launch_counts: Option<String>,
+    /// An agent or an automation started the chat, so nobody may be there to
+    /// choose a mode.
+    by_agent: bool,
     /// The total input of the latest usage reading, which tells a new
     /// request's reading from a repeated one.
     cache_reading_total: u64,
@@ -1560,6 +1745,9 @@ struct Codex {
     child_names: BTreeMap<String, (ChildName, String)>,
     branch_points: Vec<chat::BranchPoint>,
     is_child: bool,
+    /// This subagent was first heard of as it went on, not in a listing or the
+    /// history, and was followed since.
+    began_here: bool,
     /// The turn and message of the last final error a child reported, which
     /// Codex repeats in that turn's failed completion: one failure, one item.
     child_failure: Option<(String, String)>,

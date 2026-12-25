@@ -851,7 +851,16 @@ impl Runtime {
     /// Whether a permission mode chosen here is still on its way to the
     /// provider, so that a terminal could start in the one before it.
     fn permission_blocker(&self) -> Option<&'static str> {
-        (self.connected() && self.commands.permission_mode_coming()).then_some(PERMISSION_BLOCKER)
+        (self.connected()
+            && (self.commands.permission_mode_coming()
+                || self.snapshot.next_permission_mode.is_some()))
+        .then(|| {
+            if self.permission_mode_from_next_turn().is_some() {
+                PERMISSION_TURN_BLOCKER
+            } else {
+                PERMISSION_BLOCKER
+            }
+        })
     }
     /// Why this chat cannot be replaced by a terminal right now, where the
     /// daemon has no conversation of it to hand over.

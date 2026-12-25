@@ -2844,8 +2844,21 @@ keeps working on turn after turn until it is done. `/goal` alone shows the goal,
 and `/goal pause`, `/goal resume` and `/goal clear` pause it, carry on and drop
 it; each also works while Codex is busy. A new goal replaces the old one.
 A model you pick while Codex works on a goal counts from the goal's next turn.
-Stopping Codex pauses its goal too, as does an update that interrupts it or a
-message that does, until you send `/goal resume`. Closing the chat doesn't.
+Stopping Codex pauses its goal too, as does **Deny and stop the turn** on a
+request, an update that interrupts it or a message that does, until you send
+`/goal resume`. Closing the chat doesn't.
+Choosing a permission mode that allows less pauses an active goal for a moment,
+until the chat has that mode. If another program pauses the same goal in that
+moment, cagents can't tell the two pauses apart and sets the goal going again.
+If your Codex configuration has a permission profile of its own, Codex finishes
+the messages in its queue before that profile applies again, and the chat says
+so. A message Codex takes from its queue just then can still run in the mode
+that profile sets, with everything it denies.
+A turn under way keeps the permissions it began with. Ones that allow less can be
+chosen meanwhile and count from the next turn, which the chat says beside the
+message box; ones that allow more can be chosen once the turn ends.
+A goal stopped by a usage limit goes on when its chat carries on by itself on
+the same account.
 A goal belongs to the account it was set on: after moving the chat to another
 account, send the whole goal again.
 Goals need a Codex version that has them, and the chat says so when it doesn't.

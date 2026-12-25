@@ -44,8 +44,9 @@ use unsent_answers::AskedField;
 
 /// How long a model or permission mode the provider took reads as chosen
 /// while the conversation still reports the one before it. A provider
-/// confirms a choice in a later report than its answer to the command; one
-/// that never does has not made the change.
+/// confirms a choice in a later report than its answer to the command. One
+/// not confirmed by then may still wait for the next turn, or was never made;
+/// the conversation's own mode or model shows from there.
 pub(super) const CHOICE_PATIENCE: Duration = Duration::from_secs(5);
 
 /// How long a message the provider took may go without its turn beginning
@@ -87,6 +88,10 @@ pub(super) struct PendingCommand {
     pub(super) prompt_source: Option<cagents_ui_composer::history::RecoverySource>,
     /// The model or permission mode this command chooses.
     pub(super) choice: Option<Choice>,
+    /// The error the conversation reported as this command went. A new one
+    /// since is how a provider says it did not make a change it took the
+    /// command for. It can come before the answer to the command does.
+    error: Option<String>,
     /// The message this command sends, kept for the composer's history once
     /// the provider has accepted it. A rejected send is not history: it goes
     /// back to the composer.
@@ -154,6 +159,7 @@ impl PendingCommand {
             first_prompt,
             prompt_source: None,
             choice: Choice::of(command),
+            error: None,
             sent: match command {
                 Command::Slash { command } => Some(command.clone()),
                 _ => text,
@@ -332,7 +338,8 @@ impl Choice {
             Self::Model { model, reasoning } => {
                 snapshot.selected_model.as_ref() == Some(model) && &snapshot.reasoning == reasoning
             }
-            Self::PermissionMode(mode) => snapshot.permission_mode.as_ref() == Some(mode),
+            // The conversation can report it as the next turn's.
+            Self::PermissionMode(mode) => snapshot.permission_mode_ahead() == Some(mode.as_str()),
         }
     }
 }
@@ -555,7 +562,7 @@ impl Outgoing {
             items && ends_there(snapshot) && (self.newest_user.is_some() || !snapshot.has_earlier);
         self.held = held_messages(snapshot).map(str::to_owned).collect();
         self.turns = snapshot.turn_generation;
-        self.error = snapshot.error.clone();
+        self.error = reported_error(snapshot).map(str::to_owned);
         self.generation = snapshot.generation;
         self.busy_seen = false;
         self.sent = SentFrom::ThisConnection;
@@ -672,8 +679,8 @@ impl Outgoing {
                 snapshot.exited
                     || (snapshot.generation > self.generation
                         && !snapshot.busy
-                        && snapshot.error.is_some()
-                        && snapshot.error != self.error)
+                        && reported_error(snapshot).is_some()
+                        && reported_error(snapshot) != self.error.as_deref())
             }
             PromptMode::Send => {
                 snapshot.exited
@@ -722,7 +729,7 @@ impl Outgoing {
     /// took this message, shows a conversation that is not starting its
     /// turn and reports nothing wrong: there is nothing more to wait for.
     fn quiet_in(&self, snapshot: &Snapshot, waited: bool) -> bool {
-        waited && self.never_began(snapshot) && snapshot.error.is_none()
+        waited && self.never_began(snapshot) && reported_error(snapshot).is_none()
     }
 
     /// Whether `snapshot` shows the conversation idle since this message
@@ -744,8 +751,8 @@ impl Outgoing {
     /// out: the same error again is this message failing the same way.
     fn failed_in(&self, snapshot: &Snapshot, waited: bool) -> bool {
         self.never_began(snapshot)
-            && snapshot.error.is_some()
-            && (snapshot.error != self.error || self.busy_seen || waited)
+            && reported_error(snapshot).is_some()
+            && (reported_error(snapshot) != self.error.as_deref() || self.busy_seen || waited)
     }
 
     /// Whether `snapshot` shows this very message anywhere since it went:
@@ -852,25 +859,38 @@ enum Effect {
     PermissionSettings,
 }
 
+/// The error `snapshot` has from the provider, which can be about a command
+/// it took. That the chat has yet to get its permission mode never is.
+fn reported_error(snapshot: &Snapshot) -> Option<&str> {
+    snapshot
+        .error
+        .as_deref()
+        .and_then(chat::failure::without_mode_notice)
+}
+
 struct Settling {
     effect: Effect,
-    /// The generation presented when the provider accepted it.
-    after: u64,
-    /// The error the conversation reported then. A new one since is how a
-    /// provider says it did not make a change it took the command for.
+    /// The error reported as the command went, as [`PendingCommand::error`]
+    /// says.
     error: Option<String>,
     accepted: Instant,
 }
 
 impl Settling {
     /// Whether a choice the provider took no longer needs showing ahead of
-    /// what `snapshot` reports: it reports the choice, or reports since that
-    /// it could not make it, or has had its time to.
+    /// what `snapshot` reports: it reports the choice, or that it could not
+    /// be made, or has had its time to report it. An idle conversation may
+    /// report nothing more, so none of this waits for another report. One
+    /// that has had its time isn't refused: it may count only from the next
+    /// turn, which the conversation says itself.
     fn choice_settled_by(&self, choice: &Choice, snapshot: &Snapshot) -> bool {
+        // A mode that is set, though not all of it, is told as an error too,
+        // ahead of the report of the mode itself.
+        let refusal = reported_error(snapshot).filter(|error| !chat::failure::says_mode_set(error));
         choice.shown_by(snapshot)
             || snapshot.exited
-            || (snapshot.generation > self.after
-                && (snapshot.error != self.error || self.accepted.elapsed() >= CHOICE_PATIENCE))
+            || (refusal.is_some() && refusal != self.error.as_deref())
+            || self.accepted.elapsed() >= CHOICE_PATIENCE
     }
 
     /// Whether permission settings the provider was asked for are no longer
@@ -1409,6 +1429,7 @@ impl Commands {
             for outgoing in pending.outgoing.iter_mut().chain(&mut pending.carried) {
                 outgoing.leaves_after(snapshot, items);
             }
+            pending.error = reported_error(snapshot).map(str::to_owned);
             pending.turns = snapshot.turn_generation;
             let (id, saw) = (pending.id, pending.saw);
             let delivery = pending.delivery();
@@ -1608,14 +1629,14 @@ impl Commands {
         unsent
     }
 
-    /// Keeps what an accepted command changed shown until `snapshot`, or a
-    /// later one, shows it. A message the conversation already shows needs
+    /// Keeps what an accepted command changed shown until the conversation
+    /// shows it, as [`Self::settle`] says. A message it already shows needs
     /// nothing more.
     pub(super) fn accept(&mut self, pending: &mut PendingCommand, snapshot: &Snapshot) {
+        let error = pending.error.take();
         let settling = |effect| Settling {
             effect,
-            after: snapshot.generation,
-            error: snapshot.error.clone(),
+            error: error.clone(),
             accepted: Instant::now(),
         };
         let message = match pending.outgoing.take() {
@@ -2514,7 +2535,25 @@ impl Runtime {
     pub(super) fn chosen_permission_mode(&self) -> Option<&str> {
         self.commands
             .chosen_permission_mode()
-            .or(self.snapshot.permission_mode.as_deref())
+            .or(self.snapshot.permission_mode_ahead())
+    }
+
+    /// [`Self::chosen_permission_mode`] where the turn that runs keeps another,
+    /// so that it counts only from the next. The conversation says so once it
+    /// has the choice.
+    pub(super) fn permission_mode_from_next_turn(&self) -> Option<&str> {
+        let next = self.chosen_permission_mode()?;
+        let snapshot = &self.snapshot;
+        if !snapshot.busy || snapshot.permission_mode.as_deref() == Some(next) {
+            return None;
+        }
+        // A turn that a message sent after the choice begins has it already.
+        let chosen_in_turn = || {
+            chat::permission_mode::changes_between_turns(self.session.launch.provider)
+                && self.commands.chosen_permission_mode().is_some()
+                && self.commands.outgoing().next().is_none()
+        };
+        (snapshot.next_permission_mode.as_deref() == Some(next) || chosen_in_turn()).then_some(next)
     }
 
     /// The reader's own message this window draws in the transcript ahead of
@@ -4009,6 +4048,68 @@ mod tests {
                 let _ = commands.settle(&shown, true);
                 assert!(commands.unconfirmed().is_empty());
             }
+        }
+    }
+
+    /// That the chat has yet to get its permission mode says nothing of a
+    /// message steered into the turn that ended, nor of another choice.
+    #[test]
+    fn a_permission_mode_still_to_come_is_not_the_turn_failing() {
+        let waits = format!(
+            "This chat's permission mode should be Plan, and isn't yet. {}",
+            chat::failure::MODE_UNTAKEN
+        );
+        for (reported, kept) in [(None, false), (Some("The provider went away"), true)] {
+            let before = third_turn(&["Fix the tests"]);
+            let mut ended = before.clone();
+            ended.generation += 1;
+            ended.busy = false;
+            ended.error = Some(match reported {
+                Some(reported) => format!("{reported}\n{waits}"),
+                None => waits.clone(),
+            });
+            let mut commands = steered("Leave the docs alone", &before);
+            assert!(commands.settle(&ended, true).changed);
+            assert_eq!(commands.accepted().count(), 0);
+            assert_eq!(
+                commands.unconfirmed().len(),
+                usize::from(kept),
+                "{reported:?}"
+            );
+        }
+    }
+
+    /// Its note goes with it, and leaves what the provider reported.
+    #[test]
+    fn the_note_of_a_permission_mode_still_to_come_goes_once_it_is_there() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target).unwrap().show(true);
+        let waits = format!(
+            "This chat's permission mode should be Plan, and isn't yet. {}",
+            chat::failure::MODE_UNTAKEN
+        );
+        let refusal = "This mode can't be used now";
+        let both = format!("{refusal}\n{waits}");
+        for (error, noted) in [
+            (Some(waits.as_str()), vec![waits.as_str()]),
+            (None, vec![]),
+            (Some(refusal), vec![refusal]),
+            (Some(both.as_str()), vec![both.as_str()]),
+            (Some(refusal), vec![refusal]),
+            (Some(both.as_str()), vec![both.as_str()]),
+            (None, vec![refusal]),
+        ] {
+            publish(&mut app, card, |snapshot| {
+                snapshot.error = error.map(str::to_owned);
+            });
+            let notes: Vec<_> = chat_runtime(&app, card)
+                .failures
+                .iter()
+                .map(|note| note.text.as_str())
+                .collect();
+            assert_eq!(notes, noted, "{error:?}");
         }
     }
 
@@ -6102,6 +6203,178 @@ mod tests {
         snapshot.error = Some("Claude set_model: unavailable".into());
         let _ = commands.settle(&snapshot, true);
         assert_eq!(commands.chosen_model(), None, "the provider refused it");
+    }
+
+    /// A permission mode the provider took the command for and then refused
+    /// stops reading as chosen at once, also where the refusal comes before
+    /// the answer to the command: an idle conversation reports nothing more
+    /// that could settle it. What shows is the mode in force, which can be
+    /// one the conversation has no name for.
+    #[test]
+    fn a_refused_permission_mode_never_reads_as_the_one_in_force() {
+        const REFUSAL: &str = "Codex RPC error: not allowed by requirements";
+        for in_force in [Some("yolo"), None] {
+            for refusal_first in [true, false] {
+                // What stood there before is no refusal of this choice.
+                for before in [None, Some("Codex RPC error: an earlier one")] {
+                    let (mut app, card) = choosing_read_only(in_force, before);
+                    let refuse = |snapshot: &mut Snapshot| snapshot.error = Some(REFUSAL.into());
+                    if refusal_first {
+                        publish(&mut app, card, refuse);
+                        settle(&mut app, card, Ok(()));
+                    } else {
+                        settle(&mut app, card, Ok(()));
+                        assert_eq!(
+                            chat_runtime(&app, card).chosen_permission_mode(),
+                            Some("readOnly"),
+                            "the provider has yet to report"
+                        );
+                        publish(&mut app, card, refuse);
+                    }
+                    let runtime = chat_runtime(&app, card);
+                    assert_eq!(
+                        runtime.chosen_permission_mode(),
+                        in_force,
+                        "refusal first: {refusal_first}, before: {before:?}"
+                    );
+                    assert!(!runtime.commands.permission_mode_coming());
+                }
+            }
+        }
+    }
+
+    /// The same refusal as before can't be told from the one that stood
+    /// there, and a mode that waits for the next turn isn't reported yet.
+    /// Neither holds the choice for good, nor is the second told as refused.
+    #[test]
+    fn a_permission_mode_not_reported_in_time_gives_way_to_the_one_in_force() {
+        const REFUSAL: &str = "Codex RPC error: not allowed by requirements";
+        for error in [None, Some(REFUSAL)] {
+            let (mut app, card) = choosing_read_only(Some("yolo"), error);
+            publish(&mut app, card, |snapshot| snapshot.busy = error.is_none());
+            settle(&mut app, card, Ok(()));
+            let runtime = chat_runtime(&app, card);
+            let told = runtime.failures.len();
+            assert_eq!(runtime.chosen_permission_mode(), Some("readOnly"));
+            let target = runtime.target;
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .commands
+                .age(CHOICE_PATIENCE);
+            drop(app.update(Message::ChatUi(Action::CommandsDue(target))));
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.chosen_permission_mode(), Some("yolo"), "{error:?}");
+            assert_eq!(runtime.failures.len(), told, "nothing said of it");
+            assert_eq!(runtime.snapshot.error.as_deref(), error);
+        }
+    }
+
+    /// A mode taken during a turn counts from the next one, which can be
+    /// minutes away. The conversation says so for as long as that lasts.
+    #[test]
+    fn a_permission_mode_for_the_next_turn_is_shown_until_it_is_in_force() {
+        let (mut app, card) = choosing_read_only(Some("yolo"), None);
+        settle(&mut app, card, Ok(()));
+        publish(&mut app, card, |snapshot| {
+            snapshot.busy = true;
+            snapshot.next_permission_mode = Some("readOnly".into());
+        });
+        let runtime = chat_runtime(&app, card);
+        let target = runtime.target;
+        assert_eq!(runtime.handoff_blocker(), Some(PERMISSION_TURN_BLOCKER));
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .commands
+            .age(CHOICE_PATIENCE + Duration::from_secs(1));
+        drop(app.update(Message::ChatUi(Action::CommandsDue(target))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.chosen_permission_mode(), Some("readOnly"));
+        assert_eq!(runtime.permission_mode_from_next_turn(), Some("readOnly"));
+        assert_eq!(runtime.snapshot.permission_mode.as_deref(), Some("yolo"));
+
+        // No turn runs any more that could keep the other.
+        publish(&mut app, card, |snapshot| snapshot.busy = false);
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.chosen_permission_mode(), Some("readOnly"));
+        assert_eq!(runtime.permission_mode_from_next_turn(), None);
+
+        publish(&mut app, card, |snapshot| {
+            snapshot.busy = false;
+            snapshot.permission_mode = snapshot.next_permission_mode.take();
+        });
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.chosen_permission_mode(), Some("readOnly"));
+        assert_eq!(runtime.permission_mode_from_next_turn(), None);
+    }
+
+    /// An error that goes away as the provider takes a choice refuses
+    /// nothing.
+    #[test]
+    fn an_earlier_error_that_clears_keeps_the_choice_shown() {
+        let (mut app, card) = choosing_read_only(Some("yolo"), Some("Codex RPC error: earlier"));
+        publish(&mut app, card, |snapshot| snapshot.error = None);
+        settle(&mut app, card, Ok(()));
+        let shown = |app: &Cagents| {
+            chat_runtime(app, card)
+                .chosen_permission_mode()
+                .map(str::to_owned)
+        };
+        assert_eq!(shown(&app).as_deref(), Some("readOnly"));
+        publish(&mut app, card, |_| {});
+        assert_eq!(shown(&app).as_deref(), Some("readOnly"));
+    }
+
+    /// Codex can take a mode without all that goes with it, and says so as an
+    /// error before it reports the mode. That refuses nothing, whichever of
+    /// it and the answer to the command comes first.
+    #[test]
+    fn a_permission_mode_set_in_part_stays_chosen_until_it_is_reported() {
+        let set = format!("{} a part of it isn't applied.", chat::failure::MODE_SET);
+        for told_first in [true, false] {
+            let (mut app, card) = choosing_read_only(Some("yolo"), None);
+            let tell = |snapshot: &mut Snapshot| snapshot.error = Some(set.clone());
+            if told_first {
+                publish(&mut app, card, tell);
+                settle(&mut app, card, Ok(()));
+            } else {
+                settle(&mut app, card, Ok(()));
+                publish(&mut app, card, tell);
+            }
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(
+                runtime.chosen_permission_mode(),
+                Some("readOnly"),
+                "told first: {told_first}"
+            );
+            assert!(runtime.commands.permission_mode_coming());
+            publish(&mut app, card, |snapshot| {
+                snapshot.permission_mode = Some("readOnly".into());
+            });
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.chosen_permission_mode(), Some("readOnly"));
+            assert!(!runtime.commands.permission_mode_coming(), "reported");
+        }
+    }
+
+    /// A chat in `in_force`, showing `error`, as Read only is chosen for it
+    /// and the provider has yet to answer.
+    fn choosing_read_only(in_force: Option<&str>, error: Option<&str>) -> (Cagents, CardId) {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        publish(&mut app, card, |snapshot| {
+            snapshot.permission_mode = in_force.map(str::to_owned);
+            snapshot.error = error.map(str::to_owned);
+        });
+        let target = chat_runtime(&app, card).target;
+        drop(app.chat_send(
+            target,
+            Command::SetPermissionMode {
+                mode: "readOnly".into(),
+            },
+            false,
+        ));
+        assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+        (app, card)
     }
 
     /// A message refused while follow-ups wait behind it brings them back

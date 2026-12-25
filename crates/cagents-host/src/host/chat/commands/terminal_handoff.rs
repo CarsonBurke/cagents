@@ -1,6 +1,7 @@
 //! Replacing a chat with a terminal that resumes its conversation.
 
 use super::*;
+use crate::host::agent_execution::continuation;
 
 /// A chat that is stopping, or proved stopped, for a terminal that isn't there
 /// yet. Where the terminal never comes, the chat is an ordinary one again: it
@@ -152,6 +153,7 @@ pub(super) fn return_terminal(
             .get(&chat_id)
             .is_some_and(|resume| {
                 resume.permission_mode.is_some()
+                    && !resume.crashed()
                     && resume.execution == ResumeExecution::Stopped(record.execution_instance())
             })
         {
@@ -170,9 +172,14 @@ pub(super) fn return_terminal(
     let snapshot = handle.snapshot(None).ok_or_else(|| {
         unavailable("Exact native snapshot is unavailable; no replacement was started")
     })?;
-    let recipe = session
-        .launch
-        .terminal_recipe_with_permission_mode(snapshot.permission_mode.as_deref())
+    let shown = snapshot.permission_mode_ahead();
+    let recipe = continuation::mode_to_have(host, &session, &handle, shown)
+        .and_then(|mode| {
+            session
+                .launch
+                .terminal_recipe_with_permission_mode(mode.as_deref())
+                .map_err(str::to_owned)
+        })
         .map_err(unavailable)?;
     let execution_environment = handle.execution_environment();
     let permissions_checked =
@@ -278,9 +285,14 @@ pub(super) fn return_terminal(
     crate::host::agent_execution::stopped(host, &session).map_err(unavailable)?;
     // Autonomous policy changes can arrive while the native writer
     // shuts down. The final confirmed snapshot wins over launch flags.
-    let recipe = match session
-        .launch
-        .terminal_recipe_with_permission_mode(snapshot.permission_mode.as_deref())
+    let shown = snapshot.permission_mode_ahead();
+    let recipe = match continuation::mode_to_have(host, &session, &handle, shown)
+        .and_then(|mode| {
+            session
+                .launch
+                .terminal_recipe_with_permission_mode(mode.as_deref())
+                .map_err(str::to_owned)
+        })
         .and_then(|recipe| {
             if !permissions_checked {
                 check_antigravity_terminal_permissions(&recipe, &execution_environment)?;
@@ -311,8 +323,7 @@ pub(super) fn return_terminal(
                     source: record.current_session(),
                     execution: ResumeExecution::Stopped(owners.target.instance),
                     permission_mode: Some(mode.clone()),
-                    login_refusal: false,
-                    parked_settings: None,
+                    basis: ResumeBasis::Closed,
                     pane: None,
                 });
             let can_resume = resume.is_some();
@@ -406,6 +417,7 @@ pub(super) fn return_terminal(
         execution_environment,
         directory,
     )?;
+    let left = session.clone();
     let publication = (|| {
         // The agent's handoff is written under the host lock.
         let mut store = registry
@@ -457,6 +469,7 @@ pub(super) fn return_terminal(
     match publication {
         Ok((record, old_pair, managed_changed)) => {
             drop((record, old_pair));
+            continuation::taken_over(host, &left);
             if let Some(registry) = &registry
                 && managed_changed
             {

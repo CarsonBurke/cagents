@@ -314,6 +314,16 @@ impl ResumeSettings {
         self.model.is_none() && self.permission_mode.is_none() && self.flags.is_empty()
     }
 
+    pub fn permission_mode(&self) -> Option<&str> {
+        self.permission_mode.as_deref()
+    }
+
+    /// These with `mode` as the permission mode the next process opens in.
+    pub fn in_permission_mode(mut self, mode: String) -> Self {
+        self.permission_mode = Some(mode);
+        self
+    }
+
     /// These with `limits` added to the lists they replace, which would
     /// otherwise go without them.
     fn restricted(&self, limits: &serde_json::Map<String, Value>) -> Self {

@@ -36,6 +36,26 @@ pub(super) enum SuccessorSettings {
     Antigravity(antigravity::ResumeSettings),
 }
 
+impl SuccessorSettings {
+    pub(super) fn permission_mode(&self) -> Option<&str> {
+        match self {
+            Self::Claude(settings) => settings.permission_mode(),
+            Self::Antigravity(settings) => Some(settings.policy.mode()),
+        }
+    }
+
+    /// These with `mode` as the permission mode the next process opens in.
+    pub(super) fn in_permission_mode(self, mode: String) -> Self {
+        match self {
+            Self::Claude(settings) => Self::Claude(settings.in_permission_mode(mode)),
+            Self::Antigravity(mut settings) => {
+                settings.policy = settings.policy.in_mode(mode);
+                Self::Antigravity(settings)
+            }
+        }
+    }
+}
+
 /// A prepared successor carries the same issued recipe. Get its private
 /// overlay from the authenticated final receipt of the closest predecessor
 /// that confirmed this exact conversation. That predecessor used this physical

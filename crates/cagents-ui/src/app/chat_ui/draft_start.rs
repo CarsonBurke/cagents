@@ -3209,7 +3209,11 @@ impl Cagents {
     /// reconnect when the pane offers a way back.
     pub(super) fn chat_choice_refusal(&self, target: Target, command: &Command) -> Option<String> {
         let runtime = self.chat_runtime(target)?;
-        let permissions = matches!(command, Command::SetPermissionMode { .. });
+        let mode = match command {
+            Command::SetPermissionMode { mode } => Some(mode.as_str()),
+            _ => None,
+        };
+        let permissions = mode.is_some();
         let what = if permissions {
             "its permissions"
         } else {
@@ -3234,15 +3238,13 @@ impl Cagents {
                 None => format!("This chat isn't connected, so {what} can't change until it is."),
             });
         }
-        if permissions {
+        if let Some(mode) = mode {
             if runtime.snapshot.read_only_reason.is_some() {
                 return Some(
                     "This chat is read-only here, so its permissions can't change.".into(),
                 );
             }
-            if runtime.permission_change_waits_for_turn() {
-                return Some(runtime.permission_change_turn_refusal());
-            }
+            return runtime.permission_mode_refusal(mode);
         }
         None
     }
@@ -3794,6 +3796,23 @@ impl Cagents {
             return Task::none();
         }
 
+        // What the agent running now still has queued, it will take up by
+        // itself.
+        let queued: Vec<String> = runtime
+            .filter(|runtime| {
+                current_attached && !runtime.disconnected && runtime.reopening.is_none()
+            })
+            .map(|runtime| runtime.latest_snapshot())
+            .filter(|snapshot| !snapshot.exited)
+            .map(|snapshot| {
+                snapshot
+                    .queued_messages
+                    .iter()
+                    .map(|message| message.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let complete_current = current_attached && receipts.iter().any(|receipt| receipt.current);
         let mut messages = Vec::new();
         let mut releases = Vec::new();
@@ -3802,6 +3821,16 @@ impl Cagents {
             let Some(key) = receipt.key else {
                 continue;
             };
+            // The daemon keeps this copy, and offers it again the next time
+            // the chat is shown.
+            if !receipt.current
+                && receipt
+                    .messages
+                    .iter()
+                    .any(|message| queued.contains(&message.id))
+            {
+                continue;
+            }
             let ids: Vec<_> = receipt
                 .messages
                 .iter()

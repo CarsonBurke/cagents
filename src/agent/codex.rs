@@ -242,7 +242,7 @@ pub(crate) fn rollout_ids(stem: &str) -> Option<(&str, Option<&str>)> {
 
 /// Directory entries a rollout search visits before giving up.
 #[cfg(any(feature = "ui", feature = "host"))]
-const ROLLOUT_SCAN: usize = 262_144;
+pub(crate) const ROLLOUT_SCAN: usize = 262_144;
 
 #[cfg(any(feature = "ui", feature = "host"))]
 const MISSING: &str = "The Codex thread's rollout is missing";
@@ -609,7 +609,7 @@ fn find_rollouts(
 
 /// Finds the files whose names `wanted` accepts, `depth` directories deep.
 #[cfg(any(feature = "ui", feature = "host"))]
-fn find_files(
+pub(crate) fn find_files(
     root: &std::path::Path,
     depth: usize,
     wanted: &dyn Fn(&str) -> bool,

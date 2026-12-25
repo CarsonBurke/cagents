@@ -4259,7 +4259,8 @@ fn legacy_codex_upgrade_publishes_issued_arguments_and_hydrates_the_exact_thread
                         ]}],"nextCursor":null}})
                 }
                 // The adapter reads Codex's effective configuration for where it compacts.
-                "config/read" => serde_json::json!({"config":{}}),
+                "config/read" => serde_json::json!({"config":{},"layers":[]}),
+                "thread/goal/get" => serde_json::json!({"goal":null}),
                 "model/list"
                 | "skills/list"
                 | "thread/list"

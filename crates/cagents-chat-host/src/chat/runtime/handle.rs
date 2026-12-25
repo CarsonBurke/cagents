@@ -1249,6 +1249,17 @@ impl Handle {
             Owner::Remote(remote) => remote.state().finished_at,
         }
     }
+    /// Whether a local provider has ended a turn it started since it opened.
+    /// Unlike [`Self::finished_at`], a later turn doesn't take that back.
+    pub fn ended_a_turn(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => {
+                let state = local.0.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.ended_turn.is_some() || state.finished_at.is_some()
+            }
+            Owner::Remote(_) => false,
+        }
+    }
     /// The conversation's prompt cache activity, and the context its next
     /// request reads, as of the latest observation.
     pub fn prompt_cache(&self) -> (chat::prompt_cache::Activity, u64) {
@@ -1442,6 +1453,79 @@ impl Handle {
         }
     }
 
+    /// The permission mode in force, and the one that counts from the next
+    /// turn where that is another, as they were at one moment.
+    pub fn permission_modes(&self) -> (Option<String>, Option<String>) {
+        match &self.0 {
+            Owner::Local(local) => local.permission_modes(),
+            Owner::Remote(remote) => remote.snapshot(None).map_or((None, None), |snapshot| {
+                (snapshot.permission_mode, snapshot.next_permission_mode)
+            }),
+        }
+    }
+
+    /// The permission mode asked for last, where the provider answered that it
+    /// doesn't take it. A helper from an earlier version never says so.
+    pub fn refused_permission_mode(&self) -> Option<String> {
+        match &self.0 {
+            Owner::Local(local) => local.refused_permission_mode(),
+            Owner::Remote(remote) => remote
+                .snapshot(None)
+                .and_then(|snapshot| snapshot.refused_permission_mode),
+        }
+    }
+
+    /// What this process left for the conversation's next one to finish; see
+    /// [`Snapshot::left_to_do`](crate::chat::Snapshot::left_to_do). It follows
+    /// the ID of the conversation it is for.
+    pub fn left_to_do(&self) -> Option<(String, String)> {
+        match &self.0 {
+            Owner::Local(local) => local.left_to_do(),
+            Owner::Remote(remote) => remote
+                .snapshot(None)
+                .and_then(|snapshot| snapshot.session_id.zip(snapshot.left_to_do)),
+        }
+    }
+
+    /// The fork made last of this chat, with what it lacks; see
+    /// [`Snapshot::fork_made`](crate::chat::Snapshot::fork_made).
+    pub fn fork_made(&self) -> Option<crate::chat::ForkMade> {
+        match &self.0 {
+            Owner::Local(local) => local.fork_made(),
+            Owner::Remote(remote) => remote
+                .snapshot(None)
+                .and_then(|snapshot| snapshot.fork_made),
+        }
+    }
+
+    /// The permission mode of the next turn, which is what was chosen last as
+    /// far as the provider has said.
+    pub fn permission_mode_ahead(&self) -> Option<String> {
+        let (now, next) = self.permission_modes();
+        next.or(now)
+    }
+
+    /// As [`Self::permission_mode_ahead`], for one looked at again and again: a
+    /// helper is asked for its snapshot only where that changed since `seen`,
+    /// the generation the mode was read at last. Where it doesn't answer, the
+    /// mode is the one seen.
+    pub fn permission_mode_ahead_since(
+        &self,
+        seen: &mut Option<(u64, Option<String>)>,
+    ) -> Option<String> {
+        match &self.0 {
+            Owner::Local(_) => self.permission_mode_ahead(),
+            Owner::Remote(remote) => {
+                let after = seen.as_ref().map(|(generation, _)| *generation);
+                if let Some(snapshot) = remote.snapshot(after) {
+                    let ahead = snapshot.next_permission_mode.or(snapshot.permission_mode);
+                    *seen = Some((snapshot.generation, ahead));
+                }
+                seen.as_ref().and_then(|(_, mode)| mode.clone())
+            }
+        }
+    }
+
     /// The permission mode the person chose last, where the provider stopped
     /// without having shown it.
     pub fn unanswered_permission_mode(&self) -> Option<String> {
@@ -1518,6 +1602,44 @@ impl Handle {
             _ => None,
         }
     }
+
+    /// Whether a stopped provider had answered every permission mode the
+    /// person chose, so the mode it last reported is the one to go on in.
+    pub fn stopped_mode_settled(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.stopped_mode_settled(),
+            Owner::Remote(_) => false,
+        }
+    }
+
+    /// What a stopped provider had queued, as it last said.
+    pub fn stopped_queue(&self) -> Vec<super::super::QueuedMessage> {
+        match &self.0 {
+            Owner::Local(local) if local.is_completed() => local
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .queued_messages
+                .clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// What a stopped Codex thread last confirmed it may do. `None` when a
+    /// change was still unanswered, or can't be asked for again.
+    pub fn stopped_codex_policy(&self) -> Option<super::super::protocol::codex::ThreadPolicy> {
+        match &self.0 {
+            Owner::Local(local) if local.is_completed() => local
+                .0
+                .stopped_continuity
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .codex_policy(),
+            _ => None,
+        }
+    }
+
     /// Launch-time restrictions on a conversation's delegation, which do not
     /// change with later account settings edits or provider mode events, only
     /// when the provider restarts in a new permission mode.
