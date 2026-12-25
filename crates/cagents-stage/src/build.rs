@@ -551,10 +551,13 @@ fn clone(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn clone(from: &Path, to: &Path) -> io::Result<()> {
+    // From `sys/clonefile.h`; `libc` does not have it.
+    const CLONE_NOFOLLOW: u32 = 1;
+
     let c_path = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
     let (from, to) = (c_path(from)?, c_path(to)?);
     // SAFETY: both paths are NUL-terminated and outlive the call.
-    if unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), libc::CLONE_NOFOLLOW) } == -1 {
+    if unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), CLONE_NOFOLLOW) } == -1 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
