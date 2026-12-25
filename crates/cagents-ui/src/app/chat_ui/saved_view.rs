@@ -371,7 +371,7 @@ mod tests {
     use super::super::tests::{
         answer_start, chat_runtime, chat_runtime_attempt, chat_runtime_mut,
         close_tab_of_sending_chat, fixture_handle, found_before_the_window, item, live_app_for,
-        text, texts, visible_text,
+        presentation_text, publish, republish, settle, text, texts, visible_text,
     };
     use super::*;
     use crate::workspace_widget::WorkspaceViewportEvent;
@@ -643,6 +643,82 @@ mod tests {
                 .in_flight()
                 .and_then(|sent| sent.sent.as_deref()),
             Some("Kept words")
+        );
+    }
+
+    /// What was read further back stays on screen while the connected chat,
+    /// which begins at its newest page, finds its way there.
+    #[test]
+    fn connecting_keeps_the_place_in_the_saved_conversation() {
+        let (mut app, card, target) = unconnected(Provider::Claude);
+        let view = opening(&app, card);
+        let id = |index: u64| format!("msg_{index}:0");
+        let page = |range: std::ops::Range<u64>| Snapshot {
+            has_earlier: true,
+            has_later: range.end < 520,
+            history: chat::HistoryExtent {
+                before: range.start,
+                ..chat::HistoryExtent::default()
+            },
+            items: range
+                .map(|index| presentation_text(&id(index), &format!("Answer {index}")))
+                .collect(),
+            ..Snapshot::default()
+        };
+        let handle = saved(&app, card, page(200..328));
+        answer(&mut app, view, Ok(handle));
+        chat_runtime(&app, card)
+            .scroll_memory
+            .save_window(None, &[&id(205), &id(206)]);
+
+        drop(app.handle_chat_ui(Action::Reconnect(target)));
+        let target = chat_runtime_attempt(&app, card);
+        let handle = fixture_handle(&app, card, Some(THREAD));
+        let install = |snapshot: &mut Snapshot, read: Snapshot| {
+            snapshot.has_earlier = read.has_earlier;
+            snapshot.has_later = read.has_later;
+            snapshot.history = read.history;
+            snapshot.items = read.items;
+        };
+        republish(&handle, |snapshot| install(snapshot, page(500..520)));
+        answer_start(&mut app, target, Ok(handle.clone()));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.connected() && runtime.saved_view.is_none());
+        assert!(runtime.kept_place.is_some());
+        assert_eq!(runtime.snapshot.items[0].id, id(200));
+
+        let found = chat::find::Found {
+            matches: Vec::new(),
+            start: 0,
+            end: 0,
+            next: chat::find::Place::default(),
+            known: Some(205),
+            newest: None,
+            since: None,
+            done: true,
+            earlier: chat::find::Earlier::Loading,
+            words: false,
+        };
+        drop(app.handle_chat_ui(Action::SeekKeptPlace(target, None)));
+        drop(app.handle_chat_ui(Action::SeekKeptPlace(
+            target,
+            Some(Ok(Some(Box::new(found)))),
+        )));
+        assert!(
+            chat_runtime(&app, card)
+                .commands
+                .repeats(&Command::Seek { index: 205 })
+        );
+        settle(&mut app, card, Ok(()));
+        publish(&mut app, target, &handle, |snapshot| {
+            install(snapshot, page(173..301));
+        });
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.kept_place.is_none());
+        assert_eq!(runtime.snapshot.items[0].id, id(173));
+        assert_eq!(
+            runtime.scroll_memory.reading_rows(None),
+            HashSet::from([id(205), id(206)])
         );
     }
 
