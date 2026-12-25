@@ -1407,3 +1407,51 @@ fn the_menu_key_opens_the_menu_of_the_focused_row() {
         Some(Effect::EnterMenu(entered)) if entered == scope
     ));
 }
+
+/// A row that goes while its menu is open leaves the keyboard to the row
+/// beneath it, or to the one above where it was its project's last.
+#[test]
+fn a_row_that_goes_with_its_menu_open_leaves_the_keyboard_beside_it() {
+    let mut projects = vec![
+        project(
+            "cagents",
+            vec![
+                worktree("/src/cagents", "main", 0),
+                worktree("/src/newer", "newer", 2),
+                worktree("/src/older", "older", 1),
+            ],
+        ),
+        project("other", vec![worktree("/src/other", "main", 0)]),
+    ];
+    let row = |projects: &[SidebarProject], project: usize, worktree: usize| {
+        Menu::Worktree(
+            projects[project].id,
+            projects[project].worktrees[worktree].id,
+        )
+    };
+    let [main, newer, older] = [0, 1, 2].map(|worktree| row(&projects, 0, worktree));
+    let other = Menu::Project(projects[1].id);
+    let mut state = State::default();
+    assert_eq!(state.refresh(1, &projects), None);
+
+    drop(state.update(Action::RowMenu(newer)));
+    projects[0].worktrees.remove(1);
+    assert_eq!(state.refresh(2, &projects), Some(older.row_id()));
+    assert_eq!(state.menu, None);
+
+    drop(state.update(Action::RowMenu(older)));
+    projects[0].worktrees.remove(1);
+    assert_eq!(state.refresh(3, &projects), Some(main.row_id()));
+
+    // Its whole project gone, the next one's heading has only its actions.
+    drop(state.update(Action::RowMenu(main)));
+    projects.remove(0);
+    assert_eq!(
+        state.refresh(4, &projects),
+        Some(other.control_id("actions"))
+    );
+
+    // With no menu open, the keyboard is nobody's here to move.
+    projects.clear();
+    assert_eq!(state.refresh(5, &projects), None);
+}

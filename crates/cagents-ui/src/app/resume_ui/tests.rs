@@ -3352,10 +3352,10 @@ fn the_keyboard_reaches_every_row() {
     );
     assert_eq!(app.resume_ui.visible.len(), 120);
     let page = view::ROWS.page(view::FIRST_VIEW);
-    for _ in 0..12 {
+    for _ in 0..10 {
         press(&mut app, Named::PageDown);
     }
-    assert_eq!(app.resume_ui.selected_index(), 12 * page);
+    assert_eq!(app.resume_ui.selected_index(), 10 * page);
     while app.resume_ui.selected_index() < 110 {
         press(&mut app, Named::ArrowDown);
     }

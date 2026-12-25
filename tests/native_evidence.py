@@ -2593,6 +2593,17 @@ class Evidence(EvidenceFixture):
         self.run_tool("drive", "click", "Undo")
         self.assertFalse(failed.exists())
 
+    def test_text_found_before_the_whole_window_is_read_counts_as_found(self) -> None:
+        self.built()
+        self.run_tool("start", "after")
+        (self.logs / "observe-large").touch()
+        # Like `grep -q`, this stops reading long before the end.
+        looked = subprocess.run(["bash", "-o", "pipefail", "-c", '"$@" drive observe | head -c 9', "look",
+                                 str(SCRIPT), "--task", str(self.task)],
+                                env=self.env, capture_output=True, text=True, timeout=HANG_GUARD)
+        self.assertEqual((looked.returncode, looked.stdout, looked.stderr), (0, '{"window"', ""))
+        self.run_tool("stop")
+
     def test_start_names_every_busy_slot(self) -> None:
         self.built()
         second = Path(f"{self.native_lock}.1")
