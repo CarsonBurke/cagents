@@ -1122,7 +1122,7 @@ fn carry(
     if begin.saved {
         // Before the next look, which would send a run still held on from
         // wherever its conversation is by then.
-        continuations.conclude(courier, host, begin.wait.lineage, chat, turn, &outcome);
+        continuations.conclude(courier, host, begin, chat, &outcome);
     }
     let mut closed = None;
     while let Some(successor) = continuations.finish(chat, &outcome, closed) {

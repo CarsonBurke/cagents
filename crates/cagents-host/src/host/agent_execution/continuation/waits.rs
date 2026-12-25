@@ -602,19 +602,28 @@ impl Continuations {
         &self,
         courier: &mailbox::Handle,
         host: &SharedHost,
-        lineage: Lineage,
+        begin: &Begin,
         chat: TerminalId,
-        turn: Option<Turn>,
         outcome: &Outcome,
     ) {
         let now = now();
+        let lineage = begin.wait.lineage;
+        let turn = begin.live.as_ref().map(|(_, turn, _)| *turn);
         let (after_, stopped) = {
             let mut state = self.state();
             let followed = state.waits.entry(lineage).or_default();
-            // What the person asked for outlasts what came in between.
-            followed.pressed &= matches!(outcome.after, After::Look | After::Refused);
+            // What the person asked for outlasts what came in between, and so
+            // does what they asked for while this looked, which it didn't know.
+            let unheard = followed.pressed && !begin.pressed;
+            followed.pressed &= matches!(outcome.after, After::Look | After::Refused)
+                || unheard
+                    && matches!(
+                        outcome.after,
+                        After::Waits | After::Holds | After::Closed | After::Slot
+                    );
             followed.overdue = false;
             let look = match outcome.after {
+                After::Waits if followed.pressed => None,
                 After::Waits => Some(RECHECK),
                 After::Look => Some(SETTLING),
                 After::Closed => Some(REOPEN),
@@ -1504,6 +1513,12 @@ fn decide(
         return Ok(());
     }
     if continuations.moving_lineage(host, lineage)? {
+        // cagents can also be finding out by itself whether it can go on, as
+        // it does just after the stop, and tries it for the person next.
+        if change == LimitWaitChange::Start && continuations.press_meanwhile(lineage) {
+            unfinished::wrote(host, chat, Who::Person, stops);
+            return Ok(());
+        }
         return Err("This conversation is going on already.".into());
     }
     let sessions = sessions(host, &wait)?;
@@ -1651,6 +1666,25 @@ impl Continuations {
             .waits
             .get(&lineage)
             .is_some_and(|followed| followed.pressed)
+    }
+
+    /// Notes that the person asks for the conversation of `lineage`, which
+    /// cagents is looking at, to go on. False where they chose something else
+    /// about it since that began.
+    fn press_meanwhile(&self, lineage: Lineage) -> bool {
+        let mut state = self.state();
+        if state
+            .moving
+            .as_ref()
+            .is_some_and(|moving| moving.picked || moving.wrote || moving.stopped || moving.closed)
+        {
+            return false;
+        }
+        let followed = state.waits.entry(lineage).or_default();
+        followed.pressed = true;
+        followed.look = None;
+        followed.gave_way = None;
+        true
     }
 
     /// Whether the conversation of `lineage` is being carried on now.
