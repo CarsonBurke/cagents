@@ -19,7 +19,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     agent_execution::{Authority, Lineage, Origin, permission::Ceiling},
-    device_trust::{CAPABILITY_LIFETIME, Claim, LinkKey, LinkStatus, Reply, Request, SECRET_BYTES},
+    device_trust::{
+        CAPABILITY_LIFETIME, Claim, LinkId, LinkKey, LinkStatus, Reply, Request, SECRET_BYTES,
+    },
     host::{
         delivery::DeliveryQueue,
         state::{ClientId, HostLock, SharedHost},
@@ -422,6 +424,12 @@ struct StoredLink {
     key: StoredKey,
     agents_allowed: bool,
     linked_at: u64,
+}
+
+impl StoredLink {
+    fn id(&self) -> LinkId {
+        LinkId::of(self.peer, &self.key.0)
+    }
 }
 
 /// A computer linked to this one.
@@ -850,44 +858,52 @@ pub(in crate::host) fn peer_label_at(path: &Path, peer: uuid::Uuid) -> Option<St
         .filter(|label| !label.is_empty())
 }
 
-/// What this daemon presents to carry its sessions' mail to and from
-/// `device`: the peer its link names this computer as, and the relay proof
-/// for `nonce`, while a person allows sessions here to use the device.
-pub(crate) fn sign_relay(
-    device: &str,
-    nonce: &[u8; SECRET_BYTES],
-) -> Result<(uuid::Uuid, [u8; SECRET_BYTES]), ProtocolError> {
-    sign_relay_at(&store_path().map_err(store_failed)?, device, nonce)
+/// What this daemon presents to carry its sessions' mail to and from a
+/// device.
+pub(crate) struct SignedRelay {
+    /// The link it was signed with.
+    pub(crate) link: LinkId,
+    /// The peer the link names this computer as.
+    pub(crate) peer: uuid::Uuid,
+    pub(crate) proof: [u8; SECRET_BYTES],
 }
 
-pub(in crate::host) fn sign_relay_at(
-    path: &Path,
+/// The relay proof for `nonce` from `device`, while a person allows sessions
+/// here to use the device. With `expected`, only by that link.
+pub(crate) fn sign_relay(
     device: &str,
+    expected: Option<LinkId>,
     nonce: &[u8; SECRET_BYTES],
-) -> Result<(uuid::Uuid, [u8; SECRET_BYTES]), ProtocolError> {
+) -> Result<SignedRelay, ProtocolError> {
+    let path = store_path().map_err(store_failed)?;
     let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
-    let store = Store::load(path).map_err(store_failed)?;
+    let store = Store::load(&path).map_err(store_failed)?;
     let link = store
         .link(device)
         .ok_or_else(|| denied(crate::device_trust::unlinked(device)))?;
     if !link.agents_allowed {
         return Err(denied(crate::device_trust::not_allowed(device)));
     }
-    Ok((
-        link.peer,
-        crate::device_trust::relay_proof(&link.key.0, nonce, link.peer),
-    ))
+    let id = link.id();
+    if expected.is_some_and(|expected| expected != id) {
+        return Err(denied(format!("{device} was linked again")));
+    }
+    Ok(SignedRelay {
+        link: id,
+        peer: link.peer,
+        proof: crate::device_trust::relay_proof(&link.key.0, nonce, link.peer),
+    })
 }
 
-/// The devices whose links allow sessions here to use them.
-pub(crate) fn allowed_devices() -> Result<Vec<String>, String> {
+/// Each link that allows sessions here to use its device, by the device.
+pub(crate) fn allowed_links() -> Result<BTreeMap<String, LinkId>, String> {
     let path = store_path()?;
     let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
     Ok(Store::load(&path)?
         .links
         .iter()
         .filter(|link| link.agents_allowed)
-        .map(|link| link.device.clone())
+        .map(|link| (link.device.clone(), link.id()))
         .collect())
 }
 
