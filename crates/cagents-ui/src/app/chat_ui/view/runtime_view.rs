@@ -2636,11 +2636,15 @@ impl Runtime {
         // Overscan can still build a pane after its transcript was hidden.
         let show_transcript = self.is_visible();
         // Whether the transcript's own place says that the conversation is
-        // opening.
+        // opening or starting.
         let mut says_opening = show_transcript
             && selected.is_none()
             && self.nothing_said()
             && self.empty_page() == super::super::saved_view::EmptyPage::OpeningSaved;
+        let says_starting = show_transcript
+            && selected.is_none()
+            && self.nothing_said()
+            && self.empty_page() == super::super::saved_view::EmptyPage::Starting;
         let transcript_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "transcript");
         let unloaded = if selected.is_none() {
             self.unloaded_history()
@@ -3317,6 +3321,7 @@ impl Runtime {
             && (!matches!(transition, ViewTransition::Resuming) || self.silently_parked())
             && !(matches!(transition, ViewTransition::Connecting)
                 && (says_opening || self.says_reconnecting()))
+            && !(matches!(transition, ViewTransition::FirstStart) && says_starting)
         {
             content.push(transition_status(transition, target.card));
         }

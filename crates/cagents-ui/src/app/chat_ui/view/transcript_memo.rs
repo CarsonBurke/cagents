@@ -821,7 +821,24 @@ impl Runtime {
                 },
             });
         }
-        let empty_state = self.nothing_said().then(|| self.empty_page());
+        let empty_state = self.nothing_said().then(|| {
+            let page = self.empty_page();
+            // When the disconnected recovery notice below already explains how
+            // to continue, omit a second contradictory empty-page caption
+            // ("once Codex connects" / "Send a message to begin").
+            if self.disconnected
+                && !self.reconnects_quietly()
+                && matches!(
+                    page,
+                    super::super::saved_view::EmptyPage::NeedsConnection
+                        | super::super::saved_view::EmptyPage::Unbegun
+                )
+            {
+                super::super::saved_view::EmptyPage::Quiet
+            } else {
+                page
+            }
+        });
         if let Some(page) = empty_state {
             specs.push(LogicalRowSpec {
                 key: 0,
