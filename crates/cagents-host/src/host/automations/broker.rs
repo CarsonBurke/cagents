@@ -24,7 +24,6 @@ use crate::{
     automations::{Automation, Firing, FiringState, SessionMode, StartProblem, Trigger},
     host::{
         agent_execution::{self, continuation::Routed},
-        chat::Availability,
         model::{AccountRoute, AutomationsChanged, Claimed, SlotRetry},
         state::{HostLock, SharedHost},
     },
@@ -1559,20 +1558,9 @@ impl Handle {
             tracing::warn!(run = %run.id, %error, "cannot show the automation's conversation yet");
             return Ok(false);
         }
-        // A run given up with nothing sent, whose chat still isn't open, shows
-        // that the chat can't be opened again: the next run starts a new one.
-        let unopened = run.state == crate::agent_execution::State::Failed
-            && run.started_ms.is_none()
-            && agent.session.as_ref().is_some_and(|session| {
-                let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                matches!(
-                    state.chat_availability(session.id()),
-                    Availability::Parked | Availability::Exited
-                )
-            });
         let release = match detail.definition.session_mode {
-            SessionMode::Reuse if !unopened => AutomationRelease::Reuse,
-            SessionMode::Reuse | SessionMode::Fresh => AutomationRelease::Fresh,
+            SessionMode::Reuse => AutomationRelease::Reuse,
+            SessionMode::Fresh => AutomationRelease::Fresh,
         };
         // One answering prompts only reads, so a run of it that lost its
         // provider leaves nothing to look into. Its agent is closed, and the

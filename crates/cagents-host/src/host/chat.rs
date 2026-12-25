@@ -1842,9 +1842,9 @@ fn reserve_unhosted_allocation(
     let fence = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         // A terminal counts from its spawn reservation until its teardown
-        // completes, and a chat while any record of it remains.
+        // completes, and a chat while any record of its process remains.
         let held = |id: &TerminalId| {
-            state.chats.contains_key(id) || terminal_claim_pending(&state, *id) || state.is_live(id)
+            state.hosts_chat(*id) || terminal_claim_pending(&state, *id) || state.is_live(id)
         };
         if state.shutting_down() || held(&session.id) || terminals.iter().any(held) {
             return Err(());
