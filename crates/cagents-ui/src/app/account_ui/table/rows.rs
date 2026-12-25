@@ -283,11 +283,10 @@ pub(super) fn problem(state: &State, account: &AccountState, now: Millis) -> Opt
         });
     }
     if snapshot.summary_status(now) == UsageStatus::Limited {
-        let limit = account.headline(now);
         return Some(Problem {
             icon: Icon::UsageLimit,
             text: if account::reports_usage_limits(account.account.provider) {
-                out_of_usage(snapshot, limit, now)
+                out_of_usage(snapshot, None, false, now)
             } else {
                 "No usage available".to_owned()
             },
@@ -862,7 +861,7 @@ pub(super) fn row<'a>(
                 crate::ui_controls::fade_text((*pool).to_owned()).into();
             if layout.stacked {
                 lines.push(beneath(
-                    widget::column::with_children(vec![name, session, week])
+                    widget::column::with_children(vec![name, week, session])
                         .spacing(space::S)
                         .into(),
                 ));

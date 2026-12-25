@@ -467,6 +467,114 @@ fn the_popup_lists_the_low_accounts_first() {
     assert!(fine_row.contains("this chat"), "{fine_row}");
 }
 
+/// "Running low" includes an account whose main week is low or whose shorter
+/// limit is next to its end (or used up), and never because a special
+/// allowance ran out. The bar adds the shorter limit only while it warns,
+/// both with and without user-chosen preview rows.
+#[test]
+fn running_low_and_the_bar_follow_main_week_and_critical_shorter_never_special_allowances() {
+    let mut app = app();
+    let now = unix_seconds(NOW);
+    let agy_win =
+        |pool: &str, bucket: &str, period: &str, used: f32, span: u64, reset_in: i64| UsageWindow {
+            key: format!("agy:{pool}:{bucket}"),
+            kind: account::WindowKind::Scoped,
+            label: format!("{pool} · {period}"),
+            used,
+            resets_at: Some(now + reset_in),
+            span_secs: Some(span),
+            binding: false,
+        };
+    const H5: u64 = 5 * 3_600;
+    const W7: u64 = 7 * 86_400;
+    let set_agy = |app: &mut Cagents, id: &AccountId, g_week: f32, g_5h: f32, tp_week: f32| {
+        let mut snapshot = UsageSnapshot::state(UsageStatus::Warning, "", NOW);
+        snapshot.detail = None;
+        snapshot.windows = vec![
+            agy_win("Gemini Models", "gemini-5h", "5-hour", g_5h, H5, 55 * 60),
+            agy_win(
+                "Gemini Models",
+                "gemini-weekly",
+                "Weekly",
+                g_week,
+                W7,
+                6 * 86_400,
+            ),
+            agy_win(
+                "Claude and GPT models",
+                "3p-weekly",
+                "Weekly",
+                tp_week,
+                W7,
+                6 * 86_400,
+            ),
+        ];
+        app.account_ui
+            .account_mut(id)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(snapshot);
+    };
+
+    // Account 1: 3p Weekly is 0% left, Gemini Weekly is 31% left, Gemini 5h is 20% left.
+    // Neither main week (> 75% used) nor 5h (> 90% used) warns.
+    let tp_out = app
+        .account_ui
+        .add_managed_fixture(Provider::Antigravity, 11);
+    set_agy(&mut app, &tp_out, 0.69, 0.80, 1.0);
+    // Account 2: Gemini Weekly 54% left, Gemini 5h 6% left (> BUDGET_CRITICAL).
+    let low_5h = app
+        .account_ui
+        .add_managed_fixture(Provider::Antigravity, 12);
+    set_agy(&mut app, &low_5h, 0.46, 0.94, 0.10);
+    chat_on(&mut app, &tp_out);
+    chat_on(&mut app, &low_5h);
+
+    // Only account 2 is in "Running low"; account 1's exhausted 3p pool does
+    // not put it there.
+    assert_eq!(named(&app), (Some(low_5h.clone()), Vec::new()));
+    let seg = app.segment(app.account_ui.account(&low_5h).unwrap(), false, NOW);
+    assert_eq!(seg.figures.len(), 2);
+    assert_eq!(seg.figures[0].text, "54% left");
+    assert_eq!(seg.figures[0].tone, ChipTone::Current);
+    assert_eq!(seg.figures[0].usage_fraction, Some(0.54));
+    assert_eq!(seg.figures[1].text, "5-hour: 6% left · 55m");
+    assert_eq!(seg.figures[1].tone, ChipTone::Low);
+    assert_eq!(seg.figures[1].usage_fraction, None);
+
+    // Calm shorter limit stays out of the bar, even when the user chooses Weekly.
+    let calm_seg = app.segment(app.account_ui.account(&tp_out).unwrap(), false, NOW);
+    assert_eq!(calm_seg.figures.len(), 1);
+    assert_eq!(calm_seg.figures[0].text, "31% left");
+
+    // With checkboxes choosing Weekly, the bar shows Weekly plus the warning
+    // shorter limit (and does not duplicate it when 5-hour itself is checked).
+    app.settings.usage_preview_rows.insert(
+        Provider::Antigravity.executable().to_owned(),
+        vec!["window:agy:Gemini Models:gemini-weekly".into()],
+    );
+    let chosen_seg = app.segment(app.account_ui.account(&low_5h).unwrap(), true, NOW);
+    assert_eq!(chosen_seg.figures.len(), 2);
+    assert_eq!(chosen_seg.figures[0].text, "Weekly: 54% left");
+    assert_eq!(chosen_seg.figures[1].text, "5-hour: 6% left · 55m");
+    assert_eq!(chosen_seg.figures[1].usage_fraction, None);
+
+    // Used-up 5-hour with 54% week left: ring stays at 54% in Current color,
+    // and 5-hour says "out until …" in destructive ink.
+    set_agy(&mut app, &low_5h, 0.46, 1.0, 0.10);
+    let out_seg = app.segment(app.account_ui.account(&low_5h).unwrap(), false, NOW);
+    assert_eq!(out_seg.figures.len(), 2);
+    assert_eq!(out_seg.figures[0].usage_fraction, Some(0.54));
+    assert_eq!(out_seg.figures[0].tone, ChipTone::Current);
+    assert!(
+        out_seg.figures[1].text.starts_with("5-hour: out until "),
+        "{}",
+        out_seg.figures[1].text
+    );
+    assert_eq!(out_seg.figures[1].tone, ChipTone::Exhausted);
+    assert_eq!(out_seg.figures[1].usage_fraction, None);
+}
+
 /// CPU, memory and disk stay in the bar from 1200 pixels of window up,
 /// however long the accounts' names are: the accounts say less instead. In a
 /// narrower window only a high figure stays. The device control is whole at

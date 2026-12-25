@@ -1275,6 +1275,18 @@ impl Runtime {
         // avatar only repeats the name beside it. An account with no current
         // figure keeps the avatar.
         let gauge = accounts.gauge;
+        let shorter_warning = || -> Option<Element<'a, Message>> {
+            if !named || self.said_out_of_usage().is_some() {
+                return None;
+            }
+            let (words, tone) = gauge?.shorter_warning.as_ref()?;
+            Some(
+                design::caption(words.as_str())
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(tone.alert_class())
+                    .into(),
+            )
+        };
         let glyph = |passive: bool| -> Element<'a, Message> {
             match gauge {
                 Some(gauge) => {
@@ -1307,7 +1319,9 @@ impl Runtime {
             return crate::interaction::tooltip_above(
                 footer_cell(crate::ui_controls::labelled(
                     widget::row::with_children(
-                        std::iter::once(glyph(true)).chain(named.then(label)),
+                        std::iter::once(glyph(true))
+                            .chain(named.then(label))
+                            .chain(shorter_warning()),
                     )
                     .spacing(step::GAP_XS)
                     .align_y(Alignment::Center),
@@ -1346,7 +1360,14 @@ impl Runtime {
                 // The name gives way where the row is short; the chevron
                 // that says this is a picker keeps its place.
                 if named {
-                    crate::ui_controls::trailing(label(), chevron, step::GAP_XS)
+                    let body: Element<'a, Message> = match shorter_warning() {
+                        Some(warning) => widget::row::with_children([label(), warning])
+                            .spacing(step::GAP_XS)
+                            .align_y(Alignment::Center)
+                            .into(),
+                        None => label(),
+                    };
+                    crate::ui_controls::trailing(body, chevron, step::GAP_XS)
                 } else {
                     chevron
                 },
@@ -1443,12 +1464,37 @@ impl Runtime {
                     }
                     let mut text: Vec<Element<'a, Message>> =
                         vec![crate::ui_controls::fade_text(choice.label).into()];
-                    if !choice.detail.is_empty() {
-                        text.push(
-                            design::caption(choice.detail)
-                                .class(choice.tone.text_class())
+                    match (!choice.detail.is_empty(), choice.shorter) {
+                        (true, Some(shorter)) => {
+                            text.push(
+                                widget::row::with_children(vec![
+                                    design::caption(choice.detail)
+                                        .class(choice.tone.text_class())
+                                        .into(),
+                                    design::caption(shorter.text.as_str())
+                                        .class(shorter.tone.alert_class())
+                                        .into(),
+                                ])
+                                .spacing(space::S)
+                                .wrap()
                                 .into(),
-                        );
+                            );
+                        }
+                        (true, None) => {
+                            text.push(
+                                design::caption(choice.detail)
+                                    .class(choice.tone.text_class())
+                                    .into(),
+                            );
+                        }
+                        (false, Some(shorter)) => {
+                            text.push(
+                                design::caption(shorter.text.as_str())
+                                    .class(shorter.tone.alert_class())
+                                    .into(),
+                            );
+                        }
+                        (false, None) => {}
                     }
                     row.push(
                         widget::column::with_children(text)

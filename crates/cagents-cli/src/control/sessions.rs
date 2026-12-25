@@ -1256,6 +1256,17 @@ fn stopped_phrase(limit: &UsageLimit, now: u64) -> String {
 /// account is named by its provider and its label or email, which
 /// `--account` takes, and by its whole ID only when nothing names it.
 pub(super) fn account_phrase(account: &SessionAccount, now: u64) -> String {
+    account_phrase_for_model(account, None, None, now)
+}
+
+/// Like [`account_phrase`], choosing the model pool `model` draws on for
+/// Antigravity when known.
+pub(super) fn account_phrase_for_model(
+    account: &SessionAccount,
+    provider: Option<Provider>,
+    model: Option<&str>,
+    now: u64,
+) -> String {
     let name = match shown_label(account) {
         Some(label) => format!(
             "{} {}",
@@ -1268,21 +1279,44 @@ pub(super) fn account_phrase(account: &SessionAccount, now: u64) -> String {
         ),
         None => account.id.to_string(),
     };
-    format!("{name}: {}", allowance_phrase(account, now))
+    format!(
+        "{name}: {}",
+        allowance_phrase(account, provider, model, now)
+    )
 }
 
-/// What is left of an account: "17% of Weekly left, resets in 3 days".
-fn allowance_phrase(account: &SessionAccount, now: u64) -> String {
-    let tightest = account.tightest();
+/// What is left of an account: "17% of Weekly left, resets in 3 days",
+/// followed by the shorter limit on the same models when it is nearly gone
+/// or used up.
+fn allowance_phrase(
+    account: &SessionAccount,
+    provider: Option<Provider>,
+    model: Option<&str>,
+    now: u64,
+) -> String {
+    let lead = account.lead_window_for_model(provider, model);
+    let shorter = lead.and_then(|lead| account.shorter_window(lead));
     match (
-        tightest,
-        allowance(tightest, &account.remaining, account.standing(), now),
+        lead,
+        allowance(
+            lead,
+            None,
+            &account.remaining,
+            account.standing(),
+            account.ordinary_usage_allowed,
+            now,
+        ),
     ) {
         (None, (unknown, _)) => unknown,
         (Some(_), (left, resets)) => {
             let mut phrase = format!("{left} left");
             if let Some(resets) = resets {
                 phrase.push_str(&format!(", resets {resets}"));
+            }
+            if let Some(note) =
+                shorter_warning_text(shorter, account.ordinary_usage_allowed, now, true)
+            {
+                phrase.push_str(&format!("; {note}"));
             }
             if account.stale {
                 phrase.push_str(" (as last read; may be out of date)");
@@ -1292,19 +1326,54 @@ fn allowance_phrase(account: &SessionAccount, now: u64) -> String {
     }
 }
 
-/// What is left of `tightest`, the window that limits an account most, as a
-/// whole percentage, such as "17% of Weekly", or why none of its `remaining`
-/// windows says; and when the window resets, such as "in 3 days". A listing
-/// marks a stale reading after the percentage. `standing` is how the account
-/// stands now, where known.
+/// The shorter limit on the same models, in words, only when it is next to
+/// its end (`> CRITICAL_FRACTION`) or used up.
+fn shorter_warning_text(
+    shorter: Option<&cagents::account::info::RemainingWindow>,
+    ordinary_usage_allowed: Option<bool>,
+    now: u64,
+    phrase: bool,
+) -> Option<String> {
+    let window = shorter?;
+    if window.window.used <= cagents::account::CRITICAL_FRACTION {
+        return None;
+    }
+    let name = cagents::account::window_name(&window.window);
+    let resets = window
+        .window
+        .reset_ms()
+        .filter(|at| *at > now)
+        .map(|at| super::format::relative_time(at, now));
+    let status = if window.window.used >= 1.0 && ordinary_usage_allowed != Some(true) {
+        "out".to_owned()
+    } else {
+        format!(
+            "{}% left",
+            cagents::account::percent_left(window.window.used)
+        )
+    };
+    Some(match resets {
+        Some(resets) if phrase => format!("{name}: {status}, resets {resets}"),
+        Some(resets) => format!("{name}: {status} ({resets})"),
+        None => format!("{name}: {status}"),
+    })
+}
+
+/// What is left of `lead`, the account's leading window, as a whole
+/// percentage, such as "17% of Weekly" (plus `shorter` when it is nearly
+/// gone), or why none of its `remaining` windows says; and when the window
+/// resets, such as "in 3 days". A listing marks a stale reading after the
+/// percentage. `standing` is how the account stands now, where known.
 pub(super) fn allowance(
-    tightest: Option<&cagents::account::info::RemainingWindow>,
+    lead: Option<&cagents::account::info::RemainingWindow>,
+    shorter: Option<&cagents::account::info::RemainingWindow>,
     remaining: &[cagents::account::info::RemainingWindow],
     standing: Option<cagents::account::UsageStatus>,
+    ordinary_usage_allowed: Option<bool>,
     now: u64,
 ) -> (String, Option<String>) {
     use cagents::account::{UsageStatus, info::RemainingWindow};
-    let Some(window) = tightest else {
+    let Some(window) = lead else {
         return (
             match standing {
                 Some(UsageStatus::NeedsLogin) => "needs sign-in",
@@ -1318,11 +1387,14 @@ pub(super) fn allowance(
             None,
         );
     };
-    let left = format!(
+    let mut left = format!(
         "{}% of {}",
         cagents::account::percent_left(window.window.used),
-        window.window.label
+        cagents::account::summary_label(&window.window)
     );
+    if let Some(note) = shorter_warning_text(shorter, ordinary_usage_allowed, now, false) {
+        left.push_str(&format!("; {note}"));
+    }
     let resets = window
         .window
         .reset_ms()
@@ -1726,10 +1798,14 @@ pub(super) fn list_human<'a>(
             pressing
                 .iter()
                 .map(|account| {
+                    let lead = account.lead_window();
+                    let shorter = lead.and_then(|lead| account.shorter_window(lead));
                     let (mut left, resets) = allowance(
-                        account.tightest(),
+                        lead,
+                        shorter,
                         &account.remaining,
                         account.standing(),
+                        account.ordinary_usage_allowed,
                         now,
                     );
                     if account.stale {
@@ -1752,16 +1828,26 @@ pub(super) fn list_human<'a>(
 }
 
 /// Whether a listing's account table names `account`: a listed row on it
-/// is limited, or its reading says it is limited or running low, or that it
-/// needs sign-in. A stale reading is no basis for saying it runs low. What
-/// is left of every account is in `cagents account list`.
+/// is limited, or its reading says it is limited or running low on its main
+/// allowance (or needs sign-in). A stale reading is no basis for saying it
+/// runs low, nor is a special allowance running out alone. What is left of
+/// every account is in `cagents account list`.
 fn pressing(account: &SessionAccount, rows: &[Row<'_>]) -> bool {
     use cagents::account::UsageStatus;
     rows.iter()
         .any(|row| row.limit.is_some() && row.account.is_some_and(|other| other.id == account.id))
         || match account.status {
             Some(UsageStatus::NeedsLogin) => true,
-            Some(UsageStatus::Limited | UsageStatus::Warning) => !account.stale,
+            Some(UsageStatus::Limited) => !account.stale,
+            Some(UsageStatus::Warning) if !account.stale => {
+                let lead = account.lead_window();
+                let shorter = lead.and_then(|lead| account.shorter_window(lead));
+                lead.is_some_and(|w| w.window.used > cagents::account::WARNING_FRACTION)
+                    || shorter.is_some_and(|w| w.window.used > cagents::account::CRITICAL_FRACTION)
+                    || !account.remaining.iter().any(|w| {
+                        !w.reset_elapsed && w.window.used > cagents::account::WARNING_FRACTION
+                    })
+            }
             _ => false,
         }
 }

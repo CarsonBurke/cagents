@@ -9444,6 +9444,7 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
         tone: crate::app::account_ui::ChipTone::Exhausted,
         out: false,
         label: "Session usage: 5% left".into(),
+        shorter_warning: None,
         rows: Vec::new(),
         notes: Vec::new(),
     };
@@ -9502,6 +9503,52 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
                 "the name is given beside the ring unless the footer is tight, at {width}"
             );
         }
+    }
+}
+
+#[test]
+fn the_footer_shows_a_critical_shorter_limit_beside_the_weekly_ring() {
+    let gauge = crate::app::account_ui::AccountGauge {
+        fraction: 0.48,
+        tone: crate::app::account_ui::ChipTone::Current,
+        out: false,
+        label: "Weekly usage: 48% left, 5-hour: 6% left · 55m".into(),
+        shorter_warning: Some((
+            "5-hour: 6% left · 55m".into(),
+            crate::app::account_ui::ChipTone::Low,
+        )),
+        rows: Vec::new(),
+        notes: Vec::new(),
+    };
+    let name = "Account 2";
+    for width in [280.0_f32, 440.0, 600.0, 900.0] {
+        let fit = FooterFit::for_width(width);
+        let (mut runtime, _handle) = furnished_runtime();
+        runtime.connection = Connection::Draft;
+        let accounts = ChatAccounts {
+            current: name,
+            gauge: Some(&gauge),
+            choosable: true,
+            choices: Default::default(),
+            held: None,
+            rerouted: None,
+        };
+        let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
+        let expected_name =
+            format!("Choose an account, now {name}, Weekly usage: 48% left, 5-hour: 6% left · 55m");
+        assert!(
+            laid.footer_names.iter().any(|said| said == &expected_name),
+            "shorter warning is spoken at {width}: {:?}",
+            laid.footer_names
+        );
+        assert_eq!(
+            laid.footer_text
+                .iter()
+                .any(|text| text.contains("5-hour: 6% left · 55m")),
+            fit != FooterFit::Tight,
+            "shorter warning shows beside the ring unless the footer is tight, at {width}: {:?}",
+            laid.footer_text
+        );
     }
 }
 

@@ -154,16 +154,16 @@ fn a_narrowing_list_drops_the_least_useful_columns_then_stacks() {
         }
     }
     assert_eq!(dropped, Column::DROP_ORDER.to_vec());
-    // The session and week stay, on narrower meters, before they stack.
+    // The week and session stay, on narrower meters, before they stack.
     let narrow = layout(640.0);
-    assert_eq!(narrow.columns, [Column::Session, Column::Weekly]);
+    assert_eq!(narrow.columns, [Column::Weekly, Column::Session]);
     assert_eq!(narrow.meter, NARROW_METER_WIDTH);
     assert!(!narrow.stacked);
     // A narrower meter has no room for when its window resets beside when
     // it runs out.
     assert!(narrow.tight_meters());
     let stacked = layout(520.0);
-    assert_eq!(stacked.columns, [Column::Session, Column::Weekly]);
+    assert_eq!(stacked.columns, [Column::Weekly, Column::Session]);
     assert!(stacked.stacked && !stacked.compact_toolbar);
     assert!(layout(400.0).compact_toolbar);
 }
@@ -380,10 +380,10 @@ fn model_pools_are_lines_of_their_own_in_the_session_and_week_columns() {
     assert_eq!(used("Claude and GPT models", true), Some(0.86));
     assert_eq!(used("Claude and GPT models", false), None);
     // No "Model week" column of a pool's figures: they are the pools'
-    // own, under their names.
+    // own, under their names, with Week first.
     assert_eq!(
         shown_columns(&state, &[Provider::Antigravity]),
-        [Column::Session, Column::Weekly]
+        [Column::Weekly, Column::Session]
     );
     // A warning from the other pool is not Gemini's.
     let gemini = &snapshot.windows[0];
@@ -504,11 +504,11 @@ fn columns_no_listed_account_reports_are_left_out() {
         ..State::default()
     };
     let providers = [Provider::Claude, Provider::Codex];
-    // With no figures anywhere, the session and week keep their room
+    // With no figures anywhere, the week and session keep their room
     // for what each row says in their place.
     assert_eq!(
         shown_columns(&state, &providers),
-        [Column::Session, Column::Weekly]
+        [Column::Weekly, Column::Session]
     );
     state.accounts.insert(0, weekly);
     // No session, model window or extra usage anywhere.
@@ -520,7 +520,7 @@ fn columns_no_listed_account_reports_are_left_out() {
         .push(account_with(Provider::Codex, 3, Some((0.1, 900))));
     assert_eq!(
         shown_columns(&state, &providers),
-        [Column::Session, Column::Weekly]
+        [Column::Weekly, Column::Session]
     );
     // An account the pane does not list does not keep a column.
     state.accounts[2] = AccountState::new(Account::system(Provider::Codex));
@@ -535,7 +535,7 @@ fn a_missing_figure_says_why() {
     let id = Account::system(Provider::Claude).id();
     app.account_ui.set_session_usage_fixture(&id, Some(0.4));
     let account = app.account_ui.account(&id).unwrap();
-    let columns = [Column::Session, Column::Weekly, Column::Credits];
+    let columns = [Column::Weekly, Column::Session, Column::Credits];
     let labels: Vec<String> = accessible(
         row(
             &app,

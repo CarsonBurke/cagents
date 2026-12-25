@@ -5325,6 +5325,17 @@ impl Cagents {
         provider: Provider,
         recipe: &LaunchRecipe,
     ) -> Option<ChatAccounts<'_>> {
+        self.chat_accounts_for_model(provider, recipe, None)
+    }
+
+    /// Like [`Self::chat_accounts`], showing the special pool's gauge when
+    /// an Antigravity conversation runs on a third-party model (Claude or GPT).
+    pub(in crate::app) fn chat_accounts_for_model(
+        &self,
+        provider: Provider,
+        recipe: &LaunchRecipe,
+        model: Option<&str>,
+    ) -> Option<ChatAccounts<'_>> {
         // Only a provider with accounts cagents can tell apart has a choice.
         let offered = self
             .account_ui
@@ -5339,7 +5350,18 @@ impl Cagents {
             !(shown == 0 || (shown < 2 && current.is_some_and(|current| current.system)));
         // A sole account has nothing to choose, but its usage still stands
         // where the account would.
-        let gauge = current.and_then(|current| current.gauge.as_ref());
+        let third_party = provider == Provider::Antigravity
+            && model.is_some_and(account::is_antigravity_third_party_model);
+        let gauge = current.and_then(|current| {
+            if third_party {
+                current
+                    .third_party_gauge
+                    .as_ref()
+                    .or(current.gauge.as_ref())
+            } else {
+                current.gauge.as_ref()
+            }
+        });
         if !choosable && gauge.is_none() {
             return None;
         }

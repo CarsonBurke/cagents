@@ -431,6 +431,39 @@ impl SessionAccount {
         crate::account::info::RemainingWindow::tightest(&self.remaining, self.verdict())
     }
 
+    /// The window a summary of this account leads with; see
+    /// [`RemainingWindow::lead`](crate::account::info::RemainingWindow::lead).
+    pub fn lead_window(&self) -> Option<&crate::account::info::RemainingWindow> {
+        crate::account::info::RemainingWindow::lead(&self.remaining, self.verdict())
+    }
+
+    /// Like [`Self::lead_window`], choosing `model`'s Antigravity pool when
+    /// known.
+    pub fn lead_window_for_model(
+        &self,
+        provider: Option<Provider>,
+        model: Option<&str>,
+    ) -> Option<&crate::account::info::RemainingWindow> {
+        match provider {
+            Some(provider) => crate::account::info::RemainingWindow::lead_for_model(
+                &self.remaining,
+                provider,
+                model,
+                self.verdict(),
+            ),
+            None => self.lead_window(),
+        }
+    }
+
+    /// The shorter non-reset limit on the same models as `lead`; see
+    /// [`RemainingWindow::shorter`](crate::account::info::RemainingWindow::shorter).
+    pub fn shorter_window<'a>(
+        &'a self,
+        lead: &crate::account::info::RemainingWindow,
+    ) -> Option<&'a crate::account::info::RemainingWindow> {
+        crate::account::info::RemainingWindow::shorter(&self.remaining, lead)
+    }
+
     /// How the account stands now that some of its windows may have reset;
     /// see [`RemainingWindow::standing`](crate::account::info::RemainingWindow::standing).
     pub fn standing(&self) -> Option<crate::account::UsageStatus> {

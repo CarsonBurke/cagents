@@ -170,11 +170,11 @@ const MAX_WIDTH: f32 = 1_200.0;
 
 impl Column {
     /// Every optional column, in the order the list drops them as it
-    /// narrows. What an account has left this session and this week matters
+    /// narrows. What an account has left this week and this session matters
     /// most, and stays.
     const DROP_ORDER: [Self; 2] = [Self::Credits, Self::Model];
-    /// Left to right.
-    const ORDER: [Self; 4] = [Self::Session, Self::Weekly, Self::Model, Self::Credits];
+    /// Left to right: the week belongs first.
+    const ORDER: [Self; 4] = [Self::Weekly, Self::Session, Self::Model, Self::Credits];
 
     /// Whether `account` has something to show in this column. A column no
     /// listed account has anything for is left out rather than drawn as a
@@ -341,12 +341,13 @@ fn pool_window<'s>(
     }))
 }
 
-/// The model pools an account's figures name, in the provider's order.
+/// The model pools an account's figures name, main pool first and otherwise
+/// in the provider's order.
 fn model_pools_of(account: &AccountState) -> Vec<&str> {
     let mut pools: Vec<&str> = Vec::new();
     for pool in figures(account)
         .into_iter()
-        .flat_map(|snapshot| &snapshot.windows)
+        .flat_map(|snapshot| snapshot.ordered_windows())
         .filter_map(account::model_pool)
     {
         if !pools.contains(&pool) {
@@ -417,10 +418,10 @@ fn shown_columns(state: &State, providers: &[Provider]) -> Vec<Column> {
             })
         })
         .collect();
-    // With no figures anywhere, the session and week keep their room for
+    // With no figures anywhere, the week and session keep their room for
     // what each row says in their place, such as that it is signed out.
     if shown.is_empty() {
-        vec![Column::Session, Column::Weekly]
+        vec![Column::Weekly, Column::Session]
     } else {
         shown
     }

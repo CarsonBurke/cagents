@@ -246,9 +246,9 @@ impl RemainingWindow {
         super::standing(verdict, Self::with_resets(remaining))
     }
 
-    /// The window a summary of an account says what is left of, as the app
-    /// chooses it (see [`UsageSnapshot::lead_window`]). `verdict` is how it
-    /// was last read to stand, where it was.
+    /// The window that limits the account most (used when choosing an account
+    /// for new work): while limited, the spent window it waits for; otherwise
+    /// the fullest non-reset account-level window.
     ///
     /// None where no window says how the account stands: every one has reset
     /// since it was read, or the account was refused with some left.
@@ -259,8 +259,57 @@ impl RemainingWindow {
         let shown = if out {
             super::holding(windows)
         } else {
-            super::lead(windows)
+            super::tightest_lead(windows)
         }?;
+        remaining
+            .iter()
+            .find(|window| std::ptr::eq(&window.window, shown))
+    }
+
+    /// The window a summary of an account leads with (see
+    /// [`UsageSnapshot::lead_window`]): the longest non-reset limit of its
+    /// main models, or `None` when every main window has reset or the account
+    /// was refused without any spent window explaining it.
+    pub fn lead(remaining: &[Self], verdict: Option<Verdict>) -> Option<&Self> {
+        let windows = Self::with_resets(remaining);
+        let out = verdict
+            .is_some_and(|verdict| Self::standing(remaining, verdict) == UsageStatus::Limited);
+        if out && super::holding(windows.clone()).is_none() {
+            return None;
+        }
+        let shown = super::lead(windows)?;
+        remaining
+            .iter()
+            .find(|window| std::ptr::eq(&window.window, shown))
+    }
+
+    /// Like [`Self::lead`], choosing the pool `model` draws on for
+    /// Antigravity when that pool is reported.
+    pub fn lead_for_model(
+        remaining: &[Self],
+        provider: Provider,
+        model: Option<&str>,
+        verdict: Option<Verdict>,
+    ) -> Option<&Self> {
+        let windows = Self::with_resets(remaining);
+        let out = verdict
+            .is_some_and(|verdict| Self::standing(remaining, verdict) == UsageStatus::Limited);
+        if out && super::holding(windows.clone()).is_none() {
+            return None;
+        }
+        let shown = super::lead_for_model(provider, model, windows)?;
+        remaining
+            .iter()
+            .find(|window| std::ptr::eq(&window.window, shown))
+    }
+
+    /// The shorter non-reset limit on the same models as `lead`, if any and
+    /// `lead` itself is not already exhausted.
+    pub fn shorter<'a>(remaining: &'a [Self], lead: &Self) -> Option<&'a Self> {
+        if lead.window.used >= 1.0 {
+            return None;
+        }
+        let shown = super::shorter(Self::with_resets(remaining), &lead.window)?;
         remaining
             .iter()
             .find(|window| std::ptr::eq(&window.window, shown))
@@ -306,6 +355,16 @@ impl AccountInfo {
     /// See [`RemainingWindow::tightest`].
     pub fn tightest(&self) -> Option<&RemainingWindow> {
         RemainingWindow::tightest(&self.remaining, self.verdict())
+    }
+
+    /// See [`RemainingWindow::lead`].
+    pub fn lead_window(&self) -> Option<&RemainingWindow> {
+        RemainingWindow::lead(&self.remaining, self.verdict())
+    }
+
+    /// See [`RemainingWindow::shorter`].
+    pub fn shorter_window<'a>(&'a self, lead: &RemainingWindow) -> Option<&'a RemainingWindow> {
+        RemainingWindow::shorter(&self.remaining, lead)
     }
 
     /// See [`RemainingWindow::standing`]. None without a reading.
@@ -488,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tightest_window_is_the_one_the_app_leads_with() {
+    fn tightest_keeps_least_left_while_lead_prefers_the_main_week() {
         let tightest = |windows: &[RemainingWindow], status, allowed| {
             let verdict = Verdict {
                 status,
@@ -498,28 +557,72 @@ mod tests {
             RemainingWindow::tightest(windows, Some(verdict))
                 .map(|window| (window.window.kind, window.window.resets_at))
         };
+        let lead = |windows: &[RemainingWindow], status, allowed| {
+            let verdict = Verdict {
+                status,
+                ordinary_usage_allowed: allowed,
+                observed_at: Some(5_000),
+            };
+            RemainingWindow::lead(windows, Some(verdict))
+                .map(|window| (window.window.kind, window.window.resets_at))
+        };
         let session = |used, reset| remaining(WindowKind::Session, used, 10, reset);
         let weekly = |used| remaining(WindowKind::Weekly, used, 20, false);
         let model = |used| remaining(WindowKind::Scoped, used, 30, false);
         // A model's own allowance leaves the account working, even where the
         // provider marks it.
-        let windows = [session(0.2, false), weekly(0.9), model(1.0)];
+        let windows = [session(0.95, false), weekly(0.2), model(1.0)];
+        // Routing's tightest still picks the fullest account-wide window.
         assert_eq!(
             tightest(&windows, UsageStatus::Warning, None),
+            Some((WindowKind::Session, Some(10)))
+        );
+        // Summaries lead with the week, and name the shorter window beside it.
+        assert_eq!(
+            lead(&windows, UsageStatus::Warning, None),
             Some((WindowKind::Weekly, Some(20)))
+        );
+        let weekly_lead = RemainingWindow::lead(&windows, None).unwrap();
+        assert_eq!(
+            RemainingWindow::shorter(&windows, weekly_lead)
+                .unwrap()
+                .window
+                .kind,
+            WindowKind::Session
         );
         assert_eq!(
             tightest(&windows[2..], UsageStatus::Warning, None),
             Some((WindowKind::Scoped, Some(30)))
         );
+        assert_eq!(
+            lead(&windows[2..], UsageStatus::Warning, None),
+            Some((WindowKind::Scoped, Some(30)))
+        );
         // Refused with some left, no window says how it stands.
         assert_eq!(tightest(&windows, UsageStatus::Limited, None), None);
         assert_eq!(tightest(&windows, UsageStatus::Limited, Some(false)), None);
+        assert_eq!(lead(&windows, UsageStatus::Limited, None), None);
+        assert_eq!(lead(&windows, UsageStatus::Limited, Some(false)), None);
         assert!(!RemainingWindow::refilled(&windows));
         // An account that is out waits for the last window it used up.
         let spent = [session(1.0, false), weekly(1.0)];
         assert_eq!(
             tightest(&spent, UsageStatus::Limited, None),
+            Some((WindowKind::Weekly, Some(20)))
+        );
+        assert_eq!(
+            lead(&spent, UsageStatus::Limited, None),
+            Some((WindowKind::Weekly, Some(20)))
+        );
+        // Session spent with plenty of week left: tightest waits for session,
+        // lead still shows the week.
+        let session_out = [session(1.0, false), weekly(0.4)];
+        assert_eq!(
+            tightest(&session_out, UsageStatus::Limited, None),
+            Some((WindowKind::Session, Some(10)))
+        );
+        assert_eq!(
+            lead(&session_out, UsageStatus::Limited, None),
             Some((WindowKind::Weekly, Some(20)))
         );
         // One window refilled leaves the other to speak.
@@ -528,8 +631,13 @@ mod tests {
             tightest(&refilled, UsageStatus::Limited, None),
             Some((WindowKind::Weekly, Some(20)))
         );
+        assert_eq!(
+            lead(&refilled, UsageStatus::Limited, None),
+            Some((WindowKind::Weekly, Some(20)))
+        );
         let refilled = [session(1.0, true), model(0.5)];
         assert_eq!(tightest(&refilled, UsageStatus::Limited, None), None);
+        assert_eq!(lead(&refilled, UsageStatus::Limited, None), None);
         assert!(RemainingWindow::refilled(&refilled));
         assert!(!RemainingWindow::refilled(&[]));
     }
@@ -576,17 +684,22 @@ mod tests {
             RemainingWindow::stale(usage, &RemainingWindow::of(usage, now), now)
         };
         assert!(stale(&usage));
-        let update = codex::parse_update(&json!({"rateLimits": {
+        // Updating only the shorter window leaves the leading week's figure old.
+        let session_update = codex::parse_update(&json!({"rateLimits": {
             "primary": {"usedPercent": 65, "windowDurationMins": 300},
         }}))
         .unwrap();
-        assert!(LiveReport::CodexLimits(update).apply(&mut usage, now, now));
+        assert!(LiveReport::CodexLimits(session_update).apply(&mut usage, now, now));
+        assert!(stale(&usage));
+        // Updating the weekly window that leads makes the summary current.
+        let weekly_update = codex::parse_update(&json!({"rateLimits": {
+            "secondary": {"usedPercent": 25, "windowDurationMins": 10_080},
+        }}))
+        .unwrap();
+        assert!(LiveReport::CodexLimits(weekly_update).apply(&mut usage, now, now));
         // Routing still goes by the full reading's date.
         assert_eq!(usage.observed_at, read);
         assert!(!stale(&usage));
-        // An update of a window that doesn't lead leaves the lead's figure old.
-        usage.windows[1].used = 0.9;
-        assert!(stale(&usage));
     }
 
     #[test]

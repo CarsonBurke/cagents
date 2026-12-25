@@ -3938,7 +3938,12 @@ impl Cagents {
     /// way while the line above the composer says the account is out.
     pub(super) fn composer_accounts(&self, runtime: &Runtime) -> Option<ChatAccounts<'_>> {
         let launch = &runtime.session.launch;
-        let mut accounts = self.chat_accounts(launch.provider, &launch.recipe)?;
+        let model = runtime
+            .snapshot
+            .selected_model
+            .as_deref()
+            .or_else(|| launch_model_argument(&launch.recipe));
+        let mut accounts = self.chat_accounts_for_model(launch.provider, &launch.recipe, model)?;
         if runtime.said_out_of_usage().is_some() {
             accounts.gauge = accounts.gauge.filter(|gauge| !gauge.out);
         }
@@ -4632,6 +4637,21 @@ impl SelectionDocument {
         self.presented = Some(key.clone());
         self.built = Some((key, catalog));
     }
+}
+
+/// The `--model` option on `recipe`'s command line, where a chat has not yet
+/// received a model snapshot from its provider.
+fn launch_model_argument(recipe: &LaunchRecipe) -> Option<&str> {
+    let mut arguments = recipe.arguments.iter();
+    while let Some(argument) = arguments.next() {
+        if argument == "--model" {
+            return arguments.next().map(String::as_str);
+        }
+        if let Some(model) = argument.strip_prefix("--model=") {
+            return Some(model);
+        }
+    }
+    None
 }
 
 /// What heads an Antigravity subagent's transcript: Antigravity reports only

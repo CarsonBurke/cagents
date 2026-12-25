@@ -2507,6 +2507,7 @@ fn wait_command(
             with_standing_once(
                 status.lines(timed_out && !status.state.wait_ready(), show, names, single),
                 member_of(&members, status.agent.id),
+                status.agent.spec.model.as_deref(),
                 now,
                 &mut named,
             )
@@ -2713,7 +2714,12 @@ fn status(
     let members = session.members(&[status.agent.id]);
     let member = member_of(&members, status.agent.id);
     let now = super::sessions::now_ms();
-    let mut human = with_standing(status.lines(false, show, handles, true), member, now);
+    let mut human = with_standing(
+        status.lines(false, show, handles, true),
+        member,
+        status.agent.spec.model.as_deref(),
+        now,
+    );
     let mut data = status.data();
     data["timed_out"] = json!(false);
     standing_json(&mut data, member, now);
@@ -3490,7 +3496,7 @@ fn acceptance(
     let member = member_of(&members, accepted.agent.id);
     let now = super::sessions::now_ms();
     if wait.wait {
-        human = with_standing(human, member, now);
+        human = with_standing(human, member, accepted.agent.spec.model.as_deref(), now);
     }
     standing_json(&mut data, member, now);
     Ok(CommandOutput {
@@ -3526,8 +3532,8 @@ fn woke(after: Option<&Value>, before: &Value) -> bool {
 /// which readers of the output parse. Status and wait run in loops, so an
 /// account with ordinary allowance left goes unsaid; `--json` and `ls`
 /// still name it.
-fn with_standing(lines: String, member: Option<&Member>, now: u64) -> String {
-    with_standing_once(lines, member, now, &mut Vec::new())
+fn with_standing(lines: String, member: Option<&Member>, model: Option<&str>, now: u64) -> String {
+    with_standing_once(lines, member, model, now, &mut Vec::new())
 }
 
 /// [`with_standing`] for one of several runs printed together, naming each
@@ -3536,6 +3542,7 @@ fn with_standing(lines: String, member: Option<&Member>, now: u64) -> String {
 fn with_standing_once(
     lines: String,
     member: Option<&Member>,
+    model: Option<&str>,
     now: u64,
     named: &mut Vec<cagents::account::AccountId>,
 ) -> String {
@@ -3572,16 +3579,19 @@ fn with_standing_once(
             standing.push_str("\nThe run goes on by itself once there is usage again");
         }
     }
+    let provider = member.session.provider;
     if let Some(account) = member
         .account
         .as_ref()
-        .filter(|account| member.limit.is_some() || account_needs_attention(account))
+        .filter(|account| {
+            member.limit.is_some() || account_needs_attention(account, provider, model)
+        })
         .filter(|account| !named.contains(&account.id))
     {
         named.push(account.id.clone());
         standing.push_str(&format!(
             "\nAccount {}",
-            super::sessions::account_phrase(account, now)
+            super::sessions::account_phrase_for_model(account, provider, model, now)
         ));
     }
     if let Some(tokens) = member.cold_context(now) {
@@ -3623,28 +3633,47 @@ fn provider_line(member: &Member) -> Option<&'static str> {
 }
 
 /// Whether an account's standing is worth a line in a run's status: its
-/// allowance is past the warning mark, used up, or needs a new sign-in, or
-/// its provider still refuses it.
+/// allowance for this agent's models is past the warning mark (or its shorter
+/// limit is next to its end), used up, or needs a new sign-in, or its
+/// provider still refuses it.
 /// Once one of the reading's windows has reset, its Warning or Limited
-/// counts only while a window that has not reset is still past the warning
-/// mark: the old status no longer says anything about the allowance. A
-/// reading that is merely old is still believed.
-fn account_needs_attention(account: &cagents::agent_execution::directory::SessionAccount) -> bool {
+/// counts only while a relevant window that has not reset is still past the
+/// warning mark: the old status no longer says anything about the allowance.
+/// A special allowance running out does not warn an agent on the main models.
+/// A reading that is merely old is still believed.
+fn account_needs_attention(
+    account: &cagents::agent_execution::directory::SessionAccount,
+    provider: Option<Provider>,
+    model: Option<&str>,
+) -> bool {
     use cagents::account::UsageStatus;
-    let still_spent = || {
-        !account.remaining.iter().any(|window| window.reset_elapsed)
-            || account.remaining.iter().any(|window| {
-                !window.reset_elapsed
-                    && window.remaining_fraction < 1.0 - cagents::account::WARNING_FRACTION
-            })
+    let relevant_low = || {
+        let lead = account.lead_window_for_model(provider, model);
+        let shorter = lead.and_then(|lead| account.shorter_window(lead));
+        if let Some(lead) = lead {
+            if lead.window.used > cagents::account::WARNING_FRACTION
+                || shorter.is_some_and(|w| w.window.used > cagents::account::CRITICAL_FRACTION)
+            {
+                return true;
+            }
+            // No relevant window is over the line: keep a provider warning
+            // only if nothing reset and no other window (such as a special
+            // allowance) explains it.
+            return !account.remaining.iter().any(|window| {
+                window.reset_elapsed
+                    || window.remaining_fraction < 1.0 - cagents::account::WARNING_FRACTION
+            });
+        }
+        account.remaining.is_empty()
+            || !cagents::account::info::RemainingWindow::refilled(&account.remaining)
     };
     if account.standing() == Some(UsageStatus::Limited) {
         return true;
     }
     match account.status {
         Some(UsageStatus::NeedsLogin) => true,
-        Some(UsageStatus::Warning | UsageStatus::Limited) => still_spent(),
-        _ => account.ordinary_usage_allowed == Some(false) && still_spent(),
+        Some(UsageStatus::Warning | UsageStatus::Limited) => relevant_low(),
+        _ => account.ordinary_usage_allowed == Some(false) && relevant_low(),
     }
 }
 
