@@ -862,7 +862,11 @@ fn a_moved_project_says_so_on_its_row_and_is_read_no_more() {
     let snapshot = fixture(&root);
     let (mut app, project) = catalog_app(&snapshot);
     // The watcher noticed first, and the window said what it could.
-    app.status = Some(git_watch_unavailable(&project.name, "watch lost"));
+    app.status = Some(git_watch_unavailable(
+        project.id,
+        &project.name,
+        "watch lost",
+    ));
     fs::rename(&root, directory.path().join("moved")).unwrap();
 
     let action = finished_read(&mut app, project.id);
@@ -884,6 +888,50 @@ fn a_moved_project_says_so_on_its_row_and_is_read_no_more() {
         },
     );
     assert_eq!(app.start_git_reads().units(), 0, "it is still read");
+}
+
+/// What was said about a project before its folder was found gone is taken
+/// back from the notices, where earlier updates filed it. What was said
+/// about another project stands, even one of the same name.
+#[test]
+fn a_gone_projects_filed_git_notices_are_withdrawn() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, gone) = catalog_app(&fixture(&directory.path().join("gone")));
+    let other = install_git_project(&mut app, &fixture(&directory.path().join("other")));
+    assert_eq!(gone.name, other.name);
+    for project in [gone.id, other.id] {
+        app.apply_git_changes([(
+            project,
+            git_watch::Change {
+                error: Some("watch lost".into()),
+                ..Default::default()
+            },
+        )]);
+        app.report_status_notice();
+        drop(app.update(Message::GitUi(Action::Read {
+            project,
+            generation: 1,
+            result: Err("temporary Git error".into()),
+        })));
+    }
+    let filed = |app: &Cagents| {
+        [
+            NoticeKey::GitWatch(gone.id),
+            NoticeKey::GitStatus(gone.id),
+            NoticeKey::GitWatch(other.id),
+            NoticeKey::GitStatus(other.id),
+        ]
+        .map(|key| app.notices.has(key))
+    };
+    assert_eq!(filed(&app), [true; 4]);
+
+    drop(app.update(Message::GitUi(Action::Gone {
+        project: gone.id,
+        generation: 1,
+        reason: "No folder found at /gone".into(),
+    })));
+    assert_eq!(filed(&app), [false, false, true, true]);
+    assert!(app.status.is_none(), "{:?}", app.status);
 }
 
 /// A read that fails while the folder is there is tried again as ever, and

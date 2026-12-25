@@ -5935,6 +5935,51 @@ fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
     );
 }
 
+/// What was said about a lost project before the window noticed the outage
+/// is taken back from the notices, where an earlier update filed it: the
+/// banner and the row say it now. Any other notice stands.
+#[test]
+fn the_outage_banner_withdraws_lost_projects_filed_notices() {
+    let (mut app, ids) = device_projects(&["website", "notes", "broken"]);
+    let [website, notes, broken] = ids[..] else {
+        unreachable!()
+    };
+    app.sidebar_model.device = Some("studio".into());
+    let failures = [
+        (
+            broken,
+            ReadFailure::Failed("Project directory is unavailable".into()),
+        ),
+        (website, disconnected("reset")),
+        (notes, disconnected("reset")),
+    ];
+    for (project_id, failure) in failures {
+        app.repository_load.generations.insert(project_id, 1);
+        drop(app.update(Message::DeviceProjectLoaded {
+            project_id,
+            generation: 1,
+            result: Err(failure),
+        }));
+    }
+    let filed = |app: &Cagents| {
+        (
+            [website, notes].map(|project| app.notices.has(NoticeKey::ProjectLost(project))),
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message == "Project directory is unavailable"),
+        )
+    };
+    assert_eq!(filed(&app), ([true, true], true));
+
+    drop(app.update(Message::DaemonHealth(
+        crate::daemon_health::State::Unreachable {
+            since: std::time::SystemTime::now(),
+        },
+    )));
+    assert_eq!(filed(&app), ([false, false], true));
+    assert!(app.status.is_none(), "{:?}", app.status);
+}
+
 /// Another project answering means the device is back, so a lost one is
 /// read then; a project removed or closing while lost is no longer probed.
 #[test]
