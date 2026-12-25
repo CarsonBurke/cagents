@@ -115,7 +115,9 @@ pub enum Verdict {
 pub enum Blocker {
     #[error("{version} is older than Git 2.36")]
     GitTooOld { version: String },
-    #[error("the repository's reference storage is unsupported")]
+    #[error(
+        "the repository stores its branches in Git's reftable format, which cagents can't hold still while it deletes. The worktree and its branch are untouched. To delete the worktree, run git worktree remove"
+    )]
     RefStorage,
     #[error("the worktree is not registered with its repository")]
     NotRegistered,
