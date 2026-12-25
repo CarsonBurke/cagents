@@ -505,6 +505,14 @@ impl Cagents {
         self.stop_in_background(card, session, title, device, false)
     }
 
+    /// The chats this window closed that are still stopping.
+    pub(super) fn chats_still_closing(&self) -> impl Iterator<Item = TerminalId> {
+        self.chat_ui
+            .background_closes
+            .values()
+            .map(|closing| closing.session.id)
+    }
+
     /// [`Self::close_chat_in_background`], or with `again`, another try at a
     /// stop that was refused: that one starts the daemon when none runs,
     /// since only a daemon can end a provider that outlived the last, and

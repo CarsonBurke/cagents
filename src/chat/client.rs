@@ -291,18 +291,22 @@ fn carries_on(handle: &ClientHandle, source: &Session) -> bool {
     shown.ready
         && !shown.exited
         && shown.session_id == source.launch.session_id
-        && super::is_account_recovery(source, &handle.session())
+        && super::goes_on_as(source, &handle.session())
 }
 
-/// The chat in `live` that runs `source`'s conversation in its place, unless
-/// `shown` elsewhere in the window that asks.
+/// The window that asks is still closing the chat it asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StillClosing;
+
+/// The chats in `live` that may run `source`'s conversation in its place,
+/// except those `shown` elsewhere in the window that asks.
 fn runs_as<'a>(
-    source: &Session,
+    source: &'a Session,
     live: &'a [Session],
-    shown: &BTreeSet<crate::model::TerminalId>,
-) -> Option<&'a Session> {
+    shown: &'a BTreeSet<TerminalId>,
+) -> impl Iterator<Item = &'a Session> {
     live.iter()
-        .find(|chat| !shown.contains(&chat.id) && super::is_account_recovery(source, chat))
+        .filter(move |chat| !shown.contains(&chat.id) && super::goes_on_as(source, chat))
 }
 
 fn start_failure(error: ipc::ProtocolError) -> StartFailure {
@@ -1987,13 +1991,14 @@ impl ClientHandle {
     /// as on the account it moved to while nobody waited for the answer. The
     /// daemon starts no other while that runs, so `source` can't be resumed.
     /// Nothing is started, sent or closed. One in `shown` is open in another
-    /// pane already, and is left to it.
+    /// pane already, and is left to it. One in `closing` is about to end.
     pub fn attach_where_it_runs(
         endpoint: DeviceEndpoint,
         source: &Session,
-        shown: &BTreeSet<crate::model::TerminalId>,
+        shown: &BTreeSet<TerminalId>,
+        closing: &BTreeSet<TerminalId>,
         wake: impl Fn(Wake) + Send + Sync + 'static,
-    ) -> Option<Self> {
+    ) -> Option<Result<Self, StillClosing>> {
         let socket = endpoint.socket_path().ok()?;
         let live = crate::control::ControlClient::connect(&socket)
             .and_then(|mut client| client.list_chats())
@@ -2001,18 +2006,26 @@ impl ClientHandle {
                 tracing::debug!(%error, "could not list where a refused chat runs");
             })
             .ok()?;
-        let chat = runs_as(source, &live, shown)?.clone();
         let wake: Arc<dyn Fn(Wake) + Send + Sync> = Arc::new(wake);
-        let id = chat.id;
-        let (handle, given) = Self::look(endpoint, chat, Some(AttachmentTarget::Exact), &wake)
-            .inspect_err(|failure| {
-                tracing::debug!(chat = %id, reason = %failure.message, "could not attach a chat where it runs");
-            })
-            .ok()?;
-        carries_on(&handle, source).then(|| {
-            given.store(true, Ordering::Release);
-            handle
-        })
+        let (ending, running): (Vec<_>, Vec<_>) =
+            runs_as(source, &live, shown).partition(|chat| closing.contains(&chat.id));
+        // One that ended or only reads the history can be listed beside it.
+        for chat in running {
+            match Self::look(endpoint, chat.clone(), Some(AttachmentTarget::Exact), &wake) {
+                Ok((handle, given))
+                    if carries_on(&handle, source)
+                        && handle.snapshot().read_only_reason.is_none() =>
+                {
+                    given.store(true, Ordering::Release);
+                    return Some(Ok(handle));
+                }
+                Ok(_) => {}
+                Err(failure) => {
+                    tracing::debug!(chat = %chat.id, reason = %failure.message, "could not attach a chat where it runs");
+                }
+            }
+        }
+        (!ending.is_empty()).then_some(Err(StillClosing))
     }
 
     /// Moves this idle conversation, saved as `source`, to `replacement`'s

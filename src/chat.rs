@@ -73,7 +73,7 @@ pub mod skills;
 #[allow(unused_imports)]
 use continuity::*;
 pub use continuity::{
-    OwnedCodexListener, is_account_recovery, is_confirmed_identity_update,
+    OwnedCodexListener, goes_on_as, is_account_recovery, is_confirmed_identity_update,
     is_first_stable_identity_update, is_prepared_resume, is_retained_resume_commit,
     is_retained_resume_successor, is_unstarted_resume_successor, is_upgrade_identity_learning,
     is_upgrade_recovery, recorded_codex_socket, runs_elsewhere, valid_acp_session_id,
