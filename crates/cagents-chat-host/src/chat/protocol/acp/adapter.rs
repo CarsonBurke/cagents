@@ -250,6 +250,12 @@ impl Acp {
                 Ok(step)
             }
             Command::SetPermissionMode { mode } => {
+                // Refused below, it goes on in a mode the person chose to
+                // leave.
+                let may_edit = self.subagents_may_edit;
+                if self.bypass && mode != BYPASS {
+                    self.subagents_may_edit = false;
+                }
                 if self.stage != Stage::Ready {
                     return Err(format!("{label} is still starting its conversation."));
                 }
@@ -258,9 +264,6 @@ impl Acp {
                 // crossing it starts the conversation again in a new one,
                 // once the running one is idle.
                 if (mode == BYPASS) != self.bypass {
-                    // Refused below, it goes on in a mode the person chose to
-                    // leave.
-                    let may_edit = std::mem::take(&mut self.subagents_may_edit);
                     if !self.restarts() {
                         return Err(if self.bypass {
                             format!(

@@ -8993,6 +8993,7 @@ fn bypassed_at_rest(home: &Path, arguments: &[&str]) -> (Acp, String) {
     acp.project_is_on();
     let project = home.join("project");
     std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::write(project.join("notes.md"), "a\n").unwrap();
     acp.cwd = project.to_str().unwrap().to_owned();
     let session = ready(&mut acp);
     acp.receive(update(
@@ -9051,8 +9052,14 @@ fn a_subagents_edits_are_approved_where_the_conversation_approves_everything() {
     let command = child_command(CHILD, "call_2", "make all", "pending");
     let step = acp.receive(asks(&session, "41", command)).unwrap();
     assert_eq!(answered_unasked(&step, "41"), None);
+    let project = std::path::PathBuf::from(&acp.cwd);
+    std::fs::write(project.join("notes.md"), "# Notes\na\nc\n").unwrap();
     for (id, path) in [("42", "notes.md"), ("43", ".worktrees/one/src/new.rs")] {
-        let edit = child_edit(&acp, id, path);
+        let mut edit = child_edit(&acp, id, path);
+        if !project.join(path).exists() {
+            edit["content"][0]["oldText"] = json!(null);
+        }
+        edit["rawInput"] = json!({"TargetFile": project.join(path), "Instruction": "Fix it."});
         let step = acp.receive(asks(&session, id, edit)).unwrap();
         assert_eq!(
             answered_unasked(&step, id),
@@ -9188,7 +9195,8 @@ fn a_subagents_edits_ask_where_they_are_more_than_edits_of_the_project() {
         ".Claude/settings.json",
         "/etc/hosts",
     ] {
-        let edit = child_edit(&acp, path, path);
+        let mut edit = child_edit(&acp, path, path);
+        edit["content"][0]["oldText"] = json!(null);
         asks_about(&mut acp, &session, edit, path);
     }
     std::fs::write(home.path().join("elsewhere/shared.md"), "a\n").unwrap();
@@ -9199,9 +9207,17 @@ fn a_subagents_edits_ask_where_they_are_more_than_edits_of_the_project() {
     .unwrap();
     let edit = child_edit(&acp, "shared", "shared.md");
     asks_about(&mut acp, &session, edit, "a file with another name");
-    std::fs::write(project.join("notes.md"), "a\n").unwrap();
     type Change = fn(&mut Value);
-    let changes: [(&str, Change); 15] = [
+    let changes: [(&str, Change); 18] = [
+        ("a file with text that it calls empty", |edit| {
+            edit["content"][0]["oldText"] = json!("");
+        }),
+        ("other text than the file has", |edit| {
+            edit["content"][0]["oldText"] = json!("z\n");
+        }),
+        ("a command that can't be read", |edit| {
+            edit["rawInput"] = json!({"command": "make", "args": {"target": "all"}});
+        }),
         ("a file replaced", |edit| {
             edit["content"][0]["oldText"] = json!(null);
         }),
@@ -9258,6 +9274,12 @@ fn a_subagents_edits_ask_where_they_are_more_than_edits_of_the_project() {
     let mut sparse = shown;
     sparse.as_object_mut().unwrap().remove("content");
     asks_about(&mut acp, &session, sparse, "a request that shows no change");
+    // Nor is what it leaves out unsaid.
+    let edit = child_edit(&acp, "ran", "notes.md");
+    let mut told = edit.clone();
+    told["rawInput"] = json!({"CommandLine": "make all"});
+    acp.receive(update(&session, told)).unwrap();
+    asks_about(&mut acp, &session, edit, "a command told of before");
     // Antigravity's own review left the edit to a person, as it said before
     // or says beside the call.
     let review = json!({"antigravity": {"autoReview": {"approved": false}}});

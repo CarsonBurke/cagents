@@ -23,6 +23,8 @@ pub(super) const MAX_CALLS: usize = 128;
 /// with a note, since every revision of a call resends all of it.
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_DIFFS: usize = 64;
+/// The largest file that is read to see whether a diff is about its text.
+const MAX_COMPARED: u64 = 4 * 1024 * 1024;
 /// The most of what an agent says about a call that its request repeats.
 const MAX_REASON: usize = 4 * 1024;
 
@@ -172,12 +174,52 @@ impl Calls {
             .is_none_or(|call| call.title.is_empty() && call.name.is_empty())
     }
 
-    /// Whether nobody refused the call `id`, and Antigravity's own review
-    /// never left it to a person.
-    pub fn may_go_unasked(&self, id: &str) -> bool {
-        self.calls
+    /// Whether the request `asked` about the call `id` itself shows every
+    /// change it would make, and makes them only to a project's own files in
+    /// `folder`: it runs, deletes and replaces nothing, and leaves alone what
+    /// tells Git or an agent what to run or to allow. Nothing told of the call
+    /// before says otherwise.
+    pub fn only_edits_in(&self, id: &str, asked: &Value, folder: &Path) -> bool {
+        let Some(known) = self
+            .calls
             .get(id)
-            .is_some_and(|call| !call.declined && !call.reviewed)
+            .filter(|call| !call.declined && !call.reviewed)
+            .and_then(|call| self.bodies.load(&call.body))
+        else {
+            return false;
+        };
+        let (Some(content), Ok(real)) =
+            (asked["content"].as_array(), std::fs::canonicalize(folder))
+        else {
+            return false;
+        };
+        let (_, changes, left_out, unread) = contents(content);
+        let changed = |path: &str| {
+            let path = folder.join(path);
+            changes.iter().any(|change| Path::new(&change.path) == path)
+        };
+        let input = known.input_value();
+        asked["kind"] == "edit"
+            && !changes.is_empty()
+            && left_out == 0
+            && unread == 0
+            && !unseen_line_breaks(content)
+            && changes.iter().all(|change| {
+                !change.patch_too_large && is_own_file(Path::new(&change.path), &real)
+            })
+            && content
+                .iter()
+                .filter(|block| block["type"] == "diff")
+                .all(replaces_nothing_unseen)
+            && known.locations_left_out == 0
+            && known.locations.iter().all(|path| changed(path))
+            && asked["locations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .all(|location| location["path"].as_str().is_some_and(changed))
+            && !may_run(&input)
+            && names_only(&input, false, &changed)
     }
 
     pub fn waiting(&mut self, id: &str, open: bool) {
@@ -973,49 +1015,40 @@ pub(super) fn reviewed(told: &Value) -> bool {
     !told["_meta"]["antigravity"]["autoReview"].is_null()
 }
 
-/// Whether a request's `call` itself shows every change it would make, and
-/// makes them only to a project's own files in `folder`: it runs, deletes and
-/// replaces nothing, and leaves alone what tells Git or an agent what to run
-/// or to allow.
-pub(super) fn only_edits_in(call: &Value, folder: &Path) -> bool {
-    if call["kind"] != "edit" || asked_command(&call["rawInput"]).is_some() {
+/// Whether the file a diff is about holds what the diff says it replaces, or
+/// nothing where it says that it adds the file. An agent calls a file new
+/// without saying whether there is one at its path already.
+fn replaces_nothing_unseen(diff: &Value) -> bool {
+    let (Some(path), Some(after)) = (diff["path"].as_str(), diff["newText"].as_str()) else {
         return false;
+    };
+    let there = std::fs::symlink_metadata(path);
+    match diff["oldText"].as_str() {
+        None | Some("") => there.map_or_else(
+            |error| error.kind() == std::io::ErrorKind::NotFound,
+            |file| file.is_file() && file.len() == 0,
+        ),
+        Some(before) => {
+            !after.is_empty()
+                && std::fs::metadata(path)
+                    .is_ok_and(|file| file.is_file() && file.len() <= MAX_COMPARED)
+                && std::fs::read_to_string(path).is_ok_and(|text| text.contains(before))
+        }
     }
-    let Some(content) = call["content"].as_array() else {
-        return false;
-    };
-    let (_, changes, left_out, unread) = contents(content);
-    let Ok(real) = std::fs::canonicalize(folder) else {
-        return false;
-    };
-    let in_sight = |change: &FileChange| {
-        !change.patch_too_large
-            && match change.kind {
-                // An agent calls a file new without saying whether there is
-                // one, which it would replace.
-                ChangeKind::Added => std::fs::symlink_metadata(&change.path)
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
-                ChangeKind::Updated => true,
-                _ => false,
-            }
-    };
-    let changed = |path: &str| {
-        let path = folder.join(path);
-        changes.iter().any(|change| Path::new(&change.path) == path)
-    };
-    !changes.is_empty()
-        && left_out == 0
-        && unread == 0
-        && !unseen_line_breaks(content)
-        && changes
-            .iter()
-            .all(|change| in_sight(change) && is_own_file(Path::new(&change.path), &real))
-        && call["locations"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .all(|location| location["path"].as_str().is_some_and(changed))
-        && names_only(&call["rawInput"], false, &changed)
+}
+
+/// Whether `input` holds a command, or something in a command's place that
+/// can't be read as one.
+fn may_run(input: &Value) -> bool {
+    match input {
+        Value::Null => false,
+        Value::Object(input) => ["CommandLine", "command", "cmd"].iter().any(|name| {
+            input
+                .get(*name)
+                .is_some_and(|command| !command.is_null() && command != "")
+        }),
+        _ => true,
+    }
 }
 
 /// Whether every file that `input` names is one that `changed` knows. `named`

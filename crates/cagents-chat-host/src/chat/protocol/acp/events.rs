@@ -343,8 +343,7 @@ impl Acp {
             && self
                 .subagents
                 .calls(&call_id)
-                .is_some_and(|calls| calls.may_go_unasked(&call_id))
-            && tools::only_edits_in(call, Path::new(&self.cwd))
+                .is_some_and(|calls| calls.only_edits_in(&call_id, call, Path::new(&self.cwd)))
         {
             tracing::debug!(call = %call_id, "Approved a subagent's edit as the conversation's own");
             step.writes.push(rpc::result(
