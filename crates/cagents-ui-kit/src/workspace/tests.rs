@@ -2254,6 +2254,32 @@ fn a_resize_keeps_each_neighbour_filled_or_not_until_it_ends() {
     assert_eq!(workspace.geometry().card(chat).unwrap().width(), 1_200.0);
 }
 
+/// The pane being resized is the one looked at, though another has the
+/// keyboard and keeps it.
+#[test]
+fn a_resize_shows_the_pane_it_resizes_and_leaves_the_focus() {
+    let mut workspace = workspace_with_widths(&[CardWidth::Fixed(500.0); 3], 800.0);
+    let [resized, _, focused] = [0, 1, 2].map(|index| workspace.cards()[index].id);
+    workspace.focus(resized).unwrap();
+    settled(&mut workspace);
+    workspace.focus(focused).unwrap();
+    // Read on from the first pane, while the last one has the keyboard.
+    workspace.begin_card_resize(resized);
+    workspace
+        .set_card_width(resized, CardWidth::Fixed(600.0))
+        .unwrap();
+    for finished in [false, true] {
+        if finished {
+            let _ = workspace.finish_card_resize(resized);
+        }
+        settled(&mut workspace);
+        let offset = workspace.camera().target();
+        let card = workspace.geometry().card(resized).unwrap();
+        assert!(card.start >= offset - 0.5 && card.end <= offset + 800.5);
+        assert_eq!(workspace.focused(), Some(focused));
+    }
+}
+
 fn settled(workspace: &mut Workspace) {
     for _ in 0..600 {
         if !workspace.is_animating() {

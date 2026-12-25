@@ -810,6 +810,8 @@ fn create_inner(
             direct_input: false,
             courier_steer: None,
             courier_refused_turn: None,
+            interrupted_turn: None,
+            closing: false,
             cursor: None,
             history_initialized: false,
             received_live_plan: false,
@@ -818,6 +820,7 @@ fn create_inner(
             queue_available: true,
             queue_delete_unsupported: false,
             queue_stale: false,
+            queue_empty: false,
             queue_listing: Vec::new(),
             queue_cursors: std::collections::BTreeSet::new(),
             skills_stale: false,
@@ -1023,9 +1026,6 @@ enum Pending {
         /// Only the reply's turn ID may promote one of these bounded frames.
         early: BTreeMap<String, EarlyNotification>,
         terminal_ids_overflowed: bool,
-        /// It carries a message steered into a turn that had ended, whose
-        /// sender waits for Codex's answer as for any steer's.
-        steered: bool,
     },
     /// Acknowledges the asynchronous start and triggers the existing
     /// history/context refresh. The provider reports the turn separately.
@@ -1043,6 +1043,8 @@ enum Pending {
         model: String,
         reasoning: Option<String>,
     },
+    /// The interrupt of this turn.
+    Interrupt(String),
     /// The person's steer of the turn, whose answer says whether Codex took
     /// the message.
     Steer,
@@ -1399,12 +1401,16 @@ struct Codex {
     ready: bool,
     attached: bool,
     direct_input: bool,
-    /// Codex's answer to the courier's last steer, until the actor takes it.
-    courier_steer: Option<Result<(), String>>,
+    /// What became of the courier's last steer, until the actor takes it.
+    courier_steer: Option<Result<(), crate::chat::runtime::Rejection>>,
     /// The turn that last refused a courier's steer, which is not asked
     /// again: Codex refuses a review or compaction turn for as long as it
     /// runs.
     courier_refused_turn: Option<String>,
+    /// The turn last sent a `turn/interrupt`, answered or not.
+    interrupted_turn: Option<String>,
+    /// The chat is closing, which interrupts every turn that still starts.
+    closing: bool,
     cursor: Option<String>,
     history_initialized: bool,
     received_live_plan: bool,
@@ -1414,6 +1420,8 @@ struct Codex {
     /// The app-server has a queue but no way to take a message out of it.
     queue_delete_unsupported: bool,
     queue_stale: bool,
+    /// Whether the queue was last listed to its end and held nothing.
+    queue_empty: bool,
     queue_listing: Vec<chat::QueuedMessage>,
     queue_cursors: std::collections::BTreeSet<String>,
     /// Whether the catalog was invalidated again while a request for it was

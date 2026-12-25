@@ -52,6 +52,7 @@ mod command_rollback;
 pub(super) mod command_runs;
 mod command_schema;
 mod commands;
+mod damaged;
 pub(super) use automations::{
     AccountRoute, AccountWait, CANCEL_WAITING, Claimed, SlotRetry, UnsentRun,
 };
@@ -471,9 +472,49 @@ impl Registry {
 
     /// Opens the registry in this installation's data directory.
     pub(crate) fn open() -> Result<Self, String> {
-        let dirs = crate::instance::project_dirs()
-            .ok_or_else(|| "the data directory is unavailable".to_owned())?;
-        Self::at(&dirs.data_dir().join("workspace-model.sqlite3"))
+        let path = Self::installed_path()?;
+        crate::damaged_database::finish(&path).map_err(|error| error.to_string())?;
+        Self::at(&path)
+    }
+
+    /// As [`Self::open`], but replaces a damaged registry by what can still be
+    /// read of it. Nothing else may have it open.
+    pub(crate) fn open_or_repair() -> Result<Self, String> {
+        Self::open_or_repair_at(&Self::installed_path()?)
+    }
+
+    fn open_or_repair_at(path: &Path) -> Result<Self, String> {
+        crate::damaged_database::finish(path).map_err(|error| error.to_string())?;
+        if crate::damaged_database::noted(path).is_some()
+            && let Err(error) = damaged::repair(path)
+        {
+            // It may have worked until now, so a full disk that keeps it from
+            // being replaced needn't keep the service from starting. Only one
+            // whose replacement began can't be opened.
+            tracing::error!(%error, "the damaged workspace registry could not be replaced");
+            crate::damaged_database::finish(path).map_err(|error| error.to_string())?;
+        }
+        Self::at(path).or_else(|error| {
+            // A registry that isn't there has nothing to look at.
+            if path.exists() && damaged::repair(path)? {
+                Self::at(path)
+            } else {
+                Err(error)
+            }
+        })
+    }
+
+    /// Has the next start repair this installation's registry if it is
+    /// damaged, which one that reads only its sound pages wouldn't find.
+    pub(crate) fn look_for_damage() -> Result<(), String> {
+        let path = Self::installed_path()?;
+        if let Some(damage) =
+            crate::damaged_database::find(&path).map_err(|error| error.to_string())?
+        {
+            tracing::error!(%damage, "the workspace registry is damaged; the next start repairs it");
+            crate::damaged_database::note(&path);
+        }
+        Ok(())
     }
 
     /// Opens or creates the registry at `path`.
