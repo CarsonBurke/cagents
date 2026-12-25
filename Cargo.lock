@@ -1542,6 +1542,7 @@ dependencies = [
 name = "cagents-window-keeper"
 version = "0.0.0"
 dependencies = [
+ "cagents-os",
  "libc",
  "serde_json",
 ]
