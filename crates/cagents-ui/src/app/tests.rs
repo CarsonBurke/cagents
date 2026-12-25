@@ -5622,18 +5622,9 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
             .all(workspace_navigation_blocked_during_save)
     );
 
-    let repository = GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap();
-    let key = crate::github::PullRequestKey::new(repository, 45).unwrap();
-    assert!(completion_navigates(&Message::PullRequestCreated {
-        dialog: Box::new(pull_request_test_dialog()),
-        generation: 0,
-        result: Ok(PullRequestCreationOutcome::Created {
-            key,
-            url: Url::parse("https://github.com/owner/repo/pull/45").unwrap(),
-            pull_request: None,
-            normalization_warning: None,
-        }),
-    }));
+    assert!(completion_navigates(&Message::OpenCreatedPullRequest(
+        Url::parse("https://github.com/owner/repo/pull/45").unwrap(),
+    )));
     assert!(!completion_navigates(&Message::ExternalLinkOpened(Ok(()))));
 }
 
@@ -6043,8 +6034,15 @@ fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
     assert_eq!(open(&mut app, &blank).retry_confirmation, Some(false));
     drop(app.update(Message::PullRequestTitleChanged("Follow up".into())));
     drop(app.update(pull_request_completion(&app, &dialog, created())));
+    assert!(
+        app.deferred_navigation.is_empty(),
+        "the answer doesn't wait"
+    );
     let changed = app.dialogs.pull_request.clone().unwrap();
     assert_eq!(changed.title, "Follow up");
+    let url = Url::parse("https://github.com/owner/repo/pull/1").unwrap();
+    drop(app.update(Message::OpenCreatedPullRequest(url)));
+    assert_eq!(app.deferred_navigation.len(), 1, "its page does");
     assert_eq!(changed.retry_confirmation, None);
     assert!(!app.unsent_text().pull_requests[0].sent);
     // Opened again and left as it was sent, it goes with its dialog.

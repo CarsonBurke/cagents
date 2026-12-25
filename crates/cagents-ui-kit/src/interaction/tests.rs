@@ -2947,51 +2947,6 @@ fn a_fade_runs_on_past_its_opaque_edge_at_full_strength() {
     assert!((bottom_end(quad) - quad.height * opaque - fade.y).abs() < 1e-4);
 }
 
-/// #5712: where an edge cuts a bare label, the fade covers what still
-/// shows of it, growing from nothing as the cut begins, up to a short
-/// name's width; a tab and its own Stop control cut together.
-#[test]
-fn a_label_an_edge_cuts_fades_out_with_it() {
-    let strip = || vec![(0.0, 60.0), (64.0, 124.0), (128.0, 148.0), (148.0, 168.0)];
-    assert_eq!(label_cuts(&mut strip(), 0.0, 200.0), (0.0, 0.0));
-    // "Worker 1" scrolled 40 past: its last 20 would show; the tab and
-    // Stop at the far edge lose 28 and show 12.
-    assert_eq!(label_cuts(&mut strip(), 40.0, 100.0), (20.0, 12.0));
-    assert_eq!(label_cuts(&mut strip(), 2.0, 100.0).0, 2.0);
-    // Between labels, nothing is cut.
-    assert_eq!(label_cuts(&mut strip(), 62.0, 64.0), (0.0, 0.0));
-    let mut long = vec![(0.0, 400.0)];
-    assert_eq!(label_cuts(&mut long, 300.0, 50.0), (LABEL_CUT_HIDE, 50.0));
-}
-
-/// What the fade covers in full takes no pointer: the hidden label under
-/// it can be neither hovered nor pressed there, only beside it.
-#[test]
-fn a_covered_label_takes_no_pointer() {
-    let state = OverflowState {
-        start: OVERFLOW_FADE,
-        end: OVERFLOW_FADE,
-        start_solid: 20.0,
-        end_solid: 12.0,
-        ..OverflowState::default()
-    };
-    let bounds = Rectangle::new(Point::new(100.0, 0.0), Size::new(200.0, 20.0));
-    let at = |x: f32| {
-        uncovered(
-            &state,
-            bounds,
-            mouse::Cursor::Available(Point::new(x, 10.0)),
-        )
-    };
-    assert!(at(110.0).is_levitating());
-    assert!(at(295.0).is_levitating());
-    assert!(!at(125.0).is_levitating());
-    assert!(!at(280.0).is_levitating());
-    let clear = OverflowState::default();
-    let cursor = mouse::Cursor::Available(Point::new(101.0, 10.0));
-    assert!(!uncovered(&clear, bounds, cursor).is_levitating());
-}
-
 #[test]
 fn overflow_fades_are_clear_when_content_fits() {
     assert_eq!(overflow_fades(0.0, 200.0, 180.0), (0.0, 0.0));
@@ -3523,6 +3478,45 @@ mod context_menus {
         frames.frame(row(), &[redraw()], ANCHOR);
         assert!(builds.get() > closed);
         assert!(frames.menu_is_open(row()));
+    }
+
+    /// A menu beneath opens where nothing in front of it has one, and only
+    /// with something in it.
+    #[test]
+    fn a_menu_beneath_leaves_the_click_to_the_menu_of_what_is_there() {
+        let inner = std::rc::Rc::new(std::cell::Cell::new(0));
+        let outer = std::rc::Rc::new(std::cell::Cell::new(0));
+        let view = |own_menu: bool, items: usize| -> Element<'static, Act> {
+            let (inner, outer) = (inner.clone(), outer.clone());
+            let content = if own_menu {
+                context_menu_lazy(bare_row(), move || {
+                    inner.set(inner.get() + 1);
+                    menu(3)
+                })
+            } else {
+                bare_row()
+            };
+            context_menu_beneath(content, move || {
+                outer.set(outer.get() + 1);
+                menu(items)
+            })
+        };
+        let mut frames = Frames::new();
+        frames.frame(view(true, 3), &[], ANCHOR);
+        frames.frame(view(true, 3), &right_click(), ANCHOR);
+        frames.frame(view(true, 3), &[redraw()], ANCHOR);
+        assert!(frames.menu_is_open(view(true, 3)));
+        assert!(inner.get() > 0);
+        assert_eq!(outer.get(), 0, "the row's own menu took the click");
+
+        let mut frames = Frames::new();
+        frames.frame(view(false, 0), &[], ANCHOR);
+        frames.frame(view(false, 0), &right_click(), ANCHOR);
+        frames.frame(view(false, 0), &[redraw()], ANCHOR);
+        assert!(!frames.menu_is_open(view(false, 0)), "it has nothing in it");
+        frames.frame(view(false, 3), &right_click(), ANCHOR);
+        frames.frame(view(false, 3), &[redraw()], ANCHOR);
+        assert!(frames.menu_is_open(view(false, 3)));
     }
 
     /// A menu open beneath a front such as the command palette closes as

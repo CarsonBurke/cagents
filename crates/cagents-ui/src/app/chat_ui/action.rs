@@ -644,6 +644,10 @@ pub enum Action {
     ),
     SelectionRequested(Target, Option<selection::CopyRequest>),
     SelectionPrepared(Target, selection::Prepared),
+    /// Copies what is selected in the transcript, or quotes it in the message.
+    TakeSelection(Target, selection::Purpose),
+    /// Puts words of the conversation in the message, to write about.
+    QuoteWords(Target, String),
     FindResume(Target, find_navigation::Intent),
     FindExpired(Target, find_navigation::Intent),
     FindIndexed(
@@ -750,6 +754,9 @@ pub enum Action {
     /// A key that must not answer a request or act in its place: one held
     /// down, pressed with others, or pressed again right after it did.
     RequestKeyIgnored,
+    /// A control that had the keyboard went and the composer has it, which
+    /// ignores a second press of the same key until it hears it is time.
+    ComposerRests,
     Choice(Target, String, String, String),
     Answer(Box<AnswerSubmission>),
     /// Turns answering its prompts off, or back on, for the conversation
@@ -1216,6 +1223,8 @@ impl Action {
             Self::FindHighlighted(..) => "FindHighlighted",
             Self::SelectionRequested(..) => "SelectionRequested",
             Self::SelectionPrepared(..) => "SelectionPrepared",
+            Self::TakeSelection(..) => "TakeSelection",
+            Self::QuoteWords(..) => "QuoteWords",
             Self::FindResume(..) => "FindResume",
             Self::FindExpired(..) => "FindExpired",
             Self::FindIndexed(..) => "FindIndexed",
@@ -1265,6 +1274,7 @@ impl Action {
             Self::RevealRequestAnswer(..) => "RevealRequestAnswer",
             Self::LinkCardClosed(..) => "LinkCardClosed",
             Self::RequestKeyIgnored => "RequestKeyIgnored",
+            Self::ComposerRests => "ComposerRests",
             Self::Choice(..) => "Choice",
             Self::Answer(..) => "Answer",
             Self::PromptAnswering(..) => "PromptAnswering",
@@ -1545,6 +1555,7 @@ impl Action {
             | Self::Dropped(target, _)
             | Self::RemoveAttachment(target, ..)
             | Self::Quote(target, _)
+            | Self::QuoteWords(target, _)
             | Self::RemoveQuote(target, ..)
             | Self::ComposerUndo(target, _)
             | Self::TakeBackQueued(target, _)

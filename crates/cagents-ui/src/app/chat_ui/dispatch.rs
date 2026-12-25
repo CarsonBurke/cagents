@@ -2138,8 +2138,22 @@ impl Cagents {
                 return self.find_room_changed(target, room, list);
             }
             Action::FindRoomSettled(target) => return self.find_room_settled(target),
-            Action::FindRetry(target) => return self.retry_find(target),
-            Action::FindTryAgain(target) => return self.try_whole_find_again(target),
+            // The button goes while it searches again, and the keyboard goes
+            // to the field, as from the other buttons beside it.
+            Action::FindRetry(target) => {
+                return Task::batch([
+                    self.retry_find(target),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                        .map(cosmic::Action::App),
+                ]);
+            }
+            Action::FindTryAgain(target) => {
+                return Task::batch([
+                    self.try_whole_find_again(target),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                        .map(cosmic::Action::App),
+                ]);
+            }
             Action::FindWhole(target, epoch, ask, found) => {
                 return self.find_whole(target, epoch, ask, found);
             }
@@ -4195,10 +4209,21 @@ impl Cagents {
                         })
                         .map(cosmic::Action::App);
                     }
-                    _ => return iced::widget::operation::focus(composer).map(cosmic::Action::App),
+                    _ => {
+                        runtime.rest_composer_keys();
+                        return iced::widget::operation::focus(composer).map(cosmic::Action::App);
+                    }
                 }
             }
             Action::Quote(target, quote) => self.quote_in_draft(target, &quote),
+            Action::TakeSelection(target, purpose) => {
+                return self
+                    .chat_runtime(target)
+                    .map_or_else(Task::none, |runtime| runtime.take_selection(purpose));
+            }
+            Action::QuoteWords(target, words) => {
+                return self.quote_words_in_draft(target, &words);
+            }
             Action::RemoveQuote(target, index, removal) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
@@ -4211,7 +4236,10 @@ impl Cagents {
                 let next = runtime.composer.quotes().len().checked_sub(1);
                 let focused = match (removal, next) {
                     (Removal::Key, Some(last)) => view::quote_tile_id(target.card, index.min(last)),
-                    _ => card_control_id(target.card, "chat-composer"),
+                    _ => {
+                        runtime.rest_composer_keys();
+                        card_control_id(target.card, "chat-composer")
+                    }
                 };
                 return iced::widget::operation::focus(focused).map(cosmic::Action::App);
             }
@@ -4665,6 +4693,8 @@ impl Cagents {
                 }
             }
             Action::RequestKeyIgnored => {}
+            // Being heard is enough: it starts the wait for the composer.
+            Action::ComposerRests => {}
             Action::PromptAnswering(target, enabled) => {
                 let Some(runtime) = self.chat_runtime(target) else {
                     return Task::none();
@@ -4703,7 +4733,8 @@ impl Cagents {
                 // Sent as the reader's own message would be, so it is routed,
                 // queued or refused the same way, and a refusal leaves it in
                 // the composer to send.
-                return self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
+                let sent = self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
+                return Task::batch([sent, self.key_goes_to_composer(target.card)]);
             }
             Action::SendUnanswered(target) => return self.send_unanswered_again(target),
             Action::TryAgain(target) => return self.try_reply_again(target),
