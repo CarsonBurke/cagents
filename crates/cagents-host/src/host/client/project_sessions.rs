@@ -63,6 +63,7 @@ pub(super) fn remove_worktree(
             removal.ensure_directories_current().map_err(refusal)
         })?;
     }
+    reservation.end_fetches(host);
     reservation.ensure_unoccupied(host).map_err(refusal)?;
     removal
         .remove(deadline, || {

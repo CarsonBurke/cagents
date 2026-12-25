@@ -13,7 +13,8 @@ use cagents::process::{
     CommandSpec, ProcessFailure, ProcessOutput, SystemProcessExecutor, clock::BootInstant,
 };
 use cagents::repository::{
-    MentionFilesRead, MentionFilesUnavailable, PullHow, ReviewFailure, editor_file::SaveExpectation,
+    MentionFilesRead, MentionFilesUnavailable, PullHow, REVIEW_FETCH_LIMIT, ReviewFailure,
+    editor_file::SaveExpectation,
 };
 use std::{
     os::fd::BorrowedFd,
@@ -176,16 +177,20 @@ fn repository(
     // the file holds before it replaces it.
     let lock = match &request {
         RepositoryRequest::WriteFile(write) => Some(mutation_lock(worktree.join(&write.path))),
+        // A review's fetch may take minutes. It changes only the review's own
+        // refs, for which reviews take turns by themselves.
+        RepositoryRequest::Review { .. } => None,
         _ => selected.as_ref().map(|_| mutation_lock(worktree)),
     };
     // The window's wait began before this one's, so a change's limits do too.
     // A read does no harm late, and may come on a connection idle for long.
-    let since = if request.mutates() {
-        asked
+    let limits = if cancellation.is_some() {
+        DeadlineExecutor::for_change(&request, asked)
+    } else if request.mutates() {
+        DeadlineExecutor::for_request(&request, asked)
     } else {
-        BootInstant::now()
+        DeadlineExecutor::for_request(&request, BootInstant::now())
     };
-    let limits = DeadlineExecutor::for_request(&request, since);
     let _guard = match (&lock, cancellation) {
         (Some(lock), Some(cancellation)) => match lock_unless(lock, cancellation) {
             Some(guard) => Some(guard),
@@ -194,7 +199,7 @@ fn repository(
         (Some(lock), None) => Some(lock.lock().unwrap_or_else(PoisonError::into_inner)),
         (None, _) => None,
     };
-    if lock.is_some()
+    if selected.is_some()
         && limits
             .as_ref()
             .is_some_and(DeadlineExecutor::waited_too_long)
@@ -364,6 +369,24 @@ fn is_join(command: &CommandSpec) -> bool {
 }
 
 impl DeadlineExecutor {
+    /// The limits for a change that its window can cancel, and has waited for
+    /// since then. For a review's fetch, it waits longer than for anything
+    /// else, as long as one here may take.
+    fn for_change(request: &RepositoryRequest, since: BootInstant) -> Option<Self> {
+        let limits = Self::for_request(request, since)?;
+        if !request.fetches_for_review() {
+            return Some(limits);
+        }
+        // What is left names what was fetched.
+        let deadline = since + REVIEW_FETCH_LIMIT + std::time::Duration::from_secs(15);
+        Some(Self {
+            deadline,
+            latest_start: deadline - REVIEW_FETCH_LIMIT / 2,
+            per_command: REVIEW_FETCH_LIMIT,
+            ..limits
+        })
+    }
+
     /// The limits for `request`, when it may take long. Each fits within the
     /// two minutes that the window waits for the device's answer, which it has
     /// done `since` then.

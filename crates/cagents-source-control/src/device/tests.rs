@@ -1778,3 +1778,97 @@ fn every_change_of_a_checkout_ends_before_its_window_gives_up() {
         assert!(limits.deadline < given_up, "{what}");
     }
 }
+
+/// A checkout whose remote answers a fetch by writing its process down in
+/// `.git/pids` and then nothing, and the fetch of a pull request from it.
+#[cfg(target_os = "linux")]
+fn review_from_silent_remote() -> (tempfile::TempDir, PathBuf, RepositoryRequest) {
+    use cagents::repository::{Oid, PullRequestFetch, ReviewOperation, ValidatedBranchName};
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(directory.path()).unwrap();
+    let root = base.join("checkout");
+    let upstream = base.join("upstream");
+    for repository in [&root, &upstream] {
+        std::fs::create_dir(repository).unwrap();
+        git_output(repository, &["init", "-q", "--template="]);
+    }
+    let serve = base.join("serve");
+    std::fs::write(
+        &serve,
+        format!(
+            "#!/bin/sh\necho $$ > {root}/.git/pids.new\nmv {root}/.git/pids.new {root}/.git/pids\nexec sleep 90\n",
+            root = root.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&serve, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (key, value) in [
+        ("remote.origin.url", &upstream),
+        ("remote.origin.uploadpack", &serve),
+    ] {
+        git_output(&root, &["config", key, value.to_str().unwrap()]);
+    }
+    let request = RepositoryRequest::Review {
+        worktree: root.clone(),
+        operation: ReviewOperation::FetchRange(PullRequestFetch {
+            remote: "origin".into(),
+            number: 7,
+            base_branch: ValidatedBranchName::parse("main").unwrap(),
+            base: None,
+            head: Oid::parse("a".repeat(40)).unwrap(),
+        }),
+    };
+    (directory, root, request)
+}
+
+/// Leaving a review ends its fetch on the device. Meanwhile the checkout's
+/// other changes don't wait for it, nor it for them.
+#[cfg(target_os = "linux")]
+#[test]
+fn leaving_a_review_ends_its_fetch_which_holds_nothing_up() {
+    use cagents::process::ProcessFailureKind;
+
+    let (_directory, root, request) = review_from_silent_remote();
+    let lock = mutation_lock(root.clone());
+    let committing = lock.lock().unwrap();
+    let reply = cancelled_in_its_hook(&root, &request);
+    drop(committing);
+    let Err(ReviewFailure::Process(failure)) = reply.into_review().unwrap() else {
+        panic!("the fetch was ended");
+    };
+    assert_eq!(failure.kind, ProcessFailureKind::Cancelled);
+}
+
+/// A device's fetch for a review may run as long as one here, for a window
+/// that waits for it that long. An older window gives up after two minutes.
+#[test]
+fn a_reviews_fetch_gets_the_time_it_gets_here() {
+    use cagents::device_service::repository_change::REVIEW_FETCH_WITHIN;
+    use cagents::repository::{Oid, PullRequestFetch, ReviewOperation, ValidatedBranchName};
+
+    let review = |operation| RepositoryRequest::Review {
+        worktree: "/srv/demo".into(),
+        operation,
+    };
+    let fetch = review(ReviewOperation::FetchRange(PullRequestFetch {
+        remote: "origin".into(),
+        number: 7,
+        base_branch: ValidatedBranchName::parse("main").unwrap(),
+        base: None,
+        head: Oid::parse("a".repeat(40)).unwrap(),
+    }));
+    assert!(fetch.stoppable());
+    assert!(!review(ReviewOperation::Remotes).stoppable());
+
+    let now = BootInstant::now();
+    let limits = DeadlineExecutor::for_change(&fetch, now).unwrap();
+    assert_eq!(limits.per_command, REVIEW_FETCH_LIMIT);
+    assert!(limits.review, "its commands stay confined");
+    assert!(limits.deadline > now + REVIEW_FETCH_LIMIT);
+    assert!(limits.deadline < now + REVIEW_FETCH_WITHIN);
+
+    let limits = DeadlineExecutor::for_request(&fetch, now).unwrap();
+    assert!(limits.deadline < now + cagents::control::DEVICE_OPERATION_DEADLINE);
+}

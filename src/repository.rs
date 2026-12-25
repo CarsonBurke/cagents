@@ -113,7 +113,9 @@ pub use request::{
     Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, Stash,
     UNREADABLE_REQUEST, predates_request,
 };
-pub use review::{PictureBytes, PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
+pub use review::{
+    PictureBytes, PullRequestGit, REVIEW_FETCH_LIMIT, ReviewAnswer, ReviewFailure, ReviewOperation,
+};
 mod pr_checkout;
 mod pr_creation;
 #[cfg(any(test, feature = "test-support"))]
@@ -2304,9 +2306,15 @@ type Registry = Arc<Mutex<BTreeMap<PathBuf, Registered>>>;
 #[derive(Debug, Clone, Default)]
 pub struct MutationLocks(Registry);
 
-/// Serializes [`RepositoryService::fetch_pull_request_range`] per repository.
-/// The service is constructed per call, so the registry lives for the process.
+/// Serializes [`RepositoryService::fetch_pull_request_range`] per pull request
+/// of a repository, by its [`pull_request_lock`]. The service is constructed per call, so the registry lives for the process.
 static PULL_REQUEST_FETCH_LOCKS: LazyLock<MutationLocks> = LazyLock::new(MutationLocks::new);
+
+/// What [`PULL_REQUEST_FETCH_LOCKS`] knows pull request `number` by: where its
+/// private refs are.
+fn pull_request_lock(common_dir: &Path, number: u64) -> PathBuf {
+    common_dir.join(format!("{PULL_REQUEST_REF_NAMESPACE}/{number}"))
+}
 
 /// Fetches of tracking branches running in this process. Two of one
 /// repository would update the same ones, and Git fails the one that comes

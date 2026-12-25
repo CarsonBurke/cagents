@@ -126,9 +126,8 @@ const REVIEW_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 /// When a review's read counts as hung. It fetches the pull request's commits
 /// as well as asking GitHub, which in a large repository or over a slow
 /// connection takes longer than [`crate::live_read::ABANDON_AFTER`]. The
-/// fetch ends itself after four minutes here and two on a device, and every
-/// other command after two, so this mostly catches a read that never comes
-/// back.
+/// fetch ends itself after four minutes, and every other command after two, so
+/// this mostly catches a read that never comes back.
 const REVIEW_LOAD_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 /// How many lines a pull request title may wrap to before it is elided.

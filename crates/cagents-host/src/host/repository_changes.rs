@@ -8,7 +8,8 @@
 use crate::{device_service::repository_change::Cancel, process::CancellationToken};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -20,14 +21,30 @@ const MAX_EARLY: usize = 64;
 /// connection is closed.
 const REMEMBER_FOR: Duration = Duration::from_secs(5 * 60);
 
+/// How long a fetch told to end is waited for. Git gets a moment to clean up
+/// before it is killed.
+const FETCH_ENDS_WITHIN: Duration = Duration::from_secs(3);
+
 #[derive(Default)]
-pub(in crate::host) struct RepositoryChanges(Mutex<Changes>);
+pub(in crate::host) struct RepositoryChanges {
+    changes: Mutex<Changes>,
+    fetch_over: Condvar,
+}
 
 #[derive(Default)]
 struct Changes {
     running: HashMap<Uuid, CancellationToken>,
     early: VecDeque<(Uuid, Instant)>,
     checkouts: usize,
+    fetches: HashMap<Uuid, Fetch>,
+}
+
+/// A pull request being fetched for its review.
+struct Fetch {
+    worktree: PathBuf,
+    cancellation: CancellationToken,
+    /// Why this computer ended it, for its window.
+    ended: Option<&'static str>,
 }
 
 /// A change that can be cancelled until this is dropped.
@@ -41,9 +58,16 @@ pub(in crate::host) struct Running {
 #[must_use = "the checkout counts as over when this is dropped"]
 pub(in crate::host) struct CheckingOut(Arc<RepositoryChanges>);
 
+/// A pull request being fetched for its review, until this is dropped.
+#[must_use = "the fetch counts as over when this is dropped"]
+pub(in crate::host) struct Fetching {
+    changes: Arc<RepositoryChanges>,
+    operation: Uuid,
+}
+
 impl RepositoryChanges {
     fn changes(&self) -> MutexGuard<'_, Changes> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.changes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Registers `operation`, already cancelled if its cancel came first, or
@@ -77,6 +101,64 @@ impl RepositoryChanges {
 
     pub(in crate::host) fn checking_out(&self) -> bool {
         self.changes().checkouts > 0
+    }
+
+    /// Registers `running` as a review's fetch in `worktree`, which holds
+    /// neither the control gate nor anything else up: whatever can't have it
+    /// ends it. The caller holds shared admission, as for [`Self::check_out`].
+    pub(in crate::host) fn fetch(
+        self: &Arc<Self>,
+        running: &Running,
+        worktree: PathBuf,
+    ) -> Fetching {
+        self.changes().fetches.insert(
+            running.operation,
+            Fetch {
+                worktree,
+                cancellation: running.cancellation.clone(),
+                ended: None,
+            },
+        );
+        Fetching {
+            changes: Arc::clone(self),
+            operation: running.operation,
+        }
+    }
+
+    pub(in crate::host) fn fetches_in(&self, inside: impl Fn(&Path) -> bool) -> Vec<Uuid> {
+        // Asked outside the lock, since it may read the disk.
+        let fetches: Vec<_> = self
+            .changes()
+            .fetches
+            .iter()
+            .map(|(operation, fetch)| (*operation, fetch.worktree.clone()))
+            .collect();
+        fetches
+            .into_iter()
+            .filter(|(_, worktree)| inside(worktree))
+            .map(|(operation, _)| operation)
+            .collect()
+    }
+
+    /// Ends the fetches `inside` accepts, whose windows hear `why`, and waits
+    /// for them, though not for one that Git doesn't let go of.
+    pub(in crate::host) fn end_fetches(&self, why: &'static str, inside: impl Fn(&Path) -> bool) {
+        let ending = self.fetches_in(inside);
+        let mut changes = self.changes();
+        for operation in &ending {
+            if let Some(fetch) = changes.fetches.get_mut(operation) {
+                fetch.ended.get_or_insert(why);
+                fetch.cancellation.cancel();
+            }
+        }
+        drop(
+            self.fetch_over
+                .wait_timeout_while(changes, FETCH_ENDS_WITHIN, |changes| {
+                    ending
+                        .iter()
+                        .any(|operation| changes.fetches.contains_key(operation))
+                }),
+        );
     }
 
     pub(in crate::host) fn cancel(&self, operation: Uuid) -> Cancel {
@@ -113,6 +195,20 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         self.changes.changes().running.remove(&self.operation);
+    }
+}
+
+impl Fetching {
+    /// Why this computer ended the fetch, if it did.
+    pub(in crate::host) fn ended(&self) -> Option<&'static str> {
+        self.changes.changes().fetches.get(&self.operation)?.ended
+    }
+}
+
+impl Drop for Fetching {
+    fn drop(&mut self) {
+        self.changes.changes().fetches.remove(&self.operation);
+        self.changes.fetch_over.notify_all();
     }
 }
 
@@ -176,6 +272,33 @@ mod tests {
         assert!(changes.checking_out());
         drop(second);
         assert!(!changes.checking_out());
+    }
+
+    #[test]
+    fn only_the_fetches_in_the_way_are_ended_and_waited_for() {
+        let changes = Arc::new(RepositoryChanges::default());
+        let [here, elsewhere] = ["/here", "/elsewhere"].map(|worktree| {
+            let running = changes.begin(Uuid::new_v4()).unwrap();
+            let fetching = changes.fetch(&running, worktree.into());
+            (running, fetching)
+        });
+        assert_eq!(changes.fetches_in(|_| true).len(), 2);
+        std::thread::scope(|scope| {
+            let ending = scope.spawn(|| {
+                changes.end_fetches("It is in the way.", |worktree| {
+                    worktree == Path::new("/here")
+                });
+                changes.fetches_in(|_| true).len()
+            });
+            while !here.0.cancellation().is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(here.1.ended(), Some("It is in the way."));
+            drop(here);
+            assert_eq!(ending.join().unwrap(), 1, "it waited for the other to end");
+        });
+        assert!(!elsewhere.0.cancellation().is_cancelled());
+        assert_eq!(elsewhere.1.ended(), None);
     }
 
     #[test]
