@@ -40,7 +40,10 @@ impl Retention {
 
     fn terminal(&self, original: &TerminalSession) -> bool {
         self.0.as_ref().is_some_and(|record| {
-            original.continuity.live_proof().as_ref() == Some(&record.source)
+            original
+                .continuity
+                .live_proof()
+                .is_none_or(|proof| proof == record.source)
                 && record.terminals.contains(&original.id)
         })
     }
@@ -273,7 +276,10 @@ impl VerifiedView {
     }
 
     pub(crate) fn paused_terminal(&self, original: &TerminalSession) -> bool {
-        original.continuity.live_proof().as_ref() == Some(&self.record.source)
+        original
+            .continuity
+            .live_proof()
+            .is_none_or(|proof| proof == self.record.source)
             && self.record.paused_terminals.contains(&original.id)
             && self.retained.terminal(original)
             && self
@@ -1003,6 +1009,61 @@ pub(super) mod tests {
             &[fixture.current.clone()], &Default::default(), Some(&view), None),
             crate::update::recovery::Outcome::Unverified { missing, .. } if missing.contains(&terminal.id))
         );
+    }
+
+    #[test]
+    fn a_terminal_that_had_finished_before_an_interrupted_update_can_be_verified() {
+        let mut fixture = Fixture::new(Provider::Claude, true);
+        let finished = TerminalDescriptor::relaunchable(
+            TerminalId::new(),
+            fixture.record.census.terminals[0].launch.clone(),
+            None,
+        )
+        .session;
+        fixture.record.census.terminals.push(finished.clone());
+        fixture.record.paused_terminals.push(finished.id);
+        fixture
+            .retained
+            .0
+            .as_mut()
+            .unwrap()
+            .terminals
+            .push(finished.id);
+        let bound = bound_capture_path(&fixture.checkpoint, &fixture.record.checkpoint_hash);
+        let mut capture: CapturedCensus =
+            serde_json::from_slice(&fs::read(&bound).unwrap()).unwrap();
+        capture.census = fixture.record.census.clone();
+        write_private(&bound, &serde_json::to_vec(&capture).unwrap());
+        fixture.save();
+
+        let compare = |fixture: &Fixture| {
+            let live = [fixture.current.clone()];
+            let view = fixture.load(&live).unwrap().unwrap();
+            crate::update::recovery::compare_with_recovery(
+                &root_census(fixture),
+                &proof("successor"),
+                &fixture.record.adopted_terminal_descriptors,
+                &live,
+                &Default::default(),
+                Some(&view),
+                None,
+            )
+        };
+        let outcome = compare(&fixture);
+        assert!(
+            matches!(&outcome, crate::update::recovery::Outcome::Usable { paused_terminals, .. }
+                if *paused_terminals == [finished.id]),
+            "{outcome:?}"
+        );
+        let marked = fixture.retained.clone();
+        fixture.retained.0.as_mut().unwrap().terminals.clear();
+        assert!(matches!(
+            compare(&fixture),
+            crate::update::recovery::Outcome::Unverified { missing, .. }
+                if missing == [finished.id]
+        ));
+        fixture.retained = marked;
+        assert!(fixture.archive().archive_path.exists());
     }
 
     #[test]

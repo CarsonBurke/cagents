@@ -1,0 +1,160 @@
+{
+  "client": {
+    "Container": "cagents::device_service::worktree_removal::Request"
+  },
+  "server": {
+    "Container": "cagents::device_service::worktree_removal::Reply"
+  },
+  "containers": {
+    "cagents::device_service::worktree_removal::CheckOutcome": {
+      "Enum": [
+        [
+          "Removable",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::worktree_removal::CheckoutIdentity"
+            }
+          }
+        ],
+        [
+          "Refused",
+          {
+            "Newtype": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::device_service::worktree_removal::CheckoutIdentity": {
+      "Struct": [
+        [
+          "checkout_path",
+          "Str"
+        ],
+        [
+          "checkout_device",
+          "U64"
+        ],
+        [
+          "checkout_inode",
+          "U64"
+        ],
+        [
+          "gitfile",
+          {
+            "Container": "cagents_os::fs_safety::FileRevision"
+          }
+        ],
+        [
+          "common_dir",
+          "Str"
+        ],
+        [
+          "common_device",
+          "U64"
+        ],
+        [
+          "common_inode",
+          "U64"
+        ],
+        [
+          "admin_dir",
+          "Str"
+        ],
+        [
+          "admin_device",
+          "U64"
+        ],
+        [
+          "admin_inode",
+          "U64"
+        ],
+        [
+          "admin_gitdir",
+          {
+            "Container": "cagents_os::fs_safety::FileRevision"
+          }
+        ]
+      ]
+    },
+    "cagents::device_service::worktree_removal::Reply": {
+      "Enum": [
+        [
+          "Checked",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::worktree_removal::CheckOutcome"
+            }
+          }
+        ],
+        [
+          "Removed",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::device_service::worktree_removal::Request": {
+      "Enum": [
+        [
+          "Check",
+          {
+            "Struct": [
+              [
+                "root",
+                "Str"
+              ],
+              [
+                "name",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "Remove",
+          {
+            "Struct": [
+              [
+                "root",
+                "Str"
+              ],
+              [
+                "name",
+                "Str"
+              ],
+              [
+                "expected",
+                {
+                  "Container": "cagents::device_service::worktree_removal::CheckoutIdentity"
+                }
+              ],
+              [
+                "close_sessions",
+                "Bool"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents_os::fs_safety::FileRevision": {
+      "Struct": [
+        [
+          "device",
+          "U64"
+        ],
+        [
+          "inode",
+          "U64"
+        ],
+        [
+          "changed_seconds",
+          "I64"
+        ],
+        [
+          "changed_nanoseconds",
+          "I64"
+        ]
+      ]
+    }
+  }
+}

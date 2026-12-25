@@ -71,21 +71,21 @@ slot_count() {
 }
 slot_path() { if [ "$1" -eq 0 ]; then echo "$lock"; else echo "$lock.$1"; fi; }
 
-# Who holds each slot, read from /proc/locks rather than by trying the lock,
-# which could make a concurrent start find every slot busy.
+# Who holds each slot, by the line its owner wrote. Whether one is held is read
+# from /proc/locks rather than by trying the lock, which could make a concurrent
+# start find every slot busy; the pid there is of the flock command that took
+# it, which has ended.
 holders() {
-    local index path inode line pids
+    local index path inode line
     for ((index = 0; index < $(slot_count); index++)); do
         path=$(slot_path "$index")
         inode=$(stat -c %i -- "$path" 2>/dev/null) || inode=
-        pids=
-        [ -z "$inode" ] || pids=$(awk -v inode="$inode" \
-            '$2 == "FLOCK" { split($6, id, ":"); if (id[3] == inode) printf "%s ", $5 }' /proc/locks)
-        if [ -z "$pids" ]; then
-            line=free
-        else
+        if [ -n "$inode" ] && awk -v inode="$inode" \
+            '$2 == "FLOCK" { split($6, id, ":"); if (id[3] == inode) held = 1 } END { exit !held }' /proc/locks; then
             line=$(head -n 1 -- "$path" 2>/dev/null) || line=
-            line="${line:-a holder that wrote no line} (pids ${pids% })"
+            line=${line:-a holder that wrote no line}
+        else
+            line=free
         fi
         printf '  slot %s (%s): %s\n' "$index" "$path" "$line"
     done
@@ -387,6 +387,8 @@ Wait for them, or see who holds them with scripts/lock-holders."
         fi
         sleep 2
     done
+    # Whatever fails from here on leaves a booted emulator, and its slot taken.
+    trap 'echo "mobile-emulator: the emulator booted but was not set up; run start again to finish, or stop to free its slot" >&2' EXIT
     # Steady screenshots: no animations, a steady status bar, and the
     # screen kept on.
     device shell settings put global window_animation_scale 0
@@ -397,6 +399,7 @@ Wait for them, or see who holds them with scripts/lock-holders."
     forget_app
     device shell input keyevent KEYCODE_WAKEUP
     device shell wm dismiss-keyguard 2>/dev/null || :
+    trap - EXIT
     echo "$serial ready ($avd) for $owner"
     ;;
 install)

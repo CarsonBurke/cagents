@@ -52,6 +52,28 @@ pub const NO_SIGNATURES: &str = "--no-show-signature";
 /// attributes and configuration choose for showing a diff.
 pub const PLAIN_DIFF: [&str; 2] = ["--no-ext-diff", "--no-textconv"];
 
+/// Inherited variables that would change what Git reads, ignores, merges or
+/// fetches. What decides whether work may be removed clears them: an
+/// environment is not the repository's configuration.
+pub const INHERITED_OVERRIDES: [&str; 16] = [
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_ATTR_SOURCE",
+    "GIT_SHALLOW_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_QUARANTINE_PATH",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_TEST_SPLIT_INDEX",
+    "GIT_LFS_SKIP_SMUDGE",
+];
+
 /// The `-c` options of a read in a directory that may be anywhere, such as the
 /// folder of an opened file or a conversation's working directory.
 pub const ANYWHERE: [&str; 4] = ["-c", NO_MONITOR, "-c", NO_FOUND_BARE_REPOSITORY];

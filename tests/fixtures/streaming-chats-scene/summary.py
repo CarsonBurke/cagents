@@ -20,6 +20,7 @@ REPORT = re.compile(r"ui-trace ([\d.]+)s: busy (\d+) ms")
 PHASE = re.compile(r"\| (\w+) ([\d.]+) ms n=(\d+) max ([\d.]+) ms")
 FRAMES = re.compile(r"ui-trace   Frames n=(\d+) work p50 [\d.]+ p95 ([\d.]+)")
 SLOW = re.compile(r"ui-trace slow (.+) ([\d.]+) ms")
+MISSED = re.compile(r"ui-trace keys missed a frame (\d+)")
 KEY = re.compile(r"ui-trace latency key press queued ([\d.]+) ms")
 
 
@@ -41,6 +42,7 @@ class Mark:
         self.phases = {}
         self.slow = []
         self.keys = []
+        self.missed = 0
 
     def read(self, line):
         if found := REPORT.search(line):
@@ -61,6 +63,8 @@ class Mark:
             self.slow.append((float(found[2]), found[1]))
         elif found := KEY.search(line):
             self.keys.append(float(found[1]))
+        elif found := MISSED.search(line):
+            self.missed += int(found[1])
 
     def report(self):
         cpu = "" if self.share is None else f"UI thread {self.share:.0%} CPU, "
@@ -76,7 +80,8 @@ class Mark:
         if self.keys:
             keys = sorted(self.keys)
             lines.append(f"    key to frame p50 {percentile(keys, 0.5):.0f} ms, "
-                         f"p95 {percentile(keys, 0.95):.0f} ms, longest {keys[-1]:.0f} ms, n={len(keys)}")
+                         f"p95 {percentile(keys, 0.95):.0f} ms, longest {keys[-1]:.0f} ms, n={len(keys)}, "
+                         f"{self.missed} arrived with a frame that didn't show them")
         return "\n".join(lines)
 
 

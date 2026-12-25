@@ -1,0 +1,44 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::InterruptAgent"
+  },
+  "server": {
+    "Container": "cagents::agent_execution::Interrupted"
+  },
+  "containers": {
+    "cagents::agent_execution::Interrupted": {
+      "Struct": [
+        [
+          "withdrawn",
+          {
+            "Seq": "Bytes"
+          }
+        ],
+        [
+          "next",
+          {
+            "Option": "Bytes"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::InterruptAgent": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "agent",
+          "Bytes"
+        ],
+        [
+          "including_subagents",
+          "Bool"
+        ]
+      ]
+    }
+  }
+}

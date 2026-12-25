@@ -851,6 +851,18 @@ impl WorktreePathIndex {
             .find_map(|ancestor| self.first_row(ancestor))
     }
 
+    /// The path, project and row, a project folder's or a worktree's,
+    /// nearest above `directory`.
+    pub(super) fn row_above<'a>(
+        &self,
+        directory: &'a Path,
+    ) -> Option<(&'a Path, ProjectId, WorktreeId)> {
+        directory.ancestors().find_map(|ancestor| {
+            self.first_row(ancestor)
+                .map(|(project, row)| (ancestor, project, row))
+        })
+    }
+
     /// The project and listed checkout, a project folder or a worktree,
     /// nearest above `directory`.
     pub(super) fn checkout_of<'a>(&self, directory: &'a Path) -> Option<(ProjectId, &'a Path)> {
@@ -1184,6 +1196,7 @@ fn scope_descriptor(
         schema_version: state.schema_version,
         id: state.id,
         generation: state.generation,
+        carried: state.carried,
         existence: state.existence.clone(),
         cards,
         focused,
@@ -1397,6 +1410,9 @@ impl Cagents {
             }
             return;
         };
+        if let Some(moved) = &mut self.channel_ui.strip_move {
+            moved.note_opened(id, card);
+        }
         let durable = Arc::make_mut(&mut self.durable);
         if let Some(channel) = durable.channels.iter_mut().find(|channel| channel.id == id) {
             if !channel.cards.contains(&card) {
@@ -1404,6 +1420,28 @@ impl Cagents {
             }
             channel.focused = Some(card);
         }
+        // A directory under no listed row may lead into one by a link, which
+        // decides whether the pane is marked as working elsewhere.
+        if let Some(directory) = self.card_state(card).and_then(card_directory)
+            && self.worktree_paths.row_of(directory).is_none()
+        {
+            let directory = directory.to_path_buf();
+            self.resolve_pane_directory(&directory, crate::device::is_remote());
+        }
+    }
+
+    /// The canonical form of a new pane's `directory`, read once and kept.
+    fn resolve_pane_directory(&mut self, directory: &Path, remote: bool) -> Option<PathBuf> {
+        if let Some(cached) = self
+            .known_worktree_roots
+            .cached_canonical(directory, remote)
+        {
+            return cached;
+        }
+        let resolved = resolve_local_alias(directory, remote);
+        self.known_worktree_roots
+            .record_directory_alias(directory.to_path_buf(), resolved.clone());
+        resolved
     }
 
     /// The view a new terminal or conversation at `directory` opens in. A
@@ -1414,7 +1452,9 @@ impl Cagents {
     /// its panes too, and the new one with them, when no worktree claims
     /// the directory, as home keeps such panes. An empty window, or a pane
     /// that home cannot hold, opens the directory's view.
-    pub(super) fn new_pane_view(&mut self, directory: &Path) -> Task<Message> {
+    ///
+    /// `None` when the pane can't open now, which the window's notice explains.
+    pub(super) fn new_pane_view(&mut self, directory: &Path) -> Option<Task<Message>> {
         let allow_channel_redirect = self.shared_views.creating_default.is_none();
         self.new_pane_view_with_redirect(directory, allow_channel_redirect)
     }
@@ -1423,31 +1463,36 @@ impl Cagents {
         &mut self,
         directory: &Path,
         allow_channel_redirect: bool,
-    ) -> Task<Message> {
+    ) -> Option<Task<Message>> {
         if self.durable.active_channel.is_some() || self.slots_shown() {
-            return Task::none();
+            return Some(Task::none());
         }
+        // A registered worktree's legacy strip (such as one opened to show
+        // an adopted terminal) refuses new panes; enter its channel, taking
+        // the panes on screen along, so the new pane opens beside them there
+        // instead of failing (#7781). Automatic default/ephemeral panes stay
+        // in the strip they were requested for.
         if let Some(active) = self.active_workspace.clone() {
-            // A registered worktree's legacy strip (such as one opened to show
-            // an adopted terminal) refuses new panes; enter its channel so the
-            // new pane opens there instead of failing (#7781). Automatic
-            // default/ephemeral panes stay in the strip they were requested for.
-            if allow_channel_redirect
-                && let Some(task) = self.open_checkout_channel_for_new_pane(&active)
-            {
-                return task;
+            if allow_channel_redirect {
+                return match self.open_checkout_channel_for_new_pane(&active) {
+                    channel_ui::NewPanePlace::Shown => Some(Task::none()),
+                    channel_ui::NewPanePlace::Channel(scope) => Some(scope),
+                    channel_ui::NewPanePlace::Refused => None,
+                };
             }
-            return Task::none();
+            return Some(Task::none());
         }
         if self.workspace.order().next().is_some() && self.worktree_scope_for(directory).is_none() {
-            return Task::none();
+            return Some(Task::none());
         }
-        if allow_channel_redirect
-            && let Some(task) = self.open_checkout_channel_for_new_pane(directory)
-        {
-            return task;
+        if allow_channel_redirect {
+            match self.open_checkout_channel_for_new_pane(directory) {
+                channel_ui::NewPanePlace::Shown => {}
+                channel_ui::NewPanePlace::Channel(scope) => return Some(scope),
+                channel_ui::NewPanePlace::Refused => return None,
+            }
         }
-        self.select_worktree(directory.to_owned(), false)
+        Some(self.select_worktree(directory.to_owned(), false))
     }
 
     /// Files `card`, just opened while the window shows `view`, in that
@@ -1481,18 +1526,7 @@ impl Cagents {
             {
                 self.known_worktree_roots.resolve_new(&self.worktree_paths);
             }
-            let resolved = match self
-                .known_worktree_roots
-                .cached_canonical(&directory, remote)
-            {
-                Some(cached) => cached,
-                None => {
-                    let resolved = resolve_local_alias(&directory, remote);
-                    self.known_worktree_roots
-                        .record_directory_alias(directory.clone(), resolved.clone());
-                    resolved
-                }
-            };
+            let resolved = self.resolve_pane_directory(&directory, remote);
             directory_owner(
                 &self.known_worktree_roots,
                 &self.worktree_paths,
@@ -1564,9 +1598,13 @@ impl Cagents {
         {
             // Choosing the channel already open still means going to it: the
             // keyboard returns to its focused pane unless something inside
-            // that pane already holds it. Work that finished chose nothing.
+            // that pane already holds it. A change nobody asked for chose
+            // nothing, and gives it only where nothing in the window has it.
             return match self.workspace.focused() {
-                Some(card) if !self.shows_unasked() && self.card_holds_keyboard(card) => {
+                Some(_) if self.shows_unasked().is_some() => {
+                    self.focus_pane_keyboard_on_activation()
+                }
+                Some(card) if self.card_holds_keyboard(card) => {
                     self.focus_pane_keyboard_after_press(card)
                 }
                 _ => Task::none(),
@@ -2097,7 +2135,7 @@ impl Cagents {
                     }
                 })
             });
-        let followed = self.unasked(Self::adopt_strip_cards_and_follow);
+        let followed = self.adopt_strip_cards_and_follow();
         let followup = if std::mem::take(&mut self.channel_ui.queued_background_worktree_owners)
             && self.has_unresolved_ownership_paths(None)
         {
@@ -2253,9 +2291,10 @@ impl Cagents {
     /// is the channel holding it, if any does. A checkout no listed project
     /// holds, such as one whose project has since closed, is named by its
     /// path once the project showing the pane has listed its own rows, so a
-    /// list still loading never marks a pane that works at home. `None` for a
-    /// pane working in the project it is shown in, and for a sign-in or an
-    /// install, which work on an account or a provider wherever they run.
+    /// list still loading never marks a pane that works at home. A folder has
+    /// no rows to wait for. `None` for a pane working in the project it is
+    /// shown in, and for a sign-in, an install or a clone, whose work is not
+    /// in the folder they run in.
     pub(super) fn pane_works_elsewhere(
         &self,
         card: &CardState,
@@ -2264,7 +2303,7 @@ impl Cagents {
         let directory = match &card.kind {
             CardKind::Terminal(session)
                 if !crate::account::login::is_sign_in(&session.launch)
-                    && crate::account::install::installs(&session.launch).is_none() =>
+                    && !runs_errand(&session.launch) =>
             {
                 &session.launch.working_directory
             }
@@ -2278,21 +2317,40 @@ impl Cagents {
                 .worktree_paths
                 .project_of(self.durable.card_scopes.get(&card.id)?)?,
         };
-        let found = directory.ancestors().find_map(|at| {
-            self.worktree_paths
-                .first_row(at)
-                .map(|(project, row)| (at, project, row))
-        });
+        let listed = self.worktree_paths.row_above(directory);
+        // A shell may report its directory through a symbolic link, while
+        // rows are listed by their real paths.
+        let resolved = if listed.is_none() {
+            self.known_worktree_roots
+                .cached_canonical(directory, crate::device::is_remote())
+                .flatten()
+        } else {
+            None
+        };
+        let found = listed.or_else(|| self.worktree_paths.row_above(resolved.as_deref()?));
         let Some((at, project, row)) = found else {
             let home = self.sidebar_model.project(shown_in)?;
+            let is_folder = home.kind == ProjectKind::Folder;
             let outside = home.unreachable.is_none()
-                && !home.worktrees.is_empty()
+                && (is_folder || !home.worktrees.is_empty())
+                && !(is_folder && directory.starts_with(&home.repository))
                 && !home
                     .worktrees
                     .iter()
                     .any(|worktree| directory.starts_with(&worktree.path));
-            return outside
-                .then(|| format!("Works in {}", crate::ui_controls::display_path(directory)));
+            if !outside {
+                return None;
+            }
+            if let Some(closed_repo) = self.card_closed_project(card)
+                && closed_repo != home.repository
+            {
+                let name = crate::workspace_model::repository_display_name(closed_repo, None);
+                return Some(format!("Works in {name}, which is closed"));
+            }
+            return Some(format!(
+                "Works in {}",
+                crate::ui_controls::display_path(directory)
+            ));
         };
         // A checkout two projects list is at home in either.
         if project == shown_in
@@ -2314,6 +2372,78 @@ impl Cagents {
             Some(branch) => format!("Works in {} · {branch}", project.name),
             None => format!("Works in {}", project.name),
         })
+    }
+
+    /// The open agent record for terminal `card`, if any.
+    pub(super) fn open_terminal_agent(
+        &self,
+        card: CardId,
+        session: &TerminalSession,
+    ) -> Option<&crate::agent_execution::Agent> {
+        let managed = crate::model::AgentId::from_uuid(card.as_uuid());
+        self.workspace_model.agents.iter().find(|agent| {
+            !agent.closed
+                && (agent.id == managed
+                    || matches!(
+                        &agent.session,
+                        Some(crate::agent_execution::HostedSession::Terminal(hosted))
+                            if hosted.id == session.id
+                                || Some(hosted.id) == session.predecessor
+                                || Some(hosted.id) == session.recovery_origin
+                    )
+                    || agent
+                        .console
+                        .as_ref()
+                        .is_some_and(|console| console.id == session.id))
+        })
+    }
+
+    /// The closed project repository that `card` works in, if any.
+    pub(super) fn card_closed_project(&self, card: &CardState) -> Option<&Path> {
+        let (agent_repo, directory) = match &card.kind {
+            CardKind::Chat(session) => (
+                self.open_agent(card.id, session)
+                    .map(|agent| agent.spec.target.repository.as_path()),
+                session.launch.recipe.working_directory.as_path(),
+            ),
+            CardKind::Terminal(session)
+                if !crate::account::login::is_sign_in(&session.launch)
+                    && !runs_errand(&session.launch) =>
+            {
+                (
+                    self.open_terminal_agent(card.id, session)
+                        .map(|agent| agent.spec.target.repository.as_path()),
+                    session.launch.working_directory.as_path(),
+                )
+            }
+            _ => return None,
+        };
+        if let Some(repository) = agent_repo
+            && self
+                .workspace_model
+                .closed_projects
+                .iter()
+                .any(|closed| closed == repository)
+        {
+            return Some(repository);
+        }
+        let resolved = self
+            .known_worktree_roots
+            .cached_canonical(directory, crate::device::is_remote())
+            .flatten();
+        self.workspace_model
+            .closed_projects
+            .iter()
+            .filter_map(|closed| {
+                let root = crate::workspace_model::primary_checkout(closed);
+                let matched = directory.starts_with(root)
+                    || resolved
+                        .as_deref()
+                        .is_some_and(|canonical| canonical.starts_with(root));
+                matched.then_some((root.as_os_str().len(), closed.as_path()))
+            })
+            .max_by_key(|(len, _)| *len)
+            .map(|(_, path)| path)
     }
 
     /// `card_worktree` for a card the caller already knows is in no channel.
@@ -2699,7 +2829,10 @@ impl Cagents {
             return self.install_slots_strip(strip, change);
         }
         self.slots_ui.installed = false;
-        self.install_strip(Self::rebuild_workspace(&scoped), offset, change)
+        let strip = Self::rebuild_workspace(&scoped);
+        self.input_focus.awaiting_pane =
+            (strip.focused().is_none() && self.shows_unasked().is_none()).then(Instant::now);
+        self.install_strip(strip, offset, change)
     }
 
     /// Replaces the strip with `strip`, scrolled to `offset` or else to its
@@ -2727,9 +2860,21 @@ impl Cagents {
         self.workspace.resize_viewport(width);
         self.rehide_closing_panes();
         // Focus selects the initial position only on the first visit. Returning
-        // to a strip restores its actual offset, even if focus is offscreen.
-        let offset = offset.unwrap_or_else(|| self.workspace.camera().target());
+        // to a strip restores its actual offset, unless this window explicitly
+        // switched here and the saved offset leaves the focused pane unmounted
+        // (offscreen), where it cannot take keyboard focus.
+        let revealed = self.workspace.camera().target();
+        let offset = offset.unwrap_or(revealed);
         self.workspace.native_scroll(offset, width);
+        if self.shows_unasked().is_none()
+            && let Some(focused) = self.workspace.focused()
+            && !self
+                .workspace
+                .visibility(focused)
+                .is_some_and(VisibilityClass::is_mounted)
+        {
+            self.workspace.native_scroll(revealed, width);
+        }
         // The cards this strip shows, and those the strip being left showed.
         // Every surface was just hidden, so a card on screen both before and
         // after is told again to show itself. Every other card stays where

@@ -1670,9 +1670,14 @@ pub(crate) fn retain_reader_fields(snapshot: &mut crate::chat::Snapshot) {
     take(&mut snapshot.commands);
     take(&mut snapshot.skills);
     take(&mut snapshot.composer);
+    take(&mut snapshot.returned_draft);
     take(&mut snapshot.prompt_suggestion);
     take(&mut snapshot.plan);
     take(&mut snapshot.plan_turn);
+    take(&mut snapshot.next_permission_mode);
+    take(&mut snapshot.refused_permission_mode);
+    take(&mut snapshot.left_to_do);
+    take(&mut snapshot.fork_made);
     take(&mut snapshot.subagents);
     take(&mut snapshot.queued_messages);
     take(&mut snapshot.queue_removals);
@@ -1757,7 +1762,7 @@ pub fn default_limitation(source: &Session) -> &'static str {
     if source.launch.session_id.is_some() {
         "Stopped for the update. This saved page is a transcript preview; Resume loads the full conversation. Your draft is kept."
     } else {
-        "Stopped for the update before a conversation was recorded. The captured transcript stays visible; start a new conversation to continue. Your draft is kept."
+        "This chat stopped for the update before it was saved, so it can't be resumed. Start a new chat to continue."
     }
 }
 

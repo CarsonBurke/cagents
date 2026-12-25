@@ -131,7 +131,7 @@ mod tests {
                 title_source: Default::default(),
                 checkout: None,
             },
-            // Seeded first, so its failure comes before the others' turn.
+            // Seeded first, so the pane that can't be read comes before the others.
             ModelEdit::SeedView {
                 scope: Scope::Channel(damaged),
                 panes: vec![unreadable.clone(), beside],
@@ -155,7 +155,7 @@ mod tests {
         let view = |registry: &Registry| views::read(&registry.db, &scope).unwrap();
         let seeded = view(&registry).revision;
 
-        assert_eq!(registry.forget_page_titles().unwrap(), 2);
+        assert_eq!(registry.forget_page_titles().unwrap(), 3);
         panes[0].title = "example.test".into();
         panes[1].title = "localhost:5173".into();
         let repaired = view(&registry);

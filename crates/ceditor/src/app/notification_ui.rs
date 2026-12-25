@@ -6,7 +6,8 @@ use cagents_ui_kit::notifications_ui;
 #[derive(Debug, Clone)]
 pub enum Action {
     Observed(notifications_ui::Action),
-    Focus(notifications_ui::Action),
+    /// The observer took in what is in front, or what was read.
+    Focus,
     Verified {
         request: ReviewRequest,
         result: Result<(), String>,
@@ -97,7 +98,7 @@ impl Editor {
                 self.set_notice(NoticeSource::ReviewReport, None);
                 Task::none()
             }
-            Action::Focus(_) => Task::none(),
+            Action::Focus => Task::none(),
         };
         Task::batch([next, task])
     }
@@ -180,7 +181,7 @@ impl Editor {
             .notifications
             .observer
             .acknowledge(ids)
-            .map(|action| Message::Notification(Action::Focus(action)))
+            .map(|_| Message::Notification(Action::Focus))
             .map(cosmic::Action::App);
         Task::batch([
             focus,
@@ -246,7 +247,7 @@ impl Editor {
             self.notifications.observer.focus(target),
             self.notifications.observer.acknowledge(read),
         ])
-        .map(|action| Message::Notification(Action::Focus(action)))
+        .map(|_| Message::Notification(Action::Focus))
         .map(cosmic::Action::App)
     }
 }

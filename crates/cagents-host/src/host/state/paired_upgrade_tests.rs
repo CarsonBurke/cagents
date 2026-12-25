@@ -213,7 +213,8 @@ impl Peer {
                                     {"type":"agentMessage","id":"old-answer","text":"existing paired answer","phase":"final_answer"}]}],"nextCursor":null}})
                         }
                         // The adapter reads Codex's effective configuration for where it compacts.
-                        "config/read" => serde_json::json!({"config":{}}),
+                        "config/read" => serde_json::json!({"config":{},"layers":[]}),
+                        "thread/goal/get" => serde_json::json!({"goal":null}),
                         "model/list" | "skills/list" | "thread/list" | "thread/queue/list" | "thread/backgroundTerminals/list" => serde_json::json!({"data":[],"nextCursor":null}),
                         _ => panic!("unrequested provider work: {method}"),
                     };
@@ -339,16 +340,20 @@ fn paired_source(mode: &str) -> PairedSource {
         environment.insert("PATH".into(), path);
     }
     environment.insert("CODEX_HOME".into(), home.display().to_string());
+    let mut arguments = vec!["--remote".into(), format!("unix://{}", socket.display())];
+    if mode == "bypass" {
+        arguments.push(crate::agent::codex::BYPASS_SWITCH.into());
+    }
     let fresh = LaunchRecipe {
         program: executable.to_string_lossy().into_owned(),
-        arguments: vec!["--remote".into(), format!("unix://{}", socket.display())],
+        arguments,
         working_directory: cwd.clone(),
         environment,
         unset_environment: Default::default(),
     };
     let exact = crate::model::agent_recovery::bind_session(&fresh, ID).unwrap();
     let issued = match mode {
-        "exact" | "settling-input" => exact.clone(),
+        "exact" | "bypass" | "settling-input" => exact.clone(),
         "fresh" | "fresh-chat" => fresh.clone(),
         // The shell leaves a job behind that is no part of the agent's
         // tree, then becomes the agent.
@@ -514,6 +519,12 @@ fn run_pair(mode: &str) {
         saved,
     } = paired_source(mode);
     let expected_execution = saved.launch.terminal_recipe().unwrap();
+    // The thread keeps its own permissions, so its view restarts naming none.
+    let restored_execution = saved
+        .launch
+        .terminal_recipe_with_permission_mode(None)
+        .unwrap();
+    assert_eq!(restored_execution != expected_execution, mode == "bypass");
     // The review predicts this terminal restarts, as preparing finds below.
     let impact =
         super::update::inspect(&original, crate::update::impact::Policy::Interrupt, false).unwrap();
@@ -540,7 +551,7 @@ fn run_pair(mode: &str) {
     checkpoint_source.continuity = saved.terminal.as_ref().unwrap().continuity.clone();
     assert_eq!(checkpoint_source, **saved.terminal.as_ref().unwrap());
     assert_eq!(prepared.terminals[0].recipe, expected_execution);
-    if mode != "exact" {
+    if !matches!(mode, "exact" | "bypass") {
         assert_ne!(prepared.terminals[0].source.launch, expected_execution);
     }
     finish_upgrade(&original).unwrap();
@@ -664,7 +675,7 @@ fn run_pair(mode: &str) {
             if let Some(process) = current_terminal.observe_agent_process() {
                 assert_eq!(
                     crate::model::agent_recovery::resume_recipe(&process.recovery).as_ref(),
-                    Some(&expected_execution)
+                    Some(&restored_execution)
                 );
                 break;
             }
@@ -701,6 +712,9 @@ fn run_pair(mode: &str) {
             .unwrap();
             let prepared = Store::open(&store_path).unwrap().load().unwrap().unwrap();
             assert!(prepared.chats[0].previous_sources.is_empty());
+            // The view was restarted without its permission options; the
+            // checkpoint still names its launch as recorded.
+            assert_eq!(prepared.terminals[0].recipe, expected_execution);
             finish_upgrade(&replacement).unwrap();
             assert!(current_terminal.is_completed());
             assert!(current_actor.is_completed());
@@ -847,6 +861,107 @@ fn legacy_paired_exact_recipe_survives_checkpoint_restore_and_strict_client_iden
         return;
     }
     run_pair("exact");
+}
+
+/// The view of an agent that a later version marked can't start here. Its chat
+/// has no provider of ours to start, and nothing else waits for either.
+#[test]
+fn a_paired_view_that_needs_a_newer_version_leaves_the_update_to_the_others() {
+    if isolated() {
+        return;
+    }
+    let PairedSource {
+        cwd,
+        peer,
+        host: original,
+        id,
+        saved,
+        ..
+    } = paired_source("exact");
+    let store_path = cwd.join("checkpoint");
+    let capability = original
+        .lock()
+        .unwrap()
+        .shutdown_preflight(Instant::now())
+        .unwrap()
+        .capability;
+    prepare_upgrade_with_policy(&original, capability, false, None, || {
+        Store::open(&store_path)
+    })
+    .unwrap();
+    finish_upgrade(&original).unwrap();
+
+    let mut registry =
+        crate::host::model::Registry::at(&cwd.join("replacement-model.sqlite3")).unwrap();
+    mark_for_newer(&mut registry, &cwd, saved);
+    let replacement = host("replacement");
+    replacement.lock().unwrap().install_model(registry);
+    let proc_root = cwd.join("empty-proc");
+    fs::create_dir(&proc_root).unwrap();
+    restore_upgrade_from(
+        &replacement,
+        Store::open(&store_path).unwrap(),
+        &proc_root,
+        None,
+    )
+    .unwrap();
+    let state = replacement.lock().unwrap();
+    assert!(!state.terminals.contains_key(&id));
+    assert!(state.chats.contains_key(&id));
+    drop(state);
+    crate::host::finish_chat_shutdown(&replacement).unwrap();
+    peer.finish();
+}
+
+/// Has an agent in `session` that a later version marked.
+fn mark_for_newer(registry: &mut crate::host::model::Registry, project: &Path, session: Session) {
+    use crate::agent_execution::{
+        Destination, HostedSession, Origin, Spec, Submit, Surface, Target,
+    };
+    registry
+        .apply(&crate::workspace_model::ModelEdit::OpenProject {
+            repository: project.into(),
+            name: "Fixture".into(),
+            kind: crate::model::ProjectKind::Folder,
+        })
+        .unwrap();
+    let submit = Submit {
+        name: None,
+        destination: Destination::New(Spec {
+            provider: Provider::Codex,
+            account: None,
+            target: Target {
+                repository: project.into(),
+                directory: project.into(),
+                placement: None,
+            },
+            surface: Surface::Chat,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+        }),
+        prompt: "List the files here".into(),
+        idempotency_key: "marked".into(),
+    };
+    let agent = registry
+        .submit_agent(&Origin::User, &submit, 1)
+        .unwrap()
+        .agent
+        .id;
+    registry
+        .bind_agent(agent, None, HostedSession::Chat(session))
+        .unwrap();
+    registry.hold_for_newer(&agent.to_string());
+}
+
+/// A view started without approvals, by hand or by an older daemon, would set
+/// the thread back to that if an upgrade ran its command again.
+#[test]
+fn a_paired_view_restarts_without_the_permission_options_it_started_with() {
+    if isolated() {
+        return;
+    }
+    run_pair("bypass");
 }
 
 #[test]

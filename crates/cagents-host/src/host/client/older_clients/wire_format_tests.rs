@@ -1,4 +1,4 @@
-//! Proofs for the older CLIs the daemon actually admits.
+//! Proofs for the older clients the daemon actually admits.
 
 use super::*;
 use crate::terminal_ipc::wire_contract::{older_client_differences, recorded, variant_count};
@@ -124,6 +124,13 @@ fn older_clis_cannot_read_newer_unsolicited_messages() {
             },
             182,
         ),
+        (
+            ServerMessage::TerminalWorker {
+                terminal_id: crate::model::TerminalId::new(),
+                instance: uuid::Uuid::new_v4(),
+            },
+            187,
+        ),
         (ServerMessage::AutomationsChanged, 306),
         (ServerMessage::CandidatesChanged, 316),
     ] {
@@ -139,12 +146,5 @@ fn older_clis_cannot_read_newer_unsolicited_messages() {
             );
             assert!(!client.admits_message(&message));
         }
-    }
-    let marker = ServerMessage::TerminalWorker {
-        terminal_id: crate::model::TerminalId::new(),
-        instance: uuid::Uuid::new_v4(),
-    };
-    for client in OLDER_CLIENTS {
-        assert!(!client.admits_message(&marker));
     }
 }

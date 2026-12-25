@@ -175,7 +175,7 @@ fn queued_status_and_progress_cannot_cross_a_session_restart() {
         // masquerade as readiness while the genuine new server starts.
         let replacement = Arc::new(Mutex::new(None));
         let output = Arc::clone(&replacement);
-        manager.set_transport(Arc::new(move |_| {
+        manager.set_transport(transport_factory(move |_| {
             let (transport, handle) = fake_transport(|incoming| {
                 if incoming.method == "shutdown" {
                     vec![json!({"jsonrpc":"2.0", "id":incoming.id, "result":null})]
@@ -184,7 +184,7 @@ fn queued_status_and_progress_cannot_cross_a_session_restart() {
                 }
             });
             *output.lock().unwrap() = Some(handle);
-            Ok(transport)
+            std::future::ready(Ok(transport))
         }));
         manager.restart(doc);
         let new_handle = handle_of(&replacement).await;
@@ -508,7 +508,7 @@ fn asynchronous_workspace_members_and_independent_islands_keep_correct_sessions_
                 let factory = Arc::clone(&manager.transport);
                 let roots = Arc::new(Mutex::new(Vec::new()));
                 let launches = Arc::clone(&roots);
-                manager.set_transport(Arc::new(move |spec| {
+                manager.set_transport(transport_factory(move |spec| {
                     launches.lock().unwrap().push(spec.root.clone());
                     factory(spec)
                 }));
@@ -1303,8 +1303,8 @@ fn session_cap_evicts_idle_lru_and_refuses_busy_eviction() {
     block_on(async {
         let (_root, worktree, _) = workspace();
         let mut manager = rust_manager().with_lifecycle(600, 2);
-        manager.set_transport(Arc::new(|_| {
-            Err("unused transport in admission test".into())
+        manager.set_transport(transport_factory(|_| {
+            std::future::ready(Err("unused transport in admission test".into()))
         }));
         let settings = manager.servers[0].clone();
         let key = |name: &str| SessionKey {
@@ -1464,8 +1464,8 @@ fn cap_selects_least_recently_used_idle_session_with_fake_clock() {
     block_on(async {
         let (_root, worktree, _) = workspace();
         let mut manager = rust_manager().with_lifecycle(600, 2);
-        manager.set_transport(Arc::new(|_| {
-            Err("unused transport in admission test".into())
+        manager.set_transport(transport_factory(|_| {
+            std::future::ready(Err("unused transport in admission test".into()))
         }));
         let settings = manager.servers[0].clone();
         let key = |name: &str| SessionKey {
@@ -1841,7 +1841,7 @@ fn closed_workspace_session_launches_its_canonical_key_root() {
         let factory = Arc::clone(&manager.transport);
         let roots = Arc::new(Mutex::new(Vec::new()));
         let launches = Arc::clone(&roots);
-        manager.set_transport(Arc::new(move |spec| {
+        manager.set_transport(transport_factory(move |spec| {
             launches.lock().unwrap().push(spec.root.clone());
             factory(spec)
         }));
@@ -1938,7 +1938,7 @@ fn shutdown_awaits_idle_retirement_already_started_by_watcher() {
         let mut manager = rust_manager().with_lifecycle(1, 1);
         let slot = Arc::new(Mutex::new(None));
         let sink = Arc::clone(&slot);
-        manager.set_transport(Arc::new(move |_| {
+        manager.set_transport(transport_factory(move |_| {
             let (transport, handle) = fake_transport(|message| {
                 if message.method == "initialize" {
                     vec![json!({"jsonrpc":"2.0", "id":message.id,
@@ -1948,7 +1948,7 @@ fn shutdown_awaits_idle_retirement_already_started_by_watcher() {
                 } // deliberately leave shutdown unanswered
             });
             *sink.lock().unwrap() = Some(handle);
-            Ok(transport)
+            std::future::ready(Ok(transport))
         }));
         let events = manager.events();
         let doc = LspDocumentId(1);
@@ -2025,7 +2025,7 @@ fn delayed_initialization_retains_only_current_changes_and_resynchronizes() {
         let slot = Arc::new(Mutex::new(None));
         let sink = Arc::clone(&slot);
         let mut manager = rust_manager();
-        manager.set_transport(Arc::new(move |_| {
+        manager.set_transport(transport_factory(move |_| {
             let (transport, handle) = fake_transport(|incoming| {
                 if incoming.method == "shutdown" {
                     vec![json!({"jsonrpc":"2.0", "id":incoming.id, "result":null})]
@@ -2034,7 +2034,7 @@ fn delayed_initialization_retains_only_current_changes_and_resynchronizes() {
                 }
             });
             *sink.lock().unwrap() = Some(handle);
-            Ok(transport)
+            std::future::ready(Ok(transport))
         }));
         let initial = "a".repeat(64 * 1024);
         manager.open_for_test(
@@ -2099,44 +2099,72 @@ fn delayed_initialization_retains_only_current_changes_and_resynchronizes() {
     });
 }
 
+/// Floods a session that isn't ready yet, and checks that nothing accepted is
+/// left waiting.
+async fn overload_before_ready(manager: &mut LspManager, doc: LspDocumentId) {
+    let mut expected = std::collections::HashSet::new();
+    // The Open is already queued. Enough request barriers must stop
+    // admission instead of retaining an arbitrary command history.
+    for _ in 0..256 {
+        expected.insert(manager.request_hover(doc, LspPosition::new(0, 0)));
+    }
+    let events = manager.events();
+    let mut failed = std::collections::HashSet::new();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            LspEvent::RequestFailed { request, .. } => {
+                failed.insert(request);
+            }
+            LspEvent::Status {
+                status: LspStatus::Failed { reason, .. },
+                ..
+            } => {
+                assert!(reason.contains("bounded budget"));
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(failed, expected);
+    assert!(manager.status(doc).can_restart());
+}
+
 #[test]
 fn initializing_session_overload_settles_accepted_requests_and_remains_restartable() {
     block_on(async {
         let (_root, worktree, file) = workspace();
         let mut manager = rust_manager();
-        manager.set_transport(Arc::new(|_| Ok(fake_transport(|_| Vec::new()).0)));
+        let slot = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&slot);
+        manager.set_transport(transport_factory(move |_| {
+            let (transport, handle) = fake_transport(|_| Vec::new());
+            *sink.lock().unwrap() = Some(handle);
+            std::future::ready(Ok(transport))
+        }));
         let doc = LspDocumentId(1);
         manager.open_for_test(doc, &file, &worktree, rust_language(), 1, "text");
-        let mut expected = std::collections::HashSet::new();
-        // The Open is already queued. Enough request barriers must stop
-        // admission instead of retaining an arbitrary command history.
-        for _ in 0..256 {
-            expected.insert(manager.request_hover(doc, LspPosition::new(0, 0)));
-        }
-        let events = manager.events();
-        let mut failed = std::collections::HashSet::new();
-        let deadline = tokio::time::Instant::now() + WAIT;
-        loop {
-            let event = tokio::time::timeout_at(deadline, events.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            match event {
-                LspEvent::RequestFailed { request, .. } => {
-                    failed.insert(request);
-                }
-                LspEvent::Status {
-                    status: LspStatus::Failed { reason, .. },
-                    ..
-                } => {
-                    assert!(reason.contains("bounded budget"));
-                    break;
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(failed, expected);
-        assert!(manager.status(doc).can_restart());
+        handle_of(&slot).await.wait_for("initialize").await;
+        overload_before_ready(&mut manager, doc).await;
+        manager.begin_shutdown().await;
+    });
+}
+
+#[test]
+fn opening_session_overload_settles_accepted_requests_and_remains_restartable() {
+    block_on(async {
+        let (_root, worktree, file) = workspace();
+        let mut manager = rust_manager();
+        let openings = install_unopened(&mut manager);
+        let doc = LspDocumentId(1);
+        manager.open_for_test(doc, &file, &worktree, rust_language(), 1, "text");
+        wait_for_openings(&openings, 1).await;
+        overload_before_ready(&mut manager, doc).await;
+        assert_eq!(openings.load(Ordering::Acquire), 0);
         manager.begin_shutdown().await;
     });
 }
@@ -2925,10 +2953,10 @@ fn shutdown_interrupts_an_unanswered_initialize() {
         let mut manager = rust_manager();
         let slot = Arc::new(Mutex::new(None));
         let sink = Arc::clone(&slot);
-        manager.set_transport(Arc::new(move |_| {
+        manager.set_transport(transport_factory(move |_| {
             let (transport, handle) = fake_transport(|_| Vec::new());
             *sink.lock().unwrap() = Some(handle);
-            Ok(transport)
+            std::future::ready(Ok(transport))
         }));
         manager.open_for_test(
             LspDocumentId(1),
@@ -2951,6 +2979,112 @@ fn shutdown_interrupts_an_unanswered_initialize() {
                 .iter()
                 .any(|method| method == "initialized")
         );
+    });
+}
+
+/// Installs a server that never finishes opening. The count is of openings
+/// still held, so it falls when a session abandons one.
+fn install_unopened(manager: &mut LspManager) -> Arc<AtomicUsize> {
+    struct Held(Arc<AtomicUsize>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let count = Arc::new(AtomicUsize::new(0));
+    let openings = Arc::clone(&count);
+    manager.set_transport(transport_factory(move |_| {
+        openings.fetch_add(1, Ordering::AcqRel);
+        let held = Held(Arc::clone(&openings));
+        async move {
+            let _held = held;
+            std::future::pending::<Result<Transport, LaunchError>>().await
+        }
+    }));
+    count
+}
+
+async fn wait_for_openings(openings: &AtomicUsize, expected: usize) {
+    tokio::time::timeout(WAIT, async {
+        while openings.load(Ordering::Acquire) != expected {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the openings settle");
+}
+
+#[test]
+fn shutdown_interrupts_a_server_that_is_still_opening() {
+    block_on(async {
+        let (_guard, worktree, file) = workspace();
+        let mut manager = rust_manager();
+        let openings = install_unopened(&mut manager);
+        let doc = LspDocumentId(1);
+        manager.open_for_test(doc, &file, &worktree, rust_language(), 1, "a\n");
+        wait_for_openings(&openings, 1).await;
+        assert_eq!(manager.status(doc), LspStatus::Starting);
+
+        tokio::time::timeout(SESSION_REAP_TIMEOUT / 2, manager.begin_shutdown())
+            .await
+            .expect("an unopened server must not hold the application open until the reap limit");
+        assert_eq!(openings.load(Ordering::Acquire), 0);
+    });
+}
+
+#[test]
+fn a_server_refused_while_opening_says_why_and_can_be_retried() {
+    block_on(async {
+        let (_guard, worktree, file) = workspace();
+        let mut manager = rust_manager();
+        manager.set_transport(transport_factory(|_| async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            Err(LaunchError::Other("the computer is asleep".into()))
+        }));
+        let events = manager.events();
+        let doc = LspDocumentId(1);
+        manager.open_for_test(doc, &file, &worktree, rust_language(), 1, "a\n");
+        let status = next_matching(&events, |event| match event {
+            LspEvent::Status { status, .. } if *status != LspStatus::Starting => {
+                Some(status.clone())
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            status,
+            LspStatus::Unavailable {
+                reason: "the computer is asleep".into()
+            }
+        );
+        assert_eq!(manager.status(doc), status);
+
+        install_fake(&mut manager, incremental_capabilities(), |_| Vec::new());
+        manager.restart(doc);
+        await_ready(&events, doc).await;
+        manager.begin_shutdown().await;
+    });
+}
+
+#[test]
+fn restart_replaces_a_server_that_is_still_opening() {
+    block_on(async {
+        let (_guard, worktree, file) = workspace();
+        // One process slot, so the replacement waits for the old session.
+        let mut manager = rust_manager().with_lifecycle(600, 1);
+        let openings = install_unopened(&mut manager);
+        let events = manager.events();
+        let doc = LspDocumentId(1);
+        manager.open_for_test(doc, &file, &worktree, rust_language(), 1, "a\n");
+        wait_for_openings(&openings, 1).await;
+
+        install_fake(&mut manager, incremental_capabilities(), |_| Vec::new());
+        manager.restart(doc);
+        tokio::time::timeout(SESSION_REAP_TIMEOUT / 2, await_ready(&events, doc))
+            .await
+            .expect("the replacement starts without waiting for the reap limit");
+        assert_eq!(openings.load(Ordering::Acquire), 0);
+        manager.begin_shutdown().await;
     });
 }
 
@@ -5010,7 +5144,7 @@ fn install_fake_registry(
     let registry: Arc<Mutex<Vec<(PathBuf, FakeHandle)>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&registry);
     let handler = Arc::new(handler);
-    manager.set_transport(Arc::new(move |spec: &LaunchSpec| {
+    manager.set_transport(transport_factory(move |spec| {
         let capabilities = capabilities.clone();
         let handler = Arc::clone(&handler);
         let (transport, handle) = fake_transport(move |incoming| match incoming.method.as_str() {
@@ -5026,10 +5160,8 @@ fn install_fake_registry(
             })],
             _ => handler(incoming),
         });
-        sink.lock()
-            .expect("registry")
-            .push((spec.root.clone(), handle));
-        Ok(transport)
+        sink.lock().expect("registry").push((spec.root, handle));
+        std::future::ready(Ok(transport))
     }));
     registry
 }
@@ -5317,6 +5449,172 @@ fn a_document_is_laid_out_with_its_own_indentation() {
         })
         .await;
         assert_eq!(error, LspError::Unsupported);
+        manager.shutdown();
+    });
+}
+
+#[test]
+fn renames_and_fixes_arrive_as_edits_to_every_file_or_not_at_all() {
+    block_on(async {
+        let (_guard, worktree, file) = workspace();
+        let other = worktree.join("other.rs");
+        std::fs::write(&other, "main();\n").unwrap();
+        let mut manager = rust_manager();
+        let uri = |path: &Path| Url::from_file_path(path).unwrap().to_string();
+        let edits = |uri: String, start: u32, end: u32, text: &str| {
+            json!({
+                "textDocument": { "uri": uri, "version": null },
+                "edits": [{
+                    "range": {
+                        "start": { "line": 0, "character": start },
+                        "end": { "line": 0, "character": end },
+                    },
+                    "newText": text,
+                }],
+            })
+        };
+        let everywhere = json!({
+            "documentChanges": [
+                edits(uri(&file), 5, 9, "start"),
+                edits(uri(&other), 0, 4, "start"),
+            ]
+        });
+        let outside = json!({
+            "documentChanges": [
+                edits(uri(&file), 5, 9, "outside"),
+                edits("file:///usr/lib/other.rs".into(), 0, 4, "outside"),
+            ]
+        });
+        let moving = json!({
+            "documentChanges": [
+                { "kind": "rename", "oldUri": uri(&other), "newUri": uri(&file) },
+            ]
+        });
+        let slot = install_fake(&mut manager, incremental_capabilities(), move |incoming| {
+            let result = match incoming.method.as_str() {
+                "textDocument/rename" => match incoming.params["newName"].as_str() {
+                    Some("start") => everywhere.clone(),
+                    Some("outside") => outside.clone(),
+                    Some("moving") => moving.clone(),
+                    _ => json!(null),
+                },
+                "textDocument/codeAction" => json!([
+                    { "title": "Runs in the server", "command": "server.run" },
+                    { "title": "Sort imports", "kind": "source.organizeImports", "data": 1 },
+                    { "title": "Extract", "kind": "refactor.extract", "data": 2 },
+                    { "title": "Import", "kind": "quickfix", "data": 3 },
+                    { "title": "Import the best", "kind": "quickfix", "isPreferred": true,
+                      "data": 4 },
+                    { "title": "Not now", "kind": "quickfix", "data": 5,
+                      "disabled": { "reason": "no" } },
+                ]),
+                "codeAction/resolve" => {
+                    let mut action = incoming.params.clone();
+                    action["edit"] = everywhere.clone();
+                    action
+                }
+                _ => return Vec::new(),
+            };
+            vec![json!({ "jsonrpc": "2.0", "id": incoming.id, "result": result })]
+        });
+        let events = manager.events();
+        let doc = LspDocumentId(1);
+        // One character, two UTF-16 units, before the name.
+        manager.open_for_test(
+            doc,
+            &file,
+            &worktree,
+            rust_language(),
+            1,
+            "\u{1f600}fn main() {}\n",
+        );
+        let handle = handle_of(&slot).await;
+        await_ready(&events, doc).await;
+        let answered = |asked: LspRequestId| {
+            next_matching(&events, move |event| match event {
+                LspEvent::WorkspaceEdit { request, edit, .. } if *request == asked => {
+                    Some(Ok(edit.clone()))
+                }
+                LspEvent::RequestFailed { request, error, .. } if *request == asked => {
+                    Some(Err(error.clone()))
+                }
+                _ => None,
+            })
+        };
+        let place =
+            |start, end| LspRange::new(LspPosition::new(0, start), LspPosition::new(0, end));
+        let edit = |range| LspTextEdit {
+            range,
+            new_text: "start".into(),
+        };
+        let expected = LspWorkspaceEdit {
+            files: vec![
+                LspFileEdits {
+                    path: file.clone(),
+                    edits: vec![edit(place(4, 8))],
+                    coordinates: LspCoordinates::Scalar,
+                },
+                LspFileEdits {
+                    path: other.clone(),
+                    edits: vec![edit(place(0, 4))],
+                    coordinates: LspCoordinates::Utf16,
+                },
+            ],
+        };
+        let name = LspPosition::new(0, 4);
+
+        let asked = manager.request_rename(doc, name, "start".into());
+        assert_eq!(answered(asked).await, Ok(expected.clone()));
+        let asked = manager.request_rename(doc, name, "outside".into());
+        assert_eq!(
+            answered(asked).await,
+            Err(LspError::OutsideWorktree("/usr/lib/other.rs".into()))
+        );
+        let asked = manager.request_rename(doc, name, "moving".into());
+        assert_eq!(answered(asked).await, Err(LspError::FileOperations));
+        let asked = manager.request_rename(doc, name, "nothing".into());
+        assert_eq!(answered(asked).await, Err(LspError::NothingToChange));
+
+        let problem = LspDiagnostic::new(
+            place(4, 8),
+            LspSeverity::Error,
+            "unknown".into(),
+            None,
+            None,
+        );
+        let asked = manager.request_code_actions(doc, place(4, 4), [&problem]);
+        let fixes = next_matching(&events, |event| match event {
+            LspEvent::CodeActions { request, items, .. } if *request == asked => {
+                Some(items.clone())
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            fixes.iter().map(|fix| &*fix.title).collect::<Vec<_>>(),
+            ["Import the best", "Import", "Extract", "Sort imports"],
+        );
+        let sent = handle.wait_for("textDocument/codeAction").await;
+        assert_eq!(sent.params["range"]["start"]["character"], json!(5));
+        assert_eq!(
+            sent.params["context"]["diagnostics"][0]["range"]["end"]["character"],
+            json!(9)
+        );
+        let asked = manager.request_code_action_edit(doc, &fixes[0]);
+        assert_eq!(answered(asked).await, Ok(expected));
+
+        // Found again by all an offer says of itself, or not at all.
+        assert_eq!(fixes[1].again_in(&fixes), Ok(&fixes[1]));
+        let twice = [fixes[1].clone(), fixes[1].clone()];
+        assert_eq!(fixes[1].again_in(&twice), Err(LspError::AmbiguousFix));
+        assert_eq!(
+            fixes[1].again_in(&fixes[2..]),
+            Err(LspError::NothingToChange)
+        );
+
+        manager.files_changed(std::slice::from_ref(&other));
+        let sent = handle.wait_for("workspace/didChangeWatchedFiles").await;
+        assert_eq!(sent.params["changes"][0]["uri"], json!(uri(&other)));
         manager.shutdown();
     });
 }
@@ -5811,9 +6109,8 @@ fn location_request(worktree: &Path, uri: &Arc<Url>) -> PendingRequest {
         doc: LspDocumentId(1),
         uri: Arc::clone(uri),
         worktree: Arc::from(worktree.to_path_buf()),
-        kind: RequestKind::Definition,
+        ask: Ask::Definition,
         position: lsp_types::Position::new(0, 0),
-        indentation: Default::default(),
         version: 1,
     }
 }
@@ -5991,9 +6288,8 @@ fn a_completion_with_an_unconvertible_additional_edit_is_refused_whole() {
         doc: LspDocumentId(1),
         uri: Arc::clone(&uri),
         worktree: Arc::from(PathBuf::from("/tmp")),
-        kind: RequestKind::Completion,
+        ask: Ask::Completion,
         position: lsp_types::Position::new(0, 3),
-        indentation: Default::default(),
         version: 1,
     };
     let event = convert_result(

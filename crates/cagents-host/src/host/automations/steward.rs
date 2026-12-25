@@ -7,7 +7,11 @@
 //! without a run. One the board can't speak for yet, as before a project's
 //! first scan or while GitHub can't be read, waits.
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use uuid::Uuid;
 
@@ -41,6 +45,10 @@ pub(super) fn tick(
 ) -> Result<(bool, Option<Duration>), String> {
     let registry = agent_execution::registry(host)?;
     let registry = || registry.lock().unwrap_or_else(|p| p.into_inner());
+    // Neither holds the other up.
+    if let Err(error) = note_opened(host, super::service::now()?) {
+        tracing::warn!(%error, "pull requests opened from stewarded branches could not be noted");
+    }
     let mut stewards = registry().stewards()?;
     if stewards.is_empty() {
         // What they waited for means nothing with no automation to start.
@@ -143,6 +151,17 @@ pub(super) fn tick(
             again(BUSY_FALLBACK);
             continue;
         }
+        // The board shows an agent a limit stopped as doing nothing, or not at
+        // all after a restart, though it takes its work up again by itself.
+        if let Some(worktree) = &work.worktree {
+            let now = super::service::now()?;
+            let waited_in = agent_execution::continuation::folders_waited_in(&registry(), now)?;
+            if any_in_checkout(&waited_in, worktree) {
+                registry().steward_item_says(item.attempt, Some(CHAT_GOES_ON))?;
+                again(BUSY_FALLBACK);
+                continue;
+            }
+        }
         if board.as_ref().is_none_or(|(_, current)| !current) {
             // GitHub is being asked, and its answer wakes this.
             again(RETRY);
@@ -173,22 +192,60 @@ pub(super) fn tick(
     Ok((true, next))
 }
 
+/// Has each item that was marked without a pull request, and that a run has or
+/// had lately, known by the one open from its branch since, or by another that
+/// took that one's place. It is then found from the pull request's own page
+/// too, rather than offered there to be queued again. Only what the Work board
+/// already knows is used: nothing is waited for or read again.
+fn note_opened(host: &SharedHost, now_ms: u64) -> Result<(), String> {
+    let Some(work) = host.services().work() else {
+        return Ok(());
+    };
+    let registry = agent_execution::registry(host)?;
+    let registry = || registry.lock().unwrap_or_else(|p| p.into_inner());
+    let items = registry().steward_items_to_note(now_ms)?;
+    let mut boards = BTreeMap::new();
+    for (id, item) in &items {
+        let board = boards
+            .entry(&item.project)
+            .or_insert_with(|| work.as_it_stands(host, &item.project).ok());
+        if let Some(address) = board.as_ref().and_then(|board| opened(board, item)) {
+            registry().steward_item_opened(*id, &address)?;
+        }
+    }
+    Ok(())
+}
+
+/// The address of the open pull request from the branch `item` names, whichever
+/// it was known by before. One that is over may be of earlier work on a branch
+/// of that name.
+fn opened(board: &Board, item: &ItemRef) -> Option<String> {
+    let branch = ItemRef {
+        pull_request: None,
+        ..item.clone()
+    };
+    let shown = find(&board.items, &branch)?.pull_request.as_ref()?;
+    (shown.state == PullRequestState::Open).then(|| shown.url.clone())
+}
+
 const FOLDER_IN_USE: &str = "Waits for the run that works in the same folder";
 const PROJECT_UNREAD: &str = "Its project can't be read. See the Candidates list";
 const GITHUB_UNREAD: &str = "Its pull request can't be read from GitHub";
 const CHAT_WORKS: &str = "Waits for an agent already working in its worktree";
 const CHAT_ASKS: &str = "Waits for an agent in its worktree that needs you";
+const CHAT_GOES_ON: &str = "Waits for a stopped agent in its worktree that goes on by itself";
 const RUN_LINGERS: &str = "Waits for the run before it, whose agent still has work going on";
 /// How long after a run ended its agent is let go of in the ordinary way.
 const LINGERS_MS: u64 = 10_000;
 /// What may keep an item waiting where an automation would take it.
-const WAITS: [&str; 8] = [
+const WAITS: [&str; 9] = [
     PROJECT_CLOSED,
     FOLDER_IN_USE,
     PROJECT_UNREAD,
     GITHUB_UNREAD,
     CHAT_WORKS,
     CHAT_ASKS,
+    CHAT_GOES_ON,
     RUN_LINGERS,
     AUTOMATION_BLOCKED,
 ];
@@ -220,6 +277,16 @@ fn checkout_of(folder: &Path) -> &Path {
         .ancestors()
         .find(|above| above.join(".git").exists())
         .unwrap_or(folder)
+}
+
+/// Whether any of `folders` is in the checkout at `worktree`, however each
+/// path is spelled.
+fn any_in_checkout(folders: &[PathBuf], worktree: &Path) -> bool {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let worktree = real(worktree);
+    folders
+        .iter()
+        .any(|folder| checkout_of(&real(folder)) == checkout_of(&worktree))
 }
 
 #[derive(Debug, PartialEq, Eq)]

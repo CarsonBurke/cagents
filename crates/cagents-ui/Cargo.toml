@@ -81,13 +81,14 @@ libc.workspace = true
 # picker; already in the resolved graph through regex.
 memchr.workspace = true
 notify.workspace = true
+percent-encoding = "2.3"
 postcard = { workspace = true, features = ["use-std"] }
 pulldown-cmark.workspace = true
 regex.workspace = true
 rusqlite.workspace = true
 jiff.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 thiserror.workspace = true
 tempfile.workspace = true
@@ -106,6 +107,12 @@ raw-window-handle = "=0.6.2"
 wayland-client = { workspace = true, features = ["system"] }
 wayland-protocols = { version = "=0.32.13", features = ["client"] }
 wayland-server = { version = "=0.31.14", optional = true }
+# Draws over the connection a window keeper gave this program. The same
+# package that winit links.
+winit-wayland = { git = "https://github.com/pop-os/winit.git", tag = "cosmic-0.14", default-features = false }
+# Asks systemd for the window's scope; the same zbus the Secret Service client
+# and libcosmic use.
+zbus = { workspace = true, features = ["tokio"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 # macOS has no XDG portal, so libcosmic's file dialogs use the native panels.
 libcosmic = { workspace = true, features = ["rfd"] }
@@ -120,7 +127,7 @@ block2 = "0.6.2"
 objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-graphics", "NSApplication", "NSButton", "NSControl", "NSEvent", "NSGraphicsContext", "NSMenu", "NSMenuItem", "NSResponder", "NSView", "NSWindow"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGEvent", "CGEventTypes"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSObject", "NSGeometry", "NSString"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSArray", "NSGeometry", "NSObjCRuntime", "NSObject", "NSRunLoop", "NSString"] }
 
 [dev-dependencies]
 cagents-terminal-client = { path = "../cagents-terminal-client", features = ["test-support", "ui"] }

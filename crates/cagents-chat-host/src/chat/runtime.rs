@@ -39,7 +39,10 @@ pub mod courier_tests;
 mod delivery;
 mod login_probe;
 use crate::chat::DeliveryKey;
-pub use delivery::{Deliveries, Delivery, Unanswered};
+pub use delivery::{
+    Deliveries, Delivery, Unanswered, try_out as try_deliveries,
+    try_writing as try_writing_deliveries,
+};
 mod actor;
 mod execution;
 mod handle;
@@ -47,10 +50,11 @@ mod local_handle;
 mod process;
 pub(super) use execution::STDERR_KEPT;
 use process::{
-    ChildGuard, DetachedDecision, QueuedPromptWrite, QueuedWrite, REMAINING_OUTPUT_WAIT,
-    limit_to_buffered_pipe_bytes, next_newline, nonblocking, spawn_provider,
+    ChildGuard, DetachedDecision, FlushedCommand, QueuedPromptWrite, QueuedWrite,
+    REMAINING_OUTPUT_WAIT, limit_to_buffered_pipe_bytes, next_newline, nonblocking, spawn_provider,
 };
 mod projection;
+mod request_ids;
 #[cfg(test)]
 pub(crate) use projection::project_events_for_test;
 use projection::{
@@ -60,6 +64,7 @@ use projection::{
 };
 #[cfg(test)]
 use projection::{apply_event, subagent, trim_subagents};
+pub use request_ids::names_one_prompt;
 #[cfg(target_os = "linux")]
 mod provider_exec;
 pub use handle::CompactionOwner;
@@ -72,7 +77,8 @@ pub use retained_actor::execution_exit::abandoned as retained_actor_abandoned;
 pub use retained_actor::execution_exit::codex_abandoned as codex_execution_abandoned;
 pub(super) use retained_actor::execution_exit::codex_owner_abandoned;
 #[cfg(target_os = "linux")]
-pub(super) use retained_actor::execution_exit::{native_holder_exit, wait_for_exact_exit};
+pub(super) use retained_actor::execution_exit::native_holder_exit;
+pub(super) use retained_actor::execution_exit::wait_for_exact_exit;
 #[cfg(any(test, feature = "test-support"))]
 pub use retained_actor::journal::ContinuityLoss;
 pub use retained_actor::journal::OutboxEntry;
@@ -81,8 +87,8 @@ pub use retained_actor::transport::scripted_helper::{Script, ScriptedHelper};
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub use retained_actor::transport::startup_observation;
 pub use retained_actor::transport::{
-    ActorIdentity, RetirementInspection, VerifiedRetirement, requires_uuid_session_id,
-    retained_continuity, supports_retained_json_lines,
+    ActorIdentity, RetirementInspection, RetirementUnconfirmed, VerifiedRetirement,
+    requires_uuid_session_id, retained_continuity, supports_retained_json_lines,
 };
 mod retained_actor;
 /// Synthetic retained-actor receipts for the daemon's collection tests.
@@ -183,7 +189,13 @@ fn diagnostic_copy_item<'a>(
     child_diagnostics::marked(item).then_some(item.as_ref())
 }
 
+/// The most one frame written to a provider may hold.
 const FRAME_LIMIT: usize = 32 * 1024 * 1024;
+/// The most one frame read from a provider may hold. A page of a saved
+/// conversation is one frame with every screenshot in it, and refusing it
+/// ends the chat each time it opens. The buffer grows only as far as a frame
+/// needs.
+const READ_LIMIT: usize = 128 * 1024 * 1024;
 /// A settled provider has no partial frame to preserve. Keep enough space for
 /// ordinary protocol lines, but do not make every retained actor keep the
 /// largest tool result it has ever received.
@@ -202,6 +214,9 @@ pub(super) const PROTOCOL_EXIT_GRACE: Duration = Duration::from_millis(100);
 /// its own, saving its conversation, before it is stopped.
 const RESTART_EXIT_GRACE: Duration = Duration::from_secs(2);
 const PRESENT_INTERVAL: Duration = Duration::from_millis(50);
+/// How long earlier pages are read on for at a time, for a search or a reader
+/// on the way back.
+const READ_ON_SLICE: Duration = Duration::from_millis(20);
 /// Frames parsed per poll iteration: bounded so a provider flood cannot starve
 /// the stdin writer or queued UI commands.
 const FRAMES_PER_POLL: usize = 256;
@@ -245,7 +260,7 @@ pub fn await_history_release(directory: &std::path::Path) {
 
 /// The refusal of a decline-only answer whose action the provider doesn't
 /// read as turning the request down, or whose request is no longer pending.
-pub const NOT_A_DECLINE: &str = "A settled run may only decline a current pending request";
+pub const NOT_A_DECLINE: &str = crate::chat::SETTLED_RUN_DECLINE_ONLY;
 
 #[derive(Clone, Copy)]
 enum IdleClose {
@@ -275,6 +290,8 @@ impl IdleClose {
 struct AnswerGuard {
     late: &'static str,
     lasting: &'static str,
+    /// Whether the person gives it, as only they may answer some requests.
+    by_person: bool,
 }
 
 enum ActorCommand {
@@ -282,6 +299,7 @@ enum ActorCommand {
         run: Option<crate::model::RunId>,
         command: Command,
         decline_only: bool,
+        by_agent: bool,
         effects: Arc<AtomicU8>,
     },
     /// Boxed: rare, and several times the size of every other command.
@@ -295,6 +313,10 @@ enum ActorCommand {
         run: Option<crate::model::RunId>,
         command: Command,
         decline_only: bool,
+        /// An agent gave this answer, or someone the daemon can't tell from
+        /// one, so it may only answer that request alone, and not one that
+        /// only a person may answer.
+        by_agent: bool,
     },
     /// Courier input must not pass over a request arriving after its scan,
     /// and arrives only as its entry says.
@@ -307,6 +329,8 @@ enum ActorCommand {
     },
     IdleCompact(Option<uuid::Uuid>),
     CheckUpdateReadiness(crossbeam_channel::Sender<UpdateReadiness>),
+    /// See [`super::protocol::Adapter::mode_wait`].
+    ModeWait(crossbeam_channel::Sender<Option<String>>),
     #[cfg(target_os = "macos")]
     VerifyUpdateRelease,
     PinnedLaunchDirectory(
@@ -330,6 +354,21 @@ enum ActorCommand {
     InterruptTurn {
         generation: u64,
     },
+}
+
+impl ActorCommand {
+    fn chooses_mode(&self) -> bool {
+        matches!(
+            self,
+            Self::Provider {
+                command: Command::SetPermissionMode { .. },
+                ..
+            } | Self::RetainedProvider {
+                command: Command::SetPermissionMode { .. },
+                ..
+            }
+        )
+    }
 }
 
 struct SourceUpdate {
@@ -370,8 +409,148 @@ struct IdleCloseRequest {
     acknowledgement: Arc<Mutex<()>>,
 }
 
+const MAX_LOCAL_NAMES: usize = 4096;
+
+struct LocalNamed {
+    sequence: u64,
+    taken: bool,
+}
+
+#[derive(Default)]
+struct LocalNames {
+    next_sequence: u64,
+    entries: std::collections::HashMap<String, LocalNamed>,
+}
+
+impl LocalNames {
+    fn reserve(&mut self, names: Vec<String>) -> Result<u64, Rejection> {
+        if names.iter().any(|name| self.entries.contains_key(name)) {
+            return Err(Rejection::Refused(ALREADY_TAKEN.into()));
+        }
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        let sequence = self.next_sequence;
+        for name in names {
+            self.entries.insert(
+                name,
+                LocalNamed {
+                    sequence,
+                    taken: false,
+                },
+            );
+        }
+        while self.entries.len() > MAX_LOCAL_NAMES {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, named)| named.sequence)
+                .map(|(name, _)| name.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        Ok(sequence)
+    }
+
+    fn rollback(&mut self, sequence: u64) {
+        self.entries.retain(|_, named| named.sequence != sequence);
+    }
+
+    fn finish(&mut self, sequence: u64, outcome: &Result<(), Rejection>) {
+        if matches!(outcome, Err(Rejection::Refused(_))) {
+            self.rollback(sequence);
+        } else {
+            self.finish_unknown(sequence);
+        }
+    }
+
+    fn finish_unknown(&mut self, sequence: u64) {
+        for named in self.entries.values_mut() {
+            named.taken |= named.sequence == sequence;
+        }
+    }
+
+    fn taken(&self, names: &[String]) -> Vec<String> {
+        names
+            .iter()
+            .filter(|name| self.entries.get(*name).is_some_and(|named| named.taken))
+            .cloned()
+            .collect()
+    }
+
+    fn pending(&self, names: &[String]) -> Vec<String> {
+        names
+            .iter()
+            .filter(|name| self.entries.get(*name).is_some_and(|named| !named.taken))
+            .cloned()
+            .collect()
+    }
+}
+
 /// Where the actor answers a command: taken, or why not.
-type CommandReply = crossbeam_channel::Sender<Result<(), Rejection>>;
+struct CommandReply {
+    sender: crossbeam_channel::Sender<Result<(), Rejection>>,
+    names: Option<(Arc<Mutex<LocalNames>>, u64, AtomicBool)>,
+}
+
+impl CommandReply {
+    fn plain(sender: crossbeam_channel::Sender<Result<(), Rejection>>) -> Self {
+        Self {
+            sender,
+            names: None,
+        }
+    }
+
+    fn named(
+        sender: crossbeam_channel::Sender<Result<(), Rejection>>,
+        names: Arc<Mutex<LocalNames>>,
+        sequence: u64,
+    ) -> Self {
+        Self {
+            sender,
+            names: Some((names, sequence, AtomicBool::new(false))),
+        }
+    }
+
+    fn cancel(&self) {
+        if let Some((names, sequence, settled)) = &self.names
+            && !settled.swap(true, Ordering::AcqRel)
+        {
+            names
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .rollback(*sequence);
+        }
+    }
+
+    fn send(
+        &self,
+        outcome: Result<(), Rejection>,
+    ) -> Result<(), crossbeam_channel::SendError<Result<(), Rejection>>> {
+        if let Some((names, sequence, settled)) = &self.names
+            && !settled.swap(true, Ordering::AcqRel)
+        {
+            names
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finish(*sequence, &outcome);
+        }
+        self.sender.send(outcome)
+    }
+}
+
+impl Drop for CommandReply {
+    fn drop(&mut self) {
+        if let Some((names, sequence, settled)) = &self.names
+            && !settled.swap(true, Ordering::AcqRel)
+        {
+            names
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finish_unknown(*sequence);
+        }
+    }
+}
 
 /// How the courier gives a conversation messages from other sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,6 +576,9 @@ pub enum Rejection {
 const RUN_BUSY: &str = "The provider is no longer idle for the accepted run";
 const COURIER_BUSY: &str = "The conversation is no longer idle for courier delivery, or the person's queued message goes first";
 const COURIER_NOT_STEERABLE: &str = "The conversation's turn no longer takes a message from another session, or what the person queued or must answer goes first";
+/// A helper has something of the input already: a daemon that stopped before
+/// it noted so gave it. [`Handle::already_taken`] says what.
+pub const ALREADY_TAKEN: &str = "The conversation already has part of this input";
 const COMPACT_UNSUPPORTED: &str = "This conversation does not support compaction";
 const COMPACTION_PENDING: &str = "A compaction request is still waiting for the provider";
 
@@ -421,6 +603,7 @@ impl Rejection {
 /// A conversation's answer to the courier's prompt. A steer's provider can
 /// give it after the courier has stopped waiting, so the courier may take it
 /// later instead.
+#[derive(Debug)]
 pub struct CourierAnswer {
     reply: delivery::Reply,
     admitted: bool,
@@ -569,7 +752,9 @@ pub enum Update {
         model: Option<super::ActiveModel>,
     },
     ConversationNameChanged,
-    /// A local conversation's record changed for its Work reader.
+    /// The conversation's record changed for its Work reader. A retained
+    /// helper's is read from its resident metadata, so this never crosses its
+    /// wire.
     #[serde(skip)]
     RecordChanged,
     /// Local edge for directory readers. Retained helpers carry the failure
@@ -609,6 +794,16 @@ pub enum Update {
     /// [`super::Snapshot::latest`]. For the daemon alone, as the commands are.
     #[serde(skip)]
     Latest(Arc<super::latest::Latest>),
+    /// What the conversation's next process has to finish changed; see
+    /// [`super::Snapshot::left_to_do`]. For the daemon alone, which saves it
+    /// at once. No provider that says any has a retained helper.
+    #[serde(skip)]
+    LeftToDo,
+    /// A fork was made, or it is known what that lacks; see
+    /// [`super::Snapshot::fork_made`]. For the daemon alone, which saves it
+    /// before the fork opens.
+    #[serde(skip)]
+    ForkMade(super::ForkMade),
     #[cfg(test)]
     #[serde(skip)]
     LoginVerificationFinished {
@@ -617,7 +812,7 @@ pub enum Update {
 }
 
 /// The conversation's current turn generation, whether cagents started it on
-/// schedule, and whether it is still running, sampled atomically.
+/// schedule, whether it is still running and how it ended, sampled atomically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TurnState {
     pub generation: u64,
@@ -626,6 +821,10 @@ pub struct TurnState {
     pub scheduled: Option<bool>,
     /// Whether a turn is currently running (not idle and not completed).
     pub running: bool,
+    /// How its provider said the turn ended, or `None` until it does and from
+    /// a retained helper that predates reporting it. The error of one that
+    /// failed can still follow; see [`Handle::failure`].
+    pub outcome: Option<crate::notifications::Kind>,
 }
 
 pub struct ConversationNaming {
@@ -769,19 +968,35 @@ struct Inner {
     antigravity_transcript_home: Option<super::protocol::AntigravityTranscriptHome>,
     agent_addresses: AgentAddresses,
     prompt_cache: PromptCache,
+    /// Also set while a stop is unconfirmed: either way no turn may start yet.
     compaction_pending: Arc<AtomicBool>,
-    /// Whether the courier may steer messages into the running turn, as the
-    /// actor last published it; see [`Actor::publish_activity`].
-    courier_steerable: Arc<AtomicBool>,
+    courier_steering: Arc<CourierSteering>,
+    courier_names: Arc<Mutex<LocalNames>>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
     visible: Arc<AtomicBool>,
     observe_next: Arc<AtomicBool>,
-    record_observer: Option<Arc<AtomicBool>>,
+    record_observer: Option<Arc<RecordObserver>>,
     stop: Arc<AtomicBool>,
     provider_parked: Arc<AtomicBool>,
+    provider_stopped: Arc<AtomicBool>,
     completed: Arc<AtomicBool>,
     exited_recovery_queue: Arc<Mutex<Option<Arc<[super::QueuedMessage]>>>>,
     stopped_continuity: Arc<Mutex<super::protocol::StoppedContinuity>>,
+    /// [`super::protocol::Adapter::permission_mode_settled`] as the provider
+    /// stopped.
+    stopped_mode_settled: Arc<AtomicBool>,
+    /// Whether a permission mode was refused because the chat was ending or had
+    /// ended, so the one the provider had isn't the person's last choice.
+    mode_refused: Arc<AtomicBool>,
+    /// [`super::protocol::Adapter::unanswered_permission_mode`] as the provider
+    /// stopped.
+    unanswered_mode: Arc<Mutex<Option<String>>>,
+    /// [`super::protocol::Adapter::may_begin_by_itself`] as the provider
+    /// stopped, or as far as it is known since.
+    may_begin: Arc<AtomicBool>,
+    /// Whether nothing is left of a server that ended by itself, or that lost
+    /// its connection: neither it nor its holder.
+    server_gone: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -806,6 +1021,9 @@ struct Inner {
     native_installed: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     native_exit_pending: Arc<AtomicBool>,
+    /// How often the holder a lost server left was asked to end.
+    #[cfg(target_os = "linux")]
+    holder_releases: std::sync::atomic::AtomicU8,
     history_only: bool,
     provider_process: Arc<Mutex<Option<crate::daemon::holder_registry::Process>>>,
     /// The running process's launch policy. A restart in a new permission
@@ -818,6 +1036,34 @@ struct Inner {
     #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(test), allow(dead_code))]
     idle_frame_buffer_capacity: Arc<AtomicUsize>,
+}
+
+/// Tells whoever follows a conversation's record that it changed, once after
+/// each time they read it.
+#[derive(Default)]
+struct RecordObserver {
+    armed: AtomicBool,
+    changes: AtomicU64,
+}
+
+impl RecordObserver {
+    fn arm(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    /// Whether the follower is to be told of a change now.
+    fn tell(&self) -> bool {
+        let tell = self.armed.swap(false, Ordering::AcqRel);
+        if tell {
+            self.changes.fetch_add(1, Ordering::AcqRel);
+        }
+        tell
+    }
+
+    /// How often it was told, for a follower in another process.
+    fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
+    }
 }
 
 /// What a running provider process was launched to allow.
@@ -1079,6 +1325,8 @@ impl super::protocol::LaunchCleanup for LocalHandle {
 }
 
 struct Actor {
+    /// See [`Inner::mode_refused`].
+    mode_refused: Arc<AtomicBool>,
     /// A restart the adapter asked for, which ends [`Actor::run`] for the
     /// worker to carry out; see [`Adapter::take_restart`].
     restart: Option<super::protocol::ProviderRestart>,
@@ -1106,7 +1354,7 @@ struct Actor {
     agent_addresses: AgentAddresses,
     prompt_cache: PromptCache,
     compaction_pending: Arc<AtomicBool>,
-    courier_steerable: Arc<AtomicBool>,
+    courier_steering: Arc<CourierSteering>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
     tracked_compaction: Option<uuid::Uuid>,
     /// Set when [`Command::RunScheduled`] is accepted by the adapter, consumed
@@ -1119,7 +1367,7 @@ struct Actor {
     /// What the adapter was last told of `visible`.
     adapter_visible: bool,
     observe_next: Arc<AtomicBool>,
-    record_observer: Option<Arc<AtomicBool>>,
+    record_observer: Option<Arc<RecordObserver>>,
     stop: Arc<AtomicBool>,
     release_native: Arc<AtomicBool>,
     /// What teardown leaves running; see [`CommandRequest::CloseIfIdle`].
@@ -1161,6 +1409,9 @@ struct Actor {
     login_recovery: Option<String>,
     /// What was too large for a waiting request to carry.
     change_files: change_file::ChangeFiles,
+    /// The ids the provider's requests are shown and answered under. The
+    /// adapter knows only the provider's own.
+    request_ids: request_ids::RequestIds,
     login_probe: Option<login_probe::Probe>,
     dirty: bool,
     activity: ActivityState,
@@ -1185,8 +1436,15 @@ struct Actor {
     published_schedule: super::Schedule,
     /// The commands last published with [`Update::BackgroundCommands`].
     published_commands: Vec<String>,
+    /// What was left to do as [`Update::LeftToDo`] was last published.
+    published_left: Option<String>,
+    /// The fork last published with [`Update::ForkMade`].
+    published_fork: Option<super::ForkMade>,
     published_error: Option<String>,
     last_present: Instant,
+    /// Whether [`READ_ON_SLICE`] ended before the pages did, so that the next
+    /// pass comes at once.
+    reads_on: bool,
     first_frame: bool,
     stdout_noise: Option<fn(&[u8]) -> EmbeddedFrame>,
     started: Instant,
@@ -1502,16 +1760,58 @@ fn accepts_prompt(state: &Snapshot) -> bool {
     state.ready && !state.busy && !state.waiting && !state.exited && state.requests.is_empty()
 }
 
+/// The person's `command` as it goes now. A message written for an idle
+/// conversation asks for a turn of its own. When another turn began before it
+/// arrived, by itself or for another window, it waits for the next one. A
+/// slash command may only mean something between turns, so it is refused.
+/// While `stopping`, as [`Adapter::stop_unconfirmed`] says, a message for the
+/// turn being stopped waits too.
+fn meets_turn(state: &Snapshot, stopping: bool, command: Command) -> Command {
+    match command {
+        Command::Prompt {
+            text,
+            attachments,
+            mode,
+        } if state.capabilities.queue
+            && match mode {
+                super::PromptMode::Send => {
+                    (state.busy || stopping) && !text.trim_start().starts_with('/')
+                }
+                super::PromptMode::Steer => stopping,
+                super::PromptMode::Queue => false,
+            } =>
+        {
+            Command::Prompt {
+                text,
+                attachments,
+                mode: super::PromptMode::Queue,
+            }
+        }
+        command => command,
+    }
+}
+
+/// What the actor last published of the courier's way into a running turn;
+/// see [`Actor::publish_activity`].
+#[derive(Default)]
+struct CourierSteering {
+    /// Whether the courier may steer messages into the running turn now.
+    now: AtomicBool,
+    /// Whether the provider takes them into its turns at all.
+    turns: AtomicBool,
+}
+
 /// Whether the courier may start a turn: the conversation takes a prompt,
 /// and the provider holds nothing the person queued, which goes first.
 fn accepts_courier(state: &Snapshot) -> bool {
     accepts_prompt(state) && state.queued_messages.is_empty()
 }
 
-/// Whether the courier may steer messages into the running turn: its agent
-/// takes messages mid-turn, and the turn waits on nothing the person must
-/// answer, with nothing the person queued, which goes first. A turn that
-/// answers a correlated run is refused on the actor, which alone knows it.
+/// Whether the conversation leaves room for the courier to steer messages
+/// into the running turn: it waits on nothing the person must answer, with
+/// nothing the person queued, which goes first. Whether its agent takes them
+/// is the adapter's to say, not [`Capabilities::steer`](super::Capabilities),
+/// which is about the person's messages.
 fn accepts_courier_steer(state: &Snapshot) -> bool {
     state.ready
         && state.busy
@@ -1519,7 +1819,6 @@ fn accepts_courier_steer(state: &Snapshot) -> bool {
         && !state.exited
         && state.requests.is_empty()
         && state.queued_messages.is_empty()
-        && state.capabilities.steer
 }
 
 fn recognize_prompts<'a>(
@@ -1626,11 +1925,11 @@ fn reserve_frame(bytes: &mut Vec<u8>, additional: usize) -> Result<(), String> {
         .len()
         .checked_add(additional)
         .ok_or("Provider frame length overflow")?;
-    if required > FRAME_LIMIT + 1 {
-        return Err("Provider frame exceeds 32 MiB".into());
+    if required > READ_LIMIT + 1 {
+        return Err("Provider frame exceeds 128 MiB".into());
     }
     if required > bytes.capacity() {
-        let capacity = required.next_power_of_two().min(FRAME_LIMIT + 1);
+        let capacity = required.next_power_of_two().min(READ_LIMIT + 1);
         bytes
             .try_reserve_exact(capacity - bytes.len())
             .map_err(|error| error.to_string())?;

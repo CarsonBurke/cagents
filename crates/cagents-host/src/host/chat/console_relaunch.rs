@@ -56,6 +56,13 @@ pub(in crate::host) fn matched_cli() -> Result<std::path::PathBuf, String> {
     Ok(program)
 }
 
+fn matched_program() -> Result<String, String> {
+    matched_cli()?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "Console executable path is not UTF-8".into())
+}
+
 fn detached(proof: &HostSessionProof) -> TerminalContinuity {
     TerminalContinuity::DetachedSameBoot {
         host_session_id: proof.host_session_id.clone(),
@@ -268,9 +275,7 @@ pub(super) fn close_orphaned(
             .ok_or("The issued replacement lacks its startup owner")?;
         let role =
             crate::daemon::holder_registry::OriginalRole::authenticated(owner, &original, proof)?;
-        if !holder::cleanup::confirmed_owner_with_role(owner, proof, role.as_ref())?
-            && !holder::cleanup::dead_holder_missing_receipt_settled(owner, proof)?
-        {
+        if !holder::cleanup::proved_released(owner, proof, role.as_ref())? {
             return unproved();
         }
     }
@@ -428,11 +433,6 @@ pub(super) fn prepare(
             if intent.owner != identity.record || intent.source.id != source.id {
                 return Err("Console replacement belongs to another exact retained actor".into());
             }
-            if std::path::Path::new(&intent.target.launch.program) != matched_cli()?.as_path() {
-                return Err(
-                    "The recorded console replacement belongs to a different installation".into(),
-                );
-            }
             handle.recognize_retained_sources(&[source.clone(), intent.source.clone()])?;
             sources.push(intent.source.clone());
             intent
@@ -528,7 +528,7 @@ pub(super) fn prepare(
                 )
             };
             // Closing this thin CLI never closes its separately owned provider.
-            // The durable receipt is obtained before the replacement intent.
+            // Its release is proved before the replacement intent.
             if let Some((worker, issued)) = worker {
                 worker.close_with_receipt(&issued, proof)?;
             } else {
@@ -539,17 +539,14 @@ pub(super) fn prepare(
                 let role = crate::daemon::holder_registry::OriginalRole::authenticated(
                     pair, original, proof,
                 )?;
-                if !holder::cleanup::confirmed_owner_with_role(pair, proof, role.as_ref())? {
+                if !holder::cleanup::proved_released(pair, proof, role.as_ref())? {
                     return Err("The original console has not proved its exact release".into());
                 }
             }
             checkpoint("close")?;
             let original = agent.console.unwrap();
             let mut target = original.clone();
-            target.launch.program = matched_cli()?
-                .into_os_string()
-                .into_string()
-                .map_err(|_| "Console executable path is not UTF-8")?;
+            target.launch.program = matched_program()?;
             target.continuity = detached(proof);
             target.resume_hint = None;
             let mut aliases: Vec<_> = aliases
@@ -638,7 +635,7 @@ pub(super) fn prepare(
                 let role = crate::daemon::holder_registry::OriginalRole::authenticated(
                     owner, &original, proof,
                 )?;
-                if holder::cleanup::confirmed_owner_with_role(owner, proof, role.as_ref())? {
+                if holder::cleanup::proved_released(owner, proof, role.as_ref())? {
                     intent = registry
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -713,8 +710,11 @@ pub(super) fn prepare(
             if intent.replacement_holder.is_some() {
                 return Err("The issued replacement console is unavailable; its provider and intent were preserved".into());
             }
+            // Another version may have begun this replacement. What it started
+            // of it has closed by now, and this one starts its own CLI.
             let mut current = intent.clone();
             current.target.continuity = detached(proof);
+            current.target.launch.program = matched_program()?;
             if current != intent {
                 registry
                     .lock()
