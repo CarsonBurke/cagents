@@ -61,6 +61,10 @@ const FORMAT: u64 = 1;
 // The runtime path appears in both `guard` and `runtime`. Budget for
 // two full Linux PATH_MAX values with JSON escaping, plus the header.
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
+/// A record is padded to a multiple of this, the most the first versions
+/// read, so that rewriting it seldom changes the file's length. A power loss
+/// can keep a new length without the bytes that belong to it.
+const RECORD_BLOCK: usize = 4096;
 const POLL: Duration = Duration::from_millis(20);
 /// How long a claimant watches the runtime lock a claim records before it
 /// takes over from another runtime directory: many times the interval at
@@ -94,6 +98,8 @@ pub struct StateInUse {
     runtime: Option<PathBuf>,
     foreign_host: Option<String>,
     unreadable: bool,
+    /// The claim itself, when what it holds is no record.
+    damaged: Option<PathBuf>,
     storage_unavailable: bool,
     disk_full: bool,
 }
@@ -138,10 +144,20 @@ impl std::fmt::Display for StateInUse {
             return formatter.write_str(crate::terminal_ipc::DISK_FULL);
         }
         if self.unreadable {
-            return write!(
+            write!(
                 formatter,
                 "The ownership record for {resource} is unreadable. cagents could not verify that the saved data is free."
-            );
+            )?;
+            if let Some(claim) = &self.damaged {
+                write!(
+                    formatter,
+                    " A power loss can damage this record. Make sure that no cagents window or \
+                     background service is using this data, here or on another computer that \
+                     shares it. Then delete {} and start cagents again.",
+                    claim.display()
+                )?;
+            }
+            return Ok(());
         }
         if let Some(host) = &self.foreign_host {
             return write!(
@@ -436,8 +452,18 @@ fn verified_unreadable(path: &Path) -> io::Result<Option<StateInUse>> {
     };
     match same_named_claim(path, &lock) {
         Ok(false) => Ok(None),
-        Ok(true) if read(&lock).is_ok() => Ok(None),
-        _ => Ok(Some(unreadable(Claimant::Daemon))),
+        Ok(true) => Ok(read(&lock)
+            .err()
+            .map(|error| unreadable_record(Claimant::Daemon, path, &error))),
+        Err(_) => Ok(Some(unreadable(Claimant::Daemon))),
+    }
+}
+
+/// `claim` was opened and is locked by nobody else, and reading it failed.
+fn unreadable_record(claimant: Claimant, claim: &Path, cause: &io::Error) -> StateInUse {
+    StateInUse {
+        damaged: (cause.kind() == io::ErrorKind::InvalidData).then(|| claim.to_owned()),
+        ..unreadable(claimant)
     }
 }
 
@@ -607,8 +633,10 @@ fn acquire_with(
                 }
                 // The last holder may have released the claim but left the
                 // runtime lease in use by an updater or store maintenance.
-                let bytes = read_record_bytes(&lock).map_err(|_| unreadable())?;
-                let last = decode_record(&bytes).map_err(|_| unreadable())?;
+                let refused =
+                    |error: io::Error| io::Error::other(unreadable_record(claimant, path, &error));
+                let bytes = read_record_bytes(&lock).map_err(refused)?;
+                let last = decode_record(&bytes).map_err(refused)?;
                 if allow_takeover && last.guard != ours.guard && taken_within(&last.guard, HANDOFF)
                 {
                     let foreign = other_boot(&last, ours.boot.as_deref());
@@ -698,6 +726,7 @@ fn refusal(claimant: Claimant, record: Option<&Record>, foreign: bool) -> StateI
                 .unwrap_or_else(|| "another machine".to_owned())
         }),
         unreadable: false,
+        damaged: None,
         storage_unavailable: false,
         disk_full: false,
     }
@@ -791,17 +820,22 @@ fn read_path(path: &Path) -> io::Result<Option<Record>> {
 }
 
 /// Only the claim's holder writes. Readers recheck unreadable bytes under
-/// the same lock, and will never treat an interrupted write as free state.
+/// the same lock, and will never treat an interrupted write as free state, so
+/// a complete record is on disk before anybody relies on it. The file never
+/// shrinks: the end of a longer record would follow one written just before a
+/// crash.
 fn write(file: &mut File, record: &Record) -> io::Result<()> {
-    let bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
+    let mut bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
     if bytes.len() as u64 > MAX_RECORD_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "saved-data claim exceeds its record size limit",
         ));
     }
+    let length = (file.metadata()?.len() as usize).max(bytes.len());
+    bytes.resize(length.next_multiple_of(RECORD_BLOCK), b' ');
     file.write_all_at(&bytes, 0)?;
-    file.set_len(bytes.len() as u64)
+    file.sync_all()
 }
 
 #[cfg(test)]
@@ -1089,7 +1123,34 @@ mod tests {
             Claimant::Daemon,
         ));
         assert!(refused.to_string().contains("unreadable"), "{refused}");
+        assert!(
+            refused
+                .to_string()
+                .contains(&format!("delete {} and", path.display())),
+            "{refused}"
+        );
         assert_eq!(fs::read(&path).unwrap(), b"{future format");
+    }
+
+    /// A power loss can keep a file's new length and lose its new bytes.
+    #[test]
+    fn a_later_record_keeps_the_claims_length() {
+        let claims = tempfile::tempdir().unwrap();
+        let path = claims.path().join(DAEMON_CLAIM);
+        let runtime = Runtime::new();
+        let _lease = runtime.hold();
+        let named = |host_session: &str| record(&runtime.lock, Some(host_session)).unwrap();
+        let claim = |ours: &Record| {
+            drop(acquire(&path, ours.clone(), Claimant::Daemon, Duration::ZERO).unwrap());
+            assert_eq!(read_path(&path).unwrap().as_ref(), Some(ours));
+            fs::metadata(&path).unwrap().len()
+        };
+        // The first versions refuse a longer one.
+        assert_eq!(claim(&named("first")), 4096);
+        assert_eq!(claim(&named("a longer one")), 4096);
+        assert_eq!(claim(&named("short")), 4096);
+        let long = claim(&named(&"x".repeat(5000)));
+        assert_eq!(claim(&named("short")), long);
     }
 
     #[test]
