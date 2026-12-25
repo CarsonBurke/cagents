@@ -125,9 +125,10 @@ const REVIEW_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// When a review's read counts as hung. It fetches the pull request's commits
 /// as well as asking GitHub, which in a large repository or over a slow
-/// connection takes longer than [`crate::live_read::ABANDON_AFTER`]. Each
-/// command it runs ends itself after two minutes, so this only catches a read
-/// that never comes back.
+/// connection takes longer than [`crate::live_read::ABANDON_AFTER`]. The
+/// fetch ends itself after four minutes here and two on a device, and every
+/// other command after two, so this mostly catches a read that never comes
+/// back.
 const REVIEW_LOAD_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 /// How many lines a pull request title may wrap to before it is elided.
@@ -151,13 +152,18 @@ pub struct ReviewTarget {
 const NOT_UNDER_REVIEW: &str =
     "The diff on screen isn’t the one under review. Choose a file to go back to it.";
 
+/// Why the pull request can't be checked out while it is read.
+const CHECKOUT_WAITS: &str = "The pull request is still being read. Check it out once that’s done.";
+
 /// What a notice that background reads leave in place is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pressed {
-    /// Check out pull request, or Steward.
-    Control,
-    /// The viewed mark of this file.
-    Mark(RepoPath),
+    /// Check out pull request.
+    Checkout,
+    /// A change to its place in the steward queue.
+    Steward,
+    /// Marking this file viewed, or not viewed.
+    Mark(RepoPath, bool),
     /// The viewed marks of several files.
     Marks,
 }
@@ -1471,7 +1477,7 @@ impl State {
 
     pub fn report_checkout_error(&mut self, error: String) {
         self.keep_notice(
-            Pressed::Control,
+            Pressed::Checkout,
             format!("Could not prepare PR checkout. {error}"),
         );
     }
@@ -1483,26 +1489,42 @@ impl State {
         self.kept_notice = Some((pressed, said));
     }
 
+    /// What failed when pressed, while the notice says why.
+    fn failed_press(&self) -> Option<&Pressed> {
+        (self.kept_notice.as_ref())
+            .filter(|(_, said)| self.notice.as_ref() == Some(said))
+            .map(|(pressed, _)| pressed)
+    }
+
     /// Clears a notice that a newer read of the review answers.
     fn clear_answered_notice(&mut self) {
-        if self.notice.as_ref() != self.kept_notice.as_ref().map(|(_, said)| said) {
+        if self.failed_press().is_none() {
+            self.notice = None;
+        }
+    }
+
+    /// Clears why a file couldn't be marked, once GitHub has it as asked.
+    fn clear_answered_mark(&mut self) {
+        if let Some(Pressed::Mark(path, viewed)) = self.failed_press()
+            && self.files.iter().any(|file| {
+                file.entry.path == *path
+                    && file.viewed == *viewed
+                    && file.sync == ViewedSync::Settled
+            })
+        {
             self.notice = None;
         }
     }
 
     /// Clears why marking `path` failed, now that it is marked again.
     fn clear_mark_notice(&mut self, path: &RepoPath) {
-        let Some((pressed, said)) = &self.kept_notice else {
-            return;
+        let again = match self.failed_press() {
+            None | Some(Pressed::Checkout | Pressed::Steward) => false,
+            Some(Pressed::Mark(marked, _)) => marked == path,
+            Some(Pressed::Marks) => true,
         };
-        let again = match pressed {
-            Pressed::Control => false,
-            Pressed::Mark(marked) => marked == path,
-            Pressed::Marks => true,
-        };
-        if again && self.notice.as_ref() == Some(said) {
+        if again {
             self.notice = None;
-            self.kept_notice = None;
         }
     }
 
@@ -2096,6 +2118,9 @@ impl State {
                 }
                 self.refreshing = false;
                 self.load_started = None;
+                // The next one waits its turn from here, so that a slow read
+                // isn't followed by another at once.
+                self.last_refresh = Some(Instant::now());
                 match result {
                     Ok(loaded) => {
                         self.review_read_ms = Some(crate::live_read::now_ms());
@@ -2119,6 +2144,7 @@ impl State {
                     }
                     Err(message) => {
                         self.pages.hidden_reread = false;
+                        self.pending_still_unread(&message);
                         if self.target.as_ref().is_some_and(|target| {
                             self.api
                                 .polling_rate_limit(&target.repository.authority())
@@ -2930,6 +2956,7 @@ impl State {
                 self.review_catch_up_due = None;
                 self.last_refresh = Some(now);
                 self.pages.hidden_reread = false;
+                self.pending_still_unread(TIMED_OUT);
                 if self.load == LoadState::Loading {
                     self.load = LoadState::Failed(TIMED_OUT.into());
                 } else {
@@ -3243,6 +3270,7 @@ impl State {
                 .any(|file| previous.get(&file.entry.path) != Some(&(file.viewed, file.sync)));
         self.files_truncated = loaded.files.truncated;
         self.rebuild_rows();
+        self.clear_answered_mark();
         if authority_changed {
             self.authority_revision = self.authority_revision.wrapping_add(1);
         }
@@ -3461,6 +3489,12 @@ impl State {
         next.copied()
     }
 
+    /// Whether the pull request is being read, which may bring another version
+    /// of it.
+    fn is_reading(&self) -> bool {
+        self.opening.is_some() || self.refreshing || self.load == LoadState::Loading
+    }
+
     /// The header row: which pull request is under review and the controls
     /// that act on it as a whole. It keeps the height of the toolbar beside
     /// it, so the title, which needs more room than a toolbar row has, reads
@@ -3513,7 +3547,7 @@ impl State {
                 repository.owner, repository.name
             ),
         );
-        let busy = self.opening.is_some() || self.refreshing || self.load == LoadState::Loading;
+        let busy = self.is_reading();
         // The review reads itself again on its own, so there is no control
         // for it, only this spinner while a read runs. It has a permanent
         // slot: mounting it only while busy would move the named controls
@@ -3526,7 +3560,7 @@ impl State {
         })
         .center(Length::Fixed(ROW_ICON_WIDTH))
         .into();
-        let checkout = icon_button(Icon::Branch, "Check out pull request").on_press_maybe(
+        let mut checkout = icon_button(Icon::Branch, "Check out pull request").on_press_maybe(
             (!modal_open
                 && !busy
                 && !preparing_checkout
@@ -3535,6 +3569,9 @@ impl State {
                 && self.range.is_some())
             .then(|| self.fenced(Action::Checkout)),
         );
+        if !modal_open && busy {
+            checkout = checkout.disabled_reason(CHECKOUT_WAITS);
+        }
         let mut controls: Vec<Element<'_, Action>> = first.into_iter().collect();
         controls.extend(self.steward_control(modal_open));
         controls.extend([

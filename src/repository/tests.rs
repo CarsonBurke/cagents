@@ -3053,6 +3053,39 @@ fn a_push_is_refused_only_when_every_destination_refused_it() {
     assert!(!push_refused_everywhere(&refused("/a"), refspec, None));
 }
 
+/// A large repository's fetch takes longer than other commands may.
+#[test]
+fn a_review_here_lets_its_fetch_run_longer() {
+    let fetch = PullRequestFetch {
+        remote: "origin".into(),
+        number: 7,
+        base_branch: ValidatedBranchName::parse("main").unwrap(),
+        base: Some(oid(1)),
+        head: oid(2),
+    };
+    let limits = |review: bool| {
+        let service = fake_service(vec![success(b"/repo/.git\n"), Err(unstarted_failure())]);
+        let cancellation = CancellationToken::new();
+        let worktree = Path::new("/repo");
+        let refused = if review {
+            PullRequestGit::fetch_pull_request_range(&service, worktree, &fetch, &cancellation)
+        } else {
+            service.fetch_pull_request_range(worktree, &fetch, &cancellation)
+        };
+        assert!(refused.is_err());
+        let commands = service.executor.commands.lock().unwrap();
+        commands
+            .iter()
+            .map(|command| command.timeout.unwrap())
+            .collect::<Vec<_>>()
+    };
+    let (usual, review) = (limits(false), limits(true));
+    assert_eq!(usual.len(), 2);
+    assert_eq!(usual[0], usual[1]);
+    assert_eq!(review[0], usual[0]);
+    assert_eq!(review[1], Duration::from_secs(240));
+}
+
 #[test]
 fn a_push_that_never_started_is_not_pushed() {
     let service = fake_service(vec![
