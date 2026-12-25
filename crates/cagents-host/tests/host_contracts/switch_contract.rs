@@ -669,9 +669,9 @@ fn a_version_that_goes_on_alone_can_be_stopped_before_it_serves() {
     send(between.second, libc::SIGTERM);
     let told = Instant::now();
     between.service.assert_nobody_has_its_place();
-    // By itself it gives up only after this long.
+    // By itself it gives up only after twice as long.
     assert!(
-        told.elapsed() < Duration::from_secs(10),
+        told.elapsed() < Duration::from_secs(5),
         "{}",
         between.service.log()
     );
