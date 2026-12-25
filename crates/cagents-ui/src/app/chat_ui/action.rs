@@ -1948,20 +1948,20 @@ impl Action {
     }
 
     /// Whether this only writes in the pane, or moves through it. Nothing of
-    /// it goes to the agent, and nothing it reads comes back later, as what is
-    /// on the clipboard does, for a pane that has moved on by then.
+    /// it goes to the agent. What comes back later, as a file chooser, drop or
+    /// clipboard read does, holds a reconnecting chat's start until it lands
+    /// (see [`Cagents::page_waits_for_attachments`]).
     pub(super) fn only_writes(&self) -> bool {
-        matches!(
-            self,
-            Self::Composer(..)
-                | Self::ComposerUndo(..)
-                | Self::Complete(..)
-                | Self::Field(..)
-                | Self::Choice(..)
-                | Self::DenialNote(..)
-                | Self::CloseDenialNote(..)
-                | Self::Scrolled(..)
-        )
+        self.writes_draft()
+            || matches!(
+                self,
+                Self::Composer(..)
+                    | Self::Field(..)
+                    | Self::Choice(..)
+                    | Self::DenialNote(..)
+                    | Self::CloseDenialNote(..)
+                    | Self::Scrolled(..)
+            )
     }
 
     /// The chat whose draft the person changes with this, or whose request

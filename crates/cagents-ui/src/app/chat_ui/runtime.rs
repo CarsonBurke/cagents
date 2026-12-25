@@ -3119,15 +3119,23 @@ impl Runtime {
     ) -> Vec<(ComposerRow, bool)> {
         let snapshot = &self.snapshot;
         let parked = self.can_send_after_idle_resume();
+        let quietly_parked = self.reconnects_quietly()
+            && snapshot.provider_parked
+            && snapshot.read_only_reason.is_none()
+            && !self.terminal_handoff_stopped
+            && !self.resume_failed;
         let available = self.composer_available(transitioning);
         let commands = available
             && (snapshot.ready || parked)
             && !snapshot.busy
             && snapshot.read_only_reason.is_none();
         let attach = !transitioning
-            && (!self.provider_stopped() || parked || self.has_connected_saved_history(snapshot))
+            && (!self.provider_stopped()
+                || parked
+                || quietly_parked
+                || self.has_connected_saved_history(snapshot))
             && !self.closed_elsewhere
-            && (!self.disconnected || self.sends_by_reconnecting())
+            && (!self.disconnected || self.reconnects_quietly() || self.sends_by_reconnecting())
             && self.queued.is_none();
         [
             (

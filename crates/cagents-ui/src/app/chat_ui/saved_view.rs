@@ -360,6 +360,14 @@ impl Cagents {
             })
     }
 
+    /// Keeps `ready` until the draft on `target`'s page has no file chooser or
+    /// attachment staging left, and notes when a quiet reconnect already
+    /// answered so its pane doesn't later report the connection as lost.
+    pub(super) fn hold_ready(&mut self, target: Target, ready: Ready) {
+        self.chat_ui.held_ready.push((target, ready));
+        self.note_reattach_held_ready(target);
+    }
+
     /// Offers each held start again whose page waits for no file any more, or
     /// is gone.
     pub(in crate::app) fn offer_held_starts(&mut self) -> Option<Task<Message>> {

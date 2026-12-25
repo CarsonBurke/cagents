@@ -2458,7 +2458,8 @@ impl Cagents {
                     );
                     return Task::batch([settled, refusal]);
                 }
-                let queues_locally = runtime.holds_composer_prompt(mode, held_for_update);
+                let queues_locally = runtime.holds_composer_prompt(mode, held_for_update)
+                    || (mode == PromptMode::Queue && runtime.sends_by_reconnecting());
                 let turn_changed = match mode {
                     PromptMode::Steer => {
                         steer_turn != Some(runtime.snapshot.turn_generation)
