@@ -542,6 +542,36 @@ fn a_stopped_agent_says_which_command_was_cut_off() {
     let person = Authority::default();
     let known = vec![(accepted.agent.id, why().unwrap())];
     assert_eq!(lost(&person), known);
+    // It says how a provider ended that failed the last run, and of no other.
+    let exit = || {
+        super::super::losses(&host, &person).unwrap()[0]
+            .exit
+            .clone()
+    };
+    assert_eq!(exit(), None);
+    let ends = |state: State, diagnostic: Option<String>| {
+        let registry = registry(&host).unwrap();
+        let registry = registry.lock().unwrap();
+        let mut run = registry.agent_run(accepted.run.id).unwrap();
+        run.state = state;
+        run.result.diagnostic = diagnostic;
+        registry
+            .fixture_connection()
+            .execute(
+                "UPDATE agent_runs SET state=?1, record=?2 WHERE id=?3",
+                [
+                    state.key().to_owned(),
+                    serde_json::to_string(&run).unwrap(),
+                    run.id.to_string(),
+                ],
+            )
+            .unwrap();
+    };
+    let crash = crate::agent_execution::ProviderExit::Status(3).diagnostic();
+    ends(State::Failed, Some(crash));
+    assert_eq!(exit().as_deref(), Some("exit 3"));
+    ends(State::Succeeded, None);
+    assert_eq!(exit(), None);
     // The person reads it of an agent another one started too, as they read
     // its status; an agent reads only that of its own.
     let project = root.join("project");

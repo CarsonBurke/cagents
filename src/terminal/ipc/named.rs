@@ -747,6 +747,11 @@ pub struct AgentLost {
     pub why: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// How its provider ended, where its last run failed by that, as a
+    /// [`crate::agent_execution::ProviderExit`] shows it. An older daemon
+    /// doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<String>,
 }
 
 impl Operation for AgentsLost {
@@ -4144,6 +4149,7 @@ mod tests {
             agent: crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(1)),
             why: "cut off; 1 command was still running: Build".into(),
             name: None,
+            exit: None,
         }]);
         let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
         assert_eq!(response.decode_payload::<AgentsLostReply>().unwrap(), reply);

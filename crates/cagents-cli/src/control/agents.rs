@@ -275,6 +275,7 @@ fn summary_row(
         .put("state", word(summary.state))
         .put("taken_over", taken_over)
         .put("run", summary.run)
+        .put("exit", exit_note(summary, stopped))
         .put("stopped", stopped_note(summary, stopped))
         .put(
             "project",
@@ -339,7 +340,12 @@ fn list_human(
                 handles.name(summary.agent.id),
                 summary.agent.name.clone().unwrap_or_default(),
                 summary.agent.spec.provider.executable().into(),
-                state_label(summary.state).into(),
+                match exit_note(summary, stopped) {
+                    Some(exit) => {
+                        format!("{} ({})", state_label(summary.state), format::plain(exit))
+                    }
+                    None => state_label(summary.state).into(),
+                },
                 handles.name(summary.run),
                 if single.is_some() {
                     String::new()
@@ -467,11 +473,22 @@ const STOPPED_UNKNOWN: &str = "Couldn't check whether anything was cut off";
 /// Why the agent of `summary` stopped, once its run is over: one still going
 /// is taken up by itself.
 fn stopped_note<'a>(summary: &Summary, stopped: &'a [AgentLost]) -> Option<&'a str> {
+    loss(summary, stopped).map(|lost| lost.why.as_str())
+}
+
+/// How the provider of `summary` ended, where that failed its run, as
+/// `agent status` says it.
+fn exit_note<'a>(summary: &Summary, stopped: &'a [AgentLost]) -> Option<&'a str> {
+    loss(summary, stopped)
+        .filter(|_| summary.state == State::Failed)
+        .and_then(|lost| lost.exit.as_deref())
+}
+
+fn loss<'a>(summary: &Summary, stopped: &'a [AgentLost]) -> Option<&'a AgentLost> {
     stopped
         .iter()
         .find(|lost| lost.agent == summary.agent.id)
         .filter(|_| summary.state.is_terminal())
-        .map(|lost| lost.why.as_str())
 }
 
 /// The agents that stopped and `summaries`, the caller's own, leaves out. The
