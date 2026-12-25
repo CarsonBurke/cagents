@@ -24,7 +24,7 @@ const SAVED_ON_DEVICE: &str = "Saved on device";
 const CHANGED_SINCE_EDITED: &str = "The file changed on the device after these unsaved edits were made. Saving replaces the newer version; discarding them shows it.";
 /// How long the open file is typed in before its text is read out to keep a
 /// copy of it, so a long file isn't read out on every key.
-const COPY_DELAY: Duration = Duration::from_millis(250);
+const COPY_DELAY: Duration = Duration::from_millis(100);
 /// Beside the open file's Save while its text is on its way.
 const SAVING: &str = "Saving…";
 const FILE_ROW_PADDING_Y: f32 = 6.0;

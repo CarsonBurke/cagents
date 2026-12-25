@@ -1312,31 +1312,36 @@ async fn edits_of_a_devices_file_survive_a_kill() {
         return;
     }
     let copies = tempfile::tempdir().unwrap();
-    let typed = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([NAME, "--exact", "--nocapture"])
-        .env(TYPES_IN, copies.path())
-        .output()
-        .unwrap();
-    assert_eq!(
-        std::os::unix::process::ExitStatusExt::signal(&typed.status),
-        Some(libc::SIGKILL),
-        "{}",
-        String::from_utf8_lossy(&typed.stderr)
-    );
-
     unsaved::keep_in(copies.path().to_owned());
-    let device = FixtureDevice::with(&[("notes.md", "first\n")]);
-    let (mut runtime, card) = device_pane(&device);
-    open(&mut runtime, card, "notes.md").await;
-    assert_eq!(text(&runtime), "typed on first\n");
-    assert!(runtime.is_dirty());
-    assert_eq!(device.file("notes.md"), "first\n");
-    let task = runtime.request_save(card, false);
-    settle(&mut runtime, task).await;
-    assert_eq!(device.file("notes.md"), "typed on first\n");
-    assert!(!runtime.is_dirty());
-    // Saved, they are nobody's edits any more.
-    assert_eq!(unsaved::find(&place(Some(DEVICE), "notes.md")), None);
+    // Whether that save reached the device or not, what is there is what the
+    // text was typed on.
+    for on_device in ["first\n", "typed first\n"] {
+        let typed = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env(TYPES_IN, copies.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&typed.status),
+            Some(libc::SIGKILL),
+            "{}",
+            String::from_utf8_lossy(&typed.stderr)
+        );
+
+        let device = FixtureDevice::with(&[("notes.md", on_device)]);
+        let (mut runtime, card) = device_pane(&device);
+        open(&mut runtime, card, "notes.md").await;
+        assert_eq!(text(&runtime), "typed on first\n");
+        assert!(runtime.is_dirty());
+        assert_eq!(asked_about(&runtime), None);
+        assert_eq!(device.file("notes.md"), on_device);
+        let task = runtime.request_save(card, false);
+        settle(&mut runtime, task).await;
+        assert_eq!(device.file("notes.md"), "typed on first\n");
+        assert!(!runtime.is_dirty());
+        // Saved, they are nobody's edits any more.
+        assert_eq!(unsaved::find(&place(Some(DEVICE), "notes.md")), None);
+    }
 }
 
 /// Edits left of a device's file go over that file only, and never over what

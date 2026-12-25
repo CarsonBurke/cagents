@@ -1,6 +1,7 @@
 //! Auto-save scheduling, file/device save writers, disk comparison, and in-place reload for [`RepositoryRuntime`].
 
 use super::*;
+use crate::editor::unsaved::{Edits, Saving};
 
 impl RepositoryRuntime {
     /// Whether typing an opening bracket or quote also puts in its closer.
@@ -120,7 +121,17 @@ impl RepositoryRuntime {
         document
             .unsaved_copy
             .keep(place, document.edited_version(), document.revision, || {
-                document.content.text_snapshot()
+                Edits {
+                    text: document.content.text_snapshot().into(),
+                    saving: match &document.active_save {
+                        Some(save) => Some(Saving::Text(save.snapshot_source.clone().into())),
+                        // One whose answer was lost may still have landed.
+                        None => document
+                            .device_unconfirmed
+                            .last()
+                            .map(|(_, text)| Saving::Version(*text)),
+                    },
+                }
             })
             .map(|writes| Task::future(writes).discard())
     }
