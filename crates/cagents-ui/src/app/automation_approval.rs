@@ -50,6 +50,11 @@ pub(super) struct State {
     /// which spaces the next attempts out; see [`State::retry_interval`].
     failed_reads: Option<(Vec<PathBuf>, u32)>,
     deciding: bool,
+    /// The request is being read again after a refusal, or its new text only
+    /// just showed: Approve takes no presses.
+    unread: bool,
+    /// Which review is shown, and which text of it. A press on a button drawn
+    /// for an earlier one does nothing.
     generation: u64,
     focus: usize,
     error: Option<String>,
@@ -81,6 +86,9 @@ const READ_INTERVAL: Duration = Duration::from_secs(2);
 /// The longest a focused window waits between attempts while the daemon
 /// cannot be reached.
 const RETRY_INTERVAL: Duration = Duration::from_secs(16);
+/// How long new text shows under a review before Approve takes presses, so
+/// that the second of a double click doesn't agree to it.
+const ARMS_AFTER: Duration = Duration::from_millis(500);
 
 impl State {
     /// Whether this window has completed at least one unified proposal read
@@ -151,6 +159,10 @@ pub enum Action {
     Reread {
         generation: u64,
         result: Arc<Result<Proposal, String>>,
+    },
+    /// Approve may be pressed on the text now shown.
+    Arm {
+        generation: u64,
     },
     /// Automations that don't go on with a change to a command just approved,
     /// and why.
@@ -1726,6 +1738,7 @@ impl Cagents {
                 self.automation_approval.generation =
                     self.automation_approval.generation.wrapping_add(1);
                 self.automation_approval.reading = false;
+                self.automation_approval.unread = false;
                 self.automation_approval.prompt_changes = match &proposal {
                     Proposal::Command(command) => self
                         .automation_approval
@@ -1785,6 +1798,9 @@ impl Cagents {
                     return Task::none();
                 }
                 let state = &mut self.automation_approval;
+                if approved && state.unread {
+                    return Task::none();
+                }
                 let automation = match &state.proposal {
                     Some(Proposal::Automation(automation)) => Some(decision(automation, approved)),
                     _ => None,
@@ -1928,6 +1944,7 @@ impl Cagents {
                             return focus;
                         }
                         let id = automation.id;
+                        state.unread = true;
                         let context = transport::Context::capture();
                         let reread = cosmic::task::future(async move {
                             let result = tokio::task::spawn_blocking(move || {
@@ -1955,14 +1972,35 @@ impl Cagents {
             }
             Action::Reread { generation, result } => {
                 let state = &mut self.automation_approval;
-                if generation == state.generation
-                    && !state.deciding
-                    && let Ok(now) = &*result
+                if generation != state.generation || state.deciding {
+                    return Task::none();
+                }
+                if let Ok(now) = &*result
                     && now.is_pending()
                     && let Some(proposal) = &mut state.proposal
                     && proposal.id() == now.id()
+                    && proposal != now
                 {
                     proposal.clone_from(now);
+                    state.generation = state.generation.wrapping_add(1);
+                    state.focus = 0;
+                    let generation = state.generation;
+                    return Task::batch([
+                        approval_focus(generation, 0),
+                        cosmic::task::future(async move {
+                            tokio::time::sleep(ARMS_AFTER).await;
+                            Message::AutomationApproval(Action::Arm { generation })
+                        }),
+                    ]);
+                }
+                // The text is what it was, so nothing new is left to read.
+                state.unread = false;
+                Task::none()
+            }
+            Action::Arm { generation } => {
+                let state = &mut self.automation_approval;
+                if generation == state.generation {
+                    state.unread = false;
                 }
                 Task::none()
             }
@@ -2190,7 +2228,7 @@ impl Cagents {
                     .into(),
                 crate::ui_controls::button::primary(approve_label)
                     .id(approval_control_id(state.generation, "approve"))
-                    .on_press_maybe((!state.deciding).then(|| decision(true)))
+                    .on_press_maybe((!state.deciding && !state.unread).then(|| decision(true)))
                     .into(),
             ])
             .spacing(space::S),
@@ -3624,6 +3662,76 @@ mod tests {
             app.automation_approval_open(),
             "another proposal's receipt cannot dismiss this review"
         );
+    }
+
+    /// Approving what a changed command said shows what it says now. A second
+    /// click on the way there agrees to nothing: not on the button drawn for
+    /// the old text, nor on the new one before the text has shown a moment.
+    #[test]
+    fn a_refused_approval_agrees_to_new_text_only_once_it_has_shown() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let mut asked = proposal();
+        asked.definition.command = Some(crate::automations::CommandChoice {
+            id: uuid::Uuid::from_u128(7),
+            name: "Tidy up".into(),
+            revision: Some(3),
+            input: None,
+            question: None,
+        });
+        app.automation_approval.proposal = Some(Proposal::from(asked.clone()));
+        let approve = |app: &mut Cagents, generation| {
+            drop(app.update_automation_approval(Action::Decide {
+                id: asked.id,
+                revision: asked.revision,
+                generation,
+                approved: true,
+            }));
+            app.automation_approval.deciding
+        };
+        let refuse = |app: &mut Cagents| {
+            let generation = app.automation_approval.generation;
+            drop(app.update_automation_approval(Action::Finished {
+                generation,
+                result: Arc::new(Err("The command was changed".into())),
+            }));
+        };
+        let reread = |app: &mut Cagents, result| {
+            let generation = app.automation_approval.generation;
+            drop(app.update_automation_approval(Action::Reread {
+                generation,
+                result: Arc::new(result),
+            }));
+        };
+
+        let old = app.automation_approval.generation;
+        assert!(approve(&mut app, old));
+        refuse(&mut app);
+        assert!(!approve(&mut app, old), "it is being read again");
+        let mut changed = asked.clone();
+        changed.definition.prompt = "Rewrite everything".into();
+        changed.definition.command.as_mut().unwrap().revision = Some(4);
+        reread(&mut app, Ok(Proposal::from(changed.clone())));
+        let new = app.automation_approval.generation;
+        assert!(!approve(&mut app, new), "the text only just showed");
+        assert!(dialog_click(&app, Some("approve")).is_empty());
+        drop(app.update_automation_approval(Action::Arm { generation: old }));
+        assert!(!approve(&mut app, new));
+        drop(app.update_automation_approval(Action::Arm { generation: new }));
+        assert!(!approve(&mut app, old), "drawn for the old text");
+        assert_eq!(dialog_click(&app, Some("approve")).len(), 1);
+        assert_eq!(
+            app.automation_approval.proposal,
+            Some(Proposal::from(changed.clone()))
+        );
+        assert_eq!(decision(&changed, true).shown_command(), Some(4));
+        assert!(approve(&mut app, new));
+
+        // With nothing new to show, Approve can be pressed again at once.
+        for result in [Ok(Proposal::from(changed)), Err("daemon down".into())] {
+            refuse(&mut app);
+            reread(&mut app, result);
+            assert!(approve(&mut app, new));
+        }
     }
 
     /// Saved-command proposals flow through the same pending-proposal state,
