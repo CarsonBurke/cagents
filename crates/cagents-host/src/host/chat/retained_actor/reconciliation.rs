@@ -269,9 +269,13 @@ fn scan_holder_directory(
 }
 
 /// Whether every artifact for `id` in `directory` is proved to be a dead
-/// holder socket or record left after a killed helper, with no surviving
-/// process or receipt. Any receipt, unknown artifact, live listener, surviving
-/// process, or unreadable evidence fails closed (`false`).
+/// holder record (and optional stopped socket) left after a killed helper,
+/// with no surviving process or extra artifact. Any bare socket without a
+/// `<id>.json` record, any `<id>.*` artifact other than `<id>.json` (such as
+/// exit notes, typed ledgers, frozen journals, or unknown files), any live
+/// listener, surviving process, or unreadable evidence fails closed (`false`).
+/// (`.closed` receipts are named `<id>-<pid>-<start>.closed` and are not
+/// matched by `parse_holder_entry_terminal_id`.)
 fn holder_entry_proven_dead(
     directory: &std::path::Path,
     kind: crate::daemon::holder_registry::Kind,
@@ -293,33 +297,40 @@ fn holder_entry_proven_dead(
             return false;
         }
     }
-    let socket = holder_registry::socket(directory, id);
-    if has_record {
-        let Ok(Some(record)) = holder_registry::execution_record(&socket) else {
-            return false;
-        };
-        if record.kind != kind || record.terminal != id {
-            return false;
-        }
-        if has_socket && !holder_socket_is_stopped(&socket) {
-            return false;
-        }
-        if !boot.as_str().is_empty() && !record.boot.as_str().is_empty() && record.boot != *boot {
-            return true;
-        }
-        if record.application != crate::instance::APPLICATION_ID || record.boot != *boot {
-            return false;
-        }
-        return chat::runtime::retained_actor_abandoned(&record.holder, &record.root)
-            .unwrap_or(false);
-    }
-    if kind != holder_registry::Kind::Native || !has_socket || !holder_socket_is_stopped(&socket) {
+    // Both native holders spawn their provider before writing `<id>.json`, so
+    // a bare socket without a record carries neither boot ID nor process
+    // identities and must fail closed.
+    if !has_record {
         return false;
     }
-    matches!(
-        std::fs::symlink_metadata(socket.with_extension("json")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    )
+    let socket = holder_registry::socket(directory, id);
+    let Ok(Some(record)) = holder_registry::execution_record(&socket) else {
+        return false;
+    };
+    if !record.supported_version() || record.kind != kind || record.terminal != id {
+        return false;
+    }
+    let current_boot = boot.as_str();
+    let recorded_boot = record.boot.as_str();
+    if current_boot.is_empty()
+        || current_boot.len() > 128
+        || current_boot != current_boot.trim()
+        || recorded_boot.is_empty()
+        || recorded_boot.len() > 128
+        || recorded_boot != recorded_boot.trim()
+    {
+        return false;
+    }
+    if has_socket && !holder_socket_is_stopped(&socket) {
+        return false;
+    }
+    if record.boot != *boot {
+        return true;
+    }
+    if record.application != crate::instance::APPLICATION_ID {
+        return false;
+    }
+    chat::runtime::retained_actor_abandoned(&record.holder, &record.root).unwrap_or(false)
 }
 
 /// Nonblocking, inode-checked probe proving a holder socket path is owned by
@@ -1203,7 +1214,8 @@ mod tests {
             root: process.clone(),
         };
 
-        // 1. Dead bare socket (listener dropped, file left behind) -> proven dead.
+        // 1. Dead bare socket without `<id>.json` -> fail closed (provider may
+        //    have been spawned before `<id>.json` was written).
         let dead_bare_socket = TerminalId::new();
         drop(holders::bind(&holders::socket(dir.path(), dead_bare_socket)).unwrap());
 
@@ -1215,12 +1227,15 @@ mod tests {
         let regular_file = TerminalId::new();
         std::fs::write(holders::socket(dir.path(), regular_file), b"not-a-socket").unwrap();
 
-        // 4. Dead bare socket accompanied by an extra receipt/unknown artifact -> fail closed.
-        let with_receipt = TerminalId::new();
-        drop(holders::bind(&holders::socket(dir.path(), with_receipt)).unwrap());
+        // 4. Dead record accompanied by an extra artifact -> fail closed.
+        let with_extra_artifact = TerminalId::new();
+        drop(holders::bind(&holders::socket(dir.path(), with_extra_artifact)).unwrap());
+        make_record(with_extra_artifact, &previous_boot, &ended)
+            .create(dir.path())
+            .unwrap();
         std::fs::write(
-            dir.path().join(format!("{with_receipt}.final")),
-            b"receipt-artifact",
+            dir.path().join(format!("{with_extra_artifact}.exit")),
+            b"exit-note",
         )
         .unwrap();
 
@@ -1254,15 +1269,29 @@ mod tests {
         )
         .unwrap();
 
+        // 9. Unsupported record version -> fail closed (occupied).
+        let unsupported_version = TerminalId::new();
+        let mut future_record = make_record(unsupported_version, &previous_boot, &ended);
+        future_record.version = 99;
+        future_record.create(dir.path()).unwrap();
+
+        // 10. Malformed boot ID (untrimmed whitespace) -> fail closed (occupied).
+        let malformed_boot = TerminalId::new();
+        make_record(malformed_boot, &BootId::new(" boot-previous "), &ended)
+            .create(dir.path())
+            .unwrap();
+
         let (occupied, ok) = scan_holder_directory(dir.path(), Kind::Native, &current_boot);
         assert!(ok);
-        assert!(!occupied.contains(&dead_bare_socket));
+        assert!(occupied.contains(&dead_bare_socket));
         assert!(occupied.contains(&live_bare_socket));
         assert!(occupied.contains(&regular_file));
-        assert!(occupied.contains(&with_receipt));
+        assert!(occupied.contains(&with_extra_artifact));
         assert!(!occupied.contains(&earlier_boot));
         assert!(occupied.contains(&live_record));
         assert!(occupied.contains(&corrupt_record));
+        assert!(occupied.contains(&unsupported_version));
+        assert!(occupied.contains(&malformed_boot));
         #[cfg(target_os = "linux")]
         assert!(!occupied.contains(&dead_same_boot));
         #[cfg(target_os = "macos")]

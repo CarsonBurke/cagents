@@ -11732,6 +11732,155 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
         host_incarnation: HostIncarnation::new("new"),
     };
 
+    // 1. Cut during PreLaunch (no agent_launches row, e.g. claim recovery
+    //    disabled): reconcile_automation_run closes the empty agent, releases
+    //    the firing, keeps the schedule enabled, and leaves zero update/cleanup
+    //    holds behind.
+    for session_mode in ["fresh", "reuse"] {
+        let (mut registry, _directory, request) = fixture();
+        let Destination::New(spec) = request.destination else {
+            unreachable!()
+        };
+        let definition = serde_json::from_value(serde_json::json!({
+            "name": format!("PreLaunch {session_mode}"),
+            "prompt": "Fixture prompt",
+            "agent": spec,
+            "schedule": {"pattern": {"daily": {"hour": 9, "minute": 0}}, "timezone": "UTC"},
+            "session_mode": session_mode,
+            "precheck": null
+        }))
+        .unwrap();
+        let automation = registry
+            .create_automation(
+                definition,
+                100,
+                crate::automations::DirectoryIdentity {
+                    device: 1,
+                    inode: 1,
+                },
+            )
+            .unwrap();
+        let next_occurrence = crate::automations::Occurrence {
+            due_ms: 600,
+            local: "next".into(),
+        };
+        let enabled = registry
+            .set_automation_enabled(
+                automation.id,
+                automation.revision,
+                Some(crate::automations::Occurrence {
+                    due_ms: 300,
+                    local: "first".into(),
+                }),
+                true,
+                150,
+            )
+            .unwrap();
+        let claimed = registry
+            .claim_automation(
+                enabled.id,
+                enabled.execution_revision,
+                None,
+                crate::automations::Trigger::Scheduled {
+                    occurrence: crate::automations::Occurrence {
+                        due_ms: 300,
+                        local: "first".into(),
+                    },
+                },
+                Some(next_occurrence.clone()),
+                true,
+                None,
+                200,
+            )
+            .unwrap();
+        let accepted = claimed.accepted.expect("accepted automation run");
+        let _claim = registry
+            .claim_agent_dispatch_staged(&accepted, &old_proof, 210)
+            .unwrap()
+            .expect("staged automation claim");
+        registry
+            .interrupt_unproven_agent_runs_except(
+                220,
+                &Retained {
+                    current_proof: Some(new_proof.clone()),
+                    allow_claim_recovery: false,
+                    holder_scan_ok: true,
+                    ..Retained::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            registry.agent_run(accepted.run.id).unwrap().state,
+            State::Interrupted,
+            "{session_mode}"
+        );
+        assert!(
+            registry
+                .run_interrupted_before_send(accepted.run.id)
+                .unwrap(),
+            "{session_mode}"
+        );
+
+        let reconciled = registry
+            .reconcile_automation_run(accepted.run.id, 225)
+            .unwrap()
+            .expect("firing reconciled");
+        assert_eq!(
+            reconciled.state,
+            crate::automations::FiringState::Interrupted,
+            "{session_mode}"
+        );
+        assert!(!reconciled.release_pending, "{session_mode}");
+
+        let saved = registry.automation(automation.id).unwrap();
+        assert!(saved.enabled, "{session_mode}");
+        assert_eq!(saved.blocked, None, "{session_mode}");
+        assert_eq!(saved.active_firing, None, "{session_mode}");
+        assert_eq!(saved.next, Some(next_occurrence.clone()), "{session_mode}");
+        assert_eq!(saved.reuse_agent, None, "{session_mode}");
+        assert!(
+            registry.agent(accepted.agent.id).unwrap().closed,
+            "{session_mode}"
+        );
+        assert!(
+            registry.agent_update_holds(None).unwrap().is_empty(),
+            "{session_mode}"
+        );
+        assert!(
+            registry.active_agents().unwrap().is_empty(),
+            "{session_mode}"
+        );
+        assert!(
+            registry.cleanup_execution_is_quiescent().unwrap(),
+            "{session_mode}"
+        );
+
+        let second = registry
+            .claim_automation(
+                saved.id,
+                saved.execution_revision,
+                None,
+                crate::automations::Trigger::Scheduled {
+                    occurrence: next_occurrence,
+                },
+                Some(crate::automations::Occurrence {
+                    due_ms: 900,
+                    local: "third".into(),
+                }),
+                true,
+                None,
+                600,
+            )
+            .unwrap();
+        let next_accepted = second.accepted.expect("later occurrence accepted");
+        assert_ne!(next_accepted.agent.id, accepted.agent.id, "{session_mode}");
+    }
+
+    // 2. Cut during Spawning with an agent_launches row (Codex or unproved
+    //    Claude): reconcile_automation_run leaves the schedule enabled while
+    //    keeping release_pending so close_owned can prove launch teardown,
+    //    clear agent_launches, close the agent, and finish_automation_release
+    //    without leaking live_agents or agent_launches.
     for (case, provider, session_mode, block_claude) in [
         ("codex fresh", Provider::Codex, "fresh", false),
         ("codex reuse", Provider::Codex, "reuse", false),
@@ -11861,14 +12010,19 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
             crate::automations::FiringState::Interrupted,
             "{case}"
         );
-        assert!(!reconciled.release_pending, "{case}");
+        // Launch row still exists, so release stays pending for close_owned
+        // while the schedule itself stays enabled and unblocked.
+        assert!(reconciled.release_pending, "{case}");
 
-        let saved = registry.automation(automation.id).unwrap();
-        assert!(saved.enabled, "{case}");
-        assert_eq!(saved.blocked, None, "{case}");
-        assert_eq!(saved.active_firing, None, "{case}");
-        assert_eq!(saved.next, Some(next_occurrence.clone()), "{case}");
-        assert_eq!(saved.reuse_agent, None, "{case}");
+        let during_release = registry.automation(automation.id).unwrap();
+        assert!(during_release.enabled, "{case}");
+        assert_eq!(during_release.blocked, None, "{case}");
+        assert_eq!(
+            during_release.active_firing,
+            Some(claimed.firing.id),
+            "{case}"
+        );
+        assert_eq!(during_release.next, Some(next_occurrence.clone()), "{case}");
         assert!(
             !registry
                 .automation_audit(automation.id, None, 100)
@@ -11888,6 +12042,43 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
             }),
             "{case}"
         );
+
+        // Once close_owned proves teardown of the lost launch, clearing
+        // agent_launches + closing the agent + finish_automation_release
+        // releases the firing with zero leaked rows.
+        registry
+            .retire_agent_process_authority(&launch, true)
+            .unwrap();
+        registry
+            .clear_quiescent_agent_launch(accepted.agent.id, &launch)
+            .unwrap();
+        let closed = registry
+            .close_agent(&accepted.agent.origin, accepted.agent.id)
+            .unwrap();
+        assert!(closed.closed, "{case}");
+        registry
+            .finish_automation_release(claimed.firing.id, &closed, 230)
+            .unwrap();
+
+        let saved = registry.automation(automation.id).unwrap();
+        assert!(saved.enabled, "{case}");
+        assert_eq!(saved.blocked, None, "{case}");
+        assert_eq!(saved.active_firing, None, "{case}");
+        assert_eq!(saved.next, Some(next_occurrence.clone()), "{case}");
+        assert_eq!(saved.reuse_agent, None, "{case}");
+        assert!(
+            registry
+                .pending_agent_launch(accepted.agent.id)
+                .unwrap()
+                .is_none(),
+            "{case}"
+        );
+        assert!(
+            registry.agent_update_holds(None).unwrap().is_empty(),
+            "{case}"
+        );
+        assert!(registry.active_agents().unwrap().is_empty(), "{case}");
+        assert!(registry.cleanup_execution_is_quiescent().unwrap(), "{case}");
 
         // The schedule's next occurrence can fire cleanly without manual intervention.
         let second = registry

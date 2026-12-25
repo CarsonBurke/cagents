@@ -2333,17 +2333,19 @@ impl Registry {
         firing.state = state;
         let interrupted_unsent = state == FiringState::Interrupted
             && super::execution::interrupted_before_send(&tx, run.id)?;
-        let agent_has_session = if interrupted_unsent {
+        let (agent_has_session, agent_has_launch) = if interrupted_unsent {
             tx.query_row(
-                "SELECT session_id IS NOT NULL FROM agents WHERE id=?1",
+                "SELECT a.session_id IS NOT NULL,
+                        EXISTS(SELECT 1 FROM agent_launches p WHERE p.agent = a.id)
+                 FROM agents a WHERE a.id = ?1",
                 [run.agent.to_string()],
-                |row| row.get::<_, bool>(0),
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
             )
             .map_err(|error| error.to_string())?
         } else {
-            true
+            (true, true)
         };
-        let release_now = interrupted_unsent && !agent_has_session;
+        let release_now = interrupted_unsent && !agent_has_session && !agent_has_launch;
         firing.release_pending = !state.is_active() && !release_now;
         firing.started_ms = run.started_ms;
         firing.finished_ms = run.finished_ms;
@@ -2362,10 +2364,27 @@ impl Registry {
             // Keep the exact firing as the unresolved owner even though its
             // execution result is terminal. No later occurrence may overlap.
         } else if release_now {
-            // The run ended before its chat bound and before its prompt was
-            // sent: leave the schedule enabled and release its slot so later
-            // occurrences still run, while keeping the unconfirmed launch row
-            // intact until teardown or reboot settles it.
+            // The run ended before reserving a launch and before its prompt
+            // was sent: close the empty agent atomically and release the
+            // firing so no live_agents row leaks and later occurrences run.
+            let mut agent: crate::agent_execution::Agent = decode(
+                &tx.query_row(
+                    "SELECT record FROM agents WHERE id=?1",
+                    [run.agent.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|error| error.to_string())?,
+            )?;
+            if !agent.closed {
+                agent.closed = true;
+                tx.execute(
+                    "UPDATE agents SET closed=1, record=?2 WHERE id=?1",
+                    params![agent.id.to_string(), agent_over_stored(&tx, &agent)?],
+                )
+                .map_err(|error| error.to_string())?;
+                tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
+                    .map_err(|error| error.to_string())?;
+            }
             automation.release(firing.id);
             if automation.reuse_agent == Some(run.agent) {
                 automation.reuse_agent = None;

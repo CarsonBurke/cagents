@@ -5147,6 +5147,19 @@ fn close_as(
                     // Its helper went with an earlier daemon, as in a crash,
                     // so nobody can say how it ended.
                     lost_holder_fence = Some(fence);
+                } else if agent.session.is_none()
+                    && pending.is_some()
+                    && matches!(agent.origin, Origin::Automation { .. })
+                    && let Some(fence) = super::chat::fence_lost_automation_launch(
+                        host,
+                        id,
+                        session,
+                        agent.console.as_ref(),
+                    )?
+                {
+                    // An earlier daemon died while starting this automation's
+                    // chat and nothing of that launch still runs.
+                    lost_holder_fence = Some(fence);
                 } else {
                     let startup = host.execution_startups().get(&id);
                     if let Some((expected, context)) = startup {
@@ -5199,6 +5212,12 @@ fn close_as(
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retire_agent_process_authority(source, lost_holder_fence.is_some())?;
+        if lost_holder_fence.is_some() && pending.is_some() {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear_quiescent_agent_launch(id, source)?;
+        }
     }
     // No dispatch can race this proof: it uses this same per-agent gate and
     // revalidates the durable open/accepted record before creating any child.
@@ -5211,7 +5230,10 @@ fn close_as(
     }
     let result = store.close_agent(&origin, id)?;
     drop(store);
-    if let (Some(_), Some(HostedSession::Chat(session))) = (&lost_holder_fence, &agent.session) {
+    if let (Some(_), Some(HostedSession::Chat(session))) = (
+        &lost_holder_fence,
+        agent.session.as_ref().or(pending.as_ref()),
+    ) {
         super::chat::let_go_of_lost(host, session);
         // An update may have left it unattached; closed, it owes no answer.
         super::state::retire_unattached_upgrade_chat(host, session.id);
