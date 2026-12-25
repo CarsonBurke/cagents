@@ -3100,11 +3100,14 @@ An agent that stops by itself, as after a crash, leaves its chat open with what
 it said and your draft. **Resume chat** in its pane starts it again on the same
 chat, with the same model and permission mode, as do a message from another
 agent and `cagents resume`. If it stops again before finishing a turn, only
-**Resume chat** starts it. Messages that were waiting stay for you to send. The
-button isn't shown while cagents can't tell that the old agent has ended or
-which permissions it last had; close that chat and open it again from its
-history. It covers Claude Code, Codex on Linux, Antigravity and Muse, though not
-a Codex chat that is also open in a terminal.
+**Resume chat** or your own `cagents resume` starts it. Messages that were
+waiting stay for you to send. A Codex chat that still had messages queued starts
+again only from **Resume chat**, which puts them back in your draft. The button
+isn't shown while cagents can't tell that the old agent has ended or which
+permissions it last had, as when it stopped before it took up a permission mode
+you had chosen; close that chat and open it again from its history. It covers
+Claude Code, Codex on Linux, Antigravity and Muse, though not a Codex chat that
+is also open in a terminal.
 Transcripts use a private disk-backed cache and pageable display windows; use
 **Load earlier history** to go back and **New activity**, shown when something
 arrives below where you are reading, to jump to the latest. The cache is not a
