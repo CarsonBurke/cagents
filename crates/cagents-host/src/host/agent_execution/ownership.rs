@@ -162,12 +162,20 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
         if let Some(refusal) = refusal {
             return Err(unavailable(refusal.into()));
         }
-        let detached = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .claim_chat_interaction(&agent)
-            .map_err(unavailable)?;
-        if detached {
+        let withdraws = dispatch.is_some()
+            && matches!(
+                &request,
+                ClientRequest::ChatCommand {
+                    command: Command::Interrupt,
+                    ..
+                }
+            );
+        if withdraws {
+            // The person stops the run itself, so not even an answer its
+            // provider saved is how it ends.
+            keep_cut_turn_of(host, &registry, agent.id);
+        }
+        if claim_from_owner(host, &registry, &agent).map_err(unavailable)? {
             announce(host, &registry);
         }
         // Stopping a run whose provider is still starting withdraws its prompt;
@@ -175,12 +183,7 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
         // The provider has no turn yet, so the interrupt stops there. That the
         // person stopped it is noted first: a message the withdrawn run was
         // made of goes back to the courier.
-        if let ClientRequest::ChatCommand {
-            command: Command::Interrupt,
-            ..
-        } = &request
-            && dispatch.is_some()
-        {
+        if withdraws {
             super::continuation::interrupted(host, id);
             withdraw_undelivered(host, &mut dispatch, None).map_err(unavailable)?;
             return Ok(ServerResponse::Accepted.into());
@@ -224,15 +227,49 @@ pub(in crate::host) fn take_over(
     let Some(agent) = agent()?.filter(|agent| agent.id == bound.id) else {
         return Err(unavailable(delivery::UNFOLLOWED_RESTART.into()));
     };
-    let detached = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .claim_chat_interaction(&agent)
-        .map_err(unavailable)?;
-    if detached {
+    if claim_from_owner(host, &registry, &agent).map_err(unavailable)? {
         announce(host, &registry);
     }
     Ok(())
+}
+
+/// Gives the conversation of `agent` to the person who operates it, and says
+/// whether that took it from its automation. Requires the agent's gate, and
+/// neither the host's nor the registry's lock.
+///
+/// A run that waits to go on after it was cut off won't any more. What its
+/// turn did is read now, before what the person does: Claude's transcript
+/// doesn't say where the run's turn ends and theirs begins. Codex's does, so a
+/// turn its process is still at is left to be read once it is over. Where it
+/// can't be read, the person takes over all the same.
+pub(in crate::host) fn claim_from_owner(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    agent: &Agent,
+) -> Result<bool, String> {
+    let cut = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .uncounted_cut_run(agent.id);
+    match cut {
+        Ok(Some(run)) => {
+            if let Some(chat) = hosted_chat(agent) {
+                let turn = match chat.launch.provider {
+                    crate::agent::Provider::Codex => CutTurn::MayGoOn,
+                    _ => CutTurn::Over,
+                };
+                settle_cut_turn(host, registry, run, chat, turn);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(agent = %agent.id, %error, "cannot find a run that was cut off");
+        }
+    }
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .claim_chat_interaction(agent)
 }
 
 fn chat_command_takes_control(host: &SharedHost, command: &Command) -> bool {

@@ -1498,11 +1498,13 @@ impl RunAccount {
 /// What a firing reads as while it waits for an agent slot.
 pub const AWAITING_AGENT_SLOT: &str = "Waiting for an agent slot";
 /// What a firing reads as while its account has no usage left, is signed out,
-/// or its provider has no capacity for its model. Its diagnostic opens with
-/// the same words, and goes on with which account and until when.
+/// its provider has no capacity for its model, or it can't reach its provider.
+/// Its diagnostic opens with the same words, and goes on with which account
+/// and until when.
 pub const AWAITING_USAGE: &str = "Waiting for usage";
 pub const AWAITING_SIGN_IN: &str = "Waiting for a sign-in";
 pub const AWAITING_CAPACITY: &str = "Waiting for the model";
+pub const AWAITING_CONNECTION: &str = "Waiting for the network";
 /// What a firing reads as while its run could not start, with nothing sent
 /// yet, and is tried again. Its diagnostic goes on with why.
 pub const AWAITING_RETRY: &str = "Trying again";
@@ -1565,11 +1567,16 @@ impl Firing {
     }
 
     /// As [`waits_for`](Self::waits_for), for a wait that ends with its
-    /// account or model rather than with a free slot.
+    /// account, model or network rather than with a free slot.
     pub fn waits_for_account(&self) -> Option<&'static str> {
-        [AWAITING_USAGE, AWAITING_SIGN_IN, AWAITING_CAPACITY]
-            .into_iter()
-            .find(|label| self.state == FiringState::Accepted && self.says(label))
+        [
+            AWAITING_USAGE,
+            AWAITING_SIGN_IN,
+            AWAITING_CAPACITY,
+            AWAITING_CONNECTION,
+        ]
+        .into_iter()
+        .find(|label| self.state == FiringState::Accepted && self.says(label))
     }
 
     /// Which account its run went to, named as `name` has it, and why.
