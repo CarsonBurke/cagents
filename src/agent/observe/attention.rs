@@ -299,7 +299,7 @@ fn boundary(line: &[u8], format: Format, claude_session: Option<&str>) -> Option
                 Some(Boundary::ClaudeWentOn)
             } else if value["message"]["content"]
                 .as_str()
-                .is_some_and(|text| text.contains(LIMIT_MENU))
+                .is_some_and(|text| text.starts_with("<command-") && text.contains(LIMIT_MENU))
             {
                 None
             } else {
