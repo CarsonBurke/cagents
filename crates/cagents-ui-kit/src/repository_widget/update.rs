@@ -30,7 +30,9 @@ impl RepositoryRuntime {
         }
         let save_finished = matches!(
             action,
-            RepositoryAction::SaveFinished { .. } | RepositoryAction::RetainedSaveFinished { .. }
+            RepositoryAction::SaveFinished { .. }
+                | RepositoryAction::DeviceSaveFinished { .. }
+                | RepositoryAction::RetainedSaveFinished { .. }
         );
         let opens_comparison = matches!(
             action,

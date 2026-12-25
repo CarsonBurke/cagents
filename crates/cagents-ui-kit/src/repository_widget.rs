@@ -1389,7 +1389,8 @@ impl RepositoryAction {
     ///
     /// User input aimed at a pane behind a modal is refused, whereas dropping
     /// a completion strands whatever it completes (for example, a dropped
-    /// `PdfPageRendered` leaves the viewer reading "Rendering page", and a
+    /// `PdfPageRendered` leaves the viewer reading "Rendering page", a dropped
+    /// `DiffWrapMeasured` leaves the comparison's lines unwrapped, and a
     /// dropped `FileListUnchanged` or `DirectoryListed` strands the file list
     /// behind its debounce).
     pub fn allowed_while_modal(&self) -> bool {
@@ -1405,6 +1406,7 @@ impl RepositoryAction {
                 | Self::DocumentReloaded { .. }
                 | Self::DiffLoaded { .. }
                 | Self::DiffColored { .. }
+                | Self::DiffWrapMeasured { .. }
                 | Self::DiffBasisResolved { .. }
                 | Self::DiffBasisRefreshed { .. }
                 | Self::SaveFinished { .. }
@@ -1416,6 +1418,7 @@ impl RepositoryAction {
                 | Self::DiskComparisonLoaded { .. }
                 | Self::FindLoaded { .. }
                 | Self::DiffFindLoaded { .. }
+                | Self::PreviewFindAnchored { .. }
                 | Self::FindReplacementLoaded { .. }
                 | Self::AutoSaveDue { .. }
                 | Self::ReadingDue { .. }

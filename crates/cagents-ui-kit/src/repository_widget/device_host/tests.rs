@@ -348,6 +348,64 @@ async fn a_device_pane_reads_and_saves_on_the_device() {
     assert!(runtime.take_lsp_intents().is_empty());
 }
 
+/// Another file asked for during a save opens once what was typed meanwhile
+/// is saved too, which starts as the first save ends and not after autosave's
+/// idle delay.
+#[tokio::test]
+async fn an_open_that_waits_on_a_device_save_saves_later_typing_at_once() {
+    use iced::futures::{FutureExt as _, StreamExt as _};
+    let device = FixtureDevice::with(&[("notes.md", "plan\n"), ("other.md", "other\n")]);
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "notes.md").await;
+    runtime.set_auto_save(true);
+    let insert = |runtime: &mut RepositoryRuntime, typed| {
+        drop(runtime.update(RepositoryAction::EditorAction {
+            card,
+            action: text_editor::Action::Edit(text_editor::Edit::Insert(typed)),
+        }));
+    };
+    insert(&mut runtime, '!');
+    let opening = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "other.md".into(),
+    });
+    let Some(iced::runtime::Action::Output(due @ RepositoryAction::AutoSaveDue { .. })) =
+        iced::runtime::task::into_stream(opening)
+            .unwrap()
+            .next()
+            .await
+    else {
+        panic!("the open did not make the save due");
+    };
+    let save = runtime.update(due);
+    assert!(runtime.is_saving());
+    insert(&mut runtime, '?');
+
+    let mut save = iced::runtime::task::into_stream(save).unwrap();
+    let finished = loop {
+        let action = save.next().await.expect("the save answers");
+        if let iced::runtime::Action::Output(
+            finished @ RepositoryAction::DeviceSaveFinished { .. },
+        ) = action
+        {
+            break finished;
+        }
+    };
+    let followup = runtime.update(finished);
+    let mut followup = iced::runtime::task::into_stream(followup).unwrap();
+    let mut again = None;
+    while let Some(Some(action)) = followup.next().now_or_never() {
+        if let iced::runtime::Action::Output(due @ RepositoryAction::AutoSaveDue { .. }) = action {
+            again = Some(due);
+        }
+    }
+    let again = again.expect("the newer edits were not saved straight away");
+    let save = runtime.update(again);
+    settle(&mut runtime, save).await;
+    assert_eq!(device.file("notes.md"), "!?plan\n");
+    assert_eq!(runtime.selected_path(), Some(Path::new("other.md")));
+}
+
 /// A file changed on the device since it was read is not saved over
 /// unasked: the pane says so and reads the newer file, and Overwrite saves.
 #[tokio::test]

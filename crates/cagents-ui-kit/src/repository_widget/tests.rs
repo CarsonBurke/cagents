@@ -16862,10 +16862,13 @@ fn wrap_diff_at(runtime: &mut RepositoryRuntime, card: CardId, available: f32) {
     assert!(runtime.needs_diff_wrap(available));
     drop(runtime.update(RepositoryAction::MeasureDiffWrap { card, available }));
     let measured = runtime.measured_diff_wrap().expect("a measurement");
-    drop(runtime.update(RepositoryAction::DiffWrapMeasured {
+    let measured = RepositoryAction::DiffWrapMeasured {
         card,
         measured: Box::new(measured),
-    }));
+    };
+    // Nothing measures the lines again, so a dialog must not refuse it.
+    assert!(measured.allowed_while_modal());
+    drop(runtime.update(measured));
     assert!(!runtime.needs_diff_wrap(available));
 }
 

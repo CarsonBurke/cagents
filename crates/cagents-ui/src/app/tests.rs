@@ -7317,6 +7317,15 @@ fn modal_rejects_editor_input_but_accepts_async_repository_completions() {
         .allowed_while_modal()
     );
     assert!(RepositoryAction::FileListUnchanged { identity }.allowed_while_modal());
+    // Find has looked for the match in view, and looks only once.
+    assert!(
+        RepositoryAction::PreviewFindAnchored {
+            card,
+            revision: 1,
+            occurrence: Some(0),
+        }
+        .allowed_while_modal()
+    );
     // A dropped page render is not a lost frame: the viewer reads
     // "Rendering page" until the result lands, so refusing it while an
     // inspector or a dialog is open would strand the document viewer on a

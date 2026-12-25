@@ -8250,6 +8250,13 @@ fn a_modal_refuses_editor_input_but_never_an_async_completion() {
             ),)),
         }
     ));
+    assert!(repository_action_allowed_while_modal(
+        &RepositoryAction::PreviewFindAnchored {
+            card,
+            revision: 1,
+            occurrence: Some(0),
+        }
+    ));
     // A dropped page render leaves the document viewer reading "Rendering
     // page" for a page it never draws, because accepting the result is
     // the only thing that clears the fence.
