@@ -1380,11 +1380,13 @@ fn execute_with_model_context(
             window,
             source,
             caller_reports_startup_failure,
+            expect_device,
         } => launch_ui(
             new_window,
             window.as_deref(),
             source.as_deref(),
             caller_reports_startup_failure,
+            expect_device,
         ),
         TopCommand::Mobile {
             command: cagents::control::grammar::mobile_notify::MobileCommand::Notify { command },
@@ -1441,12 +1443,42 @@ fn execute_with_model_context(
     }
 }
 
+/// The error of `ui` when the device isn't the computer the caller expects,
+/// which the calling window tells apart from one that couldn't be reached.
+const OTHER_COMPUTER: &str = "other_computer";
+
+/// Whether the window of the computer the caller expects came forward, or an
+/// error when the window in its place, `device`'s, may be another computer's.
+fn raised_expected(device: &str, answer: Option<instance::WindowAnswer>) -> Result<bool, AppError> {
+    let refusal = match answer {
+        None => return Ok(false),
+        Some(instance::WindowAnswer::Taken) => return Ok(true),
+        Some(instance::WindowAnswer::OtherComputer) => {
+            format!(
+                "The window open for {device} shows another computer. Close it, then try again."
+            )
+        }
+        Some(instance::WindowAnswer::Refused) => {
+            format!(
+                "The window open for {device} can’t say which computer it shows. Close it, then try again."
+            )
+        }
+    };
+    Err(AppError::new(OTHER_COMPUTER, refusal))
+}
+
 fn launch_ui(
     new_window: bool,
     slot: Option<&str>,
     source: Option<&str>,
     caller_reports_startup_failure: bool,
+    expected: Option<cagents::device::DeviceId>,
 ) -> Result<CommandOutput, AppError> {
+    // Before a window is raised or started, or the device is reached.
+    if let Some(expected) = expected {
+        cagents::device::expect_selected(expected)
+            .map_err(|error| AppError::new(OTHER_COMPUTER, error))?;
+    }
     let remote_new_window = new_window && cagents::device::is_remote();
     let new_window = new_window && !remote_new_window;
     // A window switched to a device reopens there, unless this computer was
@@ -1477,11 +1509,19 @@ fn launch_ui(
         cagents::device::window_slot(slot).map_err(|error| AppError::new("device", error))?
     };
     let slot = scoped_slot.as_deref();
-    let activate = || match slot {
-        Some(slot) => instance::activate_window(slot),
-        None => instance::activate_running_ui(),
+    let activate = || {
+        match (slot, expected) {
+            (Some(slot), Some(expected)) => {
+                let answer = instance::activate_window_of(slot, expected)
+                    .map_err(|error| AppError::new("launch", error))?;
+                return raised_expected(device.as_deref().unwrap_or(slot), answer);
+            }
+            (Some(slot), None) => instance::activate_window(slot),
+            (None, _) => instance::activate_running_ui(),
+        }
+        .map_err(|error| AppError::new("launch", error))
     };
-    if !new_window && activate().map_err(|error| AppError::new("launch", error))? {
+    if !new_window && activate()? {
         return Ok(already_running_ui_output());
     }
     // A screen already says why this device window did not open, and offers
@@ -1503,6 +1543,10 @@ fn launch_ui(
         if let Some(device) = &device {
             command.args(["--device", device, "--device-window-scoped"]);
         }
+        // The window reads the saved device again, so it checks again.
+        if let Some(expected) = expected {
+            command.args([instance::EXPECT_DEVICE_ARGUMENT, &expected.to_string()]);
+        }
         if new_window {
             command.arg("--new-window");
         }
@@ -1522,7 +1566,7 @@ fn launch_ui(
         if new_window || !handshake_reports_already_running(&error) {
             return Err(launch_error(error));
         }
-        if activate().map_err(|error| AppError::new("launch", error))? {
+        if activate()? {
             return Ok(already_running_ui_output());
         }
         // The window's lease is held, yet nothing takes an activation: its

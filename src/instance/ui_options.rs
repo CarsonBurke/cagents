@@ -27,6 +27,8 @@ pub struct Options<'a> {
     pub slot: Option<&'a str>,
     pub source: Option<&'a str>,
     pub device: Option<&'a str>,
+    /// See [`super::EXPECT_DEVICE_ARGUMENT`].
+    pub expected_device: Option<crate::device::DeviceId>,
     pub device_window_scoped: bool,
     pub restore_policy: WindowRestorePolicy,
     /// See [`super::CALLER_REPORTS_STARTUP_FAILURE_ARGUMENT`].
@@ -44,6 +46,7 @@ pub fn parse<'a>(
         slot: None,
         source: None,
         device: None,
+        expected_device: None,
         device_window_scoped: false,
         restore_policy: WindowRestorePolicy::Ordinary,
         caller_reports_startup_failure: false,
@@ -55,6 +58,10 @@ pub fn parse<'a>(
                 options.restore_policy = WindowRestorePolicy::ExistingOnly;
             }
             "--device" => options.device = Some(arguments.next().ok_or("missing device name")?),
+            super::EXPECT_DEVICE_ARGUMENT => {
+                let id = arguments.next().ok_or("missing expected device ID")?;
+                options.expected_device = Some(id.parse()?);
+            }
             "--device-window-scoped" => options.device_window_scoped = true,
             super::CALLER_REPORTS_STARTUP_FAILURE_ARGUMENT => {
                 options.caller_reports_startup_failure = true;
@@ -122,5 +129,19 @@ mod restore_policy_tests {
         let options = super::parse(&arguments).unwrap().unwrap();
         assert!(options.caller_reports_startup_failure);
         assert_eq!(options.device, Some("rr"));
+        assert_eq!(options.expected_device, None);
+    }
+
+    #[test]
+    fn a_window_can_be_told_which_computer_to_expect() {
+        let id = "b6fee368-3b3e-415a-b33b-5c271ed98ba6";
+        let expect = super::super::EXPECT_DEVICE_ARGUMENT;
+        let arguments = ["--device", "rr", expect, id].map(str::to_owned);
+        let options = super::parse(&arguments).unwrap().unwrap();
+        assert_eq!(options.expected_device, Some(id.parse().unwrap()));
+        for wrong in [&[expect][..], &[expect, "rr"]] {
+            let arguments: Vec<_> = wrong.iter().map(|&word| word.to_owned()).collect();
+            assert!(super::parse(&arguments).is_err());
+        }
     }
 }

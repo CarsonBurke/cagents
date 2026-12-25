@@ -10,6 +10,13 @@ fn app() -> Cagents {
     crate::app::tests::context_inspector_test_app(false)
 }
 
+fn at(target: &str) -> ElsewhereComputer {
+    ElsewhereComputer {
+        target: target.into(),
+        device_id: None,
+    }
+}
+
 fn registry(channel: ChannelId) -> WorkspaceModel {
     WorkspaceModel {
         projects: vec![ModelProject {
@@ -50,8 +57,8 @@ fn a_row_is_its_computers_alone() {
         away: Some("Away.".into()),
         ..Shown::default()
     };
-    let studio = projects("studio", &model, &doing);
-    let local = projects(LOCAL, &model, &away);
+    let studio = projects(&at("studio"), &model, &doing);
+    let local = projects(&at(LOCAL), &model, &away);
     let [studio] = studio.as_slice() else {
         panic!("one project")
     };
@@ -59,11 +66,11 @@ fn a_row_is_its_computers_alone() {
         panic!("one project")
     };
     assert_eq!(
-        (studio.device.as_str(), studio.target.as_str()),
+        (studio.device.as_str(), studio.computer.target.as_str()),
         ("studio", "studio")
     );
     assert_eq!(
-        (local.device.as_str(), local.target.as_str()),
+        (local.device.as_str(), local.computer.target.as_str()),
         ("This computer", "local")
     );
     assert_ne!(studio.key(), local.key());
@@ -87,7 +94,7 @@ fn a_row_is_its_computers_alone() {
     // One its own window closed isn't listed here either.
     let mut closed = model;
     closed.closed_projects.push("/home/user/cagents".into());
-    assert!(projects("studio", &closed, &Shown::default()).is_empty());
+    assert!(projects(&at("studio"), &closed, &Shown::default()).is_empty());
 }
 
 /// While a computer's window opens, the row pressed last is where it goes,
@@ -96,18 +103,20 @@ fn a_row_is_its_computers_alone() {
 fn the_row_pressed_last_is_shown() {
     let mut app = app();
     let [first, last, other] = [(); 3].map(|()| ChannelId::new());
-    drop(app.open_channel_elsewhere("studio".into(), first));
-    drop(app.open_channel_elsewhere("attic".into(), other));
-    drop(app.open_channel_elsewhere("studio".into(), last));
-    assert_eq!(app.elsewhere_ui.opening["studio"], last);
-    assert_eq!(app.elsewhere_ui.opening["attic"], other);
+    drop(app.open_channel_elsewhere(at("studio"), first));
+    drop(app.open_channel_elsewhere(at("attic"), other));
+    drop(app.open_channel_elsewhere(at("studio"), last));
+    assert_eq!(app.elsewhere_ui.opening[&at("studio")], last);
+    assert_eq!(app.elsewhere_ui.opening[&at("attic")], other);
 
     drop(app.elsewhere_opened(Opened {
-        target: "studio".into(),
-        slot: Err(OpenFailure::Other("no route to host".into())),
+        computer: at("studio"),
+        window: Err(CounterpartFailure::Open(OpenFailure::Other(
+            "no route to host".into(),
+        ))),
     }));
-    assert!(!app.elsewhere_ui.opening.contains_key("studio"));
-    assert_eq!(app.elsewhere_ui.opening["attic"], other);
+    assert!(!app.elsewhere_ui.opening.contains_key(&at("studio")));
+    assert_eq!(app.elsewhere_ui.opening[&at("attic")], other);
     assert!(
         app.status
             .as_ref()
@@ -115,6 +124,39 @@ fn the_row_pressed_last_is_shown() {
             .message
             .contains("Couldn’t open studio")
     );
+}
+
+/// A press is for the computer the row was drawn for. Once the name is
+/// another's, a press on the new computer's row is its own, and the old one
+/// is refused in a sentence, with nothing said to have opened.
+#[test]
+fn a_press_is_for_the_computer_its_row_was_drawn_for() {
+    let mut app = app();
+    let with_id = |id: &str| ElsewhereComputer {
+        device_id: Some(id.parse().unwrap()),
+        ..at("studio")
+    };
+    let before = with_id("b6fee368-3b3e-415a-b33b-5c271ed98ba6");
+    let after = with_id("5f0c7c1e-9a51-4f4e-8a3c-1b2d3e4f5a6b");
+    let [first, second] = [(); 2].map(|()| ChannelId::new());
+    drop(app.open_channel_elsewhere(before.clone(), first));
+    drop(app.open_channel_elsewhere(after.clone(), second));
+    assert_eq!(app.elsewhere_ui.opening[&before], first);
+    assert_eq!(app.elsewhere_ui.opening[&after], second);
+
+    drop(app.elsewhere_opened(Opened {
+        computer: after,
+        window: Err(CounterpartFailure::Open(OpenFailure::Other(
+            "no route to host".into(),
+        ))),
+    }));
+    let reason = "studio is another computer now, so nothing was done there.";
+    drop(app.elsewhere_opened(Opened {
+        computer: before,
+        window: Err(CounterpartFailure::Moved(reason.into())),
+    }));
+    assert!(app.elsewhere_ui.opening.is_empty());
+    assert_eq!(app.status.as_ref().unwrap().message, reason);
 }
 
 /// A window sent to a channel shows it once it has it, and gives up on one
@@ -175,7 +217,7 @@ fn a_request_that_arrives_under_the_pointer_keeps_its_row() {
         away: None,
     };
     let mut app = app();
-    let quiet = projects("studio", &model, &Shown::default());
+    let quiet = projects(&at("studio"), &model, &Shown::default());
     sidebar::SharedRevisioned::set(
         &mut app.sidebar_model.elsewhere,
         quiet.into_iter().map(Arc::new).collect(),

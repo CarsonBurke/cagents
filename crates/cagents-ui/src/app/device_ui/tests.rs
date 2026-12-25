@@ -7027,3 +7027,57 @@ fn a_localhost_link_in_a_device_window_opens_the_devices_port() {
         format!("Port {there} on links-test opens as port {here} on this computer.")
     );
 }
+
+/// A name that became another computer's opens nothing, and the failure of a
+/// window that didn't open is only looked into while the name is unchanged:
+/// that asks the device by name and can offer to update it.
+#[test]
+fn a_name_that_is_another_computers_opens_nothing() {
+    use std::cell::Cell;
+    let id: crate::device::DeviceId = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
+    let failed = || OpenFailure::Other("failed".into());
+    // `still` answers for the first `holds` checks, and refuses after them.
+    let attempt = |holds: usize, opened: Result<(), String>| {
+        let (checks, opens, diagnoses) = (Cell::new(0), Cell::new(0), Cell::new(0));
+        let result = open_on(
+            || {
+                checks.set(checks.get() + 1);
+                if checks.get() > holds {
+                    Err("moved".to_owned())
+                } else {
+                    Ok(Some(id))
+                }
+            },
+            |expected| {
+                assert_eq!(expected, Some(id), "what opens it insists on the ID");
+                opens.set(opens.get() + 1);
+                Ok(opened)
+            },
+            |_| {
+                diagnoses.set(diagnoses.get() + 1);
+                failed()
+            },
+        );
+        (result, opens.get(), diagnoses.get())
+    };
+    let unreachable = || Err(r#"{"ok":false,"error":{"kind":"launch","message":"no"}}"#.to_owned());
+    let moved = |result: &Result<_, CounterpartFailure>, why: &str| matches!(result, Err(CounterpartFailure::Moved(reason)) if reason == why);
+
+    let (result, opens, diagnoses) = attempt(0, Ok(()));
+    assert!(moved(&result, "moved") && opens == 0 && diagnoses == 0);
+    // What asks the window next insists on the same computer.
+    assert!(matches!(attempt(1, Ok(())).0, Ok(((), Some(opened))) if opened == id));
+    let (result, _, diagnoses) = attempt(1, unreachable());
+    assert!(moved(&result, "moved") && diagnoses == 0);
+    let (result, _, diagnoses) = attempt(2, unreachable());
+    assert!(moved(&result, "moved") && diagnoses == 1);
+    assert!(matches!(
+        attempt(3, unreachable()).0,
+        Err(CounterpartFailure::Open(OpenFailure::Other(reason))) if reason == "failed"
+    ));
+
+    // The CLI read the saved devices later, and says so itself.
+    let refused = r#"{"ok":false,"error":{"kind":"other_computer","message":"Another now."}}"#;
+    let (result, _, diagnoses) = attempt(3, Err(refused.to_owned()));
+    assert!(moved(&result, "Another now.") && diagnoses == 0);
+}

@@ -12,8 +12,8 @@ use super::context_menus::{RowOffers, RunAction, context_controls_with_display};
 
 pub(super) mod elsewhere;
 pub use elsewhere::{
-    ElsewhereChannel, ElsewhereKey, ElsewhereProject, elsewhere_channel_focus_id,
-    first_elsewhere_result,
+    ElsewhereChannel, ElsewhereComputer, ElsewhereKey, ElsewhereProject,
+    elsewhere_channel_focus_id, first_elsewhere_result,
 };
 
 /// Whether opening search can reveal a focusable input. Compact navigation

@@ -807,6 +807,7 @@ impl Cagents {
                             need,
                             blocked,
                             replace: false,
+                            computer: None,
                         })
                     }
                     OpenFailure::Other(reason) => {

@@ -11,9 +11,13 @@ use std::collections::{BTreeMap, HashSet};
 mod diagnostics_and_launch;
 mod types;
 use diagnostics_and_launch::*;
-pub(super) use diagnostics_and_launch::{cli_json, diagnose, open_counterpart};
+pub(super) use diagnostics_and_launch::{
+    cli_json, diagnose, open_counterpart, open_counterpart_of, still_opens,
+};
 use types::*;
-pub use types::{Action, OpenFailure, OpenedSwitch, Panel, SwitchPlacement};
+pub use types::{
+    Action, Counterpart, CounterpartFailure, OpenFailure, OpenedSwitch, Panel, SwitchPlacement,
+};
 pub(super) use types::{MENU_CONTROL_ID, POPOVER_WIDTH, SidebarRoute, sidebar_route};
 const FILE_LIST_SCROLL: &str = "device.files.scroll";
 /// Shown until the open file is edited again.
@@ -2414,6 +2418,7 @@ impl Cagents {
                             need,
                             blocked,
                             replace,
+                            computer: None,
                         });
                     }
                     Err(OpenFailure::Other(error)) => {
