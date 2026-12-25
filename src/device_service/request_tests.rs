@@ -894,6 +894,79 @@ fn ready_client_keeps_connection_errors_typed() {
     assert_eq!(lost.kind(), io::ErrorKind::ConnectionReset);
 }
 
+/// A device's service that is stopping, was replaced by a version this
+/// computer can't talk to, or never answers has said nothing about what was
+/// asked, unlike one that refuses it. The words stay the service's own, and
+/// every other reader still sees them as a plain failure.
+#[cfg(feature = "ui")]
+#[test]
+fn a_read_tells_a_service_that_answered_nothing_from_one_that_refused() {
+    use super::ReadFailure;
+    use crate::{
+        control::ControlError,
+        terminal_ipc::{DAEMON_STOPPING, DAEMON_TAKING_OVER, FrameError},
+    };
+
+    let remote = |code, message: &str| ControlError::Remote {
+        code,
+        message: message.into(),
+        retryable: true,
+    };
+    let unavailable = ProtocolErrorCode::TerminalUnavailable;
+    let failures: [(fn() -> ControlError, bool); 2] = [
+        (|| ControlError::UnsupportedVersion { actual: 1 }, false),
+        (
+            || ControlError::ReplyTimeout {
+                timeout: Duration::from_secs(120),
+                error: FrameError::Io(io::ErrorKind::TimedOut.into()),
+            },
+            true,
+        ),
+    ];
+    for (error, timed_out) in failures {
+        let message = error().to_string();
+        assert_eq!(
+            super::request_read_failure_from(Some("amd"), || None, error()),
+            ReadFailure::Unserved {
+                message: message.clone(),
+                timed_out,
+            }
+        );
+        for other in [
+            // This computer's own service, and the readers of a listing.
+            super::request_read_failure_from(None, || None, error()),
+            super::read_failure_from(Some("amd"), || None, error()),
+        ] {
+            assert_eq!(other, ReadFailure::Failed(message.clone()));
+        }
+    }
+    for (code, message) in [
+        (unavailable, DAEMON_STOPPING),
+        (unavailable, DAEMON_TAKING_OVER),
+        (ProtocolErrorCode::DaemonShutdownCommitted, "Stopping"),
+    ] {
+        assert_eq!(
+            super::request_read_failure_from(Some("amd"), || None, remote(code, message)),
+            ReadFailure::Unserved {
+                message: message.into(),
+                timed_out: false,
+            }
+        );
+    }
+    let refused = "Project directory is unavailable";
+    assert_eq!(
+        super::request_read_failure_from(Some("amd"), || None, remote(unavailable, refused)),
+        ReadFailure::Failed(refused.into())
+    );
+    assert!(
+        matches!(
+            super::request_read_failure_from(Some("amd"), || None, ControlError::ConnectionClosed),
+            ReadFailure::Disconnected { .. }
+        ),
+        "a lost connection is still said as one"
+    );
+}
+
 /// A device bridge that cannot forward a connection drops it with the
 /// client's Connect unread, which the client reads as a reset. That is a lost
 /// connection, said as such, rather than the device's answer; this
