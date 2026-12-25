@@ -1312,6 +1312,7 @@ impl Cagents {
             Message::MovedPane(action) => self.update_pane_follow(action),
             Message::Landing(event) => self.update_landing(event),
             Message::WorktreeRestore(action) => self.update_worktree_restore(action),
+            Message::StayingWorktrees(action) => self.update_staying_worktrees(action),
             Message::NoticeRow(action) => {
                 // The pointer coming and going changes nothing but the row,
                 // and a notice's details nothing but the list.
@@ -3732,6 +3733,7 @@ impl Cagents {
         self.reconcile_terminal_review_owner();
         let settings_due = self.settings_blur_pending();
         let settings = self.flush_settings_on_blur();
+        let staying = self.read_staying_worktrees_when_shown();
         let (close, advanced) = self.settle_close_queue();
         let channels = if channel_cleanup_paused {
             self.resume_project_channel_deletions()
@@ -3739,7 +3741,7 @@ impl Cagents {
             None
         };
         let resumed = channels.is_some();
-        let task = Task::batch([task, settings, close].into_iter().chain(channels));
+        let task = Task::batch([task, settings, staying, close].into_iter().chain(channels));
         // The shared tail can change the workspace of a repaint or camera
         // update too. A close that is still waiting owes no extra work.
         if settings_due

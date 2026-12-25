@@ -1467,10 +1467,17 @@ not kept.
 
 The daemon looks every 10 minutes and deletes one worktree at a time, with a
 rest after each.
-Turning the setting off stops it before the next one. Before a worktree goes,
-the daemon writes the time, its path, its branch and its last commit in
-`${XDG_STATE_HOME:-$HOME/.local/state}/cagents/deleted-worktrees.log`. If it
-can't write there, the worktree stays.
+Turning the setting off stops it before the next one.
+
+While the setting is on, the line beneath it says how many landed worktrees are
+still there, and unfolds to why each one stays, as the last look found it. In a
+window that works with a device, it speaks of the device, which follows its own
+setting. `cagents work rm --landed --dry-run` adds the daemon's reasons where
+they differ from its own.
+
+Before a worktree goes, the daemon writes the time, its path, its branch and its
+last commit in `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/deleted-worktrees.log`.
+If it can't write there, the worktree stays.
 
 Everything is checked again right before the deletion, and once more after the
 folder has been taken away: if anything was written in it meanwhile, the worktree

@@ -165,6 +165,15 @@ impl Cagents {
             .is_some_and(|card| matches!(self.cards.get(&card), Some(CardRuntime::Settings)))
     }
 
+    /// Whether a Settings pane is where the user can see it.
+    pub(super) fn settings_pane_visible(&self) -> bool {
+        self.durable.cards.iter().any(|card| {
+            card.kind == CardKind::Settings
+                && card.existence.is_open()
+                && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
+        })
+    }
+
     pub(super) fn work_card_focused(&self) -> bool {
         self.workspace
             .focused()

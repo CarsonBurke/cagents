@@ -890,6 +890,7 @@ pub enum Message {
     MovedPane(pane_follow::Action),
     Landing(keyboard_focus::LandingEvent),
     WorktreeRestore(worktree_restore::Action),
+    StayingWorktrees(staying_worktrees::Action),
     NoticeRow(notice_row::Action),
     MissingCheckout(channel_ui::missing_checkout::Action),
     ChromeUi(chrome_ui::Action),
