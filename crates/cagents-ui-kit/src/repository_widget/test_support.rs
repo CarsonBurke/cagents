@@ -81,6 +81,13 @@ pub fn finish_comparison(runtime: &mut RepositoryRuntime, before: &str, after: &
     runtime.set_diff_state(runtime.diff_basis.clone(), DiffState::ready(comparison));
 }
 
+/// Answers the comparison `runtime` is waiting on with why it couldn't be
+/// read.
+pub fn fail_comparison(runtime: &mut RepositoryRuntime, why: &str) {
+    let failed = DiffState::ready(RenderedDiff::Error(why.into()));
+    runtime.set_diff_state(runtime.diff_basis.clone(), failed);
+}
+
 /// Scrolls the comparison so that new-side `line` is the first row, as the
 /// reader would.
 pub fn read_line(runtime: &mut RepositoryRuntime, card: CardId, line: u32) {
