@@ -209,6 +209,10 @@ pub const ACP_NO_ALLOWANCE_PREFIX: &str = "No usage allowance: ";
 /// refused never began, so its message isn't in the conversation.
 pub const CODEX_REFUSED_PREFIX: &str = "Codex RPC error: ";
 
+/// What stands before the last line a provider printed as an error, in the
+/// report of a run that ended because its process did.
+pub const LAST_ERROR_OUTPUT: &str = ". Its last error output: ";
+
 /// The provider's reason, when `message` is an ACP conversation's report of
 /// a login with no usage allowance: only the adapter's own words begin one.
 pub fn no_allowance_reason(provider: Provider, message: &str) -> Option<&str> {

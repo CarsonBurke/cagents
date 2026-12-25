@@ -598,7 +598,7 @@ impl<'a> Failure<'a> {
             // Claude Code's own words once it has stopped trying. Those that
             // go on with a colon are about certificates, which no later
             // attempt gets past, except for a network that wants a sign-in.
-            "unable to connect to api.",
+            "unable to connect to api. ",
             "unable to connect to api (",
             "unable to connect to api: sign in to network",
             "api error: connection error",
@@ -606,7 +606,10 @@ impl<'a> Failure<'a> {
             // Codex's.
             "error sending request for url",
             "stream closed before response.completed",
-        ]) || lower.trim_end().ends_with("unable to connect to api")
+        ]) || lower
+            .trim_end()
+            .trim_end_matches('.')
+            .ends_with("unable to connect to api")
         {
             FailureKind::Connection
         } else if contains(&[
@@ -2029,6 +2032,10 @@ mod tests {
                 "API Error: Unable to connect to API: SSL certificate has been revoked",
             )
             .is_none()
+        );
+        // Another program's words about another host.
+        assert!(
+            Failure::parse(Provider::Claude, "gh: unable to connect to api.example.com",).is_none()
         );
     }
 

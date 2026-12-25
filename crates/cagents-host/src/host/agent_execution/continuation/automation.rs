@@ -37,6 +37,10 @@ use crate::{
 };
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
+/// How long a run that lost its connection waits for this computer to have a
+/// network before its provider is asked without one.
+const OFFLINE_RETRY: Duration = Duration::from_secs(3 * 60 * 60);
+
 /// Why a run left an account over `cause`. None does over a lost connection,
 /// which it would not have under another either.
 fn left_because(cause: Cause) -> Option<LeftBecause> {
@@ -125,7 +129,9 @@ impl Stop<'_> {
                 format!("{AWAITING_CAPACITY}: {says} The run {verb} by itself once it has.")
             }
             Cause::Connection => {
-                format!("{AWAITING_CONNECTION}: {says} The run {verb} by itself once it is back.")
+                format!(
+                    "{AWAITING_CONNECTION}: {says} The run {verb} by itself once the connection is back."
+                )
             }
         }
     }
@@ -383,8 +389,16 @@ impl LimitWait {
             ),
             Cause::Capacity => Some(!stopped && asked_again()),
             // Without a network it would only be stopped again, once more in
-            // its conversation each time.
-            Cause::Connection => Some(!stopped && asked_again() && network::may_connect()),
+            // its conversation each time. A provider on this computer or its
+            // own network may answer all the same, so it is asked now and then.
+            Cause::Connection => Some(
+                !stopped
+                    && asked_again()
+                    && (network::may_connect()
+                        || automation
+                            .again_ms
+                            .is_none_or(|again| after(again, OFFLINE_RETRY) <= accounts.now())),
+            ),
             Cause::Usage => stopped.then_some(false),
         }
     }
@@ -696,7 +710,7 @@ mod tests {
         );
         assert_eq!(
             say(Cause::Connection, Run::Stopped, Some("Work"), false, back),
-            "Waiting for the network: Claude Code lost its connection. The run goes on by itself once it is back."
+            "Waiting for the network: Claude Code lost its connection. The run goes on by itself once the connection is back."
         );
     }
 }

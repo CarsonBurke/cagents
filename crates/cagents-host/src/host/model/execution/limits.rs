@@ -31,7 +31,7 @@ use crate::{
         Agent, HostedSession, MAX_RESULT_BYTES, Origin, ResultSummary, Run, State, Update, truncate,
     },
     chat::{
-        CODEX_REFUSED_PREFIX, Usage,
+        CODEX_REFUSED_PREFIX, LAST_ERROR_OUTPUT, Usage,
         failure::{Failure, FailureKind},
     },
     host::model::AccountWait,
@@ -44,6 +44,9 @@ use std::collections::BTreeSet;
 /// Stops of one run closer together than this count as one trouble, which
 /// carrying on hasn't ended.
 const RECURS_WITHIN_MS: u64 = 10 * 60 * 1000;
+/// The same of lost connections. An agent whose requests vanish, as behind a
+/// network that wants a sign-in, tries for many minutes before it gives up.
+const CONNECTION_RECURS_WITHIN_MS: u64 = 60 * 60 * 1000;
 /// How many stops in one trouble are carried on.
 const MOST_STOPS: u32 = 4;
 /// How many times in a row a provider without capacity is asked again.
@@ -87,11 +90,16 @@ impl Cause {
         if !matches!(provider, Provider::Claude | Provider::Codex) {
             return None;
         }
-        match Failure::parse(provider, result.diagnostic.as_deref()?)?.kind {
+        let diagnostic = result.diagnostic.as_deref()?;
+        match Failure::parse(provider, diagnostic)?.kind {
             FailureKind::AccountLimit => Some(Self::Usage),
             FailureKind::Authentication => Some(Self::SignIn),
             FailureKind::Capacity => Some(Self::Capacity),
-            FailureKind::Connection => Some(Self::Connection),
+            // What a process printed before it crashed may tell of a
+            // connection to something else.
+            FailureKind::Connection if !diagnostic.contains(LAST_ERROR_OUTPUT) => {
+                Some(Self::Connection)
+            }
             _ => None,
         }
     }
@@ -103,6 +111,32 @@ impl Cause {
         match self {
             Self::Usage | Self::SignIn => None,
             Self::Capacity | Self::Connection => Some(wait_ms(stops)),
+        }
+    }
+
+    /// Whether such a stop at `now_ms` is one trouble with the `last` one:
+    /// soon after the run went on from it, and not over its account where that
+    /// was over its provider, or the other way round.
+    fn recurs(self, last: &Stopped, now_ms: u64) -> bool {
+        // How long it had waited since it was last stopped, before it went on.
+        let waited = self.asks_again_after(last.stops);
+        !last.cut
+            && last
+                .cause
+                .is_none_or(|before| before.asks_again_after(1).is_some() == waited.is_some())
+            && now_ms
+                < last
+                    .stopped_ms
+                    .saturating_add(waited.unwrap_or(0))
+                    .saturating_add(self.recurs_within_ms())
+    }
+
+    /// How long after a run went on such a stop still counts as the same
+    /// trouble, in milliseconds.
+    fn recurs_within_ms(self) -> u64 {
+        match self {
+            Self::Usage | Self::SignIn | Self::Capacity => RECURS_WITHIN_MS,
+            Self::Connection => CONNECTION_RECURS_WITHIN_MS,
         }
     }
 
@@ -523,20 +557,9 @@ pub(super) fn hold(
     if !may_go_on(tx, &agent)? {
         return Ok(None);
     }
-    // How long it had waited since it was last stopped, before it went on.
-    let waited = |stops| cause.asks_again_after(stops).unwrap_or(0);
     let last = left(tx, run.id)?;
     let stops = match &last {
-        Some(last)
-            if !last.cut
-                && now_ms
-                    < last
-                        .stopped_ms
-                        .saturating_add(waited(last.stops))
-                        .saturating_add(RECURS_WITHIN_MS) =>
-        {
-            last.stops + 1
-        }
+        Some(last) if cause.recurs(last, now_ms) => last.stops + 1,
         _ => 1,
     };
     if stops > cause.most_stops() {
