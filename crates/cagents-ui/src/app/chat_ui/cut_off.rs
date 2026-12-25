@@ -106,6 +106,16 @@ impl Runtime {
             .map(|cut_off| cut_off.request())
     }
 
+    /// The same request for a composer that has a draft, which it goes in
+    /// front of, until it is there.
+    pub(super) fn cut_off_request_beside_draft(&self) -> Option<String> {
+        let request = (!self.composer_is_untouched())
+            .then(|| self.cut_off())
+            .flatten()?
+            .request();
+        (!self.unsent_text().contains(&request)).then_some(request)
+    }
+
     pub(super) fn cut_off_card(&self) -> Option<Element<'static, Message>> {
         let cut_off = self.cut_off()?;
         let untouched = self.composer_is_untouched();
@@ -135,6 +145,14 @@ impl Runtime {
             controls.push(
                 crate::ui_controls::button::primary(view::CHECK_AND_CONTINUE_LABEL)
                     .description("Ask the agent to check its work, then carry on")
+                    .id(card_control_id(self.target.card, "check-and-continue"))
+                    .on_press(action(Action::CheckAndContinue(self.target)))
+                    .into(),
+            );
+        } else if self.cut_off_request_beside_draft().is_some() {
+            controls.push(
+                crate::ui_controls::button::quiet("Add a check first")
+                    .description("Put a request to check its work in front of what you've written")
                     .id(card_control_id(self.target.card, "check-and-continue"))
                     .on_press(action(Action::CheckAndContinue(self.target)))
                     .into(),

@@ -2205,12 +2205,35 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
             candidate: None,
             sent: true,
         }],
+        merges: vec![crate::model::UnsentMerge {
+            pull_request: crate::github::PullRequestKey::from_url(
+                "https://github.com/acme/app/pull/7",
+            )
+            .unwrap(),
+            suggested: crate::github::merging::MergeMessage {
+                title: "Fix startup (#7)".into(),
+                body: String::new(),
+            },
+            message: crate::github::merging::MergeMessage {
+                title: "Answer before the window opens (#7)".into(),
+                body: "The daemon answers first.".into(),
+            },
+            earlier: vec![crate::model::MergeEdit {
+                suggested: crate::github::merging::MergeMessage::default(),
+                message: crate::github::merging::MergeMessage {
+                    title: "Start faster (#7)".into(),
+                    body: String::new(),
+                },
+            }],
+        }],
         answers: vec![crate::model::UnsentAnswer {
             chat: TerminalId::new(),
             request: "1".into(),
             field: "report".into(),
             asked: "Which report?".into(),
             values: vec!["The second".into()],
+            typed: Some(0),
+            sent: true,
         }],
         automations: vec![crate::automations::UnsentAutomation {
             base: Some((uuid::Uuid::from_u128(5), 2)),

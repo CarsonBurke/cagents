@@ -789,10 +789,10 @@ impl Runtime {
     ///
     /// Composer text, attached files, managed image receipts and the messages
     /// waiting for their turn are included in the workspace snapshot flushed
-    /// before the window goes. An image whose receipt is malformed, answers
-    /// and in-flight work still need a live UI, a message on its way out
-    /// would come back as an unsent draft, and the text of one on its way
-    /// back would be lost.
+    /// before the window goes. An image whose receipt is malformed, answers,
+    /// in-flight work and what a device didn't receive still need a live UI, a
+    /// message on its way out would come back as an unsent draft, and the text
+    /// of one on its way back would be lost.
     pub(in crate::app) fn restart_blocker(&self) -> Option<&'static str> {
         self.transition_blocker().or_else(|| {
             if self.send_under_way() {
@@ -800,7 +800,9 @@ impl Runtime {
             } else if self.text_returning() {
                 Some("Wait for the message you took back first.")
             } else {
-                None
+                self.attachment_inserts
+                    .owes_device()
+                    .then_some(attachment_inserts::UNSENT_BLOCKER)
             }
         })
     }
