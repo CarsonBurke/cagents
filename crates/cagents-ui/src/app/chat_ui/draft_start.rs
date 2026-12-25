@@ -2661,9 +2661,9 @@ impl Cagents {
         }) {
             runtime.sought = None;
         }
-        if !runtime.window_on_its_way() {
-            runtime.scroll_memory.windows_came();
-        }
+        runtime
+            .scroll_memory
+            .window_came(history.before, runtime.window_on_its_way());
         if runtime.awaits_own_place() {
             let task = self.go_on_to_own_message(target);
             if !(self.chat_runtime(target)).is_some_and(Runtime::awaits_own_place) {

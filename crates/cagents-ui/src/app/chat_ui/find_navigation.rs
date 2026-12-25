@@ -807,7 +807,8 @@ impl Cagents {
                         .any(|loaded| canonical(&loaded.id) == item.id)
             })
             .map(|item| (item.index, item.at));
-        place.awaits = moves && away.is_some();
+        place.awaits = (moves && away.is_some())
+            .then(|| scroll::Awaited::after(runtime.snapshot.history.before));
         runtime.scroll_memory.go_back(place);
         away.map_or_else(Task::none, |(index, at)| {
             self.seek_history(target, index, Some(at))
@@ -1998,11 +1999,15 @@ impl Runtime {
         if self.selected_subagent.is_some() {
             return self
                 .scroll_memory
-                .reading(self.selected_subagent.as_deref());
+                .reading(self.selected_subagent.as_deref())
+                .filter(scroll::Reading::is_known);
         }
         let (_, places) = find_places(self);
         self.scroll_memory.place_returning(&places);
-        let mut place = self.scroll_memory.reading(None)?;
+        let mut place = self
+            .scroll_memory
+            .reading(None)
+            .filter(scroll::Reading::is_known)?;
         if place.at_end {
             return Some(place);
         }

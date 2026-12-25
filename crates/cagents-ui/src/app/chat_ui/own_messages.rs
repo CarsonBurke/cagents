@@ -136,9 +136,17 @@ impl Runtime {
         let memory = &self.scroll_memory;
         let edge = memory.edge(None);
         // The end they are going to is another window's.
-        if matches!(edge, Some(scroll::Edge::End | scroll::Edge::Latest))
-            && self.needs_latest_history()
-        {
+        let elsewhere = match edge {
+            Some(scroll::Edge::Start) => {
+                self.snapshot.history.earlier() > 0
+                    && (self.window_on_its_way()
+                        || self.snapshot.history_loading
+                        || self.deferred_page == Some(HistoryNavigation::ContinueSeek))
+            }
+            Some(scroll::Edge::End | scroll::Edge::Latest) => self.needs_latest_history(),
+            None => false,
+        };
+        if elsewhere {
             return Onward::Unplaced;
         }
         let rows = memory
@@ -274,7 +282,8 @@ impl Cagents {
             return self.go_on_to_own_message(target);
         }
         runtime.find_navigation.cancel();
-        self.step_own_messages(target, side, 1)
+        let moves = runtime.window_on_its_way();
+        self.step_own_messages(target, side, 1, moves)
     }
 
     /// Gives up on a message still being looked for, and on the window that
@@ -296,12 +305,14 @@ impl Cagents {
     }
 
     /// Takes the reader `presses` messages on from the one they are at, or are
-    /// on the way to: through the loaded ones, and then to those beyond.
+    /// on the way to: through the loaded ones, and then to those beyond. A
+    /// window on its way elsewhere, as `moves` says, may not hold the message.
     fn step_own_messages(
         &mut self,
         target: Target,
         side: Side,
         mut presses: usize,
+        moves: bool,
     ) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
@@ -311,6 +322,7 @@ impl Cagents {
             return self.past_own_messages(target, side);
         }
         let mut at = At::Waiting;
+        let mut kept = Task::none();
         match runtime.own_message_loaded(side, presses) {
             Onward::Unplaced => at = At::Unplaced,
             Onward::Beyond => {}
@@ -325,24 +337,30 @@ impl Cagents {
                 {
                     runtime.defer_history_hold();
                 }
+                if moves && let Some(place) = runtime.read_place() {
+                    kept = self.keep_at(target, place, true);
+                }
                 presses -= taken;
                 if presses == 0 {
-                    return Task::none();
+                    return kept;
                 }
             }
         }
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return kept;
+        };
         let placed = at != At::Unplaced;
         let beyond = match side {
             Side::Earlier => runtime.snapshot.has_earlier || runtime.snapshot.history.earlier() > 0,
             Side::Later => runtime.snapshot.has_later,
         };
         if placed && !beyond {
-            return self.past_own_messages(target, side);
+            return Task::batch([kept, self.past_own_messages(target, side)]);
         }
         let known = runtime.window_edge(side);
         let Some(known) = known.filter(|_| !placed || runtime.can_page()) else {
             runtime.own_message_not_found(side);
-            return Task::none();
+            return kept;
         };
         runtime.own_message = Some(Going {
             side,
@@ -353,9 +371,9 @@ impl Cagents {
             at,
         });
         if placed {
-            self.go_on_to_own_message(target)
+            Task::batch([kept, self.go_on_to_own_message(target)])
         } else {
-            Task::none()
+            kept
         }
     }
 
@@ -369,7 +387,8 @@ impl Cagents {
         runtime.arrive_at_own_message(id);
         match going {
             Some(going) if going.presses > 1 => {
-                self.step_own_messages(target, going.side, going.presses - 1)
+                // The window that brought it is the one there is.
+                self.step_own_messages(target, going.side, going.presses - 1, false)
             }
             _ => Task::none(),
         }
@@ -405,7 +424,8 @@ impl Cagents {
         match going.at {
             At::Unplaced => {
                 let presses = going.presses;
-                return self.step_own_messages(target, side, presses);
+                let moves = runtime.window_on_its_way();
+                return self.step_own_messages(target, side, presses, moves);
             }
             At::Asked | At::Loading => return Task::none(),
             At::Window { before } if runtime.snapshot.history.before == before => {
@@ -734,6 +754,51 @@ mod tests {
         assert!(runtime.own_message.is_none());
         assert_eq!(runtime.scroll_memory.returning(), Some((230, 0.0)));
         assert_eq!(runtime.deferred_page, Some(HistoryNavigation::Seek));
+    }
+
+    /// The window that is still on its way to the message taken back doesn't
+    /// hold the one they went to instead, which is asked for after it.
+    #[test]
+    fn a_loaded_message_is_kept_from_a_window_on_its_way() {
+        let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+        publish(&mut app, target, &handle, |snapshot| {
+            live_window(snapshot);
+            snapshot.items[60] = own("asked-later");
+        });
+        laid_out(&app, card, &["step-30"]);
+        drop(asked_before_the_window(&mut app, target));
+        drop(app.go_to_own_message(target, Side::Later));
+        drop(app.go_to_own_message(target, Side::Later));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(bound_for(&app, card).as_deref(), Some("asked-later"));
+        assert_eq!(runtime.scroll_memory.returning(), Some((260, REST)));
+        assert_eq!(runtime.deferred_page, Some(HistoryNavigation::Seek));
+    }
+
+    #[test]
+    fn a_press_on_the_way_to_the_start_goes_on_from_there() {
+        let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_earlier = true;
+            snapshot.history.before = 200;
+            snapshot.items = exchanges(100..104);
+        });
+        laid_out(&app, card, &["answer-103"]);
+        drop(app.go_to_edge(target, scroll::Edge::Start));
+        drop(app.go_to_own_message(target, Side::Later));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.repeats(&Command::Seek { index: 0 }));
+        assert!(runtime.awaits_own_place(), "none of these is the first");
+
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_earlier = false;
+            snapshot.has_later = true;
+            snapshot.history.before = 0;
+            snapshot.history.after = 200;
+            snapshot.items = exchanges(0..4);
+        });
+        settle(&mut app, card, Ok(()));
+        assert_eq!(bound_for(&app, card).as_deref(), Some("own-0"));
     }
 
     fn live_window(snapshot: &mut Snapshot) {

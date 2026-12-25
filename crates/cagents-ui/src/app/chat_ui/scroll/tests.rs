@@ -5323,18 +5323,30 @@ fn a_reader_brought_back_is_held_until_their_place_is_there() {
 
     memory.go_back(reading.clone());
     let cold = rows(&[("a", 0.0, 600.0), ("b", 600.0, 400.0)]);
+    memory.0.borrow_mut().unprepared = Some(1_000.0);
     assert_eq!(lay(&memory, &cold, 1_000.0, Some(500.0)), 600.0);
     assert!(memory.bound_for().is_some() && !memory.at_edge(Edge::End));
     assert_eq!(lay(&memory, &window, 4_000.0, Some(600.0)), 3_000.0);
     assert!(memory.bound_for().is_none());
 
     lay(&memory, &window, 4_000.0, Some(500.0));
-    reading.awaits = true;
+    // What was folded meanwhile stays shorter, so its end is where they are.
+    memory.0.borrow_mut().unprepared = None;
+    memory.go_back(reading.clone());
+    assert_eq!(lay(&memory, &cold, 1_000.0, Some(500.0)), 600.0);
+    assert!(memory.bound_for().is_none());
+
+    // The daemon can answer for each window before either arrives.
+    lay(&memory, &window, 4_000.0, Some(500.0));
+    reading.awaits = Some(Awaited::after(200));
     memory.go_back(reading);
+    memory.window_came(200, false);
     assert_eq!(lay(&memory, &window, 4_000.0, Some(500.0)), 3_000.0);
     let away = rows(&[("x", 0.0, 4_000.0)]);
     let elsewhere = lay(&memory, &away, 4_000.0, Some(3_000.0));
-    memory.windows_came();
+    memory.window_came(36, true);
+    assert!(memory.bound_for().is_some());
+    memory.window_came(200, false);
     assert_eq!(lay(&memory, &window, 4_000.0, Some(elsewhere)), 3_000.0);
     assert!(memory.bound_for().is_none());
 
@@ -5342,6 +5354,95 @@ fn a_reader_brought_back_is_held_until_their_place_is_there() {
     memory.go_to("b", -1_900.0);
     assert_eq!(lay(&memory, &window, 4_000.0, Some(3_000.0)), 3_600.0);
     assert!(memory.bound_for().is_none());
+}
+
+/// Where no measured row is in view, the one nearest the reader says where
+/// they are: in the space for unloaded history, and once rows are prepared
+/// anew while they scroll.
+#[test]
+fn a_reader_who_sees_no_row_is_still_somewhere() {
+    let window = rows(&[("a", 2_000.0, 500.0), ("b", 2_500.0, 1_500.0)]);
+    let memory = Memory::default();
+    assert!(memory.reading(None).is_none());
+    let lay = |top| {
+        let mut anchor = memory.0.borrow_mut();
+        anchor.layout(None, &window, geometry(4_000.0), top);
+        anchor.contexts[0].top.unwrap()
+    };
+    let named = || {
+        let reading = memory.reading(None).unwrap();
+        assert!(reading.is_known());
+        let rows = reading.rows();
+        rows.map(|(id, at)| (id.to_owned(), at)).collect::<Vec<_>>()
+    };
+    lay(None);
+    lay(Some(1_000.0));
+    assert_eq!(named(), [("a".to_owned(), 1_000.0)]);
+
+    lay(Some(2_600.0));
+    memory.pass_unprepared(50.0);
+    memory.pass_unprepared(50.0);
+    assert_eq!(named(), [("b".to_owned(), -200.0)]);
+    let reading = memory.reading(None).unwrap();
+    lay(Some(2_000.0));
+    memory.go_back(reading);
+    assert_eq!(lay(Some(2_000.0)), 2_700.0);
+    assert!(memory.bound_for().is_none());
+}
+
+/// Wherever the reader was to be brought back to, they stay where they scroll
+/// to, also while the rows there are still being prepared.
+#[test]
+fn a_reader_who_scrolls_is_not_brought_back() {
+    let renderer = crate::app::tests::headless_renderer();
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let memory = Memory::default();
+    let make = |pending| {
+        Observed {
+            items: vec![(item_id("body"), "body")],
+            memory: memory.clone(),
+            pending,
+            ..Observed::new(target)
+        }
+        .view(item(
+            "body",
+            widget::Space::new().height(2_000.0).width(Length::Fill),
+        ))
+    };
+    let viewport = Rectangle::with_size(Size::new(400.0, 400.0));
+    let limits = layout::Limits::new(Size::ZERO, viewport.size());
+    let mut ready = make(false);
+    let mut tree = Tree::new(&ready);
+    let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    operated(&mut ready, &mut tree, &node, &renderer, SetBottom(1_600.0));
+    let place = memory.reading(None).unwrap();
+    memory.go_back(place.clone());
+    operated(&mut ready, &mut tree, &node, &renderer, SetBottom(800.0));
+    assert!(memory.bound_for().is_none(), "an operation moved them");
+
+    memory.go_back(place);
+    let mut pending = make(true);
+    let mut tree = Tree::new(&pending);
+    let node = pending
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    assert!(tree.state.downcast_ref::<ReaderState>().revealing);
+    pending.as_widget_mut().update(
+        &mut tree,
+        &Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+        }),
+        Layout::new(&node),
+        mouse::Cursor::Available(iced::Point::new(50.0, 50.0)),
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut vec![]),
+        &viewport,
+    );
+    assert!(memory.bound_for().is_none(), "a wheel moved them");
 }
 
 /// A list that comes over the top of the transcript, grows and goes covers
