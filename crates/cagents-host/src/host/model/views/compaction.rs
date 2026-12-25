@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Transaction, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use super::{Recorder, Registry, Scope, repository_key, schema};
 use crate::{
@@ -33,6 +33,36 @@ const UNUSED_WORKTREE: &str = "s.worktree IS NOT NULL
 
 type RemovalEdge = Option<(u64, EditEffects)>;
 
+/// Whether something saved would open in one of `directories` or below
+/// it: a pane, an agent that isn't closed, or an automation, even one
+/// turned off. Any mention of the path counts, whatever it is there for.
+pub(super) fn names_directory(db: &Connection, directories: &[&Path]) -> Result<bool, String> {
+    const NAMED: &str = "SELECT EXISTS (
+        SELECT 1 FROM panes p JOIN view_scopes s ON s.id = p.scope WHERE s.worktree = ?1
+    ) OR EXISTS (
+        SELECT 1 FROM (
+            SELECT descriptor AS record FROM panes
+            UNION ALL SELECT record FROM live_agents
+            UNION ALL SELECT record FROM automations WHERE deleted_ms IS NULL
+        ) saved, json_tree(saved.record) named
+        WHERE named.type = 'text' AND (named.atom = ?1
+            OR substr(named.atom, 1, length(?1) + 1) = ?1 || '/')
+    )";
+    for directory in directories {
+        let directory = directory
+            .to_str()
+            .ok_or("The worktree path is not valid UTF-8")?;
+        let named = db
+            .prepare_cached(NAMED)
+            .and_then(|mut statement| statement.query_row([directory], |row| row.get(0)))
+            .map_err(|error| error.to_string())?;
+        if named {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Registry {
     /// Compacts one bounded batch on the collector's dedicated connection.
     pub(crate) fn compact_worktree_views(&self) -> Result<RemovalEdge, String> {
@@ -51,35 +81,9 @@ impl Registry {
         self.compact_worktree_scopes(Some([repository_key(repository)?, path]))
     }
 
-    /// Whether something saved would open in one of `directories` or below
-    /// it: a pane, an agent that isn't closed, or an automation, even one
-    /// turned off. Any mention of the path counts, whatever it is there for.
+    #[cfg(test)]
     pub(crate) fn names_directory(&self, directories: &[&Path]) -> Result<bool, String> {
-        const NAMED: &str = "SELECT EXISTS (
-            SELECT 1 FROM panes p JOIN view_scopes s ON s.id = p.scope WHERE s.worktree = ?1
-        ) OR EXISTS (
-            SELECT 1 FROM (
-                SELECT descriptor AS record FROM panes
-                UNION ALL SELECT record FROM live_agents
-                UNION ALL SELECT record FROM automations WHERE deleted_ms IS NULL
-            ) saved, json_tree(saved.record) named
-            WHERE named.type = 'text' AND (named.atom = ?1
-                OR substr(named.atom, 1, length(?1) + 1) = ?1 || '/')
-        )";
-        for directory in directories {
-            let directory = directory
-                .to_str()
-                .ok_or("The worktree path is not valid UTF-8")?;
-            let named = self
-                .db
-                .prepare_cached(NAMED)
-                .and_then(|mut statement| statement.query_row([directory], |row| row.get(0)))
-                .map_err(|error| error.to_string())?;
-            if named {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        names_directory(&self.db, directories)
     }
 
     fn compact_worktree_scopes(&self, target: Option<[&str; 2]>) -> Result<RemovalEdge, String> {
@@ -148,7 +152,7 @@ impl Registry {
         let candidates = serde_json::to_string(dead).map_err(|error| error.to_string())?;
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        schema::require_current(&tx)?;
+        schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
         let rows = tx
             .prepare(&format!(
                 "DELETE FROM view_scopes AS s WHERE (s.id, s.revision) IN (

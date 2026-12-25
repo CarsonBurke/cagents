@@ -73,6 +73,8 @@ impl Store {
         if version(&db)? > SCHEMA_VERSION {
             return Err(newer());
         }
+        db.execute_batch("PRAGMA journal_mode=WAL;")
+            .map_err(database)?;
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(database)?;
@@ -136,7 +138,7 @@ impl Store {
         reopen_queued(&tx)?;
         super::item_store::migrate(&tx)?;
         tx.commit().map_err(database)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+        db.execute_batch("PRAGMA foreign_keys=ON;")
             .map_err(database)?;
         Ok(Self(db, 0))
     }

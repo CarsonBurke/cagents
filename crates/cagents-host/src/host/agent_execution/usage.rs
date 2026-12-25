@@ -24,7 +24,11 @@ use cagents_conversation_history::usage::{
 use crate::{
     account::{Account, cache::Cache, home::Homes, registry::Store},
     agent::Provider,
-    host::{model::usage::Ran, service, state::SharedHost},
+    host::{
+        model::{ReadonlyRegistry, ReadonlySnapshot, usage::Ran},
+        service,
+        state::SharedHost,
+    },
     model::TerminalId,
     usage::{Query, Report},
 };
@@ -128,6 +132,7 @@ fn watch(
     let homes = Homes::installation();
     let mut accounts: HashMap<TerminalId, String> = HashMap::new();
     let mut seen: HashMap<(TerminalId, String), Seen> = HashMap::new();
+    let started = Instant::now();
     let mut ran_at: Option<Instant> = None;
     service::periodic("cagents-usage-watch", TICK, move || {
         let host = host
@@ -141,18 +146,21 @@ fn watch(
             return service::Next::Continue;
         };
         let running = host.chat_presentation().running_sessions();
-        let ran = ran_at
-            .is_none_or(|at| at.elapsed() >= SWEEP)
-            .then(|| host.services().workspace_registry())
-            .flatten()
-            .map(|registry| {
-                let connection = registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .execution_connection();
-                connection.and_then(|connection| connection.conversations_ran())
-            });
+        let model_path = (started.elapsed() >= START
+            && ran_at.is_none_or(|at| at.elapsed() >= SWEEP))
+        .then(|| host.services().workspace_registry())
+        .flatten()
+        .map(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .path()
+                .to_owned()
+        });
         drop(host);
+        let ran = model_path.map(|path| {
+            ReadonlyRegistry::read_snapshot(&path, ReadonlySnapshot::conversations_ran)
+        });
         let ran = match ran {
             Some(Ok(ran)) => {
                 ran_at = Some(Instant::now());
@@ -398,29 +406,31 @@ pub(in crate::host) fn report(host: &SharedHost, query: &Query) -> Result<Report
     if let Some(problem) = query.problem() {
         return Err(problem.into());
     }
-    let registry = host
+    let path = host
         .services()
         .workspace_registry()
-        .ok_or("The chats are not available")?;
-    let connection = registry
+        .ok_or("The chats are not available")?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .execution_connection()?;
+        .path()
+        .to_owned();
+    let (projects, ran) = ReadonlyRegistry::read_snapshot(&path, |snapshot| {
+        Ok((snapshot.projects()?, snapshot.conversations_ran()?))
+    })?;
     let mut known = Known {
         accounts: known_accounts(Homes::installation().as_ref())
             .unwrap_or_default()
             .into_iter()
             .filter_map(|account| Some((account.cache_key()?, account.id())))
             .collect(),
-        projects: connection
-            .projects()?
+        projects: projects
             .into_iter()
             .map(|project| project.repository)
             .collect(),
         ..Known::default()
     };
     let period = query.from_ms()..query.until_ms();
-    for ran in connection.conversations_ran()? {
+    for ran in ran {
         let key = (ran.provider, ran.session);
         if let Some(created) = ran.created_ms.filter(|created| period.contains(created)) {
             known.began.insert(key.clone(), created);
