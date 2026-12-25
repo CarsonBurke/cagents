@@ -266,7 +266,7 @@ mod tests {
     }
 
     fn repository(owner: &str) -> GitHubRepoKey {
-        GitHubRepoKey::new(&format!("{owner}.invalid"), None, owner, "repo").unwrap()
+        GitHubRepoKey::new(format!("{owner}.invalid"), None, owner, "repo").unwrap()
     }
 
     /// A listing's row, whose checks only come to `state`.
@@ -430,7 +430,7 @@ mod tests {
         );
         for answer in [Some(unexplained), Some(pushed), None] {
             let (rows, asked) = read(&repository, vec![failing.clone()], |_| answer.clone());
-            assert_eq!(rows, [failing.clone()]);
+            assert_eq!(rows, std::slice::from_ref(&failing));
             assert_eq!(asked.len(), 1);
         }
     }
@@ -628,7 +628,7 @@ mod tests {
             Duration::from_millis(20),
             &CancellationToken::new(),
         );
-        assert_eq!(rows, [failing.clone()]);
+        assert_eq!(rows, std::slice::from_ref(&failing));
         // Out of time before it could start, it says nothing.
         let _ = has_started.try_recv();
 
