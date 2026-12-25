@@ -175,8 +175,10 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   on no branch, are saved in a snapshot. **Restore** in the notice afterwards
   brings them back, as does
   [`cagents work restore`](#restore-what-a-removal-kept). Unsaved editor changes
-  are lost, and so is what a snapshot can't hold, such as an ignored `.env` or a
-  nested repository; the dialog names the first few and counts the rest. A linked
+  aren't in the snapshot. Their editor stays open in its channel, but its file is
+  deleted; save first to have them in the snapshot too. What a snapshot can't
+  hold, such as an ignored `.env` or a nested repository, is lost; the dialog
+  names the first few and counts the rest. A linked
   device with an older cagents takes no snapshot, and keeps a worktree that has
   uncommitted changes. The branch stays unless
   **Delete the branch … too** is ticked. Deleting one worktree offers that when
@@ -2633,8 +2635,16 @@ notification or search. A chat that is done and that you have seen closes with
 its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again.
 
 **End chat**, in a tab's menu and the command palette, stops a chat that is
-still working. It asks first. A terminal that runs an agent follows the same
-rule while the agent is known to be working or waiting for you.
+still working. It asks first. If the background service doesn't answer, cagents
+says so and stops the chat once it does; **Keep it running** in that notice, or
+opening the chat again, takes the stop back until it has been sent. For a chat
+on another computer that isn't connected, only **Keep it running** does. A chat
+that went on meanwhile, with a new message or on another account, isn't stopped,
+and neither is one whose window closed first, on this computer or another: the
+notice then offers **Stop it** and **Open**. If the chat runs somewhere else by
+then, the notice says so and offers **Open**, to end it there. A terminal that
+runs an agent follows the same rule while the agent is known to be working or
+waiting for you.
 
 A chat that loses its connection, as when the daemon restarts, keeps its draft and
 reconnects by itself, starting its agent again if that went down too. Its pane shows

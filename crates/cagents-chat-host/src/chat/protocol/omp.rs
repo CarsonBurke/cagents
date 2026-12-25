@@ -257,6 +257,8 @@ struct Omp {
     confirm_session_settled: bool,
     expected_session: Option<String>,
     session_id: Option<String>,
+    /// What the current conversation was last called, if it has a name.
+    session_title: Option<String>,
     state_request: Option<StateRequest>,
     legacy_pause: bool,
     parent_abort: Option<ParentAbort>,
@@ -296,7 +298,7 @@ struct Omp {
     async_slash_commands: Option<HashMap<String, AsyncSlashCommand>>,
     /// Legacy idle does not prove the handler stopped. An unscoped late turn
     /// from this request could otherwise take ownership of the next run.
-    unresolved_legacy_slash: Option<String>,
+    unresolved_legacy_slash: Option<UnresolvedSlash>,
     children: HashMap<String, Child>,
     child_requests: HashMap<String, String>,
     subscribed: bool,
@@ -579,8 +581,16 @@ struct FailedPrompt {
     reason: String,
 }
 
+struct UnresolvedSlash {
+    request: String,
+    /// What the conversation it was sent in was called.
+    chat: Option<String>,
+}
+
 struct DetachedFailure {
     request: String,
+    /// What the conversation it was sent in was called.
+    chat: Option<String>,
     assistant_reason: Option<String>,
 }
 
@@ -1600,7 +1610,10 @@ impl Omp {
                 if let Some(outcome) = execution.unconfirmed_turn_outcome() {
                     TurnBoundary::Finished { key: None, outcome }.publish(&mut step.events);
                 }
-                self.unresolved_legacy_slash = Some(execution.request);
+                self.unresolved_legacy_slash = Some(UnresolvedSlash {
+                    request: execution.request,
+                    chat: self.session_title.clone(),
+                });
             } else if !matches!(
                 &execution.phase,
                 ExecutionPhase::Settled {
@@ -1776,7 +1789,10 @@ impl Omp {
         }
         if execution.slash_receipt_pending {
             execution.discard_capture(None, step);
-            self.unresolved_legacy_slash = Some(execution.request.clone());
+            self.unresolved_legacy_slash = Some(UnresolvedSlash {
+                request: execution.request.clone(),
+                chat: self.session_title.clone(),
+            });
         }
         let assistant_reason = match execution.phase {
             _ if execution.slash_receipt_pending => None,
@@ -1792,6 +1808,7 @@ impl Omp {
         }
         self.detached_failures.push_back(DetachedFailure {
             request: execution.request,
+            chat: self.session_title.clone(),
             assistant_reason: assistant_reason.map(|reason| {
                 if reason.len() <= MAX_DIAGNOSTIC_BYTES {
                     reason
@@ -1826,7 +1843,8 @@ impl Omp {
                 frame["error"]["message"].as_str(),
                 pending.assistant_reason.as_deref(),
             );
-            publish_detached_failure(request, &earlier_chat_failure(reason), step);
+            let failure = earlier_chat_failure(pending.chat.as_deref(), reason);
+            publish_detached_failure(request, &failure, step);
         }
     }
 

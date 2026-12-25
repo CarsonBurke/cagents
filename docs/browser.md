@@ -342,9 +342,11 @@ Chromium's subprocesses.
   entry, so a page with a megabyte-long address can't break the
   connection. The UI sends an address longer than 16 KB in a sealed memfd
   attached to the message, up to 2 MB, so a long saved address still
-  opens. The host dies with the UI's
-  client thread, and the UI kills its process group if it doesn't exit
-  within five seconds of being asked to stop.
+  opens. For any other page at so long an address, the pane shows and saves
+  the address of its site alone, or `about:blank` when the part reported
+  doesn't tell the site. The host dies with the UI's client thread, and the
+  UI kills its process group if it doesn't exit within five seconds of being
+  asked to stop.
 
 The approved plan had CEF initialize on a thread of the UI process. It
 runs in a separate host process instead. That way the UI's lanes never link

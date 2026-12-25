@@ -66,6 +66,25 @@ impl LinkKey {
     }
 }
 
+/// Tells a link from the one a person replaces it with, which has another
+/// key though it may name the same device and peer. It gives nothing of the
+/// key away.
+#[cfg(feature = "host")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkId([u8; SECRET_BYTES]);
+
+#[cfg(feature = "host")]
+impl LinkId {
+    pub fn of(peer: uuid::Uuid, key: &LinkKey) -> Self {
+        use sha2::Digest;
+        let mut digest = sha2::Sha256::new();
+        digest.update(b"cagents device link v1\0");
+        digest.update(peer.as_bytes());
+        digest.update(key.bytes());
+        Self(digest.finalize().into())
+    }
+}
+
 /// What a person, or the CLI on their behalf, asks of a daemon's links and
 /// peers. A daemon answers only connections that act for the user.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,6 +438,16 @@ mod tests {
     fn a_key_never_prints() {
         let key = LinkKey::from_bytes([7; SECRET_BYTES]);
         assert_eq!(format!("{key:?}"), "LinkKey(<redacted>)");
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_link_is_told_from_one_with_another_key_or_peer() {
+        let key = |byte| LinkKey::from_bytes([byte; SECRET_BYTES]);
+        let (peer, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        assert_eq!(LinkId::of(peer, &key(1)), LinkId::of(peer, &key(1)));
+        assert_ne!(LinkId::of(peer, &key(1)), LinkId::of(peer, &key(2)));
+        assert_ne!(LinkId::of(peer, &key(1)), LinkId::of(other, &key(1)));
     }
 
     #[cfg(feature = "host")]

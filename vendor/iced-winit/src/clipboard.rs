@@ -22,7 +22,9 @@ use std::{any::Any, borrow::Cow, cell::Cell};
 use crate::Control;
 
 use crate::core::clipboard::{DndSource, DynIconSurface};
-use crate::core::clipboard::{Kind, ReadError, ReadResult};
+use crate::core::clipboard::{
+    Kind, ReadError, ReadResult, WriteError, WriteResult,
+};
 use crate::core::window;
 use log::trace;
 use std::sync::Arc;
@@ -152,6 +154,36 @@ impl Backend {
         }
     }
 
+    fn write_result(
+        &mut self,
+        contents: String,
+        reply: impl FnOnce(WriteResult) + Send + 'static,
+    ) {
+        match self {
+            Self::Native(clipboard) => {
+                reply(native_write_result(Some(clipboard.write(contents))));
+            }
+            #[cfg(wayland_platform)]
+            Self::Wayland(clipboard) => clipboard.write_result(contents, reply),
+        }
+    }
+
+    fn write_data_result<D: mime::AsMimeTypes + Send + Sync + 'static>(
+        &mut self,
+        contents: ClipboardStoreData<D>,
+        reply: impl FnOnce(WriteResult) + Send + 'static,
+    ) {
+        match self {
+            Self::Native(clipboard) => {
+                reply(native_write_result(clipboard.write_data(contents)));
+            }
+            #[cfg(wayland_platform)]
+            Self::Wayland(clipboard) => {
+                clipboard.write_data_result(contents, reply);
+            }
+        }
+    }
+
     fn start_dnd<D: mime::AsMimeTypes + Send + 'static>(
         &self,
         internal: bool,
@@ -248,6 +280,20 @@ fn report_error<T>(
         log::warn!("Could not read the clipboard: {error}");
         ReadError
     })
+}
+
+/// `None` is a backend that can't hold this kind of contents.
+fn native_write_result(
+    result: Option<Result<(), Box<dyn std::error::Error>>>,
+) -> WriteResult {
+    match result {
+        Some(Ok(())) => Ok(()),
+        Some(Err(error)) => {
+            log::warn!("Could not write to the clipboard: {error}");
+            Err(WriteError::Refused)
+        }
+        None => Err(WriteError::Refused),
+    }
 }
 
 fn read_reply<T>(
@@ -500,6 +546,20 @@ impl Clipboard {
         }
     }
 
+    /// Writes text to the standard clipboard and reports the outcome.
+    pub(crate) fn write_result(
+        &mut self,
+        contents: String,
+        reply: impl FnOnce(WriteResult) + Send + 'static,
+    ) {
+        match &mut self.state {
+            State::Connected { clipboard, .. } => {
+                clipboard.write_result(contents, reply);
+            }
+            State::Unavailable => reply(Err(WriteError::Refused)),
+        }
+    }
+
     /// Returns the identifier of the window used to create the [`Clipboard`], if any.
     pub fn window_id(&self) -> Option<WindowId> {
         match &self.state {
@@ -579,6 +639,22 @@ impl Clipboard {
     ) {
         if let State::Connected { clipboard, .. } = &mut self.state {
             clipboard.write_data(kind, contents);
+        }
+    }
+
+    /// Writes MIME data to the standard clipboard and reports the outcome.
+    pub(crate) fn write_data_result(
+        &mut self,
+        contents: ClipboardStoreData<
+            Box<dyn Send + Sync + 'static + mime::AsMimeTypes>,
+        >,
+        reply: impl FnOnce(WriteResult) + Send + 'static,
+    ) {
+        match &mut self.state {
+            State::Connected { clipboard, .. } => {
+                clipboard.write_data_result(contents, reply);
+            }
+            State::Unavailable => reply(Err(WriteError::Refused)),
         }
     }
 
