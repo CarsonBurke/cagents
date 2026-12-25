@@ -859,8 +859,8 @@ impl<'a> View<'a> {
 
     /// What the person should know about a row's work, each as a sentence, what
     /// needs them most first: an agent there that waits for them or can't go
-    /// on, what stands in the way of landing it, commits left behind, what they
-    /// wrote and didn't send, and what came of stewarding it.
+    /// on, what stands in the way of landing it, commits left behind, what became
+    /// of an earlier pull request, what they wrote and didn't send, and what came of stewarding it.
     fn said(
         &self,
         entry: &Entry<'a>,
@@ -931,6 +931,12 @@ impl<'a> View<'a> {
                 "Has commits that aren’t pushed".into(),
                 design::warning_text,
             );
+        }
+        if let Some(earlier) = (entry.item)
+            .filter(|_| !entry.row.is_finished())
+            .and_then(rows::earlier_pull_request)
+        {
+            say(earlier.into(), design::muted_text);
         }
         if let Some(unsent) = entry
             .filed

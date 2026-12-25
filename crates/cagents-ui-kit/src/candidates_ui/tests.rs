@@ -3671,6 +3671,52 @@ fn a_branchs_row_says_how_far_it_is_from_its_base() {
     assert!(!name(&item).contains("ahead of"));
 }
 
+/// A row tells what Git and GitHub know of its work, never that the work is
+/// finished because its agent is: one that is done has no mark and no words.
+/// A merged or closed pull request is named, and that it may lack commits.
+#[test]
+fn a_row_tells_what_became_of_its_work_and_not_that_its_agent_is_done() {
+    let mut item = branch("atlas", "a", "wip", 1);
+    let name = |item: &Item| row_name(&viewing(board(&["atlas"], vec![item.clone()]), Vec::new()));
+    let alone = name(&item);
+    item.sessions = vec![work::Session {
+        id: TerminalId::new(),
+        provider: Some(Provider::Claude),
+        title: None,
+        state: ActivityState::Idle,
+        background: None,
+        standing: None,
+    }];
+    assert_eq!(
+        name(&item),
+        alone,
+        "nothing is said of an agent that is done"
+    );
+    assert!(
+        !alone.contains("inished") && !alone.contains("erged"),
+        "{alone}"
+    );
+
+    let mut past = |state| {
+        item.pull_request = Some(work::PullRequest {
+            state,
+            contains_local_head: false,
+            ..pull_request(48, "Keep labels upright")
+        });
+        name(&item)
+    };
+    let merged = past(work::PullRequestState::Merged);
+    assert!(
+        merged.contains(", #48 was merged, maybe without every commit here, "),
+        "{merged}"
+    );
+    let closed = past(work::PullRequestState::Closed);
+    assert!(
+        closed.contains(", #48 was closed without merging, "),
+        "{closed}"
+    );
+}
+
 /// A pull request that lacks commits made in its worktree is not all there is
 /// to review. A branch without one has nothing to be behind.
 #[test]

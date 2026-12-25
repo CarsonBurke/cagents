@@ -220,7 +220,12 @@ pub fn has_linked_worktree(item: &Item) -> bool {
 pub fn finished_because(item: &Item) -> Option<String> {
     if let Some(pull_request) = &item.pull_request {
         let number = pull_request.number;
+        let uncommitted = item.dirty.as_ref().map_or(0, |dirty| dirty.paths);
         return match pull_request.state {
+            PullRequestState::Merged if uncommitted > 0 => Some(format!(
+                "Merged as #{number}, but for {}",
+                crate::ui_controls::uncommitted_label(u64::from(uncommitted), "")
+            )),
             PullRequestState::Merged => Some(format!("Merged as #{number}")),
             PullRequestState::Closed => Some(format!("Pull request #{number} was closed")),
             PullRequestState::Open => None,
@@ -232,6 +237,21 @@ pub fn finished_because(item: &Item) -> Option<String> {
         .is_some_and(|comparison| comparison.ahead == 0)
         && item.dirty.as_ref().is_some_and(|dirty| dirty.paths == 0);
     changeless.then(|| "No changes of its own".to_owned())
+}
+
+/// What GitHub says became of the pull request of a branch that is still work
+/// to go through. Nothing told that a merged one has the branch's last commit:
+/// it lacks it, or Git here doesn't have the one that was merged.
+pub fn earlier_pull_request(item: &Item) -> Option<String> {
+    let pull_request = item.pull_request.as_ref()?;
+    let number = pull_request.number;
+    match pull_request.state {
+        PullRequestState::Merged => Some(format!(
+            "#{number} was merged, maybe without every commit here"
+        )),
+        PullRequestState::Closed => Some(format!("#{number} was closed without merging")),
+        PullRequestState::Open => None,
+    }
 }
 
 fn open_pull_request(item: &Item) -> bool {
@@ -867,6 +887,16 @@ pub(super) mod tests {
             background: None,
             standing: None,
         }];
+        // One can be edited after its pull request merged.
+        let mut edited = merged.clone();
+        edited.dirty = Some(Dirty {
+            paths: 2,
+            ..Dirty::default()
+        });
+        assert_eq!(
+            finished_because(&edited).as_deref(),
+            Some("Merged as #4, but for 2 uncommitted changes")
+        );
         let board = board(
             &["atlas"],
             vec![merged, primary, bare, busy, changeless("idea")],
