@@ -14937,3 +14937,132 @@ fn a_session_connection_cannot_become_a_relay() {
     .unwrap_err();
     assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
 }
+
+#[test]
+fn answer_fields_resolve_exact_ids_and_unique_short_headers() {
+    let field = |id: &str, label: &str| chat::Field {
+        id: id.into(),
+        label: label.into(),
+        description: id.into(),
+        choices: Vec::new(),
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only: false,
+    };
+    let answer = |field: &str, value: &str| chat::Answer {
+        field: field.into(),
+        values: vec![value.into()],
+    };
+    let style_id = "Which style should the How to run it section use?";
+    let algo_id = "Which rate limiting algorithm should we implement?";
+    let request = chat::Request {
+        kind: chat::RequestKind::Question,
+        id: "fw-qreq-1".into(),
+        title: "Claude questions".into(),
+        description: chat::CLAUDE_QUESTION_WAITING.into(),
+        fields: vec![field(style_id, "Style"), field(algo_id, "Algorithm")],
+        actions: Vec::new(),
+        subject: None,
+    };
+
+    // Unique short header (exact case and case-insensitive) resolves to canonical field.id.
+    assert_eq!(
+        resolve_answer_fields(
+            &request,
+            vec![
+                answer("Style", "Brief"),
+                answer("algorithm", "Token bucket"),
+            ],
+        )
+        .unwrap(),
+        vec![answer(style_id, "Brief"), answer(algo_id, "Token bucket"),]
+    );
+
+    // Full question key still matches directly, and repeated answers via alias + full key merge.
+    assert_eq!(
+        resolve_answer_fields(
+            &request,
+            vec![answer(style_id, "Brief"), answer("Style", "Detailed")],
+        )
+        .unwrap(),
+        vec![chat::Answer {
+            field: style_id.into(),
+            values: vec!["Brief".into(), "Detailed".into()],
+        }]
+    );
+
+    // Unknown field names the accepted fields cleanly.
+    let error = resolve_answer_fields(&request, vec![answer("Unknown", "x")]).unwrap_err();
+    assert_eq!(
+        error,
+        "Request fw-qreq-1 has no field Unknown; accepted fields: Style, Algorithm"
+    );
+
+    // Duplicate headers are rejected with a clear ambiguity error naming the full keys.
+    let ambiguous = chat::Request {
+        fields: vec![
+            field("Which header style?", "Style"),
+            field("Which footer style?", "Style"),
+        ],
+        ..request.clone()
+    };
+    let error = resolve_answer_fields(&ambiguous, vec![answer("Style", "Brief")]).unwrap_err();
+    assert_eq!(
+        error,
+        "Request fw-qreq-1 has multiple fields labeled Style; use the full field key: \"Which header style?\", \"Which footer style?\""
+    );
+    let error = resolve_answer_fields(&ambiguous, vec![answer("style", "Brief")]).unwrap_err();
+    assert_eq!(
+        error,
+        "Request fw-qreq-1 has multiple fields labeled style; use the full field key: \"Which header style?\", \"Which footer style?\""
+    );
+    // Unknown field on a request with duplicate headers names the full keys, not the ambiguous label.
+    let error = resolve_answer_fields(&ambiguous, vec![answer("Other", "x")]).unwrap_err();
+    assert_eq!(
+        error,
+        "Request fw-qreq-1 has no field Other; accepted fields: \"Which header style?\", \"Which footer style?\""
+    );
+    // Full keys still succeed even when headers collide.
+    assert_eq!(
+        resolve_answer_fields(&ambiguous, vec![answer("Which header style?", "Brief")]).unwrap(),
+        vec![answer("Which header style?", "Brief")]
+    );
+
+    // Exact field.id always takes precedence over another field's label.
+    let precedence = chat::Request {
+        fields: vec![field("Style", "Header"), field("Which style?", "Style")],
+        ..request.clone()
+    };
+    assert_eq!(
+        resolve_answer_fields(&precedence, vec![answer("Style", "Brief")]).unwrap(),
+        vec![answer("Style", "Brief")]
+    );
+
+    // A field whose ID contains '=' suggests and resolves via its unique label,
+    // even when the label is longer than the ID.
+    let with_equals = chat::Request {
+        fields: vec![field("a=b", "Equation")],
+        ..request.clone()
+    };
+    assert_eq!(
+        resolve_answer_fields(&with_equals, vec![answer("Equation", "1")]).unwrap(),
+        vec![answer("a=b", "1")]
+    );
+    let error = resolve_answer_fields(&with_equals, vec![answer("bogus", "1")]).unwrap_err();
+    assert_eq!(
+        error,
+        "Request fw-qreq-1 has no field bogus; accepted field: Equation"
+    );
+
+    // Empty fields list reports that the request takes no fields.
+    let empty = chat::Request {
+        fields: Vec::new(),
+        ..request
+    };
+    let error = resolve_answer_fields(&empty, vec![answer("reason", "because")]).unwrap_err();
+    assert_eq!(
+        error,
+        "Request fw-qreq-1 has no field reason (this request takes no fields)"
+    );
+}

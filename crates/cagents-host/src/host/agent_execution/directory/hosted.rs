@@ -38,6 +38,9 @@ pub(in crate::host) struct Live {
     /// A chat whose provider exited; only channel listings include one.
     pub(in crate::host) exited: bool,
     pub(in crate::host) failure: Option<String>,
+    /// Last observed terminal output time in Unix milliseconds, for terminals
+    /// running an agent. Chats read their activity timestamps from `chat`.
+    pub(in crate::host::agent_execution) active_at: Option<u64>,
     /// A chat's runtime, for what a listing reads after releasing the host.
     pub(in crate::host) chat: Option<crate::chat::runtime::Handle>,
 }
@@ -162,6 +165,7 @@ impl Hosted {
                     directory: self.directory,
                     exited,
                     failure: handle.failure(),
+                    active_at: None,
                     chat: Some(handle),
                 })
             }
@@ -194,6 +198,11 @@ impl Hosted {
                         .terminal_title(&title, &self.directory)
                         .map(str::to_owned)
                 });
+                let active_at = activity.and_then(|_| {
+                    handle
+                        .activity()
+                        .and_then(|output| u64::try_from(output.last_output_at_unix_ms).ok())
+                });
                 Some(Live {
                     id: self.id,
                     surface: Surface::Terminal,
@@ -208,6 +217,7 @@ impl Hosted {
                     directory: self.directory,
                     exited: false,
                     failure: None,
+                    active_at,
                     chat: None,
                 })
             }

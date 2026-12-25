@@ -658,6 +658,24 @@ fn spawn_spec(
     let mut selected = spec.clone();
     let model = registry.lock().unwrap_or_else(|p| p.into_inner()).model()?;
     let project = crate::project_location::resolve(&spec.target.repository, Some(&model))?;
+    if matches!(destination, Destination::New(_))
+        && let Some(checkout) = spec
+            .target
+            .channel()
+            .and_then(|id| model.channel(id))
+            .filter(|channel| channel.repository == project.key)
+            .and_then(|channel| channel.checkout.as_deref())
+            .filter(|checkout| *checkout == spec.target.directory.as_path())
+        && !matches!(
+            crate::workspace_model::canonical_checkout(&project.key, checkout),
+            Ok(Some(_))
+        )
+    {
+        return Err(format!(
+            "The channel's worktree {} is no longer available; pass --directory to start elsewhere",
+            checkout.display()
+        ));
+    }
     selected.target.directory =
         std::fs::canonicalize(&spec.target.directory).map_err(|e| e.to_string())?;
     // A saved conversation goes on where it was, which its provider files it
@@ -5073,6 +5091,140 @@ fn offered<'a>(request: &'a chat::Request, action: &str) -> Result<&'a chat::Cho
     })
 }
 
+/// Resolves each answer's field name against `request.fields`, matching an
+/// exact `field.id` first and then an unambiguous `field.label` (exact case
+/// first, then ASCII case-insensitive). Answers that resolve to the same
+/// canonical `field.id` merge their values in order.
+fn resolve_answer_fields(
+    request: &chat::Request,
+    answers: Vec<chat::Answer>,
+) -> Result<Vec<chat::Answer>, String> {
+    let mut resolved: Vec<chat::Answer> = Vec::with_capacity(answers.len());
+    for answer in answers {
+        let field = resolve_answer_field(request, &answer.field)?;
+        match resolved
+            .iter_mut()
+            .find(|existing| existing.field == field.id)
+        {
+            Some(existing) => existing.values.extend(answer.values),
+            None => resolved.push(chat::Answer {
+                field: field.id.clone(),
+                values: answer.values,
+            }),
+        }
+    }
+    Ok(resolved)
+}
+
+fn resolve_answer_field<'a>(
+    request: &'a chat::Request,
+    name: &str,
+) -> Result<&'a chat::Field, String> {
+    if let Some(field) = request.fields.iter().find(|field| field.id == name) {
+        return Ok(field);
+    }
+    let exact_labels: Vec<&chat::Field> = request
+        .fields
+        .iter()
+        .filter(|field| {
+            let label = field.label.trim();
+            !label.is_empty() && label == name
+        })
+        .collect();
+    match exact_labels.as_slice() {
+        [only] => return Ok(*only),
+        [] => {}
+        many => return Err(ambiguous_field_error(request, name, many)),
+    }
+    let ci_labels: Vec<&chat::Field> = request
+        .fields
+        .iter()
+        .filter(|field| {
+            let label = field.label.trim();
+            !label.is_empty() && label.eq_ignore_ascii_case(name)
+        })
+        .collect();
+    match ci_labels.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(unknown_field_error(request, name)),
+        many => Err(ambiguous_field_error(request, name, many)),
+    }
+}
+
+fn ambiguous_field_error(request: &chat::Request, name: &str, matches: &[&chat::Field]) -> String {
+    let keys: Vec<String> = matches
+        .iter()
+        .map(|field| format!("{:?}", field.id))
+        .collect();
+    format!(
+        "Request {} has multiple fields labeled {name}; use the full field key: {}",
+        request.id,
+        keys.join(", ")
+    )
+}
+
+fn unknown_field_error(request: &chat::Request, name: &str) -> String {
+    if request.fields.is_empty() {
+        return format!(
+            "Request {} has no field {name} (this request takes no fields)",
+            request.id
+        );
+    }
+    let accepted: Vec<String> = request
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| accepted_field_name(&request.fields, index, field))
+        .collect();
+    let noun = if accepted.len() == 1 {
+        "field"
+    } else {
+        "fields"
+    };
+    format!(
+        "Request {} has no field {name}; accepted {noun}: {}",
+        request.id,
+        accepted.join(", ")
+    )
+}
+
+fn accepted_field_name(fields: &[chat::Field], index: usize, field: &chat::Field) -> String {
+    let is_simple = |text: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./~:@%+=,".contains(c))
+    };
+    let label = field.label.trim();
+    let prefer_label =
+        field.id.contains('=') || (!is_simple(&field.id) && label.len() < field.id.len());
+    let unique_label =
+        !label.is_empty() && !label.contains('=') && !label.chars().any(char::is_control) && {
+            let mut matches = 0usize;
+            let mut collides = false;
+            for (other_index, other) in fields.iter().enumerate() {
+                if other_index != index && other.id.eq_ignore_ascii_case(label) {
+                    collides = true;
+                    break;
+                }
+                if other.label.trim().eq_ignore_ascii_case(label) {
+                    matches += 1;
+                }
+            }
+            !collides && matches == 1
+        };
+    let chosen = if prefer_label && unique_label {
+        label
+    } else {
+        field.id.as_str()
+    };
+    if is_simple(chosen) {
+        chosen.to_owned()
+    } else {
+        format!("{chosen:?}")
+    }
+}
+
 /// Whether answering `request` with `choice` lasts past that request, which
 /// an agent that is asked itself doesn't decide. A plan's modes aren't
 /// counted: an agent approves one only into a mode it could start its child
@@ -5507,6 +5659,7 @@ fn control(
                 .find(|request| request.id == request_id)
                 .ok_or(chat::PROMPT_GONE)?;
             let choice = offered(request, &action)?;
+            let answers = resolve_answer_fields(request, answers)?;
             let provider = target.provider();
             let caller = caller_ceiling(host, authority)?;
             // An agent that runs with nothing asking gives any answer the
@@ -5568,15 +5721,6 @@ fn control(
                 }
                 None => ceiling.approval_refusal(),
             };
-            if let Some(answer) = answers
-                .iter()
-                .find(|answer| !request.fields.iter().any(|field| field.id == answer.field))
-            {
-                return Err(format!(
-                    "Request {request_id} has no field {}",
-                    answer.field
-                ));
-            }
             let command = Command::Answer {
                 request_id: request_id.clone(),
                 action,

@@ -166,7 +166,8 @@ pub struct Member {
     pub exited: bool,
     /// The provider's last reported failure, such as a usage limit, in one line.
     pub failure: Option<String>,
-    /// Unix milliseconds of the conversation's last saved provider history.
+    /// Unix milliseconds of the session's last observed activity, or of its
+    /// last saved provider history.
     pub active_at: Option<u64>,
     /// The usage limit that stopped the conversation, until a later turn
     /// starts or the limit resets. Whatever its activity says, a limited
