@@ -863,3 +863,418 @@ fn only_a_cli_with_the_choice_is_asked_to_wait_for_idle() {
     assert!(remote_waits_for_idle(&installed("0.3.0")));
     assert!(!remote_waits_for_idle(&installed("not-a-version")));
 }
+
+fn latest(id: &str, phase: UpdatePhase, message: &str) -> LatestUpdate {
+    LatestUpdate {
+        id: id.into(),
+        version: OURS.version.into(),
+        phase,
+        message: message.into(),
+    }
+}
+
+/// Watches an update whose device answers with `looks` in turn, the last one
+/// for good, `every` apart, and returns its end and how often it was looked at.
+fn watched(before: Option<&str>, looks: Vec<io::Result<Look>>, every: Duration) -> (Ending, usize) {
+    let mut looks = looks.into_iter();
+    let mut asked = 0;
+    let mut elapsed = Duration::ZERO;
+    let mut last = None;
+    let ending = watch(
+        before,
+        || {
+            asked += 1;
+            if let Some(look) = looks.next() {
+                last = look.ok();
+            }
+            last.clone().ok_or_else(|| io::Error::other("no route"))
+        },
+        || {
+            elapsed += every;
+            elapsed
+        },
+        &mut |_| {},
+    );
+    (ending, asked)
+}
+
+fn no_route() -> io::Result<Look> {
+    Err(io::Error::other("no route"))
+}
+
+#[test]
+fn an_update_whose_link_was_lost_is_looked_for_until_it_ends() {
+    let finished = Look::Ended(latest("new", UpdatePhase::Complete, "Updated"));
+    let old = || Ok(Look::Ended(latest("old", UpdatePhase::Failed, "Last week")));
+    let (ending, asked) = watched(
+        Some("old"),
+        vec![
+            no_route(),
+            old(),
+            Ok(Look::Updating),
+            no_route(),
+            Ok(finished),
+        ],
+        LOOK_EVERY,
+    );
+    assert_eq!(ending, Ending::Installed(OURS.version.into()));
+    assert_eq!(asked, 5);
+
+    for phase in [UpdatePhase::Failed, UpdatePhase::Cancelled] {
+        let stopped = Look::Ended(latest("new", phase, "The disk is full"));
+        let (ending, _) = watched(
+            Some("old"),
+            vec![Ok(Look::Updating), Ok(stopped)],
+            LOOK_EVERY,
+        );
+        assert_eq!(ending, Ending::Stopped("The disk is full".into()));
+        let error = ended("build-host", ending, None).unwrap_err().to_string();
+        assert!(error.contains("The disk is full"), "{error}");
+    }
+}
+
+#[test]
+fn an_update_still_going_on_or_out_of_reach_is_not_called_a_failure() {
+    let unsettled = |ending| {
+        let error = ended("build-host", ending, Some("old".into())).unwrap_err();
+        assert!(!error.to_string().contains("did not"), "{error}");
+        error.downcast::<Unsettled>().unwrap()
+    };
+    let (ending, _) = watched(None, vec![Ok(Look::Updating)], Duration::from_secs(60));
+    assert_eq!(ending, Ending::Updating);
+    let updating = unsettled(ending);
+    assert!(!updating.lost);
+    assert_eq!(updating.to_string(), "build-host is already being updated.");
+
+    let (ending, asked) = watched(None, vec![Ok(Look::Updating), no_route()], LOOK_EVERY);
+    assert_eq!(ending, Ending::Unknown);
+    assert_eq!(
+        asked as u64,
+        LOOK_FOR.as_secs() / LOOK_EVERY.as_secs() + 1,
+        "it is looked for as long as it says"
+    );
+    let unknown = unsettled(ending);
+    assert_eq!(
+        (unknown.lost, unknown.before.as_deref()),
+        (true, Some("old"))
+    );
+    assert!(unknown.to_string().contains("may still be updating"));
+    // One that could be reached before, but not at the end, is out of reach.
+    let (ending, _) = watched(None, vec![Ok(Look::Silent), no_route()], LOOK_EVERY);
+    assert_eq!(ending, Ending::Unknown);
+}
+
+/// An older cagents never answers the question, so looking again would never
+/// end: it is an ordinary failure, after which the update can be started.
+#[test]
+fn a_device_that_cannot_say_how_its_update_ended_can_be_updated_again() {
+    let (ending, asked) = watched(None, vec![no_route(), Ok(Look::Silent)], LOOK_EVERY);
+    assert_eq!(ending, Ending::CannotSay);
+    assert_eq!(
+        asked as u64,
+        LOOK_FOR.as_secs() / LOOK_EVERY.as_secs() + 1,
+        "it has as long to finish as one out of reach"
+    );
+    let error = ended("build-host", ending, Some("old".into())).unwrap_err();
+    let said = error.to_string();
+    assert!(
+        said.contains("can be reached") && !said.contains("Lost"),
+        "{said}"
+    );
+    assert!(error.downcast::<Unsettled>().is_err());
+}
+
+#[test]
+fn that_an_update_is_still_going_on_is_said_once() {
+    let mut said = 0;
+    let mut elapsed = Duration::ZERO;
+    let mut looks = 0;
+    let ending = watch(
+        None,
+        || {
+            looks += 1;
+            match looks {
+                1..=5 | 7..=9 => Ok(Look::Updating),
+                6 => no_route(),
+                _ => Ok(Look::Ended(latest("new", UpdatePhase::Complete, ""))),
+            }
+        },
+        || {
+            elapsed += LOOK_EVERY;
+            elapsed
+        },
+        &mut |step| said += usize::from(matches!(step, Step::Following)),
+    );
+    assert_eq!(ending, Ending::Installed(OURS.version.into()));
+    assert_eq!(said, 1);
+}
+
+/// The end of an earlier update says nothing of this one, which may take a
+/// moment to show on the device's record.
+#[test]
+fn an_update_that_never_started_is_not_confused_with_the_one_before() {
+    let old = || Ok(Look::Ended(latest("old", UpdatePhase::Complete, "Updated")));
+    let (ending, asked) = watched(Some("old"), vec![old()], LOOK_EVERY);
+    assert_eq!(ending, Ending::NeverStarted);
+    assert!(asked > 2, "it was given time to start");
+    let (ending, _) = watched(None, vec![Ok(Look::NoUpdate)], LOOK_EVERY);
+    assert_eq!(ending, Ending::NeverStarted);
+    assert_eq!(
+        ended("build-host", ending, None).unwrap_err().to_string(),
+        "build-host’s update did not start."
+    );
+    // With none on record before, whichever is there is the one.
+    let (ending, _) = watched(None, vec![old()], LOOK_EVERY);
+    assert_eq!(ending, Ending::Installed(OURS.version.into()));
+}
+
+#[test]
+fn a_device_says_how_its_latest_update_is_going() {
+    let reply = |update: serde_json::Value| {
+        Look::parse(
+            serde_json::json!({ "ok": true, "data": { "update": update } })
+                .to_string()
+                .as_bytes(),
+        )
+    };
+    assert_eq!(reply(serde_json::Value::Null), Look::NoUpdate);
+    let installing = latest("new", UpdatePhase::Installing, "Installing");
+    assert_eq!(
+        reply(serde_json::to_value(installing).unwrap()),
+        Look::Updating
+    );
+    let complete = latest("new", UpdatePhase::Complete, "Updated");
+    assert_eq!(
+        reply(serde_json::to_value(&complete).unwrap()),
+        Look::Ended(complete)
+    );
+    // A later release's phase, or an answer that isn't one, is no verdict.
+    let mut later = serde_json::to_value(latest("new", UpdatePhase::Failed, "")).unwrap();
+    later["phase"] = "Pondering".into();
+    assert_eq!(reply(later), Look::Silent);
+    assert_eq!(Look::parse(b"error: unrecognized subcommand"), Look::Silent);
+}
+
+#[test]
+fn the_build_sent_there_is_asked_before_the_one_it_replaces() {
+    let mut remote = installed("0.2.4+local.old");
+    let prefix = remote.installation.as_ref().unwrap().prefix.clone();
+    let (cli, version) = followed(OURS.version, &remote).unwrap();
+    assert_eq!(cli, format!("{prefix}/current/bin/cagents"));
+    assert_eq!(version, OURS.version);
+    remote.installation.as_mut().unwrap().has_wanted = true;
+    let (cli, _) = followed(OURS.version, &remote).unwrap();
+    assert_eq!(
+        cli,
+        format!("{prefix}/versions/{}/bin/cagents", OURS.version)
+    );
+    // A Mac installs the published release this build was made from.
+    remote.os = "Darwin".into();
+    remote.installation.as_mut().unwrap().has_wanted = false;
+    assert_eq!(followed(OURS.version, &remote).unwrap().1, "0.2.4");
+    remote.installation = None;
+    assert_eq!(followed(OURS.version, &remote), None);
+}
+
+/// A session whose SSH runs `answer`, a shell script that finds the device's
+/// command line in `$remote`, on this computer.
+fn session(root: &Path, answer: &str) -> Session {
+    let fake = root.join("fake-ssh");
+    fs::write(
+        &fake,
+        format!("while [ \"$1\" != -- ]; do shift; done\nremote=$3\n{answer}\n"),
+    )
+    .unwrap();
+    Session {
+        host: "build-host".into(),
+        name: "build-host".into(),
+        _directory: tempfile::tempdir_in(root).unwrap(),
+        control: None,
+        fake_ssh: Some(fake),
+    }
+}
+
+/// SSH's own failure is told from the device's refusal, and a refusal for
+/// want of the lock from any other.
+#[test]
+fn a_handover_tells_a_lost_link_from_a_refusal() {
+    let root = tempfile::tempdir().unwrap();
+    let hand_over = |answer: &str| {
+        session(root.path(), answer).upgrade(
+            &device("cagents"),
+            "/opt/cagents",
+            None,
+            Options {
+                yes: true,
+                wait_for_idle: false,
+            },
+        )
+    };
+    let asked = r#"[ "$remote" = "'/opt/cagents' daemon upgrade --yes --interrupt" ] || exit 9"#;
+    assert_eq!(
+        hand_over(&format!("{asked}\nexit 0")).unwrap(),
+        Handover::Finished
+    );
+    assert_eq!(
+        hand_over("echo 'client_loop: send disconnect: Broken pipe' >&2; exit 255").unwrap(),
+        Handover::LinkLost
+    );
+    assert_eq!(
+        hand_over(
+            "echo Checking >&2; echo 'cagents: another update is already running' >&2; exit 1"
+        )
+        .unwrap(),
+        Handover::Busy
+    );
+    let error = hand_over("echo 'cagents: no space left' >&2; exit 1")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("did not switch"), "{error}");
+}
+
+/// The window that reads the progress may close at any time, and the device
+/// must be left to finish.
+#[test]
+fn a_reader_that_goes_midway_does_not_stop_the_handover() {
+    /// What the device says, a little at a time. Its reader goes halfway.
+    struct Midway<'a> {
+        left: &'a [u8],
+        half: usize,
+        reader: Option<std::io::PipeReader>,
+    }
+    impl Read for Midway<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.left.len() < self.half {
+                self.reader = None;
+            }
+            let some = buffer.len().min(16);
+            self.left.read(&mut buffer[..some])
+        }
+    }
+    let said = "Checking\n".repeat(100) + "cagents: another update is already running\n";
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut output = Midway {
+        left: said.as_bytes(),
+        half: said.len() / 2,
+        reader: Some(reader),
+    };
+    assert!(relay(&mut output, &writer), "the last line is still read");
+    assert!(output.reader.is_none() && output.left.is_empty());
+
+    // The device's own command never meets a closed pipe either.
+    let root = tempfile::tempdir().unwrap();
+    let session = session(
+        root.path(),
+        "echo reviewed && echo kept >&2 && touch \"$(dirname \"$0\")/finished\"",
+    );
+    let options = Options {
+        yes: true,
+        wait_for_idle: false,
+    };
+    let handover = session.upgrade(&self::device("cagents"), "/opt/cagents", None, options);
+    assert_eq!(handover.unwrap(), Handover::Finished);
+    assert!(root.path().join("finished").exists());
+}
+
+#[test]
+fn a_device_is_asked_through_its_own_cagents() {
+    let root = tempfile::tempdir().unwrap();
+    let cli = root.path().join("ca gents");
+    let look = |body: &str| {
+        fs::write(&cli, body).unwrap();
+        // Read by a shell rather than executed: another test's fork may still
+        // hold the file open for writing.
+        session(root.path(), "sed 's/^exec /exec sh /' | sh -s").look(cli.to_str().unwrap())
+    };
+    assert_eq!(
+        look(
+            r#"[ "$*" = '--json daemon latest-update' ] && echo '{"ok":true,"data":{"update":null}}'"#
+        )
+        .unwrap(),
+        Look::NoUpdate
+    );
+    // An older cagents refuses the question; a lost link leaves it unasked.
+    assert_eq!(look("exit 2").unwrap(), Look::Silent);
+    assert!(
+        session(root.path(), "exit 255")
+            .look("/opt/cagents")
+            .is_err()
+    );
+}
+
+/// Something other than an update can hold the device's lock, so the update
+/// before it must not be reported as the end of this one.
+#[test]
+fn a_busy_device_is_followed_past_the_update_it_had_on_record() {
+    let root = tempfile::tempdir().unwrap();
+    let old = latest("old", UpdatePhase::Failed, "Last week");
+    let record = serde_json::json!({ "ok": true, "data": { "update": old } });
+    let session = session(
+        root.path(),
+        &format!(
+            "case $remote in\n\
+             'sh -s') cat >/dev/null; echo '{record}' ;;\n\
+             *) echo 'cagents: another update is already running' >&2; exit 1 ;;\n\
+             esac"
+        ),
+    );
+    let options = Options {
+        yes: true,
+        wait_for_idle: false,
+    };
+    let error = session
+        .hand_over(
+            &device("cagents"),
+            "/opt/cagents",
+            OURS.version,
+            None,
+            options,
+            &mut |_| {},
+        )
+        .unwrap_err();
+    let busy = error.downcast::<Unsettled>().unwrap();
+    assert_eq!((busy.lost, busy.before.as_deref()), (false, Some("old")));
+}
+
+/// An installed build to send: one file larger than a pipe holds.
+fn local_build(root: &Path) -> Local {
+    let build = root.join("build");
+    fs::create_dir_all(build.join("bin")).unwrap();
+    let mut noise = Vec::new();
+    let mut seed = 1u32;
+    while noise.len() < 4 << 20 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        noise.push((seed >> 24) as u8);
+    }
+    fs::write(build.join("bin/cagents"), noise).unwrap();
+    Local {
+        version: OURS.version.into(),
+        root: build,
+    }
+}
+
+/// The installer may well finish without a link, which puts a first install
+/// in use and leaves an update beside the version that is.
+#[test]
+fn a_link_lost_while_unpacking_is_not_the_installer_refusing() {
+    let root = tempfile::tempdir().unwrap();
+    let local = local_build(root.path());
+    let unpack = |selects, status| {
+        let answer = format!("cat >/dev/null; [ \"$remote\" != 'sh -s' ] || exit {status}");
+        session(root.path(), &answer)
+            .stage_in("/staging", &local, "/opt/cagents", selects, &mut |_| {})
+            .unwrap_err()
+            .to_string()
+    };
+    let update = unpack(false, 255);
+    assert!(update.starts_with("Lost the connection"), "{update}");
+    assert!(update.contains("still runs its old version"), "{update}");
+    let install = unpack(true, 255);
+    assert!(install.starts_with("Lost the connection"), "{install}");
+    assert!(install.contains("isn’t known"), "{install}");
+    assert!(!install.contains("old version"), "{install}");
+    for selects in [false, true] {
+        let refused = unpack(selects, 1);
+        assert!(refused.contains("did not stage"), "{refused}");
+    }
+}
