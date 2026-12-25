@@ -396,10 +396,10 @@ impl Handle {
                     if cancellation.is_cancelled() {
                         return Err("the daemon is about to stop".into());
                     }
-                    journal::deleting(path, &branch, &commit)
-                        .map_err(|error| format!("its deletion can't be written down: {error}"))?;
+                    // Part of it may be there even if this fails.
                     written.set(true);
-                    Ok(())
+                    journal::deleting(path, &branch, &commit)
+                        .map_err(|error| format!("its deletion can't be written down: {error}"))
                 },
                 cancellation,
             },
