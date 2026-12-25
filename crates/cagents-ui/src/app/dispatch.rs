@@ -1635,14 +1635,16 @@ impl Cagents {
                     Err(error) => {
                         self.window_exit.update_prepared = false;
                         // One that prepares asks again; one that commits ends.
-                        let message = if committing {
-                            "This window wasn't ready for the update, so nothing was updated."
-                        } else {
-                            "An update is waiting for this window to save its changes."
-                        };
-                        if !self.notices.says(NoticeKey::UpdateWaiting, message) {
+                        let waiting = "An update is waiting for this window to save its changes.";
+                        if committing {
+                            self.status = Some(TransientNotice::failure(
+                                Raised::Background,
+                                "This window wasn't ready for the update, so nothing was updated.",
+                                &error,
+                            ));
+                        } else if !self.notices.says(NoticeKey::UpdateWaiting, waiting) {
                             self.status = Some(
-                                TransientNotice::failure(Raised::Background, message, &error)
+                                TransientNotice::failure(Raised::Background, waiting, &error)
                                     .with_key(NoticeKey::UpdateWaiting),
                             );
                         }
@@ -1655,6 +1657,7 @@ impl Cagents {
                 if self.window_exit.should_watchdog_update(generation) {
                     if !instance::update_in_progress() {
                         self.window_exit.cancel_update_prepare();
+                        self.notices.resolve(NoticeKey::UpdateWaiting);
                         self.status =
                             Some(TransientNotice::warning(Raised::Background, "Update ended; window is ready."));
                     } else {

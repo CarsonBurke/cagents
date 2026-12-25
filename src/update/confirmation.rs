@@ -1024,6 +1024,13 @@ fn wait_for(
                         clear_park_idle_approval(state, &job.id);
                         review = Review::new(review.policy, review.preview, Approval::Required);
                     }
+                    // Before the review that needs a new answer is published,
+                    // so that it says when it ends and new turns go on.
+                    if review.approval == Approval::Required && draining.take().is_some() {
+                        park_idle_approved = None;
+                        clear_park_idle_approval(state, &job.id);
+                        expiry = Lifetime::from_now(lifetime.min(CONFIRMATION_LIFETIME));
+                    }
                     true
                 } else {
                     false

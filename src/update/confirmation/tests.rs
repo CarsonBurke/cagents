@@ -1116,8 +1116,11 @@ fn a_review_asked_again_after_its_answer_does_not_stay_for_hours() {
     let first = published(directory.path(), None);
     let first_nonce = &first.confirmation.as_ref().unwrap().nonce;
     assert!(ends_in(&first) > CONFIRMATION_LIFETIME);
+    // The change must not replace the first review before its answer is in.
+    let decisions = DecisionLease::acquire(directory.path(), &first.id).unwrap();
     changed.store(true, Ordering::Release);
     publish_decision(directory.path(), &first.id, first_nonce, Choice::Confirm).unwrap();
+    drop(decisions);
     let second = published(directory.path(), Some(first_nonce));
     let nonce = &second.confirmation.as_ref().unwrap().nonce;
     let asked_again = ends_in(&second);
