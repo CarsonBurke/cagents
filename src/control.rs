@@ -46,7 +46,7 @@ pub(crate) mod invocation;
 mod launch;
 mod named_client;
 mod takeover;
-pub use takeover::{Pauses, Redial, TAKEOVER, Unserved, daemon_returns};
+pub use takeover::{Pauses, Redial, TAKEOVER, Unserved, daemon_returns, takeover_time};
 pub mod transcript_output;
 
 #[cfg(test)]
@@ -175,9 +175,8 @@ pub enum ControlError {
     },
     #[error("the daemon closed the connection before responding")]
     ConnectionClosed,
-    /// The daemon did nothing of the request: it failed before it was written
-    /// whole, or the daemon left with its last word instead of an answer (see
-    /// [`ServerMessage::HostShuttingDown`]).
+    /// The request failed before it was written whole, so the daemon never
+    /// read it, let alone acted on it.
     #[error(transparent)]
     NotSent(Box<ControlError>),
     /// The daemon went away after it had the request, which another can't
@@ -352,15 +351,22 @@ impl ControlError {
         }
     }
 
-    /// Whether a daemon that leaves, or one that has yet to finish taking over,
-    /// turned the request away before it did anything.
+    /// Whether this is proof that a daemon that leaves, or one that has yet to
+    /// finish taking over, did nothing of the request. Only then can a change
+    /// be asked for again.
+    ///
+    /// This is the one place that decides so. [`ServerMessage::HostShuttingDown`]
+    /// is no proof: a daemon says it to every connection first, and then still
+    /// finishes what it has begun. A last word that does promise that nothing
+    /// unanswered was taken belongs here.
     fn is_turned_away(&self) -> bool {
         match self {
             Self::NotSent(_) => true,
             Self::Remote { code, message, .. } => {
-                *code == ProtocolErrorCode::TerminalUnavailable
-                    && (is_daemon_stopping(*code, message)
-                        || message == crate::terminal_ipc::DAEMON_TAKING_OVER)
+                *code == ProtocolErrorCode::DaemonShutdownCommitted
+                    || is_daemon_stopping(*code, message)
+                    || *code == ProtocolErrorCode::TerminalUnavailable
+                        && message == crate::terminal_ipc::DAEMON_TAKING_OVER
             }
             _ => false,
         }
@@ -4481,10 +4487,8 @@ impl ControlClient {
             Some(message) if streaming_terminal.is_some_and(|id| message_targets(&message, id)) => {
                 Ok(())
             }
-            // What a daemon hasn't answered by its last word, it hasn't done.
-            Some(ServerMessage::HostShuttingDown) => Err(ControlError::NotSent(Box::new(
-                ControlError::ConnectionClosed,
-            ))),
+            // It may still finish the request: see `is_turned_away`.
+            Some(ServerMessage::HostShuttingDown) => Err(ControlError::ConnectionClosed),
             // A daemon dropping a connection sends its reason when it can.
             Some(ServerMessage::Error(error)) => Err(ControlError::ConnectionRejected {
                 code: error.code,

@@ -978,7 +978,7 @@ fn handshake_rejects_versions_incomplete_proofs_mismatches_and_streaming() {
             (0, ControlError::UnsupportedVersion { .. })
                 | (1, ControlError::IncompleteProof)
                 | (2, ControlError::ProofMismatch)
-                | (3, ControlError::UnexpectedMessage { .. })
+                | (3, ControlError::ConnectionClosed)
         ));
         server.join().unwrap();
     }
@@ -2530,6 +2530,7 @@ fn terminal_snapshot_shares_one_deadline_from_attachment_through_detach() {
         DetachRemote,
         Remote,
         InvalidMessage,
+        LastWord,
         ReplayBehindSync,
         Complete,
     }
@@ -2546,6 +2547,7 @@ fn terminal_snapshot_shares_one_deadline_from_attachment_through_detach() {
         Case::DetachRemote,
         Case::Remote,
         Case::InvalidMessage,
+        Case::LastWord,
         Case::ReplayBehindSync,
         Case::Complete,
     ] {
@@ -2741,8 +2743,15 @@ fn terminal_snapshot_shares_one_deadline_from_attachment_through_detach() {
                 );
                 return;
             }
-            if matches!(case, Case::InvalidMessage) {
-                send(&mut server_stream, None, ServerMessage::HostShuttingDown);
+            if matches!(case, Case::InvalidMessage | Case::LastWord) {
+                let message = if matches!(case, Case::LastWord) {
+                    ServerMessage::HostShuttingDown
+                } else {
+                    ServerMessage::Response {
+                        response: ServerResponse::Accepted,
+                    }
+                };
+                send(&mut server_stream, None, message);
                 expect_disconnect(&mut server_stream);
                 return;
             }
@@ -2851,6 +2860,10 @@ fn terminal_snapshot_shares_one_deadline_from_attachment_through_detach() {
             ),
             Case::InvalidMessage => assert!(
                 matches!(result, Err(ControlError::UnexpectedMessage { .. })),
+                "{result:?}"
+            ),
+            Case::LastWord => assert!(
+                matches!(result, Err(ControlError::ConnectionClosed)),
                 "{result:?}"
             ),
             Case::HoldReplay
