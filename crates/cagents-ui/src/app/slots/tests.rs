@@ -1685,12 +1685,8 @@ fn slot_corner_actions_expose_replace_open_in_home_remove_and_picker_target_stat
 
     // Command palette offers all three actions for the focused workspace slot.
     drop(app.update(Message::Palette(palette_ui::Action::Open)));
-    let labels: Vec<&str> = app
-        .palette
-        .entries
-        .iter()
-        .map(|entry| entry.label.as_str())
-        .collect();
+    let entries = app.palette_entries();
+    let labels: Vec<&str> = entries.iter().map(|(label, _, _)| label.as_str()).collect();
     for expected in [
         "Choose another pane for this slot\u{2026}",
         "Open in its channel",
@@ -1705,18 +1701,15 @@ fn slot_corner_actions_expose_replace_open_in_home_remove_and_picker_target_stat
     // Executing "Choose another pane for this slot…" from the open command
     // palette must transition directly into the slot picker rather than being
     // blocked by the palette's own open state.
-    let pick_entry = app
-        .palette
-        .entries
-        .iter()
-        .find(|entry| entry.label == "Choose another pane for this slot\u{2026}")
+    let pick_entry = entries
+        .into_iter()
+        .find(|(label, _, _)| label == "Choose another pane for this slot\u{2026}")
         .expect("choose-another-pane palette entry")
-        .message
-        .clone();
+        .2;
     drop(app.update(Message::Palette(palette_ui::Action::Run(
         palette_ui::MessageBox(Box::new(pick_entry)),
     ))));
-    assert_eq!(app.palette.slot_pick, Some(Pick::Replace(a1)));
+    assert_eq!(app.slot_picker_target(), Some(a1));
     assert!(app.palette_surface().is_some());
     assert!(app.slot_corner_props(a1).picker_target);
 }

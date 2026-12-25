@@ -500,7 +500,7 @@ impl Cagents {
                                 None,
                                 fade,
                                 self.modal_is_open(),
-                                Padding::ZERO.top(2.0).right(space::XXS),
+                                Padding::ZERO.right(space::XXS),
                                 BROWSER_TOOLBAR_HEIGHT,
                                 true,
                                 true,
@@ -621,7 +621,7 @@ impl Cagents {
                     None,
                     fade,
                     self.modal_is_open(),
-                    Padding::ZERO.top(2.0).right(space::XXS),
+                    Padding::ZERO.right(space::XXS),
                     BROWSER_TOOLBAR_HEIGHT,
                     true,
                     true,
@@ -1251,7 +1251,7 @@ impl Cagents {
         // page never draws over the inspector.
         let surface = if inspector {
             self.with_pane_inspector(id, surface, toolbar_hosts_toggle, slot_corner.as_ref())
-        } else if let Some(slot) = slot_corner.as_ref() {
+        } else if !toolbar_hosts_toggle && let Some(slot) = slot_corner.as_ref() {
             let fade = crate::ui_controls::Fade::new();
             pane_inspector::pane_corner_actions(
                 id,

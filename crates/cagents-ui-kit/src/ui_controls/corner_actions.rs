@@ -407,22 +407,17 @@ impl<Message> Widget<Message, Theme, Renderer> for CornerActions<'_, Message> {
         self.fade.set(alpha);
 
         let visible = alpha > 0.0;
+        let pill_live = visible && live;
         let pointer = matches!(event, Event::Mouse(_) | Event::Touch(_));
         let redraw = matches!(event, Event::Window(window::Event::RedrawRequested(_)));
-        let press = matches!(
-            event,
-            Event::Mouse(mouse::Event::ButtonPressed(_))
-                | Event::Touch(touch::Event::FingerPressed { .. })
-        );
 
         let was_captured = shell.is_event_captured();
         if self.has_actions {
-            let actions_cursor =
-                if (!pointer && !redraw) || (visible && over_pill && (!press || live)) {
-                    cursor
-                } else {
-                    mouse::Cursor::Unavailable
-                };
+            let actions_cursor = if (!pointer && !redraw) || (pill_live && over_pill) {
+                cursor
+            } else {
+                mouse::Cursor::Unavailable
+            };
             self.children[ACTIONS].as_widget_mut().update(
                 &mut tree.children[ACTIONS],
                 event,
@@ -437,7 +432,7 @@ impl<Message> Widget<Message, Theme, Renderer> for CornerActions<'_, Message> {
         let captured_by_actions = !was_captured && shell.is_event_captured();
 
         if !captured_by_actions {
-            let content_cursor = if visible && over_pill {
+            let content_cursor = if pill_live && over_pill {
                 mouse::Cursor::Unavailable
             } else {
                 cursor
@@ -820,7 +815,7 @@ mod tests {
             &mut shell,
             &viewport,
         );
-        let gone = Instant::now() + HOVER_DURATION + Duration::from_millis(20);
+        let gone = settled + HOVER_DURATION + Duration::from_millis(20);
         element.as_widget_mut().update(
             &mut tree,
             &Event::Window(window::Event::RedrawRequested(gone)),
@@ -839,7 +834,7 @@ mod tests {
             &renderer,
             &mut focusable::focus::<()>(action_id),
         );
-        let after_focus = Instant::now() + Duration::from_millis(1);
+        let after_focus = gone + Duration::from_millis(1);
         element.as_widget_mut().update(
             &mut tree,
             &Event::Window(window::Event::RedrawRequested(after_focus)),
