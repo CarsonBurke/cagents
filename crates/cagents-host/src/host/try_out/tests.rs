@@ -667,6 +667,33 @@ fn a_row_the_installed_version_can_no_longer_read_is_a_reason() {
 
 /// Its database reads the terminals only once the copy is opened again.
 #[test]
+fn a_permission_mode_still_owed_to_a_chat_is_read_and_saved() {
+    let (_root, data, copies) = tried();
+    let copy = copy_in(&copies, model::FILE_NAME);
+    let owed = "INSERT INTO chat_owed_modes(conversation, mode) VALUES ('one', 'plan')";
+    change(&copy, owed);
+    try_back_in(&data, &copies).unwrap();
+    change_workspace(&copy).unwrap();
+    assert_eq!(
+        model::Registry::at(&copy).unwrap().owed_modes().unwrap(),
+        BTreeMap::from([("try-out".to_owned(), "plan".to_owned())])
+    );
+
+    // A mode that isn't text, as no version so far saves it.
+    let unreadable = "UPDATE chat_owed_modes SET mode = CAST(x'ff' AS TEXT)";
+    change(&copy, unreadable);
+    let refused = try_back_in(&data, &copies).unwrap_err();
+    assert!(
+        refused
+            .reason
+            .ends_with("can't read any more: chat owed modes (1)"),
+        "{}",
+        refused.reason
+    );
+    assert!(!refused.passing);
+}
+
+#[test]
 fn a_terminal_no_version_reads_is_no_reason_after_a_window_closed() {
     let (_root, data, copies) = saved();
     let window = data.join("sessions.sqlite3");

@@ -1000,7 +1000,8 @@ fn workspace(path: &Path) -> Result<(), String> {
 }
 
 /// Reads what the service and its windows list: projects, channels, panes,
-/// agents with their latest and waiting runs, and automations.
+/// agents with their latest and waiting runs, the permission modes chats are
+/// still to get back, and automations.
 fn read_listed(registry: &model::Registry) -> Result<(), String> {
     registry.subscriber_snapshot()?;
     for agent in registry.agents(None)? {
@@ -1015,6 +1016,7 @@ fn read_listed(registry: &model::Registry) -> Result<(), String> {
     listed("queued_runs", "", registry.queued_agent_runs())?;
     listed("held_runs", "", registry.held_agent_runs())?;
     listed("active_firings", "", registry.active_automation_firings())?;
+    listed("chat_owed_modes", "", registry.owed_modes())?;
     let mut after = None;
     while let Some(page) = listed(
         "automation_list",
@@ -1074,6 +1076,13 @@ fn change_workspace(path: &Path) -> Result<(), String> {
         if !registry.apply_delta(edit)?.changed {
             return Err("a change isn't kept".into());
         }
+    }
+    // A chat whose mode isn't kept here goes on with the one it started with,
+    // which can allow more than the person last chose.
+    let owed = BTreeMap::from([("try-out".to_owned(), "plan".to_owned())]);
+    registry.save_owed_modes(&owed)?;
+    if registry.owed_modes()? != owed {
+        return Err("a permission mode isn't kept".into());
     }
     Ok(())
 }
