@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::Provider;
 use crate::sidebar::SidebarChannel;
 
 /// Presses `event` in the open palette as the window does: the palette's
@@ -1150,6 +1151,7 @@ fn ranked_app() -> (Cagents, tempfile::TempDir) {
         ("Fix the login page", Vec::new()),
         ("keyboard shortcuts rewrite", Vec::new()),
         ("rename everything", Vec::new()),
+        ("Fix Actions cache", Vec::new()),
     ]
     .into_iter()
     .enumerate()
@@ -1245,29 +1247,63 @@ fn what_is_typed_finds_what_it_means_first() {
 }
 
 /// The mode Claude Code calls Don't ask is found by that name and by the one
-/// cagents shows, however either is typed.
+/// cagents shows, however either is typed. A chat without the mode has
+/// nowhere for them to lead.
 #[test]
 fn a_permission_mode_s_names_find_where_it_is_chosen() {
-    let (mut app, _directory) = ranked_app();
-    drop(app.update_palette(Action::Close));
-    super::super::chat_ui::tests::draft_chat(&mut app);
-    drop(app.update_palette(Action::Open));
-    for query in [
-        "Allowed actions only",
-        "allowed actions",
-        "Don't ask",
-        "don’t ask",
-        "dont ask",
-        "dontAsk",
-    ] {
-        drop(app.update_palette(Action::Query(query.into())));
-        let found = app
-            .palette
-            .results()
-            .next()
-            .map(|entry| entry.label.clone());
-        assert_eq!(found.as_deref(), Some("Choose chat permissions"), "{query}");
+    const PICKER: &str = "Choose chat permissions";
+    for provider in [Provider::Claude, Provider::Codex] {
+        let (mut app, _directory) = palette_over_chat(provider);
+        assert!(found(&mut app, "permissions").contains(&PICKER.to_owned()));
+        for query in [
+            "Allowed actions only",
+            "allowed actions",
+            "allowed",
+            "Don't ask",
+            "don’t ask",
+            "dont ask",
+            "dontAsk",
+        ] {
+            let found = found(&mut app, query);
+            if provider == Provider::Claude {
+                assert_eq!(found.first().map(String::as_str), Some(PICKER), "{query}");
+            } else {
+                assert!(!found.contains(&PICKER.to_owned()), "{query}: {found:?}");
+            }
+        }
     }
+}
+
+/// A word that is only part of a mode's name isn't asking for the mode: what
+/// has the word in its title comes first.
+#[test]
+fn part_of_a_permission_mode_s_name_leaves_titles_first() {
+    let (mut app, _directory) = palette_over_chat(Provider::Claude);
+    let found = found(&mut app, "actions");
+    assert_eq!(
+        found.first().map(String::as_str),
+        Some("Open channel: Fix Actions cache · cagents")
+    );
+    assert!(found.contains(&"Choose chat permissions".to_owned()));
+}
+
+/// The palette open over a new chat of `provider`, among [`ranked_app`]'s
+/// channels.
+fn palette_over_chat(provider: Provider) -> (Cagents, tempfile::TempDir) {
+    let (mut app, directory) = ranked_app();
+    drop(app.update_palette(Action::Close));
+    super::super::chat_ui::tests::draft_chat_for_provider(&mut app, provider);
+    drop(app.update_palette(Action::Open));
+    (app, directory)
+}
+
+/// What the palette lists for `query`, best first.
+fn found(app: &mut Cagents, query: &str) -> Vec<String> {
+    drop(app.update_palette(Action::Query(query.into())));
+    app.palette
+        .results()
+        .map(|entry| entry.label.clone())
+        .collect()
 }
 
 /// A command that would do nothing isn't offered, and comes back with what
