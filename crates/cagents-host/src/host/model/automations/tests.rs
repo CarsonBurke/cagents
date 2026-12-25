@@ -1791,6 +1791,7 @@ fn bind_fixture_agent(
         boot_id: crate::model::BootId::new("boot"),
         host_incarnation: crate::model::HostIncarnation::new("host"),
     });
+    session.native_continuity = crate::chat::NativeContinuity::retained_actor_for(Provider::Claude);
     registry
         .bind_agent(agent.id, None, HostedSession::Chat(session))
         .unwrap()
