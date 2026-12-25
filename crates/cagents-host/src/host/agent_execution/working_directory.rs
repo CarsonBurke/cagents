@@ -100,7 +100,9 @@ pub(in crate::host) fn ensure_in_project(
     {
         return Err(format!(
             "The target project is not open. `cagents project open {}` opens it",
-            crate::workspace_model::primary_checkout(repository).display()
+            crate::process::shell_quote(
+                &crate::workspace_model::primary_checkout(repository).to_string_lossy()
+            )
         ));
     }
     let containing = crate::project_location::place_among(directory, projects).project;

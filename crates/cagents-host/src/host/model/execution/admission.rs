@@ -336,7 +336,10 @@ impl Registry {
                 if !exists {
                     return Err(format!(
                         "The target project is not open. `cagents project open {}` opens it",
-                        crate::workspace_model::primary_checkout(&spec.target.repository).display()
+                        crate::process::shell_quote(
+                            &crate::workspace_model::primary_checkout(&spec.target.repository)
+                                .to_string_lossy()
+                        )
                     )
                     .into());
                 }
@@ -779,12 +782,12 @@ fn validate_follow_up(
     let agent = read_agent(db, id)?;
     if &agent.origin != origin {
         return Err(format!(
-            "This caller does not own the agent, so it can't prompt it. `cagents send {id} MESSAGE` reaches it"
+            "This caller does not own the agent, so it can't prompt it. `cagents send {id} MESSAGE` reaches it while it is open"
         ));
     }
     if !is_live_agent(db, id)? {
         return Err(format!(
-            "The agent is closed, so it takes no more prompts. `cagents transcript {id}` reads its conversation; `cagents agent spawn` starts another"
+            "The agent is closed, so it takes no more prompts. `cagents agent status {id} --full` reads its last result; `cagents agent spawn` starts another"
         ));
     }
     let Some(run) = unacknowledged_interruption(db, id)? else {
