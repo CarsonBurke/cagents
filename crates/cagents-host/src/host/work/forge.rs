@@ -692,6 +692,9 @@ impl Recent {
     }
 }
 
+/// A repository's pull requests, when they were read and by what validator.
+type Listed = (Vec<PullRequest>, Option<Read>, Option<ListingValidator>);
+
 /// What the probe said about the last listing.
 enum Answer {
     /// It is still current; keep this validator with it.
@@ -719,6 +722,9 @@ pub(super) struct Failure {
     /// The Unix second the refusing limit resets. Every project read with
     /// the same account shares it, so none asks before then.
     pub retry_at: Option<u64>,
+    /// Whether GitHub answered for another repository than the one asked
+    /// about, as it does once that has been renamed.
+    pub renamed: bool,
 }
 
 impl Failure {
@@ -732,6 +738,7 @@ impl From<GitHubError> for Failure {
     fn from(error: GitHubError) -> Self {
         Self {
             retry_at: error.rate_limit().map(|limit| limit.retry_at),
+            renamed: error.answers_another_repository(),
             message: error.reported_detail(),
         }
     }
@@ -742,6 +749,7 @@ impl From<String> for Failure {
         Self {
             message,
             retry_at: None,
+            renamed: false,
         }
     }
 }
@@ -791,20 +799,11 @@ fn read(
             keys.push(key);
         }
     }
-    let repository = match memory.repository_for(&remotes) {
-        Some(repository) => repository.clone(),
-        None => {
-            let repository = gh.resolve_repository_cached(from, &remotes, true, cancellation)?;
-            memory.remember_repository(repository.clone(), remotes.clone());
-            repository
-        }
-    };
+    let (repository, (pull_requests, read, validator)) =
+        current_listing(&gh, from, &remotes, memory, freshness, cancellation)?;
     if !keys.iter().any(|key| key.same_repository(&repository)) {
         keys.push(repository.clone());
     }
-
-    let (pull_requests, read, validator) =
-        listing(&gh, &repository, memory, freshness, cancellation)?;
 
     let mut snapshot = Snapshot {
         repository: repository.clone(),
@@ -824,6 +823,36 @@ fn read(
         cancellation,
     );
     Ok(Some(snapshot))
+}
+
+/// The repository `remotes` name and its listing. One renamed since it was
+/// resolved is resolved again.
+fn current_listing<E: crate::repository::ProcessExecutor>(
+    gh: &GitHubService<E>,
+    checkout: &std::path::Path,
+    remotes: &[RemoteRecord],
+    memory: &mut Memory,
+    freshness: Freshness,
+    cancellation: &CancellationToken,
+) -> Result<(GitHubRepoKey, Listed), Failure> {
+    let mut reuse = true;
+    loop {
+        let known = memory.repository_for(remotes).filter(|_| reuse).cloned();
+        let repository = match known {
+            Some(repository) => repository,
+            None => {
+                let repository =
+                    gh.resolve_repository_cached(checkout, remotes, reuse, cancellation)?;
+                memory.remember_repository(repository.clone(), remotes.to_vec());
+                repository
+            }
+        };
+        match listing(gh, &repository, memory, freshness, cancellation) {
+            Ok(listed) => return Ok((repository, listed)),
+            Err(error) if reuse && error.renamed => reuse = false,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Looks up the pull request of each checked-out branch the listing doesn't
@@ -1119,7 +1148,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
     memory: &mut Memory,
     freshness: Freshness,
     cancellation: &CancellationToken,
-) -> Result<(Vec<PullRequest>, Option<Read>, Option<ListingValidator>), Failure> {
+) -> Result<Listed, Failure> {
     use crate::github_status::credential_fingerprint;
 
     let Ok(credential) = credential_fingerprint() else {
@@ -2787,6 +2816,76 @@ mod tests {
             assert_eq!(later.retry_at, Some(reset));
             assert_eq!(forge.take(), ["probe"], "the free probe, not the listing");
         });
+    }
+
+    /// The searches of a renamed repository's old name find nothing here, but
+    /// the listing says what it is called now, so it is resolved again.
+    #[test]
+    fn a_repository_renamed_since_it_was_resolved_is_resolved_again() {
+        struct Renamed(Arc<Forge>);
+        impl ProcessExecutor for Renamed {
+            fn execute(
+                &self,
+                command: &CommandSpec,
+                cancellation: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                let asks = |of: &str| {
+                    command
+                        .arguments
+                        .iter()
+                        .any(|argument| argument.to_string_lossy().contains(of))
+                };
+                let (call, stdout) = if asks("repo:before-rename/repo ") {
+                    let empty =
+                        serde_json::json!({"nodes": [], "pageInfo": {"hasNextPage": false}});
+                    let body = serde_json::json!({"data": {
+                        "viewer": {"login": "me"},
+                        "repository": {"nameWithOwner": "me/repo"},
+                        "open": empty, "all": empty,
+                    }});
+                    ("old listing", body.to_string())
+                } else if command.arguments.iter().any(|argument| argument == "view") {
+                    let body = r#"{"nameWithOwner":"me/repo","url":"https://github.com/me/repo"}"#;
+                    ("resolve", body.to_owned())
+                } else {
+                    return self.0.execute(command, cancellation);
+                };
+                self.0.calls.lock().unwrap().push(call);
+                Ok(ProcessOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    signal: None,
+                    stdout: stdout.into_bytes(),
+                    stderr: vec![],
+                })
+            }
+        }
+        let forge = Forge::new();
+        let gh = GitHubService::new("gh", Arc::new(Renamed(forge.clone())));
+        let remotes = [RemoteRecord {
+            name: "origin".into(),
+            fetch_url: Some("https://github.com/before-rename/repo.git".into()),
+            push_url: None,
+            gh_resolved: None,
+        }];
+        let mut memory = Memory::default();
+        memory.remember_repository(key("before-rename"), remotes.to_vec());
+        let mut poll = || {
+            let (repository, (pull_requests, ..)) = current_listing(
+                &gh,
+                std::path::Path::new("/before-rename/checkout"),
+                &remotes,
+                &mut memory,
+                Freshness::Watched,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            assert_eq!(repository, key("me"));
+            assert_eq!(pull_requests.len(), 1);
+            forge.take()
+        };
+        assert_eq!(poll(), ["old listing", "resolve", "listing"]);
+        assert!(!poll().contains(&"resolve"), "its new name is kept");
     }
 
     #[test]

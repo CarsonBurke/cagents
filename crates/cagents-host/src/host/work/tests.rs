@@ -809,6 +809,7 @@ fn rate_limited(reset_in: Duration) -> forge::Outcome {
     forge::Outcome::Failed(forge::Failure {
         message: "GitHub rate limit reached. Retrying at 18:42 UTC".into(),
         retry_at: Some(crate::github::polling::now() + reset_in.as_secs()),
+        renamed: false,
     })
 }
 

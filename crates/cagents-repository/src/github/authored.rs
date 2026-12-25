@@ -76,7 +76,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let open = usize::from(open.clamp(1, 100));
         let first_page = open.min(OPEN_PAGE);
         let query = format!(
-            "query CagentsAuthoredPullRequests($open:String!,$all:String!,$openLimit:Int!,$allLimit:Int!,$openCursor:String){{viewer{{login}} {} all:search(query:$all,type:ISSUE,first:$allLimit){{nodes{{...on PullRequest{{{IDENTITY}}}}}}}}}",
+            "query CagentsAuthoredPullRequests($owner:String!,$name:String!,$open:String!,$all:String!,$openLimit:Int!,$allLimit:Int!,$openCursor:String){{viewer{{login}} repository(owner:$owner,name:$name){{nameWithOwner}} {} all:search(query:$all,type:ISSUE,first:$allLimit){{nodes{{...on PullRequest{{{IDENTITY}}}}}}}}}",
             open_search()
         );
         let search = format!(
@@ -88,6 +88,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
             repository,
             &query,
             vec![
+                ("owner", repository.owner.as_str().into()),
+                ("name", repository.name.as_str().into()),
                 ("open", open_query.as_str().into()),
                 ("all", search.into()),
                 ("openLimit", GraphQlValue::Int(first_page as i64)),
@@ -95,6 +97,15 @@ impl<E: ProcessExecutor> GitHubService<E> {
             ],
             cancellation,
         )?;
+        // A search may find nothing under a renamed repository's old name,
+        // which would read as having no pull requests.
+        if let Some(current) = data
+            .pointer("/repository/nameWithOwner")
+            .and_then(serde_json::Value::as_str)
+            && !current.eq_ignore_ascii_case(&format!("{}/{}", repository.owner, repository.name))
+        {
+            return Err(GitHubError::Renamed(current.to_owned()));
+        }
         let viewer = viewer_login(&data)?.to_owned();
         let all = data
             .pointer_mut("/all/nodes")
@@ -401,6 +412,33 @@ mod tests {
             "updatedAt": "2026-11-12T00:00:00Z",
             "url": format!("https://github.com/owner/repo/pull/{number}"),
         })
+    }
+
+    /// Its searches can be empty either way, so the name tells a renamed
+    /// repository from one without pull requests.
+    #[test]
+    fn a_listing_under_a_repositorys_old_name_says_it_was_renamed() {
+        let list = |name: &str| {
+            let response = serde_json::json!({"data": {
+                "viewer": {"login": "me"},
+                "repository": {"nameWithOwner": name},
+                "open": open_page_with_nodes(vec![], None),
+                "all": {"nodes": []},
+            }});
+            let executor = Arc::new(Answer(Mutex::default(), response.to_string()));
+            let listing = GitHubService::new("gh", executor.clone()).authored_pull_requests(
+                &GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
+                50,
+                100,
+                &CancellationToken::new(),
+            );
+            assert_eq!(executor.0.lock().unwrap().len(), 1);
+            listing
+        };
+        let error = list("new-owner/repo").unwrap_err();
+        assert!(error.answers_another_repository(), "{error:?}");
+        assert!(list("owner/rate_limit").unwrap_err().rate_limit().is_none());
+        assert!(list("Owner/Repo").unwrap().open.is_empty());
     }
 
     #[test]

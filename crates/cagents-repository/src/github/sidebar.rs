@@ -141,33 +141,43 @@ impl<E: ProcessExecutor> GitHubService<E> {
             {
                 return Err(GitHubAvailability::NotAssociated);
             }
-            let key = self
-                .resolve_repository_cached(checkout, remotes, revalidate, cancellation)
-                .map_err(GitHubAvailability::from_error)?;
-            let (_, authenticated) = resolved.insert((key.clone(), false));
-            let validator = match self.sidebar_probe(&key, revalidate, cancellation) {
-                // The probe was answered as this account, so it is signed in.
-                SidebarProbe::Unchanged(listed) => {
-                    *authenticated = true;
-                    return Ok(GitHubAvailability::ready(key, listed));
-                }
-                SidebarProbe::Read(validator) => validator,
-            };
-            // A probe that went unanswered, such as one GitHub refused,
-            // leaves asking gh whether it is signed in at all.
-            if !validator.answered {
-                let auth = self
-                    .auth_status(&key, cancellation)
+            let mut reuse = revalidate;
+            loop {
+                let key = self
+                    .resolve_repository_cached(checkout, remotes, reuse, cancellation)
                     .map_err(GitHubAvailability::from_error)?;
-                if auth.state != GhAuthState::Authenticated {
-                    return Err(GitHubAvailability::Unauthenticated);
+                let (_, authenticated) = resolved.insert((key.clone(), false));
+                let validator = match self.sidebar_probe(&key, reuse, cancellation) {
+                    // The probe was answered as this account, so it is signed in.
+                    SidebarProbe::Unchanged(listed) => {
+                        *authenticated = true;
+                        return Ok(GitHubAvailability::ready(key, listed));
+                    }
+                    SidebarProbe::Read(validator) => validator,
+                };
+                // A probe that went unanswered, such as one GitHub refused,
+                // leaves asking gh whether it is signed in at all.
+                if !validator.answered {
+                    let auth = self
+                        .auth_status(&key, cancellation)
+                        .map_err(GitHubAvailability::from_error)?;
+                    if auth.state != GhAuthState::Authenticated {
+                        return Err(GitHubAvailability::Unauthenticated);
+                    }
+                }
+                *authenticated = true;
+                match self.sidebar_listing(
+                    &key,
+                    validator,
+                    SIDEBAR_PULL_REQUEST_LIMIT,
+                    cancellation,
+                ) {
+                    Ok(listed) => return Ok(GitHubAvailability::ready(key, listed)),
+                    // Renamed since it was resolved: ask gh what it is now.
+                    Err(error) if reuse && error.answers_another_repository() => reuse = false,
+                    Err(error) => return Err(GitHubAvailability::from_error(error)),
                 }
             }
-            *authenticated = true;
-            let listed = self
-                .sidebar_listing(&key, validator, SIDEBAR_PULL_REQUEST_LIMIT, cancellation)
-                .map_err(GitHubAvailability::from_error)?;
-            Ok(GitHubAvailability::ready(key, listed))
         })()
         .unwrap_or_else(|unavailable| unavailable);
         RepositoryRead {
@@ -1034,6 +1044,75 @@ mod tests {
         assert_eq!(read(), ["resolve", "probe", "auth", "listing"]);
         *forge.fails.lock().unwrap() = Some("502 Bad Gateway");
         assert_eq!(read(), ["resolve", "probe", "auth", "listing"]);
+    }
+
+    /// GitHub answers for a renamed repository under its old name, with
+    /// addresses under the new one, so a refresh asks gh for its name again.
+    #[test]
+    fn a_refresh_follows_a_repository_renamed_since_it_was_resolved() {
+        /// GitHub once `sidebar-renamed` moved to `sidebar-moved`.
+        struct Renamed(Arc<Forge>);
+        impl ProcessExecutor for Renamed {
+            fn execute(
+                &self,
+                command: &CommandSpec,
+                cancellation: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                let old = command.arguments.last().is_some_and(|path| {
+                    path.to_string_lossy()
+                        .starts_with("repos/sidebar-renamed/repo/issues?")
+                });
+                if !old {
+                    return self.0.execute(command, cancellation);
+                }
+                self.0.calls.lock().unwrap().push("old probe");
+                Ok(ProcessOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    signal: None,
+                    stdout:
+                        b"HTTP/2.0 200 OK\r\nEtag: W/\"2\"\r\nX-Ratelimit-Limit: 5000\r\n\r\n[]"
+                            .to_vec(),
+                    stderr: vec![],
+                })
+            }
+        }
+        let checkout = Path::new("/sidebar-renamed/checkout");
+        let cancellation = CancellationToken::new();
+        let remotes = [crate::git::RemoteRecord {
+            name: "origin".into(),
+            fetch_url: Some("https://github.com/sidebar-renamed/repo.git".into()),
+            push_url: None,
+            gh_resolved: None,
+        }];
+        let before = GitHubService::new("gh", Forge::owned_by("sidebar-renamed")).read_repository(
+            checkout,
+            &remotes,
+            false,
+            &cancellation,
+        );
+        assert!(matches!(
+            before.availability,
+            GitHubAvailability::Ready { .. }
+        ));
+
+        let forge = Forge::owned_by("sidebar-moved");
+        let service = GitHubService::new("gh", Arc::new(Renamed(forge.clone())));
+        let refresh = || {
+            let read = service.read_repository(checkout, &remotes, true, &cancellation);
+            assert!(
+                matches!(read.availability, GitHubAvailability::Ready { .. }),
+                "{:?}",
+                read.availability
+            );
+            assert_eq!(read.resolved.unwrap().0.owner, "sidebar-moved");
+            std::mem::take(&mut *forge.calls.lock().unwrap())
+        };
+        assert_eq!(
+            refresh(),
+            ["old probe", "listing", "resolve", "probe", "listing"]
+        );
+        assert_eq!(refresh(), ["probe"]);
     }
 
     #[test]

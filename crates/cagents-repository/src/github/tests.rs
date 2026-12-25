@@ -515,6 +515,26 @@ fn remote_association_requires_public_github_or_a_known_enterprise_host() {
     assert!(fake.commands.lock().unwrap().is_empty());
 }
 
+/// A repository GitHub answered for has a GitHub remote, whatever it said.
+#[test]
+fn an_answer_about_another_repository_is_a_failed_read() {
+    let error = GitHubError::InvalidResponse {
+        source: Box::new(
+            GitHubValidationError::InvalidPullRequestUrl(
+                "https://github.com/new/repo/pull/7".into(),
+            )
+            .into(),
+        ),
+        process: success(b"{}").unwrap(),
+    };
+    assert!(error.answers_another_repository());
+    assert!(matches!(
+        GitHubAvailability::from_error(error),
+        GitHubAvailability::Failed { .. }
+    ));
+    assert!(!GitHubError::Inspection("offline".into()).answers_another_repository());
+}
+
 /// An SSH address says how Git gets to the host, not which host it is.
 #[test]
 fn a_remote_through_an_ssh_alias_or_port_is_of_the_host_it_reaches() {

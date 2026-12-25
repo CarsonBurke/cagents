@@ -1545,6 +1545,9 @@ pub enum GitHubError {
     },
     #[error("gh returned no active account for {0}")]
     NoActiveAccount(String),
+    /// Renamed or moved since its name was resolved, to this one.
+    #[error("GitHub now calls this repository {0}")]
+    Renamed(String),
     #[error("{0}")]
     Inspection(String),
 }
@@ -1582,6 +1585,17 @@ impl GitHubError {
         }
     }
 
+    /// Whether GitHub answered of another repository than the one asked about,
+    /// as it does once that has been renamed or moved.
+    pub fn answers_another_repository(&self) -> bool {
+        match self {
+            Self::Renamed(_)
+            | Self::Validation(GitHubValidationError::InvalidPullRequestUrl(_)) => true,
+            Self::InvalidResponse { source, .. } => source.answers_another_repository(),
+            _ => false,
+        }
+    }
+
     pub fn rate_limit(&self) -> Option<polling::RateLimit> {
         match self {
             Self::RateLimited { limit } => Some(limit.clone()),
@@ -1592,6 +1606,8 @@ impl GitHubError {
                 classify_failure(&failure.stdout, &failure.stderr, &polling::resource())
                     .or_else(|| polling::classify(&failure.message, polling::now()))
             }
+            // They quote names, which can say anything.
+            Self::Renamed(_) | Self::Validation(_) => None,
             _ => polling::classify(&self.to_string(), polling::now()),
         }
     }
@@ -1736,7 +1752,6 @@ impl GitHubAvailability {
             GitHubError::AuthenticationRequired { .. } | GitHubError::NoActiveAccount(_) => {
                 Self::Unauthenticated
             }
-            GitHubError::Validation(_) => Self::NotAssociated,
             GitHubError::InvalidResponse { source, .. } => Self::from_error(*source),
             error => Self::Failed {
                 detail: error.to_string(),
