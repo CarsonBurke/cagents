@@ -3624,6 +3624,7 @@ fn a_failed_save_leaves_the_window_following_its_file_and_drops_its_reset() {
     let task = app.reset_settings_keeping(None);
     settle_settings_task(&mut app, task);
     assert_eq!(app.settings.terminal_font_size, 20.0, "nothing was reset");
+    assert!(app.settings_ui.feedback.is_none(), "nothing is being saved");
     app.settings.terminal_font_size = AppSettings::default().terminal_font_size;
     std::fs::remove_dir(&path).unwrap();
     std::fs::write(&path, "schema_version = 3\nterminal_font_size = 18.0\n").unwrap();

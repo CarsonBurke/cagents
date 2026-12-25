@@ -1482,7 +1482,10 @@ impl Cagents {
                 }
                 if let Some(undone) = self.undo_failed_reset() {
                     effects = undone;
+                    // The notice says how it went. A failed save is never
+                    // acknowledged, so "Saving…" would stay.
                     self.settings_ui.save_error = None;
+                    self.settings_ui.feedback = None;
                     let mut notice = TransientNotice::warning(
                         Raised::Asked,
                         "Couldn't reset your settings, so they are as they were.",
