@@ -23,6 +23,16 @@ pub(in crate::host) struct CarriedLimitQueue {
     messages: Vec<chat::QueuedMessage>,
 }
 
+impl std::fmt::Debug for CarriedLimitQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CarriedLimitQueue")
+            .field("original", &self.original.id)
+            .field("execution", &self.execution)
+            .field("messages", &self.messages.len())
+            .finish()
+    }
+}
+
 impl CarriedLimitQueue {
     pub(in crate::host) fn take_messages(&mut self) -> Vec<chat::QueuedMessage> {
         std::mem::take(&mut self.messages)
