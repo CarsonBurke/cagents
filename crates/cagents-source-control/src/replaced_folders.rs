@@ -243,11 +243,14 @@ pub(crate) fn written_by_later_steps<E: ProcessExecutor>(
         } else {
             state.sequencer.join("todo")
         };
+        // That one still begins with the step Git stopped at.
+        let stopped_at = usize::from(operation != OperationKind::Rebase);
         // There is none for a single commit.
         let todo = fs::read(todo).unwrap_or_default();
         let commits: String = String::from_utf8_lossy(&todo)
             .lines()
             .filter_map(commit_of_step)
+            .skip(stopped_at)
             .flat_map(|commit| [commit, "\n"])
             .collect();
         if commits.is_empty() {

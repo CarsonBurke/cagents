@@ -850,3 +850,46 @@ fn an_abort_goes_through_where_both_sides_moved_a_submodule() {
         assert!(work.join("lib/.git").exists());
     }
 }
+
+/// Git kept the folder when it applied the step it stopped at, and no later
+/// step touches it.
+#[test]
+fn going_on_does_not_ask_about_the_folder_that_the_stopped_step_would_replace() {
+    let steps = [
+        ("base", "start", "base\n", true),
+        ("first", "base", "base\n", false),
+        ("side", "first", "side\n", false),
+    ];
+    let begin: [&[&str]; 4] = [
+        &["checkout", "--quiet", "-b", "main", "base"],
+        &["mv", "lib/a", "lib/b"],
+        &["commit", "--quiet", "-m", "main"],
+        &["cherry-pick", "base..side"],
+    ];
+    let kind = OperationKind::CherryPick;
+    for skip in [false, true] {
+        let stopped = Stopped::new(&steps, kind, &begin);
+        stopped.nest();
+        let work = stopped.work();
+        // Resolves every conflict in favour of this side.
+        git(&work, &["read-tree", "HEAD"]);
+        let service = service();
+        let history = HistoryMutations::new(&service);
+        let cancel = CancellationToken::new();
+        let outcome = if skip {
+            history.skip_operation(&work, kind, &cancel)
+        } else {
+            fs::write(work.join("resolved"), "resolved\n").unwrap();
+            git(&work, &["add", "resolved"]);
+            history.continue_operation(&work, kind, None, None, &cancel)
+        }
+        .unwrap();
+        assert!(
+            matches!(outcome, MutationOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(service.operation_kind(&work, &cancel).unwrap(), None);
+        assert_eq!(fs::read_to_string(work.join("file")).unwrap(), "side\n");
+        assert!(work.join("lib/.git").exists());
+    }
+}
