@@ -2830,6 +2830,73 @@ fn an_approval_states_what_it_asks_in_parts() {
     assert_eq!(main, None);
 }
 
+/// Repeated description text across the permission request and its tool input
+/// appears once on both the card and the flat description, while distinct
+/// descriptions stay in order.
+#[test]
+fn a_permission_request_does_not_repeat_identical_descriptions() {
+    let ask = |tool: &str, input: Value, description: &str, reason: &str| {
+        let mut raw = approval("p", tool, input);
+        raw["request"]["description"] = json!(description);
+        raw["request"]["decision_reason"] = json!(reason);
+        let step = Claude::default().receive(raw).unwrap();
+        let request = requested(&step).clone();
+        (*request.subject.unwrap(), request.description)
+    };
+
+    // Matching top-level description and Bash input.description (even with
+    // surrounding whitespace) appear once while keeping the command intact.
+    let (subject, description) = ask(
+        "Bash",
+        json!({
+            "command": "git push -u origin rounding",
+            "description": " Push the rounding branch "
+        }),
+        "Push the rounding branch",
+        "",
+    );
+    assert_eq!(subject.reason, "Push the rounding branch");
+    assert_eq!(subject.literal, "git push -u origin rounding");
+    assert_eq!(
+        description,
+        "Push the rounding branch\n\n```sh\ngit push -u origin rounding\n```"
+    );
+
+    // Matching top-level description and decision_reason (including ANSI
+    // escapes in decision_reason) appear once.
+    let (subject, description) = ask(
+        "WebFetch",
+        json!({"url": "https://example.com"}),
+        "Fetch release notes",
+        "\u{1b}[31mFetch release notes\u{1b}[0m",
+    );
+    assert_eq!(subject.reason, "Fetch release notes");
+    assert_eq!(
+        description,
+        "Fetch release notes\n\n```text\nurl: https://example.com\n```"
+    );
+
+    // Distinct top-level description and Bash input.description both remain in
+    // order.
+    let (subject, description) = ask(
+        "Bash",
+        json!({
+            "command": "git push -u origin rounding",
+            "description": "Publish the branch"
+        }),
+        "Claude wants to use a tool",
+        "",
+    );
+    assert_eq!(
+        subject.reason,
+        "Claude wants to use a tool\nPublish the branch"
+    );
+    assert_eq!(
+        description,
+        "Claude wants to use a tool\nPublish the branch\n\n```sh\ngit push -u origin rounding\n```"
+    );
+}
+
 /// What a patch can't show of an edit, an argument this version doesn't
 /// know and a path only Claude Code names are on the card and in the
 /// description alike.

@@ -1989,6 +1989,14 @@ fn session_permission_suggestions(request: &Value) -> Option<Value> {
     Some(Value::Array(scoped))
 }
 
+/// Appends a non-empty, trimmed line once, keeping earlier lines in order.
+fn push_unique_sentence<'a>(lines: &mut Vec<&'a str>, text: &'a str) {
+    let trimmed = text.trim();
+    if !trimmed.is_empty() && !lines.contains(&trimmed) {
+        lines.push(trimmed);
+    }
+}
+
 /// SDK permission reasons can carry ANSI escapes. Keep them plain on every surface.
 /// What a permission request asks, as the surface sets it: the sentences
 /// Claude Code gave, then what would be done as a fenced block.
@@ -2006,11 +2014,10 @@ fn permission_description(
     sentences: &[&str],
     place: Option<&str>,
 ) -> String {
-    let mut question: Vec<&str> = sentences
-        .iter()
-        .map(|sentence| sentence.trim())
-        .filter(|sentence| !sentence.is_empty())
-        .collect();
+    let mut question = Vec::new();
+    for &sentence in sentences {
+        push_unique_sentence(&mut question, sentence);
+    }
     let changes = super::claude_edits::changes(name, input);
     let notes = if changes.is_some() {
         let mut notes = edit_notes(name, input);
@@ -2042,9 +2049,8 @@ fn permission_description(
         (None, "Bash") if !string(input, "command").is_empty() => {
             // Claude's own account of the command, where it gave one, then
             // what else the command is asked with.
-            question.push(string(input, "description").trim());
+            push_unique_sentence(&mut question, string(input, "description"));
             question.extend(notes.iter().map(String::as_str));
-            question.retain(|sentence| !sentence.is_empty());
             ("sh", string(input, "command").to_owned())
         }
         // Any other tool's arguments read one to a line, as its step shows
@@ -2082,11 +2088,10 @@ fn permission_subject(
     } else {
         "A Claude subagent"
     };
-    let mut reason: Vec<&str> = sentences
-        .iter()
-        .map(|sentence| sentence.trim())
-        .filter(|sentence| !sentence.is_empty())
-        .collect();
+    let mut reason = Vec::new();
+    for &sentence in sentences {
+        push_unique_sentence(&mut reason, sentence);
+    }
     let mut subject = chat::Subject {
         allows: Some("allow".into()),
         refuses: Some(chat::DENY.into()),
@@ -2105,8 +2110,7 @@ fn permission_subject(
         subject.literal = string(input, "command").to_owned();
         subject.notes = bash_notes(input);
         subject.notes.extend(place.map(str::to_owned));
-        reason.push(string(input, "description").trim());
-        reason.retain(|sentence| !sentence.is_empty());
+        push_unique_sentence(&mut reason, string(input, "description"));
     } else {
         subject.heading = format!("{agent} wants to use {name}");
         if !crate::chat::readable::is_empty(&input.to_string()) {
