@@ -230,7 +230,6 @@ impl<V> ScopeMap<V> {
         }
     }
 
-    #[cfg(test)]
     pub(in crate::app) fn remove(&mut self, scope: &Scope) -> Option<V> {
         let removed = self.values.remove(scope);
         if removed.is_some() {

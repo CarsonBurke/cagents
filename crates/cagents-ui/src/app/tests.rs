@@ -2125,7 +2125,6 @@ impl KeyPress {
     pub(in crate::app) fn typing_event(self) -> keyboard::Event {
         let typed = match &self.modified_key {
             keyboard::Key::Character(character) => Some(character.clone()),
-            keyboard::Key::Named(keyboard::key::Named::Space) => Some(" ".into()),
             _ => None,
         };
         let mut event = self.event();
@@ -3235,6 +3234,45 @@ fn a_restored_snapshot_keeps_one_settings_pane() {
     assert!(state.cards[0].existence.is_open());
     assert!(!state.cards[1].existence.is_open());
     assert_eq!(state.focused, Some(first));
+}
+
+/// Only a change the person made is reported as saved, until they turn to
+/// another page.
+#[test]
+fn settings_report_a_save_after_a_change_and_not_before() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    writable_settings(&mut app, directory.path());
+    let task = app.save_settings_task(false);
+    settle_settings_task(&mut app, task);
+    assert!(app.settings_ui.feedback.is_none(), "window state was saved");
+
+    let task = app.apply_setting_input(SettingsField::TerminalFontSize, "18".into());
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Pending)
+    ));
+    settle_settings_task(&mut app, task);
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Saved)
+    ));
+
+    drop(app.update(Message::SelectSettingsCategory(
+        SettingsCategory::Appearance,
+    )));
+    assert!(app.settings_ui.feedback.is_none());
+
+    // An answer about a project is a change like any other.
+    let task = app.update(Message::TrustProject {
+        project: "/cagents-fixture/project".into(),
+        trusted: true,
+    });
+    settle_settings_task(&mut app, task);
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Saved)
+    ));
 }
 
 #[test]
@@ -17495,6 +17533,35 @@ fn pane_attention_tracks_semantic_events_and_a_hover_never_reads_a_pane() {
     });
     assert_eq!(app.workspace.focused(), Some(first));
     assert!(app.sidebar_state.has_card_update(third_id));
+}
+
+/// The frame around a pane says its agent needs the person. News of a
+/// finished run is unread all the same, and only its tab and row say so.
+#[test]
+fn only_a_pane_that_waits_for_you_or_failed_is_framed() {
+    use crate::agent::{Activity, ActivityState, Provider, standing::Failure};
+    let (mut app, ids) = four_terminals();
+    let activity = |state| Some(Activity::new(Provider::Omp, state));
+
+    app.observe_agent_activity_for_card(ids[1], activity(ActivityState::Working));
+    assert!(!app.pane_needs_you(ids[1], false));
+    app.observe_agent_activity_for_card(ids[1], activity(ActivityState::Idle));
+    assert!(app.sidebar_state.has_card_update(ids[1]));
+    assert!(!app.pane_needs_you(ids[1], false), "a finished run is news");
+
+    app.observe_agent_activity_for_card(ids[2], activity(ActivityState::Waiting));
+    assert!(app.pane_needs_you(ids[2], false));
+    assert!(
+        !app.pane_needs_you(ids[2], true),
+        "the chosen pane does not mark itself"
+    );
+
+    app.sidebar_state
+        .set_failures(std::collections::BTreeMap::from([(
+            ids[3],
+            Failure::Failed,
+        )]));
+    assert!(app.pane_needs_you(ids[3], false));
 }
 
 /// Focusing a pane is enough to read it, by any choice: a press, typing in

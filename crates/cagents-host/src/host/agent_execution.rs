@@ -51,14 +51,14 @@ pub(super) mod terminals;
 mod transcript;
 pub(super) use transcript::{Conversation, Rollouts, conversation, conversation_id, sessions};
 pub(super) mod working_directory;
-#[cfg(target_os = "linux")]
-pub(in crate::host) use ownership::claims_deferred_interaction;
 pub(super) use ownership::{
     AutomationRelease, Reconciliation, cancel_agent_run_under_control, interactive_unless,
     reconcile_agent_run_under_control, take_over,
 };
 #[cfg(test)]
 pub(super) use ownership::{cancel_agent_run, interactive, reconcile_agent_run};
+#[cfg(target_os = "linux")]
+pub(in crate::host) use ownership::{claim_from_owner, claims_deferred_interaction};
 
 // Client IDs allocated to external sockets begin at one. This subscriber owns
 // only accepted execution sessions and never requests presentation delivery.
@@ -2719,7 +2719,8 @@ pub(super) fn said_after(
     let (Some(chat), Some(key)) = (hosted_chat(agent), run.provider_key.as_deref()) else {
         return Ok(None);
     };
-    transcript::after_turn(host, &named_chat(registry, chat)?, key, &run.result.text)
+    let chat = named_chat(registry, chat)?;
+    transcript::after_turn(host, &chat, key, &run.result.text)
 }
 
 /// Reads the turn `run` was cut off in from the conversation its provider
@@ -5368,7 +5369,7 @@ fn console(
                     .find(|request| request.id == *request_id)
                     .ok_or_else(|| format!("No pending request {request_id}"))?;
                 if answer_outlasts_chat(request, action) {
-                    use crate::pull_request_signals::shell_quote;
+                    use crate::process::shell_quote;
                     return Err(format!(
                         "The answer {action} is kept for later chats too, so it can't be given in this console. Choose one that ends with this chat, or run `cagents agent answer {id} {} {}` in a terminal you opened yourself.",
                         shell_quote(request_id),
