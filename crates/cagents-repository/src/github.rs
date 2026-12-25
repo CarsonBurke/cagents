@@ -355,6 +355,19 @@ pub struct PullRequest {
     pub checks_read_at: Option<u64>,
 }
 
+impl PullRequest {
+    /// `read`, which it came with, as it vouches for these checks: they can
+    /// be from an earlier one.
+    pub fn read_with_checks(&self, read: crate::work::Read) -> crate::work::Read {
+        crate::work::Read {
+            checks_at_unix_ms: self
+                .checks_read_at
+                .map_or(read.checks_at_unix_ms, |at| at.min(read.checks_at_unix_ms)),
+            ..read
+        }
+    }
+}
+
 /// An open pull request numbered `number`, for tests here and in the UI crate.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -2183,12 +2196,18 @@ impl<E: ProcessExecutor> GitHubService<E> {
         cancellation: &CancellationToken,
     ) -> Result<Vec<PullRequest>, GitHubError> {
         let command = self.list_command(request);
+        let started_at = polling::now();
         let output = self.run_checked(&command, &request.repository, cancellation)?;
         let pull_requests = attach_process(
             parse_pull_request_list(&output.stdout, &request.repository),
             &output,
         )?;
-        record_discovered_pull_requests(&request.repository, &pull_requests, cancellation);
+        record_discovered_pull_requests(
+            &request.repository,
+            &pull_requests,
+            started_at,
+            cancellation,
+        );
         Ok(pull_requests)
     }
 
@@ -2199,6 +2218,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
     ) -> Result<PullRequest, GitHubError> {
         key.validate()?;
         let command = self.view_command(key);
+        let started_at = polling::now();
         let output = self.run_checked(&command, &key.repository, cancellation)?;
         let pull_request =
             attach_process(parse_pull_request(&output.stdout, &key.repository), &output)?;
@@ -2211,7 +2231,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 process: output,
             });
         }
-        record_discovered_pull_requests(&key.repository, [&pull_request], cancellation);
+        record_discovered_pull_requests(&key.repository, [&pull_request], started_at, cancellation);
         Ok(pull_request)
     }
 
@@ -2533,6 +2553,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             // known successful result.
             let normalization_token = CancellationToken::new();
             let view = self.view_command(&key);
+            let started_at = polling::now();
             let (pull_request, normalization_warning) =
                 match self.execute(&view, &normalization_token) {
                     Ok(output) if output.success => {
@@ -2541,6 +2562,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                                 record_discovered_pull_requests(
                                     &request.repository,
                                     [&pull_request],
+                                    started_at,
                                     &normalization_token,
                                 );
                                 (Some(pull_request), None)
@@ -2985,6 +3007,7 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
         if let Some(cursor) = cursor {
             variables.push(("cursor", cursor.into()));
         }
+        let started_at = polling::now();
         let data = self.graphql(repository, &query, variables, cancellation)?;
         let connection: Connection<serde_json::Value> =
             decode_value(data.pointer("/repository/pullRequests").ok_or_else(|| {
@@ -3006,7 +3029,7 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
             BROWSING_CHECKS_WAIT,
             cancellation,
         );
-        record_discovered_pull_requests(repository, &pull_requests, cancellation);
+        record_discovered_pull_requests(repository, &pull_requests, started_at, cancellation);
         Ok(PullRequestPage {
             pull_requests,
             next_cursor: next,
@@ -3585,17 +3608,25 @@ pub(crate) fn decode_browser_pull_request(
     Ok(pull_request)
 }
 
+/// Shares `pull_requests`, asked for at `asked_at` in Unix seconds, with other
+/// readers. A change GitHub saw since may not be in them.
 fn record_discovered_pull_requests<'a>(
     repository: &GitHubRepoKey,
     pull_requests: impl IntoIterator<Item = &'a PullRequest>,
+    asked_at: u64,
     cancellation: &CancellationToken,
 ) {
     let items: Vec<&PullRequest> = pull_requests.into_iter().collect();
     if items.is_empty() {
         return;
     }
-    branch_heads::record_discovered_pull_requests(repository, items.iter().copied(), cancellation);
-    numbered::record_discovered_pull_requests(repository, items, cancellation);
+    branch_heads::record_discovered_pull_requests(
+        repository,
+        items.iter().copied(),
+        asked_at,
+        cancellation,
+    );
+    numbered::record_discovered_pull_requests(repository, items, asked_at, cancellation);
 }
 
 fn validate_pull_request(

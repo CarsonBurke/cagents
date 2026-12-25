@@ -2157,8 +2157,13 @@ impl Cagents {
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let github = GitHubService::system("gh");
-                let (availability, binding) =
-                    load_repository_github(&snapshot.repository, &github, true, &cancellation);
+                let (availability, binding) = load_repository_github(
+                    &snapshot.repository,
+                    &snapshot.worktrees,
+                    &github,
+                    true,
+                    &cancellation,
+                );
                 let archived = if let GitHubAvailability::Ready {
                     repository_key,
                     pull_requests,

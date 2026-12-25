@@ -345,6 +345,7 @@ pub(super) fn load_repository(
     let repository = loaded.repository.as_ref().expect("a Git project");
     (loaded.github, loaded.review_binding) = load_repository_github(
         repository,
+        &loaded.worktrees,
         &GitHubService::system("gh"),
         false,
         &cancellation,
@@ -449,6 +450,7 @@ pub(super) fn load_repository_checkout(
 /// reads both.
 pub(super) fn load_repository_github(
     repository: &RepositoryInfo,
+    worktrees: &[(WorktreeRecord, Option<StatusSnapshot>)],
     github: &GitHubService<impl crate::repository::ProcessExecutor>,
     revalidate: bool,
     cancellation: &CancellationToken,
@@ -466,9 +468,14 @@ pub(super) fn load_repository_github(
         };
     let mut binding =
         review_request_ui::RepositoryBinding::from_remotes(&repository.selected_path, &remotes);
+    let checked_out = worktrees
+        .iter()
+        .filter_map(|(record, _)| record.branch.as_deref()?.strip_prefix("refs/heads/"))
+        .collect::<Vec<_>>();
     let read = github.read_repository(
         &repository.selected_path,
         &remotes,
+        &checked_out,
         revalidate,
         cancellation,
     );

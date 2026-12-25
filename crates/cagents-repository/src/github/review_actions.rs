@@ -21,6 +21,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             let query = format!(
                 "query($owner:String!,$name:String!,$number:Int!){{repository(owner:$owner,name:$name){{pullRequest(number:$number){{{BROWSER_PULL_REQUEST_FIELDS}}}}}}}"
             );
+            let started_at = polling::now();
             let data = self.graphql_allowing_not_found(
                 repository,
                 &query,
@@ -49,7 +50,12 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 BROWSING_CHECKS_WAIT,
                 cancellation,
             );
-            super::record_discovered_pull_requests(repository, &pull_requests, cancellation);
+            super::record_discovered_pull_requests(
+                repository,
+                &pull_requests,
+                started_at,
+                cancellation,
+            );
             return Ok(PullRequestPage {
                 pull_requests,
                 next_cursor: None,
@@ -69,6 +75,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         if let Some(cursor) = cursor {
             variables.push(("cursor", cursor.into()));
         }
+        let started_at = polling::now();
         let data = self.graphql(repository, &query, variables, cancellation)?;
         let connection: Connection<serde_json::Value> =
             decode_value(data.get("search").ok_or_else(|| {
@@ -90,7 +97,12 @@ impl<E: ProcessExecutor> GitHubService<E> {
             BROWSING_CHECKS_WAIT,
             cancellation,
         );
-        super::record_discovered_pull_requests(repository, &pull_requests, cancellation);
+        super::record_discovered_pull_requests(
+            repository,
+            &pull_requests,
+            started_at,
+            cancellation,
+        );
         Ok(PullRequestPage {
             pull_requests,
             next_cursor: next,
