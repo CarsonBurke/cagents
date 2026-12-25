@@ -112,7 +112,8 @@ const TURN_TO_MOVE: Duration = Duration::from_secs(30);
 const TRIES: u8 = 3;
 /// How long the request to go on waits for a window to send what the person
 /// lined up, once nothing else keeps it. One that can't send it, as one whose
-/// person has to act first, doesn't keep the work stopped for good.
+/// person has to act first, doesn't keep the work stopped for good, nor does
+/// one that closed and may not come back.
 const FOLLOW_UP_FIRST: Duration = Duration::from_secs(5 * 60);
 
 /// What the person is told where they chose an account for a conversation.
@@ -1829,6 +1830,8 @@ impl<'a> Attempt<'a> {
                 ..Outcome::after(After::Over)
             };
         }
+        // A window can have gone away with what it held since the look above.
+        followups.carry_over(chat, successor);
         let why = match picked {
             Some(Cause::SignIn) => chat::CONTINUE_SIGNED_OUT,
             _ if self.wait.waits_for_usage() => chat::CONTINUE_ON_ACCOUNT,
@@ -3020,8 +3023,8 @@ pub(in crate::host) fn wrote(host: &SharedHost, chat: TerminalId) -> bool {
 /// where that is `newly` so, or one message more. Written since a limit stopped
 /// the conversation, that comes instead of its turn.
 pub(in crate::host) fn lined_up(host: &SharedHost, chat: TerminalId, newly: bool) {
-    // A window that shows where the conversation moved to says again what it
-    // held before.
+    // A window that shows where the conversation moved to, or that is back,
+    // says again what it held before.
     if newly && host.held_followups().expects(chat) {
         return;
     }

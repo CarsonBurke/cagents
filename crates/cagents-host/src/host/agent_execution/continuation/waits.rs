@@ -754,7 +754,7 @@ fn person_first(host: &SharedHost, chat: TerminalId, since: u64, now: u64) -> Op
     let until = after(since, FOLLOW_UP_FIRST);
     let at = match host.held_followups().lined_up(chat) {
         LinedUp::No => return None,
-        LinedUp::Held => until,
+        LinedUp::Held | LinedUp::Away => until,
         LinedUp::Coming(left) => after(now, left).min(until),
     };
     (now < until).then_some(at)
@@ -943,6 +943,7 @@ impl Attempt<'_> {
             if let Some(moving) = &mut self.continuations.state().moving {
                 moving.successor = Some(session.id);
             }
+            self.host.held_followups().carry_over(from, session.id);
         }
         self.hold_mail(session.id);
         self.chat = session.id;

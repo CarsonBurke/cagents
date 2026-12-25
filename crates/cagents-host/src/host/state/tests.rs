@@ -4938,7 +4938,7 @@ fn follow_ups_are_lined_up_until_the_last_window_has_sent_them() {
     held.set_held(chat, 12, true);
     held.set_held(chat, 12, false);
     assert_eq!(held.lined_up(chat), LinedUp::Held);
-    held.release_client(11);
+    held.set_held(chat, 11, false);
     assert!(matches!(held.lined_up(chat), LinedUp::Coming(_)));
     assert!(
         !held.expects(chat),
@@ -4953,6 +4953,40 @@ fn follow_ups_are_lined_up_until_the_last_window_has_sent_them() {
     held.expect(next, Duration::ZERO);
     assert!(!held.expects(next));
     assert_eq!(held.lined_up(next), LinedUp::No);
+}
+
+#[test]
+fn a_window_that_goes_away_keeps_its_follow_ups_lined_up_until_one_lets_them_go() {
+    let host = HostLock::new(test_host());
+    let held = host.held_followups();
+    let [chat, next] = [(); 2].map(|()| TerminalId::new());
+    held.set_held(chat, 11, true);
+    held.set_held(chat, 12, true);
+    assert!(held.release_client(12));
+    assert_eq!(held.lined_up(chat), LinedUp::Held, "another still has them");
+    assert!(held.release_client(11));
+    assert!(!held.is_held(chat), "messages needn't wait for it");
+    assert_eq!(held.lined_up(chat), LinedUp::Away);
+
+    // Also where the conversation goes on in another process.
+    held.carry_over(chat, next);
+    assert_eq!(held.lined_up(chat), LinedUp::No);
+    assert_eq!(held.lined_up(next), LinedUp::Away);
+    held.carry_over(chat, next);
+    held.carry_over(next, next);
+    assert_eq!(held.lined_up(next), LinedUp::Away);
+
+    // Back, it says again what it held, and then sends that.
+    held.set_held(next, 13, true);
+    assert!(held.expects(next));
+    assert_eq!(held.lined_up(next), LinedUp::Held);
+    held.set_held(next, 13, false);
+    assert!(!held.expects(next));
+    assert!(matches!(held.lined_up(next), LinedUp::Coming(_)));
+
+    // One that holds nothing leaves nothing behind.
+    assert!(!held.release_client(13));
+    assert!(matches!(held.lined_up(next), LinedUp::Coming(_)));
 }
 
 #[test]

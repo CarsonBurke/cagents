@@ -596,6 +596,19 @@ impl Limited {
         .unwrap();
     }
 
+    /// The window closes, with whatever it holds, and what it sent last has
+    /// long arrived.
+    fn close_window(&self) {
+        self.host.lock().unwrap().unregister_client(WINDOW);
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+
+    /// It is open again and shows the conversation in `chat`.
+    fn open_window(&self, chat: TerminalId) {
+        self.host.lock().unwrap().register_client(WINDOW);
+        self.show(chat);
+    }
+
     /// The conversation waits for its own account, and a window holds what the
     /// person lined up before that ran out.
     fn waiting_behind_a_follow_up() -> Self {
@@ -2180,6 +2193,107 @@ fn a_follow_up_a_window_never_sends_stops_holding_the_old_task_back() {
     gave_way(FOLLOW_UP_FIRST - Duration::from_secs(30));
     chat.assert_rests();
     gave_way(FOLLOW_UP_FIRST);
+    chat.assert_goes_on_where_it_is();
+}
+
+/// A window that closed still has the message, and sends it once it is open
+/// again. That is nothing the person wrote since the limit.
+#[test]
+fn a_message_lined_up_in_a_closed_window_goes_ahead_once_it_is_open_again() {
+    if isolated("host::agent_execution::continuation::tests::a_message_lined_up_in_a_closed_window_goes_ahead_once_it_is_open_again").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_behind_a_follow_up();
+    let id = chat.chat.id;
+    chat.close_window();
+    chat.account_is_back();
+    chat.assert_rests();
+    chat.open_window(id);
+    chat.window_holds(true);
+    chat.assert_rests();
+    assert!(chat.wait().is_some(), "it says only what it held before");
+    chat.window_holds(false);
+    chat.prompt(id, "the lined up message");
+    eventually("the wait ending", || {
+        chat.scan();
+        chat.wait().is_none()
+    });
+    let handle = chat.handle(id);
+    eventually("its turn ending", || handle.is_idle());
+    chat.assert_stays(2);
+    assert!(chat.prompts()[1].contains("the lined up message"));
+}
+
+/// Where no window comes back, the old turn is finished all the same.
+#[test]
+fn a_message_in_a_window_that_stays_closed_holds_the_old_task_back_only_so_long() {
+    if isolated("host::agent_execution::continuation::tests::a_message_in_a_window_that_stays_closed_holds_the_old_task_back_only_so_long").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_behind_a_follow_up();
+    chat.close_window();
+    chat.account_is_back();
+    chat.assert_rests();
+    let gave_way = |ago: Duration| {
+        chat.continuations().continuations().gave_way_for(ago);
+        chat.look_now();
+    };
+    gave_way(FOLLOW_UP_FIRST - Duration::from_secs(30));
+    chat.assert_rests();
+    gave_way(FOLLOW_UP_FIRST);
+    chat.assert_goes_on_where_it_is();
+}
+
+/// The same under another account, where the conversation has a new process.
+#[test]
+fn a_message_in_a_closed_window_goes_first_across_a_move() {
+    if isolated("host::agent_execution::continuation::tests::a_message_in_a_closed_window_goes_first_across_a_move").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    chat.keep_here(true);
+    chat.window_holds(true);
+    chat.run_out();
+    chat.close_window();
+    chat.keep_here(false);
+    let successor = chat.assert_moved();
+    // As when the time an open window has to say it again is over.
+    chat.host.held_followups().expect(successor, Duration::ZERO);
+    chat.assert_rests();
+    chat.open_window(successor);
+    chat.window_holds_for(successor, true);
+    chat.assert_rests();
+    chat.window_holds_for(successor, false);
+    chat.prompt(successor, "the lined up message");
+    eventually("the wait ending", || {
+        chat.scan();
+        chat.wait().is_none()
+    });
+    let handle = chat.handle(successor);
+    eventually("its turn ending", || handle.is_idle());
+    for _ in 0..3 {
+        chat.scan();
+    }
+    let prompts = chat.prompts();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[1].contains("the lined up message"), "{prompts:?}");
+}
+
+/// Start, pressed after the window closed, doesn't wait for it.
+#[test]
+fn start_goes_ahead_of_what_a_closed_window_has() {
+    if isolated(
+        "host::agent_execution::continuation::tests::start_goes_ahead_of_what_a_closed_window_has",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting_behind_a_follow_up();
+    chat.close_window();
+    chat.account_is_back();
+    chat.assert_rests();
+    chat.plan(Some(LimitWaitChange::Start));
     chat.assert_goes_on_where_it_is();
 }
 

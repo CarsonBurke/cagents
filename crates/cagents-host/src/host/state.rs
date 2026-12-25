@@ -152,6 +152,10 @@ struct HeldFollowups {
     /// The conversations no window may hold anything for now, whose follow-ups
     /// are still on their way.
     coming: BTreeMap<TerminalId, Coming>,
+    /// The conversations a window held follow-ups for as it went away, by
+    /// closing or losing its connection. It keeps them, and sends them once it
+    /// is back.
+    away: BTreeSet<TerminalId>,
 }
 
 struct Coming {
@@ -167,6 +171,8 @@ struct Coming {
 pub(in crate::host) enum LinedUp {
     No,
     Held,
+    /// The window that held it went away with it, and may come back.
+    Away,
     /// No window holds it now, but it may arrive for this much longer.
     Coming(Duration),
 }
@@ -219,6 +225,9 @@ impl SharedHeldFollowups {
         }) {
             return LinedUp::Held;
         }
+        if held.away.contains(&chat_id) {
+            return LinedUp::Away;
+        }
         held.coming
             .get(&chat_id)
             .map(|coming| coming.until.saturating_duration_since(Instant::now()))
@@ -233,13 +242,24 @@ impl SharedHeldFollowups {
     }
 
     /// Whether a window that says now that it holds follow-ups for `chat_id`
-    /// can mean those it held before the conversation moved there.
+    /// can mean those it held before the conversation moved there, or before
+    /// the window went away.
     pub(in crate::host) fn expects(&self, chat_id: TerminalId) -> bool {
-        self.0
-            .lock()
-            .coming
-            .get(&chat_id)
-            .is_some_and(|coming| coming.moved && coming.until > Instant::now())
+        let held = self.0.lock();
+        held.away.contains(&chat_id)
+            || held
+                .coming
+                .get(&chat_id)
+                .is_some_and(|coming| coming.moved && coming.until > Instant::now())
+    }
+
+    /// The conversation in `from` goes on in `to`, and so does what a window
+    /// went away with.
+    pub(in crate::host) fn carry_over(&self, from: TerminalId, to: TerminalId) {
+        let mut map = self.0.lock();
+        if map.away.remove(&from) {
+            map.away.insert(to);
+        }
     }
 
     pub(in crate::host) fn set_held(
@@ -260,6 +280,8 @@ impl SharedHeldFollowups {
             map.holders.remove(&chat_id);
         }
         if released && client != super::agent_execution::EXECUTION_CLIENT {
+            // A window that came back lets go of what it went away with too.
+            map.away.remove(&chat_id);
             map.comes(chat_id, Self::SENDING, false);
         }
         released
@@ -274,11 +296,9 @@ impl SharedHeldFollowups {
             }
             !holders.is_empty()
         });
-        for chat_id in &released {
-            // What it sent last can still be on its way in.
-            map.comes(*chat_id, Self::SENDING, false);
-        }
-        !released.is_empty()
+        let any = !released.is_empty();
+        map.away.extend(released);
+        any
     }
 
     #[cfg(test)]
@@ -286,6 +306,7 @@ impl SharedHeldFollowups {
         let mut map = self.0.lock();
         map.holders.remove(&chat_id);
         map.coming.remove(&chat_id);
+        map.away.remove(&chat_id);
     }
 }
 
