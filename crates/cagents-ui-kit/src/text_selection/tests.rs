@@ -160,6 +160,7 @@ impl Preview {
         self.release(to);
     }
 
+    /// `letter` with the platform's command key: Ctrl, or Cmd on macOS.
     fn command(&mut self, letter: &str) {
         let key = keyboard::Key::Character(letter.into());
         self.send(Event::Keyboard(keyboard::Event::KeyPressed {
@@ -169,7 +170,7 @@ impl Preview {
                 keyboard::key::NativeCode::Unidentified,
             ),
             location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::CTRL,
+            modifiers: keyboard::Modifiers::COMMAND,
             text: None,
             repeat: false,
         }));
@@ -196,7 +197,7 @@ impl Preview {
             .screenshot(Size::new(480, 600), 1.0, cosmic::iced::Color::TRANSPARENT)
     }
 
-    /// What Ctrl+C copies now, if anything.
+    /// What the copy chord copies now, if anything.
     fn copied(&mut self) -> Option<String> {
         let before = self.clipboard.0.len();
         self.command("c");
@@ -623,7 +624,7 @@ fn plain_text_is_selected_on_the_line_that_was_pressed() {
                     keyboard::key::NativeCode::Unidentified,
                 ),
                 location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::CTRL,
+                modifiers: keyboard::Modifiers::COMMAND,
                 text: None,
                 repeat: false,
             }),
