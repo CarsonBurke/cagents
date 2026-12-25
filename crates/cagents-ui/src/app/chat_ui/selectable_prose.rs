@@ -1,11 +1,12 @@
 //! Owned selectable rich text: selection uses the same shaped paragraph as prose.
 use super::*;
+use crate::text_selection::links::{self, StopFocus, enclosing, shaped_lines};
 use crate::text_selection::{hit, keyboard_owner, paint_find_marks, paint_ranges};
 use iced::advanced::Renderer as _;
 use iced::advanced::text::{Paragraph, Renderer as TextRenderer};
 use iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, mouse, renderer,
-    widget::{Id, Tree, operation, tree},
+    widget::{Id, Tree, tree},
 };
 use iced::widget::text::{Span, Wrapping};
 use iced::{Event, Point, Rectangle, Size};
@@ -107,16 +108,8 @@ impl LinesOf {
     }
 }
 
-/// One link among the text, however many spans and lines it takes.
-#[derive(Clone)]
-struct LinkStop {
-    id: Id,
-    spans: std::ops::Range<usize>,
-    bytes: std::ops::Range<usize>,
-    uri: markdown::Uri,
-    /// What a pull request link's card says.
-    tip: Option<Arc<pull_request_links::LinkTip>>,
-}
+/// One link among the text, and what a pull request link's card says.
+type LinkStop = links::LinkStop<markdown::Uri, Option<Arc<pull_request_links::LinkTip>>>;
 
 /// The links of `spans`, in reading order. A pull request's glyph and its
 /// label are one link.
@@ -153,70 +146,12 @@ fn link_stops(
             id: Id::unique(),
             spans: index..end,
             bytes: start..offset,
-            uri,
+            link: uri,
             tip: tip.map(|(_, tip)| tip.clone()),
         });
         index = end;
     }
     stops
-}
-
-/// The bounds of each of `stops` on every line of `paragraph` it is on.
-fn shaped_lines(paragraph: &ParagraphBuffer, stops: &[LinkStop]) -> Vec<Vec<Rectangle>> {
-    let mut lines = vec![Vec::new(); stops.len()];
-    for run in paragraph.buffer().layout_runs() {
-        let mut row: Vec<(usize, f32, f32)> = Vec::new();
-        for glyph in run.glyphs {
-            let at = stops.partition_point(|stop| stop.spans.end <= glyph.metadata);
-            if !stops
-                .get(at)
-                .is_some_and(|stop| stop.spans.contains(&glyph.metadata))
-            {
-                continue;
-            }
-            let left = glyph.x.min(glyph.x + glyph.w);
-            let right = glyph.x.max(glyph.x + glyph.w);
-            match row.iter_mut().find(|(stop, ..)| *stop == at) {
-                Some((_, start, end)) => {
-                    *start = start.min(left);
-                    *end = end.max(right);
-                }
-                None => row.push((at, left, right)),
-            }
-        }
-        for (at, left, right) in row {
-            lines[at].push(Rectangle::new(
-                Point::new(left, run.line_top),
-                Size::new((right - left).max(1.0), run.line_height),
-            ));
-        }
-    }
-    lines
-}
-
-/// What holds all of `lines`.
-fn enclosing(lines: &[Rectangle]) -> Option<Rectangle> {
-    lines.iter().copied().reduce(|all, line| all.union(&line))
-}
-
-/// One link's hold on the keyboard, among those of its text.
-struct StopFocus<'a> {
-    focused: &'a mut Option<usize>,
-    index: usize,
-}
-
-impl operation::Focusable for StopFocus<'_> {
-    fn is_focused(&self) -> bool {
-        *self.focused == Some(self.index)
-    }
-    fn focus(&mut self) {
-        *self.focused = Some(self.index);
-    }
-    fn unfocus(&mut self) {
-        if *self.focused == Some(self.index) {
-            *self.focused = None;
-        }
-    }
 }
 
 #[derive(Default)]
@@ -667,57 +602,21 @@ impl State {
             .as_ref()
             .and_then(|link| link.from.as_ref())
             .and_then(|from| old.iter().find(|stop| stop.id == *from).cloned());
-        // The same link where it was, or else the next one to the same
-        // address: closing `**bold**` moves all the text after it. Both are in
-        // reading order.
-        let mut kept = vec![false; stops.len()];
-        let mut left: std::collections::HashMap<_, std::collections::VecDeque<_>> =
-            std::collections::HashMap::new();
-        let mut unread = stops.iter_mut().zip(&mut kept).peekable();
-        for old in &old {
-            while unread
-                .next_if(|(stop, _)| stop.bytes.start < old.bytes.start)
-                .is_some()
-            {}
-            let in_place = unread
-                .next_if(|(stop, _)| stop.bytes.start == old.bytes.start && stop.uri == old.uri);
-            if let Some((stop, kept)) = in_place {
-                stop.id = old.id.clone();
-                *kept = true;
-            } else {
-                left.entry(&old.uri).or_default().push_back(&old.id);
-            }
-        }
-        for (stop, _) in stops.iter_mut().zip(kept).filter(|(_, kept)| !kept) {
-            if let Some(id) = left.get_mut(&stop.uri).and_then(|ids| ids.pop_front()) {
-                stop.id = id.clone();
-            }
-        }
+        links::keep_ids(&old, &mut stops);
         self.stops = stops;
         if let Some(stop) = focused {
-            self.focused_link = self.stop_near(&stop);
+            self.focused_link = links::near(&self.stops, &stop);
         }
         if let Some(stop) = opener
             && self.stop_index(&stop.id).is_none()
         {
             self.link = None;
-            self.focused_link = self.stop_near(&stop);
+            self.focused_link = links::near(&self.stops, &stop);
         }
     }
 
     fn stop_index(&self, id: &Id) -> Option<usize> {
-        self.stops.iter().position(|stop| stop.id == *id)
-    }
-
-    /// `stop` as the text now has it, or the link nearest before where it
-    /// was, or else the first.
-    fn stop_near(&self, stop: &LinkStop) -> Option<usize> {
-        self.stop_index(&stop.id).or_else(|| {
-            let after = self
-                .stops
-                .partition_point(|other| other.bytes.start <= stop.bytes.start);
-            (!self.stops.is_empty()).then(|| after.saturating_sub(1))
-        })
+        links::position(&self.stops, id)
     }
 
     /// The bounds of each link on every line it is on, in the text's frame.
@@ -854,20 +753,7 @@ impl State {
         else {
             return;
         };
-        for line in lines {
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: (*line + origin).expand(design::BORDER_WIDTH),
-                    border: iced::Border {
-                        color: design::accent_color(theme),
-                        width: design::BORDER_WIDTH,
-                        radius: design::RADIUS_XS.into(),
-                    },
-                    ..Default::default()
-                },
-                iced::Color::TRANSPARENT,
-            );
-        }
+        links::draw_focus(renderer, theme, lines, origin);
     }
 
     /// The bounds of the hovered link on the visual line under `position`, in
@@ -1457,7 +1343,7 @@ impl Selectable {
         if let Some(stop) = state.stops.get(index) {
             shell.publish(action(Action::OpenSharedDocument(
                 self.target,
-                stop.uri.clone(),
+                stop.link.clone(),
             )));
         }
     }
@@ -2015,7 +1901,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                         .map(|span| span.text.as_ref())
                         .collect::<String>(),
                 });
-                link.set_url(stop.uri.to_string());
+                link.set_url(stop.link.to_string());
                 link.add_action(A11yAction::Focus);
                 link.add_action(A11yAction::Click);
                 if stop.tip.is_some() {
