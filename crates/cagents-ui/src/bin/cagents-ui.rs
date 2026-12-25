@@ -862,6 +862,9 @@ fn open(
         command.args(std::env::args_os().skip(1));
         return Err(command.exec().into());
     }
+    if let Some(how) = &inherited.crashed {
+        tracing::warn!(%how, "this window's program is started again");
+    }
     // A keeper speaks with every program of its window, also with one that
     // takes nothing over.
     let keeper = inherited.wayland.is_some();

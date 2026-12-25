@@ -16,7 +16,7 @@ use std::{
         unix::net::UnixStream,
     },
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -33,6 +33,10 @@ pub const VARIABLE: &str = "CAGENTS_WINDOW_KEEPER";
 /// failed: the run of the service, by process number, that it doesn't try to
 /// follow once more.
 pub const TRIED: &str = "CAGENTS_WINDOW_TRIED";
+
+/// Set for a window's program that is started because the one before it
+/// crashed: how, in one clause.
+pub const AFTER_CRASH: &str = "CAGENTS_WINDOW_CRASHED";
 
 /// More than any window has to say at once. Hearing more ends the
 /// conversation.
@@ -181,10 +185,12 @@ impl Word {
 
 /// Says words, whole ones from any thread.
 #[derive(Clone)]
-pub struct Speaker {
-    socket: Arc<UnixStream>,
-    /// Held for as long as one word takes.
-    turn: Arc<Mutex<()>>,
+pub struct Speaker(Arc<Line>);
+
+struct Line {
+    socket: UnixStream,
+    /// Held while a word is said.
+    turn: Mutex<()>,
 }
 
 impl fmt::Debug for Speaker {
@@ -211,28 +217,32 @@ impl Speaker {
                 "a window has too much to say",
             ));
         }
-        let _turn = self
-            .turn
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        send_with_fds_until(&self.socket, &bytes, descriptors, Instant::now() + PATIENCE).map_err(
-            |error| {
-                self.hang_up();
-                io::Error::other(error)
-            },
-        )
+        let _turn = self.turn();
+        let until = Instant::now() + PATIENCE;
+        send_with_fds_until(&self.0.socket, &bytes, descriptors, until).map_err(|error| {
+            self.hang_up();
+            io::Error::other(error)
+        })
     }
 
     /// This end of the conversation, for another process to go on with. What a
     /// [`Listener`] has read by then, heard or not, stays with it.
     pub fn share(&self) -> io::Result<UnixStream> {
-        self.socket.try_clone()
+        let _turn = self.turn();
+        self.0.socket.try_clone()
     }
 
     /// Ends the conversation: the other end hears nothing more, and
-    /// [`Listener::hear`] here ends too, as does a word that is being said.
+    /// [`Listener::hear`] here ends too. A word that is being said is cut off.
     pub fn hang_up(&self) {
-        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        let _ = self.0.socket.shutdown(std::net::Shutdown::Both);
+    }
+
+    fn turn(&self) -> MutexGuard<'_, ()> {
+        self.0
+            .turn
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 }
 
@@ -263,10 +273,10 @@ pub fn pair() -> io::Result<(UnixStream, UnixStream)> {
 
 /// Both halves of one end.
 pub fn on(socket: UnixStream) -> io::Result<(Speaker, Listener)> {
-    let speaker = Speaker {
-        socket: Arc::new(socket.try_clone()?),
-        turn: Arc::default(),
-    };
+    let speaker = Speaker(Arc::new(Line {
+        socket: socket.try_clone()?,
+        turn: Mutex::new(()),
+    }));
     Ok((
         speaker,
         Listener {
@@ -352,8 +362,10 @@ impl Listener {
             Ok(None) => return false,
             Ok(Some(0)) => self.ended = true,
             Ok(Some(count)) => {
-                self.unread.extend_from_slice(&buffer[..count]);
-                if self.unread.len() > MOST_BYTES {
+                let read = &buffer[..count];
+                self.unread.extend_from_slice(read);
+                // A word that has ended may have the next ones behind it.
+                if self.unread.len() > MOST_BYTES && !read.contains(&b'\n') {
                     tracing::warn!("a window's words don't end");
                     self.ended = true;
                 }
@@ -376,11 +388,13 @@ pub struct Inherited {
     pub words: Option<UnixStream>,
     /// See [`TRIED`].
     pub tried: Option<u32>,
+    /// See [`AFTER_CRASH`].
+    pub crashed: Option<String>,
 }
 
 impl Inherited {
-    /// Takes what [`VARIABLE`] and [`TRIED`] say, once: nothing this program
-    /// starts sees them.
+    /// Takes what [`VARIABLE`], [`TRIED`] and [`AFTER_CRASH`] say, once:
+    /// nothing this program starts sees them.
     ///
     /// # Safety
     ///
@@ -394,6 +408,7 @@ impl Inherited {
             value
         };
         let tried = take(TRIED).and_then(|run| run.parse().ok());
+        let crashed = take(AFTER_CRASH);
         let (wayland, words) = take(VARIABLE).as_deref().map(numbers).unwrap_or_default();
         // A number that isn't a socket was meant for another program.
         let adopt = |number: Option<RawFd>| {
@@ -407,6 +422,20 @@ impl Inherited {
             wayland: adopt(wayland),
             words: adopt(words).map(UnixStream::from),
             tried,
+            crashed,
+        }
+    }
+
+    /// Lets the program this process becomes with `command` take it instead.
+    pub fn hand_on(self, command: &mut std::process::Command) {
+        if let Some(tried) = self.tried {
+            command.env(TRIED, tried.to_string());
+        }
+        if let Some(crashed) = self.crashed {
+            command.env(AFTER_CRASH, crashed);
+        }
+        if self.wayland.is_some() || self.words.is_some() {
+            pass(command, self.wayland, self.words.map(OwnedFd::from));
         }
     }
 }
@@ -458,19 +487,26 @@ unsafe fn owned(number: RawFd) -> OwnedFd {
 /// drop it then: as long as it lives the other end doesn't hear the program's
 /// end.
 pub fn inherit(command: &mut std::process::Command, words: UnixStream) {
-    use std::os::unix::process::CommandExt as _;
+    pass(command, None, Some(words.into()));
+}
 
-    let words = OwnedFd::from(words).into_raw_fd();
-    command.env(VARIABLE, format!(",{words}"));
-    // SAFETY: the hook only calls fcntl. The descriptor belongs to `command`
-    // from here on, which closes it when it is dropped.
-    let owned = unsafe { OwnedFd::from_raw_fd(words) };
+fn pass(command: &mut std::process::Command, wayland: Option<OwnedFd>, words: Option<OwnedFd>) {
+    use std::os::{fd::AsRawFd as _, unix::process::CommandExt as _};
+
+    let number = |fd: &Option<OwnedFd>| {
+        fd.as_ref()
+            .map_or_else(String::new, |fd| fd.as_raw_fd().to_string())
+    };
+    command.env(VARIABLE, format!("{},{}", number(&wayland), number(&words)));
+    let owned = [wayland, words];
+    // SAFETY: the hook only calls fcntl. The descriptors belong to `command`
+    // from here on, which closes them when it is dropped.
     unsafe {
         command.pre_exec(move || {
-            use std::os::fd::AsRawFd as _;
-
-            if libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, 0) == -1 {
-                return Err(io::Error::last_os_error());
+            for fd in owned.iter().flatten() {
+                if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         });
@@ -749,6 +785,47 @@ mod tests {
     }
 
     #[test]
+    fn hanging_up_cuts_off_a_word_nobody_hears() {
+        let (one, _other) = pair().unwrap();
+        let (speaker, _) = on(one).unwrap();
+        let stalled = speaker.clone();
+        let facts = Facts::from_iter([("undo".to_owned(), "x".repeat(8 << 20).into())]);
+        let says = std::thread::spawn(move || stalled.say(Word::Gone(facts)));
+        // More than a socket takes, so it's still being said.
+        while !says.is_finished() && speaker.0.turn.try_lock().is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let since = Instant::now();
+        speaker.hang_up();
+        assert!(says.join().unwrap().is_err());
+        assert!(since.elapsed() < PATIENCE / 2);
+    }
+
+    #[test]
+    fn a_word_as_large_as_may_be_doesnt_end_the_words() {
+        let (one, other) = pair().unwrap();
+        let (_, mut listener) = on(other).unwrap();
+        let empty = Facts::from_iter([("undo".to_owned(), "".into())]);
+        let most = MOST_BYTES - Word::Gone(empty).line(0).unwrap().len();
+        let facts = Facts::from_iter([("undo".to_owned(), "x".repeat(most).into())]);
+        let largest = Word::Gone(facts.clone()).line(0).unwrap();
+        assert_eq!(largest.len(), MOST_BYTES);
+        // It counts by itself, whatever is read along with it.
+        let ready = || Word::Ready.line(0).unwrap();
+        let line = [ready(), largest, ready()].concat();
+        let says = std::thread::spawn(move || {
+            (&one).write_all(&line).unwrap();
+            one
+        });
+        assert_eq!(heard(&mut listener).0, Word::Ready);
+        assert_eq!(heard(&mut listener).0, Word::Gone(facts));
+        assert_eq!(heard(&mut listener).0, Word::Ready);
+        let (speaker, _) = on(says.join().unwrap()).unwrap();
+        speaker.say(Word::Show).unwrap();
+        assert_eq!(heard(&mut listener).0, Word::Show);
+    }
+
+    #[test]
     fn the_variable_names_two_descriptors_or_one() {
         assert_eq!(numbers("6,7"), (Some(6), Some(7)));
         assert_eq!(numbers(",7"), (None, Some(7)));
@@ -773,6 +850,32 @@ mod tests {
         let file = std::fs::File::open("/dev/null").unwrap();
         assert!(!is_stream_socket(file.as_raw_fd()));
         assert!(!is_stream_socket(RawFd::MAX));
+    }
+
+    #[test]
+    fn a_program_hands_on_what_it_got() {
+        let (display, _compositor) = pair().unwrap();
+        let (words, _host) = pair().unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            &format!(
+                "IFS=,; for fd in ${VARIABLE}; do test -e /dev/fd/$fd && printf 'open '; done; \
+                 printf '%s %s' \"${TRIED}\" \"${AFTER_CRASH}\""
+            ),
+        ]);
+        Inherited {
+            wayland: Some(display.into()),
+            words: Some(words),
+            tried: Some(7),
+            crashed: Some("it fell over".into()),
+        }
+        .hand_on(&mut command);
+        let output = command.output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "open open 7 it fell over"
+        );
     }
 
     #[test]

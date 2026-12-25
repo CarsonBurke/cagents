@@ -106,6 +106,8 @@ pub(super) struct State {
     looks: u32,
     /// What the host calls the program asked for last.
     ask: u64,
+    /// How that one crashed, in one clause.
+    crashed: Option<String>,
     host: Option<Host>,
     watcher: Option<Speaker>,
     /// The program before, while it lives.
@@ -127,6 +129,7 @@ impl Default for State {
             step: 0,
             looks: 0,
             ask: 0,
+            crashed: None,
             host: None,
             watcher: None,
             before: None,
@@ -229,6 +232,7 @@ impl State {
         let window = self.window();
         let next = take_over::successor(wanted.program, &self.me);
         self.ask += 1;
+        self.crashed = None;
         let ask = Some(self.ask);
         let host = self.host()?;
         host.say(window)?;
@@ -319,12 +323,6 @@ impl Drop for State {
         if let Some(watcher) = self.watcher.take() {
             watcher.hang_up();
         }
-    }
-}
-
-fn say_crashed(how: Option<String>) {
-    if let Some(how) = how {
-        tracing::warn!(%how, "this window's next program failed");
     }
 }
 
@@ -533,11 +531,11 @@ impl Cagents {
                 let _ = answer.send(Answer::End);
             }
             (Stage::Leaving { answer, .. }, Some(Word::Stay(_, crashed))) => {
-                say_crashed(crashed);
                 let _ = answer.send(Answer::Stay);
+                succession.crashed = crashed;
             }
             (Stage::Asked(_), Some(Word::Stay(_, crashed))) => {
-                say_crashed(crashed);
+                succession.crashed = crashed;
                 self.successor_failed();
             }
             (_, Some(Word::End)) => return self.commit_application_exit(None),
@@ -673,6 +671,7 @@ impl Cagents {
                     let again = window_host::start_again(
                         &self.succession.me,
                         self.succession.following.tried(),
+                        self.succession.crashed.as_deref(),
                     );
                     if let Err(error) = again {
                         tracing::error!(%error, "could not start this window's program again");
