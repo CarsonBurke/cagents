@@ -397,6 +397,14 @@ impl<'a> Build<'a> {
     /// one.
     fn make(&self, want: &Want, part: &Path) -> Result<bool> {
         let path = self.folder.join(&want.file.path);
+        // A version that is here already may lack a file its list names. The
+        // whole file helps then, and repairs that version's successor.
+        if let Some(older) = &want.older
+            && let Err(error) = File::open(older)
+        {
+            tracing::warn!(file = %older.display(), %error, "a version here is not complete");
+            return Ok(false);
+        }
         let new = self.parts.join("new");
         remove_file(&new)?;
         let made = unpack(part, want.older.as_deref(), &new, want.file.size);
@@ -551,10 +559,13 @@ fn clone(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn clone(from: &Path, to: &Path) -> io::Result<()> {
+    // From `sys/clonefile.h`; `libc` does not have it.
+    const CLONE_NOFOLLOW: u32 = 1;
+
     let c_path = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
     let (from, to) = (c_path(from)?, c_path(to)?);
     // SAFETY: both paths are NUL-terminated and outlive the call.
-    if unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), libc::CLONE_NOFOLLOW) } == -1 {
+    if unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), CLONE_NOFOLLOW) } == -1 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

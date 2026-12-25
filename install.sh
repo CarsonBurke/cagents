@@ -2610,13 +2610,23 @@ if [ "$STAGE_FOR_UPGRADE" -eq 1 ]; then
 fi
 
 # Succeeds when COPY is a regular file with the same bytes as MEMBER in any of
-# the given version roots. Desktop tools can replace a link with a copy of its
-# target; such a copy carries no change of its own.
+# the given version roots, or as the background service wrote an entry. Desktop
+# tools can replace a link with a copy of its target; such a copy carries no
+# change of its own.
 is_managed_copy() {
     managed_copy=$1
     managed_member=$2
     shift 2
     [ -f "$managed_copy" ] && [ ! -L "$managed_copy" ] || return 1
+    # The first line of such an entry is the hash of the others
+    # (crates/cagents-install/src/entries.rs).
+    managed_mark=$(LC_ALL=C sed -n \
+        '1{s/^# Kept up to date by cagents until somebody changes it: \([0-9a-f]\{64\}\)$/\1/p;q;}' \
+        "$managed_copy")
+    if [ -n "$managed_mark" ]; then
+        [ "$(sed 1d "$managed_copy" | stdin_sha256)" = "$managed_mark" ]
+        return
+    fi
     managed_copy_hash=$(file_sha256 "$managed_copy")
     [ -n "$managed_copy_hash" ] || return 1
     for managed_root do

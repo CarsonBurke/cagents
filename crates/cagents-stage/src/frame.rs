@@ -110,7 +110,7 @@ fn reserve(file: &File, size: u64) -> io::Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, io::Write};
     use zstd::zstd_safe::{CCtx, CParameter, compress_bound};
 
     pub(crate) fn pack(bytes: &[u8], older: Option<&[u8]>) -> Vec<u8> {
@@ -164,6 +164,22 @@ pub(crate) mod tests {
         fs::write(at("older"), noise(12 << 20, 8)).unwrap();
         let wrong = unpack(&at("patch"), Some(&at("older")), &at("wrong"), size);
         assert!(wrong.is_err() || wrong.unwrap() != digest);
+    }
+
+    /// Patches of the largest files look back further than zstd allows when it
+    /// reads a stream.
+    #[test]
+    fn a_frame_may_look_back_a_gigabyte() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut encoder = zstd::Encoder::new(Vec::new(), 1).unwrap();
+        encoder.window_log(30).unwrap();
+        encoder.write_all(b"hello").unwrap();
+        let packed = encoder.finish().unwrap();
+        assert!(zstd::decode_all(&packed[..]).is_err());
+        let at = |name: &str| folder.path().join(name);
+        fs::write(at("piece"), packed).unwrap();
+        let digest = unpack(&at("piece"), None, &at("file"), 5).unwrap();
+        assert_eq!(digest, Digest::of(b"hello"));
     }
 
     #[test]

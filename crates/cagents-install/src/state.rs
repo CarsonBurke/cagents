@@ -26,7 +26,7 @@ pub struct State {
     /// The version being fetched or waiting to be tried out.
     pub staged: Option<Staged>,
     /// The version somebody wants this computer to run, also before the feed
-    /// offers it. It stays until that version is selected or did not work.
+    /// offers it. It stays until that version is selected, or refused for good.
     pub wanted: Option<Wanted>,
     /// The presses that were counted already.
     pub presses: Vec<String>,
@@ -37,7 +37,9 @@ pub struct State {
     pub failed: Vec<Failed>,
     /// Versions their publisher took back.
     pub withdrawn: Vec<Withdrawn>,
-    /// The highest number of a signed release status seen, so that an old one
+    /// The version that is offered only to those who want it early.
+    pub candidate: Option<String>,
+    /// The highest number of a signed status seen, so that an old one
     /// cannot be passed off as new.
     pub status_number: u64,
     /// The last look at the feed.
@@ -55,6 +57,10 @@ pub struct Staged {
     pub verified: bool,
     #[serde(default)]
     pub tried: bool,
+    /// Somebody asked for this very version, so it stays also if it is not
+    /// offered to everybody, or not any more.
+    #[serde(default)]
+    pub asked: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,7 +169,7 @@ impl State {
         self.failed.retain(|failed| failed.tree != tree.name());
     }
 
-    /// `version` is selected, or did not work: nobody waits for it any more.
+    /// `version` is selected, or refused: nobody waits for it any more.
     pub(crate) fn settled(&mut self, version: &str) {
         self.wanted.take_if(|wanted| wanted.version == version);
     }
@@ -177,6 +183,7 @@ impl State {
             target: take(&mut fields, "target"),
             failed: take_each(&mut fields, "failed"),
             withdrawn: take_each(&mut fields, "withdrawn"),
+            candidate: take(&mut fields, "candidate"),
             status_number: take(&mut fields, "status_number").unwrap_or_default(),
             checked: take(&mut fields, "checked"),
             other: fields,
@@ -199,6 +206,7 @@ impl State {
         let old = self.failed.len().saturating_sub(MAX_FAILED);
         put("failed", json(&self.failed[old..]));
         put("withdrawn", json(&self.withdrawn));
+        put("candidate", json(&self.candidate));
         put("status_number", json(&self.status_number));
         put("checked", json(&self.checked));
         let mut bytes = serde_json::to_vec_pretty(&fields).expect("JSON values are JSON");
@@ -256,7 +264,7 @@ impl Install {
     }
 
     /// Remembers that `tree` is not to be offered, for a while or until
-    /// somebody asks for it.
+    /// somebody asks for it. Whoever wants it already gets it after the while.
     pub fn refuse(
         &self,
         lock: &Lock,
@@ -281,7 +289,9 @@ impl Install {
         let unset = self.unset_next(tree);
         let at = now().as_secs();
         self.update_state(lock, |state| {
-            state.settled(version);
+            if pause.is_none() {
+                state.settled(version);
+            }
             state.failed.retain(|failed| failed.tree != tree);
             state.failed.push(Failed {
                 tree: tree.to_owned(),
@@ -359,6 +369,51 @@ mod tests {
     }
 
     #[test]
+    fn everything_is_remembered() {
+        let (fixture, _) = Fixture::new(&["0.2.20"]);
+        let all = State {
+            staged: Some(Staged {
+                tree: "0.2.22-0123456789ab".into(),
+                version: "0.2.22".into(),
+                verified: true,
+                tried: true,
+                asked: true,
+            }),
+            wanted: Some(Wanted {
+                version: "0.2.22".into(),
+                by: Some("a laptop".into()),
+                press: Some("a".into()),
+            }),
+            presses: vec!["a".into()],
+            failed: vec![Failed {
+                tree: "0.2.21-0123456789ab".into(),
+                version: "0.2.21".into(),
+                reason: "it did not open".into(),
+                at: 5,
+                retry: Some(6),
+            }],
+            withdrawn: vec![Withdrawn {
+                version: "0.2.19".into(),
+                reason: "it is slow".into(),
+                go_back: true,
+            }],
+            candidate: Some("0.2.23".into()),
+            status_number: 7,
+            checked: Some(Checked {
+                at: 8,
+                version: Some("0.2.22".into()),
+                error: Some("offline".into()),
+            }),
+            other: Map::new(),
+        };
+        fixture
+            .install
+            .update_state(&fixture.lock(), |state| *state = all.clone())
+            .unwrap();
+        assert_eq!(fixture.install.state(), all);
+    }
+
+    #[test]
     fn a_file_that_cannot_be_read_just_now_is_not_forgotten() {
         let (fixture, _) = Fixture::new(&["0.2.20"]);
         let path = fixture.install.prefix().join(STATE);
@@ -419,6 +474,9 @@ mod tests {
         assert!(refused(Some(Duration::from_secs(24 * 60 * 60))));
         assert!(!refused(Some(Duration::ZERO)));
         assert!(refused(Some(Duration::MAX)));
+        // Written while the clock was a year ahead.
+        let ahead = install.update_state(&lock, |state| state.failed[0].at += 365 * 24 * 60 * 60);
+        assert!(!ahead.unwrap().refuses(trees[1].name(), "0.2.21"));
         assert!(refused(None));
         // Unless somebody asks for it.
         let want = |press: Option<&str>| {
@@ -434,6 +492,8 @@ mod tests {
             (counted, refused)
         };
         assert_eq!(want(None), (true, false));
+        assert!(refused(Some(Duration::from_secs(60 * 60))));
+        assert!(install.state().wanted.is_some());
         assert!(refused(None));
         assert_eq!(install.state().wanted, None);
         // A press counts once, however often it arrives.
@@ -445,6 +505,23 @@ mod tests {
         install.keep(&lock, &trees[1]).unwrap();
         assert_eq!(install.state().wanted, None);
         assert_eq!(install.state().presses, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_version_that_is_not_here_can_be_refused() {
+        let (fixture, trees) = Fixture::new(&["0.2.20", "0.2.21"]);
+        let (install, lock) = (&fixture.install, fixture.lock());
+        install.set_next(&lock, Some(&trees[1])).unwrap();
+        let tree = "0.2.22-0123456789ab";
+        for _ in 0..2 {
+            install
+                .refuse_named(&lock, tree, "0.2.22", "it needs more space", None)
+                .unwrap();
+        }
+        assert!(install.state().refuses(tree, "0.2.22"));
+        assert_eq!(install.state().failed.len(), 1);
+        // The one that waits is another one.
+        assert!(install.next().unwrap().is_some());
     }
 
     #[test]

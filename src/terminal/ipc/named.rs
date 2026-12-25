@@ -3641,6 +3641,7 @@ mod tests {
                     revision: 0,
                     place: Some(place),
                     head: Some(head.into()),
+                    by: None,
                     pull_request: Some("https://github.com/owner/repo/pull/7".into()),
                     given: None,
                 },
@@ -3658,6 +3659,7 @@ mod tests {
                         }),
                     }),
                     head: None,
+                    by: None,
                     pull_request: Some("https://github.com/owner/repo/pull/6".into()),
                     given: Some(Given {
                         revision: 0,
@@ -3700,6 +3702,7 @@ mod tests {
                     mode: Mode::Merge,
                     state: State::NeedsMe,
                     queued_at_unix_ms: 1_000,
+                    queued_by: None,
                     finished_at_unix_ms: Some(2_000),
                     automation: Some(Taker {
                         id: uuid::Uuid::from_u128(2),
@@ -3715,6 +3718,7 @@ mod tests {
                     mode: Mode::Soft,
                     state: State::Queued,
                     queued_at_unix_ms: 3_000,
+                    queued_by: None,
                     finished_at_unix_ms: None,
                     automation: None,
                     firing: None,

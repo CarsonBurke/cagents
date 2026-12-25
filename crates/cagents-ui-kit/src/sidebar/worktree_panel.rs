@@ -463,6 +463,20 @@ pub(super) fn source_control_header_parts<'a>(
     )
 }
 
+/// Glyph and label for the files-list filter toggle. Uses [`Icon::Filter`]
+/// so it stays distinct from the full-text search tab's [`Icon::Search`] on
+/// the same toolbar row.
+pub(super) const fn files_filter_toggle_look(open: bool) -> (Icon, &'static str) {
+    (
+        Icon::Filter,
+        if open {
+            "Hide file filter"
+        } else {
+            "Filter files"
+        },
+    )
+}
+
 /// `dense` sizes the controls for the inspector's dense header row (`28x28`,
 /// `14px` glyphs) and keeps push as a quiet icon button without divergence
 /// counts beside it.
@@ -535,26 +549,20 @@ fn source_control_header_parts_scoped<'a>(
         });
     match view {
         PanelView::Files => {
+            let (icon, label) = files_filter_toggle_look(state.files_filter_open);
             controls.push(
-                scale(crate::ui_controls::icon_button(
-                    Icon::Search,
-                    if state.files_filter_open {
-                        "Hide file filter"
-                    } else {
-                        "Filter files"
-                    },
-                ))
-                .selected(state.files_filter_open)
-                .on_press_maybe(gated(
-                    SidebarAction::ToggleFilesFilter { key: key.clone() },
-                    modal_open,
-                ))
-                .id(scope.id(
-                    &chrome.files_filter_id,
-                    "panel.files.filter",
-                    key.worktree_id,
-                ))
-                .into(),
+                scale(crate::ui_controls::icon_button(icon, label))
+                    .selected(state.files_filter_open)
+                    .on_press_maybe(gated(
+                        SidebarAction::ToggleFilesFilter { key: key.clone() },
+                        modal_open,
+                    ))
+                    .id(scope.id(
+                        &chrome.files_filter_id,
+                        "panel.files.filter",
+                        key.worktree_id,
+                    ))
+                    .into(),
             );
         }
         // File browsing is always a tree, so only a list of changed files
