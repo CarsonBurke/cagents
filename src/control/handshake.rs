@@ -208,7 +208,7 @@ impl ControlClient {
 
     /// The primary's device, or any other device's bridge, gets the remote
     /// budget.
-    fn handshake_timeout(remote: bool) -> Duration {
+    pub(super) fn handshake_timeout(remote: bool) -> Duration {
         if remote || crate::device::is_remote() {
             REMOTE_HANDSHAKE_TIMEOUT
         } else {
@@ -359,6 +359,7 @@ impl ControlClient {
             terminal_streams: BTreeSet::new(),
             device_peer: None,
             attachment: None,
+            redial: None,
             #[cfg(feature = "ui")]
             given_up: None,
         })
@@ -522,10 +523,27 @@ impl HandshakeClient {
             Greeting::Answered(protocol) => protocol,
             Greeting::Again(older) => return Ok(Answer::Older(older)),
         };
+        // One that leaves may take the connection and say only that.
+        if matches!(envelope.message, ServerMessage::HostShuttingDown) {
+            return Err(ControlError::ConnectionClosed);
+        }
         if envelope.version == protocol
             && let ServerMessage::Error(error) = &mut envelope.message
         {
             error.adapt_legacy_refusal(protocol);
+        }
+        // Or say why, without having read what it was asked.
+        if envelope.request_id.is_none()
+            && let ServerMessage::Error(error) = &envelope.message
+        {
+            let refusal = ControlError::ConnectionRejected {
+                code: error.code,
+                message: error.message.clone(),
+                retryable: error.retryable,
+            };
+            if refusal.is_daemon_changing() {
+                return Err(refusal);
+            }
         }
         // The accept loop can reject a client before reading Connect. Only
         // observers opt into handling this separate, uncorrelated reply.

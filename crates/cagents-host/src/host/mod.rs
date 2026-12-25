@@ -64,7 +64,9 @@ mod state;
 pub(crate) mod torture_fault;
 #[doc(hidden)]
 pub use torture_fault::init_from_env as init_torture_fault_from_env;
+mod try_out;
 mod unfinished;
+mod update_board;
 mod update_recovery;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../../../tests/support/user_fixture.rs"]
@@ -313,6 +315,8 @@ impl From<PlatformError> for HostError {
         Self::Platform(error.to_string())
     }
 }
+
+pub use try_out::{Outcome as TriedOut, try_back, try_out};
 
 /// Private retained-provider owner mode. Invoke before ordinary daemon setup;
 /// its captured account context and cleanup status belong to the launch owner.
@@ -676,6 +680,11 @@ pub unsafe fn prepare_daemon_admission(
 /// daemon start lets a long-running daemon hold it for days.
 const RUNTIME_COLLECT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+/// How often the daemon removes the temporary directories of Codex processes
+/// that have ended. What an agent leaves in one can be large, and `/tmp` is
+/// usually RAM-backed.
+const CODEX_TEMP_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// How often the daemon stops session scopes that are empty but still loaded.
 const SCOPE_COLLECT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
@@ -711,14 +720,24 @@ fn wait_for_deferred_maintenance(wake: &wake::Wake, delay: Duration) -> bool {
 
 fn start_deferred_maintenance() -> DeferredMaintenance {
     let wake = Arc::new(wake::Wake::default());
-    if let Err(error) = start_codex_temp_sweep_with(
+    // There can be thousands, and nothing waits for them.
+    let mut codex_temp = daemon::codex_temp::Sweep::default();
+    if let Err(error) = start_deferred_collection_with(
+        "cagents-codex-temp",
+        "unused Codex temporary directories",
         Arc::clone(&wake),
         DEFERRED_MAINTENANCE_DELAY,
-        daemon::codex_temp::sweep,
+        CODEX_TEMP_SWEEP_INTERVAL,
+        move || codex_temp.run(),
     ) {
-        tracing::warn!(%error, "stale Codex temporary directories could not be swept");
+        tracing::warn!(%error, "unused Codex temporary directories were not collected");
     }
-    if let Err(error) = start_scope_collection_with(
+    // An empty session scope stays loaded in the user manager until it exits.
+    // Enrollment withdraws its own, but a manager too slow to answer can
+    // outlast that, and earlier versions left them too.
+    if let Err(error) = start_deferred_collection_with(
+        "cagents-scope-collect",
+        "empty session scopes",
         Arc::clone(&wake),
         DEFERRED_MAINTENANCE_DELAY,
         SCOPE_COLLECT_INTERVAL,
@@ -727,26 +746,6 @@ fn start_deferred_maintenance() -> DeferredMaintenance {
         tracing::warn!(%error, "empty session scopes were not collected");
     }
     DeferredMaintenance { wake }
-}
-
-fn start_codex_temp_sweep_with(
-    wake: Arc<wake::Wake>,
-    delay: Duration,
-    sweep: impl FnOnce() -> io::Result<()> + Send + 'static,
-) -> io::Result<JoinHandle<()>> {
-    // There can be thousands, and nothing waits for them.
-    thread::Builder::new()
-        .name("cagents-codex-temp".into())
-        .spawn(move || {
-            if !wait_for_deferred_maintenance(&wake, delay) {
-                return;
-            }
-            if let Err(error) = service::attempt("stale Codex temporary directory sweep", || {
-                sweep().map_err(|error| error.to_string())
-            }) {
-                tracing::warn!(%error, "stale Codex temporary directories could not be swept");
-            }
-        })
 }
 
 fn start_transcript_collection(host: std::sync::Weak<state::HostLock>) -> io::Result<()> {
@@ -785,11 +784,12 @@ fn start_transcript_collection(host: std::sync::Weak<state::HostLock>) -> io::Re
     .map(drop)
 }
 
-/// An empty session scope stays loaded in the user manager until it exits.
-/// Enrollment withdraws its own, but a manager too slow to answer can outlast
-/// that, and earlier versions left them too. Collecting them waits on the
-/// manager, so it runs beside the daemon, for as long as the process lives.
-fn start_scope_collection_with(
+/// Collects `what` again and again. Collecting waits on the user manager or
+/// looks at every process, so it runs beside the daemon, for as long as the
+/// process lives.
+fn start_deferred_collection_with(
+    name: &'static str,
+    what: &'static str,
     wake: Arc<wake::Wake>,
     initial_delay: Duration,
     interval: Duration,
@@ -797,25 +797,21 @@ fn start_scope_collection_with(
 ) -> io::Result<JoinHandle<()>> {
     let mut next_wait = initial_delay;
     let mut failures = service::Backoff::new(interval);
-    service::spawn("cagents-scope-collect", interval, move || {
+    service::spawn(name, interval, move || {
         if !wait_for_deferred_maintenance(&wake, next_wait) {
             return service::Next::Stop;
         }
-        match service::attempt("empty session scope collection", || {
-            collect().map_err(|error| error.to_string())
-        }) {
-            Ok(0) => {
+        match service::attempt(name, || collect().map_err(|error| error.to_string())) {
+            Ok(collected) => {
                 failures.succeed();
                 next_wait = interval;
-            }
-            Ok(stopped) => {
-                failures.succeed();
-                next_wait = interval;
-                tracing::info!(stopped, "stopped empty session scopes");
+                if collected > 0 {
+                    tracing::info!(collected, "collected {what}");
+                }
             }
             Err(error) => {
                 next_wait = failures.fail();
-                tracing::warn!(%error, "empty session scopes were not collected");
+                tracing::warn!(%error, "{what} were not collected");
             }
         }
         service::Next::Continue
@@ -1488,6 +1484,15 @@ fn open_workspace(
             "the agent concurrency limit cannot be configured; the default applies"
         ),
     }
+    prepare_workspace(registry, require_durable_workspace, managed_candidate)
+}
+
+/// Does a start's own work in `registry` and opens its writers.
+fn prepare_workspace(
+    mut registry: model::Registry,
+    require_durable_workspace: bool,
+    managed_candidate: bool,
+) -> io::Result<(state::WorkspaceConnections, bool)> {
     // A failed best-effort repair leaves the old strips readable. Only the
     // strict Darwin cutover requires this repair as part of its publication.
     let repaired = match registry.adopt_worktree_views() {
@@ -2289,6 +2294,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     {
         tracing::warn!(%error, "released account markers will not be repaired automatically");
     }
+    #[cfg(feature = "development")]
+    update_board::follow_fixture(host.services().update_board());
     if !recovery_only {
         // macOS already uses a disk-backed runtime directory. Its parked
         // update rollback can return directly to the older receipt reader.
@@ -3273,31 +3280,7 @@ mod tests {
     }
 
     #[test]
-    fn deferred_codex_temp_sweep_cancels_promptly_before_delay_without_running() {
-        let wake = Arc::new(wake::Wake::default());
-        let maintenance = DeferredMaintenance {
-            wake: Arc::clone(&wake),
-        };
-        let ran = Arc::new(AtomicUsize::new(0));
-        let ran_in_worker = Arc::clone(&ran);
-        let worker = start_codex_temp_sweep_with(wake, Duration::from_secs(60), move || {
-            ran_in_worker.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        })
-        .unwrap();
-
-        let stopping = Instant::now();
-        drop(maintenance);
-        worker.join().unwrap();
-        assert!(
-            stopping.elapsed() < Duration::from_secs(5),
-            "deferred codex temp sweep did not cancel promptly"
-        );
-        assert_eq!(ran.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn deferred_scope_collection_waits_initial_delay_and_cancels_promptly() {
+    fn a_deferred_collection_waits_initial_delay_and_cancels_promptly() {
         // Cancelling before the initial delay skips the first pass entirely.
         let wake = Arc::new(wake::Wake::default());
         let maintenance = DeferredMaintenance {
@@ -3305,7 +3288,9 @@ mod tests {
         };
         let ran = Arc::new(AtomicUsize::new(0));
         let ran_in_worker = Arc::clone(&ran);
-        let worker = start_scope_collection_with(
+        let worker = start_deferred_collection_with(
+            "cagents-test-collect",
+            "test leftovers",
             wake,
             Duration::from_secs(60),
             Duration::from_secs(60),
@@ -3320,7 +3305,7 @@ mod tests {
         worker.join().unwrap();
         assert!(
             stopping.elapsed() < Duration::from_secs(5),
-            "deferred scope collection did not cancel promptly before initial delay"
+            "deferred collection did not cancel promptly before initial delay"
         );
         assert_eq!(ran.load(Ordering::SeqCst), 0);
 
@@ -3332,7 +3317,9 @@ mod tests {
         };
         let (passes, passed) = std::sync::mpsc::channel();
         let started = Instant::now();
-        let worker = start_scope_collection_with(
+        let worker = start_deferred_collection_with(
+            "cagents-test-collect",
+            "test leftovers",
             wake,
             Duration::from_millis(150),
             Duration::from_secs(60),
@@ -3344,10 +3331,10 @@ mod tests {
         .unwrap();
         let first_pass = passed
             .recv_timeout(Duration::from_secs(5))
-            .expect("scope collection should run after initial delay");
+            .expect("collection should run after initial delay");
         assert!(
             first_pass.saturating_duration_since(started) >= Duration::from_millis(100),
-            "scope collection ran before initial delay elapsed: {:?}",
+            "collection ran before initial delay elapsed: {:?}",
             first_pass.saturating_duration_since(started)
         );
         let stopping = Instant::now();
@@ -3355,12 +3342,12 @@ mod tests {
         worker.join().unwrap();
         assert!(
             stopping.elapsed() < Duration::from_secs(5),
-            "deferred scope collection did not cancel promptly during interval"
+            "deferred collection did not cancel promptly during interval"
         );
         assert_eq!(
             passed.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected),
-            "scope collection ran an extra pass during cancellation"
+            "collection ran an extra pass during cancellation"
         );
     }
 }

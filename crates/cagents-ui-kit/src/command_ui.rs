@@ -28,7 +28,9 @@ use cosmic::{
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+mod shown;
 mod unsent;
+pub use shown::{Returning, Shown};
 
 /// From this width the list sits beside the open command.
 const SIDE_BY_SIDE_WIDTH: f32 = 700.0;
@@ -450,6 +452,8 @@ impl Draft {
 pub struct State {
     /// What was written when the window last went, until its form opens.
     unsent: Vec<crate::commands::UnsentCommand>,
+    /// What it showed in the window's last process, until it shows that.
+    returning: Option<Returning>,
     rows: Vec<Summary>,
     catalog: Catalog,
     proposals: Vec<ProposalSummary>,
@@ -648,6 +652,7 @@ impl State {
 
     pub fn update(&mut self, action: Action) -> Option<Effect> {
         if !action.background() {
+            self.returning = None;
             self.notice = None;
             if !matches!(action, Action::Field(..) | Action::Prompt(_)) {
                 self.error = None;

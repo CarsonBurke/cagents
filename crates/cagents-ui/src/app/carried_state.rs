@@ -15,16 +15,31 @@ use cagents_window_store::{Carried, CarriedKey, CarriedState, StateStore};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::{rc::Rc, sync::Weak};
 
+mod editors;
 mod looks;
+mod open;
+mod places;
 mod typed;
+mod window;
 
 /// Every facet this version keeps up to date. A facet that isn't listed is
 /// marked as missed when this version opens the window.
 const FACETS: &[&str] = &[
     typed::UNSENT,
     typed::UNSENT_ASIDE,
+    editors::PLACE,
+    window::VIEW,
+    window::STRIP,
+    places::PLACES,
     looks::PLACES,
     looks::LOOK,
+    open::FILES,
+    open::WORKTREE,
+    open::PULL_REQUEST,
+    open::RESUME,
+    open::QUICK_CHAT,
+    open::PALETTE,
+    open::AUTOMATIONS,
 ];
 
 /// Those of them that hold what a person typed and hasn't sent.
@@ -64,7 +79,17 @@ pub(super) struct State {
     /// The last snapshot of the window that says which changes it has.
     marked: Weak<WorkspaceState>,
     typed: typed::Typed,
+    /// Where the editors were when that was last handed over.
+    editor_places: HashMap<CardId, crate::model::RepositoryNavigation>,
     looks: looks::Looks,
+    /// What [`Cagents::window_view_stamp`] was when the window's view was last
+    /// handed over.
+    view: Option<u64>,
+    strip: Option<window::Strip>,
+    /// Where the lists and the keyboard were, until they are there again.
+    places: crate::interaction::OwedPlaces,
+    #[cfg(test)]
+    last_view: Option<serde_json::Value>,
 }
 
 impl State {
@@ -150,6 +175,27 @@ impl State {
 }
 
 impl Cagents {
+    /// Takes over what the process before this one left of how the window
+    /// looked, once the window's own store has been restored.
+    pub(super) fn restore_carried(&mut self) {
+        self.carried.restore_places();
+        self.restore_looks();
+    }
+
+    /// Goes on with what waited for what this update brought: chats that are
+    /// shown now, the accounts and projects, or the daemon.
+    pub(super) fn take_up_carried(&mut self) -> Option<Task<Message>> {
+        let tasks: Vec<_> = [
+            self.take_up_looks(),
+            self.relist_resume(),
+            self.return_to_automations(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!tasks.is_empty()).then(|| Task::batch(tasks))
+    }
+
     /// Hands over what the update just made may have changed. Runs after every
     /// update, so it must cost nothing when nothing of it moved.
     pub(super) fn carry_changes(&mut self) {
@@ -158,7 +204,10 @@ impl Cagents {
         };
         store.hold();
         self.carry_typed();
+        self.carry_editor_places();
+        self.carry_view();
         self.carry_looks();
+        self.carry_open();
         store.release();
     }
 }

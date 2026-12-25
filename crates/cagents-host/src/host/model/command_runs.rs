@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Registry, commands::require_command_revision, repository_key};
+use super::{Registry, commands::require_command_revision, records::readable, repository_key};
 use crate::{
     agent_execution::{AcceptanceError, Accepted, Origin, State, permission::StatedCeiling},
     commands::{
@@ -206,27 +206,29 @@ impl Registry {
             "SELECT r.id, r.agent, r.state, c.origin, c.accepted_ms, c.record
              FROM command_runs c JOIN agent_runs r ON r.id = c.run
              WHERE c.command = ?1 AND c.origin = ?2 AND (c.accepted_ms, c.run) < (?3, ?4)
-             ORDER BY c.accepted_ms DESC, c.run DESC LIMIT ?5"
+             ORDER BY c.accepted_ms DESC, c.run DESC"
         } else {
             "SELECT r.id, r.agent, r.state, c.origin, c.accepted_ms, c.record
              FROM command_runs c JOIN agent_runs r ON r.id = c.run
              WHERE c.command = ?1 AND (c.accepted_ms, c.run) < (?3, ?4)
-             ORDER BY c.accepted_ms DESC, c.run DESC LIMIT ?5"
+             ORDER BY c.accepted_ms DESC, c.run DESC"
         };
         let mut query = self.db.prepare_cached(query).map_err(unavailable)?;
         let rows = query
             .query_map(
-                params![
-                    command.to_string(),
-                    owner,
-                    before_ms,
-                    before_run,
-                    (limit as usize).clamp(1, MAX_PAGE)
-                ],
+                params![command.to_string(), owner, before_ms, before_run],
                 summary_row,
             )
             .map_err(unavailable)?;
-        rows.map(|row| row.map_err(unavailable)?.decode()).collect()
+        rows.filter_map(|row| match row {
+            Ok(row) => {
+                let run = row.id.clone();
+                readable("command_runs", &run, row.decode()).map(Ok)
+            }
+            Err(error) => Some(Err(unavailable(error))),
+        })
+        .take((limit as usize).clamp(1, MAX_PAGE))
+        .collect()
     }
 }
 

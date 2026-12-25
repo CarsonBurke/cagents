@@ -184,11 +184,11 @@ impl State {
 
     /// Before a search finds more: once the reader can have looked at the
     /// list, the row they see highlighted is their choice, the one Enter
-    /// opens, unless it only has the letters of what they typed. Until then
-    /// the best is on top.
+    /// opens, unless it only has the letters of what they typed, or they chose
+    /// another in the window's last process. Until then the best is on top.
     pub(super) fn keep_highlight(&mut self) {
         let query = Query::new(&self.query);
-        if self.selected.is_some() || query.text().is_empty() {
+        if self.selected.is_some() || self.returning.is_some() || query.text().is_empty() {
             return;
         }
         let listening = &self.listening;

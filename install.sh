@@ -2100,6 +2100,45 @@ refresh_desktop_link() {
     fi
 }
 
+# Prints the versions below $1 that some process runs from, as |VERSION|VERSION|.
+# One find lists every process's executable, rather than a readlink each: a busy
+# desktop runs a thousand processes. Fails if a process of user $2 that may be
+# one of ours hides its executable, or if the scan misses this installer itself:
+# then any version may be in use.
+versions_in_use() {
+    find /proc -mindepth 2 -maxdepth 2 -path '/proc/[0-9]*/exe' -printf '%h\t%l\n' 2>/dev/null |
+        CAGENTS_RETENTION_VERSIONS_ROOT=$1 CAGENTS_RETENTION_SELF=/proc/$$ \
+            CAGENTS_RETENTION_UID=$2 awk -F '\t' '
+        BEGIN { root = ENVIRON["CAGENTS_RETENTION_VERSIONS_ROOT"] "/"; versions = "|" }
+        $1 == ENVIRON["CAGENTS_RETENTION_SELF"] { listed = 1 }
+        {
+            image = substr($0, length($1) + 2)
+            if (image != "") {
+                if (index(image, root) == 1) {
+                    rest = substr(image, length(root) + 1)
+                    slash = index(rest, "/")
+                    if (slash) versions = versions substr(rest, 1, slash - 1) "|"
+                }
+                next
+            }
+            # A non-dumpable process can hide exe from its own user. Its status
+            # still reports credentials, the kernel executable name and its
+            # memory. One without memory is past running anything: it is ending.
+            status = $1 "/status"
+            owned = running = candidate = 0
+            while ((getline line < status) > 0) {
+                split(line, field, /[ \t]+/)
+                if (field[1] == "Uid:") owned = (field[3] == ENVIRON["CAGENTS_RETENTION_UID"])
+                if (field[1] == "VmSize:") running = 1
+                if (field[1] == "Name:") candidate = (field[2] == "ceditor" || field[2] ~ /^cagents(d|-ui|-dictate|-browser|-uninsta)?$/)
+            }
+            close(status)
+            if (owned && running && candidate) hidden = 1
+        }
+        END { if (hidden || !listed) exit 1; print versions }
+    '
+}
+
 # Run only after a verified publication, while still holding the launch fence.
 # `current` also serves a staged release. Keep the actual replaced tree and
 # the owner's matched set even if its daemon exited during this installation.
@@ -2150,40 +2189,7 @@ prune_installed_versions() (
     if [ -n "${CAGENTS_INSTALL_OWNER_CLI:-}" ]; then
         owner_root=$(readlink -f -- "${CAGENTS_INSTALL_OWNER_CLI%/bin/cagents}") || exit 0
     fi
-    # A version is in use while a process runs from its tree. One find lists
-    # every process's executable, rather than a readlink each: a busy desktop
-    # runs a thousand processes. A hidden process that may be one of ours, or
-    # a scan that misses this installer itself, keeps every version.
-    in_use=$(find /proc -mindepth 2 -maxdepth 2 -path '/proc/[0-9]*/exe' -printf '%h\t%l\n' 2>/dev/null |
-        CAGENTS_RETENTION_VERSIONS_ROOT=$versions_root CAGENTS_RETENTION_SELF=/proc/$$ \
-            CAGENTS_RETENTION_UID=$owner_uid awk -F '\t' '
-        BEGIN { root = ENVIRON["CAGENTS_RETENTION_VERSIONS_ROOT"] "/"; versions = "|" }
-        $1 == ENVIRON["CAGENTS_RETENTION_SELF"] { listed = 1 }
-        {
-            image = substr($0, length($1) + 2)
-            if (image != "") {
-                if (index(image, root) == 1) {
-                    rest = substr(image, length(root) + 1)
-                    slash = index(rest, "/")
-                    if (slash) versions = versions substr(rest, 1, slash - 1) "|"
-                }
-                next
-            }
-            # A non-dumpable process can hide exe from its own user. Its
-            # status still reports credentials and the kernel executable name.
-            status = $1 "/status"
-            owned = live = candidate = 0
-            while ((getline line < status) > 0) {
-                split(line, field, /[ \t]+/)
-                if (field[1] == "Uid:") owned = (field[3] == ENVIRON["CAGENTS_RETENTION_UID"])
-                if (field[1] == "State:") live = (field[2] !~ /^[ZXx]$/)
-                if (field[1] == "Name:") candidate = (field[2] == "ceditor" || field[2] ~ /^cagents(d|-ui|-dictate|-browser|-uninsta)?$/)
-            }
-            close(status)
-            if (owned && live && candidate) hidden = 1
-        }
-        END { if (hidden || !listed) exit 1; print versions }
-    ') || exit 0
+    in_use=$(versions_in_use "$versions_root" "$owner_uid") || exit 0
     for old_tree in "$versions_root"/[0-9]*; do
         name=${old_tree##*/}
         case $name in
@@ -2508,34 +2514,7 @@ can_reclaim_stale_candidate() (
         index($5, prefix) == 1 { exit 1 }
     ' /proc/self/mountinfo || exit 1
     # Refuse if any running process executes from this version tree.
-    in_use=$(find /proc -mindepth 2 -maxdepth 2 -path '/proc/[0-9]*/exe' -printf '%h\t%l\n' 2>/dev/null |
-        CAGENTS_RETENTION_VERSIONS_ROOT=$versions_root CAGENTS_RETENTION_SELF=/proc/$$ \
-            CAGENTS_RETENTION_UID=$owner_uid awk -F '\t' '
-        BEGIN { root = ENVIRON["CAGENTS_RETENTION_VERSIONS_ROOT"] "/"; versions = "|" }
-        $1 == ENVIRON["CAGENTS_RETENTION_SELF"] { listed = 1 }
-        {
-            image = substr($0, length($1) + 2)
-            if (image != "") {
-                if (index(image, root) == 1) {
-                    rest = substr(image, length(root) + 1)
-                    slash = index(rest, "/")
-                    if (slash) versions = versions substr(rest, 1, slash - 1) "|"
-                }
-                next
-            }
-            status = $1 "/status"
-            owned = live = candidate = 0
-            while ((getline line < status) > 0) {
-                split(line, field, /[ \t]+/)
-                if (field[1] == "Uid:") owned = (field[3] == ENVIRON["CAGENTS_RETENTION_UID"])
-                if (field[1] == "State:") live = (field[2] !~ /^[ZXx]$/)
-                if (field[1] == "Name:") candidate = (field[2] == "ceditor" || field[2] ~ /^cagents(d|-ui|-dictate|-browser|-uninsta)?$/)
-            }
-            close(status)
-            if (owned && live && candidate) hidden = 1
-        }
-        END { if (hidden || !listed) exit 1; print versions }
-    ') || exit 1
+    in_use=$(versions_in_use "$versions_root" "$owner_uid") || exit 1
     case $in_use in *"|$VERSION|"*) exit 1 ;; esac
     # Only reclaim trees whose contents strictly match the known release footprint.
     find "$stale_dir" -xdev -mindepth 1 \
@@ -3456,9 +3435,9 @@ if [ "$PRIVATE_LOCAL_STAGE" -eq 1 ]; then
 elif [ "$STAGE_FOR_UPGRADE" -eq 1 ]; then
     printf 'Installed cagents %s. The background service starts when you open cagents.\n' "$VERSION"
 elif [ "$STAGE_ONLY" -eq 1 ]; then
-    printf 'Staged cagents %s; existing windows and the previous service state were preserved. Run cagents daemon upgrade to apply it when ready.\n' "$VERSION"
+    printf 'Staged cagents %s; existing windows and the previous service state were preserved. Run cagents update %s to switch to it.\n' "$VERSION" "$VERSION"
 elif [ "$DAEMON_DEFERRED" -eq 1 ]; then
-    printf 'Installed cagents %s; your chats and terminals were preserved. Run cagents daemon upgrade to finish updating the background service.\n' "$VERSION"
+    printf 'Installed cagents %s; your chats and terminals were preserved. Run cagents update %s to finish updating.\n' "$VERSION" "$VERSION"
 elif [ "$DAEMON_STARTED" -eq 1 ] && [ "$HAD_CURRENT" -eq 0 ]; then
     printf 'Installed cagents %s. Its background service starts when you log in.\n' "$VERSION"
 elif [ "$DAEMON_STARTED" -eq 1 ]; then
