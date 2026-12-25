@@ -52,7 +52,7 @@ pub(super) fn ask(arguments: AskArgs) -> Result<CommandOutput, AppError> {
         body: read(arguments.send.message)?,
         wait_ms: None,
     };
-    converse("ask", outgoing, arguments.timeout)
+    converse(&mut Mailbox::connect()?, "ask", outgoing, arguments.timeout)
 }
 
 pub(super) fn reply(arguments: ReplyArgs) -> Result<CommandOutput, AppError> {
@@ -62,7 +62,12 @@ pub(super) fn reply(arguments: ReplyArgs) -> Result<CommandOutput, AppError> {
         wait_ms: None,
     };
     if arguments.wait {
-        return converse("reply", outgoing, arguments.timeout);
+        return converse(
+            &mut Mailbox::connect()?,
+            "reply",
+            outgoing,
+            arguments.timeout,
+        );
     }
     let handed = Mailbox::connect()?.send(outgoing)?;
     Ok(CommandOutput {
@@ -233,11 +238,11 @@ fn received_lines(message: &Message, width: usize) -> String {
 
 /// Sends a message the sender waits on, then waits for its reply.
 fn converse(
+    client: &mut Mailbox,
     command: &'static str,
     mut outgoing: Outgoing,
     timeout: f64,
 ) -> Result<CommandOutput, AppError> {
-    let mut client = Mailbox::connect()?;
     outgoing.wait_ms = Some((timeout * 1000.0).ceil() as u64);
     let handed = client.send(outgoing)?;
     let sent = &handed.delivery.sent;
@@ -258,7 +263,10 @@ fn converse(
         all: false,
         replies_to: Some(sent.message.id),
     };
-    match client.wait(query, timeout)? {
+    let replies = client
+        .wait(query, timeout)
+        .map_err(|error| sent_wait_error(error, &handed))?;
+    match replies {
         Some(replies) => {
             data["replies"] = json!(replies);
             let replies = replies
@@ -286,6 +294,39 @@ fn converse(
             ),
         )),
     }
+}
+
+/// A wait that failed must not hide that its message was sent: whoever reads
+/// only the failure sends it again. The sent line comes first, as in a wait
+/// that ran out of time.
+fn sent_wait_error(mut error: AppError, handed: &Handed) -> AppError {
+    error.message = format!(
+        "{}\nStopped waiting for the reply: {}. The message was sent all the same; a later reply arrives as a message.\n{}",
+        delivery_lines(handed),
+        error.message.trim_end_matches('.'),
+        super::format::hint(&[(format!("{} inbox", super::format::program()), "reads it")])
+    );
+    agents::with_detail(&mut error, "sent", delivery_json(handed));
+    error
+}
+
+/// A message's failed request. Without an answer it may still have been sent,
+/// and nothing would tell the daemon that a second one is the same.
+fn unanswered(error: ControlError, to: &To) -> AppError {
+    let uncertain = error.may_have_been_carried_out();
+    let mut error = protocol_error(error);
+    if uncertain {
+        let session = if *to == To::Parent {
+            "parent"
+        } else {
+            "SESSION"
+        };
+        error.message.push_str(&format!(
+            ". The message may have been sent all the same. Before you send it again, look for it with `{} transcript {session}`; a session at work may show it only once its turn ends",
+            super::format::program()
+        ));
+    }
+    error
 }
 
 /// A delivery as `--json` reports it: the message, how it reaches its
@@ -525,10 +566,11 @@ impl Mailbox {
         outgoing
             .validate()
             .map_err(|e| AppError::new("message", e))?;
+        let to = outgoing.to.clone();
         match self
             .client
             .agent(self.authority.clone(), Operation::Deliver(outgoing))
-            .map_err(protocol_error)?
+            .map_err(|error| unanswered(error, &to))?
         {
             Reply::Handed(mut handed) => {
                 if let Some(
@@ -704,6 +746,112 @@ mod tests {
         assert_eq!(
             mailbox.client.test_stream().read_timeout().unwrap(),
             Some(IO_TIMEOUT)
+        );
+    }
+
+    /// A mailbox whose daemon answers the message sent to it with `receipt`,
+    /// if any, and hangs up at the request it doesn't answer.
+    fn mailbox_hanging_up(receipt: Option<Handed>) -> (Mailbox, thread::JoinHandle<()>) {
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let proof = HostSessionProof {
+                host_session_id: cagents::model::HostSessionId::new("mailbox-lost"),
+                boot_id: cagents::model::BootId::new("boot"),
+                host_incarnation: cagents::model::HostIncarnation::new("incarnation"),
+            };
+            let connected = ServerResponse::Connected {
+                proof: proof.clone(),
+                resumed: Vec::new(),
+            };
+            let answers = std::iter::once(connected)
+                .chain(receipt.map(|handed| ServerResponse::Agent(Reply::Handed(handed))));
+            for response in answers {
+                let request: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+                write_frame(
+                    &mut server_stream,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(request.request_id),
+                        proof: proof.clone(),
+                        message: ServerMessage::Response { response },
+                    },
+                )
+                .unwrap();
+            }
+            let _: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+        });
+        let mailbox = Mailbox {
+            authority: Authority::default(),
+            client: ControlClient::from_stream(client_stream).unwrap(),
+        };
+        (mailbox, server)
+    }
+
+    #[test]
+    fn an_ask_that_loses_the_daemon_says_whether_its_message_went() {
+        let message = Message {
+            id: cagents::model::MessageId::new(),
+            from: cagents::agent_execution::mailbox::Party::user(),
+            to: cagents::agent_execution::mailbox::Party {
+                lineage: Some(cagents::agent_execution::Lineage(TerminalId::new())),
+                session: None,
+                title: Some("Fix login".into()),
+                device: None,
+            },
+            reply_to: None,
+            body: "Which branch?".into(),
+            wait_until_ms: Some(1),
+            state: State::Pending,
+            created_ms: 0,
+        };
+        let outgoing = || Outgoing {
+            to: To::Parent,
+            body: "Which branch?".into(),
+            wait_ms: None,
+        };
+        let receipt = Handed {
+            delivery: Delivery {
+                sent: Sent {
+                    message: message.clone(),
+                    reach: Reach::Conversation,
+                },
+                recipient: None,
+                taken: None,
+            },
+            agent: None,
+        };
+
+        // Lost while waiting: the receipt, first, as the reader of a
+        // transcript looks for it.
+        let (mut mailbox, server) = mailbox_hanging_up(Some(receipt));
+        let Err(error) = converse(&mut mailbox, "ask", outgoing(), 5.0) else {
+            panic!("the daemon hung up");
+        };
+        server.join().unwrap();
+        let first = error.message.lines().next().unwrap();
+        assert_eq!(
+            read_sent_line(first).unwrap().message,
+            short(message.id),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("The message was sent all the same"));
+        assert_eq!(
+            error.details.unwrap()["sent"]["message"]["id"],
+            json!(message.id)
+        );
+
+        // Lost while sending: nobody knows, and the error says where to look.
+        let (mut mailbox, server) = mailbox_hanging_up(None);
+        let Err(error) = converse(&mut mailbox, "ask", outgoing(), 5.0) else {
+            panic!("the daemon hung up");
+        };
+        server.join().unwrap();
+        assert!(
+            error.message.contains("may have been sent all the same")
+                && error.message.contains(" transcript parent`"),
+            "{}",
+            error.message
         );
     }
 

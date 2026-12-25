@@ -2392,7 +2392,7 @@ fn refused(error: &AppError) -> bool {
         && !error.message.contains(" has not started: ")
 }
 
-fn with_detail(error: &mut AppError, name: &str, value: Value) {
+pub(super) fn with_detail(error: &mut AppError, name: &str, value: Value) {
     let mut details = match error.details.take() {
         Some(Value::Object(details)) => details,
         _ => serde_json::Map::new(),
