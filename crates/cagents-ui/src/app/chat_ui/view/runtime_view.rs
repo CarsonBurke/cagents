@@ -3705,7 +3705,7 @@ impl Runtime {
                 selected.is_some(),
                 modes.first().copied(),
                 self.turn_running(),
-                snapshot.stopping() || self.stop_on_return,
+                snapshot.stopping() || self.stop_on_return.is_some(),
             )
         };
         let placeholder = match self.composer.quotes() {
@@ -4211,7 +4211,7 @@ impl Runtime {
                         shown,
                         alternate,
                         enter_sends,
-                        snapshot.stopping() || self.stop_on_return,
+                        snapshot.stopping() || self.stop_on_return.is_some(),
                         send_refusal.clone(),
                     );
                     let control = crate::ui_controls::icon_button(name, tooltip)

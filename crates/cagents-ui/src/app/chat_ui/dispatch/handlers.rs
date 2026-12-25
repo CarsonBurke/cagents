@@ -749,6 +749,9 @@ impl Cagents {
         if workspace_admitted
             && let Some((account, revision)) = self.automatic_chat_account(target, mode)
         {
+            if let Some(runtime) = self.chat_runtime_mut(target) {
+                runtime.clear_stop_on_return();
+            }
             return self.send_on_automatic_account(target, account, revision, mode);
         }
         if workspace_admitted
@@ -837,6 +840,7 @@ impl Cagents {
                     },
                 );
             }
+            runtime.clear_stop_on_return();
             runtime.queue_written(false);
             let busy = runtime.turn_under_way();
             let continued = self.update_resume_continued(target.card);

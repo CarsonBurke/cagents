@@ -113,7 +113,7 @@ impl Runtime {
             // written meanwhile waits for it to stop.
             match self.snapshot.capabilities.steer
                 && !self.snapshot.stopping()
-                && !self.stop_on_return
+                && self.stop_on_return.is_none()
             {
                 // A message taken back from the queue goes back the way it
                 // was queued unless the other chord says otherwise.
@@ -225,8 +225,12 @@ impl Runtime {
         // Disabled while the stop is on its way, or when the chat cannot be
         // stopped right now, it still says why on hover and to assistive tools.
         if stopping {
-            let provider = self.session.launch.provider.label();
-            control = control.disabled_reason(format!("{provider} is stopping this turn."));
+            if self.stop_on_return.is_some() && self.disconnected && !self.reconnects_quietly() {
+                control = control.disabled_reason("Will stop this turn once reconnected.");
+            } else {
+                let provider = self.session.launch.provider.label();
+                control = control.disabled_reason(format!("{provider} is stopping this turn."));
+            }
         } else if !available {
             control = control.disabled_reason(self.stop_disabled_reason());
         }

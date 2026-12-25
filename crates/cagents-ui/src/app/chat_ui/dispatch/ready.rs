@@ -811,13 +811,26 @@ impl Cagents {
                     self.note_cancelled_account_send(target);
                 }
                 let confirmed = (confirmed_idle_resume || confirmed_reconnect) && !disconnected;
-                let wants_stop = self.chat_card_runtime_mut(target).is_some_and(|runtime| {
-                    let wants = std::mem::take(&mut runtime.stop_on_return);
-                    if wants {
-                        let _ = runtime.present();
+                let stop_confirmed = confirmed
+                    || (!disconnected
+                        && !snapshot.exited
+                        && snapshot.read_only_reason.is_none()
+                        && session.id == attempt.session.id
+                        && attempt.session.launch.session_id.is_none());
+                let stop_target = if disconnected {
+                    if let Some(runtime) = self.chat_card_runtime_mut(target)
+                        && runtime
+                            .stop_on_return
+                            .as_ref()
+                            .is_some_and(|stop| !stop.matches(&runtime.session, &runtime.snapshot))
+                    {
+                        runtime.clear_stop_on_return();
                     }
-                    wants
-                });
+                    None
+                } else {
+                    self.chat_card_runtime_mut(target)
+                        .and_then(Runtime::take_stop_on_return)
+                };
                 if !confirmed {
                     self.end_idle_resume(target);
                 } else if let Some(runtime) = self.chat_card_runtime_mut(target) {
@@ -836,12 +849,12 @@ impl Cagents {
                     // Otherwise it waits for the resumed provider's first
                     // ready Wake::Changed.
                 }
-                let stop_returned = if wants_stop
-                    && confirmed
+                let stop_returned = if let Some(stop_target) = stop_target
+                    && stop_confirmed
                     && self.chat_runtime(target).is_some_and(|runtime| {
                         !runtime.disconnected
                             && !runtime.provider_stopped()
-                            && runtime.snapshot.busy
+                            && stop_target.matches(&runtime.session, &runtime.snapshot)
                     }) {
                     self.interrupt_live_turn(target)
                 } else {
@@ -1224,12 +1237,18 @@ impl Cagents {
                     }
                     runtime.retry_saved_view();
                     let quiet = runtime.reconnects_quietly();
-                    if !quiet
-                        || runtime.start_blocked.is_some()
+                    if runtime.start_blocked.is_some()
                         || runtime.resume_failed
                         || runtime.capacity_refusal.is_some()
                         || runtime.missing_cli_failure.is_some()
-                        || failure.recovery == chat::Recovery::Fresh
+                        || matches!(
+                            failure.recovery,
+                            chat::Recovery::Fresh
+                                | chat::Recovery::Blocked
+                                | chat::Recovery::AfterRestart
+                                | chat::Recovery::AccountSwitchSourceClosed
+                                | chat::Recovery::TerminalHandoffSourceClosed
+                        )
                     {
                         runtime.clear_stop_on_return();
                     }
