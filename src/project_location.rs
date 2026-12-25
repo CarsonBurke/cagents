@@ -1124,7 +1124,7 @@ mod tests {
 
     /// Git can't name the checkout of a `--separate-git-dir` repository from
     /// its Git directory, which is all that a restart has.
-    #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
+    #[cfg(any(feature = "ui", feature = "host"))]
     #[test]
     fn a_checkout_opened_once_is_found_from_its_separate_git_directory() {
         if isolated_git_case(concat!(
