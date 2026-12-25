@@ -514,7 +514,9 @@ pub fn save_resume_sessions_after_reboot(
     let _lock = settings_lock(path)?;
     let mut settings = load_unlocked(path)?.settings;
     settings.resume_sessions_after_reboot = enabled;
-    save_unlocked(path, &settings)
+    save_chosen(path, &settings, &|path: &[Segment]| {
+        path == [Segment::Key("resume_sessions_after_reboot".into())]
+    })
 }
 
 const fn default_work_stale_after_days() -> u16 {
@@ -3329,12 +3331,9 @@ pub fn save_merged_with_chat_preferences(
     } else {
         toml::Value::try_from(current)?
     };
-    merge_changed_fields(
-        &toml::Value::try_from(base)?,
-        &toml::Value::try_from(desired)?,
-        &mut current,
-        MergePolicy::Settings,
-    );
+    let base = toml::Value::try_from(base)?;
+    let changed = toml::Value::try_from(desired)?;
+    merge_changed_fields(&base, &changed, &mut current, MergePolicy::Settings);
     let mut merged = current.try_into::<AppSettings>()?;
     for preference in preferences {
         match preference {
@@ -3360,7 +3359,9 @@ pub fn save_merged_with_chat_preferences(
     merged
         .keyboard_shortcuts
         .yield_conflicts_to(&desired.keyboard_shortcuts);
-    save_unlocked(path, &merged.validate()?)
+    save_chosen(path, &merged.validate()?, &|path: &[Segment]| {
+        get(&base, path) != get(&changed, path)
+    })
 }
 
 fn copy_chat_preference<T: Clone>(
@@ -3468,6 +3469,16 @@ pub fn save(path: impl AsRef<Path>, settings: &AppSettings) -> Result<(), Settin
 }
 
 fn save_unlocked(path: &Path, settings: &AppSettings) -> Result<(), SettingsError> {
+    save_chosen(path, settings, &|_: &[Segment]| false)
+}
+
+/// [`save_unlocked`], where `chosen` says which settings the user has just set;
+/// see [`keep_foreign_settings`].
+fn save_chosen(
+    path: &Path,
+    settings: &AppSettings,
+    chosen: &dyn Fn(&[Segment]) -> bool,
+) -> Result<(), SettingsError> {
     let settings = settings.clone().validate()?;
     let parent = settings_parent(path)?;
     prepare_private_directory(parent)?;
@@ -3477,7 +3488,7 @@ fn save_unlocked(path: &Path, settings: &AppSettings) -> Result<(), SettingsErro
     let mut document = written(&settings)?;
     // Whatever a newer build wrote, and this one cannot represent, survives.
     if let Some(current) = current_document(path)? {
-        keep_foreign_settings(&current, &mut document);
+        keep_foreign_settings(&current, &mut document, chosen);
     }
     let mut document = toml::to_string_pretty(&document)?;
     if !document.ends_with('\n') {
@@ -4123,12 +4134,17 @@ fn current_document(path: &Path) -> Result<Option<toml::Table>, SettingsError> {
 ///
 /// A setting this build replaced with its default keeps the file's value only
 /// while this build still holds that default: a user who then chose a value
-/// here meant it. A key inside a list entry follows the entry by its `id`, so
+/// here meant it. One who chose the default itself did too, which only `chosen`
+/// can tell. A key inside a list entry follows the entry by its `id`, so
 /// it survives entries being removed or reordered around it; an entry without
 /// one keeps its keys only while it is unchanged at the same position. A
 /// setting the file lacks stays out of it while this build still holds the
 /// plain default it filled in.
-fn keep_foreign_settings(current: &toml::Table, document: &mut toml::Value) {
+fn keep_foreign_settings(
+    current: &toml::Table,
+    document: &mut toml::Value,
+    chosen: &dyn Fn(&[Segment]) -> bool,
+) {
     // What this build made of the file, as it would write it: `document`
     // differs from it exactly where a setting has changed since.
     let (baseline, decoded) = match decode_current(current.clone())
@@ -4144,6 +4160,15 @@ fn keep_foreign_settings(current: &toml::Table, document: &mut toml::Value) {
     let kept: Vec<(Vec<Segment>, toml::Value)> = decoded
         .foreign
         .iter()
+        .filter(|setting| {
+            // An entry's position in a list may name another one to the caller.
+            setting.reason == ForeignReason::UnknownKey
+                || setting
+                    .path
+                    .iter()
+                    .any(|segment| matches!(segment, Segment::Index(_)))
+                || !chosen(&setting.path)
+        })
         .filter_map(|setting| {
             let value = get(&current, &setting.path)?.clone();
             let target = locate(&baseline, document, &setting.path)?;
