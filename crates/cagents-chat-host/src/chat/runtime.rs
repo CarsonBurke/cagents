@@ -799,8 +799,9 @@ struct Inner {
     /// [`super::protocol::Adapter::may_begin_by_itself`] as the provider
     /// stopped, or as far as it is known since.
     may_begin: Arc<AtomicBool>,
-    /// Whether the holder of a server that ended by itself was released.
-    holder_released: Arc<AtomicBool>,
+    /// Whether nothing is left of a server that ended by itself, or that lost
+    /// its connection: neither it nor its holder.
+    server_gone: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
     worker: Mutex<Option<JoinHandle<()>>>,

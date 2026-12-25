@@ -3480,6 +3480,24 @@ fn mode_to_keep(
     }
 }
 
+/// Whether `handle` stopped by itself with a permission mode chosen that it
+/// never answered, and [neither that nor the one it had](mode_to_keep) can be
+/// said to allow less.
+pub(in crate::host) fn ended_mode_unknown(
+    session: &chat::Session,
+    handle: &runtime::Handle,
+) -> bool {
+    if session.launch.provider != crate::agent::Provider::Codex
+        || !session.owns_codex_listener()
+        || !handle.ended_by_itself()
+    {
+        return false;
+    }
+    let chosen = handle.unanswered_permission_mode();
+    chosen.is_some()
+        && mode_to_keep(session.launch.provider, handle.permission_mode(), chosen).is_none()
+}
+
 /// Owes each Codex conversation whose server ended by itself the permission
 /// mode [it goes on in](mode_to_keep). The next daemon opens it again without naming one.
 pub(in crate::host) fn owe_ended_modes(
