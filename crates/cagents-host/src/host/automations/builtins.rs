@@ -300,7 +300,7 @@ fn close_legacy_agents(host: &SharedHost, agents: &[AgentId]) {
 fn record_legacy_chat(
     host: &SharedHost,
     agent: AgentId,
-) -> Result<Option<DeliberateClose<'_>>, String> {
+) -> Result<Option<DeliberateClose>, String> {
     let registry = agent_execution::registry(host)?;
     let agent = match registry
         .lock()

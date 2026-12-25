@@ -111,6 +111,7 @@ pub(in crate::host) fn install(host: &SharedHost) {
                 std::mem::take(&mut *pending)
             };
             let mut retry = Vec::new();
+            let mut wait = Duration::from_millis(100);
             for target in targets {
                 let outcome = refresh(&host, target, &mut named).and_then(|dormant| {
                     let Some(dormant) = dormant else {
@@ -135,7 +136,12 @@ pub(in crate::host) fn install(host: &SharedHost) {
                 });
                 if let Err(error) = outcome {
                     match error.code {
-                        ProtocolErrorCode::QueueFull => retry.push(target),
+                        ProtocolErrorCode::QueueFull | ProtocolErrorCode::StoreBusy => {
+                            if crate::terminal_ipc::says_disk_is_full(&error.message) {
+                                wait = super::terminal_metadata::FULL_DISK_WAIT;
+                            }
+                            retry.push(target);
+                        }
                         ProtocolErrorCode::InvalidRequest => {} // A newer source owns the name.
                         _ => {
                             tracing::warn!(?target, error = %error.message, "cannot refresh channel title")
@@ -144,7 +150,7 @@ pub(in crate::host) fn install(host: &SharedHost) {
                 }
             }
             if !retry.is_empty() {
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(wait);
                 if let Some(updates) = host.services().channel_titles() {
                     for target in retry {
                         updates.offer(target);

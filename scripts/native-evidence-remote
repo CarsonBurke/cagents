@@ -223,11 +223,13 @@ transfer() {
     "${client[@]}" local --supervise native-evidence-remote --drain-on-exit --timeout "$transfer_seconds" /dev/null "$@"
 }
 
-# SECONDS may be empty, for no limit.
+# SECONDS may be empty, for no limit. The caller's `limit`, if set, names the
+# setting it came from.
 remote_command() {
     local seconds=$1
     shift
-    "${supervisor[@]}" --drain-on-exit ${seconds:+--timeout "$seconds"} /dev/null "${client[@]}" low "$@"
+    "${supervisor[@]}" --drain-on-exit ${seconds:+--timeout "$seconds"} \
+        ${limit:+--timeout-message "stopped the command on $host after $seconds seconds; $limit sets the limit"} /dev/null "${client[@]}" low "$@"
 }
 
 # Replay only transfers of the same data to the same destination, or reads
@@ -250,9 +252,14 @@ retry_transfer() {
 # parse. One function holds it all: Bash reads it whole before running any
 # of it, and its commands read nothing more from that input.
 on_host() {
+    local limit=
     local -a runner=(remote_command "$transfer_seconds")
     case $1 in
-        --long) runner=(remote_command "$command_seconds"); shift ;;
+        --long)
+            limit=CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS
+            runner=(remote_command "$command_seconds")
+            shift
+            ;;
         # The gate there limits each build once it has a slot, and its wait
         # for one is no reason to lose it.
         --build) runner=(remote_command ""); shift ;;
@@ -483,8 +490,8 @@ sync_checkout() {
             git -C "$checkout" checkout --quiet --detach --force "$commit"
             git -C "$checkout" clean -fdq
         else
-            git -C "$repository" worktree prune
-            git -C "$repository" worktree add --quiet --detach "$checkout" "$commit"
+            # Forced, in case it was deleted without telling Git.
+            git -C "$repository" worktree add --quiet --force --detach "$checkout" "$commit"
         fi
         # Its Zig pin applies only once mise trusts it; the files are this commit.
         if [ -e "$checkout/mise.toml" ] && command -v mise >/dev/null 2>&1; then
@@ -908,9 +915,14 @@ cmd_clean() {
         fi
         for role in before after tool; do
             checkout=$repository/.worktrees/cev-$name-$role
-            [ ! -e "$checkout" ] || git -C "$repository" worktree remove --force "$checkout"
+            if [ -e "$checkout" ]; then
+                git -C "$repository" worktree remove --force "$checkout"
+            else
+                # Only the record of this one. "worktree prune" drops those of
+                # all missing worktrees, and with them what was staged there.
+                git -C "$repository" worktree remove --force "$checkout" 2>/dev/null || :
+            fi
         done
-        git -C "$repository" worktree prune
         git -C "$repository" for-each-ref --format="%(refname)" "refs/native-evidence/$name/" |
             while IFS= read -r ref; do git -C "$repository" update-ref -d "$ref"; done
         rm -rf -- "$task"

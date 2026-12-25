@@ -364,11 +364,19 @@ impl Cagents {
                 // afresh, with none of the queue the last one held.
                 let other_daemon =
                     attempt.session.proof.is_none() || attempt.session.proof != session.proof;
-                let saved = self
+                let mut saved = self
                     .chat_ui
                     .waiting
                     .remove(&target.card)
                     .unwrap_or_default();
+                let ended_here = completed_here && attempt.session.id == session.id;
+                if ended_here {
+                    saved.settle(|id| {
+                        completed
+                            .iter()
+                            .any(|receipt| receipt.messages.iter().any(|named| named.id == id))
+                    });
+                }
                 // A queue saved under an earlier daemon than the one
                 // this conversation last connected through is older
                 // than that connection: a build that keeps no queue
@@ -408,6 +416,9 @@ impl Cagents {
                         }
                     } else {
                         runtime.doubt_recalls();
+                        // What the daemon says of them already is taken here:
+                        // a chat out of sight reads no snapshot until shown.
+                        runtime.settle_recalls(&snapshot);
                         waiting.clear();
                     }
                     runtime.preparation.clear();
@@ -426,8 +437,7 @@ impl Cagents {
                     runtime.retarget(target);
                     runtime.changes.reconnected();
                     runtime.connection = Connection::Live(handle);
-                    runtime.model_picker = None;
-                    runtime.close_account_picker();
+                    runtime.close_start_pickers();
                     if runtime.session.id != session.id {
                         runtime.restored_queue = None;
                         runtime.forget_limit_wait();
@@ -523,6 +533,10 @@ impl Cagents {
                         waiting.clear();
                     }
                 }
+                // This chat's own last queue names all of it that was left.
+                if ended_here {
+                    waiting.clear();
+                }
                 // What the new provider lists is still waiting there,
                 // and what its history shows sent has arrived. The
                 // rest may never have reached the agent, or may have
@@ -533,19 +547,15 @@ impl Cagents {
                         waiting.push(message);
                     }
                 }
-                let waiting = if completed_here && attempt.session.id == session.id {
-                    Vec::new()
-                } else {
-                    waiting.retain(|message| {
-                        !completed.iter().any(|receipt| {
-                            receipt
-                                .messages
-                                .iter()
-                                .any(|returned| returned.id == message.id)
-                        })
-                    });
-                    unaccounted(&snapshot, waiting)
-                };
+                waiting.retain(|message| {
+                    !completed.iter().any(|receipt| {
+                        receipt
+                            .messages
+                            .iter()
+                            .any(|returned| returned.id == message.id)
+                    })
+                });
+                let waiting = unaccounted(&snapshot, waiting);
                 let mut restored_waiting = !waiting.is_empty();
                 let mut draft_echo_settled = false;
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
