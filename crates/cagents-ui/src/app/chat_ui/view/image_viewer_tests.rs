@@ -719,6 +719,48 @@ fn a_whole_picture_takes_the_room_of_previews_out_of_view_first() {
     assert!(cache[&images[1].0].image.is_some());
 }
 
+/// A whole picture whose memory never comes free, as when another viewer
+/// holds it, ends in words that say so rather than in loading for good.
+#[test]
+fn a_whole_picture_that_never_gets_its_memory_says_so() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, _) = viewing(&mut app);
+    let host = ViewerHost::Pane(target);
+    let deferred = |app: &mut Cagents| {
+        let (serial, id) = app.image_viewer(host).unwrap().awaiting();
+        drop(app.update(Message::ChatUi(Action::ViewerLoaded(
+            host,
+            serial,
+            id,
+            images::Loaded::Deferred(images::Pressure::on_pixels(4)).into(),
+        ))));
+        serial
+    };
+    let caption = |app: &Cagents| {
+        super::tests::lay_out(chat_runtime(app, card), 900.0, None, &[])
+            .placed_text
+            .into_iter()
+            .map(|(_, text)| text)
+            .find(|text| text.starts_with("Chart 0 · "))
+            .expect("the shown picture's caption")
+    };
+    let first = deferred(&mut app);
+    assert_eq!(caption(&app), "Chart 0 · Loading full size…");
+    let second = deferred(&mut app);
+    assert_ne!(first, second, "it waited for the room previews made");
+    assert!(
+        caption(&app).starts_with("Chart 0 · Full-size copy unavailable."),
+        "{}",
+        caption(&app)
+    );
+    assert_eq!(
+        app.image_viewer(host).unwrap().awaiting().0,
+        second,
+        "and no read goes on"
+    );
+    assert!(shown(&app, target).is_some(), "the preview stays");
+}
+
 /// The shown image keeps its pixels through memory pressure only while it is
 /// shown: stepping off it lets them go, so they don't hold the budget a
 /// newer image's decode waits on.

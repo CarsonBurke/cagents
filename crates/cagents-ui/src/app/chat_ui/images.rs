@@ -1513,6 +1513,31 @@ impl From<Loaded> for Viewed {
     }
 }
 
+/// How long the viewer waits for the memory a whole picture needs once
+/// previews have made room. What they held is free within a frame or two and
+/// another picture's decoding within seconds.
+const FULL_SIZE_WAIT: Duration = Duration::from_secs(10);
+
+/// What `read` finds, tried again each time the memory it was short of is
+/// free, for up to `wait`.
+async fn read_within(wait: Duration, read: impl Fn() -> Viewed + Clone + Send + 'static) -> Viewed {
+    let give_up = tokio::time::Instant::now() + wait;
+    loop {
+        let loaded = run_worker(read.clone())
+            .await
+            .unwrap_or(Viewed::Loaded(Loaded::Unavailable));
+        let Viewed::Loaded(Loaded::Deferred(pressure)) = &loaded else {
+            return loaded;
+        };
+        if tokio::time::timeout_at(give_up, pressure.available())
+            .await
+            .is_err()
+        {
+            return loaded;
+        }
+    }
+}
+
 fn next_viewer_serial() -> u64 {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     SERIAL.fetch_add(1, Ordering::Relaxed)
@@ -1537,6 +1562,9 @@ pub(in crate::app) struct Gallery {
     serial: u64,
     /// The read of the shown entry's whole picture, stopped with the gallery.
     reading: Option<iced::task::Handle>,
+    /// Whether that read waited for the memory previews made room in, so one
+    /// still short of it has failed.
+    waited: bool,
     reload: Option<ViewerSource>,
     suspended: bool,
     /// What in a pane's viewer has the keyboard, as it was last heard to.
@@ -1577,6 +1605,7 @@ impl Gallery {
             origin: None,
             serial: 0,
             reading: None,
+            waited: false,
             reload: None,
             suspended: false,
             keyboard: None,
@@ -1649,6 +1678,7 @@ impl Gallery {
             origin: None,
             serial: 0,
             reading: None,
+            waited: false,
             reload: Some(ViewerSource::Attachment(attachment)),
             suspended: false,
             keyboard: None,
@@ -1690,6 +1720,7 @@ impl Gallery {
             origin: Some(Origin::of(runtime)),
             serial: 0,
             reading: None,
+            waited: false,
             reload: None,
             suspended: false,
             keyboard: None,
@@ -1865,6 +1896,9 @@ impl Gallery {
     pub(in crate::app) fn read(&mut self, host: ViewerHost) -> Task<Message> {
         self.read_whole(host, false)
     }
+    /// Reads the shown picture whole. Once previews have made what room they
+    /// can, a `patient` read waits a while for the rest: the reader asked for
+    /// it, but another viewer may hold that memory for as long as it is open.
     fn read_whole(&mut self, host: ViewerHost, patient: bool) -> Task<Message> {
         let entry = &self.entries[self.selected];
         // Pixels a stored copy found unreadable came with are read again,
@@ -1878,22 +1912,15 @@ impl Gallery {
         };
         let serial = next_viewer_serial();
         self.serial = serial;
+        self.waited = patient;
         let id = entry.id.clone();
+        let wait = if patient {
+            FULL_SIZE_WAIT
+        } else {
+            Duration::ZERO
+        };
         let (task, handle) = cosmic::task::future(async move {
-            let loaded = loop {
-                let source = source.clone();
-                match run_worker(move || source.read())
-                    .await
-                    .unwrap_or(Viewed::Loaded(Loaded::Unavailable))
-                {
-                    // Once previews have made what room they can, the reader
-                    // asked for it, so it waits for the rest.
-                    Viewed::Loaded(Loaded::Deferred(pressure)) if patient => {
-                        pressure.available().await;
-                    }
-                    loaded => break loaded,
-                }
-            };
+            let loaded = read_within(wait, move || source.read()).await;
             action(Action::ViewerLoaded(host, serial, id, loaded))
         })
         .abortable();
@@ -1952,7 +1979,17 @@ impl Gallery {
                 match loaded {
                     Loaded::Ready(handle) => entry.set_full(Some(handle)),
                     Loaded::Failed(error) => entry.error = Some(error),
-                    Loaded::Unavailable | Loaded::Deferred(_) => {
+                    Loaded::Deferred(_) => {
+                        entry.error = Some(
+                            if entry.preview.is_some() {
+                                "Full-size copy unavailable. Other images are using the memory it needs. Close some, then open this one again."
+                            } else {
+                                "Other images are using the memory this one needs. Close some, then open it again."
+                            }
+                            .into(),
+                        );
+                    }
+                    Loaded::Unavailable => {
                         entry.error = Some("This image could not be read at full size.".into());
                     }
                 }
@@ -2671,13 +2708,10 @@ impl Cagents {
                 serial,
                 ref id,
                 Viewed::Loaded(Loaded::Deferred(ref pressure)),
-            ) => {
-                if !self
-                    .image_viewer(host)
-                    .is_some_and(|gallery| gallery.awaits(serial, id))
-                {
-                    return Some(Task::none());
-                }
+            ) if self
+                .image_viewer(host)
+                .is_some_and(|gallery| gallery.awaits(serial, id) && !gallery.waited) =>
+            {
                 if pressure.retained() {
                     let own = match host {
                         ViewerHost::Pane(target) => Some(target),
