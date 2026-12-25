@@ -47,6 +47,43 @@ fn same_removal_source(captured: &CardKind, current: &CardKind) -> bool {
     }
 }
 
+/// Asks for a folder on this computer, beginning at `start` if it is there and
+/// in the home folder otherwise. `None` for a picker that was closed.
+pub(super) async fn pick_folder(
+    title: &'static str,
+    start: Option<PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    let mut dialog = file_chooser::open::Dialog::new().title(title);
+    if let Some(start) = start
+        .filter(|path| path.is_dir())
+        .or_else(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().to_owned()))
+    {
+        dialog = dialog.directory(start);
+    }
+    match dialog.open_folder().await {
+        Ok(response) => response
+            .url()
+            .to_file_path()
+            .map(Some)
+            .map_err(|()| "It isn't on this computer.".into()),
+        Err(file_chooser::Error::Cancelled) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+impl Cagents {
+    /// The folder the latest project is in: projects tend to sit side by
+    /// side. `None` before the first one, and in a device's window, whose
+    /// projects aren't on this computer.
+    pub(super) fn folder_beside_projects(&self) -> Option<PathBuf> {
+        (!crate::device::is_remote())
+            .then(|| self.sidebar_model.projects.last())
+            .flatten()
+            .and_then(|project| project.folder().parent())
+            .map(Path::to_owned)
+    }
+}
+
 fn removal_device_key() -> Option<(String, String, String)> {
     crate::device::selected().map(|device| {
         (
@@ -466,6 +503,8 @@ struct Dialog {
     /// give one, or when the worktree is on another branch now, the review's
     /// default stands.
     delete_branch: Option<(String, bool)>,
+    /// Ends the check with the dialog.
+    _check: Option<iced::task::Handle>,
 }
 
 impl Dialog {
@@ -841,34 +880,42 @@ impl Cagents {
         })
     }
 
-    /// Asks the daemon afresh what deleting each worktree would lose.
+    /// Asks the daemon afresh what deleting each worktree would lose. Each
+    /// check ends when its handle is dropped, so the question it is for holds
+    /// them.
     pub(super) fn check_worktree_deletions(
         &mut self,
         worktrees: impl IntoIterator<Item = (ProjectId, WorktreeId)>,
-    ) -> Task<Message> {
-        let tasks = worktrees
+    ) -> (Task<Message>, Vec<iced::task::Handle>) {
+        let (tasks, checks): (Vec<_>, Vec<_>) = worktrees
             .into_iter()
             .filter_map(|(project, worktree)| {
                 let target = self.project_target(project, Some(worktree))?;
                 self.check_worktree_deletion(&target)
             })
-            .collect::<Vec<_>>();
-        Task::batch(tasks)
+            .unzip();
+        (Task::batch(tasks), checks)
     }
 
-    fn check_worktree_deletion(&mut self, target: &Target) -> Option<Task<Message>> {
+    /// [`Self::check_worktree_deletions`] for one.
+    fn check_worktree_deletion(
+        &mut self,
+        target: &Target,
+    ) -> Option<(Task<Message>, iced::task::Handle)> {
         let worktree = target.worktree?;
         let subject = self.deletion_subject(target)?;
         let check = self.project_ui.deletion_checks.ask(worktree);
         let creations = self.session.as_ref().map(SessionRuntime::operation_store);
-        Some(cosmic::task::future(async move {
+        let task: Task<Message> = cosmic::task::future(async move {
             let answer = worktree_deletion::reviewed(subject, creations).await;
             Message::ProjectUi(Action::DeletionChecked {
                 check,
                 worktree,
                 answer,
             })
-        }))
+        });
+        let (task, handle) = task.abortable();
+        Some((task, handle.abort_on_drop()))
     }
 
     fn deletion_subject(&self, target: &Target) -> Option<Subject> {
@@ -2094,8 +2141,13 @@ impl Cagents {
                     // The button pressed goes away until the answer is in.
                     let focus =
                         iced::widget::operation::focus(delete_cancel_id()).map(cosmic::Action::App);
-                    let check = self.check_worktree_deletion(&target);
-                    return Task::batch([focus, check.unwrap_or_else(Task::none)]);
+                    let Some((check, handle)) = self.check_worktree_deletion(&target) else {
+                        return focus;
+                    };
+                    if let Some(dialog) = &mut self.project_ui.dialog {
+                        dialog._check = Some(handle);
+                    }
+                    return Task::batch([focus, check]);
                 }
             }
             Action::DeleteBranchToo(branch, delete) => {
@@ -2418,17 +2470,19 @@ impl Cagents {
                     .map(|branch| (branch.to_owned(), *delete_branch)),
                 Consent::Device(_) => None,
             });
-        let check = if blocker.is_none() {
+        let (check, handle) = if blocker.is_none() {
             self.check_worktree_deletion(&target)
         } else {
             None
-        };
+        }
+        .unzip();
         self.project_ui.dialog = Some(Dialog {
             target,
             blocker,
             failure,
             changed,
             delete_branch,
+            _check: handle,
         });
         let focus =
             iced::widget::operation::focus(self.project_dialog_focus()).map(cosmic::Action::App);

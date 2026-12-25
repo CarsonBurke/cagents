@@ -3946,7 +3946,9 @@ impl Registry {
     /// Both processes must come from boots before `boot`, so neither can still
     /// act; the agent then follows the pane, which records the later reopen,
     /// and authority left to either is dropped. An agent with unsettled work
-    /// is left for that work's own recovery. Returns how many were rebound.
+    /// is left for that work's own recovery, and so is a finished automation
+    /// run whose pane a window will show as its saved transcript: following
+    /// the pane would forget that the run ended. Returns how many were rebound.
     pub(in crate::host) fn adopt_reopened_panes(
         &mut self,
         boot: &crate::model::BootId,
@@ -3990,6 +3992,9 @@ impl Registry {
                 || shown.launch.provider != bound.launch.provider
                 || shown.launch.recipe.working_directory != bound.launch.recipe.working_directory
                 || unsettled(&tx, agent.id)?
+                || (matches!(agent.origin, Origin::Automation { .. })
+                    && crate::workspace_model::views::reads_finished_run(&agent, &shown)
+                    && process_ended(&tx, agent.id)?)
             {
                 continue;
             }

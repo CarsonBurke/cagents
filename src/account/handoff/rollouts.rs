@@ -1,14 +1,14 @@
 //! Whether what a Codex home keeps of a thread can go to another account.
 //!
 //! Codex usually appends a thread to one rollout. It writes another file when
-//! the thread goes back to an earlier message, and only its own index says
-//! which one counts, so such a thread stays where it is. A branch holds just what
+//! the thread goes back to an earlier message, and goes by its index to tell
+//! which one counts. The other account has an index of its own, which may name an
+//! older one, so such a thread stays where it is. A branch holds just what
 //! came after its history split off, and names the rollout with the rest, which
 //! goes along. Codex opens what it finds in the other home without a word about
 //! anything missing, so what isn't plainly the whole of a thread stays too.
-use super::inventory::codex::{self, HistoryMode};
-use crate::agent::codex_rollout_files;
-use serde::Deserialize;
+use super::inventory::codex;
+use crate::agent::{CodexHistoryBase, codex_rollout_files};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -53,15 +53,6 @@ pub(super) struct Base {
     pub(super) length: u64,
 }
 
-/// Codex's `HistoryPosition`. Its `thread_id` names a rollout, which has the
-/// ID of its thread unless that went back to an earlier message.
-#[derive(Deserialize)]
-struct Position {
-    thread_id: Uuid,
-    end_ordinal_exclusive: u64,
-    end_byte_offset: u64,
-}
-
 /// The rollouts with all of thread `id` in the `source` home, or `None` where
 /// that has none of its own. Refuses where they may not be all of it, or where
 /// the `target` home keeps one in another file. An error of the system's own
@@ -84,16 +75,16 @@ pub(super) fn lineage(source: &Path, target: &Path, id: &str) -> io::Result<Opti
     let mut seen = vec![id];
     let mut bytes = 0_u64;
     while let Some(position) = next {
-        let Ok(Position {
-            thread_id: id,
+        let CodexHistoryBase {
+            rollout: id,
             end_ordinal_exclusive: records,
             end_byte_offset: length,
-        }) = serde_json::from_value(position)
-        else {
-            return Err(refused(
-                "Codex says where this chat was branched in a way cagents can't read",
-            ));
-        };
+        } = position;
+        // This is the ID of the rollout's thread too, unless that went back to
+        // an earlier message.
+        let id = Uuid::parse_str(&id).map_err(|_| {
+            refused("Codex says where this chat was branched in a way cagents can't read")
+        })?;
         bytes = bytes.saturating_add(length);
         if bases.len() == BASES || bytes > BASE_BYTES {
             return Err(refused(
@@ -114,7 +105,7 @@ pub(super) fn lineage(source: &Path, target: &Path, id: &str) -> io::Result<Opti
             length,
         };
         let meta = codex::metadata(&base.source, id)?;
-        if meta.history_mode != Some(HistoryMode::Paginated) {
+        if !meta.paginated() {
             return Err(refused(format!(
                 "{whose} is in a format it can't be branched from"
             )));
@@ -255,10 +246,16 @@ mod tests {
                         program: "codex".into(),
                         arguments: Vec::new(),
                         working_directory: self.directory.path().into(),
-                        environment: [(
-                            "CODEX_HOME".to_owned(),
-                            self.home(home).to_str().unwrap().to_owned(),
-                        )]
+                        environment: [
+                            (
+                                "HOME".to_owned(),
+                                self.directory.path().to_str().unwrap().to_owned(),
+                            ),
+                            (
+                                "CODEX_HOME".to_owned(),
+                                self.home(home).to_str().unwrap().to_owned(),
+                            ),
+                        ]
                         .into(),
                         unset_environment: Default::default(),
                     },
@@ -497,6 +494,11 @@ mod tests {
         let file = named(homes.id);
         let unknown = serde_json::json!({"rollout": Uuid::new_v4()});
         homes.keep("original", &file, homes.id, Some(unknown));
+        homes.assert_stays("unsupported session metadata");
+        let unnamed = serde_json::json!({
+            "thread_id": "the first", "end_ordinal_exclusive": 2, "end_byte_offset": 10
+        });
+        homes.keep("original", &file, homes.id, Some(unnamed));
         homes.assert_stays("in a way cagents can't read");
 
         let huge = position(Uuid::new_v4(), usize::MAX);
