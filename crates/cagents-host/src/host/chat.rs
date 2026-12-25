@@ -878,11 +878,14 @@ fn changed_for_instance(
             }
             _ => {}
         }
-        if matches!(update, Update::Activity { .. }) {
+        // A usage limit is a failure, and one may come after the activity.
+        if matches!(update, Update::Activity { .. } | Update::FailureChanged) {
             host.tally_updates().notify_one();
-            if let Some(work) = host.services().work() {
-                work.activity_changed(id);
-            }
+        }
+        if matches!(update, Update::Activity { .. })
+            && let Some(work) = host.services().work()
+        {
+            work.activity_changed(id);
         }
         if matches!(
             &update,

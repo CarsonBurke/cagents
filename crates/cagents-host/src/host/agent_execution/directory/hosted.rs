@@ -221,20 +221,6 @@ pub(in crate::host) fn live_sessions(host: &SharedHost) -> Vec<Live> {
     hosted_sessions(host, false)
 }
 
-/// How many hosted agents are working, and how many are waiting on the
-/// user, as every listing counts them.
-pub(in crate::host) fn tally(host: &SharedHost) -> crate::tray::AgentTally {
-    let mut tally = crate::tray::AgentTally::default();
-    for live in live_sessions(host) {
-        if live.state.waits_on_user() {
-            tally.waiting += 1;
-        } else if live.state == ActivityState::Working {
-            tally.working += 1;
-        }
-    }
-    tally
-}
-
 pub(in crate::host) fn live_session(host: &SharedHost, id: TerminalId) -> Option<Live> {
     let session = if let Some((provider, directory, handle, retiring)) =
         host.chat_presentation().hosted_entry(id)

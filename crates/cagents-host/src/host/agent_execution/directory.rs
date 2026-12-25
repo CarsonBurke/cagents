@@ -4,7 +4,7 @@
 mod hosted;
 
 use hosted::hosted_sessions;
-pub(in crate::host) use hosted::{Live, live_session, live_sessions, tally};
+pub(in crate::host) use hosted::{Live, live_session, live_sessions};
 
 use super::{SharedHost, caller, registry};
 use crate::chat::runtime::ProviderState;
@@ -860,6 +860,20 @@ pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
             Some((entry.id, evidence.standing()))
         })
         .collect()
+}
+
+/// The hosted agents the tray counts, each as its row in the window counts it.
+pub(in crate::host) fn tally(host: &SharedHost) -> crate::tray::AgentTally {
+    let mut tally = crate::tray::AgentTally::default();
+    for (_, standing) in standings(host) {
+        match standing {
+            Standing::Working | Standing::Stopping => tally.working += 1,
+            Standing::Limited => tally.limited += 1,
+            standing if standing.waits_on_user() => tally.waiting += 1,
+            _ => {}
+        }
+    }
+    tally
 }
 
 fn chat_evidence(
