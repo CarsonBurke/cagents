@@ -48978,6 +48978,79 @@ fn a_chat_waiting_for_its_view_asks_and_is_stopped_when_closed() {
     assert!(app.background_close_for_test(card).is_none());
 }
 
+/// Saved text awaiting admission that no view lists, or whose view already
+/// retired or closed it, or whose agent had already exited, closes without
+/// asking and without scheduling a stop when it isn't listed in a live view
+/// (#9818).
+#[test]
+fn an_unlisted_retired_or_exited_chat_awaiting_admission_closes_unasked() {
+    // Saved text no view lists (`disconnected == false`, as from
+    // `await_shared_chat_admission`) has nothing to ask about or stop.
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+    app.chat_runtime_mut(target).unwrap().connection = Connection::AwaitingAdmission;
+    app.sidebar_state.clear_agent_activity(card);
+    assert!(!app.chat_awaits_its_view(card));
+    assert_eq!(app.chat_working_session(card), None);
+    drop(app.update(Message::EndCard(card)));
+    assert!(!app.chat_close_asked(card));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+    assert!(app.background_close_for_test(card).is_none());
+
+    // A view that already retired the pane, or a closed shared pane, is not
+    // awaiting admission to a live view.
+    for closed_elsewhere in [false, true] {
+        let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+        share_close_source(&mut app, card);
+        if closed_elsewhere {
+            app.shared_views.closed.insert(card);
+        } else {
+            app.workspace_model.views[0].retired.push(card);
+        }
+        app.chat_runtime_mut(target).unwrap().connection = Connection::AwaitingAdmission;
+        app.sidebar_state.clear_agent_activity(card);
+        assert!(
+            !app.chat_awaits_its_view(card),
+            "closed_elsewhere: {closed_elsewhere}"
+        );
+        assert_eq!(
+            app.chat_working_session(card),
+            None,
+            "closed_elsewhere: {closed_elsewhere}"
+        );
+        drop(app.update(Message::CloseCard(card)));
+        assert!(
+            !app.chat_close_asked(card),
+            "closed_elsewhere: {closed_elsewhere}"
+        );
+        assert!(
+            !app.is_put_away(card),
+            "closed_elsewhere: {closed_elsewhere}"
+        );
+        assert!(
+            !app.card_state(card).unwrap().existence.is_open(),
+            "closed_elsewhere: {closed_elsewhere}"
+        );
+        assert!(
+            app.background_close_for_test(card).is_none(),
+            "closed_elsewhere: {closed_elsewhere}"
+        );
+    }
+
+    // A listed chat awaiting admission whose agent had already stopped closes
+    // without asking, even while `disconnected == false`.
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+    share_close_source(&mut app, card);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).exited = true;
+    runtime.connection = Connection::AwaitingAdmission;
+    app.sidebar_state.clear_agent_activity(card);
+    assert!(app.chat_awaits_its_view(card));
+    assert_eq!(app.chat_working_session(card), None);
+    drop(app.update(Message::EndCard(card)));
+    assert!(!app.chat_close_asked(card));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+}
+
 /// Claude Code's to-do list is the plan the card above the transcript pins,
 /// so its call draws no row of its own; one that failed changed nothing and
 /// says so, and another provider's tool of that name is only a tool.

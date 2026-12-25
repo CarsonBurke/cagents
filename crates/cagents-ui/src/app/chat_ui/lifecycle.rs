@@ -3518,10 +3518,12 @@ impl Cagents {
                     }
                 }
             }
-            Some(CardRuntime::Chat(runtime))
-                if !runtime.latest_snapshot().exited && self.chat_awaits_its_view(card) =>
-            {
-                false
+            Some(CardRuntime::Chat(runtime)) if runtime.awaiting_admission() => {
+                if !runtime.latest_snapshot().exited && self.chat_awaits_its_view(card) {
+                    false
+                } else {
+                    return None;
+                }
             }
             _ if self.chat_out_of_reach(card) => false,
             // Its page is only the saved conversation: the agent connecting
