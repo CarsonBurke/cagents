@@ -370,11 +370,12 @@ this when the pinned dependency does the same.
 
 ## Option in a terminal on macOS
 
-`option_key` decides whether Option is Alt in a terminal, by Ghostty's default:
-on the US and US International layouts it is, on every other layout it types the
-layout's further characters, such as `{` on a German one. The shell reads the
-layout as Option goes down and as a window gains the keyboard. While a widget
-with the `Terminal` input purpose has the keyboard and Option is Alt, the
+`option_key` decides whether Option is Alt in a terminal, by Ghostty's default
+and one more layout: on U.S., U.S. International and ABC, which Ghostty leaves
+out and other projects' key maps treat as U.S., it is; on every other layout it
+types the layout's further characters, such as `{` on a German one. The shell
+reads the layout as Option goes down and as a window gains the keyboard. While a
+widget with the `Terminal` input purpose has the keyboard and Option is Alt, the
 window's winit `OptionAsAlt` is `Both`, so that a key reports the text it types
 without Option and Option+E or Option+N starts no accent. Other text fields keep
 macOS's own behavior. The `option_key` contract in `cagents-iced-contracts`

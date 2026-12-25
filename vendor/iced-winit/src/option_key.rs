@@ -2,10 +2,10 @@
 //! layout's further characters.
 //!
 //! cagents: the rule is Ghostty's default (`Layout.mapAppleId` and
-//! `detectOptionAsAlt` in its `src/input/keyboard.zig`). A US layout has only
-//! symbols such as `∫` behind Option, and a terminal's user means Alt+B. Many
-//! other layouts have `{`, `[`, `|` and `@` there, which can be typed no other
-//! way.
+//! `detectOptionAsAlt` in its `src/input/keyboard.zig`), and ABC. A US layout
+//! has only symbols such as `∫` behind Option, and a terminal's user means
+//! Alt+B. Many other layouts have `{`, `[`, `|` and `@` there, which can be
+//! typed no other way.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,10 +13,20 @@ static IS_ALT: AtomicBool = AtomicBool::new(false);
 
 /// Whether Option is Alt on the layout macOS names `layout`. On one that could
 /// not be read it types its character.
+///
+/// Ghostty leaves out ABC, so Option+B types `∫` there. Other projects' key
+/// maps, VS Code's among them, give ABC the same keys as U.S., so Option is Alt
+/// on it too. That has not been checked on a Mac. Identifiers are compared
+/// whole: `ABC-AZERTY` and `ABC-QWERTZ` are other layouts, and ABC Extended,
+/// `USExtended`, is for typing accents with Option.
 pub fn is_alt_on(layout: Option<&str>) -> bool {
     matches!(
         layout,
-        Some("com.apple.keylayout.US" | "com.apple.keylayout.USInternational")
+        Some(
+            "com.apple.keylayout.US"
+                | "com.apple.keylayout.USInternational"
+                | "com.apple.keylayout.ABC"
+        )
     )
 }
 

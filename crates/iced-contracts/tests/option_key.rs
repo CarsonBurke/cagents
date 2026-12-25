@@ -1,14 +1,19 @@
 use iced_winit::option_key::{is_alt, is_alt_on};
 
-/// Ghostty's rule: Option is Alt on the two US layouts it names. On any other,
-/// and on one that can't be read, it types what the layout has there.
+/// Option is Alt on the two US layouts Ghostty names and on ABC, which is
+/// treated as one of them. On any other, whatever its name begins with, and on
+/// one that can't be read, it types what the layout has there.
 #[test]
-fn option_is_alt_only_on_the_us_layouts() {
+fn option_is_alt_only_on_the_us_layouts_and_abc() {
     for (layout, alt) in [
         (Some("com.apple.keylayout.US"), true),
         (Some("com.apple.keylayout.USInternational"), true),
         (Some("com.apple.keylayout.USInternational-PC"), false),
-        (Some("com.apple.keylayout.ABC"), false),
+        (Some("com.apple.keylayout.ABC"), true),
+        // ABC Extended.
+        (Some("com.apple.keylayout.USExtended"), false),
+        (Some("com.apple.keylayout.ABC-AZERTY"), false),
+        (Some("com.apple.keylayout.ABC-QWERTZ"), false),
         (Some("com.apple.keylayout.German"), false),
         (Some(""), false),
         (None, false),
