@@ -16148,7 +16148,6 @@ impl<'a> Keyboard<'a> {
 
     /// Clicks `control`.
     pub(super) fn click(&mut self, control: &widget::Id) {
-        use cosmic::iced::mouse;
         let mut bounds = FocusableBounds(HashMap::new());
         self.window(|ui, renderer| ui.operate(renderer, &mut bounds));
         let at = bounds
@@ -16156,6 +16155,12 @@ impl<'a> Keyboard<'a> {
             .get(&control.to_string())
             .unwrap_or_else(|| panic!("{control} is in the window"))
             .center();
+        self.click_at(at);
+    }
+
+    /// Clicks whatever is at `at`.
+    pub(super) fn click_at(&mut self, at: iced::Point) {
+        use cosmic::iced::mouse;
         let landing = self.app.has_landing();
         let (messages, _) = self.events(
             &[

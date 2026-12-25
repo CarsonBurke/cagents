@@ -2034,6 +2034,98 @@ mod tests {
         }
     }
 
+    /// Opens the box for a new chat over `control` of `window`'s chat, and
+    /// returns its chat, which has the keyboard.
+    fn open_box_over(window: &mut Keyboard<'_>, control: &widget::Id) -> CardId {
+        window.focus(control);
+        window.press_key(
+            KeyPress::character("a")
+                .modified("A")
+                .code(Code::KeyA)
+                .modifiers(keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT),
+        );
+        let card = window.app.quick_chat.shown_card().expect("the box is open");
+        assert_eq!(
+            window.focused(),
+            Some(card_control_id(card, "chat-composer"))
+        );
+        card
+    }
+
+    /// A chat that waits for an answer, in a window whose box can open.
+    fn asked_behind_the_box() -> Chat {
+        let mut chat = Chat::asked(&[approval("one")]);
+        chat.runtime_mut().request_cards.read_to_end_for_test();
+        chat.app.settings.chat_enter_sends = true;
+        new_chat_scope_tests::add_project(&mut chat.app, "acme-api", "/workspace/acme-api");
+        drop(chat.app.workspace.resize_viewport(1600.0));
+        chat
+    }
+
+    /// Escape in the box closes it and gives the keyboard to the chat behind
+    /// it. Pressed again at once, it refuses nothing there.
+    #[test]
+    fn an_escape_that_left_one_chat_for_another_refuses_nothing_there() {
+        let mut chat = asked_behind_the_box();
+        let (card, allow) = (chat.card, chat.answer("one", "allow"));
+        let mut window = Keyboard::new(&mut chat.app);
+        open_box_over(&mut window, &allow);
+        window.press(Named::Escape);
+        assert!(!window.app.quick_chat.is_shown());
+        assert_eq!(window.focused().as_ref(), Some(&allow));
+
+        window.press(Named::Escape);
+        assert!(!acted(&window, card));
+        assert_eq!(window.focused().as_ref(), Some(&allow));
+
+        rested(&mut window, card);
+        window.press(Named::Escape);
+        assert_eq!(answer_sent(&window, card).as_deref(), Some(chat::DENY));
+    }
+
+    /// Escape closes the suggestions in the box, and `leave` then closes the
+    /// box, given its chat. The next Escape is one of its own, and refuses in
+    /// the chat behind.
+    fn escape_refuses_after(leave: impl FnOnce(&mut Keyboard<'_>, CardId)) {
+        let mut chat = asked_behind_the_box();
+        let (card, allow) = (chat.card, chat.answer("one", "allow"));
+        let mut window = Keyboard::new(&mut chat.app);
+        let boxed = open_box_over(&mut window, &allow);
+        let target = chat_runtime(window.app, boxed).target;
+        let slash = text_editor::Edit::Paste(Arc::new("/".into()));
+        window.update(Message::ChatUi(Action::Composer(
+            target,
+            text_editor::Action::Edit(slash),
+        )));
+        assert!(chat_runtime(window.app, boxed).completion().is_some());
+        window.press(Named::Escape);
+        assert!(chat_runtime(window.app, boxed).completion().is_none());
+        assert_eq!(window.app.quick_chat.shown_card(), Some(boxed));
+
+        leave(&mut window, boxed);
+        assert!(!window.app.quick_chat.is_shown());
+        assert_eq!(window.focused().as_ref(), Some(&allow));
+        assert_eq!(answer_sent(&window, card), None);
+
+        window.press(Named::Escape);
+        assert_eq!(answer_sent(&window, card).as_deref(), Some(chat::DENY));
+    }
+
+    #[test]
+    fn an_escape_refuses_in_a_chat_a_click_led_to() {
+        // The box is in the middle of the window.
+        escape_refuses_after(|window, _| window.click_at(iced::Point::new(4.0, 4.0)));
+    }
+
+    #[test]
+    fn an_escape_refuses_in_a_chat_an_enter_led_to() {
+        escape_refuses_after(|window, boxed| {
+            chat_runtime_mut(window.app, boxed)
+                .replace_draft(text_editor::Content::with_text("hello"));
+            window.press(Named::Enter);
+        });
+    }
+
     /// The window may hang between a key and what it does. Pressed again
     /// meanwhile, it still answers nothing.
     #[test]
