@@ -59,10 +59,6 @@ def say(message):
     print(f"merge-train: {message}", flush=True)
 
 
-def fetch(root, refspec):
-    git(root, "fetch", "--quiet", "--no-tags", "origin", refspec, timeout=FETCHING)
-
-
 class Busy(Stop):
     """Another train holds the lock."""
 
@@ -73,7 +69,8 @@ class Change:
     def __init__(self, root, name):
         self.name = f"#{name}" if name.isdigit() else name
         if name.isdigit():
-            fetch(root, f"+refs/pull/{name}/head:refs/merge-train/{name}")
+            git(root, "fetch", "--quiet", "--no-tags", "origin",
+                f"+refs/pull/{name}/head:refs/merge-train/{name}", timeout=FETCHING)
             reference = f"refs/merge-train/{name}"
         else:
             reference = f"refs/heads/{name}"
@@ -311,8 +308,7 @@ def report(root, base, union, aboard, left_out, statuses, logs):
 
 def train(root, names, chosen, evidence, merge_only):
     directory = train_directory(root)
-    fetch(root, f"+refs/heads/{land.BASE}:{MAIN}")
-    base = git(root, "rev-parse", f"{MAIN}^{{commit}}").stdout.strip()
+    base = land.fetch_main(root, timeout=FETCHING)
     union, aboard, left_out = merge(root, base, [Change(root, name) for name in names])
     lanes = sorted(chosen if chosen is not None else set().union(*(change.lanes for change in aboard)))
     logs = directory / union[:12]

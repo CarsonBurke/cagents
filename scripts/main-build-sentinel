@@ -28,6 +28,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cargo_warnings
+import git_fetch
 import github_runs
 import lane_manifest
 
@@ -326,6 +327,15 @@ def git(repository, *args):
         print(result.stderr, end="", file=sys.stderr, flush=True)
     result.check_returncode()
     return result.stdout.strip()
+
+
+def fetch_main(repository, **options):
+    """Brings origin/main up to date, however other fetches move it meanwhile."""
+    try:
+        git_fetch.fetch(repository, "main", **options)
+    except subprocess.CalledProcessError as error:
+        print(error.stderr, end="", file=sys.stderr, flush=True)
+        raise
 
 
 def workspace_packages(checkout):
@@ -946,7 +956,7 @@ def queue_tip(repository, directory, state):
     # Saved first: it also bounds restarts, manual runs and failed fetches.
     state["last_fetch"] = time.time()
     save(path, state)
-    git(repository, "fetch", "--no-tags", "origin", "main")
+    fetch_main(repository)
     tip = git(repository, "rev-parse", "origin/main")
     previous = state.get("checked")
     if previous:
@@ -1471,10 +1481,7 @@ def maybe_clear_test_failure(repository, directory, state, sha, verdict):
         # `baseline` so a locally-known main commit is not missed by a stale ref.
         if baseline and sha != baseline and not is_ancestor(repository, sha, baseline):
             with contextlib.suppress(OSError, subprocess.SubprocessError):
-                subprocess.run(
-                    ["git", "-C", str(repository), "fetch", "--no-tags", "origin", "main"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
+                fetch_main(repository)
         if not on_main_after(repository, baseline, sha):
             return
     if (pending_verdict and not pending_verdict.get("outside_code")
@@ -1521,7 +1528,7 @@ def require_tests(repository, directory, revision):
                 time.sleep(1)
         if subprocess.run(["git", "-C", str(repository), "rev-parse", "--quiet", "--verify", commit],
                           stdout=subprocess.DEVNULL).returncode:
-            git(repository, "fetch", "--no-tags", "origin", "main")
+            fetch_main(repository)
         sha = git(repository, "rev-parse", "--verify", commit)
         verdict = read_verdict(directory, sha)
         state = json.loads(path.read_text()) if path.exists() else {}
@@ -1611,8 +1618,7 @@ def dispatch_release_qualification(repository, directory, state):
             return
         # The run compares the commit with main as it is now, which a test pass
         # of hours may have left behind.
-        run("git", "-C", str(repository), "fetch", "--quiet", "--no-tags", "origin", "main",
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+        fetch_main(repository, timeout=60)
         sha = next(qualifiable(repository, directory, state), None)
         if sha is None:
             return
@@ -2086,7 +2092,7 @@ def newest_watcher(repository):
             if due:
                 fetched.touch()
                 try:
-                    git(repository, "fetch", "--quiet", "--no-tags", "origin", "main")
+                    fetch_main(repository)
                 except subprocess.CalledProcessError:
                     pass  # Run main as last fetched; git said why.
             tip = git(repository, "rev-parse", "--verify", "origin/main^{commit}")
