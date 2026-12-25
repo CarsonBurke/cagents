@@ -1880,6 +1880,12 @@ fn answer_a_finished_codex_run(continuity: chat::NativeContinuity) {
     let mut source = reopened(root);
     source.launch.session_id = None;
     source.launch.recipe.arguments = vec!["--remote".into(), "unix://".into()];
+    // A real launch names its home, where the transcript is looked up.
+    source
+        .launch
+        .recipe
+        .environment
+        .insert("HOME".into(), root.join("home").to_str().unwrap().into());
     let mut former = proof.clone();
     former.host_incarnation = crate::model::HostIncarnation::new("former-daemon");
     source.proof = Some(former.clone());
