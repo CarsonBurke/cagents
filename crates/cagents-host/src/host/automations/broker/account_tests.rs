@@ -6,9 +6,9 @@ use crate::{
     agent::Provider,
     agent_execution::{Destination, HostedSession, Run, State},
     automations::{
-        AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_RETRY, AWAITING_SIGN_IN, AWAITING_USAGE,
-        AccountReason, Automation, Definition, LeftAccount, LeftBecause, RunAccount, Schedule,
-        SchedulePattern, When,
+        AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_CONNECTION, AWAITING_RETRY,
+        AWAITING_SIGN_IN, AWAITING_USAGE, AccountReason, Automation, Definition, LeftAccount,
+        LeftBecause, RunAccount, Schedule, SchedulePattern, When,
     },
     chat,
     host::{
@@ -883,6 +883,27 @@ fn a_run_the_models_capacity_stopped_goes_on_later() {
     fixture.due();
     let on = fixture.assert_went_on(&firing);
     assert!(on.contains("had no capacity"), "{on}");
+}
+
+/// Its other account has room, but would reach the provider no better.
+#[test]
+fn a_run_that_lost_its_connection_goes_on_later_where_it_was() {
+    if isolated("host::automations::broker::account_tests::a_run_that_lost_its_connection_goes_on_later_where_it_was").is_some() {
+        return;
+    }
+    let fixture = Fixture::new("NO_NETWORK");
+    let firing = fixture.fire();
+    let said = fixture.waits(&firing, AWAITING_CONNECTION);
+    assert!(said.contains("lost its connection"), "{said}");
+    let on = fixture.account(&firing);
+    assert_eq!(fixture.prompts().len(), 1);
+    fixture.due();
+    let asked = fixture.assert_went_on(&firing);
+    assert!(
+        asked.contains("connection to your model was lost"),
+        "{asked}"
+    );
+    assert_eq!(fixture.account(&firing), on);
 }
 
 /// It may wait for days, so it holds neither an agent slot nor an update.

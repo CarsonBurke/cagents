@@ -459,9 +459,9 @@ while IFS= read -r frame; do
           continue
           ;;
       esac
-      # Refuses the turn as a provider does for a sign-in that ended, or
-      # a model with no capacity.
-      for refusal in 'SIGNED_OUT Invalid API key · Please run /login' 'NO_CAPACITY Selected model is at capacity. Please try a different model.'; do
+      # Refuses the turn as a provider does for a sign-in that ended, a
+      # model with no capacity, or a network it can't get through.
+      for refusal in 'SIGNED_OUT Invalid API key · Please run /login' 'NO_CAPACITY Selected model is at capacity. Please try a different model.' 'NO_NETWORK API Error: Unable to connect to API (ConnectionRefused)'; do
         name=${refusal%% *}
         case "$frame" in
           *"$name"*) ;;

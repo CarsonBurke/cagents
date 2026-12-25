@@ -1187,7 +1187,7 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
     {
         return Ok(true);
     }
-    let Some(on) = &wait.on else {
+    let Some(on) = wait.on.as_ref().filter(|_| !wait.stays_on_account()) else {
         return Ok(false);
     };
     // Asked again also where it waited for its own alone: the person may

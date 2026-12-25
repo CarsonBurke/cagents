@@ -3317,6 +3317,14 @@ pub const CONTINUE_WITH_CAPACITY: &str = "Your model had no capacity, and that s
 /// The summary of the notice that stands for [`CONTINUE_WITH_CAPACITY`].
 pub const CONTINUED_WITH_CAPACITY_NOTICE: &str = "Carried on after the model had no capacity";
 
+/// What the daemon asks an automation's agent whose turn ended because its
+/// provider's service could not be reached, as on a computer without a
+/// network.
+pub const CONTINUE_CONNECTED: &str = "The connection to your model was lost, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off.";
+
+/// The summary of the notice that stands for [`CONTINUE_CONNECTED`].
+pub const CONTINUED_CONNECTED_NOTICE: &str = "Carried on after the connection was lost";
+
 /// The sentence every prompt [`internal_prompt`] recognizes contains, for a
 /// search of encoded items that opens only those that may hold one.
 pub const CARRY_ON: &str =
@@ -3346,6 +3354,7 @@ fn internal_notice(text: &str) -> Option<(&str, &str)> {
         (CONTINUE_AFTER_CUT, CONTINUED_AFTER_CUT_NOTICE),
         (CONTINUE_SIGNED_IN, CONTINUED_SIGNED_IN_NOTICE),
         (CONTINUE_WITH_CAPACITY, CONTINUED_WITH_CAPACITY_NOTICE),
+        (CONTINUE_CONNECTED, CONTINUED_CONNECTED_NOTICE),
     ] {
         if text == prompt {
             return Some((notice, text));

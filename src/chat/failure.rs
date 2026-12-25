@@ -595,7 +595,19 @@ impl<'a> Failure<'a> {
             "network is unreachable",
             "connection timed out",
             "websocket connection closed",
-        ]) {
+            // Claude Code's own words once it has stopped trying. Those that
+            // go on with a colon are about certificates, which no later
+            // attempt gets past, except for a network that wants a sign-in.
+            "unable to connect to api.",
+            "unable to connect to api (",
+            "unable to connect to api: sign in to network",
+            "api error: connection error",
+            "api error: request timed out",
+            // Codex's.
+            "error sending request for url",
+            "stream closed before response.completed",
+        ]) || lower.trim_end().ends_with("unable to connect to api")
+        {
             FailureKind::Connection
         } else if contains(&[
             "request was interrupted",
@@ -1982,6 +1994,42 @@ mod tests {
         assert!(failure.reset.is_none());
         assert_eq!(failure.details.len(), raw.len());
         assert!(failure.summary.len() < 256);
+    }
+
+    #[test]
+    fn a_provider_that_reaches_no_network_reads_as_a_lost_connection() {
+        for (provider, raw) in [
+            (Provider::Claude, "API Error: Unable to connect to API"),
+            (
+                Provider::Claude,
+                "API Error: Unable to connect to API (ConnectionRefused)",
+            ),
+            (
+                Provider::Claude,
+                "Unable to connect to API. Check your internet connection",
+            ),
+            (Provider::Claude, "API Error: Connection error."),
+            (Provider::Claude, "API Error: Request timed out."),
+            (
+                Provider::Codex,
+                "stream disconnected before completion: error sending request for url (https://example.com/responses)",
+            ),
+            (
+                Provider::Codex,
+                "stream disconnected before completion: stream closed before response.completed",
+            ),
+        ] {
+            let failure = Failure::parse(provider, raw).expect(raw);
+            assert_eq!(failure.kind, FailureKind::Connection, "{raw}");
+        }
+        // Trying again gets past no certificate.
+        assert!(
+            Failure::parse(
+                Provider::Claude,
+                "API Error: Unable to connect to API: SSL certificate has been revoked",
+            )
+            .is_none()
+        );
     }
 
     #[test]
