@@ -11,7 +11,7 @@ use crate::{
     automations::{Automation, Firing, FiringState, PromptScope, When},
     candidates::{
         items::ItemRef,
-        steward::{Entry, MAX_AT_ONCE, Mode, Queue, State, Taker, name},
+        steward::{Entry, MAX_AT_ONCE, Mode, Queue, State, Taker, name, same_work},
     },
 };
 
@@ -170,13 +170,20 @@ fn parse<T: serde::de::DeserializeOwned>(word: String) -> Result<T, String> {
 fn rows(db: &Connection) -> Result<Vec<Row>, String> {
     let rows = all_rows(db)?.into_iter();
     Ok(rows
-        .filter_map(|(id, _, row)| readable("automation_steward_queue", &id, row))
+        .filter_map(|stored| readable("automation_steward_queue", &stored.id, stored.row))
         .collect())
 }
 
-/// Every row with its ID and whether it is finished, which are known of one
-/// that can't be read too.
-fn all_rows(db: &Connection) -> Result<Vec<(String, bool, Result<Row, String>)>, String> {
+/// A row, and what is known of it where it can't be read as a whole.
+struct Stored {
+    id: String,
+    item: String,
+    finished: bool,
+    row: Result<Row, String>,
+}
+
+/// Every row, those that can't be read too.
+fn all_rows(db: &Connection) -> Result<Vec<Stored>, String> {
     let rows = db
         .prepare_cached(
             "SELECT q.id, q.item, q.mode, q.state, q.queued_ms, q.finished_ms, q.note, q.attempt,
@@ -239,7 +246,12 @@ fn all_rows(db: &Connection) -> Result<Vec<(String, bool, Result<Row, String>)>,
                         attempt: parse(attempt)?,
                     })
                 })();
-                (id, finished.is_some(), row)
+                Stored {
+                    id,
+                    item,
+                    finished: finished.is_some(),
+                    row,
+                }
             },
         )
         .collect())
@@ -600,13 +612,22 @@ impl Registry {
         now_ms: u64,
     ) -> Result<(), String> {
         self.change_steward_queue(|tx| {
-            // One that waits or runs and can't be read may be of these, which a
-            // second item of it would have run twice.
-            let mut known = all_rows(tx)?
-                .into_iter()
-                .filter(|(_, finished, row)| !finished || row.is_ok())
-                .map(|(_, _, row)| row)
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut known = Vec::new();
+            for stored in all_rows(tx)? {
+                match stored.row {
+                    Ok(row) => known.push(row),
+                    Err(_) if stored.finished => {}
+                    // One that waits or runs may be of these, which a second
+                    // item of it would have run twice.
+                    Err(error) => {
+                        let another = serde_json::from_str::<ItemRef>(&stored.item)
+                            .is_ok_and(|other| !items.iter().any(|item| same_work(&other, item)));
+                        if !another {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
             let mut changed = false;
             for item in items {
                 let found = known.iter().position(|row| row.entry.is(item));

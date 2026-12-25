@@ -16,7 +16,7 @@ use crate::{
     model::{RunId, TerminalId},
     update::in_flight::ResumePoint,
 };
-use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -196,6 +196,18 @@ fn decode((revision, record): (u64, String)) -> Result<LimitWait, String> {
     Ok(LimitWait { revision, ..wait })
 }
 
+fn read(db: &Connection, lineage: Lineage) -> Result<Option<LimitWait>, String> {
+    db.prepare_cached("SELECT revision, record FROM chat_limit_waits WHERE lineage = ?1")
+        .and_then(|mut statement| {
+            statement
+                .query_row([lineage.to_string()], columns)
+                .optional()
+        })
+        .map_err(sql)?
+        .map(decode)
+        .transpose()
+}
+
 impl Registry {
     /// Every stopped conversation, the one that can go on first first.
     pub(in crate::host) fn limit_waits(&self) -> Result<Vec<LimitWait>, String> {
@@ -228,16 +240,7 @@ impl Registry {
         &self,
         lineage: Lineage,
     ) -> Result<Option<LimitWait>, String> {
-        self.db
-            .prepare_cached("SELECT revision, record FROM chat_limit_waits WHERE lineage = ?1")
-            .and_then(|mut statement| {
-                statement
-                    .query_row([lineage.to_string()], columns)
-                    .optional()
-            })
-            .map_err(sql)?
-            .map(decode)
-            .transpose()
+        read(&self.db, lineage)
     }
 
     /// The row of the conversation `chat` belongs to.
@@ -248,7 +251,8 @@ impl Registry {
         self.limit_wait(self.session_lineage(chat)?.unwrap_or(Lineage(chat)))
     }
 
-    /// Follows a new stop, in place of whatever the conversation had.
+    /// Follows a new stop, in place of whatever the conversation had. Fails
+    /// where that can't be read, rather than lose what a later release saved.
     pub(in crate::host) fn follow_limit_stop(
         &mut self,
         mut wait: LimitWait,
@@ -259,6 +263,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
+        read(&tx, wait.lineage)?;
         wait.revision = tx
             .query_row(
                 "INSERT INTO chat_limit_waits(lineage, revision, record) VALUES (?1, 1, ?2)

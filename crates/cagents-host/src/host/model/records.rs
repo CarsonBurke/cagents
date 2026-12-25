@@ -113,11 +113,58 @@ fn keep_unknown<T: Serialize + DeserializeOwned>(stored: &str, new: &T) -> Resul
     }
     let value =
         |record: &str| serde_json::from_str::<Value>(record).map_err(|error| error.to_string());
-    let merged = merge(value(stored)?, &value(&known)?, value(&new)?).to_string();
-    // A field saved under a name it had before would now be there twice.
-    let says_the_same = serde_json::from_str::<T>(&merged)
-        .is_ok_and(|merged| encode(&merged).is_ok_and(|merged| merged == new));
-    Ok(if says_the_same { merged } else { new })
+    let (mut stored, known, changed) = (value(stored)?, value(&known)?, value(&new)?);
+    // None where it doesn't say what `new` does.
+    let merged = |stored: &Value| {
+        let merged = merge(stored.clone(), &known, changed.clone()).to_string();
+        serde_json::from_str::<T>(&merged)
+            .is_ok_and(|merged| encode(&merged).is_ok_and(|merged| merged == new))
+            .then_some(merged)
+    };
+    if let Some(merged) = merged(&stored) {
+        return Ok(merged);
+    }
+    // A field saved under a name it had before would now be there twice. Only
+    // such a one goes.
+    let mut unknown = Vec::new();
+    find_unknown(&stored, &known, "", &mut unknown);
+    for (at, key) in unknown {
+        let mut alone = known.clone();
+        if let Some(value) = stored.pointer(&at).and_then(|object| object.get(&key))
+            && let Some(Value::Object(object)) = alone.pointer_mut(&at)
+        {
+            object.insert(key.clone(), value.clone());
+        }
+        if merged(&alone).is_none()
+            && let Some(Value::Object(object)) = stored.pointer_mut(&at)
+        {
+            object.remove(&key);
+        }
+    }
+    Ok(merged(&stored).unwrap_or(new))
+}
+
+/// Finds each key of `stored` that `known` doesn't have, and the pointer to the
+/// object it is in, where `at` is the one to `stored`.
+fn find_unknown(stored: &Value, known: &Value, at: &str, found: &mut Vec<(String, String)>) {
+    match (stored, known) {
+        (Value::Object(stored), Value::Object(known)) => {
+            for (key, stored) in stored {
+                if let Some(known) = known.get(key) {
+                    let key = key.replace('~', "~0").replace('/', "~1");
+                    find_unknown(stored, known, &format!("{at}/{key}"), found);
+                } else {
+                    found.push((at.to_owned(), key.clone()));
+                }
+            }
+        }
+        (Value::Array(stored), Value::Array(known)) if stored.len() == known.len() => {
+            for (index, (stored, known)) in stored.iter().zip(known).enumerate() {
+                find_unknown(stored, known, &format!("{at}/{index}"), found);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `stored` with what changed from `known`, which is all this version reads of
@@ -235,10 +282,21 @@ mod tests {
 
     #[test]
     fn a_record_that_would_say_something_else_is_written_as_this_version_has_it() {
-        let stored = json!({"step": {"Done": {"at": 1}}, "remark": "old name", "parts": []});
+        let stored = json!({
+            "step": {"Done": {"at": 1}},
+            "remark": "old name",
+            "parts": [{"id": 1, "done": false, "later": "b"}],
+            "later": "c",
+        });
         assert_eq!(
             rewritten(&stored, |record| record.step = Step::Done { at: 2 }),
-            json!({"step": {"Done": {"at": 2}}, "note": "old name", "parts": []})
+            json!({
+                "step": {"Done": {"at": 2}},
+                "note": "old name",
+                "parts": [{"id": 1, "done": false, "later": "b"}],
+                "later": "c",
+            }),
+            "only the field that is known by another name goes"
         );
         let unreadable = json!({"step": "Later"}).to_string();
         let new = Record {

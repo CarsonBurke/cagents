@@ -2350,6 +2350,37 @@ fn what_cannot_be_read_keeps_its_queue_and_hides_no_other_agent() {
     }
 }
 
+/// What an agent was sent and this version can't read doesn't keep its process
+/// from being told of as gone. The run is left for the release that reads it.
+#[test]
+fn a_process_ends_with_a_run_that_cannot_be_read() {
+    let (mut registry, _directory, request) = fixture();
+    let (accepted, source) = agent_in_a_turn(&mut registry, &request);
+    let behind = follow_up(accepted.agent.id, "behind");
+    let behind = registry.submit_agent(&Origin::User, &behind, 3).unwrap();
+    let change = "UPDATE agent_runs SET record = json_set(record, '$.state', 'Later')
+                  WHERE id = ?1";
+    let run = accepted.run.id.to_string();
+    assert_eq!(registry.db.execute(change, [&run]).unwrap(), 1);
+    registry.settle_lost_agent_runs(&source, 4).unwrap();
+    assert!(registry.stop_agent_process(&source, 5).unwrap());
+    assert!(registry.agent_process_ended(accepted.agent.id).unwrap());
+    let state: String = registry
+        .db
+        .query_row(
+            "SELECT state FROM agent_runs WHERE id = ?1",
+            [&run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "running");
+    assert!(registry.agent_run_is_queued(behind.run.id).unwrap());
+    assert_eq!(
+        registry.run_ahead_of(behind.run.id).unwrap(),
+        Some(accepted.run.id)
+    );
+}
+
 /// Where an agent runs is recognised by what this version knows of it. A later
 /// release may have saved more, and another run of the daemon is still another
 /// place.

@@ -4857,9 +4857,11 @@ pub(super) fn process(
                 registry
                     .agents(Some(&origin))?
                     .into_iter()
-                    .map(|agent| {
-                        let (run, state) = registry.standing_agent_run_state(agent.id)?;
-                        Ok(Summary { agent, run, state })
+                    .filter_map(|agent| {
+                        // One in a state this version has no word for is left
+                        // out, as the reply can't say so.
+                        let standing = registry.standing_agent_run_state(agent.id).transpose()?;
+                        Some(standing.map(|(run, state)| Summary { agent, run, state }))
                     })
                     .collect::<Result<Vec<_>, String>>()?
             };
@@ -5878,11 +5880,11 @@ pub(in crate::host) fn losses(
         let Some(why) = unfinished.lost(session) else {
             continue;
         };
-        let (_, state) = registry
+        let standing = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .standing_agent_run_state(agent.id)?;
-        if state.is_terminal() {
+        if standing.is_some_and(|(_, state)| state.is_terminal()) {
             losses.push(crate::terminal_ipc::named::AgentLost {
                 agent: agent.id,
                 why,
