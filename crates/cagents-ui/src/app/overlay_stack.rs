@@ -234,6 +234,12 @@ impl Cagents {
             .any(|above| self.is_modal_layer_open(above))
     }
 
+    /// Whether the conversation picker is open with another dialog waiting,
+    /// which has the keyboard once a conversation is chosen.
+    pub(super) fn resume_covers_dialog(&self) -> bool {
+        self.resume_ui.open && self.any_modal_matching(|layer| layer != ModalLayer::Resume)
+    }
+
     /// Answers a key while a dialog is open, for the one on top alone: a
     /// dialog it covers is out of the person's sight, and does nothing with
     /// it. `None` with no dialog open, for a key the dialog on top leaves to
@@ -870,6 +876,7 @@ impl Cagents {
                         self.pull_request_submission_allowed()
                             .then_some(|_| Message::SubmitPullRequest),
                     )
+                    .submit_on_fresh_enter()
                     .into(),
             ])
             .spacing(space::XS)
@@ -883,6 +890,7 @@ impl Cagents {
                         self.pull_request_submission_allowed()
                             .then_some(|_| Message::SubmitPullRequest),
                     )
+                    .submit_on_fresh_enter()
                     .into(),
             ])
             .spacing(space::XS)
@@ -896,6 +904,7 @@ impl Cagents {
                         self.pull_request_submission_allowed()
                             .then_some(|_| Message::SubmitPullRequest),
                     )
+                    .submit_on_fresh_enter()
                     .into(),
             ])
             .spacing(space::XS)

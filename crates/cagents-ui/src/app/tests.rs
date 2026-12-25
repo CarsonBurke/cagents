@@ -5817,7 +5817,7 @@ fn pull_request_completion(
     }
 }
 
-fn pull_request_test_dialog() -> PullRequestDialog {
+pub(super) fn pull_request_test_dialog() -> PullRequestDialog {
     PullRequestDialog {
         project_id: ProjectId::new(),
         repository: GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
@@ -5834,7 +5834,7 @@ fn pull_request_test_dialog() -> PullRequestDialog {
     }
 }
 
-fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullRequestDialog) {
+pub(super) fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullRequestDialog) {
     app.repository_load.github_availability.insert(
         dialog.project_id,
         GitHubAvailability::Ready {

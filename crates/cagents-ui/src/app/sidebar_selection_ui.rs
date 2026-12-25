@@ -493,6 +493,33 @@ pub(in crate::app) mod tests {
         assert!(!app.modal_is_open());
     }
 
+    /// Cancelling a group's deletion gives the keyboard to the dialog that
+    /// waited beneath it, and not to the first row, which that one covers.
+    #[test]
+    fn a_cancelled_group_deletion_returns_to_the_form_it_covered() {
+        use super::super::tests::{Keyboard, pull_request_test_dialog};
+        use keyboard::key::Named;
+        for escape in [true, false] {
+            let (mut app, _, ids) = fixture();
+            let form = pull_request_test_dialog();
+            app.dialogs.pull_request = Some(form.clone());
+            select(&mut app, &ids[..2]);
+            drop(app.begin_sidebar_group_delete());
+            let first = app.sidebar_selection_ui.dialog.as_ref().unwrap().targets[0].row;
+            assert!(app.visible_sidebar_rows().contains(&first));
+
+            let mut window = Keyboard::new(&mut app);
+            window.focus(&close_focus_id());
+            window.press(if escape { Named::Escape } else { Named::Enter });
+            assert!(window.app.sidebar_selection_ui.dialog.is_none());
+            assert!(!window.app.channel_ui.deletion_running());
+            assert_eq!(window.app.dialogs.pull_request, Some(form));
+            assert_eq!(window.focused(), Some(pull_request_dialog_focus_id()));
+            window.press(Named::Escape);
+            assert!(!window.app.modal_is_open(), "the next one closes the form");
+        }
+    }
+
     #[test]
     fn mixed_selection_cannot_delete_and_hidden_rows_are_pruned() {
         let (mut app, project, ids) = fixture();
@@ -1319,7 +1346,8 @@ impl Cagents {
             }
             let visible = self.visible_sidebar_rows();
             return match dialog.targets.first().map(|target| target.row) {
-                Some(row) if visible.contains(&row) => {
+                // A dialog this one covered has the keyboard before the row.
+                Some(row) if visible.contains(&row) && !self.modal_is_open() => {
                     iced::widget::operation::focus(sidebar::selection_row_focus_id(row))
                         .map(cosmic::Action::App)
                 }

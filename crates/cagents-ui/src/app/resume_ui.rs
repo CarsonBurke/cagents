@@ -1563,6 +1563,28 @@ impl Cagents {
     }
 
     pub(super) fn update_resume(&mut self, action: Action) -> Task<Message> {
+        self.choosing_over_dialog(|app| app.answer_resume(action))
+    }
+
+    /// Runs `choose`, which may close the picker to show a conversation. A
+    /// dialog the picker covered is what the person sees next, so that has the
+    /// keyboard, and the pane shown beneath it doesn't.
+    fn choosing_over_dialog(
+        &mut self,
+        choose: impl FnOnce(&mut Self) -> Task<Message>,
+    ) -> Task<Message> {
+        if self.shows_unasked().is_some() || !self.resume_covers_dialog() {
+            return choose(self);
+        }
+        // Chosen here, it takes the place of no pane someone was typing in.
+        let shown = self.unasked_after(None, choose);
+        if self.resume_ui.open {
+            return shown;
+        }
+        Task::batch([shown, self.focus_after_dialog()])
+    }
+
+    fn answer_resume(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Open => {
                 if self.refuse_resume_here_elsewhere() {
@@ -1911,7 +1933,7 @@ impl Cagents {
         let mut tasks = Vec::new();
         for (registry, completion) in std::mem::take(&mut self.resume_ui.held_completions) {
             if registry == self.workspace_model.identity {
-                tasks.push(self.complete_resume(completion));
+                tasks.push(self.choosing_over_dialog(|app| app.complete_resume(completion)));
             } else {
                 self.cancel_held_resume(completion.operation());
             }
@@ -3070,14 +3092,14 @@ impl Cagents {
         if !selected {
             return (false, scope);
         }
-        (
-            true,
-            Task::batch([
-                scope,
-                self.check_saved_reopened_queue_scope(card),
-                cosmic::task::message(Message::FocusCard(card)),
-            ]),
-        )
+        let queue = self.check_saved_reopened_queue_scope(card);
+        // The message is refused while a dialog the picker covered is open.
+        let focus = if self.resume_covers_dialog() {
+            self.choose_workspace_card(card)
+        } else {
+            cosmic::task::message(Message::FocusCard(card))
+        };
+        (true, Task::batch([scope, queue, focus]))
     }
 
     /// Selects the channel or worktree whose strip shows the open `card`, and
@@ -3936,12 +3958,9 @@ impl Cagents {
             self.resume_error("The channel changed while reopening. Select the chat again.");
             return Task::none();
         }
-        self.complete_resume(ResumeCompletion::Channel(
-            Box::new(entry),
-            generation,
-            replace,
-            read_history,
-        ))
+        let completion =
+            ResumeCompletion::Channel(Box::new(entry), generation, replace, read_history);
+        self.choosing_over_dialog(|app| app.complete_resume(completion))
     }
 
     pub(super) fn fail_deferred_conversation(&mut self, generation: u64, error: &str) -> bool {
