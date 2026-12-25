@@ -951,7 +951,9 @@ impl Editor {
             tab.runtime.go_to_line_on_open(target.line, target.column);
             return self.focus_active_editor();
         }
+        let from = self.here();
         let task = self.go_to_line(card, target);
+        self.left(from);
         Task::batch([task, self.focus_active_editor()])
     }
 

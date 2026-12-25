@@ -691,9 +691,14 @@ fn checkout_journal_failure_remains_visible_in_the_dialog() {
 /// Whether the open dialog's control named `name` is announced as
 /// disabled, and its description.
 fn dialog_control(app: &Editor, name: &str) -> (bool, Option<String>) {
+    control_in(app.dialog().expect("a dialog is open"), name)
+}
+
+/// Whether the control named `name` in `view` is announced as disabled, and
+/// its description.
+fn control_in(mut view: Element<'_, Message>, name: &str) -> (bool, Option<String>) {
     use iced::advanced::{Layout, layout, mouse, widget::Tree};
     let renderer = cagents_ui_kit::ui_controls::accessibility_probe::headless_renderer();
-    let mut view = app.dialog().expect("a dialog is open");
     let mut tree = Tree::new(view.as_widget());
     let node = view.as_widget_mut().layout(
         &mut tree,
@@ -1793,6 +1798,346 @@ fn navigation_restores_a_replaced_file_and_its_caret_without_losing_edits() {
     drop(app.update(Message::Navigate(Direction::Back)));
     assert_eq!(app.active, Some(other));
     assert!(app.tab(id).unwrap().runtime.is_dirty());
+}
+
+/// A folder tab showing `file`, with other files beside it to go to.
+fn navigable(file: &str) -> (tempfile::TempDir, PathBuf, Editor, CardId) {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    for name in ["a.txt", "b.txt", "notes.md", "z.txt"] {
+        std::fs::write(root.join(name), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    }
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some(file));
+    assert_eq!(caret(&app, id), Some((1, 1)));
+    (directory, root, app, id)
+}
+
+fn go_to(app: &mut Editor, line: usize) {
+    drop(app.update(Message::GoToLine));
+    drop(app.update(Message::QuickOpenQueryChanged(format!(":{line}"))));
+    drop(app.update(Message::QuickOpenActivate));
+    assert!(app.quick_open.is_none());
+}
+
+fn show_preview(app: &mut Editor, id: CardId, preview: bool) {
+    drop(
+        app.update(Message::Repository(RepositoryAction::ApplyMarkdownMode {
+            card: id,
+            preview,
+        })),
+    );
+}
+
+/// Follows a link in the preview.
+fn follow(app: &mut Editor, id: CardId, uri: &str) {
+    let task = app.update(Message::Repository(RepositoryAction::MarkdownLink {
+        card: id,
+        uri: uri.into(),
+    }));
+    run_tasks(app, task);
+}
+
+/// Steps through the history, and answers with the file and line it led to.
+fn step(app: &mut Editor, direction: Direction) -> (String, usize) {
+    let task = app.update(Message::Navigate(direction));
+    run_tasks(app, task);
+    let id = app.active.unwrap();
+    (
+        app.tab(id).unwrap().title.clone(),
+        caret(app, id).unwrap().0,
+    )
+}
+
+#[test]
+fn back_and_forward_undo_a_jump_within_an_edited_file() {
+    let (_directory, _root, mut app, id) = navigable("a.txt");
+    paste(&mut app, id, "typed ");
+    let typed = caret(&app, id);
+    assert_eq!(typed, Some((1, 7)));
+    go_to(&mut app, 4);
+    // Moving along the line is nothing to go back over.
+    go_to(&mut app, 4);
+    assert_eq!(step(&mut app, Direction::Back), ("a.txt".into(), 1));
+    assert_eq!(caret(&app, id), typed);
+    assert_eq!(step(&mut app, Direction::Forward), ("a.txt".into(), 4));
+
+    // Moving the caret by hand leaves no place behind, and a new jump ends
+    // what was forward.
+    let runtime = &mut app.tab_mut(id).unwrap().runtime;
+    assert!(runtime.move_cursor_to(LspPosition::new(1, 0)));
+    go_to(&mut app, 5);
+    assert_eq!(step(&mut app, Direction::Forward), ("a.txt".into(), 5));
+    assert_eq!(step(&mut app, Direction::Back), ("a.txt".into(), 2));
+    assert_eq!(step(&mut app, Direction::Back), ("a.txt".into(), 1));
+
+    assert_eq!(app.tabs.len(), 1);
+    assert!(app.tab(id).unwrap().runtime.is_dirty());
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
+}
+
+#[test]
+fn back_undoes_a_definition_in_the_same_file() {
+    use cagents_ui_kit::lsp::LspCoordinates;
+    // One is gone to at once, the other after its file is found.
+    for coordinates in [LspCoordinates::Scalar, LspCoordinates::Utf16] {
+        let (_directory, root, mut app, id) = navigable("a.txt");
+        paste(&mut app, id, "typed ");
+        go_to(&mut app, 2);
+        let mut definition = location_at(&root.join("a.txt"), 3, 1);
+        definition.coordinates = coordinates;
+        let open = app.update(Message::OpenLocation(id, definition));
+        run_tasks(&mut app, open);
+        assert_eq!(caret(&app, id), Some((4, 2)));
+        assert_eq!(step(&mut app, Direction::Back), ("a.txt".into(), 2));
+        assert_eq!(step(&mut app, Direction::Back), ("a.txt".into(), 1));
+        assert_eq!(step(&mut app, Direction::Forward), ("a.txt".into(), 2));
+        assert_eq!(step(&mut app, Direction::Forward), ("a.txt".into(), 4));
+        assert_eq!(caret(&app, id), Some((4, 2)));
+        assert!(app.tab(id).unwrap().runtime.is_dirty());
+    }
+}
+
+#[test]
+fn back_and_forward_pass_each_jump_across_files_and_tabs() {
+    let (_directory, root, mut app, id) = navigable("a.txt");
+    go_to(&mut app, 3);
+    let open = app.request_file(id, "b.txt".into());
+    run_tasks(&mut app, open);
+    go_to(&mut app, 2);
+    let places = [("a.txt", 1), ("a.txt", 3), ("b.txt", 1), ("b.txt", 2)];
+    let place = |index: usize| (places[index].0.to_owned(), places[index].1);
+    for index in [2, 1, 0] {
+        assert_eq!(step(&mut app, Direction::Back), place(index));
+    }
+    for index in [1, 2, 3] {
+        assert_eq!(step(&mut app, Direction::Forward), place(index));
+    }
+
+    // Another tab, closed again, takes none of them along.
+    let other = open_real_folder(&mut app, &root, Some("z.txt"));
+    assert_ne!(other, id);
+    go_to(&mut app, 5);
+    drop(app.update(Message::CloseTab(other)));
+    assert_eq!(app.active, Some(id));
+    for index in [2, 1, 0] {
+        assert_eq!(step(&mut app, Direction::Back), place(index));
+    }
+}
+
+#[test]
+fn back_returns_to_the_preview_a_line_was_gone_to_from() {
+    let (_directory, _root, mut app, id) = navigable("notes.md");
+    show_preview(&mut app, id, true);
+    let previewed = |app: &Editor| app.tab(id).unwrap().runtime.preview_surface_visible();
+    assert!(previewed(&app));
+    go_to(&mut app, 3);
+    assert!(!previewed(&app));
+    drop(app.update(Message::Navigate(Direction::Back)));
+    assert!(previewed(&app));
+    drop(app.update(Message::Navigate(Direction::Forward)));
+    assert!(!previewed(&app));
+    assert_eq!(caret(&app, id), Some((3, 1)));
+}
+
+/// A comparison with the disk covers the buffer and its preview, so Back
+/// waits for it instead of being used up behind it.
+#[test]
+fn back_to_a_preview_waits_for_a_comparison_with_the_disk() {
+    let (_directory, root, mut app, id) = navigable("notes.md");
+    let previewed = |app: &Editor| app.tab(id).unwrap().runtime.preview_surface_visible();
+    show_preview(&mut app, id, true);
+    go_to(&mut app, 3);
+    paste(&mut app, id, "typed ");
+    std::fs::write(root.join("notes.md"), "written by an agent\n").unwrap();
+    for action in [
+        RepositoryAction::RetryDocumentWatch { card: id },
+        RepositoryAction::CompareWithDisk { card: id },
+    ] {
+        let task = app.update(Message::Repository(action));
+        run_tasks(&mut app, task);
+    }
+    drop(app.update(Message::Navigate(Direction::Back)));
+    drop(
+        app.update(Message::Repository(RepositoryAction::CompareWithDisk {
+            card: id,
+        })),
+    );
+    assert!(!previewed(&app));
+    assert_eq!(caret(&app, id), Some((3, 7)));
+    drop(app.update(Message::Navigate(Direction::Back)));
+    assert!(previewed(&app));
+}
+
+#[test]
+fn back_to_a_preview_keeps_where_the_text_was_scrolled_to() {
+    let (_directory, _root, mut app, id) = navigable("notes.md");
+    let scrolled = |app: &Editor| {
+        let navigation = app.tab(id).unwrap().runtime.navigation().unwrap();
+        navigation.editor.unwrap().scroll_line
+    };
+    show_preview(&mut app, id, true);
+    follow(&mut app, id, "#L4");
+    assert_eq!(caret(&app, id), Some((4, 1)));
+    assert_eq!(scrolled(&app), 3);
+    drop(app.update(Message::Navigate(Direction::Back)));
+    assert!(app.tab(id).unwrap().runtime.preview_surface_visible());
+    show_preview(&mut app, id, false);
+    assert_eq!(caret(&app, id), Some((4, 1)));
+    assert_eq!(scrolled(&app), 3);
+}
+
+/// A file no longer shown as Markdown has no preview to return to.
+#[test]
+fn back_passes_over_a_preview_the_file_no_longer_has() {
+    let (_directory, root) = plain_folder();
+    // Markdown by its content, until the reader says otherwise.
+    std::fs::write(root.join("plan"), "## Plan\n\n- **ship** it\n- **rest**\n").unwrap();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some("plan"));
+    go_to(&mut app, 4);
+    show_preview(&mut app, id, true);
+    assert!(app.tab(id).unwrap().runtime.preview_surface_visible());
+    go_to(&mut app, 3);
+    choose_language(&mut app, id, Some(DocumentLanguage::PlainText));
+    assert_eq!(step(&mut app, Direction::Back), ("plan".into(), 1));
+}
+
+/// Whether the toolbar offers Back and Forward.
+fn offered(app: &Editor) -> (bool, bool) {
+    let enabled = |direction, name| !control_in(app.navigation_button(direction), name).0;
+    (
+        enabled(Direction::Back, "Go back"),
+        enabled(Direction::Forward, "Go forward"),
+    )
+}
+
+#[test]
+fn a_link_to_where_the_reader_is_leaves_the_history_alone() {
+    let (_directory, _root, mut app, id) = navigable("notes.md");
+    show_preview(&mut app, id, true);
+    follow(&mut app, id, "notes.md");
+    assert_eq!(offered(&app), (false, false));
+
+    go_to(&mut app, 3);
+    assert_eq!(offered(&app), (true, false));
+    drop(app.update(Message::Navigate(Direction::Back)));
+    assert_eq!(offered(&app), (false, true));
+    follow(&mut app, id, "notes.md");
+    assert_eq!(offered(&app), (false, true));
+    assert_eq!(step(&mut app, Direction::Forward), ("notes.md".into(), 3));
+}
+
+#[test]
+fn back_is_not_offered_for_the_place_on_screen() {
+    let (_directory, _root, mut app, id) = navigable("a.txt");
+    go_to(&mut app, 4);
+    assert_eq!(offered(&app), (true, false));
+    // Moved back by hand, there is nowhere left to go back to.
+    let runtime = &mut app.tab_mut(id).unwrap().runtime;
+    assert!(runtime.move_cursor_to(LspPosition::new(0, 0)));
+    assert_eq!(offered(&app), (false, false));
+}
+
+/// Where a heading is shows only once the window has scrolled to it.
+#[test]
+fn links_to_headings_count_as_jumps_only_when_they_move_the_reader() {
+    use cosmic::iced::advanced::widget::operation::Outcome;
+    use cosmic::iced::futures::StreamExt;
+    use cosmic::iced::runtime::{Action, UserInterface, user_interface::Cache};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let sections: String = (1..=80)
+        .map(|section| format!("## Section {section}\n\nparagraph {section}\n\n"))
+        .collect();
+    std::fs::write(root.join("notes.md"), sections).unwrap();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some("notes.md"));
+    show_preview(&mut app, id, true);
+
+    // Updates the editor as the window does, scrolling what it draws.
+    let mut renderer = cagents_ui_kit::ui_controls::accessibility_probe::headless_renderer();
+    let mut cache = Some(Cache::new());
+    let mut send = |app: &mut Editor, message: Message| -> f32 {
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        executor.block_on(async {
+            let mut pending = vec![app.update(message)];
+            while let Some(task) = pending.pop() {
+                let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                    continue;
+                };
+                while let Some(action) = stream.next().await {
+                    match action {
+                        Action::Output(cosmic::Action::App(message)) => {
+                            pending.push(app.update(message));
+                        }
+                        Action::Widget(operation) => {
+                            let mut ui = UserInterface::build(
+                                app.view(),
+                                iced::Size::new(1200.0, 800.0),
+                                cache.take().unwrap(),
+                                &mut renderer,
+                            );
+                            let mut next = Some(operation);
+                            while let Some(mut operation) = next.take() {
+                                ui.operate(&renderer, operation.as_mut());
+                                if let Outcome::Chain(chained) = operation.finish() {
+                                    next = Some(chained);
+                                }
+                            }
+                            cache = Some(ui.into_cache());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        let runtime = &app.tab(id).unwrap().runtime;
+        assert!(runtime.preview_surface_visible());
+        runtime.preview_scroll().unwrap_or(0.0)
+    };
+    let link = |uri: &str| {
+        Message::Repository(RepositoryAction::MarkdownLink {
+            card: id,
+            uri: uri.into(),
+        })
+    };
+
+    let first = send(&mut app, link("#section-20"));
+    let second = send(&mut app, link("#section-40"));
+    assert!(0.0 < first && first < second, "{first} {second}");
+    assert_eq!(send(&mut app, Message::Navigate(Direction::Back)), first);
+    // Neither the heading already on top nor a missing one leads anywhere.
+    for uri in ["#section-20", "#nowhere"] {
+        assert_eq!(send(&mut app, link(uri)), first);
+        assert_eq!(offered(&app), (true, true), "{uri}");
+    }
+    assert_eq!(
+        send(&mut app, Message::Navigate(Direction::Forward)),
+        second
+    );
+    assert_eq!(send(&mut app, Message::Navigate(Direction::Back)), first);
+    assert_eq!(send(&mut app, Message::Navigate(Direction::Back)), 0.0);
+    assert_eq!(offered(&app), (false, true));
+}
+
+#[test]
+fn many_jumps_in_one_file_leave_the_others_among_the_recent() {
+    let (_directory, _root, mut app, id) = navigable("z.txt");
+    let open = app.request_file(id, "b.txt".into());
+    run_tasks(&mut app, open);
+    for _ in 0..100 {
+        go_to(&mut app, 5);
+        go_to(&mut app, 1);
+    }
+    let listed = app.update(Message::QuickOpen);
+    run_tasks(&mut app, listed);
+    let palette = app.quick_open.as_ref().unwrap();
+    assert_eq!(palette.path(0), Some(Path::new("z.txt")));
 }
 
 #[test]
