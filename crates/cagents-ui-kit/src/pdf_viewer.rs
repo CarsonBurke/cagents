@@ -123,6 +123,14 @@ pub struct Visible {
     pub pane_height: f32,
 }
 
+impl Visible {
+    /// Whether `other` reports the same place, give or take the step
+    /// [`Self::within`] is rounded to.
+    fn is_near(&self, other: &Self) -> bool {
+        self.current == other.current && (self.within - other.within).abs() < 0.03
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PdfAction {
     Visible(Visible),
@@ -137,6 +145,23 @@ pub enum PdfAction {
     ToggleTone,
     PreviousPage,
     NextPage,
+    /// Renders the pages that failed once more.
+    TryAgain,
+}
+
+/// Where the reader was when the pane's width began to change.
+///
+/// A fitted column is as long as its pane is wide, so the same scroll offset
+/// then shows other pages. Dragging a divider changes the width many times,
+/// and the place each report rounds would drift if every step started from
+/// the last one's.
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    page: usize,
+    within: f32,
+    /// What the column reports once it is scrolled there. A report of
+    /// anything else at the same width is the reader scrolling away.
+    shown: Visible,
 }
 
 #[derive(Debug, Clone)]
@@ -175,6 +200,7 @@ pub struct PdfDocument {
     /// Pages whose render failed at the current size and tone, with why.
     failed: HashMap<usize, String>,
     visible: Option<Visible>,
+    held: Option<Held>,
     next_request: u64,
     scroll: widget::Id,
     focus: widget::Id,
@@ -198,6 +224,7 @@ impl PdfDocument {
             rendering: None,
             failed: HashMap::new(),
             visible: None,
+            held: None,
             next_request: 0,
             scroll: widget::Id::unique(),
             focus: widget::Id::unique(),
@@ -259,11 +286,15 @@ impl PdfDocument {
                 let width_changed = self
                     .visible
                     .is_none_or(|previous| previous.pane_width != visible.pane_width);
-                self.visible = Some(visible);
-                if width_changed {
+                let scroll = if width_changed {
                     self.failed.clear();
-                }
-                self.schedule()
+                    self.resize_to(visible)
+                } else {
+                    self.held = self.held.filter(|held| held.shown.is_near(&visible));
+                    self.visible = Some(visible);
+                    Task::none()
+                };
+                Task::batch([scroll, self.schedule()])
             }
             PdfAction::Rendered {
                 page,
@@ -327,7 +358,21 @@ impl PdfDocument {
                 let current = self.current_page();
                 self.go_to((current + 1).min(self.sizes.len().saturating_sub(1)))
             }
+            PdfAction::TryAgain => {
+                self.failed.clear();
+                self.schedule()
+            }
         }
+    }
+
+    /// Whether a page on screen is blank because its render failed. One that
+    /// failed at a new size keeps the raster it had.
+    fn shows_a_failure(&self) -> bool {
+        let (first, last) = self
+            .visible
+            .map_or((0, 0), |visible| (visible.first, visible.last));
+        (first..=last)
+            .any(|page| self.failed.contains_key(&page) && !self.rasters.contains_key(&page))
     }
 
     /// The page the reader is on.
@@ -365,18 +410,60 @@ impl PdfDocument {
             return Task::none();
         }
         self.zoom = zoom;
+        self.held = None;
         self.failed.clear();
         // Keep the line the reader was on where it was: the column's length
         // changes with the zoom, so the scroll offset that showed it does not
         // show it any more.
         let scroll = self.visible.map_or_else(Task::none, |visible| {
-            let geometry = self.geometry();
-            let page = visible.current;
-            let within = visible.within * geometry.page_height(page);
-            let line = geometry.reading_line(visible.pane_height);
-            self.scroll_to_offset(geometry.offset_for_anchor(page, within, &line))
+            self.scroll_to_offset(self.geometry().offset_for_place(
+                visible.current,
+                visible.within,
+                visible.pane_height,
+            ))
         });
         Task::batch([scroll, self.schedule()])
+    }
+
+    /// Takes the pane's new width, scrolling to where the reader was if the
+    /// pages are now drawn at another size.
+    fn resize_to(&mut self, visible: Visible) -> Task<PdfAction> {
+        let Some(previous) = self.visible else {
+            self.visible = Some(visible);
+            return Task::none();
+        };
+        let drawn = self.zoom_fraction();
+        let (page, within) = match self.held {
+            Some(held) => (held.page, held.within),
+            None => {
+                let top = self
+                    .geometry()
+                    .visible(0.0, previous.pane_height, previous.current);
+                if previous.current == 0 && top.is_some_and(|top| top.within == previous.within) {
+                    // At the top, and not merely with the reading line there.
+                    (0, 0.0)
+                } else {
+                    (previous.current, previous.within)
+                }
+            }
+        };
+        self.visible = Some(visible);
+        if self.zoom_fraction() == drawn {
+            return Task::none();
+        }
+        let geometry = self.geometry();
+        let offset = geometry.offset_for_place(page, within, visible.pane_height);
+        let shown = geometry
+            .visible(offset, visible.pane_height, page)
+            .unwrap_or(visible);
+        self.held = Some(Held {
+            page,
+            within,
+            shown,
+        });
+        // The pages it scrolls to are the ones to render.
+        self.visible = Some(shown);
+        self.scroll_to_offset(offset)
     }
 
     fn go_to(&mut self, page: usize) -> Task<PdfAction> {
@@ -386,6 +473,7 @@ impl PdfDocument {
         if self.sizes.is_empty() || visible.current == page {
             return Task::none();
         }
+        self.held = None;
         let geometry = self.geometry();
         let line = geometry.reading_line(visible.pane_height);
         if line.end == 0.0 {
@@ -508,7 +596,7 @@ impl PdfDocument {
         let pages = self.sizes.len();
         let current = self.current_page();
         let fitted = self.fitted();
-        let mut paging: Vec<Element<'_, PdfAction>> = Vec::with_capacity(3);
+        let mut paging: Vec<Element<'_, PdfAction>> = Vec::with_capacity(4);
         if pages > 1 {
             paging.push(
                 icon_button(Icon::ChevronUp, "Previous page")
@@ -525,6 +613,13 @@ impl PdfDocument {
             paging.push(
                 design::body(format!("Page {} of {pages}", current + 1))
                     .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
+        }
+        if self.shows_a_failure() {
+            paging.push(
+                icon_button(Icon::Refresh, "Try drawing the page again")
+                    .on_press(PdfAction::TryAgain)
                     .into(),
             );
         }
@@ -602,6 +697,7 @@ impl PdfDocument {
             sizes: &self.sizes,
             zoom: self.zoom,
             rasters: &self.rasters,
+            failed: &self.failed,
             paper,
             current: self.current_page(),
             on_visible: Box::new(PdfAction::Visible),
@@ -779,6 +875,13 @@ impl Geometry {
         line.offset_for(y)
     }
 
+    /// The offset that shows the line `within` of the way down `page`, as
+    /// [`Self::visible`] reports it.
+    fn offset_for_place(&self, page: usize, within: f32, pane_height: f32) -> f32 {
+        let line = self.reading_line(pane_height);
+        self.offset_for_anchor(page, within * self.page_height(page), &line)
+    }
+
     fn visible(&self, top: f32, pane_height: f32, selected: usize) -> Option<Visible> {
         let (first, last) = self.pages_between(top, top + pane_height)?;
         let line = self.reading_line(pane_height);
@@ -833,6 +936,7 @@ struct PageColumn<'a> {
     sizes: &'a [PageSize],
     zoom: Zoom,
     rasters: &'a HashMap<usize, Raster>,
+    failed: &'a HashMap<usize, String>,
     paper: Color,
     current: usize,
     on_visible: Box<dyn Fn(Visible) -> PdfAction + 'a>,
@@ -938,7 +1042,11 @@ impl Widget<PdfAction, Theme, Renderer> for PageColumn<'_> {
         _cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        use iced::advanced::{Renderer as _, image::Renderer as _};
+        use iced::advanced::{
+            Renderer as _,
+            image::Renderer as _,
+            text::{self, Renderer as _},
+        };
         let state = tree.state.downcast_ref::<ColumnState>();
         let Some(geometry) = &state.geometry else {
             return;
@@ -986,6 +1094,31 @@ impl Widget<PdfAction, Theme, Renderer> for PageColumn<'_> {
                     rect,
                     *viewport,
                 );
+            } else if self.failed.contains_key(&page)
+                && let Some(seen) = rect.intersection(viewport)
+            {
+                let ink = if self.paper.relative_luminance() > 0.5 {
+                    Color::BLACK
+                } else {
+                    Color::WHITE
+                };
+                renderer.fill_text(
+                    text::Text {
+                        content: "This page couldn't be drawn".to_owned(),
+                        bounds: seen.size(),
+                        size: renderer.default_size(),
+                        line_height: text::LineHeight::default(),
+                        font: renderer.default_font(),
+                        align_x: text::Alignment::Center,
+                        align_y: iced::alignment::Vertical::Center,
+                        shaping: text::Shaping::Advanced,
+                        wrapping: text::Wrapping::Word,
+                        ellipsize: text::Ellipsize::None,
+                    },
+                    seen.center(),
+                    ink,
+                    seen,
+                );
             }
         }
     }
@@ -1009,6 +1142,22 @@ impl Widget<PdfAction, Theme, Renderer> for PageColumn<'_> {
             1 => "PDF document, 1 page".to_owned(),
             pages => format!("PDF document, {pages} pages"),
         });
+        let mut blank: Vec<usize> = self
+            .failed
+            .keys()
+            .filter(|page| !self.rasters.contains_key(*page))
+            .map(|page| page + 1)
+            .collect();
+        if !blank.is_empty() {
+            blank.sort_unstable();
+            node.set_description(
+                blank
+                    .iter()
+                    .map(|page| format!("Page {page} couldn't be drawn."))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
         iced_accessibility::A11yTree::leaf(
             node,
             tree.state.downcast_ref::<ColumnState>().a11y.clone(),
@@ -1173,6 +1322,154 @@ mod tests {
         let within = selected.within * zoomed.page_height(selected.current);
         let offset = zoomed.offset_for_anchor(selected.current, within, &line);
         assert_eq!(zoomed.visible(offset, viewport, 0).unwrap().current, 1);
+    }
+
+    /// Lays the viewer out at `size` until it has nothing more to say,
+    /// scrolling it as its own tasks ask.
+    fn settle(
+        document: &mut PdfDocument,
+        cache: &mut iced::runtime::user_interface::Cache,
+        size: Size,
+        mut task: Task<PdfAction>,
+    ) {
+        use iced::{advanced::clipboard, futures::Stream as _, runtime::UserInterface};
+        use std::{pin::Pin, task::Poll};
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        // A page's render waits on this runtime, and none of them is run.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        for _ in 0..6 {
+            let mut messages = Vec::new();
+            let mut ui =
+                UserInterface::build(document.view(), size, std::mem::take(cache), &mut renderer);
+            if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                while let Poll::Ready(Some(action)) = Pin::new(&mut stream).poll_next(&mut cx) {
+                    if let iced::runtime::Action::Widget(mut operation) = action {
+                        ui.operate(&renderer, operation.as_mut());
+                    }
+                }
+            }
+            let _ = ui.update(
+                &[Event::Window(iced::window::Event::RedrawRequested(
+                    iced::time::Instant::now(),
+                ))],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            *cache = ui.into_cache();
+            task = Task::batch(
+                messages
+                    .into_iter()
+                    .map(|message| document.update(message))
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    #[test]
+    fn a_pane_of_another_width_shows_the_same_place() {
+        let (mut document, _task) =
+            PdfDocument::open(PathBuf::from("book.pdf"), PdfTone::Original, 1.0);
+        document.sizes = letter(40).into();
+        let mut cache = iced::runtime::user_interface::Cache::new();
+        let at = |width| Size::new(width, 700.0);
+        settle(&mut document, &mut cache, at(800.0), Task::none());
+        let mut pane_width = document.visible.unwrap().pane_width;
+
+        for width in [1200.0, 800.0] {
+            settle(&mut document, &mut cache, at(width), Task::none());
+            let now = document.visible.unwrap();
+            assert_ne!(now.pane_width, pane_width, "the pane was resized");
+            pane_width = now.pane_width;
+            let top = document.geometry().visible(0.0, now.pane_height, 0);
+            assert_eq!(Some(now), top, "the top stays the top");
+        }
+
+        let turn = document.go_to(29);
+        settle(&mut document, &mut cache, at(800.0), turn);
+        let read = document.visible.unwrap();
+        assert_eq!(read.current, 29);
+        for width in [1200.0, 1190.0, 1180.0, 500.0, 510.0, 520.0, 800.0] {
+            settle(&mut document, &mut cache, at(width), Task::none());
+            let now = document.visible.unwrap();
+            assert_ne!(now.pane_width, pane_width, "the pane was resized");
+            pane_width = now.pane_width;
+            assert!(now.is_near(&read), "at {width}: {now:?}, was {read:?}");
+        }
+
+        // Turning the page lets go of the place kept.
+        let turn = document.go_to(4);
+        settle(&mut document, &mut cache, at(800.0), turn);
+        settle(&mut document, &mut cache, at(1000.0), Task::none());
+        assert_eq!(document.current_page(), 4);
+    }
+
+    /// The pages as the reader sees them.
+    fn drawn(
+        document: &PdfDocument,
+        cache: &mut iced::runtime::user_interface::Cache,
+        size: Size,
+    ) -> Vec<u8> {
+        use iced::advanced::renderer::Headless as _;
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut ui = iced::runtime::UserInterface::build(
+            document.view(),
+            size,
+            std::mem::take(cache),
+            &mut renderer,
+        );
+        ui.draw(
+            &mut renderer,
+            &Theme::dark(),
+            &renderer::Style::default(),
+            mouse::Cursor::Unavailable,
+        );
+        *cache = ui.into_cache();
+        renderer.screenshot(
+            Size::new(size.width as u32, size.height as u32),
+            1.0,
+            Color::BLACK,
+        )
+    }
+
+    #[test]
+    fn a_page_that_could_not_be_drawn_says_so_and_can_be_tried_again() {
+        let (mut document, _task) =
+            PdfDocument::open(PathBuf::from("report.pdf"), PdfTone::Original, 1.0);
+        document.sizes = letter(3).into();
+        let mut cache = iced::runtime::user_interface::Cache::new();
+        let size = Size::new(800.0, 700.0);
+        settle(&mut document, &mut cache, size, Task::none());
+        let blank = drawn(&document, &mut cache, size);
+
+        let active = document.rendering.as_ref().unwrap();
+        assert_eq!(active.page, 0);
+        let request = active.request;
+        drop(document.update(PdfAction::Rendered {
+            page: 0,
+            request,
+            result: Err("This document could not be rendered in time.".into()),
+        }));
+        assert!(
+            document.shows_a_failure(),
+            "the toolbar offers to try again"
+        );
+        assert_ne!(
+            drawn(&document, &mut cache, size),
+            blank,
+            "the sheet says why it is empty"
+        );
+
+        drop(document.update(PdfAction::TryAgain));
+        assert_eq!(document.rendering.as_ref().unwrap().page, 0);
+        assert!(!document.shows_a_failure());
+        assert_eq!(drawn(&document, &mut cache, size), blank);
     }
 
     #[test]

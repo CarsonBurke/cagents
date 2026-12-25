@@ -16,8 +16,20 @@ use crate::{
 use cagents_repository::git_read;
 pub(crate) use cagents_repository::project_location::GIT_REPOSITORY_ENVIRONMENT;
 pub use cagents_repository::project_location::{
-    GitDirectories, common_directory, files_written, git_directories,
+    GitDirectories, common_directory, files_written, git_directories, lexically_normal,
 };
+
+/// `path` with the `~` it starts with, if any, as a shell whose home is
+/// `home` reads it. While that is unknown it stays as written.
+pub fn from_home(path: &str, home: Option<&Path>) -> PathBuf {
+    path.strip_prefix('~')
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        .zip(home)
+        .map_or_else(
+            || path.into(),
+            |(rest, home)| home.join(rest.trim_start_matches('/')),
+        )
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ProjectLocation {
@@ -534,6 +546,17 @@ mod tests {
     use crate::process::{
         CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
     };
+
+    #[test]
+    fn a_path_from_home_is_read_only_with_the_home_it_is_given() {
+        let home = Some(Path::new("/home/device"));
+        assert_eq!(from_home("~", home), Path::new("/home/device"));
+        assert_eq!(from_home("~/stats", home), Path::new("/home/device/stats"));
+        // Another person's home, and a path that is not from any.
+        assert_eq!(from_home("~other/stats", home), Path::new("~other/stats"));
+        assert_eq!(from_home("/w/stats", home), Path::new("/w/stats"));
+        assert_eq!(from_home("~/stats", None), Path::new("~/stats"));
+    }
 
     #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
     fn fixture_command(program: impl Into<PathBuf>) -> CommandSpec {

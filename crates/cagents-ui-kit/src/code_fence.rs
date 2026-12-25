@@ -626,6 +626,14 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
         text_selection::markdown_blocks::task(settings, done)
     }
 
+    fn part(
+        &self,
+        part: markdown::Part,
+        content: Element<'a, markdown::Uri>,
+    ) -> Element<'a, markdown::Uri> {
+        text_selection::boundary::wrap(content, part)
+    }
+
     fn code_block(
         &self,
         settings: markdown::Settings,

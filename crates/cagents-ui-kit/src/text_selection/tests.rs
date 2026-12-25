@@ -213,9 +213,9 @@ const REPORT: &str = "[Docs](https://example.test/docs) come first.\n\n\
 1. `/llms-full.txt`, **expanded** `/llms.txt` — [#15481](https://example.test/pull/15481)\n   \
 - Expanded `/llms.txt` and `Dataset` JSON-LD.\n";
 
-const ALL: &str = "Docs come first.\n\
-/llms-full.txt, expanded /llms.txt — #15481\n\
-Expanded /llms.txt and Dataset JSON-LD.";
+const ALL: &str = "Docs come first.\n\n\
+1. /llms-full.txt, expanded /llms.txt — #15481\n   \
+- Expanded /llms.txt and Dataset JSON-LD.";
 
 #[test]
 fn a_drag_selects_across_blocks_inline_code_and_links_and_copies_them() {
@@ -252,6 +252,43 @@ fn select_all_copies_the_whole_preview_once_it_was_clicked() {
     assert_eq!(preview.copied().as_deref(), Some(ALL));
 }
 
+/// What Ctrl+A and Ctrl+C take from `source` drawn as Markdown.
+fn all_copied(source: &str) -> Option<String> {
+    let mut preview = Preview::new(source);
+    let inside = preview.end_of(0);
+    preview.press(inside);
+    preview.release(inside);
+    preview.command("a");
+    preview.copied()
+}
+
+#[test]
+fn a_copied_list_keeps_its_markers() {
+    assert_eq!(
+        all_copied("Then:\n\n1. Build\n2. Ship\n\nDone.").as_deref(),
+        Some("Then:\n\n1. Build\n2. Ship\n\nDone.")
+    );
+    assert_eq!(
+        all_copied("- [x] Build\n- [ ] Ship").as_deref(),
+        Some("- [x] Build\n- [ ] Ship")
+    );
+}
+
+#[test]
+fn a_copied_table_keeps_its_rows_and_columns() {
+    const TABLE: &str = "| Name | Value |\n|---|---|\n| left | right |\n| next | |\n\nAfter.";
+    assert_eq!(
+        all_copied(TABLE).as_deref(),
+        Some("Name\tValue\nleft\tright\nnext\t\n\nAfter.")
+    );
+    // From the first row's second cell to the next row's first.
+    let mut preview = Preview::new(TABLE);
+    let from = preview.blocks()[3];
+    let to = preview.end_of(4);
+    preview.drag(Point::new(from.x + 0.5, from.y + from.height / 2.0), to);
+    assert_eq!(preview.copied().as_deref(), Some("right\nnext"));
+}
+
 #[test]
 fn a_double_press_selects_a_word_and_a_press_outside_clears_it() {
     let mut preview = Preview::new("Selectable words here");
@@ -278,7 +315,7 @@ fn shift_press_extends_the_selection() {
     preview.release(end);
     assert_eq!(
         preview.copied().as_deref(),
-        Some("First block.\nSecond block.")
+        Some("First block.\n\nSecond block.")
     );
 }
 
@@ -320,7 +357,7 @@ fn text_replaced_under_a_selection_ends_it() {
     preview.drag(Point::new(0.5, 4.0), Point::new(470.0, 590.0));
     assert_eq!(
         preview.copied().as_deref(),
-        Some("First block.\nSecond block.")
+        Some("First block.\n\nSecond block.")
     );
     // A file reloaded from disk: the offsets would land on other words.
     preview.items = crate::code_fence::parse("Another first.\n\nAnother second.");

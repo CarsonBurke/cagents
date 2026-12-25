@@ -15,7 +15,7 @@ use super::super::{
 };
 use crate::{
     host::file_revision::modified_unix_ms,
-    project_location::git_directories,
+    project_location::{git_directories, lexically_normal},
     pull_request_signals::{Reference, Relation, RepoKeyOrd, Signal},
     repository::{CancellationToken, RepositoryService},
 };
@@ -242,7 +242,7 @@ impl Places<'_> {
 
     /// The checkout `directory` is in, while it exists.
     fn checkout(&mut self, directory: &Path) -> Option<Checkout> {
-        let directory = super::super::conversations::normalize(directory);
+        let directory = lexically_normal(directory);
         if let Some(known) = self.checkouts.get(&directory) {
             return known.clone();
         }

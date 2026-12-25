@@ -320,19 +320,28 @@ pub(super) enum Line {
 }
 
 impl Line {
-    fn key(self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    /// Names the line by its file's path, of which `files` holds each one's
+    /// [`hashed`], as a commit moves the files listed after one it adds.
+    fn key(self, files: &[u64]) -> u64 {
+        let file = |file: usize| files.get(file);
         match self {
-            Self::File(file) => (0u8, file).hash(&mut hasher),
-            Self::Note(file) => (1u8, file).hash(&mut hasher),
-            Self::Row { file, row } => (2u8, file, row).hash(&mut hasher),
-            Self::Fold { file, run, .. } => (3u8, file, run).hash(&mut hasher),
-            Self::Draft(draft) => (4u8, draft).hash(&mut hasher),
-            Self::Editor => 5u8.hash(&mut hasher),
+            Self::File(index) => hashed((0u8, file(index))),
+            Self::Note(index) => hashed((1u8, file(index))),
+            Self::Row { file: index, row } => hashed((2u8, file(index), row)),
+            Self::Fold {
+                file: index, run, ..
+            } => hashed((3u8, file(index), run)),
+            Self::Draft(draft) => hashed((4u8, draft)),
+            Self::Editor => hashed(5u8),
         }
-        hasher.finish()
     }
+}
+
+fn hashed(value: impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[derive(Debug, Clone)]
@@ -599,6 +608,9 @@ pub struct Page {
     comparison_stale: bool,
     comparison_retry: TabRetry,
     diffs: HashMap<usize, Arc<RenderedDiff>>,
+    /// The files whose diff is of an older comparison or theme, shown until
+    /// it is rendered again.
+    outdated: HashSet<usize>,
     rendering: bool,
     /// Names the render in flight; a restart outdates it.
     render_ticket: u64,
@@ -656,6 +668,7 @@ impl Page {
             comparison_stale: false,
             comparison_retry: TabRetry::default(),
             diffs: HashMap::new(),
+            outdated: HashSet::new(),
             rendering: false,
             render_ticket: 0,
             collapsed: HashSet::new(),
@@ -916,6 +929,7 @@ impl Page {
                     Err(error) => {
                         self.comparison_retry
                             .record_failure(std::time::Instant::now());
+                        self.diffs.clear();
                         Load::Failed(error)
                     }
                 };
@@ -931,7 +945,10 @@ impl Page {
                     return Vec::new();
                 }
                 self.rendering = false;
-                self.diffs.extend(diffs);
+                for (file, diff) in diffs {
+                    self.outdated.remove(&file);
+                    self.diffs.insert(file, diff);
+                }
                 self.relines();
                 self.render_next()
             }
@@ -1115,7 +1132,8 @@ impl Page {
                 let Some(comparison) = self.comparison.ready() else {
                     return Vec::new();
                 };
-                if comparison.files.get(file).is_none() {
+                // The line may be another by now.
+                if comparison.files.get(file).is_none() || self.outdated.contains(&file) {
                     return Vec::new();
                 }
                 let path = comparison.files[file].path.as_path().to_path_buf();
@@ -1357,9 +1375,9 @@ impl Page {
             .is_some_and(|shown| shown.head == next.head && shown.merge_base == next.merge_base)
     }
 
-    /// Keeps the files the person collapsed, and the runs they unfolded, as
-    /// `next` takes the place of the changes shown: a file added or gone
-    /// moves those listed after it.
+    /// Keeps the files the person collapsed, the runs they unfolded, and the
+    /// diffs until they are rendered again, as `next` takes the place of the
+    /// changes shown: a file added or gone moves those listed after it.
     fn keep_folds(&mut self, next: &git::Comparison) {
         let Some(shown) = self.comparison.ready() else {
             return;
@@ -1377,6 +1395,11 @@ impl Page {
             .unfolded
             .iter()
             .filter_map(|(file, run)| Some((place(*file)?, *run)))
+            .collect();
+        self.diffs = self
+            .diffs
+            .drain()
+            .filter_map(|(file, diff)| Some((place(file)?, diff)))
             .collect();
     }
 
@@ -1577,7 +1600,7 @@ impl Page {
             return Vec::new();
         };
         let files: Vec<usize> = (0..comparison.files.len())
-            .filter(|file| !self.diffs.contains_key(file))
+            .filter(|file| self.outdated.contains(file) || !self.diffs.contains_key(file))
             .take(git::DIFF_BATCH)
             .collect();
         if files.is_empty() {
@@ -1592,10 +1615,11 @@ impl Page {
         }]
     }
 
-    /// Drops the rendered diffs and any render in flight, so they are
-    /// rendered again.
+    /// Drops any render in flight, and has each diff rendered again. Those
+    /// there are stay shown until then: without them the list would shrink
+    /// from under its reader.
     fn restart_render(&mut self) {
-        self.diffs.clear();
+        self.outdated = self.diffs.keys().copied().collect();
         self.rendering = false;
         self.render_ticket = self.render_ticket.wrapping_add(1);
     }

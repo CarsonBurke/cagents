@@ -29,6 +29,8 @@ use iced_accessibility::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+pub mod boundary;
+pub mod copied;
 pub mod document;
 pub mod links;
 
@@ -772,10 +774,12 @@ fn text<Content>(
 ///
 /// A drag selects from where it was pressed to where the pointer is, across
 /// blocks; a double press selects a word and a triple press a line, and
-/// dragging on extends by those. Shift with a press extends the selection.
+/// dragging on extends by those. Held past the top or bottom of a scrollable
+/// that is the scope's content, it scrolls. Shift with a press extends the
+/// selection.
 /// Once a press has landed inside, Ctrl+A selects all of it and Ctrl+C
-/// copies the selection, a line between blocks. A press elsewhere clears
-/// it. Links still open on a click, or by key from Tab.
+/// copies the selection as Markdown reads, lists and tables included; see
+/// [`copied`]. A press elsewhere clears it. Links still open on a click, or by key from Tab.
 pub fn scope<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     Element::new(Scope {
         content: content.into(),
@@ -850,6 +854,10 @@ struct ScopeState {
     initial: Option<(Endpoint, Endpoint)>,
     unit: Unit,
     dragging: bool,
+    /// Where a drag has reached.
+    pointer: Option<Point>,
+    /// When a drag held past an edge scrolls next.
+    next_scroll: Option<std::time::Instant>,
     /// Whether the last press landed in this scope, which makes Ctrl+A and
     /// Ctrl+C its own.
     focused: bool,
@@ -867,6 +875,8 @@ impl Default for ScopeState {
             initial: None,
             unit: Unit::default(),
             dragging: false,
+            pointer: None,
+            next_scroll: None,
             focused: false,
             click: None,
             modifiers: keyboard::Modifiers::empty(),
@@ -935,6 +945,14 @@ impl ScopeState {
 }
 
 impl<'a, Message: 'a> Scope<'a, Message> {
+    /// Takes the selection a drag began to `point`.
+    fn drag_to(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, point: Point) {
+        let unit = tree.state.downcast_ref::<ScopeState>().unit;
+        if let Some(hit) = self.locate(tree, layout, renderer, point, unit) {
+            tree.state.downcast_mut::<ScopeState>().extend(&hit);
+        }
+    }
+
     /// Finds the text under `point`, in the scope's frame, with `unit`
     /// around it.
     fn locate(
@@ -1013,7 +1031,7 @@ impl<'a, Message: 'a> Scope<'a, Message> {
         apply.changed
     }
 
-    /// The selected text, a line between blocks.
+    /// The selected text, as [`copied`] has it.
     fn copy(
         &mut self,
         tree: &mut Tree,
@@ -1021,28 +1039,11 @@ impl<'a, Message: 'a> Scope<'a, Message> {
         renderer: &Renderer,
         range: (Endpoint, Endpoint),
     ) -> String {
-        let mut parts = Vec::new();
-        let mut copy = Visit {
-            block: 0,
-            visit: |block: usize, text: &mut Selectable| {
-                if (range.0.block..=range.1.block).contains(&block) {
-                    let bytes = bytes(range, block, text.plain.len());
-                    // A selection that starts at the very end of a block
-                    // copies none of it, rather than a leading blank line.
-                    if let Some(part) = text.plain.get(bytes)
-                        && !(part.is_empty() && block == range.0.block)
-                    {
-                        parts.push(part.to_owned());
-                    }
-                }
-                false
-            },
-            changed: false,
-        };
+        let mut copied = copied::Copied::new(range);
         self.content
             .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, &mut copy);
-        parts.join("\n")
+            .operate(&mut tree.children[0], layout, renderer, &mut copied);
+        copied.into_text()
     }
 }
 
@@ -1168,9 +1169,31 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Scope<'a, Message> {
             shell,
             viewport,
         );
+        let visible = layout.bounds().intersection(viewport).unwrap_or_default();
         let state = tree.state.downcast_mut::<ScopeState>();
         let before = state.range();
         match event {
+            // What the pointer is over moves as it scrolls, by the wheel too.
+            Event::Window(iced::window::Event::RedrawRequested(now)) if state.dragging => {
+                let Some(point) = state.pointer else {
+                    return;
+                };
+                let delta = document::edge_delta(point, visible);
+                let step = document::edge_step(&mut state.next_scroll, delta, *now);
+                let moved = step.is_some_and(|down| {
+                    document::scroll_first(
+                        &mut self.content,
+                        &mut tree.children[0],
+                        layout,
+                        renderer,
+                        |_| Vector::new(0.0, down),
+                    )
+                });
+                if moved || (delta != 0.0 && step.is_none()) {
+                    shell.request_redraw();
+                }
+                self.drag_to(tree, layout, renderer, point);
+            }
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 state.modifiers = *modifiers;
                 return;
@@ -1217,6 +1240,8 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Scope<'a, Message> {
                         Some(hit) => {
                             state.unit = unit;
                             state.dragging = true;
+                            state.pointer = None;
+                            state.next_scroll = None;
                             if extend {
                                 state.initial = None;
                                 state.extend(&hit);
@@ -1247,10 +1272,11 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Scope<'a, Message> {
                 // Past the edge of a scrolled preview the pointer still
                 // selects up to where it is.
                 if let Some(point) = cursor.land().position() {
-                    let unit = state.unit;
-                    if let Some(hit) = self.locate(tree, layout, renderer, point, unit) {
-                        tree.state.downcast_mut::<ScopeState>().extend(&hit);
+                    state.pointer = Some(point);
+                    if state.dragging && document::edge_delta(point, visible) != 0.0 {
+                        shell.request_redraw();
                     }
+                    self.drag_to(tree, layout, renderer, point);
                 }
                 let state = tree.state.downcast_mut::<ScopeState>();
                 if !state.dragging

@@ -5,7 +5,9 @@
 //! or its Store taking part. Only the fields that name commands, tool calls
 //! and prose are read; everything else in a line is ignored.
 
+use crate::chat::step_title::local_home;
 use crate::process::shell_quote;
+use crate::project_location::{from_home, lexically_normal};
 use crate::pull_request_signals::{self, Reference, Relation, Signal};
 use serde_json::Value;
 use std::{
@@ -75,26 +77,17 @@ pub(super) struct Origin {
 }
 
 impl Origin {
-    /// Where a command started here, else where the conversation was, `from`,
-    /// did its work: where it `went` from there, if anywhere.
-    pub fn place(&self, from: &Path, went: Option<&str>) -> PathBuf {
+    /// Where a command started here, else where its conversation was, in
+    /// `conversation`, did its work: where it `went` from there, if anywhere.
+    pub fn place(&self, conversation: &Path, went: Option<&str>) -> PathBuf {
         let place = [self.directory.as_deref(), went]
             .into_iter()
             .flatten()
-            .fold(from.to_owned(), |place, next| place.join(from_home(next)));
-        super::conversations::normalize(&place)
+            .fold(conversation.to_owned(), |place, next| {
+                place.join(from_home(next, local_home()))
+            });
+        lexically_normal(&place)
     }
-}
-
-/// `path` with the `~` it starts with, if any, as the shell reads it.
-fn from_home(path: &str) -> PathBuf {
-    path.strip_prefix('~')
-        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-        .and_then(|rest| {
-            let home = directories::BaseDirs::new()?;
-            Some(home.home_dir().join(rest.trim_start_matches('/')))
-        })
-        .unwrap_or_else(|| path.into())
 }
 
 /// What a call or line points at, and the files it edited there.

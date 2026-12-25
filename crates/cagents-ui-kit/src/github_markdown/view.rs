@@ -5,7 +5,7 @@ use crate::{
     design::{self, space},
     picture_grid,
     table_layout::Columns,
-    text_selection::{self, markdown_blocks},
+    text_selection::{self, boundary, markdown_blocks},
     ui_controls::{self, FadeText, Icon},
 };
 use cosmic::{
@@ -20,7 +20,7 @@ use cosmic::{
     },
     widget::{
         self, Space, button,
-        markdown::{self, Column, HeadingLevel, Item, Row, Settings, Text, Uri},
+        markdown::{self, Column, HeadingLevel, Item, Part, Row, Settings, Text, Uri},
     },
 };
 use pulldown_cmark::Alignment as ColumnAlignment;
@@ -282,6 +282,7 @@ impl<'a> Page<'a> {
         &self,
         widths: &Columns,
         columns: &'a [Column],
+        row: usize,
         cells: impl Iterator<Item = &'a Vec<Item>>,
     ) -> Element<'a, Action> {
         widget::row::with_children(
@@ -289,9 +290,10 @@ impl<'a> Page<'a> {
                 .zip(columns)
                 .enumerate()
                 .map(|(index, (items, column))| {
+                    let said = markdown::view_with(items, self.settings, self);
                     widths.cell(
                         index,
-                        widget::container(markdown::view_with(items, self.settings, self))
+                        widget::container(boundary::wrap(said, Part::Cell { row, column: index }))
                             .width(Length::Fill)
                             .align_x(match column.alignment {
                                 ColumnAlignment::Center => Horizontal::Center,
@@ -371,6 +373,10 @@ impl<'a> markdown::Viewer<'a, Action, cosmic::Theme, cosmic::Renderer> for Page<
         markdown_blocks::task(settings, done)
     }
 
+    fn part(&self, part: Part, content: Element<'a, Action>) -> Element<'a, Action> {
+        boundary::wrap(content, part)
+    }
+
     fn code_block(
         &self,
         settings: Settings,
@@ -407,20 +413,26 @@ impl<'a> markdown::Viewer<'a, Action, cosmic::Theme, cosmic::Renderer> for Page<
             self.table_row(
                 &widths,
                 columns,
+                0,
                 columns.iter().map(|column| &column.header),
             )
         });
-        let rows = rows
-            .iter()
-            .map(|row| self.table_row(&widths, columns, row.cells.iter()));
+        let part = Part::Table {
+            columns: columns.len(),
+            rows: rows.len() + usize::from(table.headed),
+        };
+        let rows = (usize::from(table.headed)..)
+            .zip(rows)
+            .map(|(index, row)| self.table_row(&widths, columns, index, row.cells.iter()));
         let body = widths.body(widget::column::with_children(
             header.into_iter().chain(rows).collect::<Vec<_>>(),
         ));
-        widths.fitted(
+        let table = widths.fitted(
             widget::scrollable(body)
                 .direction(scrollable::Direction::Horizontal(design::scrollbar()))
                 .spacing(settings.spacing.0 / 2.0),
-        )
+        );
+        boundary::wrap(table, part)
     }
 }
 

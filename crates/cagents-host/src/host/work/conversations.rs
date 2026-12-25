@@ -28,6 +28,7 @@ use crate::{
     github::{GitHubError, GitHubService, polling},
     github_identity::{GitHubRepoKey, PullRequestKey},
     model::{HostSessionProof, ProjectId, ProjectKind, TerminalId},
+    project_location::{git_directories, lexically_normal},
     pull_request_signals::{PullRequestKeyOrd, Reference, Relation, RepoKeyOrd},
     terminal_ipc::{ProtocolError, ProtocolErrorCode, ServerMessage},
     work::{
@@ -40,7 +41,7 @@ use std::{
     fs::File,
     io,
     os::unix::fs::{FileExt as _, MetadataExt as _},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -882,13 +883,13 @@ impl Watched {
             };
             let place = places.0.get(&directory);
             if !matches!(found.signal.reference, Reference::CurrentBranch { .. }) {
-                match place.and_then(|place| place.elsewhere.as_ref()) {
-                    None => self.record(found),
-                    Some(Some(repository)) => {
+                match place.map(|place| &place.whose) {
+                    None | Some(Whose::Own) => self.record(found),
+                    Some(Whose::Other(repository)) => {
                         found.signal.reference = in_repository(found.signal.reference, repository);
                         self.record(found);
                     }
-                    Some(None) => {}
+                    Some(Whose::Unknown) => {}
                 }
                 continue;
             }
@@ -1041,7 +1042,7 @@ impl Facts {
     fn directory_of(&self, directory: Option<&str>) -> PathBuf {
         directory.map_or_else(
             || self.directory.clone(),
-            |directory| normalize(&self.directory.join(directory)),
+            |directory| lexically_normal(&self.directory.join(directory)),
         )
     }
 }
@@ -1051,6 +1052,71 @@ impl Facts {
 #[derive(Default)]
 struct Places(HashMap<PathBuf, Place>);
 
+/// Whose repository a directory is in.
+enum Whose {
+    /// The conversation's own, in any of its worktrees.
+    Own,
+    Other(RepoKeyOrd),
+    /// A directory in no checkout, or in one of a repository that no open
+    /// project's GitHub listing names.
+    Unknown,
+}
+
+impl Whose {
+    /// Whose `directory` is, in the checkout whose common Git directory is
+    /// `git`, if any. One removed since is, as far as can be told, in the
+    /// checkout around it.
+    ///
+    /// `github` names the GitHub repository of an open project, by its
+    /// common Git directory.
+    fn at(
+        directory: &Path,
+        exists: bool,
+        git: Option<&Path>,
+        facts: &Facts,
+        github: impl FnOnce(&Path) -> Option<RepoKeyOrd>,
+    ) -> Self {
+        if directory == facts.directory {
+            return Self::Own;
+        }
+        let Some(git) = git else {
+            // One that is gone, with no checkout around it, was most likely a
+            // worktree beside the conversation's. Its work stays listed.
+            return if exists { Self::Unknown } else { Self::Own };
+        };
+        let project = facts.project.as_ref();
+        let own = match project {
+            Some(project) => Some(project.git_directory.clone()),
+            None => common_git_directory(&facts.directory),
+        };
+        if own.as_deref() == Some(git) {
+            return Self::Own;
+        }
+        match github(git) {
+            // Another clone of the same repository.
+            Some(named)
+                if project
+                    .and_then(ProjectFacts::repository)
+                    .is_some_and(|own| RepoKeyOrd::from(own) == named) =>
+            {
+                Self::Own
+            }
+            Some(named) => Self::Other(named),
+            None => Self::Unknown,
+        }
+    }
+}
+
+/// The common Git directory of the checkout `directory` is in, or was in
+/// before it was removed.
+fn common_git_directory(directory: &Path) -> Option<PathBuf> {
+    let held = directory.ancestors().find(|held| held.is_dir())?;
+    let held = std::fs::canonicalize(held).unwrap_or_else(|_| held.to_owned());
+    held.ancestors()
+        .find_map(git_directories)
+        .map(|git| git.common)
+}
+
 struct Place {
     /// The directory without symlinks, as the board names worktrees. `None`
     /// once it was removed: what held it, such as the checkout around a
@@ -1058,18 +1124,16 @@ struct Place {
     directory: Option<PathBuf>,
     /// Since when its branch is checked out, where that can be told.
     since_unix_ms: Option<u64>,
-    /// Set in the checkout of another project than the conversation's, to that
-    /// project's repository when it is known.
-    elsewhere: Option<Option<RepoKeyOrd>>,
+    whose: Whose,
 }
 
 impl Places {
-    /// `repository` tells which one a project is of by its common Git
-    /// directory.
+    /// `github` names the GitHub repository of an open project, by its
+    /// common Git directory.
     fn of(
         found: &[transcript::Found],
         facts: &Facts,
-        repository: impl Fn(&Path) -> Option<RepoKeyOrd>,
+        github: impl Fn(&Path) -> Option<RepoKeyOrd>,
     ) -> Self {
         let mut places = HashMap::new();
         for directory in found
@@ -1078,7 +1142,7 @@ impl Places {
         {
             places
                 .entry(directory)
-                .or_insert_with_key(|directory| Place::at(directory, facts, &repository));
+                .or_insert_with_key(|directory| Place::at(directory, facts, &github));
         }
         Self(places)
     }
@@ -1103,28 +1167,28 @@ impl Place {
     fn at(
         directory: &Path,
         facts: &Facts,
-        repository: impl Fn(&Path) -> Option<RepoKeyOrd>,
+        github: impl FnOnce(&Path) -> Option<RepoKeyOrd>,
     ) -> Self {
-        let held = directory
-            .ancestors()
-            .find(|held| held.is_dir())
-            .unwrap_or(directory);
-        let exists = held == directory;
-        let held = std::fs::canonicalize(held).unwrap_or_else(|_| held.to_owned());
+        let held = directory.ancestors().find(|held| held.is_dir());
+        let exists = held == Some(directory);
+        let held = held.map(|held| std::fs::canonicalize(held).unwrap_or_else(|_| held.to_owned()));
         let git = held
-            .ancestors()
-            .find_map(crate::project_location::git_directories);
+            .as_deref()
+            .and_then(|held| held.ancestors().find_map(git_directories));
         Self {
             since_unix_ms: git
                 .as_ref()
                 .and_then(|git| std::fs::metadata(git.private.join("HEAD")).ok())
                 .as_ref()
                 .and_then(crate::host::file_revision::modified_unix_ms),
-            elsewhere: git
-                .zip(facts.project.as_ref())
-                .filter(|(git, project)| git.common != project.git_directory)
-                .map(|(git, _)| repository(&git.common)),
-            directory: exists.then_some(held),
+            whose: Whose::at(
+                directory,
+                exists,
+                git.as_ref().map(|git| git.common.as_path()),
+                facts,
+                github,
+            ),
+            directory: held.filter(|_| exists),
         }
     }
 
@@ -1833,11 +1897,7 @@ impl Handle {
             }
             let facts = facts.get(conversation).and_then(Option::as_deref);
             let places = facts.map_or_else(Places::default, |facts| {
-                Places::of(&scanned.found, facts, |git_directory| {
-                    let shared = self.shared();
-                    let snapshot = shared.projects.get(git_directory)?.snapshot.as_deref()?;
-                    Some(RepoKeyOrd::from(&snapshot.repository))
-                })
+                Places::of(&scanned.found, facts, |git| self.github_repository(git))
             });
             let mut state = self.conversations();
             if let Some(watched) = state.watched.get_mut(conversation)
@@ -2076,6 +2136,14 @@ impl Handle {
             project,
             project_known,
         })
+    }
+
+    /// The GitHub repository of the open project whose common Git directory
+    /// is `git_directory`, once its pull requests were listed.
+    fn github_repository(&self, git_directory: &Path) -> Option<RepoKeyOrd> {
+        let shared = self.shared();
+        let snapshot = shared.projects.get(git_directory)?.snapshot.as_deref()?;
+        Some((&snapshot.repository).into())
     }
 
     /// The worktrees a watched conversation edited whose status changed since
@@ -2995,21 +3063,6 @@ fn github_host(repository: &RepoKeyOrd, own: Option<&GitHubRepoKey>) -> bool {
 /// the host is not compared.
 fn same_repository(named: &RepoKeyOrd, own: &GitHubRepoKey) -> bool {
     named.owner.eq_ignore_ascii_case(&own.owner) && named.name.eq_ignore_ascii_case(&own.name)
-}
-
-/// `..` and `.` removed lexically: the directory may no longer exist.
-pub(super) fn normalize(path: &Path) -> PathBuf {
-    let mut normal = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                normal.pop();
-            }
-            Component::CurDir => {}
-            component => normal.push(component),
-        }
-    }
-    normal
 }
 
 fn assemble(
