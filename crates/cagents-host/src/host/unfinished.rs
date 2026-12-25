@@ -561,6 +561,26 @@ impl Record {
         self.settle(&ids)
     }
 
+    /// The provider had completed the turn the conversation of `session` was
+    /// cut off in, perhaps in an earlier session, as [`Self::lost`] finds it.
+    /// A command it left running is still lost, and still said.
+    fn completed(&mut self, session: &Session) -> bool {
+        let conversation = session.launch.session_id.as_ref();
+        let ids: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(id, entry)| {
+                let same = **id == session.id
+                    || conversation.is_some()
+                        && entry.provider == session.launch.provider
+                        && entry.conversation.as_ref() == conversation;
+                same && matches!(entry.state, State::Left(_)) && entry.commands.is_empty()
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        self.settle(&ids)
+    }
+
     fn settle(&mut self, ids: &[TerminalId]) -> bool {
         let mut shown = false;
         for id in ids {
@@ -1022,6 +1042,15 @@ impl Handle {
             host.watchers().mobile_sessions_changed();
         }
         self.reply(host)
+    }
+
+    /// The turn the conversation of `session` was cut off in turned out to be
+    /// complete.
+    pub(super) fn completed(&self, host: &SharedHost, session: &Session) {
+        if self.change(|record| record.completed(session)) {
+            host.watchers().notifications_changed();
+            host.watchers().mobile_sessions_changed();
+        }
     }
 
     /// The person says the chats they saw stop left nothing to do.
