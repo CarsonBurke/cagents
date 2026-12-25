@@ -826,7 +826,9 @@ def run_provider_work(history, turn_str, step_str):
     mail_token = opts.get("mail-token")
     approve_kind = opts.get("approve")
     spawn_child_name = opts.get("spawn-child")
+    send_child_name = opts.get("send-child")
     child_token = opts.get("child-token")
+    arm_fault = opts.get("arm-fault")
     cron_create_token = opts.get("cron-create")
     chosen_mode = opts.get("mode")
 
@@ -1052,6 +1054,91 @@ def run_provider_work(history, turn_str, step_str):
                     "tool_use_id": call_id,
                     "is_error": rc != 0,
                     "content": (stdout_s.strip() or stderr_s.strip() or "spawned")[:300],
+                }],
+            },
+        }))
+        print(json.dumps({"_sleep": sleep_sec}))
+        return 0
+
+    if step == 1 and send_child_name and child_token:
+        child_prompt = f"Owner follow-up [torture-prompt: {child_token} steps=1 sleep=0.25]"
+        if arm_fault:
+            arm_file = Path(os.environ["HOME"]) / ".cagents-torture-kill-arm"
+            with atomic_fixture_write("HOME", arm_file) as stream:
+                stream.write(f"{arm_fault}\n")
+            try:
+                res = subprocess.run(
+                    [
+                        "cagents",
+                        "--json",
+                        "--no-start",
+                        "agent",
+                        "send",
+                        send_child_name,
+                        "--idempotency-key",
+                        f"ik-{child_token}",
+                        child_prompt,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                )
+                rc, stdout_s, stderr_s = res.returncode, res.stdout, res.stderr
+            except subprocess.TimeoutExpired as exc:
+                rc, stdout_s, stderr_s = 124, "", f"timeout after {exc.timeout}s"
+        else:
+            rc, stdout_s, stderr_s = _run_cagents_no_start_retry([
+                "agent",
+                "send",
+                send_child_name,
+                "--idempotency-key",
+                f"ik-{child_token}",
+                child_prompt,
+            ])
+        child_run_id = None
+        if rc == 0 and stdout_s.strip():
+            try:
+                parsed_send = json.loads(stdout_s)
+                child_run_id = (parsed_send.get("data") or {}).get("run", {}).get("id")
+            except json.JSONDecodeError:
+                pass
+        append_ledger(
+            root,
+            event="child_sent",
+            token=child_token,
+            source_token=token,
+            child_name=send_child_name,
+            child_run_id=child_run_id,
+            session=session,
+            turn=turn,
+            returncode=rc,
+            stderr=stderr_s.strip()[:200],
+        )
+        call_id = f"send-child-{turn}-{step}"
+        print(json.dumps({
+            "type": "assistant",
+            "uuid": f"{call_id}-call",
+            "message": {
+                "id": call_id,
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": call_id,
+                    "name": "Bash",
+                    "input": {"command": f"cagents agent send {send_child_name} ..."},
+                }],
+            },
+        }))
+        print(json.dumps({
+            "type": "user",
+            "uuid": f"{call_id}-res",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": call_id,
+                    "is_error": rc != 0,
+                    "content": (stdout_s.strip() or stderr_s.strip() or "sent")[:300],
                 }],
             },
         }))
@@ -3645,15 +3732,148 @@ class TortureRun:
                     }
                     self.expected_chat_crons.add(ctok)
 
+        # Wait for seeded prompts to finish when exercising retained-helper dispatch
+        # so the target chat is idle with a live retained helper before arming.
+        kill_kind = getattr(self.options, "kill_at_kind", "prompt") or "prompt"
+        generic_dispatch_instant = not instant.startswith((
+            "workspace_edit_",
+            "terminal_spawn_",
+            "automation_",
+            "schedule_",
+            "mailbox_",
+        ))
+
+        def wait_prompt_done(tokens, timeout_s=25.0):
+            wanted = {t for t in tokens if t}
+            if not wanted:
+                return True
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                done = {
+                    row.get("token")
+                    for row in self._read_ledger()
+                    if row.get("event") == "prompt_done" and row.get("token")
+                }
+                if wanted.issubset(done):
+                    return True
+                time.sleep(0.15)
+            return False
+
+        def wait_agent_idle(agent_ref, timeout_s=25.0):
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                rc_s, st_out, _, _ = self.cli(
+                    "--no-start", "agent", "status", agent_ref, check=False, timeout=15.0
+                )
+                if rc_s == 0 and st_out and st_out.get("ok"):
+                    data = st_out.get("data") or {}
+                    run_state = (data.get("state") or (data.get("run") or {}).get("state") or "").lower()
+                    if run_state == "succeeded":
+                        return True
+                time.sleep(0.15)
+            return False
+
+        dispatch_chat = None
+        owner_parent = None
+        owner_child_name = None
+        if generic_dispatch_instant and self.chats:
+            claude_chat = next(
+                (c for c in sorted(self.chats) if (self.chats[c] or {}).get("provider", "claude") == "claude"),
+                None,
+            )
+            if kill_kind == "owner" and claude_chat is None:
+                self.record_failure(
+                    "kill_at_setup_failed",
+                    "fault_hook",
+                    "owner kill-at kind requires at least one seeded Claude chat",
+                    kill_index=1,
+                )
+                return
+            dispatch_chat = claude_chat or sorted(self.chats)[0]
+            seed_tokens = [
+                tok for tok, meta in self.accepted_prompts.items() if meta.get("agent") == dispatch_chat
+            ]
+            if not (wait_prompt_done(seed_tokens, timeout_s=25.0) and wait_agent_idle(dispatch_chat, timeout_s=25.0)):
+                self.record_failure(
+                    "kill_at_setup_failed",
+                    "fault_hook",
+                    f"seeded chat {dispatch_chat} did not settle to idle before arming {instant}",
+                    kill_index=1,
+                )
+                return
+            if kill_kind == "owner":
+                owner_parent = dispatch_chat
+                owner_child_name = f"fault-child-{self.seed % 1000}"
+                seed_ptok = self.next_token("fault-owner-spawn")
+                seed_ctok = self.next_token("fault-owner-seed")
+                seed_ikey = f"ik-{seed_ptok}"
+                seed_prompt = (
+                    f"Spawn child for owner fault "
+                    f"[torture-prompt: {seed_ptok} steps=1 sleep=0.1 "
+                    f"spawn-child={owner_child_name} child-token={seed_ctok}]"
+                )
+                rc_os, os_out, _, err_os = self.cli(
+                    "--no-start",
+                    "agent",
+                    "send",
+                    owner_parent,
+                    "--idempotency-key",
+                    seed_ikey,
+                    seed_prompt,
+                    check=False,
+                    timeout=20.0,
+                )
+                if rc_os == 0 and os_out and os_out.get("ok"):
+                    self.accepted_prompts[seed_ptok] = {
+                        "agent": owner_parent,
+                        "run_id": os_out["data"]["run"]["id"],
+                        "idempotency_key": seed_ikey,
+                        "prompt": seed_prompt,
+                    }
+                    if not wait_prompt_done([seed_ptok, seed_ctok], timeout_s=35.0):
+                        self.record_failure(
+                            "kill_at_setup_failed",
+                            "fault_hook",
+                            f"owner fault child {owner_child_name} did not finish seeding in time",
+                            kill_index=1,
+                        )
+                        return
+                    self._sync_child_agents_from_ledger()
+                    owner_child_id = next(
+                        (cid for cid, meta in self.child_agents.items() if meta.get("name") == owner_child_name),
+                        None,
+                    )
+                    if not owner_child_id or not (
+                        wait_agent_idle(owner_parent, timeout_s=25.0)
+                        and wait_agent_idle(owner_child_id, timeout_s=25.0)
+                    ):
+                        self.record_failure(
+                            "kill_at_setup_failed",
+                            "fault_hook",
+                            f"owner fault agents {owner_parent}/{owner_child_name} ({owner_child_id}) did not settle to idle",
+                            kill_index=1,
+                        )
+                        return
+                else:
+                    self.record_failure(
+                        "kill_at_setup_failed",
+                        "fault_hook",
+                        f"owner fault spawn failed: rc={rc_os} err={err_os.strip()}",
+                        kill_index=1,
+                    )
+                    return
+
         # Pin victim pidfd BEFORE arming and triggering the target operation.
         pinned_pid, pinned_fd = verify_owned_daemon(self.root, self.runtime_subdir, self.daemon_bin)
         trigger_box = {}
         worker = None
         ready = []
         t_kill = time.monotonic()
+        arm_inside_owner_work = generic_dispatch_instant and kill_kind == "owner"
         try:
-            with atomic_fixture_write("HOME", arm_path) as stream:
-                stream.write(f"{instant}\n")
+            if not arm_inside_owner_work:
+                with atomic_fixture_write("HOME", arm_path) as stream:
+                    stream.write(f"{instant}\n")
 
             def trigger():
                 try:
@@ -3709,11 +3929,11 @@ class TortureRun:
                     elif instant.startswith("schedule_"):
                         # Chat schedule fires on the next minute boundary; wait for the hook.
                         trigger_box["waited_for_schedule"] = True
-                    elif instant.startswith("mailbox_"):
-                        if not self.chats:
+                    elif instant.startswith("mailbox_") or (generic_dispatch_instant and kill_kind == "message"):
+                        cname = dispatch_chat or (sorted(self.chats)[0] if self.chats else None)
+                        if not cname:
                             trigger_box["error"] = "no seeded chats"
                             return
-                        cname = sorted(self.chats)[0]
                         tok = self.next_token(f"fault-mail-{cname}")
                         rc, out, _, err = self.cli(
                             "--no-start",
@@ -3727,13 +3947,49 @@ class TortureRun:
                         if (rc == 0 and out and out.get("ok")) or instant in (
                             "mailbox_after_commit_before_deliver",
                             "mailbox_after_claim_before_provider",
+                            "agent_dispatch_after_arm_before_input",
                         ):
                             self.accepted_chat_mails[tok] = {"target": cname, "from": "user"}
+                    elif generic_dispatch_instant and kill_kind == "owner":
+                        if not owner_parent or not owner_child_name:
+                            trigger_box["error"] = "no seeded owner/child"
+                            return
+                        parent_tok = self.next_token(f"fault-owner-parent-{owner_parent}")
+                        owner_tok = self.next_token(f"fault-owner-{owner_child_name}")
+                        parent_ikey = f"ik-{parent_tok}"
+                        parent_prompt = (
+                            f"Send owner prompt to child "
+                            f"[torture-prompt: {parent_tok} steps=1 sleep=0.1 "
+                            f"send-child={owner_child_name} child-token={owner_tok} arm-fault={instant}]"
+                        )
+                        rc, out, _, err = self.cli(
+                            "--no-start",
+                            "agent",
+                            "send",
+                            owner_parent,
+                            "--idempotency-key",
+                            parent_ikey,
+                            parent_prompt,
+                            check=False,
+                            timeout=20.0,
+                        )
+                        trigger_box.update({
+                            "rc": rc, "out": out, "err": err,
+                            "parent_token": parent_tok, "owner_token": owner_tok,
+                            "owner_child": owner_child_name, "agent": owner_parent,
+                        })
+                        if rc == 0 and out and out.get("ok"):
+                            self.accepted_prompts[parent_tok] = {
+                                "agent": owner_parent,
+                                "run_id": out["data"]["run"]["id"],
+                                "idempotency_key": parent_ikey,
+                                "prompt": parent_prompt,
+                            }
                     else:
-                        if not self.chats:
+                        cname = dispatch_chat or (sorted(self.chats)[0] if self.chats else None)
+                        if not cname:
                             trigger_box["error"] = "no seeded chats"
                             return
-                        cname = sorted(self.chats)[0]
                         tok = self.next_token(f"fault-{cname}")
                         ikey = f"ik-{tok}"
                         prompt = f"Fault instant {instant} [torture-prompt: {tok} steps=1 sleep=0.25]"
@@ -3781,6 +4037,41 @@ class TortureRun:
             )
             arm_path.unlink(missing_ok=True)
             return
+
+        if trigger_box.get("parent_token") and trigger_box["parent_token"] not in self.accepted_prompts:
+            self.accepted_prompts[trigger_box["parent_token"]] = {
+                "agent": trigger_box["agent"],
+                "run_id": None,
+                "idempotency_key": f"ik-{trigger_box['parent_token']}",
+            }
+        if trigger_box.get("owner_token") and trigger_box["owner_token"] not in self.accepted_prompts:
+            sent_run_id = None
+            for row in self._read_ledger():
+                if row.get("event") == "child_sent" and row.get("token") == trigger_box["owner_token"]:
+                    sent_run_id = row.get("child_run_id")
+                    break
+            self.accepted_prompts[trigger_box["owner_token"]] = {
+                "agent": trigger_box["owner_child"],
+                "run_id": sent_run_id,
+                "idempotency_key": f"ik-{trigger_box['owner_token']}",
+                "owner_prompt": True,
+            }
+        if (
+            instant == "agent_dispatch_after_arm_before_input"
+            and trigger_box.get("token")
+            and trigger_box["token"] not in self.accepted_prompts
+        ):
+            self.accepted_prompts[trigger_box["token"]] = {
+                "agent": trigger_box["agent"],
+                "run_id": None,
+                "idempotency_key": trigger_box["ikey"],
+                "prompt": trigger_box["prompt"],
+            }
+        if trigger_box.get("mail_token") and trigger_box["mail_token"] not in self.accepted_chat_mails:
+            self.accepted_chat_mails[trigger_box["mail_token"]] = {
+                "target": trigger_box["target"],
+                "from": "user",
+            }
 
         if workspace_target_ch is not None:
             if instant == "workspace_edit_after_commit_before_reply":
@@ -3833,6 +4124,7 @@ class TortureRun:
         self.kill_records.append({
             "kill": 1,
             "instant": instant,
+            "kind": kill_kind,
             "killed_pid": pinned_pid,
             "new_pid": new_pid,
             "first_answer_ms": round(self.first_answer_ms[-1], 1),
@@ -3993,6 +4285,8 @@ class TortureRun:
 
     def run_now(self, run_id):
         """What the service says of a run, for a failure to name."""
+        if not run_id:
+            return "run_id unknown"
         try:
             _, out, _, err = self.cli("agent", "wait", run_id, "--timeout", "1", check=False, timeout=20.0)
         except subprocess.TimeoutExpired:
@@ -4571,6 +4865,7 @@ class TortureRun:
             "automation_id": self.automation["id"] if self.automation else None,
             "drafts_scope": "ui_window_store_only",
             "kill_at": self.options.kill_at,
+            "kill_at_kind": getattr(self.options, "kill_at_kind", "prompt") if self.options.kill_at else None,
             "kill_at_receipt": self.kill_at_receipt,
             "accepted_prompts": len(self.accepted_prompts),
             "accepted_chat_mails": len(self.accepted_chat_mails),
@@ -4617,6 +4912,12 @@ def build_parser():
         help="Run a single deterministic crash at a named debug fault instant instead of random kills",
     )
     run_p.add_argument(
+        "--kill-at-kind",
+        choices=("prompt", "message", "owner"),
+        default="prompt",
+        help="Dispatch kind for --kill-at agent_dispatch_* instants: direct prompt, message run, or owner prompt (default: prompt)",
+    )
+    run_p.add_argument(
         "--wait-schedules",
         action="store_true",
         help="Wait up to 70s at the end of --profile full for cron/chat schedules to cross a minute boundary",
@@ -4648,6 +4949,8 @@ def main(argv=None):
         return 0
 
     check_caller_authority()
+    if options.kill_at_kind != "prompt" and not options.kill_at:
+        parser.error("--kill-at-kind requires --kill-at")
     if options.kills < 0:
         parser.error("--kills must be non-negative")
     if options.terminals is not None and options.terminals < 0:
