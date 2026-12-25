@@ -445,7 +445,7 @@ fn connect() -> Result<ControlClient, String> {
 }
 
 /// This computer's own daemon, whichever computer the window works with.
-fn connect_here() -> Result<ControlClient, String> {
+pub(super) fn connect_here() -> Result<ControlClient, String> {
     let socket =
         crate::terminal_ipc::local_daemon_socket_path().map_err(|error| error.to_string())?;
     ControlClient::connect(&socket).map_err(|error| error.to_string())

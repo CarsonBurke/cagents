@@ -589,8 +589,8 @@ fn local_room(directory: &std::path::Path, name: &str) -> Result<u64, String> {
     })
 }
 
-/// Removes abandoned partial downloads older than [`PARTIAL_RETENTION`] that
-/// are not owned by an active local reservation.
+/// Removes abandoned partial downloads and staged folders older than
+/// [`PARTIAL_RETENTION`] that are not owned by an active local reservation.
 #[cfg(any(feature = "ui", all(test, feature = "host")))]
 fn sweep_partials(directory: &std::path::Path, now: std::time::SystemTime) {
     let Ok(entries) = std::fs::read_dir(directory) else {
@@ -613,8 +613,13 @@ fn sweep_partials(directory: &std::path::Path, now: std::time::SystemTime) {
         let expired = metadata.modified().is_ok_and(|modified| {
             now.duration_since(modified).unwrap_or_default() >= PARTIAL_RETENTION
         });
-        if metadata.is_file() && expired {
+        if !expired {
+            continue;
+        }
+        if metadata.is_file() {
             let _ = std::fs::remove_file(entry.path());
+        } else if metadata.is_dir() {
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -751,6 +756,71 @@ impl Drop for PartialGuard {
     }
 }
 
+/// Moves a whole, synced partial file into a private folder staged inside
+/// `partial_directory`, syncs that folder, then atomically publishes the folder
+/// into `directory` and syncs both parents.
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+fn publish_partial(
+    partial_directory: &std::path::Path,
+    partial_name: &str,
+    directory: &std::path::Path,
+    folder_name: &str,
+    file_name: &std::ffi::OsStr,
+    partial_guard: &mut Option<PartialGuard>,
+    name: &str,
+) -> Result<PathBuf, String> {
+    use crate::fs_safety;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    let storage = |target: &Path, error: std::io::Error| {
+        format!(
+            "Couldn't keep a copy of {name} in {}: {error}",
+            target.display()
+        )
+    };
+    let resolve = |target: &Path, error: fs_safety::ResolveError| {
+        storage(target, std::io::Error::other(error))
+    };
+    let partial_err = |error: std::io::Error| storage(partial_directory, error);
+    let directory_err = |error: std::io::Error| storage(directory, error);
+    let partial_root = fs_safety::Root::open_local(partial_directory).map_err(partial_err)?;
+    let directory_root = fs_safety::Root::open_local(directory).map_err(directory_err)?;
+    let staged_root =
+        fs_safety::create_directories_beneath(&partial_root, Path::new(folder_name), 0o700)
+            .map_err(|error| resolve(partial_directory, error))?;
+    let folder_os = OsStr::new(folder_name);
+    if let Err(error) = fs_safety::rename_new_between(
+        &partial_root,
+        OsStr::new(partial_name),
+        &staged_root,
+        file_name,
+    ) {
+        let _ = fs_safety::remove_directory_within(&partial_root, folder_os);
+        return Err(resolve(partial_directory, error));
+    }
+    if let Some(guard) = partial_guard.as_mut() {
+        guard.disarm();
+    }
+    let cleanup_staged = || {
+        let _ = fs_safety::unlink_within(&staged_root, file_name);
+        let _ = fs_safety::remove_directory_within(&partial_root, folder_os);
+    };
+    if let Err(error) = fs_safety::sync_directory(&staged_root) {
+        cleanup_staged();
+        return Err(partial_err(error));
+    }
+    if let Err(error) =
+        fs_safety::rename_new_between(&partial_root, folder_os, &directory_root, folder_os)
+    {
+        cleanup_staged();
+        return Err(resolve(directory, error));
+    }
+    fs_safety::sync_directory(&directory_root).map_err(directory_err)?;
+    fs_safety::sync_directory(&partial_root).map_err(partial_err)?;
+    Ok(directory.join(folder_name).join(file_name))
+}
+
 /// Fetches the device file `path` in parts through `request`, and keeps a
 /// read-only copy for an external app. `received` hears the bytes held
 /// of how many after each part. Answers the copy's path.
@@ -765,7 +835,7 @@ fn fetch_with(
     use crate::digest::hex;
     use sha2::Digest;
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
 
     let name = display_name(path);
     let download = uuid::Uuid::new_v4();
@@ -786,7 +856,8 @@ fn fetch_with(
     let mut offset = 0u64;
     let mut whole: Option<(u64, String)> = None;
     let mut reservation: Option<LocalReservation> = None;
-    let partial_path = partial_directory.join(download.simple().to_string());
+    let partial_name = download.simple().to_string();
+    let partial_path = partial_directory.join(&partial_name);
     let mut partial_guard: Option<PartialGuard> = None;
     let mut partial_file: Option<std::fs::File> = None;
 
@@ -850,23 +921,17 @@ fn fetch_with(
         file.sync_all().map_err(storage(&partial_directory))?;
     }
 
-    let folder = directory.join(uuid::Uuid::new_v4().simple().to_string());
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&folder)
-        .map_err(storage(&directory))?;
-    let copy = folder.join(local_name(path));
-    if let Err(error) = std::fs::rename(&partial_path, &copy) {
-        let _ = std::fs::remove_dir_all(&folder);
-        return Err(storage(&directory)(error));
-    }
-    if let Some(guard) = partial_guard.as_mut() {
-        guard.disarm();
-    }
-    if let Ok(dir) = std::fs::File::open(&folder) {
-        let _ = dir.sync_all();
-    }
-    Ok(copy)
+    let folder_name = uuid::Uuid::new_v4().simple().to_string();
+    let file_name = local_name(path);
+    publish_partial(
+        &partial_directory,
+        &partial_name,
+        &directory,
+        &folder_name,
+        &file_name,
+        &mut partial_guard,
+        &name,
+    )
 }
 
 /// Fetches the device file `path` from the selected device into a private,
@@ -1403,5 +1468,97 @@ mod tests {
         assert_eq!(local_name(Path::new("/w/report.pdf")), "report.pdf");
         assert_eq!(local_name(Path::new("/")), "file");
         assert_eq!(local_name(Path::new("/w/bad\nname")), "file");
+    }
+
+    #[test]
+    fn abandoned_staged_download_directories_are_swept_after_retention() {
+        use std::time::SystemTime;
+        with_local(|cache| {
+            let partial = cache.join(PARTIAL);
+            crate::secure_file::prepare_private_directory(&partial).unwrap();
+
+            let stale_dir = partial.join(uuid::Uuid::new_v4().simple().to_string());
+            std::fs::create_dir(&stale_dir).unwrap();
+            std::fs::write(stale_dir.join("notes.pdf"), b"crashed").unwrap();
+            let stale_empty = partial.join(uuid::Uuid::new_v4().simple().to_string());
+            std::fs::create_dir(&stale_empty).unwrap();
+
+            sweep_partials(&partial, SystemTime::now());
+            assert!(stale_dir.exists(), "a fresh staged directory stays");
+            assert!(stale_empty.exists(), "a fresh empty staged directory stays");
+
+            sweep_partials(&partial, SystemTime::now() + PARTIAL_RETENTION * 2);
+            assert!(!stale_dir.exists(), "an expired staged directory is swept");
+            assert!(
+                !stale_empty.exists(),
+                "an expired empty staged directory is swept"
+            );
+        });
+    }
+
+    #[test]
+    fn publish_partial_stages_in_partial_and_cleans_up_on_publish_collision() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt;
+        with_local(|cache| {
+            let partial = cache.join(PARTIAL);
+            let external = cache.join(EXTERNAL_COPIES);
+            crate::secure_file::prepare_private_directory(&partial).unwrap();
+            crate::secure_file::prepare_private_directory(&external).unwrap();
+
+            let collision = uuid::Uuid::new_v4().simple().to_string();
+            let existing = external.join(&collision);
+            std::fs::create_dir(&existing).unwrap();
+            std::fs::write(existing.join("existing.bin"), b"keep").unwrap();
+
+            let partial_name = uuid::Uuid::new_v4().simple().to_string();
+            let partial_path = partial.join(&partial_name);
+            std::fs::write(&partial_path, b"downloaded").unwrap();
+            std::fs::set_permissions(&partial_path, std::fs::Permissions::from_mode(0o400))
+                .unwrap();
+            let mut guard = Some(PartialGuard::new(partial_path));
+            let error = publish_partial(
+                &partial,
+                &partial_name,
+                &external,
+                &collision,
+                OsStr::new("report.pdf"),
+                &mut guard,
+                "report.pdf",
+            )
+            .unwrap_err();
+            drop(guard);
+            assert!(!error.is_empty());
+            assert_eq!(std::fs::read_dir(&partial).unwrap().count(), 0);
+            assert_eq!(
+                std::fs::read(existing.join("existing.bin")).unwrap(),
+                b"keep"
+            );
+            assert!(!existing.join("report.pdf").exists());
+
+            let fresh_partial = uuid::Uuid::new_v4().simple().to_string();
+            let fresh_path = partial.join(&fresh_partial);
+            std::fs::write(&fresh_path, b"downloaded").unwrap();
+            std::fs::set_permissions(&fresh_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+            let mut guard = Some(PartialGuard::new(fresh_path));
+            let fresh_folder = uuid::Uuid::new_v4().simple().to_string();
+            let copy = publish_partial(
+                &partial,
+                &fresh_partial,
+                &external,
+                &fresh_folder,
+                OsStr::new("report.pdf"),
+                &mut guard,
+                "report.pdf",
+            )
+            .unwrap();
+            drop(guard);
+            assert_eq!(std::fs::read(&copy).unwrap(), b"downloaded");
+            assert_eq!(
+                std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+                0o400
+            );
+            assert_eq!(std::fs::read_dir(&partial).unwrap().count(), 0);
+        });
     }
 }

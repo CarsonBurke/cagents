@@ -14,6 +14,8 @@ use crate::agent::Provider;
 mod claude_live;
 #[cfg(feature = "host")]
 pub(crate) use claude_live::read_regular_settings_bounded;
+#[cfg(feature = "host")]
+pub use claude_live::{ClaudeLine, read_claude_line};
 
 /// What an agent may do without anyone approving it, from strictest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -384,6 +386,14 @@ pub fn allows_no_more(provider: Provider, chosen: &str, mode: &str) -> bool {
         || parse(mode)
             .zip(parse(chosen))
             .is_some_and(|(mode, chosen)| mode.within(chosen))
+}
+
+/// Whether a chat of `provider` goes on in the mode it has, `in_force`, where
+/// its process refuses the one it is to have, `asked`, or doesn't answer in
+/// time. Only where that is known to allow no more: otherwise nothing begins a
+/// turn before it has the other.
+pub fn goes_on_without(provider: Provider, asked: &str, in_force: Option<&str>) -> bool {
+    in_force.is_some_and(|in_force| allows_no_more(provider, asked, in_force))
 }
 
 /// The draft mode among `offered` that allows the most without allowing more

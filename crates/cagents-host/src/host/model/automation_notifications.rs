@@ -5,7 +5,7 @@
 //! or diagnostic is an attention producer. There is one pending slot per
 //! automation identity; only a newer causal lifecycle receipt supersedes its
 //! older actionable edge.
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use super::records::readable;
@@ -411,7 +411,10 @@ impl super::Registry {
         &mut self,
         committed: &Entry,
     ) -> Result<bool, String> {
-        let tx = self.db.transaction().map_err(|e| e.to_string())?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         let removed = acknowledge(&tx, std::slice::from_ref(committed))?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(removed == 1)

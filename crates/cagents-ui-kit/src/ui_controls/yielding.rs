@@ -18,8 +18,8 @@ use cosmic::{Element, Renderer, Theme};
 
 const LEAD: usize = 0;
 const MEASURE: usize = 1;
-const FULL: usize = 2;
-const COMPACT: usize = 3;
+/// Where the trails start.
+const TRAILS: usize = 2;
 
 /// `lead`, which fills the row, then `full` at its trailing edge when
 /// `name` fits beside it, or `compact` when it does not.
@@ -35,36 +35,39 @@ pub fn yielding<'a, Message: 'a>(
     compact: Option<Element<'a, Message>>,
     spacing: f32,
 ) -> Element<'a, Message> {
-    Element::new(Yielding {
-        children: [
-            lead.into(),
-            name.into(),
-            full.into(),
-            compact.unwrap_or_else(|| cosmic::widget::Space::new().into()),
-        ],
-        spacing,
-    })
+    let compact = compact.unwrap_or_else(|| cosmic::widget::Space::new().into());
+    yielding_to(lead, name, [full.into(), compact], spacing)
+}
+
+/// [`yielding`] with more than two ways to say the state: the first of
+/// `trails` that fits beside `name`, or the last where none does. Order them
+/// from the fullest to the shortest; the last may say more again, as a name
+/// that is cut either way gains little from its room.
+pub fn yielding_to<'a, Message: 'a>(
+    lead: impl Into<Element<'a, Message>>,
+    name: impl Into<Element<'a, Message>>,
+    trails: impl IntoIterator<Item = Element<'a, Message>>,
+    spacing: f32,
+) -> Element<'a, Message> {
+    let mut children = vec![lead.into(), name.into()];
+    children.extend(trails);
+    debug_assert!(children.len() > TRAILS, "a row has a trail to yield to");
+    Element::new(Yielding { children, spacing })
 }
 
 struct Yielding<'a, Message> {
-    children: [Element<'a, Message>; 4],
+    /// The lead, the measured name, and the trails.
+    children: Vec<Element<'a, Message>>,
     spacing: f32,
 }
 
-/// Which trail the last layout chose.
-#[derive(Default)]
-struct Shown {
-    compact: bool,
-}
+/// Which child the last layout chose as the trail.
+struct Shown(usize);
 
 impl<Message> Yielding<'_, Message> {
     /// The children drawn, by index: the lead and the chosen trail.
     fn shown(tree: &Tree) -> [usize; 2] {
-        if tree.state.downcast_ref::<Shown>().compact {
-            [LEAD, COMPACT]
-        } else {
-            [LEAD, FULL]
-        }
+        [LEAD, tree.state.downcast_ref::<Shown>().0]
     }
 }
 
@@ -74,7 +77,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Yielding<'_, Message> {
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(Shown::default())
+        tree::State::new(Shown(TRAILS))
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -109,27 +112,29 @@ impl<Message> Widget<Message, Theme, Renderer> for Yielding<'_, Message> {
             )
             .size()
             .width;
-        let full = self.children[FULL].as_widget_mut().layout(
-            &mut tree.children[FULL],
-            renderer,
-            &within(max.width),
-        );
-        let fits = name + self.spacing + full.size().width <= max.width;
-        let trail = if fits {
-            full
-        } else {
-            self.children[COMPACT].as_widget_mut().layout(
-                &mut tree.children[COMPACT],
+        let gap = |trail: &layout::Node| {
+            if trail.size().width > 0.0 {
+                self.spacing
+            } else {
+                0.0
+            }
+        };
+        let last = self.children.len() - 1;
+        let mut shown = last;
+        let mut trail = layout::Node::new(Size::ZERO);
+        for index in TRAILS..=last {
+            trail = self.children[index].as_widget_mut().layout(
+                &mut tree.children[index],
                 renderer,
                 &within(max.width),
-            )
-        };
-        tree.state.downcast_mut::<Shown>().compact = !fits;
-        let gap = if trail.size().width > 0.0 {
-            self.spacing
-        } else {
-            0.0
-        };
+            );
+            if name + gap(&trail) + trail.size().width <= max.width {
+                shown = index;
+                break;
+            }
+        }
+        tree.state.downcast_mut::<Shown>().0 = shown;
+        let gap = gap(&trail);
         let room = (max.width - trail.size().width - gap).max(0.0);
         let lead = self.children[LEAD].as_widget_mut().layout(
             &mut tree.children[LEAD],
@@ -142,21 +147,10 @@ impl<Message> Widget<Message, Theme, Renderer> for Yielding<'_, Message> {
         let lead_y = centred(&lead);
         let trail_y = centred(&trail);
         let trail_x = size.width - trail.size().width;
-        let hidden = || layout::Node::new(Size::ZERO);
-        let (full, compact) = if fits {
-            (trail.move_to(Point::new(trail_x, trail_y)), hidden())
-        } else {
-            (hidden(), trail.move_to(Point::new(trail_x, trail_y)))
-        };
-        layout::Node::with_children(
-            size,
-            vec![
-                lead.move_to(Point::new(0.0, lead_y)),
-                hidden(),
-                full,
-                compact,
-            ],
-        )
+        let mut nodes = vec![layout::Node::new(Size::ZERO); self.children.len()];
+        nodes[LEAD] = lead.move_to(Point::new(0.0, lead_y));
+        nodes[shown] = trail.move_to(Point::new(trail_x, trail_y));
+        layout::Node::with_children(size, nodes)
     }
 
     fn operate(
@@ -262,16 +256,26 @@ impl<Message> Widget<Message, Theme, Renderer> for Yielding<'_, Message> {
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'a, Message, Theme, Renderer>> {
-        // Only the lead, a row's words, can hold an overlay such as a
-        // tooltip; a trail is a caption or a glyph.
-        let lead = layout.children().next()?;
-        self.children[LEAD].as_widget_mut().overlay(
-            &mut tree.children[LEAD],
-            lead.with_virtual_offset(layout.virtual_offset()),
-            renderer,
-            viewport,
-            translation,
-        )
+        let shown = Self::shown(tree);
+        let offset = layout.virtual_offset();
+        let overlays: Vec<_> = self
+            .children
+            .iter_mut()
+            .zip(&mut tree.children)
+            .zip(layout.children())
+            .enumerate()
+            .filter(|(index, _)| shown.contains(index))
+            .filter_map(|(_, ((child, tree), layout))| {
+                child.as_widget_mut().overlay(
+                    tree,
+                    layout.with_virtual_offset(offset),
+                    renderer,
+                    viewport,
+                    translation,
+                )
+            })
+            .collect();
+        (!overlays.is_empty()).then(|| overlay::Group::with_children(overlays).overlay())
     }
 
     fn a11y_nodes(
@@ -319,13 +323,12 @@ mod tests {
             &renderer,
             &layout::Limits::new(Size::ZERO, Size::new(available, 600.0)),
         );
-        let compact = tree.state.downcast_ref::<Shown>().compact;
+        let shown = tree.state.downcast_ref::<Shown>().0;
         let parts: Vec<_> = Layout::new(&node)
             .children()
             .map(|part| part.bounds())
             .collect();
-        let trail = if compact { parts[COMPACT] } else { parts[FULL] };
-        (parts[LEAD], trail, compact)
+        (parts[LEAD], parts[shown], shown != TRAILS)
     }
 
     /// Where the name and the state fit, both show, the state at the end.
@@ -349,6 +352,37 @@ mod tests {
             assert_eq!(trail.x + trail.width, available, "{available}");
             assert_eq!(lead.width, available - 6.0 - 8.0, "{available}");
             assert!(lead.width >= 100.0, "{available}: the name fits");
+        }
+    }
+
+    /// Of several ways to say the state, the fullest the name leaves room for
+    /// shows, and the last where the name is cut either way.
+    #[test]
+    fn a_state_with_several_forms_shows_the_fullest_that_fits() {
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        for (available, kept, trail) in [
+            (168.0, 0, 60.0),
+            (167.0, 1, 30.0),
+            (138.0, 1, 30.0),
+            (137.0, 2, 0.0),
+            (100.0, 2, 0.0),
+            (99.0, 3, 6.0),
+        ] {
+            let mut element: Element<'_, ()> = yielding_to(
+                widget::container(fixed(100.0)).width(Length::Fill),
+                fixed(100.0),
+                [fixed(60.0), fixed(30.0), fixed(0.0), fixed(6.0)],
+                8.0,
+            );
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(available, 600.0)),
+            );
+            let shown = tree.state.downcast_ref::<Shown>().0;
+            assert_eq!(shown, TRAILS + kept, "{available}");
+            assert_eq!(node.children()[shown].size().width, trail, "{available}");
         }
     }
 }

@@ -13,7 +13,7 @@ use std::{
     ptr,
 };
 
-use cagents_os::window_words::{TRIED, VARIABLE};
+use cagents_os::window_words::{AFTER_CRASH, TRIED, VARIABLE};
 
 use crate::{
     NO_KEEPER,
@@ -99,13 +99,15 @@ impl Program {
         Some(match (status.code(), status.signal()) {
             (Some(status), _) => Ended {
                 status,
+                signal: None,
                 meant: status == 0,
             },
             (None, signal) => {
-                let signal = signal.unwrap_or_default();
+                let number = signal.unwrap_or_default();
                 Ended {
-                    status: 128 + signal,
-                    meant: matches!(signal, libc::SIGTERM | libc::SIGINT | libc::SIGHUP),
+                    status: 128 + number,
+                    signal,
+                    meant: matches!(number, libc::SIGTERM | libc::SIGINT | libc::SIGHUP),
                 }
             }
         })
@@ -216,10 +218,12 @@ pub(crate) fn become_program(start: &Start) -> io::Error {
 fn command(start: &Start) -> Command {
     let mut command = Command::new(&start.program);
     command.args(&start.arguments);
-    match &start.tried {
-        Some(service) => command.env(TRIED, service),
-        None => command.env_remove(TRIED),
-    };
+    for (name, value) in [(TRIED, &start.tried), (AFTER_CRASH, &start.crashed)] {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
     command
 }
 

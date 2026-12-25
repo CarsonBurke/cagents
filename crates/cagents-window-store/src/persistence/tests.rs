@@ -6820,6 +6820,64 @@ fn a_claude_chat_resumed_under_another_id_returns_to_a_terminal() {
     }
 }
 
+/// The daemon opens the CLI of a native Codex thread under the chat's own ID,
+/// so there the terminal from before the resume is the only one with another.
+#[test]
+fn a_codex_chat_resumed_under_another_id_returns_to_its_cli() {
+    // The app records the CLI as the chat's source before it converts the
+    // card, but the writer may coalesce the two into one write.
+    for paired_first in [true, false] {
+        let directory = tempdir().unwrap();
+        let store =
+            StateStore::open(directory.path().join("chat.sqlite3"), boot("chat-boot")).unwrap();
+        let (mut workspace, chat) = agent_workspace(crate::agent::Provider::Codex);
+        let card = workspace.cards[0].id;
+        let source = chat.terminal.as_deref().unwrap().clone();
+        let proof = source.continuity.live_proof().unwrap();
+        let mut lane = SaveLane::default();
+        assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+        workspace.cards[0].kind = CardKind::Chat(chat.clone());
+        assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+
+        let resumed = crate::chat::Session {
+            id: TerminalId::new(),
+            proof: Some(proof.clone()),
+            terminal: None,
+            ..chat.clone()
+        };
+        store.adopt_chat_identity(card, chat.id, &resumed).unwrap();
+        let view = TerminalSession {
+            id: resumed.id,
+            launch: resumed
+                .launch
+                .terminal_recipe_with_permission_mode(None)
+                .unwrap(),
+            transcript_path: None,
+            resume_hint: None,
+            ..source.clone()
+        };
+        if paired_first {
+            workspace.cards[0].kind = CardKind::Chat(crate::chat::Session {
+                terminal: Some(Box::new(view.clone())),
+                ..resumed
+            });
+            assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+        }
+        workspace.cards[0].kind = CardKind::Terminal(view.clone());
+        let commit = lane.save(&store, &workspace).unwrap();
+
+        assert!(commit.refused.is_empty(), "{:?}", commit.refused);
+        assert_eq!(
+            store.load_card(card, Some(&proof)).unwrap().unwrap().kind,
+            CardKind::Terminal(view.clone())
+        );
+        let claimed = store.claimed_transcript_names().unwrap();
+        for terminal in [source.id, view.id] {
+            assert!(claimed.names.contains(&terminal.to_string()));
+        }
+    }
+}
+
 /// The daemon resumes a Claude chat's terminal under the mode the provider
 /// last confirmed. Refusing that recipe left the window on a terminal
 /// while storage kept the retired chat, for every mode Claude can report.
@@ -7975,6 +8033,67 @@ fn normal_snapshot_cannot_replace_stable_terminal_identity() {
     assert!(matches!(error, StoreError::InvalidState(_)));
 }
 
+/// Restart gives a terminal another ID. A window where nobody pressed it only
+/// finds the new terminal in its pane, perhaps after several restarts, and has
+/// to save it over the one it holds. One from before that, or from another
+/// pane, is still refused.
+#[test]
+fn a_terminal_restarted_in_another_window_saves_over_the_one_before() {
+    let directory = tempdir().unwrap();
+    let boot_id = boot("boot-a");
+    let store = StateStore::open(directory.path().join("state.sqlite3"), boot_id.clone()).unwrap();
+    let mut workspace = workspace_with_terminal(&boot_id);
+    let card = workspace.cards[0].id;
+    let CardKind::Terminal(first) = workspace.cards[0].kind.clone() else {
+        panic!("expected terminal card");
+    };
+    let restarted = |before: &TerminalSession| {
+        let id = TerminalId::new();
+        TerminalSession {
+            id,
+            recovery_origin: Some(before.recovery_origin.unwrap_or(before.id)),
+            predecessor: Some(before.id),
+            transcript_path: Some(format!("/transcripts/{id}.log").into()),
+            ..before.clone()
+        }
+    };
+    let second = restarted(&first);
+    let third = restarted(&second);
+    let fourth = restarted(&third);
+    let unrelated = restarted(&TerminalSession {
+        id: TerminalId::new(),
+        ..first.clone()
+    });
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+
+    for (shown, stored) in [
+        (&second, &second),
+        (&fourth, &fourth),
+        (&third, &fourth),
+        (&first, &fourth),
+        (&unrelated, &fourth),
+    ] {
+        workspace.cards[0].kind = CardKind::Terminal(shown.clone());
+        let refused = lane.save(&store, &workspace).unwrap().refused;
+        assert_eq!(refused.is_empty(), shown.id == stored.id, "{refused:?}");
+        let held = store.load_card(card, None).unwrap().unwrap().kind;
+        assert!(
+            matches!(&held, CardKind::Terminal(held) if held.id == stored.id),
+            "{held:?}"
+        );
+    }
+
+    let claimed = store.claimed_transcript_names().unwrap();
+    for terminal in [&first, &second, &fourth] {
+        assert!(
+            claimed.names.contains(&terminal.id.to_string()),
+            "{}: {claimed:?}",
+            terminal.id
+        );
+    }
+}
+
 #[test]
 fn explicit_terminal_relaunch_atomically_replaces_identity_and_transcript() {
     let directory = tempdir().unwrap();
@@ -8797,6 +8916,118 @@ fn the_log_is_synced_with_and_without_anything_in_it() {
     drop(reading);
     store.shutdown().unwrap();
     store.sync_log().unwrap();
+}
+
+#[test]
+fn direct_writers_sync_the_log_and_track_wal_inode_changes() {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("state.sqlite3");
+    let wal = sqlite_sidecar_path(&path, "-wal");
+    let store = StateStore::open(&path, boot("sync-direct")).unwrap();
+    assert!(store.synced_wal_inode.lock().unwrap().is_none());
+
+    let operation = PendingOperation {
+        id: OperationId::new(),
+        entity_kind: "worktree_creation".into(),
+        entity_id: "entity-sync".into(),
+        action: "create".into(),
+        base_generation: 1,
+        payload: serde_json::json!({"step": 1}),
+        status: PendingOperationStatus::Pending,
+        created_at_unix_ms: now_unix_ms(),
+        updated_at_unix_ms: now_unix_ms(),
+    };
+    store.begin_operation(&operation).unwrap();
+    let wal_id = {
+        let metadata = fs::symlink_metadata(&wal).unwrap();
+        (metadata.dev(), metadata.ino())
+    };
+    assert_eq!(*store.synced_wal_inode.lock().unwrap(), Some(wal_id));
+
+    *store.synced_wal_inode.lock().unwrap() = None;
+    let updated_payload = serde_json::json!({"step": 2});
+    store
+        .update_operation(
+            operation.id,
+            &operation.payload,
+            &updated_payload,
+            PendingOperationStatus::NeedsReconciliation,
+        )
+        .unwrap();
+    assert_eq!(*store.synced_wal_inode.lock().unwrap(), Some(wal_id));
+
+    *store.synced_wal_inode.lock().unwrap() = None;
+    store
+        .resolve_operation(operation.id, PendingOperationStatus::Applied)
+        .unwrap();
+    assert_eq!(*store.synced_wal_inode.lock().unwrap(), Some(wal_id));
+
+    *store.synced_wal_inode.lock().unwrap() = None;
+    store.release_worktree_creation(operation.id).unwrap();
+    assert_eq!(*store.synced_wal_inode.lock().unwrap(), Some(wal_id));
+
+    // A rotated WAL inode triggers a fresh parent-directory sync and updates the cache.
+    *store.synced_wal_inode.lock().unwrap() = Some((wal_id.0, wal_id.1.wrapping_add(1)));
+    store.sync_log().unwrap();
+    assert_eq!(*store.synced_wal_inode.lock().unwrap(), Some(wal_id));
+
+    // A symlinked WAL is rejected without recording a synced inode.
+    let symlink_dir = tempdir().unwrap();
+    let symlink_path = symlink_dir.path().join("state.sqlite3");
+    let symlink_wal = sqlite_sidecar_path(&symlink_path, "-wal");
+    let symlink_store = StateStore::open(&symlink_path, boot("sync-symlink")).unwrap();
+    symlink_store.shutdown().unwrap();
+    let _ = fs::remove_file(&symlink_wal);
+    let target = symlink_dir.path().join("target.wal");
+    fs::write(&target, b"target").unwrap();
+    symlink(&target, &symlink_wal).unwrap();
+    *symlink_store.synced_wal_inode.lock().unwrap() = None;
+    assert!(matches!(symlink_store.sync_log(), Err(StoreError::Io(_))));
+    assert!(symlink_store.synced_wal_inode.lock().unwrap().is_none());
+}
+
+#[test]
+fn busy_checkpoint_shutdown_syncs_uncheckpointed_wal() {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("state.sqlite3");
+    let wal = sqlite_sidecar_path(&path, "-wal");
+    let boot_id = boot("sync-busy-shutdown");
+    let store = StateStore::open_with_options(
+        &path,
+        boot_id.clone(),
+        StoreOptions {
+            busy_timeout: Duration::from_millis(20),
+        },
+    )
+    .unwrap();
+    SaveLane::default()
+        .save(&store, &workspace_with_terminal(&boot_id))
+        .unwrap();
+    assert!(store.synced_wal_inode.lock().unwrap().is_none());
+
+    // Hold a WAL read snapshot so `PRAGMA wal_checkpoint(TRUNCATE)` returns busy.
+    let reader = Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN DEFERRED").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM workspaces", [], |row| row.get(0))
+        .unwrap();
+
+    store.shutdown().unwrap();
+    let metadata = fs::symlink_metadata(&wal).unwrap();
+    assert_eq!(
+        *store.synced_wal_inode.lock().unwrap(),
+        Some((metadata.dev(), metadata.ino()))
+    );
+
+    reader.execute_batch("ROLLBACK").unwrap();
+    drop(reader);
+    drop(store);
+    let reopened = StateStore::open(&path, boot_id).unwrap();
+    assert!(!reopened.recovery_report().dirty_shutdown);
 }
 
 #[test]

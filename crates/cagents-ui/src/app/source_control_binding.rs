@@ -1,6 +1,7 @@
 //! Source-control panel binding, snapshot loading, and repository-panel routing for [`Cagents`].
 
 use super::*;
+use crate::model::ChannelId;
 use crate::repository::SavedDiscard;
 use cosmic::app::Task;
 
@@ -197,43 +198,75 @@ impl Cagents {
         Task::batch(tasks)
     }
 
-    /// The open repository browsers for this worktree in the active channel,
-    /// in pane order. A browser shows the whole worktree rather than one
-    /// fixed file.
-    pub(super) fn repository_browsers<'a>(
-        &'a self,
-        worktree: &'a Path,
-    ) -> impl Iterator<Item = CardId> + 'a {
-        self.active_repository_panes()
-            .filter_map(move |(card, view)| {
-                (view.selected_file.is_none() && view.worktree == worktree).then_some(card)
-            })
+    /// Which channel's repository panes a panel open from `opener` belongs to.
+    ///
+    /// Outside Workspace/Slots mode the strip is the active channel (or
+    /// unchanneled worktree view), so `durable.active_channel` owns every open.
+    /// In Workspace/Slots mode the strip shows panes from several channels at
+    /// once, so the open belongs to `opener`'s channel (or the marked slot's
+    /// channel when no pane emitted the action), falling back to
+    /// `durable.active_channel` only when no slot is present.
+    pub(super) fn repository_target_channel(&self, opener: Option<CardId>) -> Option<ChannelId> {
+        if !self.slots_shown() {
+            return self.durable.active_channel;
+        }
+        let anchor = opener
+            .filter(|card| self.card_state(*card).is_some())
+            .or_else(|| self.placement_anchor());
+        match anchor {
+            Some(card) => channels_holding(&self.durable.channels, card)
+                .next()
+                .map(|channel| channel.id),
+            None => self.durable.active_channel,
+        }
     }
 
-    /// The open repository panes of the active channel, in pane order.
-    pub(super) fn active_repository_panes(
+    /// The open repository panes of `channel` (or unchanneled panes when
+    /// `None`), in pane order.
+    pub(super) fn repository_panes_in(
         &self,
+        channel: Option<ChannelId>,
     ) -> impl Iterator<Item = (CardId, &RepositoryView)> {
-        let channel = self.durable.active_channel;
         self.durable.cards.iter().filter_map(move |card| {
             let CardKind::Repository(view) = &card.kind else {
                 return None;
             };
             (card.existence.is_open()
-                && self
-                    .durable
-                    .channels
-                    .iter()
-                    .find(|channel| channel.cards.contains(&card.id))
-                    .map(|channel| channel.id)
+                && channels_holding(&self.durable.channels, card.id)
+                    .next()
+                    .map(|held| held.id)
                     == channel)
                 .then_some((card.id, view))
         })
     }
 
-    /// The repository browser in the strip that a row opened from `opener`
-    /// shows `path` of this worktree in, or `None` for a new browser directly
-    /// after `opener`.
+    /// The open repository browsers for `worktree` in `channel`, in pane
+    /// order. A browser shows the whole worktree rather than one fixed file.
+    pub(super) fn repository_browsers_in<'a>(
+        &'a self,
+        channel: Option<ChannelId>,
+        worktree: &'a Path,
+    ) -> impl Iterator<Item = CardId> + 'a {
+        self.repository_panes_in(channel)
+            .filter_map(move |(card, view)| {
+                (view.selected_file.is_none() && view.worktree == worktree).then_some(card)
+            })
+    }
+
+    /// The open repository browsers for this worktree in the active channel,
+    /// in pane order. A browser shows the whole worktree rather than one
+    /// fixed file.
+    #[cfg(test)]
+    pub(super) fn repository_browsers<'a>(
+        &'a self,
+        worktree: &'a Path,
+    ) -> impl Iterator<Item = CardId> + 'a {
+        self.repository_browsers_in(self.durable.active_channel, worktree)
+    }
+
+    /// The repository browser in `opener`'s channel that a row opened from
+    /// `opener` shows `path` of this worktree in, or `None` for a new browser
+    /// directly after `opener`.
     ///
     /// `opener` itself takes the row when it is a browser of this worktree,
     /// as a browser's own inspector or review shortcut moves it to another
@@ -252,34 +285,111 @@ impl Cagents {
         path: &Path,
         opener: Option<CardId>,
     ) -> Option<CardId> {
+        self.repository_panel_destination_with(worktree, path, opener, true)
+    }
+
+    /// Like [`Self::repository_panel_destination`], but restricted to browsers
+    /// currently in the strip (never returning an offscreen pane). Used for
+    /// non-focusing previews in Workspace/Slots mode so previewing a match
+    /// updates a visible slot without dismissing the search pane or mutating
+    /// an offscreen pane.
+    pub(super) fn repository_strip_destination(
+        &self,
+        worktree: &Path,
+        path: &Path,
+        opener: Option<CardId>,
+    ) -> Option<CardId> {
+        self.repository_panel_destination_with(worktree, path, opener, false)
+    }
+
+    fn repository_panel_destination_with(
+        &self,
+        worktree: &Path,
+        path: &Path,
+        opener: Option<CardId>,
+        allow_offscreen: bool,
+    ) -> Option<CardId> {
+        let target_channel = self.repository_target_channel(opener);
+        let in_strip = |card: CardId| self.workspace.card(card).is_some();
         let navigable = |card: CardId| {
-            self.workspace.card(card).is_some()
-                && !self
-                    .cards
+            !self
+                .cards
+                .get(&card)
+                .is_some_and(CardRuntime::blocks_navigation)
+        };
+        let shows_path = |card: CardId| match self.cards.get(&card) {
+            Some(CardRuntime::Repository(runtime)) => runtime.selected_path() == Some(path),
+            None => {
+                self.durable
+                    .repository_navigation
                     .get(&card)
-                    .is_some_and(CardRuntime::blocks_navigation)
+                    .or_else(|| self.released_repository_navigation.get(&card))
+                    .and_then(|navigation| navigation.selected_file.as_deref())
+                    == Some(path)
+            }
+            _ => false,
         };
-        let shows_path = |card: CardId| {
-            matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
-                if runtime.selected_path() == Some(path))
-        };
-        let browsers = self
-            .repository_browsers(worktree)
+        let all_browsers = self
+            .repository_browsers_in(target_channel, worktree)
             .filter(|card| navigable(*card))
             .collect::<Vec<_>>();
-        let opener = opener.filter(|card| self.workspace.card(*card).is_some());
-        if let Some(opener) = opener.filter(|card| browsers.contains(card)) {
+        let strip_browsers = all_browsers
+            .iter()
+            .copied()
+            .filter(|card| in_strip(*card))
+            .collect::<Vec<_>>();
+        let opener = opener.filter(|card| in_strip(*card));
+        if let Some(opener) = opener.filter(|card| strip_browsers.contains(card)) {
             return Some(opener);
         }
-        if let Some(card) = browsers.iter().copied().find(|card| shows_path(*card)) {
+        if let Some(card) = strip_browsers
+            .iter()
+            .copied()
+            .find(|card| shows_path(*card))
+        {
+            return Some(card);
+        }
+        if allow_offscreen
+            && self.slots_shown()
+            && let Some(card) = all_browsers
+                .iter()
+                .copied()
+                .find(|card| !in_strip(*card) && shows_path(*card))
+        {
             return Some(card);
         }
         let opener = opener?;
-        self.workspace
+        if let Some(card) = self
+            .workspace
             .order()
             .skip_while(|card| *card != opener)
             .nth(1)
-            .filter(|card| browsers.contains(card))
+            .filter(|card| strip_browsers.contains(card))
+        {
+            return Some(card);
+        }
+        if !allow_offscreen || !self.slots_shown() {
+            return None;
+        }
+        let same_scope = |card: &CardState| match target_channel {
+            Some(id) => channels_holding(&self.durable.channels, card.id)
+                .next()
+                .is_some_and(|channel| channel.id == id),
+            None => {
+                channels_holding(&self.durable.channels, card.id)
+                    .next()
+                    .is_none()
+                    && self.unchanneled_card_worktree(card) == Some(worktree)
+            }
+        };
+        self.durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open() && same_scope(card))
+            .map(|card| card.id)
+            .skip_while(|card| *card != opener)
+            .nth(1)
+            .filter(|card| !in_strip(*card) && all_browsers.contains(card))
     }
 
     /// The pane a source control or files row was opened from: the pane whose
@@ -304,9 +414,17 @@ impl Cagents {
     }
 
     /// The repository pane whose unsaved work on `worktree`'s `path` keeps
-    /// it from navigating, preferring the focused one. A file pane counts as
-    /// well as a browser: either holds edits a second copy would lack.
-    pub(super) fn repository_editing(&self, worktree: &Path, path: &Path) -> Option<CardId> {
+    /// it from navigating, preferring `opener`, then the focused pane, then
+    /// any pane already in the strip, within the target channel. A file pane
+    /// counts as well as a browser: either holds edits a second copy would
+    /// lack.
+    pub(super) fn repository_editing(
+        &self,
+        worktree: &Path,
+        path: &Path,
+        opener: Option<CardId>,
+    ) -> Option<CardId> {
+        let target_channel = self.repository_target_channel(opener);
         let target = worktree.join(path);
         let editing = |card: CardId| {
             matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
@@ -314,16 +432,22 @@ impl Cagents {
                     && runtime.selected_path().is_some_and(|selected|
                         same_file(&runtime.descriptor.worktree.join(selected), &target)))
         };
-        let mut panes = self.active_repository_panes().map(|(card, _)| card);
-        self.workspace
-            .focused()
-            .filter(|focused| {
-                editing(*focused)
-                    && self
-                        .active_repository_panes()
-                        .any(|(card, _)| card == *focused)
-            })
-            .or_else(|| panes.find(|card| editing(*card)))
+        let panes: Vec<CardId> = self
+            .repository_panes_in(target_channel)
+            .map(|(card, _)| card)
+            .filter(|card| editing(*card))
+            .collect();
+        if let Some(card) = opener.filter(|card| panes.contains(card)) {
+            return Some(card);
+        }
+        if let Some(card) = self.workspace.focused().filter(|card| panes.contains(card)) {
+            return Some(card);
+        }
+        panes
+            .iter()
+            .copied()
+            .find(|card| self.workspace.card(*card).is_some())
+            .or_else(|| panes.first().copied())
     }
 
     pub(super) fn focus_pane(&mut self, card: CardId) -> Task<Message> {
@@ -333,12 +457,37 @@ impl Cagents {
             .unwrap_or_else(|_| Task::none())
     }
 
+    /// Brings `card` into view and focuses it: in Workspace/Slots mode, a pane
+    /// not yet in a slot takes `opener`'s slot (or the marked slot) so another
+    /// channel's slot is left alone, and a released repository pane is attached
+    /// immediately so the caller's navigation or diff action finds its runtime.
+    pub(super) fn focus_pane_for(&mut self, card: CardId, opener: Option<CardId>) -> Task<Message> {
+        let focus = if let Some(placed) = self.show_in_slot_for(card, opener) {
+            placed
+        } else {
+            self.focus_pane(card)
+        };
+        let attach = if !matches!(self.cards.get(&card), Some(CardRuntime::Repository(_)))
+            && let Some(CardKind::Repository(view)) =
+                self.card_state(card).map(|state| state.kind.clone())
+        {
+            self.attach_repository_pane(card, view)
+        } else {
+            Task::none()
+        };
+        Task::batch([focus, attach])
+    }
+
     /// Focuses the repository pane a panel row opens its file or change in.
     /// An inspector laid over that pane's content, which the row was likely
     /// picked from, steps aside so what opens is in sight rather than behind
     /// the list, and the keyboard follows it there.
-    pub(super) fn reveal_repository_pane(&mut self, card: CardId) -> Task<Message> {
-        let focus = self.focus_pane(card);
+    pub(super) fn reveal_repository_pane(
+        &mut self,
+        card: CardId,
+        opener: Option<CardId>,
+    ) -> Task<Message> {
+        let focus = self.focus_pane_for(card, opener);
         let uncover = self.uncover_pane(card);
         Task::batch([focus, uncover])
     }
@@ -380,9 +529,9 @@ impl Cagents {
         // A browser that refuses navigation because of this very file's
         // unsaved edits already shows what was asked for. Focus it rather than
         // opening a second copy that would lack those edits.
-        if let Some(card) = self.repository_editing(&key.canonical_path, path.as_path()) {
+        if let Some(card) = self.repository_editing(&key.canonical_path, path.as_path(), opener) {
             self.pending_panel_open = None;
-            return self.reveal_repository_pane(card);
+            return self.reveal_repository_pane(card, opener);
         }
         let path = path.as_path().to_path_buf();
         crate::ui_trace::asked("file shown");
@@ -394,13 +543,19 @@ impl Cagents {
                     ignored,
                     found: None,
                 });
-                let focus = self.reveal_repository_pane(card);
-                Task::batch([
-                    focus,
-                    cosmic::task::message(Message::Repository(RepositoryAction::RefreshFiles {
-                        card,
-                    })),
-                ])
+                let was_attached =
+                    matches!(self.cards.get(&card), Some(CardRuntime::Repository(_)));
+                let focus = self.reveal_repository_pane(card, opener);
+                if was_attached {
+                    Task::batch([
+                        focus,
+                        cosmic::task::message(Message::Repository(
+                            RepositoryAction::RefreshFiles { card },
+                        )),
+                    ])
+                } else {
+                    focus
+                }
             }
             None => {
                 // `add_repository_card` runs the card's own initial load, so

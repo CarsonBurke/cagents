@@ -22,9 +22,9 @@ use crate::{
     process::CancellationToken,
     repository::{
         CreateWorktreeRequest, PendingOperation, PendingOperationStatus, PrWorktreeCreationConsent,
-        RepositoryError, RepositoryService, WorktreeCreationOutcome, WorktreeLockStatus,
-        WorktreeOperationReport, WorktreeOperationState, WorktreeProgress, WorktreeProgressEvent,
-        WorktreeProgressStage,
+        RepositoryError, RepositoryService, WorktreeCreationOutcome, WorktreeLock,
+        WorktreeLockStatus, WorktreeOperationReport, WorktreeOperationState, WorktreeProgress,
+        WorktreeProgressEvent, WorktreeProgressStage,
     },
     worktree_creation::{self, Issue, MAX_OPERATIONS, MAX_OPERATIONS_BYTES, Operation, Progress},
 };
@@ -267,6 +267,77 @@ impl Creations {
         });
         if let Err(error) = recovered {
             tracing::warn!(%error, "interrupted worktree creations were not settled");
+        }
+    }
+
+    /// Clears a stale creation lock recorded in this daemon's journal for
+    /// `path`, if one exists and its owner is proved to be gone. Returns
+    /// whether the lock is now cleared.
+    pub(in crate::host) fn clear_stale_lock(
+        &self,
+        repository: &Path,
+        path: &Path,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let Ok(journal_path) = self.path() else {
+            return false;
+        };
+        let Ok(true) = journal_path.try_exists() else {
+            return false;
+        };
+        let store = match self.opened(&mut lock(&self.journal)) {
+            Ok(store) => store,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "could not open worktree creations journal to check stale lock"
+                );
+                return false;
+            }
+        };
+        let service = RepositoryService::system("git");
+        match service.classify_worktree_lock(store.as_ref(), repository, path, cancel) {
+            Ok(WorktreeLockStatus::Unlocked) => true,
+            Ok(WorktreeLockStatus::Stale(id)) => {
+                // An in-process creation releases its lease to settle before
+                // unlocking the worktree itself; leave it alone while it runs.
+                if matches!(
+                    lock(&self.creations).get(&id),
+                    Some(Creation::Running { .. })
+                ) {
+                    return false;
+                }
+                match service.unlock_stale_worktree(store.as_ref(), repository, path, id, cancel) {
+                    Ok(()) => {
+                        if let Some(Creation::Finished { report, .. }) =
+                            lock(&self.creations).get_mut(&id)
+                            && let Some(WorktreeCreationOutcome::Created { worktree, .. }) =
+                                &mut report.outcome
+                        {
+                            worktree.lock = WorktreeLock::default();
+                        }
+                        true
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            %id,
+                            path = %path.display(),
+                            %error,
+                            "could not clear stale worktree creation lock"
+                        );
+                        false
+                    }
+                }
+            }
+            Ok(_) => false,
+            Err(error) => {
+                tracing::debug!(
+                    path = %path.display(),
+                    %error,
+                    "could not classify worktree creation lock"
+                );
+                false
+            }
         }
     }
 
@@ -977,5 +1048,185 @@ mod tests {
             .unwrap_err();
         assert!(refused.contains("already creating"), "{refused}");
         assert_eq!(creations.operations(true).unwrap().len(), MAX_RUNNING);
+    }
+
+    #[test]
+    fn clear_stale_lock_creates_no_database_when_absent() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join(FILE_NAME);
+        let creations = Creations::at(db_path.clone());
+        assert!(!creations.clear_stale_lock(
+            directory.path(),
+            &directory.path().join("wt"),
+            &CancellationToken::new(),
+        ));
+        assert!(!db_path.exists());
+    }
+
+    #[test]
+    fn clear_stale_lock_unlocks_abandoned_creation_and_keeps_active_lease() {
+        use crate::process::{
+            CommandSpec, ProcessExecutor, ProcessFailure, ProcessFailureKind, ProcessOutput,
+            SystemProcessExecutor, process_failure,
+        };
+        use std::os::fd::AsRawFd;
+        use std::process::Command;
+
+        struct FailUnlock;
+        impl ProcessExecutor for FailUnlock {
+            fn execute(
+                &self,
+                command: &CommandSpec,
+                cancellation: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                if command
+                    .arguments
+                    .windows(2)
+                    .any(|pair| pair[0] == "worktree" && pair[1] == "unlock")
+                {
+                    return Err(process_failure(
+                        command,
+                        ProcessFailureKind::Exit,
+                        "simulated crash before unlock",
+                        true,
+                    ));
+                }
+                SystemProcessExecutor.execute(command, cancellation)
+            }
+        }
+
+        let directory = crate::fixture_tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let mut command = Command::new("git");
+            for (name, _) in std::env::vars_os() {
+                if name.as_encoded_bytes().starts_with(b"GIT_") {
+                    command.env_remove(name);
+                }
+            }
+            let output = command
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args([
+                    "-c",
+                    "user.name=Worktree Creation Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "core.hooksPath", "/dev/null"]);
+        std::fs::write(repo.join("tracked.txt"), "base\n").unwrap();
+        git(&["add", "tracked.txt"]);
+        git(&["commit", "-qm", "initial"]);
+
+        let db_path = root.join(FILE_NAME);
+        let boot = crate::model::current_boot_id().unwrap();
+        let store = StateStore::open(db_path.clone(), boot).unwrap();
+        let managed_root = root.join("worktrees");
+        let destination = managed_root.join("feature");
+        let op_id = OperationId::new();
+        let req = CreateWorktreeRequest {
+            repository: repo.clone(),
+            managed_root,
+            managed_ignore_root: None,
+            destination: destination.clone(),
+            branch: ValidatedBranchName::parse("feature").unwrap(),
+            base: BaseRevision::LocalBranch(ValidatedBranchName::parse("main").unwrap()),
+            track: false,
+            operation_id: op_id,
+            setup_intent: None,
+            resolution_warnings: Vec::new(),
+            replaces_missing: false,
+        };
+        let cancel = CancellationToken::new();
+        let failing = RepositoryService::new("git", Arc::new(FailUnlock));
+        let report = failing.create_worktree_journaled(&store, &req, GENERATION, &cancel, &());
+        assert_eq!(report.state, WorktreeOperationState::Created);
+        let system = RepositoryService::system("git");
+        assert_eq!(
+            system
+                .classify_worktree_lock(&store, &repo, &destination, &cancel)
+                .unwrap(),
+            WorktreeLockStatus::Stale(op_id)
+        );
+
+        // Hold the operation lease exclusively (simulating a still-running
+        // creator or child): clear_stale_lock must leave the worktree locked.
+        let lease_path = repo
+            .join(".git")
+            .join(format!("cagents-operation-{op_id}.lease"));
+        let lease_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lease_path)
+            .unwrap();
+        // SAFETY: descriptor is open for the duration of the call.
+        assert_eq!(
+            unsafe { libc::flock(lease_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+
+        let creations = Creations::at(db_path);
+        creations.open().unwrap();
+        assert_eq!(
+            system
+                .classify_worktree_lock(&store, &repo, &destination, &cancel)
+                .unwrap(),
+            WorktreeLockStatus::Active
+        );
+        assert!(!creations.clear_stale_lock(&repo, &destination, &cancel));
+
+        // Once the lease holder exits, an in-process creation that has not
+        // finished yet must still keep its lock until it unlocks itself.
+        drop(lease_file);
+        let finished = lock(&creations.creations).insert(
+            op_id,
+            Creation::Running {
+                request: Box::new(req),
+                stage: Some(WorktreeProgressStage::Reconciling),
+                token: CancellationToken::new(),
+            },
+        );
+        assert!(!creations.clear_stale_lock(&repo, &destination, &cancel));
+        assert_eq!(
+            system
+                .classify_worktree_lock(&store, &repo, &destination, &cancel)
+                .unwrap(),
+            WorktreeLockStatus::Stale(op_id)
+        );
+        lock(&creations.creations).insert(op_id, finished.unwrap());
+
+        // Once no in-process creation is running for op_id, clear_stale_lock
+        // unlocks cleanly and clears the lock on the cached Finished report.
+        assert!(creations.clear_stale_lock(&repo, &destination, &cancel));
+        assert_eq!(
+            system
+                .classify_worktree_lock(&store, &repo, &destination, &cancel)
+                .unwrap(),
+            WorktreeLockStatus::Unlocked
+        );
+        let ops = creations.operations(true).unwrap();
+        let cached = ops.iter().find_map(|op| match op {
+            Operation::Finished { report, .. } if report.operation_id == op_id => Some(report),
+            _ => None,
+        });
+        let Some(WorktreeCreationOutcome::Created { worktree, .. }) =
+            cached.and_then(|report| report.outcome.as_ref())
+        else {
+            panic!("expected cached Created report for unlocked worktree");
+        };
+        assert!(!worktree.lock.locked);
     }
 }

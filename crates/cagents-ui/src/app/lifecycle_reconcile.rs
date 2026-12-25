@@ -1381,6 +1381,8 @@ impl Cagents {
                 }
                 if lifecycle == crate::browser::BrowserLifecycle::Hibernated {
                     self.browser_document_slept(id);
+                    // So is the page that asked, which nothing else says.
+                    self.refuse_browser_clipboard_read(id);
                 }
             }
             BrowserEvent::Error(error) => {

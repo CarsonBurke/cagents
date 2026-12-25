@@ -427,12 +427,13 @@ impl HostFocus {
     pub(crate) fn remove(&mut self, id: core::window::Id) {
         self.release(id);
         let _ = self.owners.remove(&id);
-        let _ = self.keyboard.remove(&id);
         let _ = self.told.remove(&id);
     }
 
-    /// Popup `id` is closing, so it stands in for its window no longer.
+    /// Surface `id` is closing, so it holds neither the keyboard nor its
+    /// window's focus any longer.
     pub(crate) fn release(&mut self, id: core::window::Id) {
+        let _ = self.keyboard.remove(&id);
         let _ = self.claims.remove(&id);
         let _ = self.routed.remove(&id);
         self.stand_ins.retain(|popup| *popup != id);
@@ -616,6 +617,44 @@ mod tests {
         assert_eq!(host.changes(all), vec![(dialog, true)]);
         host.release(dialog);
         assert_eq!(host.changes(all), vec![(dialog, false), (window, true)]);
+    }
+
+    #[test]
+    fn a_grabbing_popup_and_its_windows_stand_in_lose_focus_when_keyboard_leaves() {
+        let (window, menu, submenu) = (
+            core::window::Id::unique(),
+            core::window::Id::unique(),
+            core::window::Id::unique(),
+        );
+        let mut host = HostFocus::default();
+        let all = [window, menu, submenu];
+        host.add(window, None);
+        host.keyboard(window, true);
+        assert_eq!(host.changes(all), vec![(window, true)]);
+
+        // A grabbing popup opens and the compositor moves the keyboard to it.
+        host.add(menu, Some(window));
+        host.routes(menu);
+        assert_eq!(host.changes(all), vec![(window, false), (menu, true)]);
+        host.keyboard(window, false);
+        host.keyboard(menu, true);
+        assert_eq!(host.changes(all), vec![]);
+
+        // A nested stand-in popup speaks while the grabbing popup holds the
+        // keyboard, and loses focus as soon as the keyboard leaves the app.
+        host.add(submenu, Some(window));
+        host.claims(submenu, true);
+        assert_eq!(host.changes(all), vec![(menu, false), (submenu, true)]);
+        host.keyboard(menu, false);
+        assert_eq!(host.changes(all), vec![(submenu, false)]);
+
+        // Returning keyboard focus to the popup restores the stand-in, and
+        // closing the grabbing popup clears its keyboard entry cleanly.
+        host.keyboard(menu, true);
+        assert_eq!(host.changes(all), vec![(submenu, true)]);
+        host.release(menu);
+        assert_eq!(host.changes(all), vec![(submenu, false)]);
+        host.remove(menu);
     }
 
     #[test]

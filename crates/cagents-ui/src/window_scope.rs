@@ -71,9 +71,14 @@ async fn request() -> zbus::Result<String> {
         cagents::instance::APPLICATION_ID,
         uuid::Uuid::new_v4().simple()
     );
+    // Zero is whoever asks, in whatever namespace that is. The window is the
+    // keeper's, so it goes where this program goes.
+    let mut processes = vec![0_u32];
+    if crate::window_keeper::is_behind() {
+        processes.push(std::os::unix::process::parent_id());
+    }
     let properties = [
-        // Zero is whoever asks, in whatever namespace that is.
-        ("PIDs", Value::from(vec![0_u32])),
+        ("PIDs", Value::from(processes)),
         ("OOMPolicy", Value::from("continue")),
         ("CollectMode", Value::from("inactive-or-failed")),
     ];
