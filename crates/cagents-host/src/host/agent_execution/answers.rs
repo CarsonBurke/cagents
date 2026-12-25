@@ -258,10 +258,20 @@ mod tests {
 
     /// The answers `answers` leaves of `request`, and its description.
     fn offered(answers: &Answers, mut request: Request) -> (Vec<String>, String) {
+        let kind = request.kind;
+        let provider = answers.provider;
         let declines = |choice: &Choice| {
-            chat::declines(&choice.id)
-                || choice.label == chat::subject::DENY_AND_STOP
-                || choice.description == chat::ACP_REJECT_ONCE_DESCRIPTION
+            if provider.speaks_acp() && kind == RequestKind::Approval {
+                choice.description == chat::ACP_REJECT_ONCE_DESCRIPTION || choice.id == "cancel"
+            } else if provider == Provider::Codex {
+                kind != RequestKind::Question
+                    && (matches!(
+                        choice.label.as_str(),
+                        chat::subject::DENY | chat::subject::DENY_AND_STOP
+                    ) || chat::declines(&choice.id))
+            } else {
+                chat::declines(&choice.id)
+            }
         };
         answers.offer(&mut request, declines);
         let ids = request.actions.into_iter().map(|choice| choice.id);
