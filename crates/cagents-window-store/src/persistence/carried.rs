@@ -119,7 +119,10 @@ impl CarriedState {
         match serde_json::from_str(&value.json) {
             Ok(read) => Some((read, value.missed)),
             Err(error) => {
-                tracing::warn!(facet, %error, "could not read a carried value");
+                // The error itself quotes the value, which a person may have
+                // typed.
+                let (line, column) = (error.line(), error.column());
+                tracing::warn!(facet, line, column, "could not read a carried value");
                 None
             }
         }

@@ -12,6 +12,7 @@
 
 use super::*;
 use cagents_window_store::{Carried, CarriedKey, CarriedState, StateStore};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::{rc::Rc, sync::Weak};
 
 mod typed;
@@ -19,6 +20,20 @@ mod typed;
 /// Every facet this version keeps up to date. A facet that isn't listed is
 /// marked as missed when this version opens the window.
 const FACETS: &[&str] = &[typed::UNSENT, typed::UNSENT_ASIDE];
+
+/// How much of a text that gave way is kept.
+const ASIDE_BYTES: usize = 1 << 20;
+
+/// What a person typed and never sent, and that gave way to something written
+/// later although nothing else has it. Nothing shows it, but it isn't gone
+/// before it is as old as a closed chat's draft may get.
+#[derive(Serialize, Deserialize)]
+struct Aside<T> {
+    /// See [`cagents_window_store::Carried`].
+    draft: bool,
+    gave_way_at_unix_ms: i64,
+    text: T,
+}
 
 #[derive(Default)]
 pub(super) struct State {
@@ -47,12 +62,38 @@ impl State {
     }
 
     /// Hands `value` over, or that there is none any more.
-    fn set<T: serde::Serialize>(&self, key: CarriedKey, facet: &'static str, value: Option<&T>) {
+    fn set<T: Serialize>(&self, key: CarriedKey, facet: &'static str, value: Option<&T>) {
         if let Some(store) = &self.store {
             match value {
                 Some(value) => store.keep(key, facet, value),
                 None => store.forget(key, facet),
             }
+        }
+    }
+
+    /// Keeps `text` under `facet` in place of what gave way there before. The
+    /// log gets to know that it did, but not what it says.
+    fn set_aside<T: Serialize>(&self, key: CarriedKey, facet: &'static str, text: &T) {
+        let aside = Aside {
+            draft: true,
+            gave_way_at_unix_ms: unix_millis(),
+            text,
+        };
+        let bytes = serde_json::to_vec(&aside).map_or(0, |json| json.len());
+        let kept = bytes <= ASIDE_BYTES;
+        tracing::warn!(facet, bytes, kept, "unsent text gave way to later text");
+        if kept {
+            self.set(key, facet, Some(&aside));
+        }
+    }
+
+    /// Drops what gave way under `facet` too long ago.
+    fn forget_old_aside(&mut self, key: CarriedKey, facet: &'static str) {
+        if let Some((aside, _)) = self.found.take::<Aside<IgnoredAny>>(key, facet)
+            && unix_millis().saturating_sub(aside.gave_way_at_unix_ms)
+                > crate::model::KeptChatDraft::RETENTION_MS
+        {
+            self.set::<()>(key, facet, None);
         }
     }
 

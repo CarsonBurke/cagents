@@ -16,6 +16,9 @@ pub(super) const UNSENT_ASIDE: &str = "window.unsent.aside";
 #[derive(Default)]
 pub(in crate::app) struct Typed {
     unsent: Option<UnsentText>,
+    /// The [`digest`] of what the window's store has, while that isn't what
+    /// the window took over from the process before.
+    stored: Option<String>,
     /// What is typed outside the chats as it was last looked at, if that was
     /// since it was handed over.
     looked_at: Option<UnsentText>,
@@ -45,7 +48,9 @@ fn digest(value: &impl serde::Serialize) -> String {
 impl State {
     /// Has `workspace`, as the window's store has it, say what was carried.
     pub(in crate::app) fn put_back_typed(&mut self, workspace: &mut WorkspaceState) {
+        self.forget_old_aside(CarriedKey::Window, UNSENT_ASIDE);
         let was_saved = self.found.was_saved(CarriedKey::Window, UNSENT);
+        let stored = digest(&workspace.unsent_text);
         match self.found.take::<FoundOutside>(CarriedKey::Window, UNSENT) {
             Some((found, false)) => {
                 workspace.unsent_text = found.text;
@@ -54,15 +59,15 @@ impl State {
             // What the store has instead was written later. Either way it is
             // handed over anew.
             Some((_, true)) if was_saved => {}
-            Some((found, true)) if found.saved == digest(&workspace.unsent_text) => {
+            Some((found, true)) if found.saved == stored => {
                 workspace.unsent_text = found.text;
             }
             Some((found, true)) => {
-                tracing::warn!("text typed outside the chats gave way to later text");
-                self.set(CarriedKey::Window, UNSENT_ASIDE, Some(&found.text));
+                self.set_aside(CarriedKey::Window, UNSENT_ASIDE, &found.text);
             }
             None => self.typed.unsent = Some(workspace.unsent_text.clone()),
         }
+        self.typed.stored = Some(stored);
     }
 
     /// Hands over what the snapshot of the window being made has of it, so
@@ -70,6 +75,7 @@ impl State {
     pub(in crate::app) fn carry_snapshot(&mut self, unsent: &UnsentText, saved: &WorkspaceState) {
         self.typed.looked_at = None;
         self.carry_unsent(unsent, saved);
+        self.typed.stored = None;
     }
 
     fn carry_unsent(&mut self, text: &UnsentText, saved: &WorkspaceState) {
@@ -77,7 +83,7 @@ impl State {
             let outside = Outside {
                 unsent: !text.is_empty(),
                 text,
-                saved: digest(&saved.unsent_text),
+                saved: (self.typed.stored.clone()).unwrap_or_else(|| digest(&saved.unsent_text)),
             };
             self.set(CarriedKey::Window, UNSENT, Some(&outside));
             self.typed.unsent = Some(text.clone());
@@ -143,7 +149,7 @@ mod tests {
                 .generation;
         }
 
-        /// The window is opened by another process, and has these messages.
+        /// Another process opens the window, and shows this.
         fn open(&self) -> (State, WorkspaceState) {
             let mut workspace = self.saved.clone();
             let mut carried = State::open(&self.store, workspace.id);
@@ -152,12 +158,12 @@ mod tests {
         }
     }
 
-    /// What the window last typed that gave way.
+    /// What was typed in the window and gave way last.
     fn aside(window: &Window) -> Option<UnsentText> {
         let database = window.directory.path().join("sessions.sqlite3");
         let mut read = CarriedState::read(&database).unwrap();
-        let (aside, _) = read.take(CarriedKey::Window, UNSENT_ASIDE)?;
-        aside
+        let (aside, _) = read.take::<Aside<UnsentText>>(CarriedKey::Window, UNSENT_ASIDE)?;
+        Some(aside.text)
     }
 
     /// The process is killed once what it handed over is on disk.
@@ -247,7 +253,7 @@ mod tests {
     fn older(window: &mut Window, message: &str) {
         let mut workspace = window.saved.clone();
         workspace.carried = None;
-        workspace.active_worktree = Some("/elsewhere".into());
+        workspace.active_worktree = Some(format!("/{}", CardId::new()).into());
         write(&mut workspace, "/repo", message);
         window.save(&workspace);
     }
@@ -278,6 +284,14 @@ mod tests {
             assert_eq!(message(&workspace), "old, and more");
             kill(carried);
         }
+        // Nor after more was typed that wasn't saved either.
+        let (mut carried, mut workspace) = window.open();
+        let shown = workspace.clone();
+        write(&mut workspace, "/repo", "old, and yet more");
+        carried.carry_unsent(&workspace.unsent_text, &shown);
+        kill(carried);
+        older(&mut window, "old");
+        assert_eq!(message(&window.open().1), "old, and yet more");
 
         // Somebody went on writing there.
         let mut window = Window::new();
@@ -290,5 +304,33 @@ mod tests {
             let aside = aside(&window).unwrap();
             assert_eq!(aside.commits[Path::new("/repo")].message, "old, and more");
         }
+    }
+
+    #[test]
+    fn text_that_gave_way_is_kept_for_a_while_and_not_at_any_length() {
+        let window = Window::new();
+        let key = CarriedKey::Window;
+        let kept = |window: &Window| {
+            let (carried, _) = window.open();
+            kill(carried);
+            aside(window).is_some()
+        };
+        let mut text = WorkspaceState::default();
+        write(&mut text, "/repo", "typed");
+        let (carried, _) = window.open();
+        carried.set_aside(key, UNSENT_ASIDE, &text.unsent_text);
+        write(&mut text, "/repo", &"a".repeat(ASIDE_BYTES));
+        carried.set_aside(key, UNSENT_ASIDE, &text.unsent_text);
+        kill(carried);
+        assert!(kept(&window));
+        let (carried, _) = window.open();
+        let old = Aside {
+            draft: true,
+            gave_way_at_unix_ms: unix_millis() - crate::model::KeptChatDraft::RETENTION_MS - 1,
+            text: UnsentText::default(),
+        };
+        carried.set(key, UNSENT_ASIDE, Some(&old));
+        kill(carried);
+        assert!(!kept(&window));
     }
 }
