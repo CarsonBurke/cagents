@@ -495,8 +495,18 @@ impl Cagents {
                     if let Some(mut pending) = runtime.commands.doubt_in_flight() {
                         runtime.let_go_as_unconfirmed(&mut pending);
                     }
-                    let boot = runtime.session.proof.as_ref().map(|proof| &proof.boot_id);
-                    runtime.commands.keep_accepted_before_restart(boot);
+                    let current = runtime.current_daemon_run();
+                    let retains_provider = resumed_source.is_none()
+                        && previous_session.native_continuity.retains_provider()
+                        && runtime.session.native_continuity.retains_provider();
+                    runtime
+                        .commands
+                        .keep_accepted_before_restart(current.as_ref(), retains_provider);
+                    if !retains_provider && runtime.session.native_continuity.retains_provider() {
+                        runtime
+                            .commands
+                            .mark_unconfirmed_lost_before_restart(current.as_ref(), false);
+                    }
                     runtime.commands.ask_all_unconfirmed_again();
                     let after = runtime.commands.reconnecting_draft_position();
                     runtime.doubt_sent_answers();
@@ -559,6 +569,15 @@ impl Cagents {
                     // chat surface comes back with it, and what waited to
                     // be sent waits again.
                     self.restore_saved_draft(target.card, &mut runtime);
+                    let current = runtime.current_daemon_run();
+                    let retains_provider = resumed_source.is_none()
+                        && attempt.session.native_continuity.retains_provider()
+                        && runtime.session.native_continuity.retains_provider();
+                    if !retains_provider && runtime.session.native_continuity.retains_provider() {
+                        runtime
+                            .commands
+                            .mark_unconfirmed_lost_before_restart(current.as_ref(), false);
+                    }
                     runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
                     runtime.awaits_answer = activity.state.waits_on_user().then(warm::stamp);
                     runtime.show(visible);
@@ -603,8 +622,10 @@ impl Cagents {
                 let waiting = unaccounted(&snapshot, waiting);
                 let mut restored_waiting = !waiting.is_empty();
                 let mut draft_echo_settled = false;
+                let mut accepted_changed = false;
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
                     draft_echo_settled = std::mem::take(&mut runtime.draft_echo_settled);
+                    accepted_changed = runtime.commands.take_accepted_changed();
                     if stopped_in_place {
                         restored_waiting |= runtime.restore_confirmed_queue(
                             &snapshot,
@@ -678,6 +699,7 @@ impl Cagents {
                 if title.is_some_and(|title| self.adopt_conversation_title(target, title))
                     || restored_waiting
                     || draft_echo_settled
+                    || accepted_changed
                 {
                     self.persist();
                 }
@@ -1128,10 +1150,13 @@ impl Cagents {
                     // the actor the resume may already have ended.
                     runtime.resume_failed =
                         attempt.intent == chat::Intent::Resume && runtime.resumes_in_place();
-                    runtime.set_disconnected(!runtime.resume_failed);
+                    let restored_waiting = runtime.set_disconnected(!runtime.resume_failed);
                     runtime.connect.fail();
                     runtime.retry_saved_view();
                     let quiet = runtime.reconnects_quietly();
+                    if restored_waiting {
+                        self.persist();
+                    }
                     self.end_idle_resume(target);
                     if !quiet {
                         self.observe_agent_activity_for_card(target.card, None);
