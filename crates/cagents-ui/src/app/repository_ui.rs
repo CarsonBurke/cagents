@@ -146,7 +146,7 @@ impl Cagents {
             RepositoryAction::Clipboard {
                 op: repository_widget::ClipboardOp::Copy | repository_widget::ClipboardOp::Cut,
                 ..
-            } | RepositoryAction::CopyDiagnostic { .. }
+            }
         ) {
             chat_ui::invalidate_copy_intent();
         }
@@ -161,6 +161,12 @@ impl Cagents {
         }
         if self.modal_is_open() && !action.allowed_while_modal() {
             return ControlFlow::Break(Task::none());
+        }
+        if let RepositoryAction::CopyDiagnostic { diagnostic, .. } = &action {
+            return ControlFlow::Break(chat_ui::copy_saying(
+                diagnostic.copy_text(),
+                "Copied diagnostic",
+            ));
         }
         let card = action.card();
         // Past a file's last change is the next file.
