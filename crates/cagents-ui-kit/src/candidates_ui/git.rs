@@ -277,7 +277,10 @@ pub struct Comparison {
     pub head: String,
     pub merge_base: String,
     pub base_ref: String,
+    /// Where its commits are read, which outlasts its worktree.
     pub directory: PathBuf,
+    /// Where what isn't committed is read.
+    pub worktree: PathBuf,
     /// What its commits change, then what isn't committed.
     pub files: Vec<DiffEntry>,
     /// What there is to know of each uncommitted file, which come last among
@@ -387,22 +390,13 @@ impl Comparison {
     }
 }
 
-/// Where a candidate's objects are read: its worktree while it exists, for
-/// the paths a person knows, else the project's shared Git directory.
-fn directory(candidate: &Candidate) -> &Path {
-    if candidate.worktree_gone {
-        &candidate.project
-    } else {
-        &candidate.worktree
-    }
-}
-
 /// The candidate's changed files and the comparison they belong to, with no
 /// file's diff read yet.
 pub fn compare(candidate: &Candidate) -> Result<Comparison, String> {
     let git = service();
     let cancellation = CancellationToken::new();
-    let directory = directory(candidate).to_path_buf();
+    // Not in its worktree, whose folder may be gone while the branch is not.
+    let directory = candidate.project.clone();
     let Between {
         tips: Tips { head, merge_base },
         base_ref,
@@ -421,6 +415,7 @@ pub fn compare(candidate: &Candidate) -> Result<Comparison, String> {
         merge_base,
         base_ref,
         directory,
+        worktree: candidate.worktree.clone(),
         files: entries,
         uncommitted: Vec::new(),
         omitted,
@@ -479,9 +474,14 @@ pub fn render(
         .iter()
         .filter_map(|index| {
             let file = comparison.files.get(*index)?;
+            let directory = if comparison.uncommitted(*index).is_some() {
+                &comparison.worktree
+            } else {
+                &comparison.directory
+            };
             let diff = match comparison.basis(*index) {
                 Ok(basis) => load_repository_diff(
-                    &comparison.directory,
+                    directory,
                     file.path.as_path(),
                     &basis,
                     file.old_path.as_ref().map(|path| path.as_path()),
@@ -687,6 +687,35 @@ mod tests {
         assert_eq!(changes(&compare_branch(&candidate).unwrap()), committed);
         candidate.worktree_gone = true;
         assert_eq!(changes(&compare_branch(&candidate).unwrap()), committed);
+    }
+
+    /// Its folder deleted, a branch still has its commits.
+    #[test]
+    fn a_branch_whose_folder_is_gone_is_read_from_its_project() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let worktree = root.path().join("topic");
+        std::fs::create_dir(&project).unwrap();
+        let git = |arguments: &[&str]| run_git(&project, arguments);
+        git(&["init", "--quiet", "--initial-branch=main"]);
+        git(&["commit", "--quiet", "--allow-empty", "-m", "Root"]);
+        let folder = worktree.to_str().unwrap();
+        git(&["worktree", "add", "--quiet", "-b", "topic-1", folder]);
+        std::fs::write(worktree.join("a.txt"), "one\n").unwrap();
+        run_git(&worktree, &["add", "a.txt"]);
+        run_git(&worktree, &["commit", "--quiet", "-m", "One"]);
+        std::fs::remove_dir_all(&worktree).unwrap();
+
+        let mut candidate = crate::candidates_ui::tests::candidate(1, "Fix", 100);
+        candidate.project = project.join(".git");
+        candidate.worktree = worktree;
+        let comparison = compare(&candidate).unwrap();
+        assert_eq!(comparison.files.len(), 1);
+        let rendered = render(&comparison, &[0], SyntaxTheme::default());
+        assert!(
+            matches!(rendered[0].1.as_ref(), RenderedDiff::Text { .. }),
+            "{rendered:?}"
+        );
     }
 
     #[test]

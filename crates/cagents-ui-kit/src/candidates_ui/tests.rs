@@ -2054,7 +2054,8 @@ fn one_changed_file() -> git::Comparison {
         head: "a".repeat(40),
         merge_base: "b".repeat(40),
         base_ref: "main".into(),
-        directory: "/src/acme-1".into(),
+        directory: "/src/acme/.git".into(),
+        worktree: "/src/acme-1".into(),
         uncommitted: Vec::new(),
         files: vec![crate::repository::DiffEntry {
             path: crate::repository::RepoPath::parse("src/lib.rs").unwrap(),

@@ -13,7 +13,8 @@ fn compared(head: &str, files: &[&str]) -> Arc<git::Comparison> {
         head: head.repeat(40),
         merge_base: "0".repeat(40),
         base_ref: "main".into(),
-        directory: "/src/acme-1".into(),
+        directory: "/src/acme/.git".into(),
+        worktree: "/src/acme-1".into(),
         uncommitted: Vec::new(),
         files: files
             .iter()
