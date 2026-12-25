@@ -25,6 +25,10 @@ use crate::{
     pinned_process::PinnedProcess,
 };
 
+mod package;
+
+pub use package::finish_package_upgrade;
+
 /// The oldest release whose service can be killed under what it hosts.
 const OLDEST_REPLACEABLE: Version = Version::new(0, 2, 19);
 /// How long a killed service may take to be gone.
@@ -245,10 +249,9 @@ pub(super) fn replace(
         job,
         candidate,
         previous,
-        kept,
-        paths: RuntimePaths::discover().map_err(|error| invalid(error.to_string()))?,
+        service: Service::new(kept)?,
     };
-    let result = if let Some(reason) = takeover.kept.reason() {
+    let result = if let Some(reason) = takeover.service.kept.reason() {
         Err(invalid(reason))
     } else if takeover.serves_candidate() {
         takeover.confirm(None)
@@ -305,25 +308,17 @@ fn replaces(new: &Version, running: &Version, selected: &Version) -> bool {
     *running >= OLDEST_REPLACEABLE && running.max(selected) <= new
 }
 
-/// The new version, started but not yet serving.
-struct Prepared {
-    stamp: installed::Stamp,
-    standby: Parked,
-    selection: Option<CurrentExchange>,
-}
-
-struct Takeover<'a> {
-    state: &'a Path,
-    job: &'a mut UpdateJob,
-    candidate: &'a InstallLayout,
-    previous: PathBuf,
-    kept: Kept,
+/// The background service of this runtime while one version's gives way to
+/// another's.
+struct Service {
     paths: RuntimePaths,
+    kept: Kept,
 }
 
-impl Takeover<'_> {
-    fn daemon(&self) -> PathBuf {
-        self.candidate.version_root.join("bin").join(DAEMON_BINARY)
+impl Service {
+    fn new(kept: Kept) -> Result<Self, UpdateError> {
+        let paths = RuntimePaths::discover().map_err(|error| invalid(error.to_string()))?;
+        Ok(Self { paths, kept })
     }
 
     /// The service that has the runtime. Its lock names nobody for a moment
@@ -365,6 +360,83 @@ impl Takeover<'_> {
         Ok(crate::install_guard::daemon_start_timeout()? + sessions.max(SESSIONS_WAIT))
     }
 
+    /// Kills the running service, after noting what it hosts.
+    fn end(&self, running: &PinnedProcess) -> Result<(), UpdateError> {
+        let mut hosted = Hosted::default();
+        if let Err(error) = hosted.observe(&self.paths) {
+            eprintln!("Could not see all the previous version hosts: {error}");
+        }
+        self.kept.note_hosted(&hosted)?;
+        self.stop(running)
+    }
+
+    /// The runtime of a service that ended. Nobody can start another one
+    /// while this process holds the launch fence.
+    fn lease(&self) -> Result<LeaseHandoff, UpdateError> {
+        let deadline = Instant::now() + STOP_WAIT;
+        loop {
+            let lease = LeaseHandoff::try_acquire(&self.paths)
+                .map_err(|error| invalid(error.to_string()))?;
+            if let Some(lease) = lease {
+                return Ok(lease);
+            }
+            let patience = deadline.saturating_duration_since(Instant::now());
+            if patience.is_zero() {
+                return Err(invalid("Another background service is running"));
+            }
+            // The one that ended may have started another supervisor right
+            // before, which would keep the lease for it.
+            crate::daemon::for_good::end_supervisors(&self.paths, patience)?;
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Has `parked` serve in place of the service that was killed. It has
+    /// ended if this fails.
+    fn activate(&self, parked: &mut Parked, lease: &LeaseHandoff) -> Result<(), UpdateError> {
+        let process = PinnedProcess::open(parked.pid())?;
+        let timeout = self.start_timeout()?;
+        let mut overdue = false;
+        let activated = parked
+            .activate_after_kill(lease, &self.kept.hosted(), timeout, || {
+                // The previous version can serve again once this one is gone.
+                overdue = true;
+                let _ = process.signal(libc::SIGKILL);
+            })
+            .map_err(|error| match error.kind() {
+                _ if overdue => invalid("Its background service didn't answer in time."),
+                io::ErrorKind::UnexpectedEof => {
+                    invalid("Its background service ended while it was starting.")
+                }
+                _ => error.into(),
+            });
+        if activated.is_err() {
+            self.stop(&process)?;
+        }
+        activated
+    }
+}
+
+/// The new version, started but not yet serving.
+struct Prepared {
+    stamp: installed::Stamp,
+    standby: Parked,
+    selection: Option<CurrentExchange>,
+}
+
+struct Takeover<'a> {
+    state: &'a Path,
+    job: &'a mut UpdateJob,
+    candidate: &'a InstallLayout,
+    previous: PathBuf,
+    service: Service,
+}
+
+impl Takeover<'_> {
+    fn daemon(&self) -> PathBuf {
+        self.candidate.version_root.join("bin").join(DAEMON_BINARY)
+    }
+
     fn is_candidate(&self, process: &PinnedProcess) -> bool {
         process
             .executable()
@@ -372,7 +444,7 @@ impl Takeover<'_> {
     }
 
     fn serves_candidate(&self) -> bool {
-        matches!(self.running(), Ok(Some(process)) if self.is_candidate(&process))
+        matches!(self.service.running(), Ok(Some(process)) if self.is_candidate(&process))
     }
 
     /// Everything that can fail while the running service still serves.
@@ -388,8 +460,8 @@ impl Takeover<'_> {
             let link = self.candidate.link()?;
             Some(CurrentExchange::prepare(prefix, link, &current)?)
         };
-        self.kept.begin(&self.previous)?;
-        self.kept.reserve()?;
+        self.service.kept.begin(&self.previous)?;
+        self.service.kept.reserve()?;
         Ok(Prepared {
             stamp,
             standby,
@@ -450,38 +522,18 @@ impl Takeover<'_> {
         set_phase(self.state, self.job, UpdatePhase::Installing, &message)?;
         prepared.standby.check_running()?;
         let standby = PinnedProcess::open(prepared.standby.pid())?;
-        if let Some(running) = self.running()? {
-            let mut hosted = Hosted::default();
-            if let Err(error) = hosted.observe(&self.paths) {
-                eprintln!("Could not see all the previous version hosts: {error}");
-            }
-            self.kept.note_hosted(&hosted)?;
-            self.stop(&running)?;
+        if let Some(running) = self.service.running()? {
+            self.service.end(&running)?;
         }
-        let lease = self.lease()?;
-        let timeout = self.start_timeout()?;
-        self.kept.copy_stores().map_err(in_plain_words)?;
+        let lease = self.service.lease()?;
+        self.service.kept.copy_stores().map_err(in_plain_words)?;
         if let Some(selection) = prepared.selection.take() {
             selection.commit()?;
         }
-        let mut overdue = false;
-        let started = prepared
-            .standby
-            .activate_after_kill(&lease, &self.kept.hosted(), timeout, || {
-                // The previous version can serve again once this one is gone.
-                overdue = true;
-                let _ = standby.signal(libc::SIGKILL);
-            })
-            .map_err(|error| match error.kind() {
-                _ if overdue => invalid("Its background service didn't answer in time."),
-                io::ErrorKind::UnexpectedEof => {
-                    invalid("Its background service ended while it was starting.")
-                }
-                _ => error.into(),
-            })
-            .and_then(|()| self.confirm(Some(&standby)));
+        self.service.activate(&mut prepared.standby, &lease)?;
+        let started = self.confirm(Some(&standby));
         if started.is_err() {
-            self.stop(&standby)?;
+            self.service.stop(&standby)?;
         }
         started
     }
@@ -489,7 +541,7 @@ impl Takeover<'_> {
     /// Waits until the new service has found again what the old one hosted.
     /// It serves by now, so what it couldn't find is no reason to go back.
     fn confirm(&self, standby: Option<&PinnedProcess>) -> Result<(), UpdateError> {
-        let deadline = Instant::now() + self.start_timeout()?;
+        let deadline = Instant::now() + self.service.start_timeout()?;
         let pid = standby.map(PinnedProcess::pid);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -500,7 +552,7 @@ impl Takeover<'_> {
             if !self.serves_candidate() {
                 return Err(error);
             }
-            if source::Client::connect(&self.paths.socket).is_ok() {
+            if source::Client::connect(&self.service.paths.socket).is_ok() {
                 eprintln!("{error}");
                 return Ok(());
             }
@@ -509,27 +561,6 @@ impl Takeover<'_> {
                 return Err(error);
             }
             thread::sleep(Duration::from_millis(100));
-        }
-    }
-
-    /// The runtime of a service that ended. Nobody can start another one
-    /// while this process holds the launch fence.
-    fn lease(&self) -> Result<LeaseHandoff, UpdateError> {
-        let deadline = Instant::now() + STOP_WAIT;
-        loop {
-            let lease = LeaseHandoff::try_acquire(&self.paths)
-                .map_err(|error| invalid(error.to_string()))?;
-            if let Some(lease) = lease {
-                return Ok(lease);
-            }
-            let patience = deadline.saturating_duration_since(Instant::now());
-            if patience.is_zero() {
-                return Err(invalid("Another background service is running"));
-            }
-            // The one that ended may have started another supervisor right
-            // before, which would keep the lease for it.
-            crate::daemon::for_good::end_supervisors(&self.paths, patience)?;
-            thread::sleep(Duration::from_millis(25));
         }
     }
 
@@ -573,15 +604,15 @@ impl Takeover<'_> {
 
     /// The work in progress that ended with the killed service.
     fn interrupted(&self) -> Vec<in_flight::Outcome> {
-        let hosted = self.hosted();
+        let hosted = self.service.hosted();
         hosted.ended.into_iter().map(|chat| chat.outcome).collect()
     }
 
     /// Leaves the previous version serving and its windows open, and returns
     /// what to say about it.
     fn go_back(self, mut guard: UiUpdateGuard, error: UpdateError) -> UpdateError {
-        let running = self.running().ok().flatten();
-        if self.kept.reason().is_none()
+        let running = self.service.running().ok().flatten();
+        if self.service.kept.reason().is_none()
             && running.is_some_and(|process| !self.is_candidate(&process))
         {
             // It was never stopped.
@@ -596,7 +627,7 @@ impl Takeover<'_> {
         let new = self.job.version.clone();
         let old = version_named(&self.candidate.prefix, &self.previous)
             .unwrap_or("the version before it");
-        let went_wrong = if self.kept.has_stores() {
+        let went_wrong = if self.service.kept.has_stores() {
             format!("cagents {new} didn't work here")
         } else {
             format!("The update to cagents {new} couldn't be finished")
@@ -618,7 +649,7 @@ impl Takeover<'_> {
             Ok(()) => invalid(format!("{went_wrong}, so {old} is back. {reason}{windows}")),
             Err(error) => {
                 eprintln!("{error}");
-                let kept = match self.kept.set_aside() {
+                let kept = match self.service.kept.set_aside() {
                     Ok(Some(stores)) => {
                         format!(" Your saved work is in {}.", stores.display())
                     }
@@ -637,16 +668,16 @@ impl Takeover<'_> {
     }
 
     fn start_previous(&self, guard: &UiUpdateGuard, reason: &str) -> Result<(), UpdateError> {
-        if let Some(running) = self.running()? {
+        if let Some(running) = self.service.running()? {
             if !self.is_candidate(&running) {
                 return Ok(());
             }
-            self.stop(&running)?;
+            self.service.stop(&running)?;
         }
         {
-            let _lease = self.lease()?;
-            self.kept.note_reason(reason);
-            self.kept.put_back_stores()?;
+            let _lease = self.service.lease()?;
+            self.service.kept.note_reason(reason);
+            self.service.kept.put_back_stores()?;
             if served_version_root(self.candidate)? == self.candidate.version_root {
                 installed::restore_current(
                     &self.candidate.prefix,
@@ -670,7 +701,8 @@ impl Takeover<'_> {
             }
         }
         guard.inherit_for_install(&mut command)?;
-        let started = crate::install_guard::wait_daemon_start(&mut command, self.start_timeout()?);
+        let started =
+            crate::install_guard::wait_daemon_start(&mut command, self.service.start_timeout()?);
         let reason = output.and_then(|output| output.record(&mut io::stderr().lock()));
         started
             .map_err(|failure| installed::startup_failure(&failure.error, reason.as_deref(), false))

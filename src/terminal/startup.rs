@@ -36,6 +36,8 @@ const DAEMON_LEAVING_TIMEOUT: Duration = Duration::from_secs(1);
 /// stopping, as long as the CLI waits for a stop it asked for.
 const DAEMON_STOPPING_TIMEOUT: Duration = Duration::from_secs(30);
 const DAEMON_STOPPING_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// How long a command waits for an update that is in its way.
+const UPDATE_PATIENCE: Duration = Duration::from_secs(15);
 /// How long nothing starts another daemon by itself after one ended because a
 /// newer version saved what it opens. Open windows ask every two seconds, and
 /// only a newer version or an older store changes the answer.
@@ -100,6 +102,10 @@ pub enum HostedTerminalStartError {
         "This Cagents is another version than its background service, maybe because it is being updated. Try again in a moment. If that doesn't help, open the window again, or run the command in a new terminal. (the running daemon uses protocol {actual}; this program expects {PROTOCOL_VERSION})"
     )]
     HostIncompatible { actual: u16 },
+    /// A package manager put this version over the running one, and the switch
+    /// to it couldn't be finished. The text says why.
+    #[error("{0}")]
+    PackageUpgrade(String),
     #[error(
         "Cagents' background service stopped while it was starting. Try again. (the daemon exited before becoming ready at {path}: {status})"
     )]
@@ -357,7 +363,15 @@ fn ensure_daemon_ready_at(
     application: crate::notifications::Application,
     pause: Option<&NewerStorePause>,
 ) -> Result<crate::control::ControlClient, HostedTerminalStartError> {
-    match connect_remaining_daemon(socket) {
+    let reached = match connect_remaining_daemon(socket) {
+        Err(HostedTerminalStartError::HostIncompatible { .. })
+            if replaced_left_behind_daemon(socket)? =>
+        {
+            connect_remaining_daemon(socket)
+        }
+        reached => reached,
+    };
+    match reached {
         Ok(Some(client)) => return Ok(client),
         Ok(None) => {}
         Err(error) => {
@@ -556,6 +570,33 @@ fn could_not_run(error: &HostedTerminalStartError) -> bool {
             Some(libc::ENOENT | libc::EACCES | libc::ENOEXEC)
         ),
         _ => false,
+    }
+}
+
+/// Whether this version's daemon took the place of the one at `socket`, which
+/// a package manager left running when it put this version over that one's.
+fn replaced_left_behind_daemon(socket: &Path) -> Result<bool, HostedTerminalStartError> {
+    if !daemon_socket_path().is_ok_and(|own| own == socket) {
+        return Ok(false);
+    }
+    crate::update::finish_package_upgrade()
+        .map_err(|error| HostedTerminalStartError::PackageUpgrade(error.to_string()))
+}
+
+/// What `reach` returns once no update is in its way. One that replaces the
+/// daemon at once is over in a moment; a longer one is what the caller hears
+/// about.
+pub fn past_update<T>(
+    mut reach: impl FnMut() -> Result<T, HostedTerminalStartError>,
+) -> Result<T, HostedTerminalStartError> {
+    let deadline = Instant::now() + UPDATE_PATIENCE;
+    loop {
+        match reach() {
+            Err(HostedTerminalStartError::UpdateInProgress(_)) if Instant::now() < deadline => {
+                thread::sleep(DAEMON_READY_POLL_INTERVAL);
+            }
+            reached => return reached,
+        }
     }
 }
 

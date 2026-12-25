@@ -425,7 +425,7 @@ fn connect_existing_daemon_client() -> Result<ControlClient, AppError> {
 /// [`terminal::connect_ready_daemon`], failing as a CLI command reports a
 /// daemon that would not start or could not be reached.
 fn connect_ready_daemon_client() -> Result<ControlClient, AppError> {
-    terminal::connect_ready_daemon()
+    terminal::past_update(terminal::connect_ready_daemon)
         .map(|ready| ready.client.outlasting(&ready.socket))
         .map_err(|error| match error {
             terminal::HostedTerminalStartError::Connect(error) => {
@@ -2758,7 +2758,18 @@ fn stop_daemon_at(
     no_wait: bool,
     timeout: Duration,
 ) -> Result<CommandOutput, AppError> {
-    let mut client = match ControlClient::connect(socket) {
+    let reached = match ControlClient::connect(socket) {
+        // Only this version's service can say what a stop would end.
+        Err(ControlError::UnsupportedVersion { .. })
+            if daemon_socket_path().is_ok_and(|own| own == socket)
+                && cagents::update::finish_package_upgrade()
+                    .map_err(|error| AppError::new("update", error))? =>
+        {
+            ControlClient::connect(socket)
+        }
+        reached => reached,
+    };
+    let mut client = match reached {
         Ok(client) => client,
         Err(ControlError::Connect(error)) if daemon_missing(&error) => {
             confirm_daemon_absent(socket)?;

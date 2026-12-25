@@ -81,7 +81,12 @@ mod review_fixture;
 mod takeover;
 pub use recovery::TargetRecoveryRequired;
 #[cfg(target_os = "linux")]
-pub use takeover::{EndedChat, take_over};
+pub use takeover::{EndedChat, finish_package_upgrade, take_over};
+/// Only Linux has package managers that put a version over a running one.
+#[cfg(not(target_os = "linux"))]
+pub fn finish_package_upgrade() -> Result<bool, UpdateError> {
+    Ok(false)
+}
 pub mod source;
 #[cfg(feature = "host")]
 pub mod stopped_turns;
