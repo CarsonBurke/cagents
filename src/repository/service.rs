@@ -1724,10 +1724,22 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         page: u32,
         path: Option<&RepoPath>,
     ) -> CommandSpec {
+        let skip = u64::from(page) * u64::from(HISTORY_PAGE_SIZE);
+        self.log_command(worktree, start, skip, HISTORY_PAGE_SIZE, path)
+    }
+
+    fn log_command(
+        &self,
+        worktree: &Path,
+        start: &Oid,
+        skip: u64,
+        count: u32,
+        path: Option<&RepoPath>,
+    ) -> CommandSpec {
         let mut arguments = log_arguments();
         arguments.extend([
-            format!("--skip={}", u64::from(page) * u64::from(HISTORY_PAGE_SIZE)).into(),
-            format!("--max-count={HISTORY_PAGE_SIZE}").into(),
+            format!("--skip={skip}").into(),
+            format!("--max-count={count}").into(),
             OsString::from(start.as_str()),
         ]);
         if let Some(path) = path {
@@ -1772,6 +1784,23 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let output = self.run_checked(&command, cancellation)?;
         let parsed = parse_history(&output.stdout);
         invalid_output(parsed, output)
+    }
+
+    /// The commit `HEAD` names, or with `path` the newest one it reaches that
+    /// changed the path. The walk stops there.
+    pub fn last_commit(
+        &self,
+        worktree: &Path,
+        path: Option<&RepoPath>,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<CommitSummary>, RepositoryError> {
+        let Some(start) = self.resolve_head(worktree, cancellation)? else {
+            return Ok(None);
+        };
+        let command = self.log_command(worktree, &start, 0, 1, path);
+        let output = self.run_checked(&command, cancellation)?;
+        let commits: Vec<CommitSummary> = invalid_output(parse_history(&output.stdout), output)?;
+        Ok(commits.into_iter().next())
     }
 
     /// What `head` adds to `base`: the commits it reaches and `base` doesn't,
@@ -1862,6 +1891,38 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             return None;
         }
         u32::try_from(counted.checked_sub(WORK_RANGE_COMMITS)?).ok()
+    }
+
+    /// Whether `HEAD` reaches `commit`, `None` for one the repository doesn't
+    /// have.
+    pub fn in_history(
+        &self,
+        worktree: &Path,
+        commit: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<bool>, RepositoryError> {
+        let command = self
+            .git_read(
+                worktree,
+                ["merge-base", "--is-ancestor", commit.as_str(), "HEAD"],
+            )
+            .env("GIT_NO_LAZY_FETCH", "1");
+        let output = self.run(&command, cancellation)?;
+        match output.exit_code {
+            Some(0) => return Ok(Some(true)),
+            Some(1) => return Ok(Some(false)),
+            _ => {}
+        }
+        // Git fails alike for a commit it doesn't have, a branch without
+        // commits and anything else.
+        let named = self.resolve_optional_revision(worktree, commit.as_str(), cancellation)?;
+        if named.is_none() {
+            Ok(None)
+        } else if self.resolve_head(worktree, cancellation)?.is_none() {
+            Ok(Some(false))
+        } else {
+            Err(git_failure(&command, output).into())
+        }
     }
 
     /// Where the history of two commits parted, if they have any in common.
