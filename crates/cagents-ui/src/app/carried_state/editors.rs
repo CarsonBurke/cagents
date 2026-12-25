@@ -10,9 +10,17 @@ pub(super) const PLACE: &str = "editor.place";
 
 impl State {
     /// Has `workspace`, as the window's store has it, say where each editor
-    /// was.
-    pub(in crate::app) fn put_back_editor_places(&mut self, workspace: &mut WorkspaceState) {
+    /// was. The store has more cards, `unrestored` as it couldn't read them:
+    /// their places stay for a version that can.
+    pub(in crate::app) fn put_back_editor_places(
+        &mut self,
+        workspace: &mut WorkspaceState,
+        unrestored: &HashSet<CardId>,
+    ) {
         for card in self.found.cards(PLACE) {
+            if unrestored.contains(&card) {
+                continue;
+            }
             let key = CarriedKey::Card(card);
             let Some((place, missed)) = self.found.take::<RepositoryNavigation>(key, PLACE) else {
                 continue;
@@ -71,6 +79,7 @@ mod tests {
         store: StateStore,
         saved: WorkspaceState,
         cards: BTreeMap<CardId, u64>,
+        unrestored: HashSet<CardId>,
         _directory: tempfile::TempDir,
     }
 
@@ -94,6 +103,7 @@ mod tests {
                 card: app.durable.focused.unwrap(),
                 saved: WorkspaceState::default(),
                 cards: BTreeMap::new(),
+                unrestored: HashSet::new(),
                 _directory: directory,
                 app,
                 view,
@@ -150,7 +160,7 @@ mod tests {
             std::mem::forget(std::mem::take(&mut self.app.carried));
             let mut workspace = self.saved.clone();
             self.app.carried = State::open(&self.store, workspace.id);
-            (self.app.carried).put_back_editor_places(&mut workspace);
+            (self.app.carried).put_back_editor_places(&mut workspace, &self.unrestored);
             self.app.durable = Arc::new(workspace);
             self.app.carry_changes();
             (self.app.durable.repository_navigation.get(&self.card)).cloned()
@@ -195,6 +205,22 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(window.killed().as_ref(), Some(&later));
         }
+    }
+
+    #[test]
+    fn an_editor_that_could_not_be_read_keeps_its_place_for_a_version_that_can() {
+        let mut window = Window::new();
+        window.saves();
+        let last = window.place("notes.md", 30);
+        window.moved(Some(&last));
+        let cards = std::mem::take(&mut window.saved.cards);
+        window.unrestored.insert(window.card);
+        for _ in 0..2 {
+            assert_eq!(window.killed(), None);
+        }
+        window.saved.cards = cards;
+        window.unrestored.clear();
+        assert_eq!(window.killed().as_ref(), Some(&last));
     }
 
     #[test]
