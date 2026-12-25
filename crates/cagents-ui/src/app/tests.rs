@@ -6570,6 +6570,22 @@ fn new_tab_menu_keys_step_from_the_row_the_keyboard_is_on() {
     frames.press(&mut app, Named::ArrowDown);
     assert_eq!(frames.focused.as_ref(), Some(&rows[3]));
     assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::NewTab));
+
+    // Editor is unavailable with no project: Enter does nothing and keys step past it.
+    frames.press(&mut app, Named::Enter);
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::NewTab));
+    assert_eq!(frames.focused.as_ref(), Some(&rows[3]));
+    assert!(
+        app.notices.is_empty(),
+        "pressing Enter on unavailable Editor must not flash a warning notice"
+    );
+    assert!(app.workspace.cards().is_empty());
+    frames.press(&mut app, Named::ArrowDown);
+    assert_eq!(frames.focused.as_ref(), Some(&rows[4]));
+    frames.press(&mut app, Named::ArrowUp);
+    assert_eq!(frames.focused.as_ref(), Some(&rows[3]));
+    frames.press(&mut app, Named::ArrowUp);
+    assert_eq!(frames.focused.as_ref(), Some(&rows[2]));
 }
 
 /// A project with its main checkout at `/repo` and a `feature` worktree.
