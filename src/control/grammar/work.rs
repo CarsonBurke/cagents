@@ -95,7 +95,7 @@ pub enum WorkCommand {
     #[command(
         after_help = "Alone, `cagents work comments` lists every branch and pull request with \
             comments that no agent was given yet, also once it is finished and off the board. A \
-            comment goes to no agent on its own, and not to GitHub. Only you can add, edit or remove one; agents can read them."
+            comment goes to no agent on its own, and not to GitHub. You and agents with Full approvals can add, edit or remove one; other agents can read them."
     )]
     Comments {
         #[command(subcommand)]
@@ -105,7 +105,7 @@ pub enum WorkCommand {
     #[command(
         after_help = "Alone, `cagents work steward` lists the queue. An automation of yours that starts \
             on the steward queue takes one item per run, in its worktree and with your own \
-            prompt. Only you can change the queue; agents can read it."
+            prompt. You and agents with Full approvals can change the queue; other agents can read it."
     )]
     Steward {
         #[command(subcommand)]

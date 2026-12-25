@@ -20,7 +20,7 @@ Scheduled callers can retain an approved directory descriptor. Provider startup 
 | `--permission-mode` | `--permission-mode` | New thread `approvalPolicy` (`--ask-for-approval`), and `sandbox` (`--sandbox`) after a `/` | Session mode (`--mode`) | Session mode (`--approval-mode`) | `--approval-mode` |
 | `--reasoning-effort` | `--effort` | New thread `model_reasoning_effort` override (`--config`) | Session `thought_level` (`--effort`) | Session reasoning (`--reasoning-effort`) | `--thinking` |
 
-Permission values are provider-specific, as `cagents agent spawn --help` lists them; another provider's value is refused, naming the valid ones. A Codex value is an approval policy, optionally followed by `/` and a sandbox, as in `on-request/read-only`. Muse also takes its terminal's `untrusted`, `on-request` and `never`. An automation saved with a value its provider lacks cannot be enabled, and its next run fails and pauses it until its permission mode is edited. An Antigravity model ID with a reasoning suffix, such as `gemini-4-neon-high`, sets both the model and its reasoning. A reasoning effort is the provider's own single-word level, such as `low` or `high`, and is passed as given; the automation editor offers only the levels the chosen model advertises. For a person's own command, an omitted model, reasoning effort or permission mode is the default they made for new chats, if they made one. Otherwise the selected provider configuration stays authoritative: neither what was last picked in a chat nor a default made there that skips approvals reaches a command. A model or effort you name goes to Claude or Codex as given: when the account's list, read within the last day, lacks it, the reply warns with the ones it lists, and the agent may stop or run on another. A full Claude ID, or a short name such as `sonnet`, needs no listing. Antigravity and Muse refuse a model they don't offer; Oh My Pi's isn't checked. A default model or effort the account doesn't list gives way to the provider's default, going only by a list read from that account within the last day, and a default permission mode policy now forbids gives way to the nearest stricter one; the reply says so as a `Warning:` line and in JSON as `data.warnings`. With nothing stricter left, nothing starts until `--permission-mode` names one. Follow-up prompts reuse the hosted conversation and preserve its current controls.
+Permission values are provider-specific, as `cagents agent spawn --help` lists them; another provider's value is refused, naming the valid ones. A Codex value is an approval policy, optionally followed by `/` and a sandbox, as in `on-request/read-only`. Muse also takes its terminal's `untrusted`, `on-request` and `never`. An automation saved with a value its provider lacks cannot be enabled, and its next run fails and pauses it until its permission mode is edited. An Antigravity model ID with a reasoning suffix, such as `gemini-4-neon-high`, sets both the model and its reasoning. A reasoning effort is the provider's own single-word level, such as `low` or `high`, and is passed as given; the automation editor offers only the levels the chosen model advertises. For a person's own command, an omitted model, reasoning effort or permission mode is the default they made for new chats, if they made one. Otherwise the selected provider configuration stays authoritative: neither what was last picked in a chat nor a default made there that skips approvals reaches a command. A model or effort you name goes to Claude or Codex as given: when the account's list, read within the last day, lacks it, the reply warns with the ones it lists, and the agent may stop or run on another. A full Claude ID, or a short name such as `sonnet`, needs no listing. Antigravity and Muse refuse a model they don't offer; Oh My Pi's isn't checked. A default model or effort the account doesn't list gives way to the provider's default, going only by a list read from that account within the last day, and a default permission mode policy now forbids gives way to the nearest stricter one; the reply says so as a `Warning:` line and in JSON as `data.warnings`. With nothing stricter left, nothing starts until `--permission-mode` names one. Where the provider's CLI isn't installed on the computer the agent would run on, the spawn is refused before there is an agent or a channel for it, and the error says how to install the CLI. Follow-up prompts reuse the hosted conversation and preserve its current controls.
 
 An agent never gives the agents it starts more permission than it has itself. The daemon compares the child's mode with the mode of the session that holds the authority, and refuses a looser one with both named. The refusal also names the mode the child would get if `--permission-mode` were omitted, and says that only a person can start the child in the requested mode, for example "This agent runs in default mode, so it can't start a child in bypassPermissions. Without --permission-mode it starts in default, and a person approves in cagents what it asks beyond that. Only a person can start it in that mode." It never lowers a requested mode in its place. Within one provider the comparison is exact: Claude orders `plan` < `dontAsk` < `default` (also `manual`) < `acceptEdits` < `auto` < `bypassPermissions`, and Codex orders its approval policy `untrusted` < `on-request` = `on-failure` < `never` and its sandbox `read-only` < `workspace-write` < `danger-full-access`, each on its own. Across providers, both modes are compared on what they let an agent do without asking anyone:
 
@@ -529,6 +529,28 @@ the log doesn't name that change. A linked computer's session keeps the
 lineage rule whatever its permission, since it does not run as this computer's
 user.
 
+It also reviews and settles candidates and changes the steward queue as the
+person may. What it does there is its own:
+
+- Its feedback is stored with its lineage and session. The author gets it as a
+  message from that agent, not as the person's prompt, and the timeline shows
+  it as that session's comment. Feedback for a new session starts an agent of
+  its own, within its permission mode. It can't send feedback to itself.
+- Its comments on Work items, and the items it queues, carry its session. What
+  leaves no record of its author is in the daemon log, by ID and with what came
+  of it: editing, promoting or discarding another's candidate, opening its
+  channel, rewording another's comment, removing or giving comments, and moving
+  or removing items in the queue. The log has none of their text.
+- A channel it opens for a candidate has an agent's name, which the person's
+  own replaces.
+- Nothing it does marks a candidate or an item as seen by the person. Only the
+  person's window and phone do that.
+- A run the queue starts has its automation's permissions, whoever queued the
+  item.
+
+A session with limited approvals comments on, updates or promotes only a
+candidate it wrote or whose channel it is in, and discards only its own.
+
 Some requests stay the person's even for a session with Full permission. They
 are consent guardrails, not security boundaries: an unsandboxed agent could
 reach the same effect another way, and the refusal keeps a well-behaved one
@@ -553,9 +575,9 @@ from taking the person's decision or voice. They are:
   resume` and `cagents terminal spawn` replace these; renaming, moving and
   closing panes stays open);
 - reporting where the person is watching or what they have seen, such as
-  notification presence and acknowledgement, which decides whether a request
-  for their decision reaches them, and sending them test notifications;
-- reviewing a candidate and giving the go-ahead to land it.
+  notification presence and acknowledgement or having viewed a candidate,
+  which decides whether a request for their decision reaches them, and
+  sending them test notifications.
 
 Each refusal says which, and what to do instead. Browser panes keep their own
 rules: an agent moves one only while its lineage controls it. It closes one,

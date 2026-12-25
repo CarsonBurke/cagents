@@ -10,7 +10,7 @@ use crate::host::file_revision::{FileRevision, modified_unix_ms};
 use crate::{
     agent::Provider,
     agent_execution::{
-        Authority, HostedSession, Placement, ResultSummary, Surface,
+        Agent, Authority, HostedSession, Lineage, Origin, Placement, ResultSummary, Surface,
         directory::{
             Delegation, Entry as DirectoryEntry, Member, Owner, Relation, Scope,
             Surface as DirectorySurface,
@@ -91,7 +91,18 @@ fn read_current(host: &SharedHost, authority: &Authority, query: &Query) -> Resu
             conversations.entry(id).or_insert(conversation);
         }
     }
-    let mut session = resolve(&listing, &conversations, &durable_consoles, &query.session)?;
+    let origin = super::checked_caller(host, authority)
+        .ok()
+        .map(|(origin, _)| origin);
+    let named = named_agents(host, &query.session)?;
+    let mut session = resolve(
+        &listing,
+        &conversations,
+        &durable_consoles,
+        &named,
+        origin.as_ref(),
+        &query.session,
+    )?;
     let id = session.session.id;
     let saved = listing.saved.get(&id);
     let source = match saved.filter(|_| session.session.surface == DirectorySurface::Terminal) {
@@ -382,16 +393,34 @@ fn page(
     builder.finish(exhausted)
 }
 
+fn named_agents(host: &SharedHost, handle: &str) -> Result<Vec<Agent>, String> {
+    let trimmed = handle.trim();
+    if trimmed.is_empty() || trimmed == "parent" {
+        return Ok(Vec::new());
+    }
+    let handle = trimmed.to_ascii_lowercase();
+    if handle.len() == 36 && uuid::Uuid::parse_str(&handle).is_ok() {
+        return Ok(Vec::new());
+    }
+    super::registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agents_named(&handle)
+}
+
 /// The one session `handle` names, as `cagents send` resolves a recipient:
-/// `parent`, or a prefix of a session ID, lineage or delegated agent ID; or
-/// a prefix of the provider's ID for its conversation, from `conversations`.
+/// `parent`, an open agent's `--name` handle, or a prefix of a session ID,
+/// lineage or delegated agent ID; or a prefix of the provider's ID for its
+/// conversation, from `conversations`.
 fn resolve(
     listing: &directory::Listing,
     conversations: &HashMap<TerminalId, String>,
     durable_consoles: &HashSet<TerminalId>,
+    named_agents: &[Agent],
+    origin: Option<&Origin>,
     handle: &str,
 ) -> Result<Member, String> {
-    if handle == "parent" {
+    if handle.trim() == "parent" {
         // A parent relaunched in its card leaves the exited original listed
         // beside it; the live one is the parent now.
         let parents: Vec<&Member> = listing
@@ -414,29 +443,79 @@ fn resolve(
             (Some(_), Some(_)) => Err("The parent lineage has more than one session".into()),
         };
     }
-    let handle = handle.to_ascii_lowercase();
-    if handle.len() < MIN_ID_PREFIX {
+    let handle = handle.trim().to_ascii_lowercase();
+    let named_agent = super::resume::named_agent(named_agents, origin, &handle)?;
+    if named_agent.is_none() && handle.len() < MIN_ID_PREFIX {
         return Err(format!(
             "Name the session by at least {MIN_ID_PREFIX} characters of its ID"
         ));
     }
-    let matches = |id: &dyn std::fmt::Display| id.to_string().starts_with(&handle);
-    let found: Vec<&Member> = listing
-        .members()
-        .filter(|member| member.session.provider.is_some())
-        .filter(|Member { session: entry, .. }| {
-            matches(&entry.id)
-                || matches(&entry.lineage)
-                || conversations
+    let matches = |id: &dyn std::fmt::Display| {
+        handle.len() >= MIN_ID_PREFIX && id.to_string().starts_with(&handle)
+    };
+    let matches_id = |member: &Member| {
+        let entry = &member.session;
+        matches(&entry.id)
+            || matches(&entry.lineage)
+            || (handle.len() >= MIN_ID_PREFIX
+                && conversations
                     .get(&entry.id)
                     .and_then(|conversation| conversation.get(..handle.len()))
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&handle))
-                || entry
-                    .delegation
-                    .as_ref()
-                    .is_some_and(|delegation| matches(&delegation.agent))
-        })
-        .collect();
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&handle)))
+            || entry
+                .delegation
+                .as_ref()
+                .is_some_and(|delegation| matches(&delegation.agent))
+    };
+    let found: Vec<&Member> = if let Some(agent) = named_agent {
+        let own_session = agent.session.as_ref().map(HostedSession::id);
+        let own: Vec<&Member> = listing
+            .members()
+            .filter(|member| member.session.provider.is_some())
+            .filter(|member| {
+                own_session == Some(member.session.id)
+                    || member
+                        .session
+                        .delegation
+                        .as_ref()
+                        .is_some_and(|delegation| delegation.agent == agent.id)
+            })
+            .collect();
+        let own_lineages: HashSet<Lineage> =
+            own.iter().map(|member| member.session.lineage).collect();
+        if let Some(other) = listing
+            .members()
+            .filter(|member| member.session.provider.is_some())
+            .filter(|member| {
+                !own_lineages.contains(&member.session.lineage)
+                    && own_session != Some(member.session.id)
+                    && member
+                        .session
+                        .delegation
+                        .as_ref()
+                        .is_none_or(|delegation| delegation.agent != agent.id)
+            })
+            .find(|member| matches_id(member))
+        {
+            return Err(format!(
+                "{handle:?} matches agent {} by name and session {} by ID; use a full ID",
+                agent.id, other.session.id
+            ));
+        }
+        if own.is_empty() && agent.session.is_none() {
+            return Err(format!(
+                "Agent {handle:?} ({}) has no conversation yet",
+                agent.id
+            ));
+        }
+        own
+    } else {
+        listing
+            .members()
+            .filter(|member| member.session.provider.is_some())
+            .filter(|member| matches_id(member))
+            .collect()
+    };
     // A relaunched session shares its lineage with the exited one it
     // replaced, and a conversation left in one terminal may go on in another
     // session; a session ID names one exactly, otherwise the live one wins.
@@ -490,7 +569,9 @@ fn resolve(
     }
 }
 
-/// Add stopped consoles and their aliases from the durable bindings.
+/// Add stopped consoles, unshown stopped chats, and their aliases from the
+/// durable bindings so a stopped agent's saved transcript can still be read by
+/// its name or ID.
 fn add_saved_consoles(
     host: &SharedHost,
     authority: &Authority,
@@ -498,10 +579,11 @@ fn add_saved_consoles(
     handle: &str,
 ) -> Result<HashSet<TerminalId>, String> {
     let mut durable_consoles = HashSet::new();
-    let prefix = handle.to_ascii_lowercase();
-    if handle == "parent" || prefix.len() < MIN_ID_PREFIX {
+    let trimmed = handle.trim();
+    if trimmed.is_empty() || trimmed == "parent" {
         return Ok(durable_consoles);
     }
+    let prefix = trimmed.to_ascii_lowercase();
     let (origin, _) = match super::checked_caller(host, authority) {
         Ok(caller) => caller,
         // The regular directory can still answer using its usual rules.
@@ -510,48 +592,86 @@ fn add_saved_consoles(
     };
     let registry = super::registry(host)?;
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-    let mut bindings = store.open_agent_console_bindings_with_provider_prefix(&prefix)?;
-    if prefix.len() <= 36
-        && prefix
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-    {
-        bindings.extend(store.open_agent_bindings_with_id_prefix(&prefix)?);
-        bindings.sort_unstable();
-        bindings.dedup();
+    let mut bindings = Vec::new();
+    if prefix.len() >= MIN_ID_PREFIX {
+        bindings.extend(store.open_agent_console_bindings_with_provider_prefix(&prefix)?);
+        if prefix.len() <= 36
+            && prefix
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        {
+            bindings.extend(store.open_agent_bindings_with_id_prefix(&prefix)?);
+        }
     }
-    let mut consoles = Vec::new();
+    if !(prefix.len() == 36 && uuid::Uuid::parse_str(&prefix).is_ok()) {
+        for agent in store.agents_named(&prefix)? {
+            if let Some(session) = &agent.session {
+                let id = session.id();
+                let lineage = store.session_lineage(id)?.unwrap_or(Lineage(id));
+                bindings.push((id, lineage));
+            }
+        }
+    }
+    bindings.sort_unstable();
+    bindings.dedup();
+    let mut added = Vec::new();
     for (id, lineage) in bindings {
         let Some(agent) = store.agent_for_session(id)? else {
             continue;
         };
-        let (Some(HostedSession::Chat(session)), Some(console)) = (&agent.session, &agent.console)
-        else {
+        let Some(HostedSession::Chat(session)) = &agent.session else {
             continue;
         };
+        let is_console = match agent.spec.surface {
+            Surface::Terminal => {
+                let Some(console) = &agent.console else {
+                    continue;
+                };
+                if console.id != id
+                    || crate::agent_execution::console_agent(&console.launch) != Some(agent.id)
+                {
+                    continue;
+                }
+                true
+            }
+            Surface::Chat => false,
+        };
         if !super::resume::may_resume(&origin, Some(&agent))
-            || agent.spec.surface != Surface::Terminal
             || session.launch.provider != agent.spec.provider
             || session.id != id
-            || console.id != id
-            || crate::agent_execution::console_agent(&console.launch) != Some(agent.id)
             || session.launch.session_id.is_none()
         {
             continue;
         }
+        let matches_agent = agent.id.to_string().starts_with(&prefix)
+            || agent.name.as_deref() == Some(prefix.as_str());
         let listed = listing
             .caller
             .iter_mut()
             .chain(&mut listing.sessions)
             .find(|member| member.session.id == id);
-        if listed.as_ref().is_some_and(|member| {
-            !member.exited
+        if let Some(member) = listed {
+            if !member.exited
                 || member.session.surface != DirectorySurface::Chat
                 || member.session.provider != Some(session.launch.provider)
                 || member.session.lineage != lineage
                 || member.session.delegation.is_some()
-                || !agent.id.to_string().starts_with(&prefix)
-        }) {
+                || !matches_agent
+            {
+                continue;
+            }
+            // The bounded directory can omit the agent for an existing chat.
+            // Keep the chat's launch and presentation when restoring its alias.
+            let run = store.latest_agent_run(agent.id)?;
+            member.session.delegation = Some(Delegation {
+                agent: agent.id,
+                owner: Owner::from(&agent.origin),
+                run: Some(run.id),
+                run_state: Some(run.state),
+            });
+            if is_console {
+                durable_consoles.insert(id);
+            }
             continue;
         }
         let run = store.latest_agent_run(agent.id)?;
@@ -561,13 +681,6 @@ fn add_saved_consoles(
             run: Some(run.id),
             run_state: Some(run.state),
         };
-        if let Some(member) = listed {
-            // The bounded directory can omit the agent for an existing chat.
-            // Keep the chat's launch and presentation when restoring its alias.
-            member.session.delegation = Some(delegation);
-            durable_consoles.insert(id);
-            continue;
-        }
         let channel = agent.channel();
         let worktree = match &agent.placement {
             Placement::Worktree { path, .. } => Some(path.clone()),
@@ -576,7 +689,11 @@ fn add_saved_consoles(
         let member = Member {
             session: DirectoryEntry {
                 id: session.id,
-                surface: DirectorySurface::Terminal,
+                surface: if is_console {
+                    DirectorySurface::Terminal
+                } else {
+                    DirectorySurface::Chat
+                },
                 provider: Some(session.launch.provider),
                 title: agent.name,
                 channel,
@@ -611,17 +728,19 @@ fn add_saved_consoles(
             background: None,
             standing: None,
         };
-        consoles.push((member, session.launch.clone()));
+        added.push((member, session.launch.clone(), is_console));
     }
     drop(store);
-    if !consoles.is_empty() {
+    if !added.is_empty() {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        for (member, launch) in consoles {
+        for (member, launch, is_console) in added {
             let id = member.session.id;
             if !state.is_live(&id) {
                 listing.saved.insert(id, launch);
                 listing.sessions.push(member);
-                durable_consoles.insert(id);
+                if is_console {
+                    durable_consoles.insert(id);
+                }
             }
         }
     }
@@ -1658,7 +1777,6 @@ impl History for Claude {
 mod tests {
     use super::*;
     use crate::agent_execution::{
-        Lineage,
         directory::{Entry, Surface},
         transcript::Content,
     };
@@ -2435,8 +2553,15 @@ mod tests {
             member(OTHER, OTHER, Relation::Peer, false),
         ]);
         let id = |handle| {
-            resolve(&relaunched, &HashMap::new(), &HashSet::new(), handle)
-                .map(|member| member.session.id.to_string())
+            resolve(
+                &relaunched,
+                &HashMap::new(),
+                &HashSet::new(),
+                &[],
+                None,
+                handle,
+            )
+            .map(|member| member.session.id.to_string())
         };
         assert_eq!(id("parent").unwrap(), RELAUNCH);
         assert_eq!(id("2222").unwrap(), RELAUNCH);
@@ -2448,11 +2573,18 @@ mod tests {
 
         let exited_only = listing(vec![member(ORIGINAL, ORIGINAL, Relation::Parent, true)]);
         assert_eq!(
-            resolve(&exited_only, &HashMap::new(), &HashSet::new(), "parent")
-                .unwrap()
-                .session
-                .id
-                .to_string(),
+            resolve(
+                &exited_only,
+                &HashMap::new(),
+                &HashSet::new(),
+                &[],
+                None,
+                "parent",
+            )
+            .unwrap()
+            .session
+            .id
+            .to_string(),
             ORIGINAL,
             "an exited parent is still readable"
         );
@@ -2461,7 +2593,7 @@ mod tests {
             member(RELAUNCH, OTHER, Relation::Peer, false),
         ]);
         assert!(
-            resolve(&twins, &HashMap::new(), &HashSet::new(), "3333")
+            resolve(&twins, &HashMap::new(), &HashSet::new(), &[], None, "3333")
                 .unwrap_err()
                 .contains("2 sessions match")
         );
@@ -2480,7 +2612,7 @@ mod tests {
             member(RELAUNCH, RELAUNCH, Relation::Peer, false),
         ]);
         let resolved = |conversations: &HashMap<TerminalId, String>, handle| {
-            resolve(&sessions, conversations, &HashSet::new(), handle)
+            resolve(&sessions, conversations, &HashSet::new(), &[], None, handle)
                 .map(|member| member.session.id.to_string())
         };
         // Left everywhere it was, it still reads, from any of them.
@@ -2493,7 +2625,9 @@ mod tests {
                 &left,
                 &named(&[ORIGINAL, RELAUNCH]),
                 &HashSet::new(),
-                "abcd"
+                &[],
+                None,
+                "abcd",
             )
             .is_ok()
         );
@@ -2533,26 +2667,314 @@ mod tests {
         assert_eq!(headed(None), (true, Some(Provider::Claude)));
     }
 
-    /// An agent running here is read by its ID, so its name is refused as an
-    /// unknown handle is, which must not send the caller to another computer.
+    fn named_agent_record(
+        id: &str,
+        name: Option<&str>,
+        origin: Origin,
+        session: Option<TerminalId>,
+    ) -> Agent {
+        let placement = Placement::Channel(crate::model::ChannelId::new());
+        Agent {
+            name: name.map(str::to_owned),
+            id: id.parse().unwrap(),
+            origin,
+            spec: crate::agent_execution::Spec {
+                provider: Provider::Claude,
+                account: None,
+                target: crate::agent_execution::Target {
+                    repository: "/repo".into(),
+                    directory: "/repo".into(),
+                    placement: Some(placement.clone()),
+                },
+                surface: crate::agent_execution::Surface::Chat,
+                model: None,
+                permission_mode: None,
+                reasoning_effort: None,
+            },
+            placement,
+            session: session.map(|session_id| {
+                HostedSession::Chat(chat::Session {
+                    id: session_id,
+                    proof: None,
+                    terminal: None,
+                    native_continuity: Default::default(),
+                    owned_codex_listener: None,
+                    launch: Launch {
+                        provider: Provider::Claude,
+                        recipe: crate::model::LaunchRecipe {
+                            program: "claude".into(),
+                            arguments: Vec::new(),
+                            working_directory: "/repo".into(),
+                            environment: Default::default(),
+                            unset_environment: Default::default(),
+                        },
+                        session_id: Some("conversation".into()),
+                        draft_model: None,
+                    },
+                })
+            }),
+            console: None,
+            created_ms: 0,
+            closed: false,
+        }
+    }
+
+    /// An open agent's `--name` handle resolves to its session (even when
+    /// short, uppercase, or renamed in its pane); a pane title alone never
+    /// counts as a handle, duplicate names report every matching agent ID
+    /// when ambiguous, and a name colliding with another session's ID prefix
+    /// is refused rather than guessed.
     #[test]
-    fn an_agents_name_is_not_a_handle() {
-        let mut agent = member(ORIGINAL, ORIGINAL, Relation::Child, false);
-        agent.session.title = Some("tests".into());
-        agent.session.delegation = Some(Delegation {
-            agent: "33334444-0000-4000-8000-000000000004".parse().unwrap(),
+    fn an_agents_name_handle_resolves_and_reports_ambiguity() {
+        let first_agent_id = "33334444-0000-4000-8000-000000000004";
+        let second_agent_id = "55556666-0000-4000-8000-000000000005";
+        let first_session: TerminalId = ORIGINAL.parse().unwrap();
+        let second_session: TerminalId = RELAUNCH.parse().unwrap();
+
+        let mut first_member = member(ORIGINAL, ORIGINAL, Relation::Child, false);
+        first_member.session.title = Some("Renamed pane title".into());
+        first_member.session.delegation = Some(Delegation {
+            agent: first_agent_id.parse().unwrap(),
             owner: Owner::User,
             run: None,
             run_state: None,
         });
-        let listed = listing(vec![agent]);
-        let read = |handle| resolve(&listed, &HashMap::new(), &HashSet::new(), handle);
-        let refused = read("tests").unwrap_err();
+        let mut second_member = member(RELAUNCH, RELAUNCH, Relation::Peer, false);
+        second_member.session.title = Some("tests".into());
+        second_member.session.delegation = Some(Delegation {
+            agent: second_agent_id.parse().unwrap(),
+            owner: Owner::Session(Lineage(OTHER.parse().unwrap())),
+            run: None,
+            run_state: None,
+        });
+        let listed = listing(vec![
+            first_member,
+            second_member,
+            member(OTHER, OTHER, Relation::Peer, false),
+        ]);
+
+        // A pane title alone is not an agent name handle.
+        let refused = resolve(
+            &listed,
+            &HashMap::new(),
+            &HashSet::new(),
+            &[],
+            Some(&Origin::User),
+            "tests",
+        )
+        .unwrap_err();
         assert!(
             refused.starts_with(&format!("{NO_SESSION} tests;")),
             "{refused}"
         );
-        assert_eq!(read("33334444").unwrap().session.id.to_string(), ORIGINAL);
+
+        // Unique `--name` resolves (including trimmed/uppercase and < 4 chars).
+        let writer = named_agent_record(
+            first_agent_id,
+            Some("writer2"),
+            Origin::User,
+            Some(first_session),
+        );
+        assert_eq!(
+            resolve(
+                &listed,
+                &HashMap::new(),
+                &HashSet::new(),
+                std::slice::from_ref(&writer),
+                Some(&Origin::User),
+                " Writer2 ",
+            )
+            .unwrap()
+            .session
+            .id,
+            first_session
+        );
+        let short = named_agent_record(
+            first_agent_id,
+            Some("qa"),
+            Origin::User,
+            Some(first_session),
+        );
+        assert_eq!(
+            resolve(
+                &listed,
+                &HashMap::new(),
+                &HashSet::new(),
+                std::slice::from_ref(&short),
+                Some(&Origin::User),
+                "qa",
+            )
+            .unwrap()
+            .session
+            .id,
+            first_session
+        );
+
+        // Two open agents with the same name: ambiguous for a caller that owns
+        // neither, listing both agent IDs; disambiguated for an owner.
+        let parent_a = Origin::Child {
+            parent: Lineage(first_session),
+        };
+        let parent_b = Origin::Child {
+            parent: Lineage(second_session),
+        };
+        let dup_a = named_agent_record(
+            first_agent_id,
+            Some("reviewer"),
+            parent_a.clone(),
+            Some(first_session),
+        );
+        let dup_b = named_agent_record(
+            second_agent_id,
+            Some("reviewer"),
+            parent_b,
+            Some(second_session),
+        );
+        let ambiguous = resolve(
+            &listed,
+            &HashMap::new(),
+            &HashSet::new(),
+            &[dup_a.clone(), dup_b.clone()],
+            Some(&Origin::User),
+            "reviewer",
+        )
+        .unwrap_err();
+        assert!(ambiguous.contains("ambiguous"), "{ambiguous}");
+        assert!(ambiguous.contains(first_agent_id), "{ambiguous}");
+        assert!(ambiguous.contains(second_agent_id), "{ambiguous}");
+        assert_eq!(
+            resolve(
+                &listed,
+                &HashMap::new(),
+                &HashSet::new(),
+                &[dup_a, dup_b],
+                Some(&parent_a),
+                "reviewer",
+            )
+            .unwrap()
+            .session
+            .id,
+            first_session
+        );
+
+        // An agent name matching another session's ID prefix is refused.
+        let colliding = named_agent_record(
+            first_agent_id,
+            Some("33333333"),
+            Origin::User,
+            Some(first_session),
+        );
+        let conflict = resolve(
+            &listed,
+            &HashMap::new(),
+            &HashSet::new(),
+            &[colliding],
+            Some(&Origin::User),
+            "33333333",
+        )
+        .unwrap_err();
+        assert!(
+            conflict.contains("by name") && conflict.contains("by ID"),
+            "{conflict}"
+        );
+        assert!(conflict.contains(first_agent_id), "{conflict}");
+        assert!(conflict.contains(OTHER), "{conflict}");
+
+        // Exact lowercase `parent` keeps its reserved meaning, while `PARENT`
+        // resolves an open agent named `parent` consistently across lookup and
+        // resolution.
+        let named_parent = named_agent_record(
+            first_agent_id,
+            Some("parent"),
+            Origin::User,
+            Some(first_session),
+        );
+        assert_eq!(
+            resolve(
+                &listed,
+                &HashMap::new(),
+                &HashSet::new(),
+                &[named_parent],
+                Some(&Origin::User),
+                "PARENT",
+            )
+            .unwrap()
+            .session
+            .id,
+            first_session
+        );
+    }
+
+    #[test]
+    fn a_stopped_unshown_chat_agent_resolves_by_name_handle() {
+        use crate::agent_execution::Destination;
+        use crate::model::LaunchRecipe;
+
+        let name = "host::agent_execution::transcript::tests::a_stopped_unshown_chat_agent_resolves_by_name_handle";
+        if super::super::tests::isolated(name).is_some() {
+            return;
+        }
+        let (host, mut request, path) = super::super::tests::fixture();
+        request.name = Some("writer2".into());
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!();
+        };
+        spec.surface = crate::agent_execution::Surface::Chat;
+        let id: TerminalId = ORIGINAL.parse().unwrap();
+        let recipe = LaunchRecipe::shell(path.with_file_name("project")).unwrap();
+        let launch = Launch {
+            provider: Provider::Claude,
+            recipe,
+            session_id: Some(OTHER.into()),
+            draft_model: None,
+        };
+        let session = HostedSession::Chat(chat::Session {
+            id,
+            proof: None,
+            terminal: None,
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            launch: launch.clone(),
+        });
+        let agent_id = {
+            let store = super::super::registry(&host).unwrap();
+            let mut store = store.lock().unwrap();
+            let agent_id = store
+                .submit_agent(&Origin::User, &request, 1)
+                .unwrap()
+                .agent
+                .id;
+            store.bind_agent(agent_id, None, session).unwrap();
+            agent_id
+        };
+
+        let mut listed = listing(Vec::new());
+        let unregistered = Authority::session(uuid::Uuid::new_v4().to_string());
+        assert!(
+            add_saved_consoles(&host, &unregistered, &mut listed, "writer2")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(listed.sessions.is_empty());
+
+        let consoles =
+            add_saved_consoles(&host, &Authority::default(), &mut listed, "writer2").unwrap();
+        assert!(consoles.is_empty());
+        assert_eq!(listed.sessions.len(), 1);
+        assert_eq!(listed.saved.get(&id), Some(&launch));
+        let named = named_agents(&host, "writer2").unwrap();
+        let found = resolve(
+            &listed,
+            &HashMap::new(),
+            &consoles,
+            &named,
+            Some(&Origin::User),
+            "writer2",
+        )
+        .unwrap();
+        assert_eq!(found.session.id, id);
+        assert_eq!(found.session.delegation.unwrap().agent, agent_id);
+        assert!(found.exited);
     }
 
     #[test]
@@ -2570,19 +2992,19 @@ mod tests {
         let consoles = HashSet::from([console_id]);
         let conversations = HashMap::new();
         assert!(
-            resolve(&listed, &conversations, &consoles, "3333")
+            resolve(&listed, &conversations, &consoles, &[], None, "3333")
                 .unwrap_err()
                 .contains("2 sessions match")
         );
         assert_eq!(
-            resolve(&listed, &conversations, &consoles, "33334")
+            resolve(&listed, &conversations, &consoles, &[], None, "33334")
                 .unwrap()
                 .session
                 .id,
             console_id
         );
         assert_eq!(
-            resolve(&listed, &conversations, &consoles, OTHER)
+            resolve(&listed, &conversations, &consoles, &[], None, OTHER)
                 .unwrap()
                 .session
                 .id
@@ -2593,7 +3015,7 @@ mod tests {
 
     #[test]
     fn a_listed_stopped_console_recovers_its_agent_alias_without_replacing_the_chat() {
-        use crate::agent_execution::{Destination, Origin};
+        use crate::agent_execution::Destination;
         use crate::model::{LaunchRecipe, TerminalContinuity, TerminalExit, TerminalSession};
 
         let name = "host::agent_execution::transcript::tests::a_listed_stopped_console_recovers_its_agent_alias_without_replacing_the_chat";
@@ -2689,11 +3111,11 @@ mod tests {
         assert_eq!(listed.saved.get(&id), Some(&pane_launch));
         let conversations = HashMap::new();
         assert!(
-            resolve(&listed, &conversations, &consoles, prefix)
+            resolve(&listed, &conversations, &consoles, &[], None, prefix)
                 .unwrap_err()
                 .contains("2 sessions match")
         );
-        let mut found = resolve(&listed, &conversations, &consoles, &handle).unwrap();
+        let mut found = resolve(&listed, &conversations, &consoles, &[], None, &handle).unwrap();
         assert_eq!(found.session.delegation.take().unwrap().agent, agent);
         assert_eq!(found, stopped);
     }

@@ -1386,7 +1386,8 @@ fn candidate_feedback_follows_the_resumed_author_as_user_text_once() {
     let id = uuid::Uuid::new_v4();
     let text = "Please simplify this.\n\nCandidate d5823; src/lib.rs:4";
     let feedback = FeedbackText::plain(text);
-    let send = || super::super::candidates::deliver_author(&fixture.host, &author, id, &feedback);
+    let send =
+        || super::super::candidates::deliver_author(&fixture.host, &author, None, id, &feedback);
     let message = MessageId::from_uuid(id);
     assert_eq!(send().unwrap(), FeedbackDelivery::Sent { message });
     // The author's conversation resumes in a new session, as a daemon
@@ -1424,6 +1425,7 @@ fn candidate_feedback_follows_the_resumed_author_as_user_text_once() {
     let new_feedback = super::super::candidates::deliver_author(
         &fixture.host,
         &author,
+        None,
         uuid::Uuid::new_v4(),
         &FeedbackText::plain("Another comment"),
     );
@@ -1877,6 +1879,7 @@ fn an_accepted_delivery_survives_a_busy_confirmation_write() {
             &fixture.registry,
             Some(&fixture.courier),
             claim,
+            |_| Vec::new(),
             || false
         ),
         HandOver::Given
@@ -1895,6 +1898,64 @@ fn an_accepted_delivery_survives_a_busy_confirmation_write() {
         .unwrap()
         .recover_conversation_claims(uuid::Uuid::new_v4())
         .unwrap();
+    assert_eq!(fixture.states(), fixture.all(State::Delivered));
+}
+
+/// A service stopped after a chat took a message and before it noted that, so
+/// the next one gives the chat that message again, together with a new one.
+#[test]
+fn a_message_the_chat_already_has_stays_delivered_and_the_others_go_back() {
+    let fixture = Delivering::new(&["Had", "New"]);
+    let claim = |ids: &[MessageId]| {
+        fixture
+            .registry
+            .lock()
+            .unwrap()
+            .deliver_messages(
+                ids,
+                fixture.session,
+                super::super::now(),
+                fixture.courier.0.claim_epoch,
+            )
+            .unwrap()
+    };
+    let ids = [fixture.messages[0].id, fixture.messages[1].id];
+    let refused = || Err(Rejection::Refused(chat::runtime::ALREADY_TAKEN.into()));
+    let edges = || fixture.courier.0.state.lock().unwrap().generation;
+    let before = edges();
+    let handed = answered(
+        refused(),
+        &fixture.registry,
+        Some(&fixture.courier),
+        claim(&ids),
+        |_| vec![ids[0]],
+        || false,
+    );
+    assert!(matches!(handed, HandOver::Waits));
+    assert_ne!(edges(), before, "the new message goes at once");
+    let states: Vec<State> = fixture
+        .states()
+        .into_iter()
+        .map(|(state, _)| state)
+        .collect();
+    assert_eq!(states, [State::Delivered, State::Pending]);
+
+    let handed = answered(
+        refused(),
+        &fixture.registry,
+        Some(&fixture.courier),
+        claim(&ids),
+        |claimed| {
+            assert_eq!(
+                claimed.ids,
+                ids[1..],
+                "a settled message isn't claimed again"
+            );
+            claimed.ids.clone()
+        },
+        || false,
+    );
+    assert!(matches!(handed, HandOver::Given));
     assert_eq!(fixture.states(), fixture.all(State::Delivered));
 }
 
@@ -1919,6 +1980,7 @@ fn an_accepted_handover_does_not_wait_for_the_registry_lock() {
                 &fixture.registry,
                 Some(&fixture.courier),
                 claim,
+                |_| Vec::new(),
                 || false,
             );
             let _ = send.send(handed);

@@ -585,8 +585,11 @@ impl Continuations {
         }
         let mut due = self.settle_held(host, &mut held, &waits, limits, now);
         for (chat, stop) in open {
-            if held.get(&chat).is_some_and(HeldRun::is_automation) {
-                // Followed by what stopped the run.
+            if held
+                .get(&chat)
+                .is_some_and(|held| held.is_automation() || held.waits_for_newer)
+            {
+                // Followed by what stopped the run, or by a later version.
                 self.settle(chat, stop.turn, Next::Settled);
                 continue;
             }
@@ -642,6 +645,9 @@ impl Continuations {
     ) -> Option<u64> {
         let mut due: Option<u64> = None;
         held.retain(|chat, held| {
+            if held.waits_for_newer {
+                return true;
+            }
             if held.may_go_on && waits.iter().any(|wait| wait.run == Some(held.run)) {
                 return true;
             }
@@ -1767,7 +1773,8 @@ impl<'a> Attempt<'a> {
         {
             // What its provider said, and every reading since, is known of
             // the process that was stopped.
-            return super::current_chat_limit(self.wait.session.launch.provider, handle).is_none();
+            return super::current_chat_limit(self.host, self.wait.session.launch.provider, handle)
+                .is_none();
         }
         let reset = self.wait.waits_for.as_ref().is_some_and(|waits| {
             (waits.own || waits.account == current.map(Account::id))
@@ -2551,7 +2558,7 @@ fn picked(
     let failure = handle.failure();
     let left = if signed_out(provider, &handle) {
         Cause::SignIn
-    } else if super::current_chat_limit(provider, &handle).is_some()
+    } else if super::current_chat_limit(host, provider, &handle).is_some()
         || refused_before_it_began(failure.as_deref())
         || with_registry(host, |registry| registry.limit_wait_of(chat))?.is_some()
     {
@@ -2805,7 +2812,7 @@ fn begin_picked(
         wait,
         live,
         original,
-        limit: super::current_chat_limit(session.launch.provider, handle),
+        limit: super::current_chat_limit(host, session.launch.provider, handle),
         pressed: true,
         reread: false,
         not_before: 0,
@@ -2848,7 +2855,7 @@ pub(super) fn give_up_undecided(host: &SharedHost) {
     }
     match held_runs(host) {
         Ok(held) => {
-            for held in held.values() {
+            for held in held.values().filter(|held| !held.waits_for_newer) {
                 give_up(host, held.run);
             }
         }

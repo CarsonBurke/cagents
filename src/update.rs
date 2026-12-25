@@ -93,7 +93,6 @@ mod review;
 pub mod source_inspection;
 pub use review::{Recovery, render_review};
 mod file_io;
-mod signature;
 mod terminal_review;
 mod windows;
 mod worker;
@@ -675,6 +674,11 @@ fn holds_installed_tree(prefix: &Path, version: &str) -> bool {
 
 fn invalid(message: impl Into<String>) -> UpdateError {
     UpdateError::Invalid(message.into())
+}
+impl From<crate::install::Error> for UpdateError {
+    fn from(error: crate::install::Error) -> Self {
+        invalid(error.to_string())
+    }
 }
 /// Manual package changes on macOS use the installer from a system terminal.
 fn installer_updates(version: Option<&str>) -> String {
