@@ -283,6 +283,11 @@ enum EntryIdentity {
     Workboard,
     NextFailed,
     MarkAllRead,
+    NewWorktree(ProjectId),
+    NewBrowser,
+    CopyPath(CardId),
+    CloseOtherPanes(CardId),
+    ForkChat(CardId),
     MovePane(CardId, crate::model::ChannelId),
     SlotPane(slots::Pick, CardId),
     Diagnostic(CardId, bool),
@@ -315,6 +320,15 @@ impl EntryIdentity {
             Message::Sidebar(SidebarAction::OpenWork) => Self::Workboard,
             Message::Sidebar(SidebarAction::NextFailed) => Self::NextFailed,
             Message::Sidebar(SidebarAction::MarkAllRead) => Self::MarkAllRead,
+            Message::Sidebar(SidebarAction::NewWorktree { project_id, .. }) => {
+                Self::NewWorktree(*project_id)
+            }
+            Message::NewBrowser => Self::NewBrowser,
+            Message::ChromeUi(chrome_ui::Action::CopyPath(card)) => Self::CopyPath(*card),
+            Message::ChromeUi(chrome_ui::Action::CloseOthers(card)) => Self::CloseOtherPanes(*card),
+            Message::ChatUi(chat_ui::Action::BranchPicker(target, true)) => {
+                Self::ForkChat(target.card)
+            }
             Message::MovePaneToChannel { card, channel } => Self::MovePane(*card, *channel),
             Message::Slots(slots::Action::Choose { pick, card }) => Self::SlotPane(*pick, *card),
             Message::Repository(RepositoryAction::Language {
@@ -352,6 +366,20 @@ impl EntryIdentity {
             (Self::Workboard, Message::Sidebar(SidebarAction::OpenWork)) => true,
             (Self::NextFailed, Message::Sidebar(SidebarAction::NextFailed)) => true,
             (Self::MarkAllRead, Message::Sidebar(SidebarAction::MarkAllRead)) => true,
+            (
+                Self::NewWorktree(expected),
+                Message::Sidebar(SidebarAction::NewWorktree { project_id, .. }),
+            ) => expected == project_id,
+            (Self::NewBrowser, Message::NewBrowser) => true,
+            (Self::CopyPath(expected), Message::ChromeUi(chrome_ui::Action::CopyPath(actual)))
+            | (
+                Self::CloseOtherPanes(expected),
+                Message::ChromeUi(chrome_ui::Action::CloseOthers(actual)),
+            ) => expected == actual,
+            (
+                Self::ForkChat(expected),
+                Message::ChatUi(chat_ui::Action::BranchPicker(target, true)),
+            ) => *expected == target.card,
             (Self::ResumeConversation, Message::ResumeConversation(resume_ui::Action::Open)) => {
                 true
             }
@@ -538,6 +566,11 @@ enum RecentKey {
     OpenWork,
     NextFailed,
     MarkAllRead,
+    NewWorktree,
+    NewBrowser,
+    CopyPath,
+    CloseOtherPanes,
+    ForkChat,
     SavedCommand(uuid::Uuid),
     NewSavedCommand,
     ManageSavedCommands,
@@ -565,6 +598,11 @@ impl RecentKey {
             Self::OpenWork => "command:open_work".into(),
             Self::NextFailed => "command:next_failed".into(),
             Self::MarkAllRead => "command:mark_all_read".into(),
+            Self::NewWorktree => "command:new_worktree".into(),
+            Self::NewBrowser => "command:new_browser".into(),
+            Self::CopyPath => "command:copy_path".into(),
+            Self::CloseOtherPanes => "command:close_other_panes".into(),
+            Self::ForkChat => "command:fork_chat".into(),
             Self::SavedCommand(id) => format!("saved-command:{id}"),
             Self::NewSavedCommand => "command:new_saved_command".into(),
             Self::ManageSavedCommands => "command:manage_saved_commands".into(),
@@ -592,6 +630,11 @@ impl RecentKey {
             Message::Sidebar(SidebarAction::OpenWork) => Some(Self::OpenWork),
             Message::Sidebar(SidebarAction::NextFailed) => Some(Self::NextFailed),
             Message::Sidebar(SidebarAction::MarkAllRead) => Some(Self::MarkAllRead),
+            Message::Sidebar(SidebarAction::NewWorktree { .. }) => Some(Self::NewWorktree),
+            Message::NewBrowser => Some(Self::NewBrowser),
+            Message::ChromeUi(chrome_ui::Action::CopyPath(_)) => Some(Self::CopyPath),
+            Message::ChromeUi(chrome_ui::Action::CloseOthers(_)) => Some(Self::CloseOtherPanes),
+            Message::ChatUi(chat_ui::Action::BranchPicker(_, true)) => Some(Self::ForkChat),
             Message::Palette(Action::SavedCommand(command_run::Action::Choose(id))) => {
                 Some(Self::SavedCommand(*id))
             }
@@ -619,6 +662,11 @@ impl RecentKey {
                 "open_work" => Some(Self::OpenWork),
                 "next_failed" => Some(Self::NextFailed),
                 "mark_all_read" => Some(Self::MarkAllRead),
+                "new_worktree" => Some(Self::NewWorktree),
+                "new_browser" => Some(Self::NewBrowser),
+                "copy_path" => Some(Self::CopyPath),
+                "close_other_panes" => Some(Self::CloseOtherPanes),
+                "fork_chat" => Some(Self::ForkChat),
                 "new_saved_command" => Some(Self::NewSavedCommand),
                 "manage_saved_commands" => Some(Self::ManageSavedCommands),
                 "commit" => Some(Self::Commit),
@@ -1404,6 +1452,12 @@ impl Cagents {
                 Command::NewTerminal | Command::NewEditor | Command::NewChannel,
             )
             | Message::MovePaneToChannel { .. } => Some(reason),
+            // Where pages can't open here, the system browser shows it.
+            Message::NewBrowser
+                if cfg!(target_os = "linux") && self.browser_unavailable_reason().is_none() =>
+            {
+                Some(reason)
+            }
             Message::RunCommand(Command::ReopenPane) => self
                 .latest_reopen_candidate()
                 .filter(|&card| !self.closed_pane_reopen_admitted(card))
@@ -2503,6 +2557,29 @@ impl Cagents {
                 Message::ContextSection(context_sections::Action::Commit(card)),
             ));
         }
+        if let Some(project) = self
+            .project_in_front()
+            .filter(|project| !self.project_elsewhere(*project))
+            .and_then(|project| self.sidebar_model.project(project))
+            .filter(|project| project.kind == ProjectKind::Git)
+        {
+            entries.push((
+                "New worktree…".into(),
+                format!("In {}", project.name).into(),
+                Message::Sidebar(SidebarAction::NewWorktree {
+                    project_id: project.id,
+                    repository: project.repository.clone(),
+                }),
+            ));
+        }
+        entries.push((
+            start_ui::NEW_BROWSER.into(),
+            String::new().into(),
+            Message::NewBrowser,
+        ));
+        if let Some(card) = self.workspace.focused() {
+            entries.extend(self.pane_menu_palette_entries(card));
+        }
         entries.push((
             "Open Accounts".into(),
             "Sign in, usage and defaults".into(),
@@ -2609,6 +2686,51 @@ impl Cagents {
                     open(Current::Worktree(project, worktree)),
                 ));
             }
+        }
+        entries
+    }
+
+    /// What the tab menu of `card`, the pane in front, offers that no
+    /// shortcut does, while it would do something.
+    fn pane_menu_palette_entries(&self, card: CardId) -> Vec<(String, Detail, Message)> {
+        let mut entries = Vec::new();
+        if let Some(path) = self.pane_path(card) {
+            entries.push((
+                "Copy path".into(),
+                // The folder or file by name: a row has no room for all of it.
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
+                    .into(),
+                Message::ChromeUi(chrome_ui::Action::CopyPath(card)),
+            ));
+        }
+        // In the workspace the other panes belong to other places, and the
+        // tab menu doesn't offer to close them either.
+        let others = self
+            .workspace
+            .shown()
+            .filter(|other| *other != card)
+            .count();
+        if others > 0 && !self.is_workspace_slot(card) {
+            entries.push((
+                "Close other panes".into(),
+                if others == 1 {
+                    "1 pane".to_owned()
+                } else {
+                    format!("{others} panes")
+                }
+                .into(),
+                Message::ChromeUi(chrome_ui::Action::CloseOthers(card)),
+            ));
+        }
+        if let Some(target) = self.chat_fork_target(card) {
+            entries.push((
+                "Fork chat…".into(),
+                "Choose where to branch off".into(),
+                Message::ChatUi(chat_ui::Action::BranchPicker(target, true)),
+            ));
         }
         entries
     }
@@ -3205,6 +3327,11 @@ impl Cagents {
             Message::Sidebar(SidebarAction::OpenWork) => Icon::Board,
             Message::Sidebar(SidebarAction::NextFailed) => Icon::Warning,
             Message::Sidebar(SidebarAction::MarkAllRead) => Icon::Check,
+            Message::Sidebar(SidebarAction::NewWorktree { .. }) => Icon::WorktreeAdd,
+            Message::NewBrowser => Icon::Browser,
+            Message::ChromeUi(chrome_ui::Action::CopyPath(_)) => Icon::CopyPath,
+            Message::ChromeUi(chrome_ui::Action::CloseOthers(_)) => Icon::Close,
+            Message::ChatUi(chat_ui::Action::BranchPicker(..)) => Icon::Branch,
             Message::Repository(_) => Icon::Warning,
             Message::RunCommand(command) => command_icon(*command),
             Message::ContextSection(context_sections::Action::Commit(_)) => Icon::Changes,
