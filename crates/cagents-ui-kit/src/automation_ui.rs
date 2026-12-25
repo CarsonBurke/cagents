@@ -2762,7 +2762,7 @@ impl State {
         {
             return;
         }
-        let name = selected.definition.name.clone();
+        let name = crate::hidden_text::shown_line(&selected.definition.name).into_owned();
         self.forget_lifecycle();
         self.lifecycle_open = None;
         self.selected = None;
@@ -4558,7 +4558,7 @@ impl State {
     /// history it stays plain: the run may outlive its automation, and
     /// leaving for the other view would discard the loaded page. Opened from
     /// an alert, only a listed automation is linked.
-    fn run_trail<'a>(&self, run: &'a RunDetail) -> [(&'a str, Option<Action>); 2] {
+    fn run_trail<'a>(&self, run: &'a RunDetail) -> [(Cow<'a, str>, Option<Action>); 2] {
         let section = self.section();
         let automation = run.firing.automation;
         let name = match section {
@@ -4579,13 +4579,13 @@ impl State {
         };
         [
             (
-                section.label(),
+                section.label().into(),
                 Some(match section {
                     Section::RunHistory => Action::CloseRun,
                     Section::Automations | Section::Commands => section.enter(),
                 }),
             ),
-            (run.definition.name.as_str(), name),
+            (crate::hidden_text::shown_line(&run.definition.name), name),
         ]
     }
 
@@ -4607,20 +4607,20 @@ impl State {
             self.selected
                 .as_ref()
                 .filter(|selected| selected.id == id)
-                .map(|selected| selected.definition.name.as_str())
+                .map(|selected| crate::hidden_text::shown_line(&selected.definition.name))
         };
         let trail = if let Some(draft) = &self.draft {
             // An edit returns to the automation it changes; a new draft to
             // the view it was started from.
             Some(match draft.base.and_then(|(id, _)| opened(id)) {
                 Some(name) => breadcrumb(
-                    [(view, None), (name, Some(Action::CancelEdit))],
+                    [(view.into(), None), (name, Some(Action::CancelEdit))],
                     "Edit",
                     Some(1),
                     busy,
                 ),
                 None => breadcrumb(
-                    [(view, Some(Action::CancelEdit))],
+                    [(view.into(), Some(Action::CancelEdit))],
                     if draft.base.is_some() {
                         "Edit automation"
                     } else {
@@ -4634,9 +4634,11 @@ impl State {
             self.confirmation.as_ref().map(|confirmation| {
                 breadcrumb(
                     [
-                        (view, None),
+                        (view.into(), None),
                         (
-                            confirmation.automation.definition.name.as_str(),
+                            crate::hidden_text::shown_line(
+                                &confirmation.automation.definition.name,
+                            ),
                             Some(Action::CancelConfirmation),
                         ),
                     ],
@@ -4815,7 +4817,7 @@ impl State {
                     if remove {
                         crate::design::body(format!(
                             "{} · {}",
-                            confirmation.automation.definition.name,
+                            crate::hidden_text::shown_line(&confirmation.automation.definition.name),
                             crate::ui_controls::display_path(&confirmation.automation.definition.agent.target.directory)
                         ))
                         .into()
@@ -4917,10 +4919,12 @@ impl State {
                     if !matching_proposals.is_empty() {
                         listing.push(crate::design::section_heading("Waiting for approval").into());
                         for proposal in matching_proposals {
+                            let name = crate::hidden_text::shown_line(&proposal.name);
+                            let review = format!("Review automation request {name}");
                             listing.push(
                                 widget::button::custom(
                                     widget::column::with_children(vec![
-                                        crate::design::heading(&proposal.name).into(),
+                                        crate::design::heading(name).into(),
                                         crate::design::caption(
                                             "An agent asked to schedule this automation",
                                         )
@@ -4934,7 +4938,7 @@ impl State {
                                     ])
                                     .spacing(space::XXS),
                                 )
-                                .name(format!("Review automation request {}", proposal.name))
+                                .name(review)
                                 .class(crate::sidebar::sidebar_button_style(false))
                                 .padding(space::S)
                                 .height(Length::Shrink)
@@ -5085,7 +5089,9 @@ impl State {
                         && let Some(opening) = self.opening()
                         && let Some(row) = self.rows.iter().find(|row| row.id == opening)
                     {
-                        content = content.push(crate::design::title(row.name.as_str()));
+                        content = content.push(crate::design::title(
+                            crate::hidden_text::shown_line(&row.name),
+                        ));
                     }
                     if let Some(selected) = &self.selected {
                         let busy = busy || self.selected_unconfirmed();
@@ -5097,7 +5103,9 @@ impl State {
                             "Paused"
                         };
                         let evented = selected.definition.when.is_event();
-                        let name = crate::design::title(selected.definition.name.as_str());
+                        let name = crate::design::title(crate::hidden_text::shown_line(
+                            &selected.definition.name,
+                        ));
                         // What it is doing, beneath its name and controls.
                         let mut about = widget::column::with_capacity(4)
                             .spacing(space::XS)
