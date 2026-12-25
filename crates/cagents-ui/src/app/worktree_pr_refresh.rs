@@ -1,6 +1,7 @@
 //! Worktree pull-request lookup caching, archived PR refresh, and sidebar badge matching.
 
 use super::*;
+use crate::github::polling::shared_instant;
 
 pub(super) fn pull_request_head(
     projects: &[SidebarProject],
@@ -455,13 +456,6 @@ pub(super) fn attached_worktree_pull_requests(
     refresh.sorted()
 }
 
-/// When it was `at`, in Unix seconds, on the clock that says `now` at
-/// `now_unix_ms`.
-fn shared_instant(now: Instant, now_unix_ms: u64, at: u64) -> Instant {
-    let age = Duration::from_millis(now_unix_ms.saturating_sub(at.saturating_mul(1000)));
-    now.checked_sub(age).unwrap_or(now)
-}
-
 impl ArchivedPrRefresh {
     /// Proves a found pull request for each checkout at this branch and head.
     pub(super) fn associate(
@@ -494,7 +488,8 @@ impl ArchivedPrRefresh {
 /// association proves whose pull request it is, but what it says of the checks
 /// can be far older than the listing. A listing from before its last change is
 /// the older one, though, and a finished pull request comes there without its
-/// checks and review. One whose checks the listing left unread keeps its own.
+/// checks and review. One whose checks the listing left unread keeps its own,
+/// as does one that read them after the listing did.
 pub(super) fn show_as_listed<'a>(
     associations: &mut [ArchivedWorktreePr],
     listed: impl Iterator<Item = &'a crate::github::PullRequest> + Clone,
@@ -513,7 +508,7 @@ pub(super) fn show_as_listed<'a>(
             continue;
         };
         let mut shown = listed.clone();
-        shown.keep_listed_checks(own, association.read.map(|read| read.at_unix_ms));
+        shown.keep_newer_checks(read, own, association.read);
         association.pull_request = shown;
         association.read = read;
     }
@@ -707,7 +702,10 @@ mod tests {
             lock: Default::default(),
             prunable_reason: None,
         };
-        let shown = |found: crate::github::PullRequest, listed: &[crate::github::PullRequest]| {
+        let listing = crate::work::Read::new("me", 2_000);
+        let shown_as = |found: crate::github::PullRequest,
+                        listed: &[crate::github::PullRequest],
+                        listing: crate::work::Read| {
             let project_id = ProjectId::new();
             let mut row = SidebarWorktree::from_repository(&record, None);
             row.head_repository = found.head_repository_key();
@@ -720,8 +718,7 @@ mod tests {
                 listed
                     .iter()
                     .map(|pr| {
-                        SidebarPullRequest::from_github(project_id, pr)
-                            .read_by(Some(crate::work::Read::new("me", 2_000)))
+                        SidebarPullRequest::from_github(project_id, pr).read_by(Some(listing))
                     })
                     .collect(),
             );
@@ -732,15 +729,12 @@ mod tests {
                 validated_head: record.head_oid.clone().unwrap(),
                 read: Some(crate::work::Read::new("me", 1_000)),
             }];
-            show_as_listed(
-                &mut associations,
-                listed.iter(),
-                Some(crate::work::Read::new("me", 2_000)),
-            );
+            show_as_listed(&mut associations, listed.iter(), Some(listing));
             apply_attached_worktree_prs(&mut project, &[(record.clone(), None)], &associations);
             let pr = project.worktrees[0].pull_request().unwrap();
             (pr.state.unwrap(), pr.checks, pr.read_at)
         };
+        let shown = |found, listed: &[_]| shown_as(found, listed, listing);
         let (before, after) = ("2026-12-01T10:00:00Z", "2026-12-01T11:00:00Z");
         let pending = || pull_request("OPEN", before, Some("PENDING"));
         let own = (State::Open, CheckStatus::Pending, Some(1_000));
@@ -771,10 +765,25 @@ mod tests {
 
         // Checks the listing took from an earlier read are as old as that.
         let mut remembered = pull_request("OPEN", before, Some("SUCCESS"));
-        remembered.checks_read_at = Some(500);
+        remembered.checks_read_at = Some(1_500);
         assert_eq!(
-            shown(pending(), &[remembered]),
-            (State::Open, CheckStatus::Passing, Some(500))
+            shown(pending(), &[remembered.clone()]),
+            (State::Open, CheckStatus::Passing, Some(1_500))
+        );
+        // Those from before the branch's own are the older ones.
+        remembered.checks_read_at = Some(500);
+        assert_eq!(shown(pending(), &[remembered]), own);
+        // So are those of a listing GitHub only confirmed since: a rerun that
+        // failed didn't change it.
+        let confirmed = crate::work::Read {
+            checks_at_unix_ms: 500,
+            ..listing
+        };
+        let passed = pull_request("OPEN", before, Some("SUCCESS"));
+        let rerun = pull_request("OPEN", before, Some("FAILURE"));
+        assert_eq!(
+            shown_as(rerun.clone(), &[passed], confirmed),
+            (State::Open, CheckStatus::Failing, Some(1_000))
         );
         // One the listing only calls failing, having read others' checks, keeps
         // those that show the failure was replaced.
@@ -795,8 +804,15 @@ mod tests {
         replaced.merge_state_status = Some(crate::github::RemoteValue("UNSTABLE".into()));
         let unread = pull_request("OPEN", before, Some("FAILURE"));
         assert_eq!(
-            shown(replaced, &[unread]),
+            shown(replaced.clone(), &[unread]),
             (State::Open, CheckStatus::Passing, Some(1_000))
+        );
+        // Nor does a later answer that only calls it failing undo those the
+        // listing has.
+        replaced.checks_read_at = Some(500);
+        assert_eq!(
+            shown_as(rerun, &[replaced], confirmed),
+            (State::Open, CheckStatus::Passing, Some(500))
         );
     }
 
