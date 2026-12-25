@@ -389,7 +389,12 @@ impl Runtime {
                 .zip(snapshot.items.first())
                 .is_some_and(|((start, later), first)| {
                     *start == first.id && view::later_history(&snapshot) > *later
-                });
+                })
+            && self
+                .last_presented_tail
+                .as_ref()
+                .zip(snapshot.items.last())
+                .is_some_and(|((tail, _), last)| tail == &last.id);
         // A window coming back to the end presents its newest item for the
         // first time, however long ago that arrived.
         let reached_end = self
@@ -408,7 +413,7 @@ impl Runtime {
                             .get(row_cache_key(&self.parent_cache_keys, item))
                             .map_or_else(
                                 || {
-                                    self.last_presented_tail.as_ref().is_none_or(
+                                    self.last_presented_tail.as_ref().is_some_and(
                                         |(id, previous)| id != &item.id || *previous != token,
                                     )
                                 },
