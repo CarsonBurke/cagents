@@ -956,6 +956,11 @@ class Proof(torture.TortureRun):
                 subprocess.Popen([str(self.daemon_bin)], env={**self.env(), "CAGENTS_LOCAL_DEBUG": "1"},
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
                                  start_new_session=True)
+            deadline = time.monotonic() + 30.0
+            while b"cagents daemon is ready" not in (self.root / "service.log").read_bytes():
+                if time.monotonic() > deadline:
+                    raise RuntimeError("the service was not ready within 30 s")
+                time.sleep(0.05)
         pid = super().start_daemon(**options)
         if folder is not None and folder != self.runtime_subdir:
             raise RuntimeError(
@@ -1099,13 +1104,16 @@ class Proof(torture.TortureRun):
         fence, = self.runtime_subdir.parent.glob("*-ui.lock.update")
         return fence
 
-    def why_not(self):
-        """Why the running service has given up the switch, if it has."""
+    def why_not(self, old):
+        """Why the running service has given up the switch, if it has. One that was put off gives no reason."""
         try:
             status = ask(self.socket_path, {"ask": "status"}).get("status") or {}
+            pid = (ask(self.socket_path, {"ask": "hello"}).get("hello") or {}).get("pid")
         except (OSError, ValueError):
             return None
-        return None if status.get("updating") else (status.get("update_failed") or {}).get("why")
+        if status.get("updating") or pid != old:  # another one has nothing to do any more
+            return None
+        return (status.get("update_failed") or {}).get("why") or "it was put off"
 
     def switched(self, leg, target, watch, pressed, old, installer=None):
         look = asked = pressed
@@ -1114,7 +1122,7 @@ class Proof(torture.TortureRun):
                 return served[0], served[1]["pid"]
             if time.monotonic() > look:
                 look = time.monotonic() + 0.25
-                if why := self.why_not():
+                if why := self.why_not(old):
                     if not installer or not installer.was_in_the_way(asked, time.monotonic()):
                         raise RuntimeError(f"the old service goes on: {why}")
                     leg.setdefault("put_off", []).append(why)
