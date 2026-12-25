@@ -1,22 +1,24 @@
-//! What a change does in one sentence, taken from what someone wrote about it.
+//! What a change does in a few words, taken from what someone wrote about it.
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 /// How much of a description is read. One that says nothing by then has no
 /// opening sentence.
 const SOURCE_BYTES: usize = 16 * 1024;
-/// The longest sentence kept, in characters. A longer one is cut at a word.
-const SENTENCE_CHARS: usize = 240;
+/// The most kept, in characters: whole sentences, or a first one longer than
+/// this cut at a word.
+const OPENING_CHARS: usize = 240;
 
-/// The first sentence of `markdown` that says something about the change it
-/// describes, as plain text: a pull request's description, a filed one or a
-/// commit message's body.
+/// What `markdown` opens by saying about the change it describes, as plain
+/// text: the first sentence that says something and those after it in its
+/// paragraph, as far as there is room. It describes a pull request, work that
+/// was filed or a commit.
 ///
 /// Descriptions open with things that are not one: a heading, a label such as
 /// a bold "Summary:", an HTML comment left by a template, a picture, a line
 /// that only links the work to an issue. Those are passed over, with code
 /// blocks, tables, quotes, checklists and a commit message's trailers.
-pub fn first_sentence(markdown: &str) -> Option<String> {
+pub fn opening(markdown: &str) -> Option<String> {
     let source = &markdown[..markdown.floor_char_boundary(SOURCE_BYTES)];
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
@@ -42,13 +44,13 @@ pub fn first_sentence(markdown: &str) -> Option<String> {
             // A tight list's items hold their text without a paragraph, and
             // a nested list ends the text of the item it is in.
             Event::Start(Tag::Paragraph | Tag::List(_)) | Event::End(TagEnd::Paragraph) => {
-                if let Some(sentence) = std::mem::take(&mut block).sentence() {
-                    return Some(sentence);
+                if let Some(said) = std::mem::take(&mut block).says() {
+                    return Some(said);
                 }
             }
             Event::End(TagEnd::Item) => {
-                if let Some(sentence) = std::mem::take(&mut block).sentence() {
-                    return Some(sentence);
+                if let Some(said) = std::mem::take(&mut block).says() {
+                    return Some(said);
                 }
                 if checklist.pop() == Some(true) {
                     skipped = skipped.saturating_sub(1);
@@ -62,7 +64,7 @@ pub fn first_sentence(markdown: &str) -> Option<String> {
             _ => {}
         }
     }
-    block.sentence()
+    block.says()
 }
 
 fn passed_over(tag: &Tag<'_>) -> bool {
@@ -121,8 +123,8 @@ impl Block {
         }
     }
 
-    /// Its first sentence that says something.
-    fn sentence(self) -> Option<String> {
+    /// Its first sentence that says something, and what follows from it.
+    fn says(self) -> Option<String> {
         let (opening, after) = self.text.split_at(self.opening.unwrap_or(0));
         let text = if labels(opening, after) {
             after.trim_start_matches(|character: char| {
@@ -140,14 +142,34 @@ impl Block {
         while lines.next_if(|line| only_links(line)).is_some() {}
         let text = lines.collect::<Vec<_>>().join(" ");
         let mut rest = text.trim();
+        let mut kept = String::new();
+        // What is kept has this many characters, or would have uncut.
+        let mut length = 0;
         while !rest.is_empty() {
             let (sentence, after) = split_sentence(rest);
-            if says_something(sentence) {
-                return Some(bounded(sentence));
+            // A script written without spaces has none between sentences.
+            let apart = rest.starts_with(char::is_whitespace);
+            rest = after;
+            if !says_something(sentence.trim()) {
+                if kept.is_empty() {
+                    continue;
+                }
+                break;
             }
-            rest = after.trim_start();
+            let adds = length_on_a_line(sentence) + usize::from(apart && !kept.is_empty());
+            if kept.is_empty() {
+                kept = bounded(sentence);
+            } else if length + adds > OPENING_CHARS {
+                break;
+            } else {
+                if apart {
+                    kept.push(' ');
+                }
+                kept.push_str(&bounded(sentence));
+            }
+            length += adds;
         }
-        None
+        (!kept.is_empty()).then_some(kept)
     }
 }
 
@@ -323,15 +345,22 @@ fn ticket(word: &str) -> bool {
     })
 }
 
+/// How many characters `sentence` has on one line.
+fn length_on_a_line(sentence: &str) -> usize {
+    let words = sentence.split_whitespace();
+    let count = words.clone().count();
+    words.map(|word| word.chars().count()).sum::<usize>() + count.saturating_sub(1)
+}
+
 /// `sentence` on one line, cut at a word when it is too long to keep.
 fn bounded(sentence: &str) -> String {
     let mut kept = String::new();
     let mut length = 0;
     for word in sentence.split_whitespace() {
         let word_length = word.chars().count();
-        if length + word_length + usize::from(length > 0) > SENTENCE_CHARS {
+        if length + word_length + usize::from(length > 0) > OPENING_CHARS {
             if kept.is_empty() {
-                kept.extend(word.chars().take(SENTENCE_CHARS));
+                kept.extend(word.chars().take(OPENING_CHARS));
             }
             kept.push('…');
             break;
@@ -351,15 +380,27 @@ mod tests {
     use super::*;
 
     fn said(markdown: &str) -> String {
-        first_sentence(markdown).unwrap_or_default()
+        opening(markdown).unwrap_or_default()
     }
 
     #[test]
-    fn a_description_is_summed_up_by_its_opening_sentence() {
-        for (markdown, sentence) in [
+    fn a_description_is_summed_up_by_what_it_opens_with() {
+        for (markdown, opening) in [
             (
+                "Keeps the login form open after a failed attempt. It used to close.\n\nMore of it.",
                 "Keeps the login form open after a failed attempt. It used to close.",
-                "Keeps the login form open after a failed attempt.",
+            ),
+            (
+                "It used to close. The form stays open now. These are the cases: a slow network.",
+                "It used to close. The form stays open now. These are the cases: a slow network.",
+            ),
+            (
+                "The form stays open. It also does so for:\n\n- a slow network",
+                "The form stays open.",
+            ),
+            (
+                "The form stays open. Fixes #12. It used to close.",
+                "The form stays open.",
             ),
             (
                 "A sentence wrapped by hand\nat seventy-two columns, as commit\nmessages are.\n\nMore.",
@@ -373,7 +414,10 @@ mod tests {
                 "Compares A vs. B, e.g. their sizes (i.e. bytes). Next.",
                 "Compares A vs. B, e.g. their sizes (i.e. bytes).",
             ),
-            ("It says \"done.\" Then it stops.", "It says \"done.\""),
+            (
+                "It says \"done.\" Then it stops.",
+                "It says \"done.\" Then it stops.",
+            ),
             ("Bumps the client to 1.2. Next.", "Bumps the client to 1.2."),
             ("Keeps\ttabs apart.", "Keeps tabs apart."),
             (
@@ -382,10 +426,10 @@ mod tests {
             ),
             (
                 "ログイン画面を閉じない。次の文。",
-                "ログイン画面を閉じない。",
+                "ログイン画面を閉じない。次の文。",
             ),
         ] {
-            assert_eq!(said(markdown), sentence, "{markdown}");
+            assert_eq!(said(markdown), opening, "{markdown}");
         }
     }
 
@@ -440,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn text_that_says_nothing_has_no_sentence() {
+    fn text_that_says_nothing_has_no_opening() {
         for markdown in [
             "",
             "   \n\n",
@@ -453,7 +497,7 @@ mod tests {
             "Change-Id: I0123456789",
             "\u{1b}[31m",
         ] {
-            assert_eq!(first_sentence(markdown), None, "{markdown}");
+            assert_eq!(opening(markdown), None, "{markdown}");
         }
     }
 
@@ -461,23 +505,30 @@ mod tests {
     fn a_bold_opening_that_is_the_sentence_is_kept() {
         assert_eq!(
             said("**The form stays open after a failed attempt.** It used to close."),
-            "The form stays open after a failed attempt."
+            "The form stays open after a failed attempt. It used to close."
         );
         assert_eq!(said("**Never** closes the form."), "Never closes the form.");
     }
 
     #[test]
     fn a_long_sentence_is_cut_at_a_word_and_a_long_description_read_only_so_far() {
-        let long = first_sentence(&"word ".repeat(200)).unwrap();
-        assert!(long.chars().count() <= SENTENCE_CHARS + 1, "{long}");
+        let long = opening(&"word ".repeat(200)).unwrap();
+        assert!(long.chars().count() <= OPENING_CHARS + 1, "{long}");
         assert!(long.ends_with("word…"), "{long}");
-        let unbroken = first_sentence(&format!("{} is long", "é".repeat(400))).unwrap();
-        assert_eq!(unbroken.chars().count(), SENTENCE_CHARS + 1);
+        // Only whole sentences follow, and none follows one that was cut.
+        let first = format!("{}ends.", "word ".repeat(40));
+        assert_eq!(
+            said(&format!("{first} It goes {}on.", "on and ".repeat(9))),
+            first
+        );
+        assert!(said(&format!("{}ends. It goes on.", "word ".repeat(50))).ends_with("word…"));
+        let unbroken = opening(&format!("{} is long", "é".repeat(400))).unwrap();
+        assert_eq!(unbroken.chars().count(), OPENING_CHARS + 1);
 
         let buried = format!(
             "<!-- {} -->\n\nKeeps the form open.",
             "é".repeat(SOURCE_BYTES)
         );
-        assert_eq!(first_sentence(&buried), None);
+        assert_eq!(opening(&buried), None);
     }
 }

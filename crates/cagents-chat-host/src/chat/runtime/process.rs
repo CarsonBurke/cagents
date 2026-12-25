@@ -266,6 +266,26 @@ impl DetachedDecision {
         )
     }
 
+    /// What becomes of the work left by a server that ended on its own: as
+    /// with a direct provider, it runs on unless its owner decided to stop it.
+    /// The holder still stops it after a force-stop.
+    pub(super) fn after_exit(&self) -> DetachedWork {
+        self.get().unwrap_or(DetachedWork::Spare)
+    }
+
+    /// Releases a holder whose server ended on its own.
+    pub(super) fn release_ended(
+        &self,
+        holder: &mut super::super::native_holder::Holder,
+        retain: bool,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if self.0.load(Ordering::Acquire) == Self::UPDATE {
+            return holder.close_for_update();
+        }
+        holder.close_inner(retain, self.after_exit())
+    }
+
     pub(super) fn get(&self) -> Option<DetachedWork> {
         match self.0.load(Ordering::Acquire) {
             Self::STOP => Some(DetachedWork::Stop),
