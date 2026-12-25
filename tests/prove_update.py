@@ -315,7 +315,7 @@ class FakeProof:
             return 1, None, 0, "no\n"
         token = proof.counting.ASKED.search(arguments[-1])[2]
         self.note(100.0, token, "prompt_start", "prompt_done")
-        return 0, {"ok": True}, 0, ""
+        return 0, {"ok": True, "data": {"run": {"id": f"run of {token}"}}}, 0, ""
 
 
 class Others(unittest.TestCase):
@@ -331,6 +331,12 @@ class Others(unittest.TestCase):
             rows = [{"event": event, "token": "t"} for event in events] + [{"event": "prompt_done", "token": "other"}]
             self.assertEqual(proof.outcome(rows, "t"), became)
 
+    def test_a_turn_that_finished_has_lost_its_result_when_its_run_says_otherwise(self):
+        events = [{"event": "prompt_done", "token": token} for token in "abc"] + [{"event": "prompt_cut", "token": "d"}]
+        runs = {token: f"run-{token}" for token in "abcd"}
+        states = {"run-a": "succeeded", "run-b": "interrupted", "run-d": "interrupted"}
+        self.assertEqual(proof.results_lost(events, runs, states), {"b": "interrupted", "c": None})
+
     def test_every_turn_and_the_next_prompt_are_accounted_for_by_provider(self):
         run = FakeProof(refuses=("omp-1",))
         others = proof.OtherChats(run, ["codex", "omp"], 1)
@@ -342,6 +348,7 @@ class Others(unittest.TestCase):
         self.assertEqual(result, {"codex": {"turns": {"finished": 1}, "next": {"finished": 1}},
                                   "omp": {"turns": {"cut": 1}, "next": {"refused": 1}}})
         self.assertEqual(run.failures, [("turn_cut", "omp-1: o"), ("next_prompt_refused", "omp-1: no")])
+        self.assertEqual(others.runs, {"after-codex-1-1": "run of after-codex-1-1"})
 
     def test_a_turn_that_ended_before_the_switch_proves_nothing_about_it(self):
         run = FakeProof()

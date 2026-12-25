@@ -26,7 +26,7 @@ sys.dont_write_bytecode = True
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 import fcntl
 import json
@@ -38,6 +38,7 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import struct
 import subprocess
 import tempfile
@@ -679,6 +680,14 @@ def turns_in_hand(events, tokens, at=None):
     return {token for token in tokens if token in started and token not in done}
 
 
+def results_lost(events, runs, states):
+    """The turns that finished, by their provider's own record, while their run says otherwise.
+
+    Whoever waits for such an agent is told that it was interrupted, and never gets its answer."""
+    done = {e.get("token") for e in events if e.get("event") == "prompt_done"}
+    return {token: states.get(run) for token, run in runs.items() if token in done and states.get(run) != "succeeded"}
+
+
 def outcome(events, token):
     """What became of a turn, by its provider's own record."""
     seen = Counter(e["event"] for e in events if e.get("token") == token)
@@ -701,6 +710,7 @@ class OtherChats:
         self.proof = proof
         self.chats = {f"{provider}-{number}": provider for provider in providers for number in range(1, each + 1)}
         self.held = {}
+        self.runs = {}  # token -> the run of its prompt
 
     def tell(self, name, token, steps, sleep, first=False):
         """Send a prompt. Returns what the service said against it, if anything."""
@@ -709,7 +719,10 @@ class OtherChats:
                   str(self.proof.project), "--name", name) if first else ("send", name))
         rc, out, _, err = self.proof.cli("agent", *where, "--idempotency-key", f"ik-{token}", prompt,
                                          check=False, timeout=60.0)
-        return None if rc == 0 and out and out.get("ok") else err.strip() or f"rc={rc}"
+        if rc != 0 or not out or not out.get("ok"):
+            return err.strip() or f"rc={rc}"
+        self.runs[token] = out["data"]["run"]["id"]
+        return None
 
     def tell_all(self, names, kind, steps, sleep, **options):
         """One prompt to each. Returns its token and what was said against it, by name."""
@@ -1303,9 +1316,24 @@ class Proof(torture.TortureRun):
             leg["modes_kept"] = f"{self.verify_modes(leg['leg'])}/{len(self.modes)}"
             leg["other_chats"] = self.others.verify(leg["leg"], leg["ended_at"], self.options.hold + 60.0)
 
+    def verify_results(self):
+        runs = {token: prompt["run_id"] for token, prompt in self.accepted_prompts.items() if prompt.get("run_id")}
+        runs |= self.others.runs
+        deadline = time.monotonic() + 10.0  # a run ends a moment after its provider's turn
+        while True:
+            with closing(sqlite3.connect(f"{self.workspace_db_path.as_uri()}?mode=ro", uri=True)) as store:
+                states = dict(store.execute("SELECT id, state FROM agent_runs"))
+            lost = results_lost(self.whole_ledger(), runs, states)
+            if not lost or time.monotonic() > deadline:
+                break
+            time.sleep(0.5)
+        for token, state in lost.items():
+            self.record_failure("result_lost", "runs", f"{token}: its turn finished, but its run says {state}")
+
     def settle_and_verify_end(self):
         self.verify_others()
         super().settle_and_verify_end()
+        self.verify_results()
         self.verify_saved_text()
         typed = self.typist["received"].read_text(encoding="utf-8").splitlines()
         for issue in typing_issues(typed, self.typist["answered"], self.typist["unanswered"]):
@@ -1476,7 +1504,7 @@ class InstalledProof(Proof):
             self.windows.wait_for(bool, "window")
             time.sleep(3.0)
             self.rehearse("drive", "click", "New channel")
-            self.windows.wait_for(lambda titles: any("(1)" in title for title in titles), "terminal in the window")
+            self.windows.wait_for(lambda titles: any(title.startswith("sh · ") for title in titles), "terminal in the window")
 
     def replace_service(self, kill_index, pinned_pid, pinned_fd):
         target = self.route[kill_index]
