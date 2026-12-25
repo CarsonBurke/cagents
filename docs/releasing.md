@@ -1278,7 +1278,7 @@ repo=CarsonBurke/cagents
 gh api -X PUT repos/$repo/environments/update-status --input - <<< \
   '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}'
 gh api -X POST repos/$repo/environments/update-status/deployment-branch-policies -f name=main -f type=branch
-# A new token for this one run, made as for the release signing key below.
+# A new token for this one run, made as for the release signing key above.
 gh secret set RELEASE_KEYGEN_TOKEN --env release-keygen -R $repo   # paste the token
 # Make the key inside a workflow run, so nobody sees its private half.
 gh workflow run release-signing-key.yml -R $repo --ref main -f command=status-keygen
