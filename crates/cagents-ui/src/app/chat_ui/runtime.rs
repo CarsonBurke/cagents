@@ -2277,6 +2277,7 @@ impl Runtime {
             opened: Revised::default(),
             settled_folds: HashSet::new(),
             settled_generation: 0,
+            turn_began: None,
             kept_previews: Revised::default(),
             edits_unfolded: Revised::default(),
             tool_groups_expanded: false,

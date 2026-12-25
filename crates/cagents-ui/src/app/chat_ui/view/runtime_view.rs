@@ -903,12 +903,26 @@ impl Runtime {
         let (shown, words) =
             self.closing_line(glyph, label.clone(), failure.is_some(), selected)?;
         let named = failure.is_none() && words != label;
-        let row = activity_row(shown, words, failure);
+        let elapsed = selected
+            .is_none()
+            .then(|| self.closing_elapsed(shown))
+            .flatten();
+        let row = activity_row(shown, words, elapsed, failure);
         Some(if named {
             crate::ui_controls::labelled(row, label)
         } else {
             row
         })
+    }
+
+    /// How long the turn under way has taken, for a closing line that alone
+    /// says it is: where a step or a thought does, its own row counts.
+    pub(super) fn closing_elapsed(&self, shown: TurnStateGlyph) -> Option<disclosure::Elapsed> {
+        if shown != TurnStateGlyph::Spinner || !self.snapshot.busy || self.snapshot.has_later {
+            return None;
+        }
+        self.turn_began
+            .map(|start_ms| disclosure::Elapsed::live(start_ms, self.shared_source_clock()))
     }
 
     /// The settled turn-state row closing an idle transcript (e.g.
@@ -929,6 +943,7 @@ impl Runtime {
             TurnStateGlyph::Icon(outcome.icon()),
             caption,
             Some(full),
+            None,
             again.map(|words| self.closing_schedule_control(words)),
         );
         let mut controls = Vec::new();

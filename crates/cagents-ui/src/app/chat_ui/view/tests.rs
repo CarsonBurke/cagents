@@ -2968,6 +2968,7 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
         activity_row(
             TurnStateGlyph::Icon(Icon::Error),
             String::new(),
+            None,
             runtime.agent_failure_control(),
         ),
         iced::Size::new(800.0, 36.0),
@@ -3020,6 +3021,7 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
         activity_row(
             TurnStateGlyph::Icon(Icon::Error),
             String::new(),
+            None,
             runtime.agent_failure_control(),
         ),
         iced::Size::new(800.0, 36.0),
@@ -3069,12 +3071,79 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
     assert!(app.pane_inspectors.is_open(target.card));
 }
 
+/// The time beside "Responding" counts from the message that asked for the
+/// turn, and is left out where the agent began the turn by itself.
+#[test]
+fn a_turn_that_only_writes_counts_from_the_message_that_began_it() {
+    use crate::app::chat_ui::tests::publish_runtime;
+
+    let said = |id: &str, role: chat::Role, at: u64| {
+        Arc::new(chat::Item {
+            id: id.into(),
+            role,
+            content: ItemContent::Text {
+                text: id.into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+            started_at: Some(at),
+            at: Some(at),
+        })
+    };
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    let counts = |runtime: &Runtime| {
+        let (glyph, label) = runtime.closing_activity(false, None).expect("it works");
+        let (shown, _) = runtime
+            .closing_line(glyph, label, false, None)
+            .expect("no row says so");
+        runtime.closing_elapsed(shown).is_some()
+    };
+
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+        snapshot.items.push(said("ask", chat::Role::User, 10_000));
+    });
+    assert_eq!(runtime.turn_began, Some(10_000), "nothing is written yet");
+    assert!(counts(&runtime));
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot
+            .items
+            .push(said("answer", chat::Role::Assistant, 20_000));
+    });
+    assert_eq!(runtime.turn_began, Some(10_000), "the same turn goes on");
+    assert!(counts(&runtime));
+
+    publish_runtime(&mut runtime, &handle, |snapshot| snapshot.busy = false);
+    assert_eq!(runtime.turn_began, None);
+
+    // Woken by itself, with an old message and its answer above.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 2;
+    });
+    assert_eq!(runtime.turn_began, None);
+    assert!(!counts(&runtime));
+
+    // The next message and the first words of its answer come at once.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.turn_generation = 3;
+        snapshot.items.push(said("next", chat::Role::User, 50_000));
+        snapshot
+            .items
+            .push(said("reply", chat::Role::Assistant, 52_000));
+    });
+    assert_eq!(runtime.turn_began, Some(50_000));
+}
+
 #[test]
 fn long_activity_remains_one_line_in_a_narrow_pane() {
     let renderer = crate::app::tests::headless_renderer();
     let mut row = activity_row(
         TurnStateGlyph::Spinner,
         "7 subagents working\n1 waiting on background work · ".repeat(20),
+        None,
         None,
     );
     let (_, node) = laid_out(&mut row, &renderer, iced::Size::new(240.0, 200.0));
@@ -3561,11 +3630,13 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
         height(activity_row(
             TurnStateGlyph::Spinner,
             "Thinking".into(),
+            None,
             None
         )),
         height(activity_row(
             TurnStateGlyph::WorkingDot,
             "1 subagent working".into(),
+            None,
             None
         ))
     );
@@ -3573,11 +3644,13 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
         height(activity_row(
             TurnStateGlyph::Spinner,
             "Thinking".into(),
+            None,
             None
         )),
         height(turn_state_row(
             TurnStateGlyph::Icon(Icon::Check),
             "Finished 10 min ago".into(),
+            None,
             None,
             None
         ))

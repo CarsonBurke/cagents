@@ -152,6 +152,7 @@ impl Runtime {
             self.keep_answers_of_gone_questions(&snapshot);
             self.release_transcript_presentation();
             self.settle_commands(&snapshot, false);
+            self.observe_turn_start(&snapshot);
             Snapshot::evict_shared_transcript(&mut snapshot);
             // Evicted, its agents have no transcripts to scan.
             self.agent_work.observe(&snapshot.subagents);
@@ -168,6 +169,7 @@ impl Runtime {
             self.agent_work.observe(&snapshot.subagents);
             self.pull_request_tooled
                 .observe(self.session.id, &self.snapshot, &snapshot);
+            self.observe_turn_start(&snapshot);
         }
         let pass = self.install_presented_snapshot(snapshot, source_clock);
         // A subagent that appeared under a resting pointer keeps the row it
@@ -203,6 +205,51 @@ impl Runtime {
             self.plan_turn = snapshot.turn_generation;
         }
         pinned
+    }
+
+    /// Note when the turn `snapshot` is in was asked for. An agent can also
+    /// begin one by itself, long after the newest message, so that message
+    /// counts only while nothing follows it, or where the turn began between
+    /// this publication and the last and the message had no answer in that.
+    fn observe_turn_start(&mut self, snapshot: &Snapshot) {
+        let before = &self.snapshot;
+        let begins = snapshot.turn_generation != before.turn_generation;
+        if !snapshot.busy || begins {
+            self.turn_began = None;
+        }
+        if !snapshot.busy || snapshot.has_later || self.turn_began.is_some() {
+            return;
+        }
+        let items = &snapshot.items;
+        if !begins
+            && items
+                .last()
+                .is_none_or(|item| item.role != chat::Role::User)
+        {
+            return;
+        }
+        let Some(at) = items
+            .iter()
+            .rposition(|item| item.role == chat::Role::User && !item.steered())
+        else {
+            return;
+        };
+        let asked = &items[at];
+        let unanswered = |items: &[Arc<chat::Item>], at: usize| at + 1 == items.len();
+        let seen_beginning = || {
+            begins
+                && snapshot.turn_generation == before.turn_generation + 1
+                && !before.items.is_empty()
+                && !before.has_later
+                && before
+                    .items
+                    .iter()
+                    .rposition(|item| item.id == asked.id)
+                    .is_none_or(|at| unanswered(&before.items, at))
+        };
+        if unanswered(items, at) || seen_beginning() {
+            self.turn_began = asked.started_at.or(asked.at);
+        }
     }
 
     /// Rebuild disposable presentation from a publication that is already
