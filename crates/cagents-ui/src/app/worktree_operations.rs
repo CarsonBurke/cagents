@@ -77,6 +77,14 @@ impl ActiveWorktreeOperation {
             .map(|request| request.repository.as_path())
     }
 
+    /// Whether the person chose to leave the project's setup out.
+    pub(super) fn skips_setup(&self) -> bool {
+        self.request
+            .as_ref()
+            .and_then(|request| request.setup_intent.as_ref())
+            .is_some_and(|intent| intent.skip)
+    }
+
     /// Why it stopped, unless the user stopped it: a cancellation needs no
     /// explaining back to the person who asked for it.
     pub(super) fn failure(&self) -> Option<&str> {

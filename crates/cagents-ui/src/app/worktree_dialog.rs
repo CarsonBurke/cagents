@@ -236,6 +236,9 @@ pub struct WorktreeDialog {
     resolving: Option<Resolution>,
     setup_probe: Option<CancellationToken>,
     setup: WorktreeSetupView,
+    /// The creation this dialog reopened left its setup out, so this one
+    /// starts that way once the setup is read.
+    skip_setup: bool,
     /// Stops reading the branches and comparing them.
     refs_probe: CancellationToken,
     /// Stops asking Linear about the issue the Branch field named.
@@ -254,10 +257,10 @@ pub struct WorktreeDialog {
     /// as each was asked about, `None` until Git says.
     pub(super) compared: HashMap<LocalCopy, Option<(u64, u64)>>,
     /// Where the repository's computer puts a worktree by default, once it
-    /// has said. A device's setting is its own, and until it answers its
-    /// setup isn't known either, so nothing is created before that.
+    /// has said. Until then its setup isn't known either, so nothing is
+    /// created before that.
     default_parent: Option<String>,
-    /// Create was pressed before a device answered; it goes on once it does.
+    /// Create was pressed before that; it goes on once it is known.
     submit_when_loaded: bool,
     error: Option<WorktreeInputError>,
     /// The failed creation this dialog reopened. Its row stays until this
@@ -286,6 +289,7 @@ impl WorktreeDialog {
             resolving: None,
             setup_probe: None,
             setup: WorktreeSetupView::Absent,
+            skip_setup: false,
             refs_probe: CancellationToken::new(),
             issue_probe: CancellationToken::new(),
             refs_settled: false,
@@ -660,7 +664,7 @@ impl Cagents {
                 primary: loaded.primary,
                 plan: loaded.plan,
                 trusted: loaded.trusted,
-                skip: false,
+                skip: dialog.skip_setup,
                 trusting: false,
                 trust_error: None,
             },
@@ -869,7 +873,7 @@ impl Cagents {
             dialog.create_when_answered = true;
             return Task::none();
         }
-        if remote && dialog.default_parent.is_none() {
+        if dialog.default_parent.is_none() {
             dialog.error = None;
             dialog.submit_when_loaded = true;
             return if dialog.setup_probe.is_some() {
@@ -1007,7 +1011,7 @@ impl Cagents {
         if self.dialogs.worktree.is_some() {
             return Task::none();
         }
-        let Some((project_id, repository, draft, failure)) =
+        let Some((project_id, repository, draft, failure, skip_setup)) =
             self.worktree_operations.get(&id).and_then(|operation| {
                 operation.reopenable_draft().map(|draft| {
                     (
@@ -1015,6 +1019,7 @@ impl Cagents {
                         operation.repository().map(Path::to_path_buf),
                         draft.clone(),
                         operation.failure().map(WorktreeInputError::recorded),
+                        operation.skips_setup(),
                     )
                 })
             })
@@ -1034,6 +1039,7 @@ impl Cagents {
         let focus = self.open_worktree_dialog(project_id, repository, draft, error);
         if let Some(dialog) = &mut self.dialogs.worktree {
             dialog.replaces = Some(id);
+            dialog.skip_setup = skip_setup;
         }
         if submit {
             Task::batch([focus, self.submit_worktree_dialog()])
@@ -1750,6 +1756,18 @@ mod tests {
         app.dialogs.worktree.as_ref().expect("the dialog is open")
     }
 
+    /// The project has `setup`, which Create waits to hear.
+    fn setup_read(app: &mut Cagents, setup: Option<Setup>) {
+        let dialog = dialog(app).id;
+        drop(app.update(Message::WorktreeProjectLoaded {
+            dialog,
+            result: Ok(Box::new(Project {
+                managed_directory: ".worktrees".into(),
+                setup: Ok(setup),
+            })),
+        }));
+    }
+
     /// The branches could not be read, so Create waits for them no longer.
     fn branches_unread(app: &mut Cagents) {
         let dialog = dialog(app).id;
@@ -1851,6 +1869,7 @@ mod tests {
             ));
             let mut id = OperationId::new();
             if boundary != "submit" {
+                setup_read(&mut app, None);
                 // Accept but do not poll the read-only resolution Task.
                 drop(app.update(Message::SubmitWorktree));
                 id = resolution(&app);
@@ -2010,6 +2029,7 @@ mod tests {
         let _ = app.update(Message::WorktreeBaseChanged("develop".into()));
         let _ = app.update(Message::ToggleWorktreeAdvanced);
         branches_unread(&mut app);
+        setup_read(&mut app, None);
         let _ = app.update(Message::SubmitWorktree);
         let id = resolution(&app);
         assert!(
@@ -2063,6 +2083,7 @@ mod tests {
             mut app, project, ..
         } = fixture();
         let _ = app.update(Message::WorktreeBranchChanged("feature/one".into()));
+        setup_read(&mut app, None);
         let _ = app.update(Message::SubmitWorktree);
         let id = resolution(&app);
         let token = dialog(&app).resolving.as_ref().unwrap().token.clone();
@@ -2219,6 +2240,7 @@ mod tests {
         let _ = app.update(Message::WorktreeBranchChanged("feature/one".into()));
         let _ = app.update(Message::ToggleWorktreeAdvanced);
         let _ = app.update(Message::WorktreeDestinationChanged("../one".into()));
+        setup_read(&mut app, None);
         let _ = app.update(Message::SubmitWorktree);
         let id = resolution(&app);
         let draft = dialog(&app).draft.clone();
@@ -2254,6 +2276,7 @@ mod tests {
 
         let _ = app.update(Message::Sidebar(SidebarAction::EditWorktreeOperation(id)));
         let _ = app.update(Message::WorktreeBranchChanged("feature/two".into()));
+        setup_read(&mut app, None);
         let _ = app.update(Message::SubmitWorktree);
         let retry = resolution(&app);
         let _ = app.update(Message::WorktreeInputResolved {
@@ -2303,8 +2326,99 @@ mod tests {
         let shown = dialog(&app);
         assert_eq!(shown.draft, WorktreeDraft::branch("feature/one"));
         assert!(shown.error.is_none());
-        assert!(shown.resolving.is_some(), "retry submits straight away");
+        assert!(shown.submit_when_loaded, "retry submits straight away");
+        setup_read(&mut app, None);
+        assert!(dialog(&app).resolving.is_some());
         assert!(app.worktree_operations.contains_key(&id));
+    }
+
+    fn setup() -> Setup {
+        Setup {
+            primary: "/repo".into(),
+            plan: crate::worktree_setup::SetupPlan {
+                copy: vec![".env".into()],
+                commands: vec!["mise trust".into()],
+                fingerprint: "abc123".into(),
+            },
+            trusted: false,
+        }
+    }
+
+    /// Create pressed before the project's setup is read waits for it, so
+    /// that the worktree gets it.
+    #[test]
+    fn a_create_waits_for_the_setup_it_would_leave_out() {
+        let Fixture { mut app, .. } = fixture();
+        let _ = app.update(Message::WorktreeBranchChanged("feature/one".into()));
+        let _ = app.update(Message::SubmitWorktree);
+        assert!(dialog(&app).busy());
+        assert!(dialog(&app).resolving.is_none());
+
+        setup_read(&mut app, Some(setup()));
+        assert!(dialog(&app).resolving.is_some());
+        assert!(!dialog(&app).setup_intent().unwrap().skip);
+    }
+
+    /// Trying again leaves the setup out as the first try did.
+    #[test]
+    fn a_retry_keeps_the_setup_skipped() {
+        let Fixture {
+            mut app, project, ..
+        } = fixture();
+        let _ = app.update(Message::WorktreeBranchChanged("feature/one".into()));
+        setup_read(&mut app, Some(setup()));
+        let _ = app.update(Message::ToggleWorktreeSetupSkip);
+        let _ = app.update(Message::SubmitWorktree);
+        let id = resolution(&app);
+        let _ = app.update(Message::WorktreeInputResolved {
+            project_id: project,
+            operation_id: id,
+            result: Ok(Box::new(request(id))),
+        });
+        assert!(app.worktree_operations[&id].skips_setup());
+        not_created(&mut app, id, "network");
+
+        let _ = app.update(Message::Sidebar(SidebarAction::RetryWorktreeOperation(id)));
+        setup_read(&mut app, Some(setup()));
+        assert!(dialog(&app).resolving.is_some());
+        let intent = dialog(&app).setup_intent().unwrap();
+        assert!(intent.skip);
+
+        // Trusting the commands still asks for them.
+        let _ = app.update(Message::WorktreeSetupTrusted {
+            dialog: dialog(&app).id,
+            fingerprint: "abc123".into(),
+            result: Ok(()),
+        });
+        assert!(!dialog(&app).setup_intent().unwrap().skip);
+    }
+
+    /// A pull request's checkout that is ready while this dialog is open
+    /// waits until it closes, and leaves what was typed alone.
+    #[test]
+    fn a_prepared_checkout_waits_for_the_open_dialog() {
+        let Fixture {
+            mut app, project, ..
+        } = fixture();
+        let _ = app.update(Message::WorktreeBranchChanged("feature/one".into()));
+        let opened = dialog(&app).id;
+        let _ = app.update(Message::PullRequestCheckoutReady {
+            card: CardId::new(),
+            preparation: OperationId::new(),
+            project,
+            generation: 0,
+            target: Box::new(pull_request_review::CheckoutTarget::read_only(
+                "/repo".into(),
+                7,
+                crate::repository::Oid::parse("a".repeat(40)).unwrap(),
+            )),
+            result: Err("the fixture preparation ended".into()),
+        });
+        assert_eq!(dialog(&app).id, opened);
+        assert_eq!(dialog(&app).draft.branch, "feature/one");
+        assert_eq!(app.deferred_navigation.len(), 1);
+        let _ = app.update(Message::CancelDialog);
+        assert!(app.deferred_navigation.is_empty());
     }
 
     /// A creation started from a pull request checkout reopens against that
@@ -2390,6 +2504,7 @@ mod tests {
             mut app, project, ..
         } = fixture();
         let _ = app.update(Message::WorktreeBranchChanged("topic".into()));
+        setup_read(&mut app, None);
         let _ = app.update(Message::SubmitWorktree);
         let refusal = WorktreeInputError::from_resolution(
             &ValidationError::BranchCheckedOut {
@@ -2663,6 +2778,7 @@ mod tests {
                 _state,
             } = fixture();
             dialog_with_base(&mut app, project, &clone, "main");
+            setup_read(&mut app, None);
             drop(app.update(Message::WorktreeBranchChanged(branch.into())));
             drop(app.update(Message::SubmitWorktree));
             assert!(dialog(&app).create_when_answered, "{branch}");
@@ -2880,6 +2996,7 @@ mod tests {
             );
             assert!(dialog(&fixture.app).draft.pr_checkout.is_none());
             branches_unread(&mut fixture.app);
+            setup_read(&mut fixture.app, None);
             drop(fixture.app.update(Message::WorktreeBranchChanged(
                 "derived-from-selected".into(),
             )));
