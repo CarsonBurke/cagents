@@ -2249,22 +2249,35 @@ impl Cagents {
             }
             Message::WindowEdgeState {
                 window,
-                filled,
+                fill,
+                tiled,
                 right_edge_tiled,
             } => {
                 if self.core.main_window_id() != Some(window) {
                     return Task::none();
                 }
-                self.window_geometry
-                    .observe_edge_state(filled, right_edge_tiled);
-                Task::none()
+                self.window_observed(|geometry, _| {
+                    geometry.observe_edge_state(fill, tiled, right_edge_tiled);
+                })
             }
-            Message::WindowFilled(window, filled) => {
+            Message::WindowMoved { window, position } => {
+                projection = Projection::Unchanged;
                 if self.core.main_window_id() != Some(window) {
                     return Task::none();
                 }
-                self.window_geometry.filled = filled;
-                Task::none()
+                self.window_observed(|geometry, ui_scale| {
+                    geometry.observe_position(position, ui_scale);
+                })
+            }
+            Message::WindowFilled {
+                window,
+                fill,
+                asked_at,
+            } => {
+                if self.core.main_window_id() != Some(window) {
+                    return Task::none();
+                }
+                self.window_observed(|geometry, _| geometry.observe_queried_fill(fill, asked_at))
             }
             Message::WindowResized { window, size } => {
                 // A popup is sized to its menu: taken for the window, it
@@ -2278,18 +2291,32 @@ impl Cagents {
                     #[cfg(not(target_os = "linux"))]
                     return Task::none();
                 }
-                self.window_geometry.observe_resize(size);
-                // Full screen hides the traffic lights, and AppKit may move
-                // them as the titlebar changes.
+                let kept = self.window_observed(|geometry, ui_scale| {
+                    geometry.observe_resize(size, ui_scale);
+                });
                 let filled = self.query_window_filled();
+                // Full screen hides the traffic lights, and AppKit may move
+                // them as the titlebar changes. Leaving it reports its last
+                // size while the window still counts as full screen, and
+                // nothing follows the transition's end, so both are asked
+                // again then.
                 #[cfg(target_os = "macos")]
-                let filled = Task::batch([
-                    filled,
-                    macos_window::measure_after_resize(window).map(|controls| {
-                        cosmic::Action::App(Message::WindowControlsMeasured(controls))
-                    }),
-                ]);
-                filled
+                let filled = {
+                    let measured = || {
+                        macos_window::measure(window).map(|controls| {
+                            cosmic::Action::App(Message::WindowControlsMeasured(controls))
+                        })
+                    };
+                    Task::batch([
+                        filled,
+                        measured(),
+                        macos_window::after_transition(Task::batch([
+                            self.query_window_filled(),
+                            measured(),
+                        ])),
+                    ])
+                };
+                Task::batch([filled, kept])
             }
             Message::ActivateUi { token } => Task::batch([
                 self.activate_main_window(token),
@@ -3295,7 +3322,7 @@ impl Cagents {
                 self.document_tone.mark_stale_for(self.settings.app_theme);
                 self.flush_document_tone()
             }
-            Message::NativeWindowAction(action) => Task::done(cosmic::Action::Cosmic(action)),
+            Message::NativeWindowAction(action) => self.native_window_action(action),
             Message::ChatUi(action) => {
                 let history_wake = match &action {
                     chat_ui::Action::Wake(target, crate::chat::client::Wake::Changed) => {

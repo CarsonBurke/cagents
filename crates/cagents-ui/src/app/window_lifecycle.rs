@@ -134,10 +134,26 @@ pub(super) struct WindowGeometry {
     /// it has been mapped. The native Opened and Resized events replace it.
     pub(super) width: f32,
     pub(super) height: f32,
-    /// Whether the main window is maximized or fullscreen, so the shell offers
+    /// How the main window fills its screen, if it does, so the shell offers
     /// no resize border. Tracked here rather than read from `core`, which only
-    /// learns it from Wayland window states.
-    pub(super) filled: bool,
+    /// learns it from Wayland window states. Until the window reports it, what
+    /// it was asked to open with.
+    pub(super) fill: WindowFill,
+    /// What it was asked to open with.
+    asked: WindowFill,
+    /// Until when what it reports is how it opens, not what the person does.
+    pub(super) opening: Option<Instant>,
+    /// How it opened without having been asked to, as some compositors have
+    /// every window, until it has been neither. Asking for it next time would
+    /// be asking for more than it had.
+    unasked: WindowFill,
+    /// The size the main window reported last, in the system's units:
+    /// independent of the interface's scale.
+    pub(super) size_there: Option<iced::Size>,
+    /// The one of them it had when it last didn't fill its screen.
+    free_size: Option<iced::Size>,
+    /// Where the main window is, in the system's units. Wayland doesn't say.
+    position: Option<iced::Point>,
     /// Whether a Wayland window state has arrived for the main window. Those
     /// events then report maximized and fullscreen, so only a backend without
     /// them, such as X11, needs `query_window_filled` on every resize.
@@ -145,6 +161,8 @@ pub(super) struct WindowGeometry {
     /// Whether the compositor reports the main window's right edge as tiled,
     /// so the shell offers no resize border there.
     pub(super) right_edge_tiled: bool,
+    /// Whether the compositor has tiled it along any edge.
+    tiled: bool,
     /// Where macOS draws the traffic lights over the window's top-left
     /// corner, in points, once measured. Other systems draw no controls
     /// there.
@@ -158,15 +176,157 @@ impl Default for WindowGeometry {
             scale_factor_observed: false,
             width: 1_600.0,
             height: 900.0,
-            filled: false,
+            fill: WindowFill::default(),
+            asked: WindowFill::default(),
+            opening: None,
+            unasked: WindowFill::default(),
+            size_there: None,
+            free_size: None,
+            position: None,
             state_observed: false,
             right_edge_tiled: false,
+            tiled: false,
             controls_points: None,
         }
     }
 }
 
+/// How a window fills its screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowFill {
+    pub maximized: bool,
+    pub fullscreen: bool,
+}
+
+impl WindowFill {
+    pub(super) fn any(self) -> bool {
+        self.maximized || self.fullscreen
+    }
+}
+
+/// How long after its first report a window counts as still opening, unless
+/// the person maximizes it from its own header first.
+const OPENS_WITHIN: Duration = Duration::from_secs(1);
+
+/// How long a window stays where it is before it counts as moved there: each
+/// message redraws the window, and a drag moves it with every frame.
+const MOVE_SETTLES: Duration = Duration::from_millis(80);
+
+/// Where a window comes to rest.
+struct WindowMoves(window::Id);
+
+impl iced::advanced::subscription::Recipe for WindowMoves {
+    type Output = Message;
+
+    fn hash(&self, state: &mut iced::advanced::subscription::Hasher) {
+        use std::hash::Hash;
+
+        std::any::TypeId::of::<Self>().hash(state);
+        self.0.hash(state);
+    }
+
+    fn stream(
+        self: Box<Self>,
+        input: iced::advanced::subscription::EventStream,
+    ) -> iced::futures::stream::BoxStream<'static, Self::Output> {
+        use iced::advanced::subscription::Event;
+        use iced::futures::{StreamExt, future::ready};
+
+        let main = self.0;
+        let moves = input.filter_map(move |event| {
+            ready(match event {
+                Event::Interaction {
+                    window,
+                    event: iced::Event::Window(window::Event::Moved(position)),
+                    ..
+                } if window == main => Some(position),
+                _ => None,
+            })
+        });
+        settled(moves)
+            .map(move |position| Message::WindowMoved {
+                window: main,
+                position,
+            })
+            .boxed()
+    }
+}
+
+/// The last of each run of `moves`.
+fn settled<T>(
+    moves: impl iced::futures::Stream<Item = T> + Unpin,
+) -> impl iced::futures::Stream<Item = T> {
+    use iced::futures::StreamExt;
+
+    iced::futures::stream::unfold(moves, |mut moves| async move {
+        let mut last = moves.next().await?;
+        while let Ok(Some(next)) = tokio::time::timeout(MOVE_SETTLES, moves.next()).await {
+            last = next;
+        }
+        Some((last, moves))
+    })
+}
+
 impl WindowGeometry {
+    /// The window as it opens with `frame`.
+    pub(super) fn opening(frame: WindowFrame) -> Self {
+        let asked = WindowFill {
+            maximized: frame.maximized,
+            fullscreen: frame.fullscreen,
+        };
+        let estimate = Self::default();
+        let free_size = frame.size();
+        Self {
+            width: free_size.map_or(estimate.width, |size| size.width),
+            height: free_size.map_or(estimate.height, |size| size.height),
+            fill: asked,
+            asked,
+            free_size,
+            position: frame.position(),
+            ..estimate
+        }
+    }
+
+    /// The person fills the screen with it themselves: whatever it reports
+    /// from now on isn't how it opened.
+    pub(super) fn filled_by_hand(&mut self) {
+        self.opening = Some(Instant::now());
+        self.unasked = WindowFill::default();
+    }
+
+    /// What the window is to open with next time.
+    pub(super) fn frame(&self) -> WindowFrame {
+        // AppKit's zoom is only a size and a place, which are kept as such,
+        // and a window goes full screen there once it is shown, not before.
+        let fill = if cfg!(target_os = "macos") {
+            WindowFill::default()
+        } else {
+            self.fill
+        };
+        WindowFrame {
+            width: self.free_size.map(|size| size.width),
+            height: self.free_size.map(|size| size.height),
+            maximized: fill.maximized && !self.unasked.maximized,
+            fullscreen: fill.fullscreen && !self.unasked.fullscreen,
+            x: self.position.map(|position| position.x),
+            y: self.position.map(|position| position.y),
+        }
+    }
+
+    /// The window as it is now, for the process that takes its place.
+    pub(super) fn now(&self, focused: bool) -> WindowNow {
+        // Until it reports, it is only known what it was asked to open with.
+        let fill = self.opening.map(|_| self.fill).unwrap_or_default();
+        WindowNow {
+            width: self.size_there.map(|size| size.width),
+            height: self.size_there.map(|size| size.height),
+            maximized: fill.maximized,
+            fullscreen: fill.fullscreen,
+            tiled: self.tiled,
+            focused,
+        }
+    }
+
     pub(super) fn size(&self) -> iced::Size {
         iced::Size::new(self.width, self.height)
     }
@@ -180,18 +340,84 @@ impl WindowGeometry {
         true
     }
 
-    pub(super) fn observe_edge_state(&mut self, filled: bool, right_edge_tiled: bool) {
+    /// A Wayland window state, which arrives before the size that goes with it.
+    pub(super) fn observe_edge_state(
+        &mut self,
+        fill: WindowFill,
+        tiled: bool,
+        right_edge_tiled: bool,
+    ) {
         self.state_observed = true;
-        self.filled = filled;
+        self.tiled = tiled;
+        self.observe_fill(fill);
         self.right_edge_tiled = right_edge_tiled;
     }
 
-    pub(super) fn observe_resize(&mut self, size: iced::Size) {
-        if size.height.is_finite() && size.height > 0.0 {
+    /// The backend's answer to `query_window_filled`, asked while the window
+    /// had the size `asked_at`. One that a later size or a Wayland state has
+    /// overtaken says nothing any more.
+    pub(super) fn observe_queried_fill(&mut self, fill: WindowFill, asked_at: Option<iced::Size>) {
+        if self.state_observed || self.size_there != asked_at {
+            return;
+        }
+        self.observe_fill(fill);
+        self.keep_free_size();
+    }
+
+    fn observe_fill(&mut self, fill: WindowFill) {
+        let now = Instant::now();
+        if now < *self.opening.get_or_insert(now + OPENS_WITHIN) {
+            self.unasked = WindowFill {
+                maximized: fill.maximized && !self.asked.maximized,
+                fullscreen: fill.fullscreen && !self.asked.fullscreen,
+            };
+        } else if !fill.any() {
+            self.unasked = WindowFill::default();
+        }
+        self.fill = fill;
+    }
+
+    /// Whether its size and place are its screen's rather than its own.
+    fn is_filled(&self) -> bool {
+        if cfg!(target_os = "macos") {
+            self.fill.fullscreen
+        } else {
+            self.fill.any() || self.tiled
+        }
+    }
+
+    fn keep_free_size(&mut self) {
+        if !self.is_filled() {
+            self.free_size = self.size_there;
+        }
+    }
+
+    pub(super) fn observe_position(&mut self, position: iced::Point, ui_scale: f32) {
+        if !self.is_filled() {
+            self.position = Some(iced::Point::new(
+                (position.x * ui_scale).round(),
+                (position.y * ui_scale).round(),
+            ));
+        }
+    }
+
+    pub(super) fn observe_resize(&mut self, size: iced::Size, ui_scale: f32) {
+        let known = |length: f32| length.is_finite() && length > 0.0;
+        if known(size.height) {
             self.height = size.height;
         }
-        if size.width.is_finite() && size.width > 0.0 {
+        if known(size.width) {
             self.width = size.width;
+        }
+        if known(size.width) && known(size.height) {
+            // The interface's scale leaves fractions of what was a whole size.
+            self.size_there = Some(iced::Size::new(
+                (size.width * ui_scale).round(),
+                (size.height * ui_scale).round(),
+            ));
+        }
+        if self.state_observed {
+            self.keep_free_size();
         }
     }
 
@@ -202,7 +428,7 @@ impl WindowGeometry {
     }
 
     pub(super) fn edge_inset(&self, ui_scale: f32) -> f32 {
-        if cfg!(target_os = "macos") || self.filled || self.right_edge_tiled {
+        if cfg!(target_os = "macos") || self.fill.any() || self.right_edge_tiled {
             0.0
         } else {
             design::WINDOW_RESIZE_BORDER / ui_scale
@@ -224,6 +450,17 @@ impl WindowGeometry {
 }
 
 impl Cagents {
+    /// Where the main window comes to rest, where the system says: a Wayland
+    /// compositor doesn't.
+    pub(super) fn window_moves_subscription(&self) -> iced::Subscription<Message> {
+        match self.core.main_window_id() {
+            Some(main) if !self.window_geometry.state_observed => {
+                iced::advanced::subscription::from_recipe(WindowMoves(main))
+            }
+            _ => iced::Subscription::none(),
+        }
+    }
+
     /// How a notice names a pane: quoted, by the title its tab shows, so a
     /// terminal reads as its numbered tab rather than a name several tabs
     /// share. The notice log is shared by every pane, so "this conversation"
@@ -1723,10 +1960,10 @@ mod exit_state_tests {
         assert_eq!(geom.scale_factor, 2.0);
         assert!(geom.scale_factor_observed);
 
-        geom.observe_resize(cosmic::iced::Size::new(-10.0, 1200.0));
+        geom.observe_resize(cosmic::iced::Size::new(-10.0, 1200.0), 1.0);
         assert_eq!(geom.width, 1_600.0);
         assert_eq!(geom.height, 1200.0);
-        geom.observe_resize(cosmic::iced::Size::new(2000.0, f32::INFINITY));
+        geom.observe_resize(cosmic::iced::Size::new(2000.0, f32::INFINITY), 1.0);
         assert_eq!(geom.width, 2000.0);
         assert_eq!(geom.height, 1200.0);
 
@@ -1734,9 +1971,9 @@ mod exit_state_tests {
         assert!((geom.width - 1600.0).abs() < 0.01);
         assert!((geom.height - 960.0).abs() < 0.01);
 
-        geom.observe_edge_state(false, true);
+        geom.observe_edge_state(super::WindowFill::default(), true, true);
         assert!(geom.state_observed);
-        assert!(!geom.filled);
+        assert!(!geom.fill.any());
         assert!(geom.right_edge_tiled);
         assert_eq!(geom.edge_inset(1.0), 0.0);
         assert_eq!(geom.content_width(1.0), geom.width);
@@ -1799,5 +2036,22 @@ mod strip_attempt_tests {
             assert_eq!(notice.message, expected);
             assert_eq!(notice.details, Some(error.to_string()));
         }
+    }
+}
+
+#[cfg(test)]
+mod window_move_tests {
+    use super::*;
+    use iced::futures::{StreamExt, stream};
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_drag_is_reported_once_it_comes_to_rest() {
+        // Two drags of a move each frame, a second apart.
+        let moves = stream::iter(0..20).then(|step| async move {
+            let since_the_last = if step == 10 { 1_000 } else { 16 };
+            tokio::time::sleep(Duration::from_millis(since_the_last)).await;
+            step
+        });
+        assert_eq!(settled(moves.boxed()).collect::<Vec<_>>().await, [9, 19]);
     }
 }

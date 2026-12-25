@@ -33,6 +33,8 @@ pub(crate) use identity::read_saved as read_saved_id;
 pub use identity::{DeviceId, IdentityError, offer_local_identity, resolve_local_device_id};
 pub use key::{DeviceKey, DeviceUnavailable};
 mod multiplex;
+mod network;
+pub use network::serve_network;
 #[cfg(test)]
 mod no_start_tests;
 pub mod placement;
@@ -3110,6 +3112,12 @@ fn bridge_preflight() -> io::Result<()> {
             "a daemon bridge cannot target another device",
         ));
     }
+    find_runtime_directory()
+}
+
+/// Makes sure that this computer's runtime directory is known, which SSH may
+/// not say, by running the same command again with it.
+fn find_runtime_directory() -> io::Result<()> {
     // Darwin always resolves its own runtime directory; see
     // `instance::runtime_base`.
     #[cfg(target_os = "linux")]
@@ -3187,8 +3195,8 @@ pub fn serve_multiplexed(carried: Option<std::os::fd::RawFd>) -> io::Result<()> 
 ///
 /// Whoever listens is the daemon, of whatever version, and what it can do for
 /// the computer at the other end is between those two. Only where nobody does
-/// is one started, by the version this bridge belongs to; so not by one that
-/// was `replaced`, which would bring back the version before an update.
+/// is one started, and not by a bridge that was `replaced`: where the selected
+/// version can't be used by it, it would bring back the one before an update.
 fn connect_bridged_daemon(replaced: impl Fn() -> bool) -> io::Result<UnixStream> {
     let connect =
         |path: &Path| crate::control::connect_control_socket(path, Duration::from_secs(5));

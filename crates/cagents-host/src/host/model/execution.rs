@@ -12,7 +12,7 @@ pub(super) use admission::{limit_reached, rehome_automation_agent};
 pub(in crate::host) use limits::{Cause, CutRun, HeldRun};
 
 use super::super::chat::{CodexListenerRoots, replays};
-use super::{Registry, repository_key};
+use super::{Registry, native_actor_retirement::names_unknown_provider, repository_key};
 use crate::{
     account::{AccountId, routing::Hold},
     agent::Provider,
@@ -1029,6 +1029,7 @@ impl Registry {
     }
     /// Target directories of durable agent work that is running, or accepted
     /// and yet to launch. Removing one would pull it out from under that work.
+    #[cfg(test)]
     pub(crate) fn active_agent_directories(&self) -> Result<Vec<std::path::PathBuf>, String> {
         Ok(self
             .active_agents()?
@@ -1036,8 +1037,9 @@ impl Registry {
             .map(|agent| agent.spec.target.directory)
             .collect())
     }
-    /// The agents [`Self::active_agent_directories`] is about, among them the
-    /// ones a daemon stop ended, whose conversations can still resume.
+    /// Durable agent work that is running, or accepted and yet to launch,
+    /// among them the ones a daemon stop ended, whose conversations can still
+    /// resume.
     pub(crate) fn active_agents(&self) -> Result<Vec<Agent>, String> {
         let mut query = self
             .db
@@ -1248,32 +1250,42 @@ impl Registry {
         retained: &[HostedSession],
         successor: &HostedSession,
     ) -> Result<bool, String> {
-        self.adopt_authenticated_agent_session_inner(retained, successor, None)
-    }
-
-    pub(in crate::host) fn adopt_authenticated_console_session(
-        &mut self,
-        retained: &[HostedSession],
-        successor: &HostedSession,
-        replacement: &super::console_relaunch::ConsoleRelaunch,
-    ) -> Result<bool, String> {
-        self.adopt_authenticated_agent_session_inner(retained, successor, Some(replacement))
-    }
-
-    fn adopt_authenticated_agent_session_inner(
-        &mut self,
-        retained: &[HostedSession],
-        successor: &HostedSession,
-        replacement: Option<&super::console_relaunch::ConsoleRelaunch>,
-    ) -> Result<bool, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let changed =
-            Self::adopt_authenticated_agent_session_in(&tx, retained, successor, replacement)?;
+        let changed = Self::adopt_authenticated_agent_session_in(&tx, retained, successor, None)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(changed)
+    }
+
+    /// Adopt an authenticated retained native actor's durable agent/authority
+    /// binding (and any released or replaced console) together with its
+    /// `Installed` census ownership in one `BEGIN IMMEDIATE` transaction.
+    /// Callers prepare `prepared` before locking the registry so account-home
+    /// revalidation never holds the registry mutex or SQLite write lock.
+    pub(in crate::host) fn adopt_and_register_native_actor(
+        &mut self,
+        retained: &[HostedSession],
+        release_console: bool,
+        replacement: Option<&super::console_relaunch::ConsoleRelaunch>,
+        prepared: &super::native_actor_retirement::PreparedNativeActorOwnership,
+    ) -> Result<bool, String> {
+        let source = prepared.source();
+        let successor = HostedSession::Chat(source.clone());
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let released = release_console
+            && replacement.is_none()
+            && Self::drop_released_console_in(&tx, retained, source)?;
+        let adopted =
+            Self::adopt_authenticated_agent_session_in(&tx, retained, &successor, replacement)?
+                || released;
+        super::native_actor_retirement::register_native_actor_phase_in(&tx, prepared)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(adopted)
     }
 
     /// Commit the learned ACP identity and its previously unsent first
@@ -1933,7 +1945,11 @@ impl Registry {
                         "Historical cleanup ownership census exceeds its metadata bound".into(),
                     );
                 }
-                let entry: super::NativeActorOwnership = decode(&encoded)?;
+                let entry: super::NativeActorOwnership = match decode(&encoded) {
+                    Ok(entry) => entry,
+                    Err(_) if names_unknown_provider(&encoded) => continue,
+                    Err(error) => return Err(error),
+                };
                 if entry.actor().is_nil() || entry.actor().to_string() != actor {
                     return Err("Historical cleanup census key changed its actor identity".into());
                 }
@@ -2460,6 +2476,42 @@ impl Registry {
                 decode(&source).map_err(AuthorityError::Failed)
             })
             .transpose()
+    }
+
+    /// What the process that runs or last ran `session` was given to act for
+    /// it, and no other process was.
+    pub(in crate::host) fn authority_given_to(
+        &self,
+        session: &crate::chat::Session,
+    ) -> Result<Option<Authority>, String> {
+        let given: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT token, source FROM agent_authorities WHERE session_id = ?1",
+                [session.id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some((token, source)) = given else {
+            return Ok(None);
+        };
+        let same = HostedSession::Chat(session.clone()).same_process(&decode(&source)?);
+        Ok(same.then(|| Authority::session(token)))
+    }
+
+    /// The provider that an earlier daemon ran `session` in has ended. It is
+    /// kept here because the next start replaces what told, even one that
+    /// fails, and the session then still names that daemon.
+    pub(in crate::host) fn provider_ended(&mut self, session: &crate::chat::Session) {
+        if let Some(proof) = &session.proof {
+            self.ended_providers.insert(session.id, proof.clone());
+        }
+    }
+
+    /// Whether [`Self::provider_ended`] was told of `session`'s provider.
+    pub(in crate::host) fn has_provider_ended(&self, session: &crate::chat::Session) -> bool {
+        session.proof.is_some() && self.ended_providers.get(&session.id) == session.proof.as_ref()
     }
 
     /// Retirement is exact-source fenced: a late close from the old daemon
@@ -3332,8 +3384,18 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let mut agent = read_agent(&tx, id)?;
-        if !is_live_agent(&tx, id)?
+        Self::unbind_agent_console_in(&tx, id, session, console)?;
+        tx.commit().map_err(|error| error.to_string())
+    }
+
+    fn unbind_agent_console_in(
+        tx: &Transaction<'_>,
+        id: AgentId,
+        session: &crate::chat::Session,
+        console: &crate::model::TerminalSession,
+    ) -> Result<(), String> {
+        let mut agent = read_agent(tx, id)?;
+        if !is_live_agent(tx, id)?
             || agent.console.as_ref() != Some(console)
             || crate::agent_execution::console_agent(&console.launch) != Some(id)
             || !matches!(&agent.session, Some(HostedSession::Chat(bound))
@@ -3342,7 +3404,7 @@ impl Registry {
             return Err("The agent changed before its ended console was put away".into());
         }
         super::views::switch_agent_pane(
-            &tx,
+            tx,
             id,
             // A window may have saved how it ended, so not by its proof.
             |shown| {
@@ -3360,8 +3422,7 @@ impl Registry {
         )
         .map_err(|error| error.to_string())?;
         agent.console = None;
-        Self::save_agent_console(&tx, &agent)?;
-        tx.commit().map_err(|error| error.to_string())
+        Self::save_agent_console(tx, &agent)
     }
 
     /// Drops the console an open agent still records although its helper, which
@@ -3369,13 +3430,30 @@ impl Registry {
     /// in `retained`, has none: a daemon ended that console and was gone before
     /// it could save so. Nothing changes unless the helper itself once had this
     /// very console, and none is about to replace it. Returns whether it did.
+    #[cfg(test)]
     pub(in crate::host) fn drop_released_console(
         &mut self,
         retained: &[HostedSession],
         released: &crate::chat::Session,
     ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let released = Self::drop_released_console_in(&tx, retained, released)?;
+        if released {
+            tx.commit().map_err(|error| error.to_string())?;
+        }
+        Ok(released)
+    }
+
+    fn drop_released_console_in(
+        tx: &Transaction<'_>,
+        retained: &[HostedSession],
+        released: &crate::chat::Session,
+    ) -> Result<bool, String> {
         use crate::agent_execution::{same_chat_process, same_terminal_process};
-        let Some(agent) = self.agent_for_session(released.id)? else {
+        let Some(agent) = agent_for_session_in(tx, released.id)? else {
             return Ok(false);
         };
         let (Some(console), Some(HostedSession::Chat(bound))) = (&agent.console, &agent.session)
@@ -3394,7 +3472,7 @@ impl Registry {
             && issued()
                 .filter_map(|source| source.terminal.as_deref())
                 .any(|had| same_terminal_process(had, console));
-        if !gave_up || self.agent_console_relaunch(agent.id)?.is_some() {
+        if !gave_up || super::console_relaunch::agent_console_relaunch_in(tx, agent.id)?.is_some() {
             return Ok(false);
         }
         // An alias the helper issued, so that the pane is adopted with it.
@@ -3402,7 +3480,7 @@ impl Registry {
             .filter(|source| source.terminal.is_none() && same_chat_process(source, bound))
             .max_by_key(|source| source.launch.session_id.is_some())
             .unwrap_or(bound);
-        self.unbind_agent_console(agent.id, alone, console)?;
+        Self::unbind_agent_console_in(tx, agent.id, alone, console)?;
         Ok(true)
     }
 
@@ -3644,7 +3722,92 @@ impl Registry {
         source: &HostedSession,
         now_ms: u64,
     ) -> Result<bool, String> {
+        if !self.needs_stop_process(source.id(), |expected| expected.same_process(source))? {
+            return Ok(false);
+        }
         self.end_agent_process(source, now_ms, ProcessEnd::Stopped, None)
+    }
+
+    /// Read-only fast path for [`Self::stop_agent_process`]: returns `false`
+    /// without opening a `BEGIN IMMEDIATE` write transaction when stopping
+    /// `source` is already a no-op (closed/non-agent chat, superseded process,
+    /// or already-stopped open agent with no unsettled runs or missing pane ID).
+    pub(in crate::host) fn needs_stop_chat_process(
+        &self,
+        source: &crate::chat::Session,
+    ) -> Result<bool, String> {
+        self.needs_stop_process(source.id, |expected| {
+            matches!(
+                expected,
+                HostedSession::Chat(chat)
+                    if crate::agent_execution::same_chat_process(chat, source)
+            )
+        })
+    }
+
+    fn needs_stop_process(
+        &self,
+        id: TerminalId,
+        same_process: impl FnOnce(&HostedSession) -> bool,
+    ) -> Result<bool, String> {
+        let session_id = id.to_string();
+        let has_authority_or_launch: bool = self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM agent_authorities WHERE session_id = ?1)
+                 OR EXISTS(SELECT 1 FROM agent_launches WHERE session_id = ?1)",
+            )
+            .and_then(|mut statement| statement.query_row([&session_id], |row| row.get(0)))
+            .map_err(|error| error.to_string())?;
+        if has_authority_or_launch {
+            return Ok(true);
+        }
+        let live: Option<(String, bool)> = self
+            .db
+            .prepare_cached(
+                "SELECT record, json_extract(record, '$.process_end') IS ?1
+                 FROM live_agents WHERE session_id = ?1",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_row([&session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()
+            })
+            .map_err(|error| error.to_string())?;
+        let Some((record, already_ended)) = live else {
+            return Ok(false);
+        };
+        let agent: Agent = decode(&record)?;
+        if !agent.session.as_ref().is_some_and(same_process) {
+            return Ok(false);
+        }
+        if !already_ended {
+            return Ok(true);
+        }
+        let has_pending_or_active: bool = self
+            .db
+            .prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM agent_launches WHERE agent = ?1)
+                 OR EXISTS(SELECT 1 FROM agent_runs r
+                     WHERE r.agent = ?1
+                       AND r.state IN ('accepted', 'running', 'waiting')
+                       AND NOT ({UNSENT}))"
+            ))
+            .and_then(|mut statement| statement.query_row([agent.id.to_string()], |row| row.get(0)))
+            .map_err(|error| error.to_string())?;
+        if has_pending_or_active {
+            return Ok(true);
+        }
+        if let Some(HostedSession::Chat(bound)) = &agent.session
+            && bound.launch.session_id.is_some()
+            && !matches!(
+                super::views::store::chat_pane_lacks_identity(&self.db, bound.id),
+                Ok(false)
+            )
+        {
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub(in crate::host) fn terminal_resumes_chat(
