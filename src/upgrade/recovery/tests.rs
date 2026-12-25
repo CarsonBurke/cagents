@@ -3910,6 +3910,69 @@ fn daemon_upgrade_retention_keeps_the_active_bundle_and_expires_an_older_one() {
     );
 }
 
+/// An archive that nothing can decode must not end cleanup for good, nor cost
+/// what it may be the only sign of.
+#[test]
+fn daemon_upgrade_retention_works_around_an_archive_it_cannot_decode() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, SystemTime},
+    };
+
+    let files = settled_files();
+    complete_files(&files);
+    let old = settled_files();
+    let hash = &old.record.checkpoint_hash;
+    let expired = SystemTime::now() + retention::GRACE + Duration::from_secs(1);
+    let serving = files.record.successor.as_ref().unwrap();
+    let collect = || retention::collect_at(&files.checkpoint, serving, expired);
+    let beside = |name: &str| files.checkpoint.with_file_name(name);
+    let finished = [
+        archive_path(&files.checkpoint, hash),
+        beside(&recovery_name(hash)),
+    ];
+    let mut capture = CapturedCensus {
+        producer: None,
+        source: old.record.source.clone(),
+        checkpoint_hash: None,
+        census: Census::default().into(),
+        windows: Vec::new(),
+    };
+    capture.source.host_incarnation = HostIncarnation::new("earlier-update");
+    let proposed = capture_path(&files.checkpoint, &capture.source).unwrap();
+    save(&proposed, &serde_json::to_vec(&capture).unwrap());
+    capture.checkpoint_hash = Some("b".repeat(64));
+    let bound = bound_capture_path(&files.checkpoint, &"b".repeat(64));
+    save(&bound, &serde_json::to_vec(&capture).unwrap());
+
+    let undecodable = beside("daemon-upgrade.abandoned.json");
+    let mut incomplete: serde_json::Value = serde_json::from_slice(&old.checkpoint_bytes).unwrap();
+    incomplete["proof"]["boot_id"] = "".into();
+    let incomplete = serde_json::to_vec(&incomplete).unwrap();
+    for bytes in [b"{".as_slice(), incomplete.as_slice()] {
+        save(&undecodable, bytes);
+        save(&finished[0], &old.checkpoint_bytes);
+        save(&finished[1], &old.outcome_bytes);
+        assert_eq!(collect().unwrap(), 2, "only the finished update expires");
+        assert!(finished.iter().all(|path| !path.exists()));
+        assert!(proposed.exists() && bound.exists());
+        assert_eq!(fs::read(&undecodable).unwrap(), bytes);
+    }
+
+    // One that can't be read says nothing yet, not even that it is damaged.
+    save(&finished[0], &old.checkpoint_bytes);
+    save(&finished[1], &old.outcome_bytes);
+    fs::set_permissions(&undecodable, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(collect().is_err());
+    assert!(finished.iter().all(|path| path.exists()));
+    assert!(proposed.exists() && bound.exists());
+
+    // Without it, the captures expire, too.
+    fs::remove_file(&undecodable).unwrap();
+    assert_eq!(collect().unwrap(), 4);
+    assert!(!proposed.exists() && !bound.exists());
+}
+
 #[test]
 fn daemon_upgrade_retention_expires_only_unreferenced_captures() {
     use std::time::{Duration, SystemTime};
