@@ -442,8 +442,11 @@ impl Cagents {
                     if let Some(mut pending) = runtime.commands.doubt_in_flight() {
                         runtime.let_go_as_unconfirmed(&mut pending);
                     }
+                    let boot = runtime.session.proof.as_ref().map(|proof| &proof.boot_id);
+                    runtime.commands.keep_accepted_before_restart(boot);
                     runtime.commands.ask_all_unconfirmed_again();
                     let after = runtime.commands.reconnecting_draft_position();
+                    runtime.doubt_sent_answers();
                     let unsent = runtime.commands.abandon();
                     if !unsent.is_empty() {
                         runtime.restore_outgoing(unsent);
