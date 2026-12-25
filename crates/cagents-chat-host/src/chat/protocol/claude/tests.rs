@@ -1990,7 +1990,9 @@ fn only_a_refused_permission_mode_is_reported_as_one_of_permissions() {
                 "error":"unavailable"
             }}))
             .unwrap();
+        // The refused mode is told first, for the choice to go back.
         let [
+            ..,
             Event::Error {
                 message,
                 fatal: false,
@@ -1999,6 +2001,7 @@ fn only_a_refused_permission_mode_is_reported_as_one_of_permissions() {
         else {
             panic!("{:?}", refused.events);
         };
+        assert_eq!(errors(&refused.events).len(), 1);
         assert!(message.ends_with(": unavailable"), "{message}");
         assert_eq!(
             chat::failure::permission::is_reported(message),
