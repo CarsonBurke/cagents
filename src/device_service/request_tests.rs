@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn proof() -> HostSessionProof {
+pub(crate) fn proof() -> HostSessionProof {
     HostSessionProof {
         host_session_id: HostSessionId::new("device-request-fixture"),
         boot_id: BootId::new("fixture-boot"),
@@ -24,7 +24,7 @@ fn proof() -> HostSessionProof {
     }
 }
 
-fn reply(peer: &mut UnixStream, request: &ClientEnvelope, message: ServerMessage) {
+pub(crate) fn reply(peer: &mut UnixStream, request: &ClientEnvelope, message: ServerMessage) {
     write_frame(
         peer,
         &ServerEnvelope {
@@ -37,7 +37,7 @@ fn reply(peer: &mut UnixStream, request: &ClientEnvelope, message: ServerMessage
     .unwrap();
 }
 
-fn accepted(peer: &mut UnixStream, request: &ClientEnvelope) {
+pub(super) fn accepted(peer: &mut UnixStream, request: &ClientEnvelope) {
     reply(
         peer,
         request,
@@ -342,10 +342,7 @@ fn a_cancelled_file_copy_hangs_up_while_the_device_reads_the_file() {
     let (mut client, _hang_up) =
         crate::control::ControlClient::connect_unless(&socket, &cancel).unwrap();
     client.authenticate(Authority::default()).unwrap();
-    let connection = ReadConnection {
-        client,
-        deadline: None,
-    };
+    let connection = ReadConnection::made(client, None);
     let cache = directory.path().join("cache");
     file_download::fetch_over(
         connection,
@@ -514,6 +511,7 @@ fn a_device_mention_with_an_expired_budget_does_not_connect() {
 
     assert!(matches!(
         super::request_read_on_socket_until(
+            None,
             &socket,
             Authority::default(),
             Operation::Repository(mention_file_request()),
@@ -589,6 +587,7 @@ fn a_device_mention_retires_the_connection_when_its_read_deadline_expires() {
     let deadline = Instant::now() + Duration::from_secs(1);
     assert!(matches!(
         super::request_read_on_socket_until(
+            None,
             &socket,
             Authority::default(),
             Operation::Repository(request),

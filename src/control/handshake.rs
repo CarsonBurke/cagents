@@ -357,6 +357,8 @@ impl ControlClient {
             attachment: None,
             #[cfg(feature = "ui")]
             given_up: None,
+            #[cfg(feature = "ui")]
+            loss_expected: false,
         })
     }
 }
