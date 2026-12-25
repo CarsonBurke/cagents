@@ -136,6 +136,10 @@ REHEARSAL_FIXTURES = tuple(f"tests/fixtures/{fixture}" for fixture in (
     "chat-composer-claude.sh", "fixture-gh.sh", "rehearsal-codex.sh", "rehearsal-codex.py",
     "codex-tool-rows.py", "codex-permission-review.py", "terminal-escape-codex.py"))
 
+PROOF_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/prove-update", "scripts/prove_update_past.py",
+                 "scripts/prove_update_providers.py", "scripts/torture-restart", "scripts/git_ancestry.py",
+                 "scripts/script_loader.py")
+
 JOBS = (
     Job("native evidence", suites=(
         Suite("native evidence", "tests/native_evidence.py",
@@ -516,6 +520,15 @@ JOBS = (
               sources=("tests/fixtures/rehearsal-startup-bind.c",)),
         Suite("update rehearsal Codex peer", "tests/rehearse_codex.py",
               sources=(*CODEX_PEER, "tests/fixtures/rehearsal-codex.py", "tests/fixtures/codex-permission-review.py")),
+        # The proof's own rules: routes, comparisons, reports. The switches run
+        # only on fw16 (see "Proving updates" in docs/development.md).
+        Suite("update proof", "tests/prove_update.py", sources=PROOF_SCRIPTS),
+        Suite("update proof providers", "tests/prove_update_providers.py",
+              sources=(*PROOF_SCRIPTS, *REHEARSAL_FIXTURES, "tests/fixtures/fake-acp-agent.py",
+                       "tests/fixtures/fixture-acp.sh", "tests/fixtures/fixture-omp.sh",
+                       "tests/fixtures/omp-child-errors.py"),
+              reads=("src/chat.rs",)),
+        Suite("update proof computers", "tests/computers_ssh.py", sources=("tests/fixtures/computers-ssh.py",)),
     )),
 )
 
