@@ -498,10 +498,14 @@ impl Worker {
         // The holder reaps the root, so its pid identifies it only while the
         // pin still reaches an unreaped process: checked after the capture,
         // that proves the capture read the root and not a reused pid.
-        let child_identity =
-            RootIdentity::capture(held.child.pid(), executable, held.child.reaper())
-                .ok()
-                .filter(|_| held.child.unreaped());
+        let child_identity = RootIdentity::capture(
+            held.child.pid(),
+            executable,
+            held.child.reaper(),
+            held.child.freeze_scope().cloned(),
+        )
+        .ok()
+        .filter(|_| held.child.unreaped());
         let mut startup = FreshWorkerStartup {
             held: &mut held,
             identity: child_identity.as_ref(),

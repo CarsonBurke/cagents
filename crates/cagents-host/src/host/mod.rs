@@ -1771,6 +1771,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     state
         .services
         .set_background_chat_closes(Some(close_journal));
+    if let Err(error) = crate::terminal::recover_orphaned_freezes_in_runtime(
+        &paths.directory,
+        &state.proof().boot_id,
+    ) {
+        tracing::warn!(%error, "could not recover orphaned terminal freezes");
+    }
     let host: SharedHost = Arc::new(crate::host::state::HostLock::new(state));
     // Only the daemon that holds the saved state knows what the person allowed.
     if saved_state_claim.is_some() {
