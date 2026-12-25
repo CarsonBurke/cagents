@@ -738,8 +738,18 @@ fn undo_lost_stops(
             "To keep any, choose Undo in the window you discarded them in, if it is still open, or copy them: {copies}. "
         )
     });
+    // The app offers to save only what a snapshot can hold.
+    let saving = match plan.inspection.verdict {
+        Verdict::Unsaved {
+            beyond_snapshot: false,
+            ..
+        } => {
+            "Deleting the worktree in the app asks first and saves its unsaved work, though not these files. "
+        }
+        _ => "",
+    };
     Some(format!(
-        "{keeping}Pass --discard --yes to remove the worktree without them and without anything unsaved in it"
+        "{keeping}{saving}Pass --discard --yes to remove the worktree without them and without anything unsaved in it"
     ))
 }
 

@@ -1055,6 +1055,11 @@ fn a_plan_says_what_speaks_for_the_branch() {
             let stops = undo_lost_stops(&plan, Some(&judgement), keep).unwrap();
             assert!(stops.contains("--discard --yes"), "{stops}");
             assert!(stops.contains("copy them: a from /kept/0, b"), "{stops}");
+            assert_eq!(
+                stops.contains("saves its unsaved work"),
+                matches!(plan.inspection.verdict, Verdict::Unsaved { .. }),
+                "{stops}"
+            );
         }
         assert_eq!(
             undo_lost_stops(&plan, Some(&judgement), Keep::Discard),

@@ -1313,6 +1313,18 @@ fn clear_unrecorded(common: &Path, id: uuid::Uuid) -> io::Result<()> {
     {
         return Ok(());
     }
+    // The lock goes last, as a remainder without it would stay for good.
+    for entry in fs::read_dir(&stored)? {
+        let entry = entry?;
+        if entry.file_name() == "locked" {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            remove_tree(&entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
     remove_tree(&stored)?;
     tracing::info!(path = %stored.display(), "deleted what Git kept of a worktree whose removal an older daemon ended");
     Ok(())
