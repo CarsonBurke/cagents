@@ -460,6 +460,49 @@ fn closed(error: &ControlError) -> bool {
     }
 }
 
+/// Text a review shows, with what doesn't show in it written out. A request
+/// is an agent's words, and the person approves all of them.
+#[derive(Default)]
+struct Shown {
+    /// Something was written out, which the review then says.
+    revealed: bool,
+}
+
+impl Shown {
+    fn text<'a>(&mut self, text: impl Into<Cow<'a, str>>) -> Cow<'a, str> {
+        let text = text.into();
+        let shown = crate::hidden_text::reveal(&text);
+        self.or(text, shown)
+    }
+
+    /// What a shell runs.
+    fn command<'a>(&mut self, command: &'a str) -> Cow<'a, str> {
+        self.or(command.into(), crate::hidden_text::reveal_command(command))
+    }
+
+    fn or<'a>(&mut self, text: Cow<'a, str>, shown: Option<String>) -> Cow<'a, str> {
+        self.revealed |= shown.is_some();
+        shown.map_or(text, Cow::Owned)
+    }
+
+    /// Settings, one on each line, none of which can pass for two.
+    fn lines(&mut self, lines: Vec<String>) -> String {
+        let lines: Vec<_> = lines.into_iter().map(|line| self.line(line)).collect();
+        lines.join("\n")
+    }
+
+    fn line(&mut self, line: String) -> String {
+        let shown = crate::hidden_text::reveal_line(&line);
+        self.or(line.into(), shown).into_owned()
+    }
+}
+
+/// `line` as a card or notice of a request shows it. The review says what was
+/// written out.
+fn shown_line(line: String) -> String {
+    Shown::default().line(line)
+}
+
 /// What a proposal asks to run, as the approval dialog lists it, in words:
 /// no internal revision, enum names or ID beside a name. `account` is the
 /// saved account's label; the account is named by its ID only when no saved
@@ -468,52 +511,68 @@ fn approval_summary(
     proposal: &crate::automations::Proposal,
     account: Option<String>,
     calendar: &crate::ui_controls::Calendar,
-) -> String {
+) -> Vec<String> {
     let definition = &proposal.definition;
     let account = account.unwrap_or_else(|| match &definition.agent.account {
         Some(id) => format!("Saved account unavailable ({id})"),
         None => crate::automation_ui::AUTO.into(),
     });
-    format!(
-        "{}\nProvider: {}\nAccount: {}\nProject: {}\nDirectory: {}\nView: {}\nModel: {}\nReasoning effort: {}\nPermissions: {}\nRuns in: {}\nEach run: {}\nSchedule: {}",
-        definition.name,
-        definition.agent.provider.label(),
-        account,
-        display_path(crate::workspace_model::primary_checkout(
-            &definition.agent.target.repository,
-        )),
-        display_path(&definition.agent.target.directory),
-        placement_description(proposal),
-        definition
-            .agent
-            .model
-            .as_deref()
-            .unwrap_or("The agent's default"),
-        definition
-            .agent
-            .reasoning_effort
-            .as_deref()
-            .unwrap_or("The agent's default"),
-        crate::automation_ui::permission_label(
-            definition.agent.provider,
-            definition.agent.permission_mode.as_deref(),
+    let default = "The agent's default";
+    let each_run = match (definition.session_mode, definition.reuse_minutes) {
+        (crate::automations::SessionMode::Fresh, _) => "Starts a new chat".to_owned(),
+        (crate::automations::SessionMode::Reuse, None) => "Continues the same chat".to_owned(),
+        (crate::automations::SessionMode::Reuse, minutes) => format!(
+            "Continues the same chat, starting a new one after {} idle",
+            crate::automation_ui::reuse_time_label(minutes)
         ),
-        match definition.agent.surface {
-            crate::agent_execution::Surface::Chat => "A chat",
-            crate::agent_execution::Surface::Terminal => "A terminal",
-        },
-        match (definition.session_mode, definition.reuse_minutes) {
-            (crate::automations::SessionMode::Fresh, _) => "Starts a new chat".to_owned(),
-            (crate::automations::SessionMode::Reuse, None) => {
-                "Continues the same chat".to_owned()
+    };
+    vec![
+        definition.name.clone(),
+        format!("Provider: {}", definition.agent.provider.label()),
+        format!("Account: {account}"),
+        format!(
+            "Project: {}",
+            display_path(crate::workspace_model::primary_checkout(
+                &definition.agent.target.repository,
+            ))
+        ),
+        format!(
+            "Directory: {}",
+            display_path(&definition.agent.target.directory)
+        ),
+        format!("View: {}", placement_description(proposal)),
+        format!(
+            "Model: {}",
+            definition.agent.model.as_deref().unwrap_or(default)
+        ),
+        format!(
+            "Reasoning effort: {}",
+            definition
+                .agent
+                .reasoning_effort
+                .as_deref()
+                .unwrap_or(default)
+        ),
+        format!(
+            "Permissions: {}",
+            crate::automation_ui::permission_label(
+                definition.agent.provider,
+                definition.agent.permission_mode.as_deref(),
+            )
+        ),
+        format!(
+            "Runs in: {}",
+            match definition.agent.surface {
+                crate::agent_execution::Surface::Chat => "A chat",
+                crate::agent_execution::Surface::Terminal => "A terminal",
             }
-            (crate::automations::SessionMode::Reuse, minutes) => format!(
-                "Continues the same chat, starting a new one after {} idle",
-                crate::automation_ui::reuse_time_label(minutes)
-            ),
-        },
-        crate::automation_ui::when_description(&definition.when, calendar),
-    )
+        ),
+        format!("Each run: {each_run}"),
+        format!(
+            "Schedule: {}",
+            crate::automation_ui::when_description(&definition.when, calendar)
+        ),
+    ]
 }
 
 fn placement_description(proposal: &crate::automations::Proposal) -> String {
@@ -729,7 +788,7 @@ fn command_approval_summary(
     proposal: &crate::commands::Proposal,
     former: Option<&crate::commands::Definition>,
     accounts: &[crate::automation_ui::AccountChoice],
-) -> String {
+) -> Vec<String> {
     let definition = &proposal.definition;
     let mut lines = vec![with_former(
         &definition.name,
@@ -786,7 +845,7 @@ fn command_approval_summary(
             command_variant(variant, None)
         ));
     }
-    lines.join("\n")
+    lines
 }
 
 /// The runs of lines `after` keeps, adds and removes from `before`, each
@@ -794,7 +853,10 @@ fn command_approval_summary(
 fn prompt_changes(before: &str, after: &str) -> Vec<(crate::diff_view::DiffRowKind, String)> {
     use crate::diff_view::DiffRowKind;
 
+    // Compared as they are: written out, a hidden character would equal the
+    // same thing typed out.
     let diff = crate::diff_view::compare_text(before, after);
+    let mut shown = Shown::default();
     let mut runs: Vec<(DiffRowKind, String)> = Vec::new();
     for row in &diff.inline_rows {
         let marker = match row.kind {
@@ -802,7 +864,7 @@ fn prompt_changes(before: &str, after: &str) -> Vec<(crate::diff_view::DiffRowKi
             DiffRowKind::Deletion => "− ",
             DiffRowKind::Context | DiffRowKind::Modification => "",
         };
-        let line = format!("{marker}{}", diff.inline_text(row));
+        let line = format!("{marker}{}", shown.text(diff.inline_text(row)));
         match runs.last_mut() {
             Some((kind, text)) if *kind == row.kind => {
                 text.push('\n');
@@ -1082,8 +1144,8 @@ impl Cagents {
                             .push(sidebar::ProjectRequest {
                                 id: proposal.id(),
                                 revision: proposal.revision(),
-                                name: automation.definition.name.clone(),
-                                origin: self.unplaced_request_origin(proposal),
+                                name: shown_line(automation.definition.name.clone()),
+                                origin: shown_line(self.unplaced_request_origin(proposal)),
                             });
                     }
                 }
@@ -1149,28 +1211,34 @@ impl Cagents {
             Proposal::Automation(automation) => AutomationRequestProps {
                 id: automation.id,
                 revision: automation.revision,
-                heading: format!("Approve scheduled work: {}", automation.definition.name),
-                review_name: format!(
+                heading: shown_line(format!(
+                    "Approve scheduled work: {}",
+                    automation.definition.name
+                )),
+                review_name: shown_line(format!(
                     "Review the request to schedule {}",
                     automation.definition.name
-                ),
-                schedule: request_schedule(automation),
-                runs: request_runs(automation),
+                )),
+                schedule: shown_line(request_schedule(automation)),
+                runs: shown_line(request_runs(automation)),
                 can_review,
             },
             Proposal::Command(command) => AutomationRequestProps {
                 id: command.id,
                 revision: command.revision,
-                heading: format!("Approve saved command: {}", command.definition.name),
-                review_name: format!(
+                heading: shown_line(format!(
+                    "Approve saved command: {}",
+                    command.definition.name
+                )),
+                review_name: shown_line(format!(
                     "Review the request to save command {}",
                     command.definition.name
-                ),
-                schedule: command_change_summary(
+                )),
+                schedule: shown_line(command_change_summary(
                     command,
                     &self.commands.rows,
                     self.commands.catalog == crate::command_ui::Catalog::Read,
-                ),
+                )),
                 runs: command_request_runs(command),
                 can_review,
             },
@@ -1239,6 +1307,7 @@ impl Cagents {
                 ),
             ),
         };
+        let [title, detail, review_name] = [title, detail, review_name].map(shown_line);
         notice_surface(
             severity,
             widget::column::with_children(vec![notice_body(title), notice_surface_details(detail)])
@@ -1732,7 +1801,10 @@ impl Cagents {
                             (Proposal::Automation(automation), ProposalState::Approved { .. }) => {
                                 TransientNotice::success(
                                     Raised::Asked,
-                                    format!("Enabled automation {}", automation.definition.name),
+                                    shown_line(format!(
+                                        "Enabled automation {}",
+                                        automation.definition.name
+                                    )),
                                 )
                             }
                             (Proposal::Automation(_), _) => TransientNotice::warning(
@@ -1742,7 +1814,10 @@ impl Cagents {
                             (Proposal::Command(command), ProposalState::Approved { .. }) => {
                                 TransientNotice::success(
                                     Raised::Asked,
-                                    format!("Saved command {}", command.definition.name),
+                                    shown_line(format!(
+                                        "Saved command {}",
+                                        command.definition.name
+                                    )),
                                 )
                             }
                             (Proposal::Command(_), _) => TransientNotice::warning(
@@ -1845,7 +1920,8 @@ impl Cagents {
         let state = &self.automation_approval;
         let proposal = state.proposal.as_ref()?;
         let accounts = self.automation_account_choices();
-        let (mut content, approve_label) = match proposal {
+        let mut shown = Shown::default();
+        let (mut rows, approve_label) = match proposal {
             Proposal::Automation(automation) => {
                 let definition = &automation.definition;
                 let account = accounts
@@ -1854,24 +1930,26 @@ impl Cagents {
                     .map(|account| account.label.clone());
                 let description =
                     approval_summary(automation, account, &crate::ui_controls::Calendar::now());
-                let mut content = widget::column::with_children(vec![
+                let mut rows = vec![
                     design::title("Approve scheduled work?").into(),
-                    notice_body(format!(
+                    notice_body(shown.line(format!(
                         "{} requests recurring work. Approval enables only this saved configuration, including its unattended tools and account.",
                         self.request_asker_title(proposal)
                             .map_or_else(|| "A hosted chat".to_owned(), |title| format!("“{title}”")),
-                    )),
-                    notice_body(description),
-                    notice_body(&definition.prompt),
-                ])
-                .spacing(space::M);
+                    ))),
+                    notice_body(shown.lines(description)),
+                ];
                 if let Some(precheck) = &definition.precheck {
-                    content = content.push(notice_body(format!(
+                    rows.push(notice_body(format!(
                         "Command to run first (up to {} seconds):\n{}",
-                        precheck.timeout_seconds, precheck.command
+                        precheck.timeout_seconds,
+                        shown.command(&precheck.command)
                     )));
                 }
-                (content, "Approve and enable")
+                // Last, since it may be long and its lines can read as anything.
+                rows.push(design::caption("Prompt").into());
+                rows.push(notice_body(shown.text(&definition.prompt)));
+                (rows, "Approve and enable")
             }
             Proposal::Command(command) => {
                 let definition = &command.definition;
@@ -1882,7 +1960,7 @@ impl Cagents {
                 );
                 let mut rows = vec![
                     design::title("Approve saved command?").into(),
-                    notice_body(asked),
+                    notice_body(shown.line(asked)),
                 ];
                 let former = state.replaced.get(&command.id);
                 if let Some(warning) = command_comparison_warning(
@@ -1902,17 +1980,19 @@ impl Cagents {
                             "" => "none".to_owned(),
                             description => description.to_owned(),
                         };
-                        rows.push(notice_body(format!(
+                        rows.push(notice_body(shown.line(format!(
                             "Description: {}",
                             with_former(
                                 &said(&definition.description),
                                 Some(&said(&former.description)),
                                 true,
                             )
-                        )));
+                        ))));
                     }
                     _ if !definition.description.is_empty() => {
-                        rows.push(notice_body(&definition.description));
+                        rows.push(notice_body(
+                            shown.line(format!("Description: {}", definition.description)),
+                        ));
                     }
                     _ => {}
                 }
@@ -1925,22 +2005,36 @@ impl Cagents {
                         .into(),
                     );
                 }
-                rows.push(notice_body(command_approval_summary(
-                    command, former, &accounts,
-                )));
+                rows.push(notice_body(
+                    shown.lines(command_approval_summary(command, former, &accounts)),
+                ));
+                rows.push(design::caption("Prompt").into());
+                let prompt = shown.text(&definition.prompt);
                 rows.push(match &state.prompt_changes {
-                    Some(changes) => prompt_changes_view(changes),
-                    None => notice_body(&definition.prompt),
+                    Some(changes) => {
+                        if let Some(former) = former {
+                            shown.text(&former.prompt);
+                        }
+                        prompt_changes_view(changes)
+                    }
+                    None => notice_body(prompt),
                 });
-                (
-                    widget::column::with_children(rows).spacing(space::M),
-                    "Approve and save",
-                )
+                (rows, "Approve and save")
             }
         };
         if let Some(error) = &state.error {
-            content = content.push(notice_detail(error));
+            rows.push(notice_detail(shown.text(error)));
         }
+        if shown.revealed {
+            // Under the title, above everything it is said of.
+            rows.insert(
+                1,
+                design::caption(crate::hidden_text::NOTE)
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .into(),
+            );
+        }
+        let content = widget::column::with_children(rows).spacing(space::M);
         let decision = |approved| {
             Message::AutomationApproval(Action::Decide {
                 id: proposal.id(),
@@ -2114,7 +2208,8 @@ mod tests {
         proposal.definition.agent.target.placement =
             Some(crate::agent_execution::Placement::Channel(channel));
         proposal.channel_title = Some("Releases".into());
-        let summary = approval_summary(&proposal, Some("Work account".into()), &calendar);
+        let summary =
+            approval_summary(&proposal, Some("Work account".into()), &calendar).join("\n");
         assert!(summary.contains("Account: Work account\n"), "{summary}");
         assert!(summary.contains("View: Channel Releases\n"), "{summary}");
         assert!(summary.contains("Runs in: A chat\n"), "{summary}");
@@ -2144,6 +2239,7 @@ mod tests {
         }
         assert!(
             approval_summary(&proposal, None, &calendar)
+                .join("\n")
                 .contains("Saved account unavailable (codex/system)")
         );
     }
@@ -3515,7 +3611,7 @@ mod tests {
             provider: Provider::Codex,
             label: "Work Codex".into(),
         }];
-        let summary = command_approval_summary(&proposal, None, &accounts);
+        let summary = command_approval_summary(&proposal, None, &accounts).join("\n");
         assert!(summary.contains("Ship checklist\n"), "{summary}");
         assert!(summary.contains("Runs on: A pull request\n"), "{summary}");
         assert!(summary.contains("Asks for: Focus area\n"), "{summary}");
@@ -3588,7 +3684,7 @@ mod tests {
         proposal.definition.variants[0].permission_mode = None;
         let added = proposal.definition.variants[0].clone();
         proposal.definition.variants.push(added);
-        let summary = command_approval_summary(&proposal, Some(&former), &[]);
+        let summary = command_approval_summary(&proposal, Some(&former), &[]).join("\n");
         for expected in [
             "Ship it (was Ship checklist)\n",
             "Asks for: Version (was Nothing)\n",
@@ -3602,7 +3698,7 @@ mod tests {
 
         // The other way round, what goes is said too.
         let after = std::mem::replace(&mut proposal.definition, former);
-        let summary = command_approval_summary(&proposal, Some(&after), &[]);
+        let summary = command_approval_summary(&proposal, Some(&after), &[]).join("\n");
         assert!(
             summary.contains("Asks for: Nothing (was Version)"),
             "{summary}"
@@ -3617,7 +3713,7 @@ mod tests {
         let mut before = proposal.definition.clone();
         before.accounts = pinned(1);
         proposal.definition.accounts = pinned(2);
-        let summary = command_approval_summary(&proposal, Some(&before), &[]);
+        let summary = command_approval_summary(&proposal, Some(&before), &[]).join("\n");
         assert!(
             summary.contains("Accounts: another Claude Code account (changed)\n"),
             "{summary}"
@@ -3633,6 +3729,61 @@ mod tests {
                 (Deletion, "− Run the tests.".to_owned()),
                 (Addition, "+ Skip the tests.".to_owned()),
                 (Context, "Tag.".to_owned()),
+            ]
+        );
+    }
+
+    /// What an agent wrote can't show less than it says, or pass for a line
+    /// of the review it isn't.
+    #[test]
+    fn a_review_writes_out_what_does_not_show() {
+        use crate::diff_view::DiffRowKind::{Addition, Context, Deletion};
+
+        let mut request = proposal();
+        request.definition.name = "Recap\u{202e}".into();
+        request.definition.agent.target.directory = "/fixture\nPermissions: Plan".into();
+        let calendar = crate::ui_controls::Calendar::now();
+        let mut shown = Shown::default();
+        let summary = shown.lines(approval_summary(&request, None, &calendar));
+        assert!(shown.revealed);
+        assert!(
+            summary.starts_with("Recap\\u{202e}\nProvider: "),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("Directory: /fixture\\u{a}Permissions: Plan\n"),
+            "{summary}"
+        );
+        assert_eq!(summary.matches("\nPermissions: ").count(), 1, "{summary}");
+
+        let mut shown = Shown::default();
+        assert_eq!(
+            shown.text("Read it.\n\tThen stop."),
+            "Read it.\n\tThen stop."
+        );
+        assert!(!shown.revealed, "what shows whole gets no warning");
+        assert_eq!(shown.text("Read\u{200b} it."), "Read\\u{200b} it.");
+        assert!(shown.revealed);
+
+        assert_eq!(shown.command("rm\u{a0}x"), "rm\\u{a0}x");
+
+        // A change to nothing but what doesn't show is still a change, even to
+        // the same thing typed out.
+        assert_eq!(
+            prompt_changes("Check.\nTag.", "Check.\nTag\u{e0041}."),
+            [
+                (Context, "Check.".to_owned()),
+                (Deletion, "− Tag.".to_owned()),
+                (Addition, "+ Tag\\u{e0041}.".to_owned()),
+            ]
+        );
+        assert_eq!(prompt_changes("Tag\\u{200b}.", "Tag\u{200b}.").len(), 2);
+        assert_eq!(
+            prompt_changes("Same.\r\nTag", "Same.\r\nTag\r"),
+            [
+                (Context, "Same.".to_owned()),
+                (Deletion, "− Tag".to_owned()),
+                (Addition, "+ Tag\\u{d}".to_owned()),
             ]
         );
     }
