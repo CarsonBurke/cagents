@@ -2294,9 +2294,10 @@ impl<'a> Attempt<'a> {
             // An interrupt between the look above and the prompt reached the
             // process before there was a turn to interrupt.
             if self.ended() {
-                handle
-                    .try_command(Command::Interrupt)
-                    .map_err(String::from)?;
+                unfinished::stopping(self.host, Some(started.id), &handle, || {
+                    handle.try_command(Command::Interrupt)
+                })
+                .map_err(String::from)?;
             }
             Ok(After::Asked)
         })

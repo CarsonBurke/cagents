@@ -811,7 +811,7 @@ pub(in crate::host) fn cancel_agent_run_under_control(
         }
         agent
     };
-    stop_run(host, &registry, &mut dispatch, agent, expected.id)
+    stop_run(host, &registry, &mut dispatch, agent, expected.id, || {})
 }
 
 /// The person stops the run that was cut off in `chat`, or that the agent there
@@ -845,25 +845,33 @@ pub(super) fn stop_cut_run(host: &SharedHost, chat: TerminalId) -> Result<bool, 
         Some(HostedSession::Chat(session)) => session.id,
         _ => chat,
     };
-    stop_run(host, &registry, &mut dispatch, agent, cut.run)?;
-    // It is no longer left out for going on by itself, nor left for anyone to do.
-    if let Some(unfinished) = host.services().unfinished() {
-        unfinished.stopped_after_cut(host, &[cut.session, chat]);
-    }
+    stop_run(host, &registry, &mut dispatch, agent, cut.run, || {
+        // Persist that the person stopped what was cut off before cancelling or
+        // interrupting the run, so a crash right after never leaves it cut off
+        // or unhalted.
+        crate::host::unfinished::interrupted(host, chat, crate::host::unfinished::Who::Person);
+        if let Some(unfinished) = host.services().unfinished() {
+            unfinished.stopped_after_cut(host, &[cut.session, chat]);
+        }
+    })?;
     super::continuation::interrupted(host, chat);
     Ok(true)
 }
 
 /// Stops `run`, the one `agent` has or waits to go on with. Requires the
-/// agent's gate, whose value `dispatch` is.
+/// agent's gate, whose value `dispatch` is. `before_stop` runs once the stop
+/// target is resolved and right before the run is cancelled or interrupted.
 fn stop_run(
     host: &SharedHost,
     registry: &SharedRegistry,
     dispatch: &mut Option<Undelivered>,
     agent: Agent,
     run: RunId,
+    before_stop: impl FnOnce(),
 ) -> Result<(), String> {
-    if withdraw_undelivered(host, dispatch, Some(run))? {
+    if dispatch.as_ref().is_some_and(|claim| claim.run == run) {
+        before_stop();
+        withdraw_undelivered(host, dispatch, Some(run))?;
         return Ok(());
     }
     let waits = registry
@@ -871,6 +879,7 @@ fn stop_run(
         .unwrap_or_else(|p| p.into_inner())
         .agent_run_is_queued(run)?;
     if waits {
+        before_stop();
         super::keep_cut_turn(host, registry, run);
         // No provider has it: it waits to start, or to go on. It ends before
         // the courier hears of it, which would end it as what stopped it did.
@@ -907,6 +916,7 @@ fn stop_run(
             .map(|record| record.handle())
             .ok_or("The exact provider ownership is unavailable for cancellation")?
     };
+    before_stop();
     crate::host::unfinished::stopping(host, Some(source.id), &handle, || handle.interrupt_run(run))
         .map_err(String::from)
 }
@@ -935,5 +945,163 @@ mod tests {
                 "{ended:?} {held} {waiting:?}"
             );
         }
+    }
+
+    struct CutFixture {
+        host: SharedHost,
+        chat_id: TerminalId,
+        registry_path: std::path::PathBuf,
+        chats_path: std::path::PathBuf,
+        _writer: crate::host::unfinished::Writer,
+        _directory: tempfile::TempDir,
+    }
+
+    fn cut_off_run_fixture(claim_again: bool) -> CutFixture {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        let registry_path = root.join("registry.sqlite3");
+        let chats_path = root.join("chats.sqlite3");
+        let mut registry = crate::host::model::Registry::at(&registry_path).unwrap();
+        registry
+            .apply(&crate::workspace_model::ModelEdit::OpenProject {
+                repository: root.clone(),
+                name: "Fixture".into(),
+                kind: crate::model::ProjectKind::Folder,
+            })
+            .unwrap();
+        let accepted = registry
+            .submit_agent(
+                &Origin::User,
+                &crate::agent_execution::Submit {
+                    name: None,
+                    destination: crate::agent_execution::Destination::New(
+                        crate::agent_execution::Spec {
+                            provider: crate::agent::Provider::Claude,
+                            account: None,
+                            target: crate::agent_execution::Target {
+                                repository: root.clone(),
+                                directory: root.clone(),
+                                placement: None,
+                            },
+                            surface: crate::agent_execution::Surface::Chat,
+                            model: None,
+                            permission_mode: None,
+                            reasoning_effort: None,
+                        },
+                    ),
+                    prompt: "Work".into(),
+                    idempotency_key: "cut-run".into(),
+                },
+                1,
+            )
+            .unwrap();
+        let chat_id = TerminalId::new();
+        let session = crate::chat::Session {
+            id: chat_id,
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: crate::model::LaunchRecipe::shell(root).unwrap(),
+                session_id: Some("conversation".into()),
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        };
+        assert!(registry.claim_agent_dispatch(&accepted, 1).unwrap());
+        registry
+            .bind_agent(
+                accepted.agent.id,
+                None,
+                HostedSession::Chat(session.clone()),
+            )
+            .unwrap();
+        registry
+            .update_agent_run(
+                accepted.run.id,
+                accepted.run.revision,
+                Update::Started {
+                    provider_key: "turn".into(),
+                },
+                2,
+            )
+            .unwrap();
+        assert_eq!(registry.cut_off_agent_runs(3).unwrap(), 1);
+        if claim_again {
+            let current = crate::agent_execution::Accepted {
+                agent: registry.agent(accepted.agent.id).unwrap(),
+                run: registry.agent_run(accepted.run.id).unwrap(),
+                created: true,
+            };
+            assert!(registry.claim_agent_dispatch(&current, 4).unwrap());
+        }
+        let host = crate::host::service::test_host();
+        let (unfinished, writer) = crate::host::unfinished::Handle::at(&chats_path).unwrap();
+        host.services().set_unfinished(Some(unfinished.clone()));
+        crate::host::unfinished::activity(&host, &session, crate::agent::ActivityState::Working);
+        crate::host::unfinished::restored(&host);
+        unfinished.keep();
+        host.services()
+            .set_execution_registry(Some(std::sync::Arc::new(std::sync::Mutex::new(registry))));
+        CutFixture {
+            host,
+            chat_id,
+            registry_path,
+            chats_path,
+            _writer: writer,
+            _directory: directory,
+        }
+    }
+
+    /// Stopping a cut-off run persists settled and halted to disk before
+    /// cancelling the run in the registry, and leaves them untouched when
+    /// ownership pre-checks refuse the stop.
+    #[test]
+    fn stop_cut_run_persists_before_cancel_and_preserves_state_on_refusal() {
+        use crate::host::unfinished::tests::on_disk;
+
+        // Abort the cancel UPDATE in the registry: chats.sqlite3 already has
+        // both `halted` and `settled` flushed to disk before cancel ran.
+        let fixture = cut_off_run_fixture(false);
+        assert_eq!(
+            on_disk(&fixture.chats_path, "unfinished WHERE state = 'cut_off'"),
+            1
+        );
+        assert_eq!(on_disk(&fixture.chats_path, "halted"), 0);
+        let observer = rusqlite::Connection::open(&fixture.registry_path).unwrap();
+        observer
+            .execute_batch(
+                "CREATE TRIGGER fail_cancel BEFORE UPDATE OF state ON agent_runs
+                 WHEN NEW.state = 'cancelled' BEGIN
+                     SELECT RAISE(ABORT, 'simulated failure before cancel');
+                 END;",
+            )
+            .unwrap();
+        assert!(stop_cut_run(&fixture.host, fixture.chat_id).is_err());
+        assert_eq!(on_disk(&fixture.chats_path, "halted"), 1);
+        assert_eq!(
+            on_disk(&fixture.chats_path, "unfinished WHERE state = 'settled'"),
+            1
+        );
+
+        // When the run is already dispatched and no provider handle is hosted,
+        // the ownership pre-check fails before mutating unfinished or halted.
+        let fixture = cut_off_run_fixture(true);
+        assert_eq!(
+            on_disk(&fixture.chats_path, "unfinished WHERE state = 'cut_off'"),
+            1
+        );
+        assert_eq!(on_disk(&fixture.chats_path, "halted"), 0);
+        let error = stop_cut_run(&fixture.host, fixture.chat_id).unwrap_err();
+        assert_eq!(
+            error,
+            "The exact provider ownership is unavailable for cancellation"
+        );
+        assert_eq!(on_disk(&fixture.chats_path, "halted"), 0);
+        assert_eq!(
+            on_disk(&fixture.chats_path, "unfinished WHERE state = 'cut_off'"),
+            1
+        );
     }
 }

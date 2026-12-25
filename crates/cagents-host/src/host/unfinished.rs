@@ -207,6 +207,11 @@ struct Record {
     /// The turn each chat was in when last asked to stop. How it ended can
     /// be told after the chat came to rest, and then it was no failure.
     stopped: BTreeMap<TerminalId, u64>,
+    /// Chats whose reattached stopped turn has not reported its initial
+    /// activity yet, so the first `Working` observation inherits `stopping`.
+    reattaching_stopped: BTreeSet<TerminalId>,
+    /// Chats whose place in `stopped` is to be written.
+    unwritten_stopped: BTreeSet<TerminalId>,
     /// Chats that were interrupted, and by whom, who has not written to them
     /// since. Unlike the rest this outlives the daemon however the chat came
     /// to rest, and even the chat's leaving the list: until they write,
@@ -312,6 +317,8 @@ impl Record {
         }
         let id = session.id;
         let starts = working == Some(true);
+        let reattached_stopping =
+            working.is_some() && self.reattaching_stopped.remove(&id) && starts;
         let before = self
             .entries
             .get(&id)
@@ -332,7 +339,7 @@ impl Record {
                 .or_else(|| before?.conversation.clone()),
             state: State::Underway {
                 working,
-                stopping: working && was_stopping,
+                stopping: working && (was_stopping || reattached_stopping),
             },
             failed,
             settled,
@@ -498,14 +505,27 @@ impl Record {
     fn stop(&mut self, id: TerminalId, turn: u64) -> bool {
         let news = self.set_stopping(id, true);
         if news {
-            self.stopped.insert(id, turn);
+            self.set_stopped_turn(id, turn);
         }
         news
     }
 
+    fn set_stopped_turn(&mut self, id: TerminalId, turn: u64) {
+        if self.stopped.insert(id, turn) != Some(turn) {
+            self.unwritten_stopped.insert(id);
+        }
+    }
+
+    fn clear_stopped(&mut self, id: TerminalId) {
+        self.reattaching_stopped.remove(&id);
+        if self.stopped.remove(&id).is_some() {
+            self.unwritten_stopped.insert(id);
+        }
+    }
+
     /// What the chat does now is no part of what was asked to stop.
     fn not_stopping(&mut self, id: TerminalId) {
-        self.stopped.remove(&id);
+        self.clear_stopped(id);
         self.set_stopping(id, false);
     }
 
@@ -552,9 +572,9 @@ impl Record {
 
     /// The chat left the daemon's list. What it had left stays.
     fn removed(&mut self, id: TerminalId) {
-        self.stopped.remove(&id);
         self.closing.remove(&id);
         if !self.exiting {
+            self.clear_stopped(id);
             self.rest(id);
         }
     }
@@ -569,8 +589,14 @@ impl Record {
         }
     }
 
-    /// Settles what an earlier daemon left at work: `hosted` survived it.
-    fn restored(&mut self, hosted: impl Fn(TerminalId) -> bool) {
+    /// Settles what an earlier daemon left at work: `hosted` survived it, and
+    /// `keep_stopped` still has a surviving or ending provider that may yet
+    /// report on its stopped turn.
+    fn restored(
+        &mut self,
+        hosted: impl Fn(TerminalId) -> bool,
+        keep_stopped: impl Fn(TerminalId) -> bool,
+    ) {
         for (id, entry) in &mut self.entries {
             // One whose turn had failed, or that was settled, lost only what
             // it left running.
@@ -583,6 +609,15 @@ impl Record {
                 entry.state = State::Left(Left::CutOff);
                 self.unwritten.insert(*id);
             }
+        }
+        let stale: Vec<_> = self
+            .stopped
+            .keys()
+            .copied()
+            .filter(|id| !keep_stopped(*id))
+            .collect();
+        for id in stale {
+            self.clear_stopped(id);
         }
     }
 
@@ -733,15 +768,16 @@ impl Handle {
     }
 
     pub(super) fn at(path: &Path) -> Result<(Self, Writer), String> {
-        let (store, entries, halted, latest) = super::damaged::open_or_repair(
+        let (store, entries, halted, stopped, latest) = super::damaged::open_or_repair(
             path,
             |_, _| Ok(()),
             |path| {
                 let mut store = store::Store::open(path)?;
                 let entries = store.load(now())?;
                 let halted = store.load_halted()?;
+                let stopped = store.load_stopped()?;
                 let latest = store.load_latest(now())?;
-                Ok::<_, String>((store, entries, halted, latest))
+                Ok::<_, String>((store, entries, halted, stopped, latest))
             },
         )?;
         let halted = halted
@@ -757,6 +793,7 @@ impl Handle {
                 record: Record {
                     entries,
                     halted,
+                    stopped,
                     booted_at: booted_at(),
                     ..Record::default()
                 },
@@ -808,7 +845,7 @@ impl Handle {
         // The last write failed, and what it held is still to be written.
         let mut failing = false;
         loop {
-            let (changes, halts, latest, closed) = {
+            let (changes, halts, stopped, latest, closed) = {
                 let idle = |inner: &mut Inner| !inner.pending && !inner.closed;
                 let changed = &self.0.changed;
                 let mut inner = if failing {
@@ -832,13 +869,21 @@ impl Handle {
                     .into_iter()
                     .map(|id| (id, record.halted.get(&id).map(|halt| halt.who)))
                     .collect();
+                let stopped: Vec<_> = std::mem::take(&mut record.unwritten_stopped)
+                    .into_iter()
+                    .map(|id| (id, record.stopped.get(&id).copied()))
+                    .collect();
                 let latest = inner.latest.take_unwritten();
-                (changes, halts, latest, inner.closed)
+                (changes, halts, stopped, latest, inner.closed)
             };
-            let written = if changes.is_empty() && halts.is_empty() && latest.is_empty() {
+            let written = if changes.is_empty()
+                && halts.is_empty()
+                && stopped.is_empty()
+                && latest.is_empty()
+            {
                 Ok(())
             } else {
-                store.write(&changes, &halts, &latest, now())
+                store.write(&changes, &halts, &stopped, &latest, now())
             };
             let failed_before = std::mem::replace(&mut failing, written.is_err());
             let mut inner = self.lock();
@@ -856,6 +901,10 @@ impl Handle {
                     .record
                     .unwritten_halts
                     .extend(halts.into_iter().map(|(id, _)| id));
+                inner
+                    .record
+                    .unwritten_stopped
+                    .extend(stopped.into_iter().map(|(id, _)| id));
                 inner
                     .latest
                     .write_again(latest.into_iter().map(|(id, _)| id));
@@ -890,7 +939,10 @@ impl Handle {
     fn change<T>(&self, change: impl FnOnce(&mut Record) -> T) -> T {
         let mut inner = self.lock();
         let changed = change(&mut inner.record);
-        if !(inner.record.unwritten.is_empty() && inner.record.unwritten_halts.is_empty()) {
+        if !(inner.record.unwritten.is_empty()
+            && inner.record.unwritten_halts.is_empty()
+            && inner.record.unwritten_stopped.is_empty())
+        {
             inner.pending = true;
             drop(inner);
             self.0.changed.notify_one();
@@ -1054,8 +1106,12 @@ impl Handle {
         self.lock().record.exiting = true;
     }
 
-    fn restored(&self, hosted: impl Fn(TerminalId) -> bool) {
-        self.change(|record| record.restored(hosted));
+    fn restored(
+        &self,
+        hosted: impl Fn(TerminalId) -> bool,
+        keep_stopped: impl Fn(TerminalId) -> bool,
+    ) {
+        self.change(|record| record.restored(hosted, keep_stopped));
     }
 
     /// The chat's provider is gone, and `asked` says whether that was meant.
@@ -1216,6 +1272,7 @@ impl Handle {
     /// which is their word on it as marking it as done is.
     pub(super) fn stopped_after_cut(&self, host: &SharedHost, sessions: &[TerminalId]) {
         if self.change(|record| record.settle(sessions)) {
+            self.keep();
             host.watchers().notifications_changed();
             host.watchers().mobile_sessions_changed();
         }
@@ -1435,14 +1492,9 @@ pub(super) fn wrote(host: &HostLock, chat: TerminalId, who: Who, before: Stops) 
     }
 }
 
-/// As [`wrote`], for a caller that can't wait for the disk: it is given the
-/// record where a Stop was lifted, to [keep](Handle::keep) before it answers.
-pub(super) fn lift_stop(
-    host: &HostLock,
-    chat: TerminalId,
-    who: Who,
-    before: Stops,
-) -> Option<Handle> {
+/// Lifts any Stop of `who` or lower from before `before` on `chat` and its
+/// predecessors, returning the record to [keep](Handle::keep) if one changed.
+fn lift_stop(host: &HostLock, chat: TerminalId, who: Who, before: Stops) -> Option<Handle> {
     let unfinished = host.services().unfinished()?;
     let earlier = host.services().execution_registry().map(|registry| {
         registry
@@ -1543,28 +1595,57 @@ pub(super) fn ask_agent_to_stop(host: &HostLock, chat: TerminalId, asked: bool) 
 }
 
 /// `id` was just put in `chats`: what it does now, which nothing announced
-/// to a daemon that did not have it.
-pub(super) fn hosted(state: &HostState, id: TerminalId) {
+/// to a daemon that did not have it. `reattached` is true when `id`
+/// reconnected to a provider that survived an earlier daemon.
+pub(super) fn hosted(state: &HostState, id: TerminalId, reattached: bool) {
     let (Some(unfinished), Some(record)) = (state.services.unfinished(), state.chats.get(&id))
     else {
         return;
     };
-    // Turns are counted anew by whatever drives the chat from here, and a close
-    // that failed once its provider had ended is over.
-    unfinished.change(|record| {
-        record.stopped.remove(&id);
-        record.set_closing(id, false);
-    });
     let handle = record.handle();
-    unfinished.latest(id, &handle.latest());
-    if handle.is_ending() || handle.is_read_only_history() {
-        return;
-    }
+    let turn = handle.turn_generation();
+    let ending = handle.is_ending();
+    let read_only = handle.is_read_only_history();
     // A provider that is still being reached has reported what it runs.
     let working = match handle.activity() {
         ActivityState::Unknown => None,
         activity => Some(activity.is_unfinished()),
     };
+    // Turns are counted anew by whatever drives the chat from here unless it
+    // reattached to a surviving provider, and a close that failed once its
+    // provider had ended is over.
+    unfinished.change(|record| {
+        record.set_closing(id, false);
+        if reattached && !read_only {
+            if handle.actor_identity().is_some() {
+                if record.stopped.get(&id).copied() == Some(turn) {
+                    record.set_stopping(id, true);
+                    if !ending {
+                        record.reattaching_stopped.insert(id);
+                    }
+                } else {
+                    record.clear_stopped(id);
+                }
+            } else if record.stopped.contains_key(&id) && (ending || working != Some(false)) {
+                // An adopted local handle counts turns anew from its reconnect,
+                // so rebase its stored stopped turn while it is still winding
+                // down or ending.
+                record.set_stopped_turn(id, turn);
+                record.set_stopping(id, true);
+                if !ending {
+                    record.reattaching_stopped.insert(id);
+                }
+            } else {
+                record.clear_stopped(id);
+            }
+        } else {
+            record.clear_stopped(id);
+        }
+    });
+    unfinished.latest(id, &handle.latest());
+    if ending || read_only {
+        return;
+    }
     let commands = handle.background_commands();
     if working.is_none() && commands.is_empty() {
         return;
@@ -1588,14 +1669,25 @@ pub(super) fn restored(host: &SharedHost) {
             let _ = unfinished.ended(id, false, Some(at_exit));
         }
     }
-    unfinished.restored(|id| {
-        // A held agent only lacks its console: its provider still works.
-        state.held_agent(id).is_some()
-            || state.chats.get(&id).is_some_and(|record| {
-                let handle = record.handle();
-                !handle.is_ending() && !handle.is_read_only_history() && !handle.lost_helper()
-            })
-    });
+    unfinished.restored(
+        |id| {
+            // A held agent only lacks its console: its provider still works.
+            state.held_agent(id).is_some()
+                || state.chats.get(&id).is_some_and(|record| {
+                    let handle = record.handle();
+                    !handle.is_ending() && !handle.is_read_only_history() && !handle.lost_helper()
+                })
+        },
+        |id| {
+            // Keep `stopped` for held agents and any live or already-exited
+            // reattached provider whose unacked failure outbox may still arrive.
+            state.held_agent(id).is_some()
+                || state.chats.get(&id).is_some_and(|record| {
+                    let handle = record.handle();
+                    !handle.is_read_only_history() && !handle.lost_helper()
+                })
+        },
+    );
 }
 
 #[cfg(test)]

@@ -2804,14 +2804,29 @@ impl Registry {
     /// Returns a claimed run to its agent's queue: its dispatcher found the
     /// provider busy before it sent anything. Only an accepted run qualifies.
     pub(crate) fn release_agent_dispatch(&mut self, run: RunId) -> Result<bool, String> {
-        self.db
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let id = run.to_string();
+        let released = tx
             .execute(
                 "DELETE FROM agent_dispatches WHERE run = ?1
                  AND EXISTS(SELECT 1 FROM agent_runs WHERE id = ?1 AND state = 'accepted')",
-                [run.to_string()],
+                [&id],
             )
-            .map(|deleted| deleted == 1)
-            .map_err(|e| e.to_string())
+            .map_err(|error| error.to_string())?
+            == 1;
+        if released {
+            tx.execute(
+                "UPDATE agent_runs SET stop_asked = 0
+                 WHERE id = ?1 AND state = 'accepted' AND stop_asked != 0",
+                [&id],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(released)
     }
 
     /// Whether `run` waits in its agent's queue, proved unsent.

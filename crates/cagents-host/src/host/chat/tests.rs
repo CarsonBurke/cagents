@@ -238,6 +238,145 @@ fn only_what_the_person_writes_lifts_their_stop() {
     handle.close().unwrap();
 }
 
+/// A prompt answered aside lifts a Stop only once the provider accepts it,
+/// not while pending, not when refused, and never for a newer Stop.
+#[test]
+fn unanswered_prompt_lifts_stop_only_when_accepted() {
+    use crate::{
+        chat::runtime::Deliveries,
+        host::unfinished::{self, Who, tests::on_disk},
+    };
+    use std::sync::mpsc;
+
+    struct GateAdapter {
+        gate: mpsc::Receiver<Result<(), String>>,
+    }
+
+    impl Adapter for GateAdapter {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            match command {
+                Command::Prompt { .. } => {
+                    self.gate.recv().unwrap()?;
+                    Ok(Step::default())
+                }
+                _ => Ok(Step::default()),
+            }
+        }
+
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let host = completion_wake_host();
+    let chat = TerminalId::new();
+    let (send_answer, gate) = mpsc::channel();
+    let recipe = LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: vec!["-c".into(), "exec /bin/cat".into()],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+        unset_environment: Default::default(),
+    };
+    let spec = ProcessSpec::from(&recipe);
+    let mut initial = Step::default();
+    let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
+    let handle = Handle::start(
+        spec,
+        Box::new(GateAdapter { gate }),
+        initial,
+        store,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    let launch = chat::Launch {
+        provider: Provider::Omp,
+        recipe,
+        session_id: None,
+        draft_model: None,
+    };
+    completion_wake_record(&host, chat, uuid::Uuid::new_v4(), handle.clone(), launch);
+    host.lock()
+        .unwrap()
+        .chats
+        .get_mut(&chat)
+        .unwrap()
+        .stream()
+        .subscribers
+        .insert(1, true);
+    let chats_path = directory.path().join("chats.sqlite3");
+    let (chats, _writer) = unfinished::Handle::at(&chats_path).unwrap();
+    host.services().set_unfinished(Some(chats));
+    host.services()
+        .set_chat_deliveries(Some(Arc::new(Deliveries::in_memory().unwrap())));
+    let registry = Arc::new(Mutex::new(
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+    ));
+    host.services()
+        .set_execution_registry(Some(Arc::clone(&registry)));
+
+    let halted = || unfinished::is_halted(&host, &registry.lock().unwrap(), chat).unwrap();
+    let prompt = Command::Prompt {
+        text: "Go on".into(),
+        mode: crate::chat::PromptMode::Send,
+        attachments: Vec::new(),
+    };
+
+    let send = || match begin_chat_command(
+        &host,
+        1,
+        chat,
+        prompt.clone(),
+        Some(uuid::Uuid::new_v4()),
+        None,
+    )
+    .unwrap()
+    {
+        Begun::Unanswered(unanswered) => unanswered,
+        Begun::Done(response) => panic!("expected unanswered delivery, got {response:?}"),
+    };
+
+    attached_command(&host, 1, chat, Command::Interrupt).unwrap();
+    assert_eq!(halted(), Some(true));
+    assert_eq!(on_disk(&chats_path, "halted"), 1);
+
+    // Pending -> Refused: Stop stays intact both while pending and after refusal.
+    let unanswered = send();
+    assert_eq!(halted(), Some(true));
+    assert_eq!(on_disk(&chats_path, "halted"), 1);
+    send_answer.send(Err("busy".into())).unwrap();
+    let error = unanswered.settle().unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::NotAdmitted);
+    assert_eq!(halted(), Some(true));
+    assert_eq!(on_disk(&chats_path, "halted"), 1);
+
+    // Pending -> Accepted: Stop stays intact while pending, then lifts on Ok(()).
+    let unanswered = send();
+    assert_eq!(halted(), Some(true));
+    send_answer.send(Ok(())).unwrap();
+    assert_eq!(unanswered.settle().unwrap(), ServerResponse::Accepted);
+    assert_eq!(halted(), Some(false));
+    assert_eq!(on_disk(&chats_path, "halted"), 0);
+
+    // A Stop pressed while the prompt is still unanswered is not lifted when
+    // that prompt is later accepted.
+    let unanswered = send();
+    unfinished::interrupted(&host, chat, Who::Person);
+    assert_eq!(halted(), Some(true));
+    send_answer.send(Ok(())).unwrap();
+    assert_eq!(unanswered.settle().unwrap(), ServerResponse::Accepted);
+    assert_eq!(halted(), Some(true));
+    assert_eq!(on_disk(&chats_path, "halted"), 1);
+
+    handle.close().unwrap();
+}
+
 fn completion_wait_until(mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !ready() {

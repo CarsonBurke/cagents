@@ -77,7 +77,7 @@ impl Daemon {
                 .collect(),
             ..Record::default()
         };
-        next.restored(|id| hosted.contains(&id));
+        next.restored(|id| hosted.contains(&id), |id| hosted.contains(&id));
         Self(next, self.1)
     }
 
@@ -612,7 +612,7 @@ fn the_record_outlives_the_daemon() {
         drop(writer);
     }
     let (handle, writer) = Handle::at(&path).unwrap();
-    handle.restored(|_| false);
+    handle.restored(|_| false, |_| false);
     let host = crate::host::service::test_host();
     let chats = handle.chats(&host);
     let mut found: Vec<_> = chats
@@ -685,7 +685,9 @@ fn what_nobody_went_back_to_is_forgotten_after_a_month() {
     chat.ends(false);
     let mut store = store::Store::open(&path).unwrap();
     let entry = chat.0.entries.get(&chat.1.id).cloned();
-    store.write(&[(chat.1.id, entry)], &[], &[], NOW).unwrap();
+    store
+        .write(&[(chat.1.id, entry)], &[], &[], &[], NOW)
+        .unwrap();
     let day = 24 * 60 * 60 * 1000;
     assert_eq!(store.load(NOW + 29 * day).unwrap().len(), 1);
     assert_eq!(store.load(NOW + 31 * day).unwrap().len(), 0);
@@ -856,6 +858,7 @@ fn a_damaged_record_opens_with_what_can_be_read() {
         .write(
             &[],
             &[(chat, Some(Who::Person))],
+            &[(chat, Some(4))],
             &[(chat, Some(latest))],
             now(),
         )
@@ -865,14 +868,16 @@ fn a_damaged_record_opens_with_what_can_be_read() {
         drop(Handle::at(path).unwrap_or_else(|error| panic!("{part} is damaged: {error}")));
         let mut store = store::Store::open(path).unwrap();
         let halted = store.load_halted().unwrap().contains_key(&chat);
+        let stopped = store.load_stopped().unwrap().get(&chat).copied();
         let latest = store.load_latest(now()).unwrap().len();
         let expected = match part {
-            "halted" => (false, 1),
-            "latest" => (true, 0),
-            "sqlite_schema" => (false, 0),
-            _ => (true, 1),
+            "halted" => (false, Some(4), 1),
+            "stopped" => (true, None, 1),
+            "latest" => (true, Some(4), 0),
+            "sqlite_schema" => (false, None, 0),
+            _ => (true, Some(4), 1),
         };
-        assert_eq!((halted, latest), expected, "{part}");
+        assert_eq!((halted, stopped, latest), expected, "{part}");
     });
 }
 
@@ -950,6 +955,7 @@ fn a_stop_is_written_together_with_what_it_ends() {
     handle.keep();
     assert_eq!(handle.lock().taken, writes + 1);
     assert_eq!(on_disk(&path, "halted"), 1);
+    assert_eq!(on_disk(&path, "stopped"), 1);
     assert_eq!(on_disk(&path, "unfinished"), 0);
 }
 
@@ -981,4 +987,122 @@ fn a_chat_being_closed_is_at_work_on_disk_only_if_it_stays() {
     chat.0.set_closing(id, false);
     assert!(chat.0.unwritten.contains(&id));
     assert_eq!(chat.0.on_disk(id).as_ref(), chat.0.entries.get(&id));
+}
+
+/// The stopped turn persists across daemon restarts without swallowing failures
+/// from refused stops or later unstopped turns on a halted chat.
+#[test]
+fn a_stopped_turn_outlives_the_daemon_without_swallowing_refusals_or_later_turns() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let chat = session(None);
+
+    // Stop turn 4, persist, and reopen in a new daemon: turn 4 stays stopped.
+    {
+        let (handle, _writer) = Handle::at(&path).unwrap();
+        let _ = handle.observe(&chat, Some(true), None);
+        handle.halt(chat.id, Who::Person);
+        assert!(handle.stop(chat.id, 4));
+        handle.keep();
+        assert_eq!(on_disk(&path, "stopped"), 1);
+    }
+    {
+        let (handle, _writer) = Handle::at(&path).unwrap();
+        assert_eq!(handle.known()[&chat.id].stopped, Some(4));
+        assert!(!handle.failed(&chat));
+        // A later unstopped turn clears `stopped` even while `halted` stays set.
+        let _ = handle.turn_started(chat.id, 5);
+        handle.keep();
+        assert_eq!(on_disk(&path, "stopped"), 0);
+        assert!(handle.is_halted(&[chat.id].into()));
+        assert!(handle.failed(&chat));
+        // A refused Stop clears `stopped` even while `halted` stays set.
+        let _ = handle.turn_started(chat.id, 6);
+        let _ = handle.observe(&chat, Some(true), None);
+        assert!(handle.stop(chat.id, 6));
+        handle.keep();
+        assert_eq!(on_disk(&path, "stopped"), 1);
+        handle.not_stopping(chat.id);
+        handle.keep();
+        assert_eq!(on_disk(&path, "stopped"), 0);
+        assert!(handle.failed(&chat));
+        // Removing the chat clears `stopped` on disk.
+        let _ = handle.turn_started(chat.id, 7);
+        let _ = handle.observe(&chat, Some(true), None);
+        assert!(handle.stop(chat.id, 7));
+        handle.keep();
+        assert_eq!(on_disk(&path, "stopped"), 1);
+        let _ = handle.removed(chat.id);
+        handle.keep();
+        assert_eq!(on_disk(&path, "stopped"), 0);
+    }
+
+    // Live upgrade / shutdown teardown (`exit_confirmed` + `removed` while
+    // `exiting`) preserves `stopped` on disk; `restored` prunes dead rows while
+    // keeping live and ending ones, and a subsequent `Working` observation
+    // after `Unknown` still initializes `stopping = true`.
+    let (live, ending, dead) = (session(None), session(None), session(None));
+    {
+        let (handle, _writer) = Handle::at(&path).unwrap();
+        for chat in [&live, &ending, &dead] {
+            let _ = handle.observe(chat, Some(true), None);
+            assert!(handle.stop(chat.id, 8));
+        }
+        handle.keep();
+        assert_eq!(on_disk(&path, "stopped"), 3);
+        handle.exit_confirmed();
+        for chat in [&live, &ending, &dead] {
+            let _ = handle.removed(chat.id);
+        }
+        handle.keep();
+        assert_eq!(on_disk(&path, "stopped"), 3);
+    }
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    handle.restored(|id| id == live.id, |id| id == live.id || id == ending.id);
+    handle.keep();
+    assert_eq!(on_disk(&path, "stopped"), 2);
+    assert_eq!(handle.known()[&live.id].stopped, Some(8));
+    assert_eq!(handle.known()[&ending.id].stopped, Some(8));
+    assert!(!handle.known().contains_key(&dead.id));
+
+    // A stopped turn that came to rest does not mark a later turn's `Working`
+    // observation (before `turn_started`) as `stopping`.
+    let mut next_turn = Daemon::new();
+    next_turn.works();
+    assert!(next_turn.0.stop(next_turn.1.id, 4));
+    next_turn.rests();
+    next_turn.works();
+    assert!(next_turn.ends(false));
+    assert_eq!(next_turn.shown(), Some(("crashed", None)));
+
+    // One-shot `reattaching_stopped` survives a commands-only observation while
+    // `ActivityState::Unknown`, then applies to the first `Working` observation.
+    let mut reattached = Daemon::new();
+    reattached.0.reattaching_stopped.insert(reattached.1.id);
+    reattached.runs(&["Watch CI"]);
+    assert!(reattached.0.reattaching_stopped.contains(&reattached.1.id));
+    reattached.works();
+    assert!(!reattached.0.reattaching_stopped.contains(&reattached.1.id));
+    reattached.runs(&[]);
+    assert!(!reattached.ends(false));
+    assert_eq!(reattached.shown(), None);
+}
+
+/// Stopping what was cut off waits until the settled state is on disk.
+#[test]
+fn stopped_after_cut_is_on_disk_before_it_returns() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    let host = crate::host::service::test_host();
+    host.services().set_unfinished(Some(handle.clone()));
+    let chat = session(None);
+    let _ = handle.observe(&chat, Some(true), None);
+    handle.restored(|_| false, |_| false);
+    handle.keep();
+    assert_eq!(on_disk(&path, "unfinished WHERE state = 'cut_off'"), 1);
+    on_a_busy_disk(&path, || {
+        handle.stopped_after_cut(&host, &[chat.id]);
+        assert_eq!(on_disk(&path, "unfinished WHERE state = 'settled'"), 1);
+    });
 }
