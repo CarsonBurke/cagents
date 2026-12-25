@@ -114,13 +114,6 @@ impl Runtime {
         if self.snapshot.busy && !snapshot.busy {
             self.stopped_turn = None;
         }
-        if !snapshot.exited {
-            if self.snapshot.resumes_after_stop {
-                self.restarted_after_stop = true;
-            } else if self.snapshot.busy && !snapshot.busy {
-                self.restarted_after_stop = false;
-            }
-        }
         let now = chat::now_ms().unwrap_or_default();
         // Details of a run that is no longer scheduled are not shown again
         // should another of its name be.
@@ -130,6 +123,13 @@ impl Runtime {
             .is_some_and(|shown| !shown.scheduled(&snapshot.schedule, now))
         {
             self.schedule_shown = None;
+        }
+        if !snapshot.exited {
+            if self.snapshot.resumes_after_stop {
+                self.restarted_after_stop = true;
+            } else if self.snapshot.busy && !snapshot.busy {
+                self.restarted_after_stop = false;
+            }
         }
         // cagents drops a stopped item from the schedule itself; only a
         // stop the agent was asked to carry out can end with it kept.
