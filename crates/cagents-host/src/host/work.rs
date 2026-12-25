@@ -1576,7 +1576,21 @@ impl Handle {
         self.shared().refresh_tickets = true;
     }
 
+    #[cfg(test)]
     pub(super) fn process(&self, host: &SharedHost, request: Request) -> Result<Response, String> {
+        self.process_for(
+            host,
+            super::worktree_removal::RemovalCaller::Unknown,
+            request,
+        )
+    }
+
+    pub(super) fn process_for(
+        &self,
+        host: &SharedHost,
+        caller: super::worktree_removal::RemovalCaller,
+        request: Request,
+    ) -> Result<Response, String> {
         match request {
             Request::Board { scope, fresh } => self.board(host, &scope, fresh).map(Response::Board),
             Request::Pin {
@@ -1600,7 +1614,7 @@ impl Handle {
                 .removal_plan(host, &scope, &item, fetch)
                 .map(|plan| Response::RemovalPlan(Box::new(plan))),
             Request::Remove(removal) => self
-                .remove(host, &removal)
+                .remove_for(host, &removal, caller)
                 .map(|removed| Response::Removed(Box::new(removed))),
             Request::Snapshots { scope } => self.snapshots(host, &scope).map(Response::Snapshots),
         }

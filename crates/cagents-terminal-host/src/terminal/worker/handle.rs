@@ -809,6 +809,13 @@ impl TerminalHandle {
         self.inner.published.completed_without_status.get()
     }
 
+    /// Published before completion for both status-bearing and status-less
+    /// exits so projections and SQLite publication observe the exit status
+    /// immediately on `is_completed()`.
+    pub fn completed_exit(&self) -> Option<&TerminalExit> {
+        self.inner.published.completed_exit.get()
+    }
+
     /// A status-less exit can still owe a read-only session cleanup check.
     /// This admits a recheck of the original worker, never a signal to jobs.
     pub fn observed_exit_without_status(&self) -> bool {
@@ -2037,6 +2044,18 @@ impl TerminalHandle {
             .published
             .shutdown_requested
             .load(Ordering::Acquire)
+        {
+            return Err(TerminalSendError::Closed);
+        }
+        if self.inner.published.writer_failed.load(Ordering::Acquire)
+            && matches!(
+                command,
+                Command::Input(_)
+                    | Command::Paste(..)
+                    | Command::Key(_)
+                    | Command::Mouse(_)
+                    | Command::Focus(_)
+            )
         {
             return Err(TerminalSendError::Closed);
         }
