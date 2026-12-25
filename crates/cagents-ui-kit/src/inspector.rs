@@ -419,6 +419,16 @@ pub struct LspInspectorContext {
     /// Whether the user restarted or retried the server and it has not yet
     /// settled, so its Starting is worth a line.
     pub restarting: bool,
+    /// The user's tries at what is wrong now, while they change nothing.
+    pub retries: Option<Retries>,
+}
+
+/// How often the user retried or restarted a server in one kind of state and
+/// it came back to that state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retries {
+    state: std::mem::Discriminant<LspStatus>,
+    failed: usize,
 }
 
 impl LspInspectorContext {
@@ -427,13 +437,42 @@ impl LspInspectorContext {
         self.notice = None;
         self.details_open = false;
         self.restarting = false;
+        self.retries = None;
+    }
+
+    /// The user retried or restarted the server from the state it is in.
+    pub fn begin_retry(&mut self) {
+        self.details_open = false;
+        self.restarting = true;
+        if let Some(state) = self.status.as_ref().map(std::mem::discriminant)
+            && self.retries.is_none_or(|retries| retries.state != state)
+        {
+            self.retries = Some(Retries { state, failed: 0 });
+        }
+    }
+
+    /// Goes on with a retry that reopened the document, which cleared this
+    /// context. The document's new state may be known already.
+    pub fn continue_retry(&mut self, retries: Option<Retries>) {
+        self.retries = retries;
+        self.restarting = true;
+        if let Some(status) = self.status.take() {
+            self.set_status(status);
+        }
     }
 
     /// Records the server's state; a settled one ends a restart, and a
     /// different kind of state folds the details read about the last one.
     pub fn set_status(&mut self, status: LspStatus) {
         if !matches!(status, LspStatus::Starting) {
-            self.restarting = false;
+            let retried = std::mem::take(&mut self.restarting);
+            self.retries = self
+                .retries
+                .filter(|retries| retries.state == std::mem::discriminant(&status))
+                .map(|retries| Retries {
+                    failed: retries.failed + usize::from(retried),
+                    ..retries
+                });
         }
         if self
             .status
@@ -692,6 +731,22 @@ pub fn status_lines(card: CardId, lsp: &LspInspectorContext) -> Vec<StatusLine> 
             action: None,
         }),
         Some(LspStatus::Starting | LspStatus::Ready | LspStatus::Disabled) | None => {}
+    }
+    // A server that isn't there fails again within a frame or two, too soon
+    // for the spinner to be seen, so the line says that it was tried.
+    if let Some(line) = lines.first_mut()
+        && let Some(action) = &line.action
+        && let Some(failed) = lsp.retries.map(|retries| retries.failed)
+        && failed > 0
+    {
+        let tried = match action.label {
+            "Restart" => "Restarted",
+            _ => "Retried",
+        };
+        line.summary = match failed {
+            1 => format!("{tried}: {}", line.summary),
+            _ => format!("{tried} {failed} times: {}", line.summary),
+        };
     }
     match &lsp.notice {
         Some(LspNotice::Progress(text)) => lines.push(StatusLine {

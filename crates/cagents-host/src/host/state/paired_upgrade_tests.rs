@@ -213,7 +213,8 @@ impl Peer {
                                     {"type":"agentMessage","id":"old-answer","text":"existing paired answer","phase":"final_answer"}]}],"nextCursor":null}})
                         }
                         // The adapter reads Codex's effective configuration for where it compacts.
-                        "config/read" => serde_json::json!({"config":{}}),
+                        "config/read" => serde_json::json!({"config":{},"layers":[]}),
+                        "thread/goal/get" => serde_json::json!({"goal":null}),
                         "model/list" | "skills/list" | "thread/list" | "thread/queue/list" | "thread/backgroundTerminals/list" => serde_json::json!({"data":[],"nextCursor":null}),
                         _ => panic!("unrequested provider work: {method}"),
                     };

@@ -124,6 +124,7 @@ pub(super) fn window_geometry_message(
                 size: *size,
             })
         }
+        window::Event::StateChanged => Some(Message::WindowStateChanged(window)),
         _ => None,
     }
 }
@@ -235,6 +236,9 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
         | Message::DismissStatus => true,
+        Message::SettingsFontPicker(action) => {
+            !matches!(action, cagents_ui_settings::FontPickerAction::Close)
+        }
         // A dialog that opens during a drag still lets it end.
         Message::ContextInspector(action) => {
             *action != crate::inspector::InspectorAction::ResizeFinished
@@ -436,6 +440,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::TrustProject { .. }
                 | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
                 | Message::SettingsDraftChanged { .. }
+                | Message::SettingsFontPicker(_)
                 | Message::ResetSettings
                 | Message::ConfirmResetSettings
                 | Message::CancelResetSettings

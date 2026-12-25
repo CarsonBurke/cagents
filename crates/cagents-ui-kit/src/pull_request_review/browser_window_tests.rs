@@ -146,13 +146,20 @@ fn browser_rows_surface_review_verdicts_conflicts_and_draft_state() {
         pr
     };
 
-    let caption = |pr: &PullRequest, holds: Holds, request: Option<&str>| {
-        let texts =
-            tests::element_texts(browser_row(pr, holds, holds, holds, request, false, false));
-        texts
+    let row_caption = |pr: &PullRequest, holds: RowHolds, request: Option<&str>| {
+        tests::element_texts(browser_row(pr, holds, request, false, false))
             .into_iter()
             .find(|text| text.starts_with(&format!("#{}", pr.number)))
             .expect("browser row caption")
+    };
+    let caption = |pr: &PullRequest, holds: Holds, request: Option<&str>| {
+        let holds = RowHolds {
+            state: holds,
+            evidence: holds,
+            checks: holds,
+            request: holds,
+        };
+        row_caption(pr, holds, request)
     };
 
     // Approved PR surfaces Approved alongside passing checks.
@@ -161,6 +168,15 @@ fn browser_rows_surface_review_verdicts_conflicts_and_draft_state() {
     assert_eq!(
         caption(&approved, holds, None),
         "#55 · alice · Approved · Checks passing"
+    );
+    // Checks read earlier than the listing lapse alone.
+    let checks_lapsed = RowHolds {
+        checks: expired,
+        ..RowHolds::default()
+    };
+    assert_eq!(
+        row_caption(&approved, checks_lapsed, None),
+        "#55 · alice · Approved"
     );
 
     // Changes requested PR surfaces Changes requested.

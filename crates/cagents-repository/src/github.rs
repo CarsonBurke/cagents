@@ -373,6 +373,24 @@ pub struct PullRequest {
     /// How many checks there are, listed or not, where a listing asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_check_count: Option<u64>,
+    /// When its checks were read, in Unix milliseconds, where a listing took
+    /// them from a read of their own ([`GitHubService::list_failing_checks`]):
+    /// that one can be older than the listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_read_at: Option<u64>,
+}
+
+impl PullRequest {
+    /// `read`, which it came with, as it vouches for these checks: they can
+    /// be from an earlier one.
+    pub fn read_with_checks(&self, read: crate::work::Read) -> crate::work::Read {
+        crate::work::Read {
+            checks_at_unix_ms: self
+                .checks_read_at
+                .map_or(read.checks_at_unix_ms, |at| at.min(read.checks_at_unix_ms)),
+            ..read
+        }
+    }
 }
 
 /// An open pull request numbered `number`, for tests here and in the UI crate.
@@ -1607,49 +1625,9 @@ pub enum GitHubError {
 const DEVICE_TRANSPORT_UNAVAILABLE: &str =
     "Lost the connection while reading GitHub. Check your connection and try again.";
 
-fn is_device_transport_failure_lower(reason: &str) -> bool {
-    const SAID: &[&str] = &[
-        "i/o error while transferring ipc frame",
-        "the daemon closed the connection before responding",
-        "the daemon did not answer within",
-        "timed out waiting for the daemon response",
-        "could not connect to the daemon",
-        "could not configure the daemon connection",
-        "the device did not answer before the read deadline",
-        "the device did not answer within",
-        "daemon disconnected",
-        "the background service closed the connection",
-        "the background service is stopping",
-        "the background service is still stopping",
-        "the daemon is already shutting down",
-        "daemon upgrade/shutdown is committed",
-        "the application update is still finishing",
-        "cagents is updating",
-        "cagents couldn't connect to its background service",
-        "device connection is closed",
-        "could not connect to device ",
-        "the selected device daemon is not running",
-        "could not be reached over ssh",
-        "can't be reached over ssh",
-        "was reached over ssh, but ",
-        "its cagents daemon did not answer within",
-        "nothing came back from cagents there within",
-        "cagents there did not answer within",
-        "check that the device is online",
-        "lost the connection to ",
-    ];
-    SAID.iter().any(|said| reason.contains(said))
-}
-
-/// Whether `reason` describes a lost connection to the daemon or remote
-/// device rather than anything GitHub or `gh` answered.
-pub fn is_device_transport_failure(reason: &str) -> bool {
-    is_device_transport_failure_lower(&reason.to_ascii_lowercase())
-}
-
-/// Whether what `gh`, `git`, or a device connection said about a read of
-/// GitHub, as [`GitHubError::reported_detail`] or a device transport error
-/// gives it, is that the connection failed before GitHub answered.
+/// Whether what `gh` or `git` said about a read of GitHub, as
+/// [`GitHubError::reported_detail`] gives it, is that this computer couldn't
+/// connect, rather than what GitHub answered.
 pub fn is_connection_failure(reason: &str) -> bool {
     const SAID: &[&str] = &[
         // gh, of a name it couldn't look up.
@@ -1664,7 +1642,7 @@ pub fn is_connection_failure(reason: &str) -> bool {
         "failed to connect to ",
     ];
     let reason = reason.to_ascii_lowercase();
-    is_device_transport_failure_lower(&reason) || SAID.iter().any(|said| reason.contains(said))
+    SAID.iter().any(|said| reason.contains(said))
 }
 
 impl GitHubError {
@@ -1735,6 +1713,12 @@ pub enum GitHubAvailability {
     RateLimited {
         limit: polling::RateLimit,
     },
+    /// The connection to the daemon or remote device was lost, timed out, or
+    /// reached a daemon that is stopping or updating before GitHub could be
+    /// read.
+    DeviceDisconnected {
+        detail: String,
+    },
     Failed {
         detail: String,
     },
@@ -1742,13 +1726,20 @@ pub enum GitHubAvailability {
 
 impl GitHubAvailability {
     pub fn refresh_succeeded(&self) -> bool {
-        !matches!(self, Self::Failed { .. } | Self::RateLimited { .. })
+        !matches!(
+            self,
+            Self::Failed { .. } | Self::DeviceDisconnected { .. } | Self::RateLimited { .. }
+        )
     }
 
     /// Whether the read failed for want of a connection, before GitHub was
     /// asked anything.
     pub fn is_out_of_reach(&self) -> bool {
-        matches!(self, Self::Failed { detail } if is_connection_failure(detail))
+        match self {
+            Self::DeviceDisconnected { .. } => true,
+            Self::Failed { detail } => is_connection_failure(detail),
+            _ => false,
+        }
     }
 
     /// Whether nothing can be read from GitHub until gh is installed,
@@ -1776,9 +1767,7 @@ impl GitHubAvailability {
             }
             Self::Loading { .. } => "Connecting to GitHub…".into(),
             Self::RateLimited { limit } => limit.to_string(),
-            Self::Failed { detail } if is_device_transport_failure(detail) => {
-                DEVICE_TRANSPORT_UNAVAILABLE.into()
-            }
+            Self::DeviceDisconnected { .. } => DEVICE_TRANSPORT_UNAVAILABLE.into(),
             Self::Failed { detail } if is_connection_failure(detail) => {
                 format!("Could not connect to GitHub: {detail}. Check your connection and try again.")
             }
@@ -1808,9 +1797,7 @@ impl GitHubAvailability {
             }
             Self::Ready { .. } => "GitHub is up to date.",
             Self::RateLimited { .. } => "GitHub rate limit reached. Waiting until reset.",
-            Self::Failed { detail } if is_device_transport_failure(detail) => {
-                DEVICE_TRANSPORT_UNAVAILABLE
-            }
+            Self::DeviceDisconnected { .. } => DEVICE_TRANSPORT_UNAVAILABLE,
             Self::Failed { detail } if is_connection_failure(detail) => {
                 "Could not connect to GitHub. Check your connection and try again."
             }
@@ -1828,6 +1815,7 @@ impl GitHubAvailability {
             | Self::UnsupportedCli
             | Self::Unauthenticated
             | Self::RateLimited { .. }
+            | Self::DeviceDisconnected { .. }
             | Self::Failed { .. } => Some(self.label()),
             Self::NotAssociated | Self::Loading { .. } | Self::Ready { .. } => None,
         }
@@ -2302,12 +2290,18 @@ impl<E: ProcessExecutor> GitHubService<E> {
         cancellation: &CancellationToken,
     ) -> Result<Vec<PullRequest>, GitHubError> {
         let command = self.list_command(request);
+        let started_at = polling::now();
         let output = self.run_checked(&command, &request.repository, cancellation)?;
         let pull_requests = attach_process(
             parse_pull_request_list(&output.stdout, &request.repository),
             &output,
         )?;
-        record_discovered_pull_requests(&request.repository, &pull_requests, cancellation);
+        record_discovered_pull_requests(
+            &request.repository,
+            &pull_requests,
+            started_at,
+            cancellation,
+        );
         Ok(pull_requests)
     }
 
@@ -2318,6 +2312,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
     ) -> Result<PullRequest, GitHubError> {
         key.validate()?;
         let command = self.view_command(key);
+        let started_at = polling::now();
         let output = self.run_checked(&command, &key.repository, cancellation)?;
         let pull_request =
             attach_process(parse_pull_request(&output.stdout, &key.repository), &output)?;
@@ -2330,7 +2325,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 process: output,
             });
         }
-        record_discovered_pull_requests(&key.repository, [&pull_request], cancellation);
+        record_discovered_pull_requests(&key.repository, [&pull_request], started_at, cancellation);
         Ok(pull_request)
     }
 
@@ -2649,6 +2644,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             // known successful result.
             let normalization_token = CancellationToken::new();
             let view = self.view_command(&key);
+            let started_at = polling::now();
             let (pull_request, normalization_warning) =
                 match self.execute(&view, &normalization_token) {
                     Ok(output) if output.success => {
@@ -2657,6 +2653,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                                 record_discovered_pull_requests(
                                     &request.repository,
                                     [&pull_request],
+                                    started_at,
                                     &normalization_token,
                                 );
                                 (Some(pull_request), None)
@@ -3096,6 +3093,7 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
         if let Some(cursor) = cursor {
             variables.push(("cursor", cursor.into()));
         }
+        let started_at = polling::now();
         let data = self.graphql(repository, &query, variables, cancellation)?;
         let connection: Connection<serde_json::Value> =
             decode_value(data.pointer("/repository/pullRequests").ok_or_else(|| {
@@ -3117,7 +3115,7 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
             BROWSING_CHECKS_WAIT,
             cancellation,
         );
-        record_discovered_pull_requests(repository, &pull_requests, cancellation);
+        record_discovered_pull_requests(repository, &pull_requests, started_at, cancellation);
         Ok(PullRequestPage {
             pull_requests,
             next_cursor: next,
@@ -3708,17 +3706,25 @@ pub(crate) fn decode_browser_pull_request(
     Ok(pull_request)
 }
 
+/// Shares `pull_requests`, asked for at `asked_at` in Unix seconds, with other
+/// readers. A change GitHub saw since may not be in them.
 fn record_discovered_pull_requests<'a>(
     repository: &GitHubRepoKey,
     pull_requests: impl IntoIterator<Item = &'a PullRequest>,
+    asked_at: u64,
     cancellation: &CancellationToken,
 ) {
     let items: Vec<&PullRequest> = pull_requests.into_iter().collect();
     if items.is_empty() {
         return;
     }
-    branch_heads::record_discovered_pull_requests(repository, items.iter().copied(), cancellation);
-    numbered::record_discovered_pull_requests(repository, items, cancellation);
+    branch_heads::record_discovered_pull_requests(
+        repository,
+        items.iter().copied(),
+        asked_at,
+        cancellation,
+    );
+    numbered::record_discovered_pull_requests(repository, items, asked_at, cancellation);
 }
 
 fn validate_pull_request(

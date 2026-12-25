@@ -10,6 +10,8 @@ use std::{collections::BTreeMap, fmt, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "host")]
+use super::info::RemainingWindow;
 use super::{
     AccountId, UsageSnapshot, UsageStatus, UsageWindow, WindowKind, capacity, claude, codex, omp,
     schedule,
@@ -225,6 +227,9 @@ type Rank = (Standing, (bool, i64, i32));
 /// How an eligible candidate stands beside the others, the last to use first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Standing {
+    /// Each use of it is billed, or may be, which any plan that takes the
+    /// work spares the reader.
+    Key,
     /// Spent when it was last read, long ago, and not known to be back.
     Out,
     /// No usable figures, and more at work there than on an account that
@@ -244,7 +249,8 @@ enum Standing {
 }
 
 /// How an eligible candidate ranks: a safe measured account, then one
-/// with no usable figures, then a measured account likely to run out.
+/// with no usable figures, then a measured account likely to run out. One
+/// that runs on a key comes after them all.
 ///
 /// Work that runs unattended comes many at a time, and moves on by itself
 /// when an account runs out. A safe account whose present work uses it up
@@ -261,6 +267,9 @@ fn rank(
     crowd: Option<i64>,
     now: u64,
 ) -> Rank {
+    if account.usage.is_some_and(only_when_chosen) {
+        return (Standing::Key, (false, 0, 0));
+    }
     match basis {
         RoutingBasis::Capacity(score) => {
             let standing = match (score.safe(), proposal.autonomous) {
@@ -288,6 +297,48 @@ fn rank(
     }
 }
 
+/// Whether the account `snapshot` was read from gets work only where the
+/// reader chose it or has no other: each use of it is billed, to a key or
+/// another service, or its requests go elsewhere and nobody can tell.
+pub fn only_when_chosen(snapshot: &UsageSnapshot) -> bool {
+    snapshot.pays_by_use() || snapshot.payer_unknown()
+}
+
+/// Whether `account`, last read as `snapshot` with `identity` signed in, can
+/// take work though each use of it may be billed. Someone set it up so. Work
+/// goes there unasked only where the login it would use is missing, since
+/// waiting for that one wouldn't help.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn can_be_billed(
+    registry: &super::registry::Registry,
+    account: &super::Account,
+    snapshot: &UsageSnapshot,
+    identity: Option<&super::Identity>,
+) -> bool {
+    let replaced = || {
+        let registered = registry.find(account.registry_key()?)?;
+        Some(registered.replaced_by(identity?))
+    };
+    only_when_chosen(snapshot)
+        && !needs_alternate_for(account, snapshot, snapshot.observed_at)
+        && replaced() != Some(true)
+}
+
+/// Whether `account`, last read as `snapshot` if ever, has no home, so that
+/// nothing can start there. A reading that found a sign-in stands.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn never_set_up(account: &super::Account, snapshot: Option<&UsageSnapshot>) -> bool {
+    !account.is_set_up()
+        && snapshot.is_none_or(|snapshot| signed_out(account, snapshot, snapshot.observed_at))
+}
+
+/// Whether `snapshot` showed `account` to lack a sign-in, rather than usage,
+/// as of `now`.
+#[cfg(any(feature = "ui", feature = "host"))]
+fn signed_out(account: &super::Account, snapshot: &UsageSnapshot, now: u64) -> bool {
+    snapshot.status != UsageStatus::Limited && needs_alternate_for(account, snapshot, now)
+}
+
 /// How many agents and subagents cagents has at work on `account`.
 fn at_work(account: &CommandAccount<'_>) -> i64 {
     account
@@ -313,6 +364,42 @@ fn had_room(variant: &CommandVariant<'_>, snapshot: &UsageSnapshot, now: u64) ->
             UsageStatus::Limited => true,
             _ => false,
         }
+}
+
+/// Whether `account`, last read as `snapshot` if ever, may be a plan with room
+/// for this work, though no current reading shows it: it had room when it was
+/// last read, or is signed in without figures, or was never read. Work tries
+/// such an account before one where each use may be billed: a start on a plan
+/// that turns out spent can be put right, and a bill can't. Whether it was
+/// [set up](super::Account::is_set_up) at all is for the caller to see.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn may_have_room(
+    account: &super::Account,
+    snapshot: Option<&UsageSnapshot>,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+    now: u64,
+) -> bool {
+    if account.provider == Provider::Antigravity {
+        return false;
+    }
+    let Some(snapshot) = snapshot else {
+        return true;
+    };
+    let variant = CommandVariant {
+        provider: account.provider,
+        model,
+        effort: reasoning_effort,
+    };
+    let unmeasured = match snapshot.status {
+        UsageStatus::Unavailable => !needs_alternate_for(account, snapshot, snapshot.observed_at),
+        UsageStatus::Ok | UsageStatus::Warning => {
+            snapshot.windows.is_empty() && snapshot.ordinary_usage_allowed.is_none()
+        }
+        _ => false,
+    };
+    !only_when_chosen(snapshot)
+        && (unmeasured || !fresh(snapshot, now) && had_room(&variant, snapshot, now))
 }
 
 /// Whether `snapshot`, too old to go by, showed an allowance of this work
@@ -579,7 +666,7 @@ fn command_basis(
         if !offers(models, model, variant.effort) {
             return Err(RoutingRefusal::ModelNotOffered);
         }
-        let Some(group) = pool.group(snapshot) else {
+        let Some(group) = pool.group(&snapshot.windows) else {
             return unmeasured(UsageGap::Incomplete);
         };
         Some(group)
@@ -1364,10 +1451,103 @@ pub fn passed_over_for_model(
 /// registry names, and has allowance for the requested model. Unattended work
 /// can also go to one that had room when it was last read, once no other has.
 /// An account whose own list leaves the requested model out gives way to those
-/// that list it, `preferred` included.
+/// that list it, `preferred` included. One that may bill each use gives way to
+/// every plan that can take the work or [may](may_have_room). Where none does,
+/// `preferred` starts it if it is such an account, and another such account if
+/// `preferred` was never set up or is signed out. Work waits for one that is
+/// only spent.
 #[cfg(any(feature = "ui", feature = "host"))]
 #[allow(clippy::too_many_arguments)]
 pub fn select_cached<'e>(
+    registry: &super::registry::Registry,
+    homes: Option<&super::home::Homes>,
+    preferred: super::Account,
+    entries: &std::collections::BTreeMap<String, super::cache::RoutingEntry>,
+    load: &dyn Fn(&AccountId) -> Vec<capacity::Session>,
+    expected_subagents: &dyn Fn(&AccountId) -> u32,
+    evidence: &dyn Fn(&str) -> Option<&'e capacity::learning::AccountEvidence>,
+    proposal: Proposal,
+    now: u64,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Selected {
+    let provider = preferred.provider;
+    let known = select_known(
+        registry,
+        homes,
+        preferred,
+        entries,
+        load,
+        expected_subagents,
+        evidence,
+        proposal,
+        now,
+        model,
+        reasoning_effort,
+    );
+    let entry = |account: &super::Account| account.cache_key().and_then(|key| entries.get(&key));
+    if !entry(&known.account).is_some_and(|reading| only_when_chosen(reading.snapshot())) {
+        return known;
+    }
+    let mut plans: Vec<super::Account> = registry
+        .accounts(homes)
+        .into_iter()
+        .filter(|account| account.provider == provider && account.cache_key().is_some())
+        .filter(super::Account::is_set_up)
+        .filter(|account| {
+            let reading = entry(account);
+            let conflicts = || {
+                let registered = registry.find(account.registry_key()?)?;
+                let identity = reading?.entry.identity.as_ref()?;
+                Some(registered.conflicts_with(identity))
+            };
+            may_have_room(
+                account,
+                reading.map(|reading| reading.snapshot()),
+                model,
+                reasoning_effort,
+                now,
+            ) && conflicts() != Some(true)
+        })
+        .collect();
+    if let Some(model) = model {
+        let offers: Vec<_> = std::iter::once(&known.account)
+            .chain(&plans)
+            .map(|account| entry(account)?.offers(model, now))
+            .collect();
+        let mut passed_over = super::observations::passed_over(&offers)
+            .into_iter()
+            .skip(1);
+        plans.retain(|_| !passed_over.next().unwrap_or_default());
+    }
+    let best = best(
+        &plans,
+        entries,
+        load,
+        expected_subagents,
+        evidence,
+        proposal,
+        now,
+        model,
+        reasoning_effort,
+    );
+    best.or_else(|| {
+        // What refused the work is a limit that has reset since.
+        plans.into_iter().next().map(|account| Selected {
+            account,
+            score: None,
+            decision: None,
+        })
+    })
+    .unwrap_or(known)
+}
+
+/// [`select_cached`] by what is known of the accounts alone. `preferred` stays
+/// where nothing else can take the work, also if it was never set up, so that
+/// the launch says what is wrong.
+#[cfg(any(feature = "ui", feature = "host"))]
+#[allow(clippy::too_many_arguments)]
+fn select_known<'e>(
     registry: &super::registry::Registry,
     homes: Option<&super::home::Homes>,
     preferred: super::Account,
@@ -1402,8 +1582,29 @@ pub fn select_cached<'e>(
     let mut candidates: Vec<super::Account> = std::iter::once(preferred.clone())
         .chain(alternates)
         .collect();
+    let snapshot = entry(&preferred).map(|reading| reading.snapshot());
+    // A login that was never set up can't take the work these others can.
+    let mut absent = never_set_up(&preferred, snapshot);
+    if candidates.len() < 2
+        && (absent || snapshot.is_some_and(|snapshot| signed_out(&preferred, snapshot, now)))
+    {
+        let billed = registry.accounts(homes).into_iter().filter(|account| {
+            account.provider == provider
+                && account.id() != preferred.id()
+                && account.is_set_up()
+                && entry(account).is_some_and(|reading| {
+                    let identity = reading.entry.identity.as_ref();
+                    can_be_billed(registry, account, reading.snapshot(), identity)
+                })
+        });
+        candidates.extend(billed);
+        absent = true;
+    }
     if candidates.len() < 2 {
         return unrouted(preferred);
+    }
+    if absent {
+        candidates.remove(0);
     }
     pass_over_for_model(&mut candidates, entries, now, model);
     if candidates == [preferred.clone()] {
@@ -1414,13 +1615,16 @@ pub fn select_cached<'e>(
         // applies, so keep a healthy preferred login. When the preferred login
         // is itself blocked (for example NeedsLogin or account-limited), fall
         // over to the least-loaded confirmed alternate.
-        let blocked = entry(&preferred)
-            .is_some_and(|reading| needs_alternate_for(&preferred, &reading.entry.snapshot, now));
+        let blocked = absent
+            || entry(&preferred).is_some_and(|reading| {
+                needs_alternate_for(&preferred, &reading.entry.snapshot, now)
+            });
         if !blocked {
             return unrouted(preferred);
         }
-        let chosen = candidates[1..]
+        let chosen = candidates
             .iter()
+            .filter(|candidate| **candidate != preferred)
             .min_by_key(|candidate| load(&candidate.id()).len())
             .cloned()
             .unwrap_or(preferred);
@@ -1596,7 +1800,11 @@ pub fn select_elsewhere<'e>(
         candidate
             .cache_key()
             .and_then(|key| entries.get(&key))
-            .is_some_and(|reading| !refuses(candidate, reading, now, model, reasoning_effort))
+            .is_some_and(|reading| {
+                // Only the person has work go on where each use may be billed.
+                !only_when_chosen(reading.snapshot())
+                    && !refuses(candidate, reading, now, model, reasoning_effort)
+            })
     })
     .collect();
     // One known not to offer the model gives way where another is known to,
@@ -1757,6 +1965,20 @@ pub struct Selected {
     pub decision: Option<super::forecasts::Decision>,
 }
 
+/// Keeps only the allowances that `model` draws on of an Antigravity account's
+/// `windows`: none where that can't be told.
+#[cfg(feature = "host")]
+pub fn keep_antigravity_pool(model: Option<&str>, windows: &mut Vec<RemainingWindow>) {
+    let group = model
+        .and_then(AntigravityPool::for_model)
+        .and_then(|pool| pool.group(windows.iter().map(|window| &window.window)))
+        .map(str::to_owned);
+    windows.retain(|window| {
+        AntigravityPool::bucket(&window.window)
+            .is_some_and(|(name, _)| Some(name) == group.as_deref())
+    });
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum AntigravityPool {
     Gemini,
@@ -1774,22 +1996,23 @@ impl AntigravityPool {
         }
     }
 
-    pub(super) fn group(self, snapshot: &UsageSnapshot) -> Option<&str> {
+    pub(super) fn group<'a>(
+        self,
+        windows: impl IntoIterator<Item = &'a UsageWindow>,
+    ) -> Option<&'a str> {
         // The provider's bucket IDs identify the group. All windows in
         // that group apply, including periods added by the provider.
-        let mut groups =
-            snapshot
-                .windows
-                .iter()
-                .filter_map(Self::bucket)
-                .filter_map(|(group, id)| {
-                    matches!(
-                        (self, id),
-                        (Self::Gemini, "gemini-5h" | "gemini-weekly")
-                            | (Self::ClaudeAndGpt, "3p-5h" | "3p-weekly")
-                    )
-                    .then_some(group)
-                });
+        let mut groups = windows
+            .into_iter()
+            .filter_map(Self::bucket)
+            .filter_map(|(group, id)| {
+                matches!(
+                    (self, id),
+                    (Self::Gemini, "gemini-5h" | "gemini-weekly")
+                        | (Self::ClaudeAndGpt, "3p-5h" | "3p-weekly")
+                )
+                .then_some(group)
+            });
         let group = groups.next()?;
         groups.all(|other| other == group).then_some(group)
     }
@@ -1831,7 +2054,7 @@ impl AntigravityPool {
         self,
         snapshot: &UsageSnapshot,
     ) -> Option<impl Iterator<Item = &super::UsageWindow>> {
-        let group = self.group(snapshot)?;
+        let group = self.group(&snapshot.windows)?;
         Some(
             snapshot
                 .windows
@@ -1865,6 +2088,18 @@ pub fn fresh(snapshot: &UsageSnapshot, now: u64) -> bool {
             .iter()
             .all(|window| window_is_current(snapshot, window, now)),
     }
+}
+
+/// How long an account's missing sign-in goes unread, in milliseconds.
+/// Signing in to it here is seen at once; elsewhere, only by asking.
+pub const LOGIN_RECHECK: u64 = schedule::STALE_AFTER;
+
+/// Whether work can go by `snapshot` without another read. A sign-in that was
+/// missing may be back sooner than usage changes.
+pub fn needs_no_read(snapshot: &UsageSnapshot, now: u64) -> bool {
+    fresh(snapshot, now)
+        && (snapshot.status != UsageStatus::NeedsLogin
+            || now.saturating_sub(snapshot.observed_at) < LOGIN_RECHECK)
 }
 
 fn window_is_current(snapshot: &UsageSnapshot, window: &super::UsageWindow, now: u64) -> bool {
@@ -2272,6 +2507,141 @@ mod tests {
         ] {
             assert_eq!(choose([own, other], model), moved, "{why}");
         }
+    }
+
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn work_starts_on_a_key_only_without_a_plan_that_has_room() {
+        use crate::{
+            account::{Account, Identity, cache, registry},
+            agent::Provider,
+        };
+        const DAY: u64 = 24 * 60 * 60 * 1_000;
+        let fixture = tempfile::tempdir().unwrap();
+        let now = crate::chat::now_ms().unwrap();
+        let provider = Provider::Claude;
+        let mut registry = registry::Registry::default();
+        let mut linked = |name: &str, key| {
+            let home = fixture.path().join(name);
+            std::fs::create_dir(&home).unwrap();
+            let key = uuid::Uuid::from_u128(key);
+            registry
+                .register(
+                    registry::Registered {
+                        key,
+                        provider,
+                        linked_home: Some(home.clone()),
+                        label: None,
+                        email: None,
+                        organization: None,
+                        added_at: now,
+                    },
+                    &[],
+                )
+                .unwrap();
+            Account::linked(provider, key, home)
+        };
+        let on_key = linked("key", 1);
+        let first = linked("first", 2);
+        let second = linked("second", 3);
+        let key = {
+            let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
+            snapshot.charge_to_setting("ANTHROPIC_API_KEY");
+            snapshot
+        };
+        // A plan with this much of its week used, back after so many days.
+        let plan = |status, used, days: u64| UsageSnapshot {
+            windows: vec![UsageWindow {
+                key: "weekly_all".into(),
+                kind: WindowKind::Weekly,
+                label: "Weekly".into(),
+                used,
+                resets_at: Some(((now + days * DAY) / 1_000) as i64),
+                span_secs: Some(SEVEN_DAYS),
+                binding: false,
+            }],
+            ..UsageSnapshot::state(status, "", now)
+        };
+        let spent = |days| plan(UsageStatus::Limited, 1.0, days);
+        let signed_out = || UsageSnapshot::state(UsageStatus::NeedsLogin, "", now);
+        let choose = |plans: [Option<UsageSnapshot>; 2]| {
+            let directory = tempfile::tempdir().unwrap();
+            let cache = cache::Cache::at(directory.path());
+            for (account, snapshot) in [
+                (&Account::system(provider), Some(signed_out())),
+                (&on_key, Some(key.clone())),
+                (&first, plans[0].clone()),
+                (&second, plans[1].clone()),
+            ] {
+                let Some(snapshot) = snapshot else {
+                    continue;
+                };
+                cache
+                    .store(
+                        &account.cache_key().unwrap(),
+                        cache::Entry {
+                            identity: Some(Identity::default()),
+                            inventory_observed_at: Some(snapshot.observed_at),
+                            snapshot,
+                        },
+                    )
+                    .unwrap();
+            }
+            let entries = cache.load_for_routing(now);
+            [false, true].map(|autonomous| {
+                select_cached(
+                    &registry,
+                    None,
+                    on_key.clone(),
+                    &entries,
+                    &|_| Vec::new(),
+                    &|_| 0,
+                    &|_| None,
+                    Proposal { autonomous },
+                    now,
+                    None,
+                    None,
+                )
+                .account
+            })
+        };
+        let both = |account: &Account| [account.clone(), account.clone()];
+        // Draining fast, and still what the reader pays for.
+        assert_eq!(
+            choose([Some(spent(1)), Some(plan(UsageStatus::Warning, 0.97, 6))]),
+            both(&second)
+        );
+        // None has room, or is known to: the work doesn't wait for one.
+        assert_eq!(choose([Some(spent(5)), Some(spent(2))]), both(&on_key));
+        assert_eq!(
+            choose([Some(signed_out()), Some(signed_out())]),
+            both(&on_key)
+        );
+        // One that may have room is tried before the key: never read, last read
+        // too long ago to go by, back since then, or without any figures.
+        let old = |mut plan: UsageSnapshot, ago| {
+            plan.observed_at = now - ago;
+            plan
+        };
+        let mut back = old(plan(UsageStatus::Limited, 1.0, 0), 10 * 60_000);
+        back.windows[0].resets_at = Some((now / 1_000) as i64 - 60);
+        let mut reported = back.clone();
+        reported.ordinary_usage_allowed = Some(false);
+        for plan in [
+            None,
+            Some(old(plan(UsageStatus::Ok, 0.1, 6), 25 * 60_000)),
+            Some(back),
+            Some(reported),
+            Some(UsageSnapshot::state(UsageStatus::Unavailable, "", now)),
+        ] {
+            assert_eq!(
+                choose([Some(spent(2)), plan.clone()]),
+                both(&second),
+                "{plan:?}"
+            );
+        }
+        let still_spent = old(spent(5), 25 * 60_000);
+        assert_eq!(choose([Some(still_spent), Some(spent(2))]), both(&on_key));
     }
 
     #[cfg(any(feature = "ui", feature = "host"))]

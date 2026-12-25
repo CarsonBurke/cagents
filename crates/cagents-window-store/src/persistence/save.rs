@@ -73,6 +73,33 @@ impl CarriedMark {
     }
 }
 
+/// Which save of the window's view had which of the changes that its window
+/// carries beside the database; see `Carried`. Every save with them writes
+/// one, so a view stored with another value was last saved without them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct WindowViewMark {
+    /// The SHA-256 hex digest of `window_view_v1`, or empty when none is stored.
+    pub(super) digest: String,
+    pub(super) changes: u64,
+}
+
+impl WindowViewMark {
+    const KEY: &str = "window_view_v1:carried";
+
+    pub(super) fn digest_of(value: Option<&str>) -> String {
+        value.map_or_else(String::new, |value| sha256_hex(value.as_bytes()))
+    }
+
+    /// One that can't be read counts as none.
+    pub(super) fn read(connection: &Connection) -> Result<Option<Self>> {
+        Ok(metadata(connection, Self::KEY)?.and_then(|mark| serde_json::from_str(&mark).ok()))
+    }
+
+    pub(super) fn write(&self, transaction: &Transaction<'_>) -> Result<()> {
+        set_metadata(transaction, Self::KEY, &to_json(self)?)
+    }
+}
+
 /// `isolate_refused_cards` lets the window commit around an open card whose
 /// content storage refuses, as [`save_open_card`] describes; without it, such
 /// a card refuses the whole snapshot.
@@ -205,7 +232,7 @@ pub(super) fn save_workspace_transaction(
         .map(|(id, _)| *id)
         .collect::<BTreeSet<_>>();
     // Only an open chat can come back to show what its provider held.
-    let open_chats = open_chat_sessions(&state.cards);
+    let open_chats = state.cards.open_chats();
     let folded = held_queue::Folded::of(state, |id| open_chats.contains_key(id));
     set_chat_metadata(
         transaction,
@@ -638,18 +665,6 @@ fn savepoint(transaction: &Transaction<'_>, statement: &str) -> Result<()> {
     Ok(())
 }
 
-/// The conversation each open chat card holds, by card.
-pub(super) fn open_chat_sessions(cards: &Cards) -> HashMap<CardId, &crate::chat::Session> {
-    cards
-        .iter()
-        .filter(|card| card.existence.is_open())
-        .filter_map(|card| match &card.kind {
-            CardKind::Chat(session) => Some((card.id, session)),
-            _ => None,
-        })
-        .collect()
-}
-
 /// Writes a card the snapshot holds open.
 ///
 /// A card offered as this connection last settled it, over the row that
@@ -870,7 +885,8 @@ pub(super) fn save_card(
         timestamp,
     ])?;
     if let CardKind::Terminal(terminal) = &card.kind
-        && is_own_console(card.id, &terminal.launch)
+        && (is_own_console(card.id, &terminal.launch)
+            || restarts_stored_terminal(transaction, card.id, terminal)?)
     {
         release_prior_terminal(transaction, card.id, terminal.id)?;
     }
@@ -1114,6 +1130,33 @@ fn holds_own_console(transaction: &Transaction<'_>, card: CardId) -> Result<bool
         .is_some_and(|launch| is_own_console(card, &launch)))
 }
 
+/// Whether `terminal` was started in place of the one stored for `card`, by
+/// one restart or several.
+///
+/// The window where somebody restarts a terminal records that itself. Any
+/// other window only finds the new terminal in the pane, and that one names
+/// the first of them all and the one it replaced.
+fn restarts_stored_terminal(
+    transaction: &Transaction<'_>,
+    card: CardId,
+    terminal: &TerminalSession,
+) -> Result<bool> {
+    let Some(origin) = terminal.recovery_origin else {
+        return Ok(false);
+    };
+    Ok(transaction
+        .prepare_cached(
+            "SELECT 1 FROM terminal_recipes
+             WHERE card_id = ?1 AND coalesce(recovery_origin, terminal_id) = ?2
+               AND predecessor IS NOT ?3",
+        )?
+        .exists(params![
+            card.to_string(),
+            origin.to_string(),
+            terminal.id.to_string()
+        ])?)
+}
+
 /// Kind changes are restricted to an exact conversation handoff, within the
 /// same workspace/card CAS transaction as the following payload write. Only an
 /// agent's own console and the agent's chat take each other's place freely.
@@ -1224,6 +1267,9 @@ fn validate_card_conversion(
             if terminal.id != session.id {
                 rekey_terminal_handoff(transaction, card.id, session.id, terminal.id)?;
             }
+            // Once the chat has gone on under another ID, the row the card
+            // still has is that of a terminal from before.
+            release_prior_terminal(transaction, card.id, terminal.id)?;
         }
         _ => return Err(invalid()),
     }
@@ -1340,10 +1386,8 @@ fn rekey_terminal_handoff(
             "UPDATE transcript_metadata SET terminal_id = ?1 WHERE terminal_id = ?2",
             params![destination.to_string(), source.to_string()],
         )?;
-        return Ok(());
     }
-    // The chat was resumed under another ID since the card held a terminal.
-    release_prior_terminal(transaction, card, destination)
+    Ok(())
 }
 
 /// Frees the terminal row of `card` for `next`, unless it is already that

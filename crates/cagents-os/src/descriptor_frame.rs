@@ -21,10 +21,11 @@ const RECEIVE_CLOEXEC: libc::c_int = libc::MSG_CMSG_CLOEXEC;
 #[cfg(target_os = "macos")]
 const RECEIVE_CLOEXEC: libc::c_int = 0;
 
+/// Sends what fits now, without waiting and without a signal.
 #[cfg(target_os = "linux")]
-const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+pub const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
 #[cfg(target_os = "macos")]
-const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL | DARWIN_MSG_NBIO;
+pub const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL | DARWIN_MSG_NBIO;
 /// XNU's send-buffer capacity check uses MSG_NBIO from socket_private.h.
 /// MSG_DONTWAIT only prevents waiting for its buffer lock. Pass both so an
 /// attached stream can keep its shared descriptor flags and timeouts.

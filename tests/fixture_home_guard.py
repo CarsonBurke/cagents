@@ -139,6 +139,7 @@ NOT_APPLICABLE = {
     "model-picker-scene.sh": "all writes go through native-evidence env/cli",
     "composer-attachments-scene.sh": "all writes go through native-evidence env/nested",
     "file-drag-source.py": "window that offers the given URIs to a drag; reads and writes no files",
+    "computers-ssh.py": "runs commands only as a marked private user beside its own root; see tests/computers_ssh.py",
     "neutral-host-name.c": "library that only answers the host name; opens no files",
     "slept-clock.c": "library that only reads the fixture's slept-seconds; writes no files",
     "storage-fault.c": "library that only reads its marker below HOME; the scene that preloads it is guarded",

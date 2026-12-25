@@ -6,6 +6,8 @@ use crate::github::PullRequest;
 use crate::model::UnsentPullRequest;
 use cosmic::app::Task;
 
+mod kept;
+
 impl PullRequestDialog {
     /// Whether `unsent` was written for this dialog's checkout and branch.
     fn takes_back(&self, unsent: &UnsentPullRequest) -> bool {

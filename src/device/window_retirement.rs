@@ -230,6 +230,9 @@ const KNOWN_WINDOW_DB_FILES: &[&str] = &[
     "carried.sqlite3-shm",
     "carried.sqlite3-journal",
 ];
+/// Files that values in [`CARRIED_DB_FILE`] name; see `CarriedFiles` in
+/// `cagents-window-store`.
+const CARRIED_FILES_DIRECTORY: &str = "carried";
 /// What a window that ended as it opened leaves. It holds nothing.
 const OPENING_MARK_FILE: &str = "sessions.sqlite3.opening";
 
@@ -318,14 +321,16 @@ pub(crate) fn reap_stale_device_windows(
         if directory.saved && may_hold_unsent_text(&path, drafts) {
             continue;
         }
-        let mut removed_all = true;
+        let mut removed_all = remove_carried_files(&path).is_ok();
         // Reading it can have left files beside it that weren't listed.
         for name in KNOWN_WINDOW_DB_FILES {
+            if !removed_all {
+                break;
+            }
             if let Err(error) = fs::remove_file(path.join(name))
                 && error.kind() != io::ErrorKind::NotFound
             {
                 removed_all = false;
-                break;
             }
         }
         if removed_all && fs::remove_dir(&path).is_ok() {
@@ -335,14 +340,35 @@ pub(crate) fn reap_stale_device_windows(
     Ok(reaped)
 }
 
+fn remove_carried_files(window: &Path) -> io::Result<()> {
+    let directory = window.join(CARRIED_FILES_DIRECTORY);
+    let files = match fs::read_dir(&directory) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        files => files?,
+    };
+    for file in files {
+        fs::remove_file(file?.path())?;
+    }
+    fs::remove_dir(directory)
+}
+
+/// Whether `name` is that of a carried file, or of one half written.
+fn is_carried_file(name: &str) -> bool {
+    let name = (name.strip_prefix('.'))
+        .and_then(|name| name.strip_suffix(".cagents-new"))
+        .unwrap_or(name);
+    name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// How long a closed window is kept for what was typed in its chats and
 /// reviews, the same as a closed chat's draft is.
 const UNSENT_DRAFT_RETENTION: Duration =
     Duration::from_millis(crate::model::KeptChatDraft::RETENTION_MS.unsigned_abs());
 
-/// A private window directory with nothing in it but a window's databases.
+/// A private window directory with nothing in it but a window's databases and
+/// the files that go with them.
 struct WindowDirectory {
-    /// Whether it holds any of the databases' files.
+    /// Whether it holds any of those.
     saved: bool,
     /// When its window last wrote to it. Reading a database leaves its `-shm`
     /// file new, and an empty log where it had none, so theirs say nothing.
@@ -351,26 +377,26 @@ struct WindowDirectory {
 
 impl WindowDirectory {
     fn read(path: &Path, uid: libc::uid_t) -> Option<Self> {
-        let metadata = fs::symlink_metadata(path).ok()?;
-        if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
-            return None;
-        }
         let mut directory = Self {
             saved: false,
-            used: metadata.modified().ok(),
+            used: Self::used(path, uid)?,
         };
         for child in fs::read_dir(path).ok()? {
             let child = child.ok()?;
             let metadata = fs::symlink_metadata(child.path()).ok()?;
             let name = child.file_name();
+            let name = name.to_str()?;
+            if name == CARRIED_FILES_DIRECTORY {
+                directory.read_carried_files(&child.path(), uid)?;
+                continue;
+            }
             if !metadata.is_file()
                 || metadata.uid() != uid
-                || !KNOWN_WINDOW_DB_FILES.contains(&name.to_str()?)
+                || !KNOWN_WINDOW_DB_FILES.contains(&name)
             {
                 return None;
             }
             directory.saved |= name != OPENING_MARK_FILE;
-            let name = name.to_str()?;
             let left_by_a_reader =
                 name.ends_with("-shm") || (name.ends_with("-wal") && metadata.len() == 0);
             if !left_by_a_reader {
@@ -378,6 +404,30 @@ impl WindowDirectory {
             }
         }
         Some(directory)
+    }
+
+    /// When the private directory at `path` last changed.
+    fn used(path: &Path, uid: libc::uid_t) -> Option<Option<SystemTime>> {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        let private = metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o077 == 0;
+        private.then(|| metadata.modified().ok())
+    }
+
+    fn read_carried_files(&mut self, path: &Path, uid: libc::uid_t) -> Option<()> {
+        self.used = self.used.max(Self::used(path, uid)?);
+        for file in fs::read_dir(path).ok()? {
+            let file = file.ok()?;
+            let metadata = fs::symlink_metadata(file.path()).ok()?;
+            if !metadata.is_file()
+                || metadata.uid() != uid
+                || !is_carried_file(file.file_name().to_str()?)
+            {
+                return None;
+            }
+            self.saved = true;
+            self.used = self.used.max(metadata.modified().ok());
+        }
+        Some(())
     }
 
     /// Only single-use fresh device slots (`device-w*`) go with what they
@@ -1061,6 +1111,41 @@ mod tests {
                 28 * DAY
             ));
         }
+    }
+
+    /// They go with the window that carried them, and anything else beside
+    /// them stays.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn files_a_window_carried_go_with_it() {
+        let data = private_tempdir();
+        let runtime = private_tempdir();
+        let picture = "0f".repeat(32);
+        let window = |files: &[&str]| {
+            let directory = data
+                .path()
+                .join("windows")
+                .join(super::super::fresh_window_slot());
+            let carried = directory.join(CARRIED_FILES_DIRECTORY);
+            fs::create_dir_all(&carried).unwrap();
+            for directory in [&directory, &carried] {
+                fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            for file in files {
+                fs::write(carried.join(file), b"a picture").unwrap();
+            }
+            directory
+        };
+        let half = format!(".{picture}.cagents-new");
+        let reaped = [window(&[]), window(&[&picture, &half])];
+        let kept = window(&[&picture, "notes.txt"]);
+        let reap =
+            |age| reap_stale_device_windows(data.path(), runtime.path(), age, age, &[]).unwrap();
+        assert_eq!(reap(Duration::from_secs(3600)), 0);
+        assert_eq!(reap(Duration::ZERO), 2);
+        assert!(reaped.iter().all(|window| !window.exists()));
+        let carried = kept.join(CARRIED_FILES_DIRECTORY);
+        assert_eq!(fs::read_dir(carried).unwrap().count(), 2);
     }
 
     /// A review is saved in a table of its own, and one with nothing written

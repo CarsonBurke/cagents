@@ -440,6 +440,21 @@ fn reaper_allocation_failure_prevents_daemon_launch() {
     ));
 }
 
+/// A first start on a busy disk took 30 seconds and was reported as failed
+/// while the daemon went on starting.
+#[test]
+fn a_launched_daemon_has_longer_than_an_update_that_can_go_back() {
+    assert_eq!(
+        launched_daemon_timeout(STARTUP_BASE, false),
+        LAUNCHED_DAEMON_TIMEOUT
+    );
+    assert_eq!(launched_daemon_timeout(STARTUP_BASE, true), STARTUP_BASE);
+    let restoring = LAUNCHED_DAEMON_TIMEOUT * 2;
+    for updating in [false, true] {
+        assert_eq!(launched_daemon_timeout(restoring, updating), restoring);
+    }
+}
+
 #[test]
 fn failed_launch_releases_unused_reaper() {
     let (sender, receiver) = mpsc::sync_channel(1);
@@ -618,6 +633,39 @@ fn a_start_during_the_last_moments_of_a_stop_launches_again() {
     reap_handed_off_child(&receiver);
     // Still in its own scope: the scope launcher was not what failed.
     assert_eq!(attempts, [true, true]);
+}
+
+/// One that is launched while another holds the lease could only exit.
+#[test]
+fn a_daemon_that_holds_the_lease_without_answering_is_waited_for() {
+    let long = Duration::from_secs(10);
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let lease = hold_startup_lease(&socket);
+    assert!(matches!(
+        outwait_lease_holder(&socket, Duration::from_millis(50)),
+        Err(HostedTerminalStartError::HostReadyTimeout { .. })
+    ));
+
+    // It was starting.
+    let binding = socket.clone();
+    let starting = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        let listener = crate::descriptor::bind(&binding).unwrap();
+        answer_ready_hello(&mut accept_connection(&listener));
+    });
+    let client = outwait_lease_holder(&socket, long).unwrap().unwrap();
+    assert_eq!(client.proof(), &proof("restored"));
+    starting.join().unwrap();
+    std::fs::remove_file(&socket).unwrap();
+
+    // It was ending.
+    let ending = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        drop(lease);
+    });
+    assert!(outwait_lease_holder(&socket, long).unwrap().is_none());
+    ending.join().unwrap();
 }
 
 #[test]
@@ -1157,8 +1205,8 @@ fn a_daemon_that_leaves_what_a_newer_version_saved_is_named_for_it() {
 }
 
 /// An installation with one folder per version, each with its programs and,
-/// since versions say so, the protocol they speak.
-fn installation(versions: &[(&str, Option<u16>)]) -> (tempfile::TempDir, PathBuf) {
+/// since versions say so, the oldest and the newest protocol they speak.
+fn installation(versions: &[(&str, Option<(u16, u16)>)]) -> (tempfile::TempDir, PathBuf) {
     use std::{fs, os::unix::fs::PermissionsExt};
 
     let folder = tempfile::tempdir().unwrap();
@@ -1174,7 +1222,7 @@ fn installation(versions: &[(&str, Option<u16>)]) -> (tempfile::TempDir, PathBuf
         for program in ["cagents", "cagentsd"] {
             fs::write(tree.join("bin").join(program), program).unwrap();
         }
-        if let Some(protocol) = protocol {
+        if let Some((oldest, protocol)) = protocol {
             let hash = "0".repeat(64);
             let piece = serde_json::json!({"offset": 0, "size": 1, "sha256": hash});
             let files = ["bin/cagents", "bin/cagentsd"].map(|path| {
@@ -1183,7 +1231,7 @@ fn installation(versions: &[(&str, Option<u16>)]) -> (tempfile::TempDir, PathBuf
             });
             let list = serde_json::json!({"schema": 1, "product": "cagents", "version": version,
                 "target": "x86_64-unknown-linux-gnu", "source_commit": "0123abc",
-                "protocol": protocol, "files": files,
+                "protocol": protocol, "oldest_protocol": oldest, "files": files,
                 "pieces": {"name": "cagents.pieces", "size": 1, "sha256": hash}});
             let path = tree.join(crate::install::LIST_NAME);
             fs::write(path, serde_json::to_vec(&list).unwrap()).unwrap();
@@ -1192,12 +1240,40 @@ fn installation(versions: &[(&str, Option<u16>)]) -> (tempfile::TempDir, PathBuf
     (folder, root)
 }
 
+/// The installer holds the same fence the first time and over a version that
+/// works, which it goes back to.
+#[test]
+fn only_an_installation_with_another_version_can_go_back() {
+    use std::os::unix::fs::symlink;
+
+    let ours = crate::terminal_ipc::PROTOCOL_VERSION;
+    let (_folder, root) = installation(&[
+        ("0.2.20", Some((ours, ours))),
+        ("0.2.21", Some((ours, ours))),
+    ]);
+    let new = root.join("versions/0.2.21/bin/cagents");
+    symlink("versions/0.2.21", root.join("current")).unwrap();
+    assert!(!has_a_way_back(&new));
+    symlink("versions/0.2.20", root.join("previous")).unwrap();
+    assert!(has_a_way_back(&new));
+    // Tried before it is selected.
+    std::fs::remove_file(root.join("previous")).unwrap();
+    std::fs::remove_file(root.join("current")).unwrap();
+    symlink("versions/0.2.20", root.join("current")).unwrap();
+    assert!(has_a_way_back(&new));
+}
+
 #[test]
 fn an_installation_starts_its_selected_version_whichever_one_asks() {
     use std::{fs, os::unix::fs::symlink};
 
-    let ours = Some(crate::terminal_ipc::PROTOCOL_VERSION);
-    let (_folder, root) = installation(&[("0.2.20", ours), ("0.2.21", ours), ("0.2.22", ours)]);
+    let ours = crate::terminal_ipc::PROTOCOL_VERSION;
+    // The last one is newer and goes on answering programs of this version.
+    let (_folder, root) = installation(&[
+        ("0.2.20", Some((ours, ours))),
+        ("0.2.21", Some((ours, ours))),
+        ("0.2.22", Some((ours, ours + 1))),
+    ]);
     let daemon = |version: &str| root.join("versions").join(version).join("bin/cagentsd");
     let window = root.join("versions/0.2.20/bin/cagents");
     // Nothing is selected, so all that is left is the program that asks.
@@ -1230,11 +1306,13 @@ fn a_window_does_not_start_a_version_it_cannot_share_a_daemon_with() {
     };
 
     let ours = crate::terminal_ipc::PROTOCOL_VERSION;
+    let too_old = crate::terminal_ipc::OLDEST_PROTOCOL - 1;
     let (_folder, root) = installation(&[
+        ("0.2.18", Some((too_old, too_old))),
         ("0.2.19", None),
-        ("0.2.20", Some(ours)),
-        ("0.2.21", Some(ours + 1)),
-        ("0.2.22", Some(ours)),
+        ("0.2.20", Some((ours, ours))),
+        ("0.2.21", Some((ours + 1, ours + 1))),
+        ("0.2.22", Some((ours, ours))),
     ]);
     let program =
         |version: &str, name: &str| root.join("versions").join(version).join("bin").join(name);
@@ -1245,9 +1323,10 @@ fn a_window_does_not_start_a_version_it_cannot_share_a_daemon_with() {
     };
     let window = program("0.2.20", "cagents");
 
-    // The update that was installed beside this window speaks another protocol,
-    // or is from before versions said which.
-    for selected in ["0.2.21", "0.2.19"] {
+    // The update that was installed beside this window doesn't speak its
+    // protocol any more, or is from before versions said which. Or the person
+    // went back to one that is too old for this window.
+    for selected in ["0.2.21", "0.2.19", "0.2.18"] {
         select("current", selected);
         select("previous", "0.2.22");
         assert_eq!(

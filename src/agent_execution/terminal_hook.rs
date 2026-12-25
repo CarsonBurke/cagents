@@ -105,7 +105,7 @@ pub fn entry() -> bool {
 /// framed as one prompt when `take`, or only show it that the hook runs.
 fn ask(provider: Provider, take: bool, working: Option<bool>, deadline: Instant) -> Option<String> {
     let socket = crate::terminal_ipc::local_daemon_socket_path().ok()?;
-    let mut client = ControlClient::connect_before(&socket, deadline).ok()?;
+    let mut client = ControlClient::connect_through_takeover(&socket, Some(deadline)).ok()?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();

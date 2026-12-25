@@ -79,6 +79,117 @@ fn an_agent_name_matching_another_lineages_id_prefix_is_refused() {
     );
 }
 
+#[test]
+fn duplicate_agent_names_refuse_owned_and_unowned_ambiguity() {
+    use crate::agent_execution::{HostedSession, Submit};
+
+    let name = "host::agent_execution::mailbox::tests::duplicate_agent_names_refuse_owned_and_unowned_ambiguity";
+    if super::super::tests::isolated(name).is_some() {
+        return;
+    }
+    let (host, mut request, path) = super::super::tests::fixture();
+    let store = registry(&host).unwrap();
+    let mut store = store.lock().unwrap();
+    let bind = |store: &mut crate::host::model::Registry,
+                origin: &Origin,
+                request: &Submit,
+                id: TerminalId| {
+        let accepted = store.submit_agent(origin, request, 1).unwrap();
+        let recipe = crate::model::LaunchRecipe::shell(path.with_file_name("project")).unwrap();
+        store
+            .bind_agent(
+                accepted.agent.id,
+                None,
+                HostedSession::Chat(chat::Session {
+                    id,
+                    proof: None,
+                    terminal: None,
+                    native_continuity: Default::default(),
+                    owned_codex_listener: None,
+                    launch: chat::Launch {
+                        provider: crate::agent::Provider::Claude,
+                        recipe,
+                        session_id: None,
+                        draft_model: None,
+                    },
+                }),
+            )
+            .unwrap()
+    };
+
+    let parent_a = Origin::Child {
+        parent: Lineage("aaaa0000-0000-4000-8000-000000000001".parse().unwrap()),
+    };
+    let parent_b = Origin::Child {
+        parent: Lineage("bbbb0000-0000-4000-8000-000000000002".parse().unwrap()),
+    };
+    let first_session: TerminalId = "11111111-0000-4000-8000-000000000001".parse().unwrap();
+    let second_session: TerminalId = "22222222-0000-4000-8000-000000000002".parse().unwrap();
+    let third_session: TerminalId = "33333333-0000-4000-8000-000000000003".parse().unwrap();
+
+    request.name = Some("reviewer".into());
+    request.idempotency_key = "first".into();
+    let first = bind(&mut store, &parent_a, &request, first_session);
+    request.idempotency_key = "second".into();
+    let second = bind(&mut store, &parent_b, &request, second_session);
+
+    // Unowned caller sees ambiguity listing both IDs in sorted order; a caller
+    // owning exactly one of the duplicates resolves to its own agent.
+    let unowned = resolve(&store, &[], &Lineage, &Origin::User, "reviewer").unwrap_err();
+    let mut expected = [first.id, second.id];
+    expected.sort();
+    let listed = expected
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(
+        unowned,
+        format!("Agent name \"reviewer\" is ambiguous. Use an agent ID from {listed}")
+    );
+    assert_eq!(
+        resolve(&store, &[], &Lineage, &parent_a, " REVIEWER ").unwrap(),
+        Some(Lineage(first_session))
+    );
+    assert_eq!(
+        resolve(&store, &[], &Lineage, &parent_b, "reviewer").unwrap(),
+        Some(Lineage(second_session))
+    );
+
+    // If a store ever holds two open agents with the same name and owner,
+    // `send` must refuse as ambiguous rather than picking one arbitrarily.
+    request.name = Some("reviewer-second".into());
+    request.idempotency_key = "third".into();
+    let third = bind(&mut store, &parent_a, &request, third_session);
+    {
+        let db = rusqlite::Connection::open(store.path()).unwrap();
+        db.execute_batch("DROP INDEX agents_by_name;").unwrap();
+        db.execute(
+            "UPDATE agents SET record = json_set(record, '$.name', 'reviewer') WHERE id = ?1",
+            [third.id.to_string()],
+        )
+        .unwrap();
+    }
+
+    let owned_dup = resolve(&store, &[], &Lineage, &parent_a, "reviewer").unwrap_err();
+    let mut all = [first.id, second.id, third.id];
+    all.sort();
+    let all_listed = all
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(
+        owned_dup,
+        format!("Agent name \"reviewer\" is ambiguous. Use an agent ID from {all_listed}")
+    );
+    // The other owner still owns exactly one `reviewer` and resolves cleanly.
+    assert_eq!(
+        resolve(&store, &[], &Lineage, &parent_b, "reviewer").unwrap(),
+        Some(Lineage(second_session))
+    );
+}
+
 fn prompt_item(text: String) -> chat::Item {
     chat::Item {
         id: "courier-prompt".into(),
@@ -291,6 +402,8 @@ fn courier_requeues_a_claim_if_a_request_arrives_after_its_idle_scan() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
@@ -460,6 +573,8 @@ fn courier_keeps_delivery_after_actor_step_fails_with_queued_input() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
@@ -554,6 +669,8 @@ fn retained_idle_uncertainty_keeps_the_courier_claim_and_explicit_refusal_requeu
             limits: Mutex::default(),
             replanned: Mutex::default(),
             yielding: Mutex::default(),
+            readers: Mutex::default(),
+            started_ms: 0,
             continuations: Default::default(),
             scanned_generation: Mutex::new(None),
             scanned: Condvar::new(),
@@ -753,6 +870,8 @@ fn courier_survives_prune_and_delivery_panics_and_stops() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
@@ -863,6 +982,8 @@ fn atomic_account_cache_replacement_wakes_the_courier() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
         continuations: Default::default(),
         update_runtime: None,
         scanned_generation: Mutex::new(None),
@@ -947,6 +1068,8 @@ fn empty_courier_waits_for_an_event_instead_of_the_fallback_tick() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
@@ -1243,6 +1366,8 @@ impl Delivering {
             limits: Mutex::default(),
             replanned: Mutex::default(),
             yielding: Mutex::default(),
+            readers: Mutex::default(),
+            started_ms: 0,
             continuations: Default::default(),
             scanned_generation: Mutex::new(None),
             scanned: Condvar::new(),
@@ -2592,13 +2717,19 @@ fn a_sender_learns_how_its_message_reached_the_conversation() {
     fixture.actor.set_state("busy");
     let message = &fixture.messages[0];
     assert_eq!(
-        fixture.courier.hand_now(&fixture.host, message).unwrap(),
+        fixture
+            .courier
+            .hand_now(&fixture.host, message, None)
+            .unwrap(),
         None,
         "a turn that cannot be steered keeps it waiting"
     );
     fixture.actor.set_state("steerable");
     assert_eq!(
-        fixture.courier.hand_now(&fixture.host, message).unwrap(),
+        fixture
+            .courier
+            .hand_now(&fixture.host, message, None)
+            .unwrap(),
         Some((fixture.session, Taken::Steered))
     );
     assert_eq!(fixture.states(), fixture.all(State::Delivered));
@@ -2720,7 +2851,10 @@ fn a_sender_waits_briefly_for_a_steer_its_provider_takes_at_the_turns_next_step(
     fixture.actor.set_state("steer-late");
     let message = fixture.messages[0].clone();
     let started = Instant::now();
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert!(
         started.elapsed() < SENDING_WAIT + Duration::from_secs(1),
         "{:?}",
@@ -2750,7 +2884,10 @@ fn a_sender_whose_message_a_courier_pass_took_first_is_told_it_was_handed_over()
         .unwrap()
         .deliver_message(message.id, fixture.session, super::super::now())
         .unwrap();
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
     assert_eq!(told(&message, handed), HANDED);
     assert_eq!(fixture.actor.prompt_count(), 0);
@@ -2766,7 +2903,10 @@ fn a_sender_whose_message_a_courier_pass_took_first_is_told_it_was_handed_over()
         .unwrap()
         .deliver_message(message.id, fixture.session, super::super::now())
         .unwrap();
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
     assert_eq!(told(&message, handed), HANDED);
     assert_eq!(fixture.actor.prompt_count(), 1);
@@ -2790,7 +2930,10 @@ fn a_sender_is_told_of_no_arrival_the_courier_would_not_give() {
             clients: BTreeSet::new(),
         },
     );
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert_eq!(handed, None);
     assert_eq!(
         told(&message, handed),
@@ -2804,7 +2947,10 @@ fn a_sender_is_told_of_no_arrival_the_courier_would_not_give() {
     fixture.actor.set_state("steerable");
     fixture.hold_followups(true);
     assert_eq!(
-        fixture.courier.hand_now(&fixture.host, &message).unwrap(),
+        fixture
+            .courier
+            .hand_now(&fixture.host, &message, None)
+            .unwrap(),
         None
     );
     assert!(fixture.actor.steered_texts().is_empty());
@@ -2819,7 +2965,10 @@ fn a_sender_is_told_of_no_arrival_the_courier_would_not_give() {
         crate::chat::runtime::courier_tests::RequestRaceFixture::with_input_failure(true),
     );
     let message = fixture.messages[0].clone();
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
     assert_eq!(told(&message, handed), HANDED);
     assert_eq!(fixture.actor.prompt_count(), 1);
@@ -3034,6 +3183,94 @@ fn mail_for_a_linked_computers_session_reaches_it_while_that_computer_relays() {
     let relayed = answer("parse() fails on tabs");
     assert_eq!(relayed.reach, Reach::Inbox);
     assert!(relayed.message.wait_until_ms.is_some());
+}
+
+/// The message is tried again on every pass, so whoever can do something about
+/// it hears it once: a retry says nothing new.
+#[test]
+fn whoever_can_help_is_told_once_that_a_parked_conversation_stays_shut() {
+    use crate::agent_execution::HostedSession;
+
+    let name = "host::agent_execution::mailbox::tests::whoever_can_help_is_told_once_that_a_parked_conversation_stays_shut";
+    if super::super::tests::isolated(name).is_some() {
+        return;
+    }
+    let (host, request, path) = super::super::tests::fixture();
+    let store = registry(&host).unwrap();
+    let (lead, sender) = (Lineage(TerminalId::new()), Lineage(TerminalId::new()));
+    let child = TerminalId::new();
+    let agent = {
+        let mut store = store.lock().unwrap();
+        let origin = Origin::Child { parent: lead };
+        let agent = store.submit_agent(&origin, &request, 1).unwrap().agent.id;
+        let recipe = crate::model::LaunchRecipe::shell(path.with_file_name("project")).unwrap();
+        let session = HostedSession::Chat(chat::Session {
+            id: child,
+            proof: None,
+            terminal: None,
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            launch: chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe,
+                session_id: None,
+                draft_model: None,
+            },
+        });
+        store.bind_agent(agent, None, session).unwrap();
+        agent
+    };
+    let party = |lineage| Party {
+        lineage,
+        ..Party::user()
+    };
+    let told = |from: Option<Lineage>, recipient: Lineage| {
+        let message = Message {
+            id: MessageId::new(),
+            from: party(from),
+            to: party(Some(recipient)),
+            reply_to: None,
+            body: "Continue".into(),
+            wait_until_ms: None,
+            state: State::Pending,
+            created_ms: super::super::now(),
+        };
+        let kept = || {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            let mut rows = db
+                .prepare("SELECT id, recipient_lineage, body FROM messages")
+                .unwrap();
+            rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .collect::<Result<Vec<(String, Option<String>, String)>, _>>()
+                .unwrap()
+        };
+        let before = kept();
+        for _ in 0..2 {
+            tell_it_stays_shut(&store, &message, recipient).unwrap();
+        }
+        let mut new = kept();
+        new.retain(|row| !before.contains(row));
+        assert_eq!(new.len(), 1, "it is said once");
+        let (_, recipient, body) = new.remove(0);
+        (recipient, body)
+    };
+
+    // The agent that started it can close it, whoever sent the message.
+    let close = format!("`cagents agent close {agent}`");
+    for from in [None, Some(lead), Some(sender)] {
+        let (recipient, body) = told(from, Lineage(child));
+        assert_eq!(recipient, Some(lead.to_string()));
+        assert!(body.contains(&close), "{body}");
+    }
+    // Nobody started this one, so its sender hears that no answer comes.
+    let chat = Lineage(TerminalId::new());
+    let (recipient, body) = told(Some(sender), chat);
+    assert_eq!(recipient, Some(sender.to_string()));
+    assert!(body.contains("Go on without its answer"), "{body}");
+    let (recipient, body) = told(None, chat);
+    assert_eq!(recipient, None);
+    assert!(body.contains("open it again from Resume"), "{body}");
 }
 
 /// A linked computer is told of the sessions here over the relay it proved,

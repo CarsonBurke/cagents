@@ -2,7 +2,7 @@
 //! the prompts they are done with, the sessions answering is turned off for,
 //! and which built-in defaults were added.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeSet};
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -144,6 +144,14 @@ pub(crate) fn route<'a>(
         .min_by_key(|answerer| (answerer.scope, answerer.created_ms, answerer.id))
 }
 
+/// Live waiting prompts of an answerable session, with the open project its
+/// working directory belongs to (resolved outside the registry transaction).
+pub(crate) struct WaitingSession {
+    pub(crate) session: TerminalId,
+    pub(crate) project: Option<std::path::PathBuf>,
+    pub(crate) requests: Vec<chat::Request>,
+}
+
 /// A prompt one of them is done with, as kept across restarts.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Settled {
@@ -270,52 +278,171 @@ fn encode(value: &impl serde::Serialize) -> Result<String, String> {
     serde_json::to_string(value).map_err(|error| error.to_string())
 }
 
+fn prompt_answerers_in(db: &rusqlite::Connection) -> Result<Vec<Answerer>, String> {
+    let records: Vec<String> = db
+        .prepare_cached(
+            "SELECT record FROM automations
+             WHERE deleted_ms IS NULL AND enabled = 1
+               AND json_type(record, '$.definition.permission_prompt') IS NOT NULL",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(records
+        .iter()
+        .filter_map(|record| serde_json::from_str::<Automation>(record).ok())
+        .filter_map(Answerer::of)
+        .collect())
+}
+
+fn prompt_answering_automations_in(db: &rusqlite::Connection) -> Result<Vec<Uuid>, String> {
+    let ids: Vec<String> = db
+        .prepare_cached(
+            "SELECT id FROM automations
+             WHERE json_type(record, '$.definition.permission_prompt') IS NOT NULL",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()
+        })
+        .map_err(|error| error.to_string())?;
+    let mut ids: Vec<Uuid> = ids.iter().filter_map(|id| id.parse().ok()).collect();
+    // Compatibility with the Permission reviewer from before it was an
+    // automation: its sessions carry its old ID even when no automation
+    // row does, as before its built-in is added or after a downgrade.
+    if !ids.contains(&builtin::PERMISSION_REVIEWER_ID) {
+        ids.push(builtin::PERMISSION_REVIEWER_ID);
+    }
+    Ok(ids)
+}
+
+fn prompt_opt_outs_in(db: &rusqlite::Connection) -> Result<Vec<TerminalId>, String> {
+    let sessions: Vec<String> = db
+        .prepare_cached("SELECT session FROM automation_prompt_opt_outs ORDER BY session")
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(sessions
+        .iter()
+        .filter_map(|session| session.parse().ok())
+        .collect())
+}
+
+fn session_answers_prompts_in(
+    db: &rusqlite::Connection,
+    session: TerminalId,
+    own: &[Uuid],
+) -> Result<bool, String> {
+    Ok(
+        super::execution::agent_for_session_in(db, session)?.is_some_and(
+            |agent| matches!(agent.origin, Origin::Automation { id } if own.contains(&id)),
+        ),
+    )
+}
+
 impl Registry {
+    pub(crate) fn prompt_settled_generation(&self) -> u64 {
+        self.prompt_settled_generation
+    }
+
     /// Every automation that answers prompts now.
     pub(crate) fn prompt_answerers(&self) -> Result<Vec<Answerer>, String> {
-        let records: Vec<String> = self
-            .db
-            .prepare_cached(
-                "SELECT record FROM automations
-                 WHERE deleted_ms IS NULL AND enabled = 1
-                   AND json_type(record, '$.definition.permission_prompt') IS NOT NULL",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_map([], |row| row.get(0))?
-                    .collect::<rusqlite::Result<_>>()
-            })
-            .map_err(|error| error.to_string())?;
-        Ok(records
-            .iter()
-            .filter_map(|record| serde_json::from_str::<Automation>(record).ok())
-            .filter_map(Answerer::of)
-            .collect())
+        prompt_answerers_in(&self.db)
     }
 
     /// Every automation, removed or not, that has ever answered prompts: their
     /// agents' sessions are instructions, not the person's work.
     pub(crate) fn prompt_answering_automations(&self) -> Result<Vec<Uuid>, String> {
-        let ids: Vec<String> = self
-            .db
-            .prepare_cached(
-                "SELECT id FROM automations
-                 WHERE json_type(record, '$.definition.permission_prompt') IS NOT NULL",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_map([], |row| row.get(0))?
-                    .collect::<rusqlite::Result<_>>()
-            })
-            .map_err(|error| error.to_string())?;
-        let mut ids: Vec<Uuid> = ids.iter().filter_map(|id| id.parse().ok()).collect();
-        // Compatibility with the Permission reviewer from before it was an
-        // automation: its sessions carry its old ID even when no automation
-        // row does, as before its built-in is added or after a downgrade.
-        if !ids.contains(&builtin::PERMISSION_REVIEWER_ID) {
-            ids.push(builtin::PERMISSION_REVIEWER_ID);
+        prompt_answering_automations_in(&self.db)
+    }
+
+    /// Turns a permission-prompt automation on or off atomically with
+    /// settling the live waiting prompts that stay the person's across the
+    /// transition:
+    /// - Turning on settles waiting prompts covered by this automation that
+    ///   no already-enabled answerer covers yet.
+    /// - Turning off settles waiting prompts currently routed to this
+    ///   automation so a broader enabled answerer cannot take them over.
+    pub(crate) fn set_prompt_automation_enabled(
+        &mut self,
+        id: Uuid,
+        expected_revision: u64,
+        enabled: bool,
+        confirmed: bool,
+        waiting: &[WaitingSession],
+        now_ms: u64,
+    ) -> Result<Automation, String> {
+        if enabled && !confirmed {
+            return Err(crate::automations::CONFIRM_ENABLING.into());
         }
-        Ok(ids)
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let before = prompt_answerers_in(&tx)?;
+        let automation = super::automations::set_enabled_in(
+            &tx,
+            &self.validated_schema_cookie,
+            id,
+            expected_revision,
+            enabled,
+            None,
+            now_ms,
+        )?;
+        let mut settled_any = false;
+        if !waiting.is_empty() && automation.definition.when.answers_prompts() {
+            let own = prompt_answering_automations_in(&tx)?;
+            let opt_outs: BTreeSet<TerminalId> = prompt_opt_outs_in(&tx)?.into_iter().collect();
+            let newly_enabled = enabled.then(|| Answerer::of(automation.clone())).flatten();
+            for entry in waiting {
+                if session_answers_prompts_in(&tx, entry.session, &own)? {
+                    continue;
+                }
+                let lineage = super::lineage::lineage_in(&tx, entry.session)?
+                    .map_or(entry.session, |lineage| lineage.0);
+                if opt_outs.contains(&entry.session) || opt_outs.contains(&lineage) {
+                    continue;
+                }
+                let project = entry.project.as_deref();
+                let should_settle = if let Some(answerer) = &newly_enabled {
+                    answerer.covers(project) && route(&before, project).is_none()
+                } else if !enabled {
+                    route(&before, project).is_some_and(|winner| winner.id == id)
+                } else {
+                    false
+                };
+                if !should_settle {
+                    continue;
+                }
+                for request in &entry.requests {
+                    if request.only_a_person_answers() {
+                        continue;
+                    }
+                    settle_in(
+                        &tx,
+                        &Settled {
+                            session: entry.session,
+                            request_id: request.id.clone(),
+                            request: SettledRequest::of(request),
+                            at_ms: now_ms,
+                        },
+                    )?;
+                    settled_any = true;
+                }
+            }
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        if settled_any {
+            self.prompt_settled_generation = self.prompt_settled_generation.wrapping_add(1);
+        }
+        Ok(automation)
     }
 
     pub(crate) fn record_prompt_decision(&self, decision: &Decision) -> Result<(), String> {
@@ -448,19 +575,7 @@ impl Registry {
     }
 
     pub(crate) fn prompt_opt_outs(&self) -> Result<Vec<TerminalId>, String> {
-        let sessions: Vec<String> = self
-            .db
-            .prepare_cached("SELECT session FROM automation_prompt_opt_outs ORDER BY session")
-            .and_then(|mut statement| {
-                statement
-                    .query_map([], |row| row.get(0))?
-                    .collect::<rusqlite::Result<_>>()
-            })
-            .map_err(|error| error.to_string())?;
-        Ok(sessions
-            .iter()
-            .filter_map(|session| session.parse().ok())
-            .collect())
+        prompt_opt_outs_in(&self.db)
     }
 
     /// Turns answering prompts off, or back on, for the lineage `session`.
@@ -474,6 +589,62 @@ impl Registry {
             .execute(statement, [session.to_string()])
             .map(drop)
             .map_err(|error| error.to_string())
+    }
+
+    /// Turns prompt answering back on for `session`'s lineage atomically with
+    /// settling any live waiting prompts of sessions in that lineage so
+    /// prompts waiting while opted out stay the person's.
+    pub(crate) fn opt_in_session_prompts(
+        &mut self,
+        session: TerminalId,
+        waiting: &[(TerminalId, Vec<chat::Request>)],
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let lineage =
+            super::lineage::lineage_in(&tx, session)?.map_or(session, |lineage| lineage.0);
+        let removed = tx
+            .execute(
+                "DELETE FROM automation_prompt_opt_outs WHERE session = ?1",
+                [lineage.to_string()],
+            )
+            .map_err(|error| error.to_string())?;
+        let mut settled_any = false;
+        if removed > 0 && !waiting.is_empty() {
+            let own = prompt_answering_automations_in(&tx)?;
+            for (waiting_session, requests) in waiting {
+                let waiting_lineage = super::lineage::lineage_in(&tx, *waiting_session)?
+                    .map_or(*waiting_session, |lineage| lineage.0);
+                if waiting_lineage != lineage
+                    || session_answers_prompts_in(&tx, *waiting_session, &own)?
+                {
+                    continue;
+                }
+                for request in requests {
+                    if request.only_a_person_answers() {
+                        continue;
+                    }
+                    settle_in(
+                        &tx,
+                        &Settled {
+                            session: *waiting_session,
+                            request_id: request.id.clone(),
+                            request: SettledRequest::of(request),
+                            at_ms: now_ms,
+                        },
+                    )?;
+                    settled_any = true;
+                }
+            }
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        if settled_any {
+            self.prompt_settled_generation = self.prompt_settled_generation.wrapping_add(1);
+        }
+        Ok(())
     }
 
     /// Whether the built-in `key` was ever added, whether or not the person
@@ -530,6 +701,7 @@ impl Registry {
             decision.automation.get_or_insert(automation.id);
             record_decision(&tx, &decision)?;
         }
+        let has_legacy_settled = !legacy.settled.is_empty();
         for settled in &legacy.settled {
             settle_in(&tx, settled)?;
         }
@@ -553,6 +725,9 @@ impl Registry {
             )?;
         }
         tx.commit().map_err(|error| error.to_string())?;
+        if has_legacy_settled {
+            self.prompt_settled_generation = self.prompt_settled_generation.wrapping_add(1);
+        }
         Ok(automation)
     }
 

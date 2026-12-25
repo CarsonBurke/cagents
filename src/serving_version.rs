@@ -17,10 +17,9 @@
 use crate::{
     pinned_process::peer_credentials,
     terminal_ipc::{
-        OLDEST_PROTOCOL, PROTOCOL_VERSION,
         any_version::{Ask, HELLO, Hello, ask_on},
         client_session::connect_until,
-        local_daemon_socket_path,
+        local_daemon_socket_path, shares_a_protocol,
     },
     user_runtime::current_uid,
 };
@@ -61,9 +60,9 @@ pub fn cli(wait: Duration) -> Option<PathBuf> {
 
 fn other_cli(hello: &Hello, own: &Path) -> Option<PathBuf> {
     // A service that doesn't name its number hasn't said that it can't read
-    // this one's. Of two that share one, the newer side speaks the older's.
+    // this one's.
     if hello.protocol == 0
-        || (hello.oldest_protocol <= PROTOCOL_VERSION && OLDEST_PROTOCOL <= hello.protocol)
+        || shares_a_protocol(&(hello.oldest_protocol.into()..=hello.protocol.into()))
     {
         return None;
     }
@@ -85,6 +84,7 @@ pub fn become_cli(cli: &Path, arguments: impl IntoIterator<Item = impl AsRef<OsS
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal_ipc::{OLDEST_PROTOCOL, PROTOCOL_VERSION};
 
     #[test]
     fn another_version_runs_only_when_the_service_cannot_read_this_one() {

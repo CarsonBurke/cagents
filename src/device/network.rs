@@ -1,5 +1,11 @@
 //! `cagents network`: answers another computer about the cagents installed
-//! here; see [`crate::install::network`].
+//! here, and asks a device about its own; see [`crate::install::network`].
+
+#[cfg(feature = "host")]
+mod call;
+
+#[cfg(feature = "host")]
+pub use call::{Call, Ended, Heard};
 
 use super::find_runtime_directory;
 use crate::{

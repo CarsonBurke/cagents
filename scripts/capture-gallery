@@ -449,10 +449,13 @@ run_capture_local() {
         "$native_evidence_bin" --task "$task" "$@"
     }
 
+    CLEANUP_LOCAL_TASK=$task
     cleanup_local() {
         local status=$?
         trap - EXIT
-        "$native_evidence_bin" --task "$task" stop >/dev/null 2>&1 || :
+        if [ -n "${CLEANUP_LOCAL_TASK:-}" ]; then
+            "$native_evidence_bin" --task "$CLEANUP_LOCAL_TASK" stop >/dev/null 2>&1 || :
+        fi
         exit "$status"
     }
     trap cleanup_local EXIT
@@ -898,7 +901,16 @@ run_capture_local() {
         for attempt in $(seq 15); do
             sleep 2
             park_pointer
-            row=$(locate_text 'New channel|invoice|rounding drift')
+            row=$(
+                {
+                    evidence drive observe 2>/dev/null |
+                        grep -E -- 'New channel|invoice|rounding drift' |
+                        grep -vE -- '\bDelete\b' |
+                        head -1 |
+                        sed -E 's/^ *\[[a-z][0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
+                        awk 'NF == 4 {printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}'
+                } || true
+            )
             if [ -n "$row" ]; then
                 evidence drive click "$row" >/dev/null 2>&1 || :
                 sleep 2

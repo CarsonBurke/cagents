@@ -401,7 +401,7 @@ async fn the_settings_list_the_projects_and_every_other_folder_answered_for() {
         ordinal: 1,
     });
     let listed = |app: &Cagents| -> Vec<_> {
-        listed_projects(&app.workspace_model.projects, &app.settings)
+        listed_projects(&app.workspace_model.projects, &app.settings, true)
             .into_iter()
             .map(|answer| (answer.name, answer.trusted, answer.off_with))
             .collect()
@@ -409,11 +409,18 @@ async fn the_settings_list_the_projects_and_every_other_folder_answered_for() {
     assert_eq!(
         listed(&fixture.app),
         [
-            ("/work/part".to_owned(), true, None),
-            ("bare (worktrees only)".to_owned(), false, None),
-            ("example".to_owned(), false, None)
+            ("/work/part".to_owned(), Some(true), None),
+            // It can't be looked at, so nothing is claimed of it.
+            ("bare (worktrees only)".to_owned(), Some(false), None),
+            ("example".to_owned(), None, None)
         ]
     );
+    let unread = listed_projects(
+        &fixture.app.workspace_model.projects,
+        &fixture.app.settings,
+        false,
+    );
+    assert!(unread.iter().all(|answer| answer.trusted.is_some()));
     // One in a folder that is off is off with it, unless it has its own yes.
     let repository = fixture.app.workspace_model.projects[0].repository.clone();
     let folder = crate::workspace_model::primary_checkout(&repository)
@@ -429,13 +436,49 @@ async fn the_settings_list_the_projects_and_every_other_folder_answered_for() {
         example(&fixture.app),
         (
             "example".to_owned(),
-            false,
+            Some(false),
             Some(project_trust::shown(folder))
         )
     );
     let answers = &mut fixture.app.settings.project_trust;
     answers.insert(repository.to_string_lossy().into_owned(), true);
-    assert_eq!(example(&fixture.app), ("example".to_owned(), true, None));
+    assert_eq!(
+        example(&fixture.app),
+        ("example".to_owned(), Some(true), None)
+    );
+    // Without an answer, trusting by itself still counts.
+    fixture.app.settings.project_trust.clear();
+    fixture.app.settings.trust_projects_in_chats = true;
+    assert_eq!(
+        example(&fixture.app),
+        ("example".to_owned(), Some(true), None)
+    );
+}
+
+#[tokio::test]
+async fn one_press_in_the_settings_answers_for_a_project_either_way() {
+    for trusted in [true, false] {
+        let mut fixture = Fixture::new(false).await;
+        let project = fixture.checkout.repository.to_string_lossy().into_owned();
+        let saving = fixture.app.update(Message::TrustProject {
+            project: project.clone(),
+            trusted,
+        });
+        for message in messages(saving).await {
+            if matches!(message, Message::SettingsSaved { .. }) {
+                drop(fixture.app.update(message));
+            }
+        }
+        assert_eq!(fixture.saved_answer(), Some(trusted));
+        let listed = listed_projects(
+            &fixture.app.workspace_model.projects,
+            &fixture.app.settings,
+            true,
+        );
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].project, project);
+        assert_eq!(listed[0].trusted, Some(trusted));
+    }
 }
 
 /// From the message box the keyboard goes to the answer that allows nothing,
