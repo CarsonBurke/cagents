@@ -37,6 +37,24 @@ fn command() -> clap::Command {
                 .value_parser(clap::value_parser!(u32)),
         )
         .arg(
+            clap::Arg::new("try-out")
+                .long("try-out")
+                .value_name("DIR")
+                .help(
+                    "Say in one line of JSON whether this version can use what is saved here, \
+                     tried on copies in DIR, which must be empty, then exit. The daemon that \
+                     runs goes on, and the copies stay for --back.",
+                )
+                .value_parser(clap::value_parser!(std::path::PathBuf)),
+        )
+        .arg(
+            clap::Arg::new("back")
+                .long("back")
+                .requires("try-out")
+                .action(clap::ArgAction::SetTrue)
+                .help("Try the copies in DIR as another version left them there"),
+        )
+        .arg(
             clap::Arg::new("ceditor-notifications")
                 .long(cagents::instance::CEDITOR_NOTIFICATION_ARGUMENT.trim_start_matches("--"))
                 .hide(true)
@@ -120,6 +138,19 @@ fn main() -> std::process::ExitCode {
                 eprintln!("cagentsd: {error}");
                 std::process::ExitCode::FAILURE
             }
+        };
+    }
+    if let Some(directory) = matches.get_one::<std::path::PathBuf>("try-out") {
+        let outcome = if matches.get_flag("back") {
+            cagents_host::host::try_back(directory)
+        } else {
+            cagents_host::host::try_out(directory)
+        };
+        println!("{outcome}");
+        return if outcome.ok {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
         };
     }
     if matches.get_flag("stored-schema") {

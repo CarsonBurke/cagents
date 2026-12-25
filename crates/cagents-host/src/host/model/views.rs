@@ -654,7 +654,7 @@ fn place_agent(
          WHERE id=?1",
         params![
             agent.id.to_string(),
-            serde_json::to_string(&agent).map_err(|error| error.to_string())?
+            super::records::agent_over_stored(db, &agent)?
         ],
     )
     .map_err(|error| error.to_string())?;
@@ -1974,6 +1974,8 @@ fn record_scope_removal(
     if db.is_autocommit() {
         return Err("Scope removal requires the canonical view transaction".into());
     }
+    // Its panes go with it, so none may go unnamed.
+    store::require_readable(db, scope)?;
     let Some(before) = store::read_stored(db, scope)? else {
         return Ok(());
     };

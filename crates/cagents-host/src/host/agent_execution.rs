@@ -11,7 +11,7 @@ use super::{
 use crate::{
     agent_execution::{
         AcceptanceError, Accepted, Agent, Authority, Destination, HostedSession, Interrupted,
-        Lineage, Origin, Run, Spec, Start, State, Submit, Surface, Update,
+        Lineage, Origin, Run, Spec, Start, State, Submit, Surface, Update, WAITS_FOR_NEWER,
     },
     chat::{self, Command, PromptMode, runtime::Rejection},
     model::{AgentId, RunId, TerminalId},
@@ -41,6 +41,7 @@ pub(super) use directory::fixture_chat;
 pub(super) use directory::{
     Live, everything_live, live_session, live_sessions, named, standings_of, tally,
 };
+pub(super) mod holds;
 pub(super) mod mailbox;
 pub(super) mod observations;
 pub(super) mod owed_modes;
@@ -3545,10 +3546,17 @@ fn note_takeover(registry: &Registry, run: &mut Run) -> Result<(), String> {
 }
 
 /// Tells whoever reads an unfinished `run` that it was cut off and cagents has
-/// it go on by itself. One that ended says so in its result.
+/// it go on by itself, or that it waits for a newer version of cagents. One
+/// that ended says in its result that it was cut off.
 fn note_cut(registry: &Registry, run: &mut Run) -> Result<(), String> {
-    if let Some(cut) = registry.agent_run_cut(run.id)? {
-        let said = cut.said(&crate::moment::Calendar::now());
+    let said = if run.state == State::Accepted && registry.agent_run_waits_for_newer(run.id)? {
+        Some(WAITS_FOR_NEWER.into())
+    } else {
+        registry
+            .agent_run_cut(run.id)?
+            .map(|cut| cut.said(&crate::moment::Calendar::now()))
+    };
+    if let Some(said) = said {
         run.result.diagnostic = Some(match run.result.diagnostic.take() {
             Some(other) => format!("{other}\n{said}"),
             None => said,
@@ -4876,9 +4884,11 @@ pub(super) fn process(
                 registry
                     .agents(Some(&origin))?
                     .into_iter()
-                    .map(|agent| {
-                        let (run, state) = registry.standing_agent_run_state(agent.id)?;
-                        Ok(Summary { agent, run, state })
+                    .filter_map(|agent| {
+                        // One that is over in a state this version has no word
+                        // for is left out, as the reply can't say so.
+                        let standing = registry.standing_agent_run_state(agent.id).transpose()?;
+                        Some(standing.map(|(run, state)| Summary { agent, run, state }))
                     })
                     .collect::<Result<Vec<_>, String>>()?
             };
@@ -5858,11 +5868,11 @@ pub(in crate::host) fn losses(
         let Some(why) = unfinished.lost(session) else {
             continue;
         };
-        let (_, state) = registry
+        let standing = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .standing_agent_run_state(agent.id)?;
-        if state.is_terminal() {
+        if standing.is_some_and(|(_, state)| state.is_terminal()) {
             losses.push(crate::terminal_ipc::named::AgentLost {
                 agent: agent.id,
                 why,

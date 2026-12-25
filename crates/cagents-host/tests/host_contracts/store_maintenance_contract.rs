@@ -119,14 +119,14 @@ fn inherited_store_maintenance_forwards_reservation_to_matched_daemon() {
     }
 }
 
-struct WorkspaceDaemon;
+pub(super) struct WorkspaceDaemon;
 
 fn daemon_log() -> String {
     fs::read_to_string("fixture-daemon.log").unwrap_or_default()
 }
 
 impl WorkspaceDaemon {
-    fn start(
+    pub(super) fn start(
         guard: Option<&UiUpdateGuard>,
         candidate: bool,
         lease: Option<&LeaseHandoff>,
@@ -448,7 +448,7 @@ fn a_failed_strip_repair_keeps_the_managed_workspace_usable() {
     assert_eq!(receipt["outcome"]["state"], "usable");
 }
 
-fn install_claude_fixture(root: &Path) -> (PathBuf, PathBuf) {
+pub(super) fn install_claude_fixture(root: &Path) -> (PathBuf, PathBuf) {
     let bin = root.join("bin");
     let provider = bin.join("claude");
     let config = root.join("home/.claude");
@@ -502,7 +502,7 @@ fn retained_chat(root: &Path, socket: &Path) -> ClientHandle {
     chat
 }
 
-fn start_managed_chat(client: &mut ControlClient, directory: &Path) -> Agent {
+pub(super) fn start_managed_chat(client: &mut ControlClient, directory: &Path) -> Agent {
     let request = |operation| ClientRequest::Agent {
         authority: Authority::default(),
         operation,
@@ -663,7 +663,7 @@ fn newly_confirmed_chat(client: &mut ControlClient) -> chat::Session {
     }
 }
 
-fn confirmed_chat(client: &mut ControlClient) -> chat::Session {
+pub(super) fn confirmed_chat(client: &mut ControlClient) -> chat::Session {
     let chat = listed_chat(client);
     assert!(
         chat.launch.session_id.is_some(),
@@ -749,7 +749,7 @@ fn start_terminal(client: &mut ControlClient, root: &Path) -> TerminalId {
     terminal
 }
 
-fn holder_owner(
+pub(super) fn holder_owner(
     id: TerminalId,
     kind: holder_registry::Kind,
 ) -> Result<Option<holder_registry::Record>, String> {
