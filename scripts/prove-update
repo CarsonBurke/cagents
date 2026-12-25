@@ -915,10 +915,12 @@ class Proof(torture.TortureRun):
         """Each of them is still in it, as its provider sees it. Returns how many are."""
         tokens = self.send_all("still", {name: "steps=1 sleep=0.1" for name in self.modes}, kill_index)
         found = self.started_in(tokens, self.options.hold + 60.0)
-        for name in self.modes:
+        # A chat whose prompt was refused has that failure already, and nothing to wait for.
+        for name in tokens:
             if name not in found:
                 self.record_failure("prompt_stuck", "chats", f"{name}, {'idle' if name in self.idle else 'at work'} "
-                                    f"during the switch: its next prompt wasn't done after {self.options.hold + 60} s",
+                                    f"during the switch and changed to {self.modes[name]}: "
+                                    f"its next prompt wasn't done after {self.options.hold + 60} s",
                                     kill_index=kill_index)
             elif found[name] != self.modes[name]:
                 self.record_failure(
