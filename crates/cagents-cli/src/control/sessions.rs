@@ -1277,7 +1277,7 @@ pub(super) fn allowance(
                 // Every window it read has reset since, so what is left now
                 // is not known until it is read again.
                 _ if RemainingWindow::refilled(remaining) => "reset since last read",
-                _ => "allowance unknown",
+                _ => "usage limit unknown",
             }
             .into(),
             None,

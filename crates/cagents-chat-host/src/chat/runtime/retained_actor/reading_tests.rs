@@ -358,6 +358,32 @@ fn what_changed_is_read_whole_or_asked_for_again() {
 }
 
 #[test]
+fn the_newest_messages_never_cost_the_end_they_come_with() {
+    #[derive(serde::Deserialize)]
+    struct Published {
+        #[serde(default, deserialize_with = "super::newest")]
+        newest: Option<Newest>,
+    }
+    let read = |told: Value| {
+        serde_json::from_str::<Published>(&told.to_string())
+            .unwrap()
+            .newest
+    };
+    let snapshot: Snapshot = super::read(waiting_snapshot()).unwrap();
+    let left = Newest::of(snapshot.clone());
+    let mut told = serde_json::to_value(&left).unwrap();
+    assert_eq!(read(json!({"newest": told})), Some(left));
+    assert_eq!(read(json!({})), None);
+    assert_eq!(read(json!({"newest": null})), None);
+
+    told["items"][0]["content"] = json!({"Hologram": {"depth": 3}});
+    let shown = read(json!({"newest": told})).unwrap().shown_in(&snapshot);
+    assert_ne!(shown.items.first(), snapshot.items.first());
+    assert_eq!(shown.items.last(), snapshot.items.last());
+    assert_eq!(read(json!({"newest": "all of them"})), None);
+}
+
+#[test]
 fn what_says_who_a_helper_is_is_never_left_out() {
     let state = answers(RELEASED[0].1, "asks")["state"].clone();
     for (part, value) in [

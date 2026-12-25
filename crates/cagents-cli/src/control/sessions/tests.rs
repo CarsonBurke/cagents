@@ -1425,7 +1425,7 @@ fn an_account_phrase_says_when_its_reading_is_stale_or_missing() {
     unknown.label = None;
     assert_eq!(
         account_phrase(&unknown, 0),
-        "claude/system: allowance unknown"
+        "claude/system: usage limit unknown"
     );
     unknown.status = Some(cagents::account::UsageStatus::NeedsLogin);
     assert_eq!(account_phrase(&unknown, 0), "claude/system: needs sign-in");
@@ -1441,17 +1441,17 @@ fn an_account_phrase_shows_its_label_as_a_listing_does() {
     labelled.label = Some("team\n\u{202E}plan\u{200B}".into());
     assert_eq!(
         account_phrase(&labelled, 0),
-        "claude team plan: allowance unknown"
+        "claude team plan: usage limit unknown"
     );
     labelled.label = Some("Team plan shared with the design group".into());
     assert_eq!(
         account_phrase(&labelled, 0),
-        "claude Team plan shared with t…: allowance unknown"
+        "claude Team plan shared with t…: usage limit unknown"
     );
     labelled.label = Some("\u{200B} \t".into());
     assert_eq!(
         account_phrase(&labelled, 0),
-        "claude/system: allowance unknown"
+        "claude/system: usage limit unknown"
     );
 }
 
