@@ -2189,6 +2189,36 @@ fn submitting_during_a_rate_limit_says_until_when() {
     }
 }
 
+/// The time a rate limit named is over by the time the read after it fails.
+#[test]
+fn a_refused_submission_names_no_time_that_is_over() {
+    for discussion in [false, true] {
+        let mut state = ready();
+        state.target.as_mut().unwrap().repository =
+            GitHubRepoKey::new("submit-after-the-limit.invalid", None, "o", "r").unwrap();
+        state.discussion.submit_error = Some(format!("{UNREAD} Retrying at 9:00."));
+        let (generation, load) = (state.generation, state.load_generation);
+        let lost = "The connection was lost.";
+        drop(if discussion {
+            state.update_discussion(Action::Loaded {
+                generation,
+                load,
+                result: Err(lost.into()),
+            })
+        } else {
+            state.update_inner(super::super::Action::Loaded {
+                generation,
+                load,
+                result: Err(lost.into()),
+            })
+        });
+        assert_eq!(
+            state.discussion.submit_error,
+            Some(format!("{UNREAD} {lost}"))
+        );
+    }
+}
+
 #[test]
 fn a_refused_comment_keeps_its_notice_through_the_reload_it_starts() {
     let mut state = ready();

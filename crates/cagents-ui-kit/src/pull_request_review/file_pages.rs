@@ -79,6 +79,26 @@ pub(super) fn matches_context(page: &PullRequestFilePage, context: &ReviewContex
         && page.viewer == context.viewer
 }
 
+/// Takes `page`, read after the base branch moved on, as one of the review at
+/// `context` if its changes still start from `merge_base`: that leaves its
+/// files and their marks as they are.
+fn on_shown_base(
+    api: &dyn GitHubReviewApi,
+    key: &PullRequestKey,
+    mut page: PullRequestFilePage,
+    context: &ReviewContext,
+    merge_base: &Oid,
+    cancellation: &CancellationToken,
+) -> Result<PullRequestFilePage, crate::github::GitHubError> {
+    if page.base_oid != context.base_oid && page.head_oid == context.head_oid {
+        let start = api.review_merge_base(key, &page.base_oid, &page.head_oid, cancellation)?;
+        if start == merge_base.as_str() {
+            page.base_oid.clone_from(&context.base_oid);
+        }
+    }
+    Ok(page)
+}
+
 /// Why a file page is requested.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PageRead {
@@ -205,6 +225,8 @@ impl State {
                 if !revalidation && self.pages.cursor.is_none() {
                     for file in &mut self.files {
                         if file.sync == ViewedSync::Unknown {
+                            // Nor does GitHub have a mark for it.
+                            file.viewed = false;
                             file.sync = ViewedSync::Unlisted;
                         }
                     }
@@ -215,6 +237,7 @@ impl State {
                 // A successful page read settles the stale marks for its
                 // cursor even if GitHub no longer lists some of their paths.
                 self.pages.revalidate.retain(|_, origin| *origin != cursor);
+                self.clear_answered_mark();
                 self.cache_dirty = true;
                 if self.landing.is_some() {
                     self.land();
@@ -314,6 +337,10 @@ impl State {
         else {
             return ActionTask::none();
         };
+        let (Some(context), Some(range)) = (&self.context, &self.range) else {
+            return ActionTask::none();
+        };
+        let (context, merge_base) = (context.clone(), range.merge_base.clone());
         let revalidation = read != PageRead::Next;
         if !revalidation && self.pages.seen.len() >= 99 {
             self.pages.error =
@@ -339,6 +366,16 @@ impl State {
                 let request_cursor = cursor.clone();
                 let result = tokio::task::spawn_blocking(move || {
                     api.pull_request_file_page(&key, Some(&request_cursor), &cancellation)
+                        .and_then(|page| {
+                            on_shown_base(
+                                api.as_ref(),
+                                &key,
+                                page,
+                                &context,
+                                &merge_base,
+                                &cancellation,
+                            )
+                        })
                         .map(Arc::new)
                         .map_err(|error| error.to_string())
                 })
@@ -646,6 +683,48 @@ mod tests {
         answer(&mut state, vec![remote_file("file-0105.rs", true)], "me");
         assert!(state.files[105].viewed);
         assert_eq!(state.files[105].sync, ViewedSync::Settled);
+    }
+
+    /// The base branch moving on changes neither the files nor their marks,
+    /// unless the changes then start from another commit.
+    #[tokio::test]
+    async fn a_page_read_after_the_base_moved_on_is_taken() {
+        use cosmic::iced::futures::StreamExt;
+
+        for (start, taken) in [("c", true), ("e", false)] {
+            let mut state = thousand_files();
+            let context = state.context.clone().unwrap();
+            let api = ScriptedApi::new();
+            *api.merge_base.lock().unwrap() = Some(start.repeat(40));
+            *api.page.lock().unwrap() = Some(PullRequestFilePage {
+                files: vec![remote_file("file-0105.rs", true)],
+                next_cursor: None,
+                viewer: context.viewer,
+                pull_request_id: context.pull_request_id,
+                head_oid: context.head_oid,
+                base_oid: "d".repeat(40),
+            });
+            state.api = Arc::new(api);
+            let mut answers = iced::runtime::task::into_stream(state.load_file_page(true)).unwrap();
+            while let Some(effect) = answers.next().await {
+                if let iced::runtime::Action::Output(answer) = effect {
+                    drop(state.update_inner(answer));
+                }
+            }
+            assert_eq!(state.files[105].viewed, taken);
+            assert_eq!(state.pages.error.is_none(), taken);
+        }
+    }
+
+    #[test]
+    fn a_file_github_does_not_list_counts_as_not_viewed() {
+        let mut state = thousand_files();
+        // As a mark that couldn't be confirmed leaves it.
+        state.files[999].viewed = true;
+        drop(state.update(Action::FilePage(PageAction::More)));
+        answer(&mut state, vec![remote_file("file-0105.rs", true)], "me");
+        assert_eq!(state.files[999].sync, ViewedSync::Unlisted);
+        assert!(!state.files[999].viewed);
     }
 
     #[tokio::test]

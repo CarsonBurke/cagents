@@ -670,7 +670,7 @@ impl State {
             // Several are summed up once all of them are answered.
             if let [(path, sent, ViewedOutcome::NotApplied(message))] = &results[..] {
                 let said = refused_mark(path, *sent, message);
-                self.refused_since(number, Pressed::Mark(path.clone()), said);
+                self.refused_since(number, Pressed::Mark(path.clone(), *sent), said);
             }
             return;
         }
@@ -691,7 +691,7 @@ impl State {
                     ViewedOutcome::NotApplied(message) => {
                         if index.is_some_and(|index| self.files[index].viewed == sent) {
                             let said = refused_mark(&path, sent, &message);
-                            self.keep_notice(Pressed::Mark(path.clone()), said);
+                            self.keep_notice(Pressed::Mark(path.clone(), sent), said);
                             if let Some(before) = self.before_mark.remove(&path) {
                                 self.know(&path, before);
                             }
