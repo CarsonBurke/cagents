@@ -851,6 +851,15 @@ impl WorktreePathIndex {
             .find_map(|ancestor| self.first_row(ancestor))
     }
 
+    /// The path, project and row, a project folder's or a worktree's,
+    /// nearest above `directory`.
+    fn row_above<'a>(&self, directory: &'a Path) -> Option<(&'a Path, ProjectId, WorktreeId)> {
+        directory.ancestors().find_map(|ancestor| {
+            self.first_row(ancestor)
+                .map(|(project, row)| (ancestor, project, row))
+        })
+    }
+
     /// The project and listed checkout, a project folder or a worktree,
     /// nearest above `directory`.
     pub(super) fn checkout_of<'a>(&self, directory: &'a Path) -> Option<(ProjectId, &'a Path)> {
@@ -2268,8 +2277,9 @@ impl Cagents {
     /// holds, such as one whose project has since closed, is named by its
     /// path once the project showing the pane has listed its own rows, so a
     /// list still loading never marks a pane that works at home. A folder has
-    /// no rows to wait for. `None` for a pane working in the project it is shown in, and for a sign-in, an
-    /// install or a clone, whose work is not in the folder they run in.
+    /// no rows to wait for. `None` for a pane working in the project it is
+    /// shown in, and for a sign-in, an install or a clone, whose work is not
+    /// in the folder they run in.
     pub(super) fn pane_works_elsewhere(
         &self,
         card: &CardState,
@@ -2292,15 +2302,30 @@ impl Cagents {
                 .worktree_paths
                 .project_of(self.durable.card_scopes.get(&card.id)?)?,
         };
-        let found = directory.ancestors().find_map(|at| {
+        let listed = self.worktree_paths.row_above(directory);
+        // A shell may report its directory through a symbolic link, while
+        // rows are listed by their real paths.
+        let resolved = if listed.is_none() {
+            self.known_worktree_roots
+                .cached_canonical(directory, crate::device::is_remote())
+        } else {
+            None
+        };
+        let found = listed.or_else(|| {
             self.worktree_paths
-                .first_row(at)
-                .map(|(project, row)| (at, project, row))
+                .row_above(resolved.as_ref()?.as_deref()?)
         });
         let Some((at, project, row)) = found else {
+            // A pane filed nowhere else may be at home through a link that
+            // isn't resolved yet.
+            if resolved.is_none() && !self.durable.card_scopes.contains_key(&card.id) {
+                return None;
+            }
             let home = self.sidebar_model.project(shown_in)?;
+            let is_folder = home.kind == ProjectKind::Folder;
             let outside = home.unreachable.is_none()
-                && (home.kind == ProjectKind::Folder || !home.worktrees.is_empty())
+                && (is_folder || !home.worktrees.is_empty())
+                && !(is_folder && directory.starts_with(&home.repository))
                 && !home
                     .worktrees
                     .iter()
