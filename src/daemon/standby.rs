@@ -595,6 +595,8 @@ impl Drop for Parked {
 #[cfg(feature = "host")]
 pub struct Activated {
     channel: UnixStream,
+    #[cfg(target_os = "linux")]
+    replaces_killed: bool,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     publication: Option<crate::update::LocalPublication>,
     #[cfg(target_os = "macos")]
@@ -618,6 +620,13 @@ impl Activated {
         let _ = stream
             .write_all(&[3])
             .and_then(|()| send(stream, &reason, &[]));
+    }
+
+    /// Whether this service follows one that was killed for an update, which
+    /// can still go back to it. It is handed the lease and no checkpoint.
+    #[cfg(target_os = "linux")]
+    pub fn replaces_killed(&self) -> bool {
+        self.replaces_killed
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -778,6 +787,8 @@ pub unsafe fn await_activation() -> io::Result<Activated> {
     }
     Ok(Activated {
         channel: control,
+        #[cfg(target_os = "linux")]
+        replaces_killed: matches!(request, Activation::Lease),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         publication,
         #[cfg(target_os = "macos")]

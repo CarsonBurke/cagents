@@ -52,6 +52,8 @@ pub fn run_worker(job_id: &str) -> Result<(), UpdateError> {
         &mut survivors,
     );
     let outcome = finish_worker(&state, &mut job, result, &mut survivors);
+    #[cfg(target_os = "linux")]
+    takeover::forget(job_id);
     #[cfg(target_os = "macos")]
     if outcome.is_err() {
         drop(survivors);
