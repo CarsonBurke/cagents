@@ -3607,7 +3607,18 @@ pub fn inspect(
     expected: &Record,
     proof: &crate::model::HostSessionProof,
 ) -> Result<(Recovery, bool), String> {
-    let (mut recovery, lost, _, archives_history) = inspect_replay(socket, expected, proof, false)?;
+    inspect_until(socket, expected, proof, Instant::now() + HANDOVER_TIMEOUT)
+}
+
+/// [`inspect`] of a holder that has until `deadline` to answer.
+pub fn inspect_until(
+    socket: &Path,
+    expected: &Record,
+    proof: &crate::model::HostSessionProof,
+    deadline: Instant,
+) -> Result<(Recovery, bool), String> {
+    let (mut recovery, lost, _, archives_history) =
+        inspect_replay_until(socket, expected, proof, false, deadline)?;
     let raw = recovery.clone();
     if !archives_history {
         recovery.archived_history = recovery.legacy_history(expected)?.flatten();
@@ -3670,10 +3681,20 @@ fn inspect_replay(
     proof: &crate::model::HostSessionProof,
     omit_history: bool,
 ) -> Result<(Recovery, bool, bool, bool), String> {
+    let deadline = Instant::now() + HANDOVER_TIMEOUT;
+    inspect_replay_until(socket, expected, proof, omit_history, deadline)
+}
+
+fn inspect_replay_until(
+    socket: &Path,
+    expected: &Record,
+    proof: &crate::model::HostSessionProof,
+    omit_history: bool,
+    deadline: Instant,
+) -> Result<(Recovery, bool, bool, bool), String> {
     if !expected.holder.is_current() {
         return Err("holder socket does not belong to the recorded process".into());
     }
-    let deadline = Instant::now() + HANDOVER_TIMEOUT;
     let control = crate::daemon::holder_registry::connect_until(socket, deadline)
         .map_err(|error| error.to_string())?;
     let peer = peer_credentials(&control).map_err(|error| error.to_string())?;

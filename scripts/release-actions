@@ -71,6 +71,19 @@
 #                 Verify the combined desktop bundle DIR, then sign its
 #                 metadata with RELEASE_SIGNING_KEY and check the signature
 #                 against RELEASE_SIGNING_PUBLIC_KEY. Write metadata_sha256=.
+#   status-keygen Make the key that signs update statuses, and nothing else, in
+#                 memory, and store it as the update-status environment's secret
+#                 UPDATE_STATUS_SIGNING_KEY. Prints its public half, and how a
+#                 release key lets it sign. Otherwise as keygen, with the same
+#                 token. Refuses an environment that others than main may use.
+#   require-status-environment
+#                 Require that environment, for main alone. GitHub would make a
+#                 missing one for the first job that names it, open to every
+#                 branch.
+#   sign-status DOCUMENT SHA256 STATUS
+#                 Sign DOCUMENT, whose SHA-256 somebody approved, as the update
+#                 status with UPDATE_STATUS_SIGNING_KEY (see
+#                 scripts/release-status).
 set -euo pipefail
 
 PROGRAM=release-actions
@@ -678,23 +691,60 @@ sign() {
     notice "Signed the metadata of $version ($metadata_sha256)."
 }
 
-keygen() {
-    local repository=$REPOSITORY public trusted secrets
-    [[ -n ${GH_TOKEN:-} ]] || fail 'keygen needs GH_TOKEN (the RELEASE_KEYGEN_TOKEN secret)'
+require_status_environment() {
+    local environment policies
+    environment=$(gh api --method GET "repos/$REPOSITORY/environments/update-status") \
+        || fail 'cannot read the environment "update-status". If it is not there, make it: docs/releasing.md#the-update-status'
+    policies=$(gh api --method GET "repos/$REPOSITORY/environments/update-status/deployment-branch-policies" -F per_page=100) \
+        || fail 'cannot read which branches may use the environment "update-status"'
+    # Unless the environment goes by its rules, they are there and count for nothing.
+    jq -en --argjson environment "$environment" --argjson policies "$policies" '
+        $environment.deployment_branch_policy.custom_branch_policies == true
+        and [$policies.branch_policies[] | {name, type}] == [{name: "main", type: "branch"}]' >/dev/null \
+        || fail 'The environment "update-status" must be for the branch main alone: selected branches and tags, with the one rule "main" of type branch. See docs/releasing.md#the-update-status'
+}
+
+sign_status() {
+    local document=$1 approved=$2 status=$3 actual private
+    actual=$(sha256sum "$document") || fail "cannot read $document"
+    [[ ${actual%% *} == "$approved" ]] || fail "the document has SHA-256 ${actual%% *}, not the approved $approved"
+    [[ -n ${UPDATE_STATUS_SIGNING_KEY:-} ]] || fail 'UPDATE_STATUS_SIGNING_KEY is not available to this job'
+    # As for a release: the key is only in memory, and only while it signs.
+    make_scratch sign
+    private=$SCRATCH/key
+    (umask 077 && printf '%s\n' "$UPDATE_STATUS_SIGNING_KEY" > "$private")
+    "$ROOT_DIR/scripts/release-status" sign "$document" --key "$private" --output "$status" || fail 'cannot sign the status'
+    rm -f -- "$private"
+}
+
+require_keygen_token() {
+    [[ -n ${GH_TOKEN:-} ]] || fail "$1 needs GH_TOKEN (the RELEASE_KEYGEN_TOKEN secret)"
     # The token is for this run alone, whatever its outcome.
     DELETE_KEYGEN_TOKEN=true
+}
+
+# Make a key in memory, store it as the secret SECRET of ENVIRONMENT, which must
+# not have one, and leave its public half in $SCRATCH/key.pub.
+store_new_key() {
+    local environment=$1 secret=$2 secrets
     # Read the list whole: a failed read must stop keygen, never pass for "none".
-    secrets=$(gh secret list --env release -R "$repository" --json name --jq '.[].name') \
-        || fail 'cannot list the release environment secrets'
-    if grep -qx RELEASE_SIGNING_KEY <<< "$secrets"; then
-        fail 'the release environment has a signing key already; delete it first to make another'
+    secrets=$(gh secret list --env "$environment" -R "$REPOSITORY" --json name --jq '.[].name') \
+        || fail "cannot list the $environment environment secrets"
+    if grep -qx "$secret" <<< "$secrets"; then
+        fail "the $environment environment has a signing key already; delete it first to make another"
     fi
     make_scratch keygen
-    ssh-keygen -q -t ed25519 -N '' -C cagents-release-actions -f "$SCRATCH/key"
-    public=$(keys_of "$(cat "$SCRATCH/key.pub")")
-    gh secret set RELEASE_SIGNING_KEY --env release -R "$repository" < "$SCRATCH/key" >/dev/null \
+    ssh-keygen -q -t ed25519 -N '' -C "cagents-$environment-actions" -f "$SCRATCH/key"
+    gh secret set "$secret" --env "$environment" -R "$REPOSITORY" < "$SCRATCH/key" >/dev/null \
         || fail 'cannot store the signing key'
     rm -f -- "$SCRATCH/key"
+}
+
+keygen() {
+    local repository=$REPOSITORY public trusted
+    require_keygen_token keygen
+    store_new_key release RELEASE_SIGNING_KEY
+    public=$(keys_of "$(cat "$SCRATCH/key.pub")")
     trusted=$(printf '%s\n%s\n' "$(keys_at HEAD)" "$public" | sed '/^$/d' | sort -u)
     gh variable set RELEASE_SIGNING_PUBLIC_KEY -R "$repository" --body "$public" >/dev/null \
         || fail 'cannot store the public key'
@@ -703,6 +753,17 @@ keygen() {
     notice "Stored the Actions release signing key. Add this line to src/update/release-keys.pub:"
     notice ""
     notice "    $public cagents-release-actions"
+}
+
+status_keygen() {
+    local public
+    require_keygen_token status-keygen
+    require_status_environment
+    store_new_key update-status UPDATE_STATUS_SIGNING_KEY
+    public=$(keys_of "$(cat "$SCRATCH/key.pub")")
+    notice "Stored the key for update statuses. It counts for nothing until a release key says that it signs them. Run this where KEY is such a key, and commit what it writes:"
+    notice ""
+    notice "    scripts/release-status delegate '$public' --key KEY"
 }
 
 case ${1:-} in
@@ -718,6 +779,9 @@ case ${1:-} in
     qualified-commits) (($# <= 2)) || fail 'usage: qualified-commits [COMMIT]'; qualified_commits "${2:-}" ;;
     require-checked-files) (($# == 2)) || fail 'usage: require-checked-files COMMIT'; require_checked_files "$2" ;;
     sign) (($# == 4)) || fail 'usage: sign DIR VERSION COMMIT'; sign "$2" "$3" "$4" ;;
+    status-keygen) (($# == 1)) || fail 'usage: status-keygen'; status_keygen ;;
+    require-status-environment) (($# == 1)) || fail 'usage: require-status-environment'; require_status_environment ;;
+    sign-status) (($# == 4)) || fail 'usage: sign-status DOCUMENT SHA256 STATUS'; sign_status "$2" "$3" "$4" ;;
     -h|--help) sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p;}' "$0" ;;
     *) fail 'use release-actions --help for usage' ;;
 esac

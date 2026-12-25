@@ -114,6 +114,7 @@ pub(in crate::host) enum ReadPlan {
         after: Option<u64>,
         overlay_gen: u64,
         pending: Vec<Request>,
+        mode_untaken: Option<String>,
     },
 }
 
@@ -146,6 +147,9 @@ struct ChatOverlay {
     /// Monotonically increasing counter bumped on every prompt insert/removal.
     generation: u64,
     pending: Vec<PendingEntry>,
+    /// What the reader is told while the chat's process doesn't take the
+    /// permission mode it is to have.
+    mode_untaken: Option<String>,
     /// Last `generation` served to each subscribed client, so any overlay
     /// change forces a full snapshot resync instead of a mismatched delta.
     client_seen: HashMap<ClientId, u64>,
@@ -459,6 +463,38 @@ impl SandboxApprovals {
         }
     }
 
+    /// Has `chat_id` say that its process doesn't take the permission mode it
+    /// is to have, or no longer. Returns whether that changed, so that the
+    /// caller should broadcast a chat update.
+    pub(in crate::host) fn say_mode_untaken(
+        &self,
+        chat_id: TerminalId,
+        said: Option<String>,
+    ) -> bool {
+        let mut inner = self.lock();
+        if said.is_none() && !inner.chats.contains_key(&chat_id) {
+            return false;
+        }
+        let overlay = inner.chats.entry(chat_id).or_default();
+        if overlay.mode_untaken == said {
+            return false;
+        }
+        overlay.mode_untaken = said;
+        overlay.generation = overlay.generation.saturating_add(1);
+        true
+    }
+
+    /// The chats that [say](Self::say_mode_untaken) their process doesn't take
+    /// its permission mode.
+    pub(in crate::host) fn modes_untaken(&self) -> Vec<TerminalId> {
+        let inner = self.lock();
+        let said = inner
+            .chats
+            .iter()
+            .filter(|(_, overlay)| overlay.mode_untaken.is_some());
+        said.map(|(chat, _)| *chat).collect()
+    }
+
     /// Atomically reads `(overlay_generation, has_pending)` for `chat_id`.
     pub(in crate::host) fn activity_overlay(&self, chat_id: TerminalId) -> (u64, bool) {
         let inner = self.lock();
@@ -561,6 +597,7 @@ impl SandboxApprovals {
             after,
             overlay_gen,
             pending,
+            mode_untaken: overlay.mode_untaken.clone(),
         }
     }
 
@@ -592,6 +629,7 @@ impl SandboxApprovals {
         let ReadPlan::Overlay {
             overlay_gen,
             pending,
+            mode_untaken,
             ..
         } = plan
         else {
@@ -620,12 +658,14 @@ impl SandboxApprovals {
             } => {
                 snapshot.generation = snapshot.generation.saturating_add(*overlay_gen);
                 snapshot.requests.extend(pending.iter().cloned());
+                add_to_error(&mut snapshot.error, mode_untaken.as_deref());
             }
             ServerResponse::ChatUpdate { update, .. } => {
                 update.base_generation = update.base_generation.saturating_add(*overlay_gen);
                 update.metadata.generation =
                     update.metadata.generation.saturating_add(*overlay_gen);
                 update.metadata.requests.extend(pending.iter().cloned());
+                add_to_error(&mut update.metadata.error, mode_untaken.as_deref());
             }
             _ => {}
         }
@@ -649,7 +689,18 @@ impl SandboxApprovals {
         snapshot
             .requests
             .extend(overlay.pending.iter().map(|entry| entry.request.clone()));
+        add_to_error(&mut snapshot.error, overlay.mode_untaken.as_deref());
         overlay.generation
+    }
+}
+
+/// Says `more` under what the provider reported, which can be why.
+fn add_to_error(error: &mut Option<String>, more: Option<&str>) {
+    if let Some(more) = more {
+        *error = Some(match error.take() {
+            Some(error) => format!("{error}\n{more}"),
+            None => more.to_owned(),
+        });
     }
 }
 
@@ -1216,6 +1267,7 @@ mod tests {
                 after: None,
                 overlay_gen: 2,
                 ref pending,
+                ..
             } if pending.is_empty()
         ));
 
@@ -1237,6 +1289,33 @@ mod tests {
             approvals.finish_wait(chat, &id_removed),
             (Decision::Withdrawn, None)
         );
+    }
+
+    #[test]
+    fn a_mode_the_process_does_not_take_is_said_until_it_does() {
+        let approvals = SandboxApprovals::default();
+        let chat = TerminalId::new();
+        let shown = || {
+            let mut snapshot = chat::Snapshot {
+                error: Some("not now".into()),
+                ..Default::default()
+            };
+            approvals.apply_to_snapshot(chat, &mut snapshot);
+            snapshot.error.unwrap()
+        };
+        assert!(!approvals.say_mode_untaken(chat, None));
+        assert_eq!(shown(), "not now");
+        assert!(approvals.say_mode_untaken(chat, Some("Choose a mode.".into())));
+        assert!(!approvals.say_mode_untaken(chat, Some("Choose a mode.".into())));
+        assert_eq!(shown(), "not now\nChoose a mode.");
+        assert_eq!(approvals.modes_untaken(), [chat]);
+        assert!(matches!(
+            approvals.prepare_read(1, chat, Some(5)),
+            ReadPlan::Overlay { after: None, .. }
+        ));
+        assert!(approvals.say_mode_untaken(chat, None));
+        assert!(approvals.modes_untaken().is_empty());
+        assert_eq!(shown(), "not now");
     }
 
     #[test]
@@ -1436,6 +1515,7 @@ mod tests {
             after: None,
             overlay_gen: 1,
             pending: Vec::new(),
+            mode_untaken: None,
         };
         let (_, applied) = SandboxApprovals::apply_to_response(
             &plan,

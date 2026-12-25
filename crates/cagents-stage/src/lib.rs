@@ -470,28 +470,35 @@ impl Stager<'_> {
     /// Everything known about the versions, with what the publisher says about
     /// them now. Without a word from them, what they said before stands.
     fn read_status(&self, patience: &mut Patience) -> Result<State> {
+        let status = self.feed.status(patience)?;
+        // Not before that, which can take minutes.
         let mut state = self.install.state();
-        let Some(status) = self.feed.status(patience)? else {
+        let Some(status) = status else {
             return Ok(state);
         };
-        if status.number <= state.status_number {
+        let newer = |state: &State| status.age() > (state.status_turn, state.status_number);
+        if !newer(&state) {
             return Ok(state);
         }
         let note = |state: &mut State| {
-            state.status_number = status.number;
+            // Somebody else may have read a newer one meanwhile.
+            if !newer(state) {
+                return;
+            }
+            (state.status_turn, state.status_number) = status.age();
             state.withdrawn = status.withdrawn(self.feed.target);
             state.candidate.clone_from(&status.candidate);
         };
         note(&mut state);
-        // It counts now, also if the disk is full.
         let noted = self
             .install
             .lock()
             .and_then(|lock| self.install.update_state(&lock, note));
-        if let Err(error) = noted {
+        Ok(noted.unwrap_or_else(|error| {
+            // It counts now, also if the disk is full.
             tracing::warn!(%error, "could not remember what became of the releases");
-        }
-        Ok(state)
+            state
+        }))
     }
 }
 

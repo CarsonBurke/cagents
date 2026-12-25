@@ -81,7 +81,23 @@ mod review_fixture;
 mod takeover;
 pub use recovery::TargetRecoveryRequired;
 #[cfg(target_os = "linux")]
-pub use takeover::{EndedChat, take_over};
+pub use takeover::{
+    Hosted, PACKAGE_UPGRADE_LIMIT, finish_package_upgrade, package_upgrade_waits,
+    run_package_upgrade, take_over,
+};
+/// Only Linux has package managers that put a version over a running one.
+#[cfg(not(target_os = "linux"))]
+mod no_package_upgrade {
+    pub const PACKAGE_UPGRADE_LIMIT: std::time::Duration = std::time::Duration::ZERO;
+    pub fn package_upgrade_waits() -> bool {
+        false
+    }
+    pub fn finish_package_upgrade() -> Result<bool, super::UpdateError> {
+        Ok(false)
+    }
+}
+#[cfg(not(target_os = "linux"))]
+pub use no_package_upgrade::*;
 pub mod source;
 #[cfg(feature = "host")]
 pub mod stopped_turns;
@@ -2034,12 +2050,24 @@ fn daemon_protocol_mismatch() -> bool {
 fn superseding_ui_from(executable: &Path) -> Option<PathBuf> {
     let layout = locate(executable).ok()?;
     let served = served_version_root(&layout).ok()?;
-    if served == layout.version_root {
+    if served == layout.version_root || was_left(&layout, &served) {
         return None;
     }
     installed::validated_programs(&served).ok()?;
     // A version for a computer without a screen has none.
     Some(served.join("bin/cagents-ui")).filter(|ui| ui.is_file())
+}
+
+/// Whether somebody went back from the version at `root`. `current` still names
+/// it until the one before has proven itself again.
+fn was_left(layout: &InstallLayout, root: &Path) -> bool {
+    crate::install::Install::at(&layout.prefix).is_ok_and(|install| {
+        let failed = install.state().failed;
+        failed.iter().any(|it| {
+            root.file_name()
+                .is_some_and(|name| name == it.tree.as_str())
+        })
+    })
 }
 
 /// The version directory this installation currently serves.

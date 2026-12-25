@@ -3098,20 +3098,51 @@ impl Runtime {
         crate::ui_controls::owned(owner, crate::interaction::context_menu_lazy(card, menu))
     }
 
+    /// The uniquely matching live agent this conversation started for a CLI
+    /// spawn receipt, so a file or stdin prompt with no inline text can still
+    /// display the daemon's task label instead of `"an agent"`.
+    fn spawned_child(
+        &self,
+        reading: &Coordination,
+    ) -> Option<&crate::agent_execution::children::Child> {
+        let needle = reading
+            .outcome
+            .run
+            .as_ref()
+            .map(|run| run.agent.trim())
+            .filter(|id| id.len() >= 8)?
+            .to_ascii_lowercase();
+        let mut matches = self.activity.children.iter().filter(|child| {
+            let full = child.agent.to_string();
+            full == needle || full.starts_with(&needle)
+        });
+        let found = matches.next()?;
+        matches.next().is_none().then_some(found)
+    }
+
     fn spawn_row(&self, step: &Step, spawn: &Spawn, status: ToolStatus, output: &str) -> Row {
         let reading = &step.reading;
         let listed = match reading.subagents.as_slice() {
             [id] => self.subagent(id),
             _ => None,
         };
+        let spawned = reading.cli.then(|| self.spawned_child(reading)).flatten();
         // The agent is named as its tab names it: by its name, else its task,
         // else its type, which then follows it where the task would.
         let cli_label = reading.cli.then(|| {
             let agent = spawn.agents.first();
-            crate::agent_execution::agent_label_parts(
-                agent.map_or("", |agent| agent.name.as_str()),
-                agent.and_then(|agent| agent.prompt.inline()),
-            )
+            let inline_name = agent.map_or("", |agent| agent.name.as_str());
+            let name = if crate::names::normalize_card_name(inline_name).is_some() {
+                inline_name
+            } else {
+                spawned
+                    .and_then(|child| child.name.as_deref())
+                    .unwrap_or(inline_name)
+            };
+            let prompt = agent
+                .and_then(|agent| agent.prompt.inline())
+                .or_else(|| spawned.and_then(|child| child.task.as_deref()));
+            crate::agent_execution::agent_label_parts(name, prompt)
         });
         // An agent started without a name goes by its task, which can run
         // far longer than a name; it is cut as a native agent's task is, so
@@ -3121,6 +3152,10 @@ impl Runtime {
                 .agents
                 .first()
                 .and_then(|agent| crate::names::normalize_card_name(&agent.name))
+                .is_none()
+            && spawned
+                .and_then(|child| child.name.as_deref())
+                .and_then(crate::names::normalize_card_name)
                 .is_none();
         let (label, (shown, tag)) = if let Some((label, _)) = &cli_label {
             let shown = if named_by_task {

@@ -1468,6 +1468,7 @@ umask 077
 # update too. What an earlier one left of this version is only touched with the
 # fence held.
 LAUNCH_FENCE_FREE=0
+NEW_VERSION_ON_DISK=0
 free_launch_fence() {
     [ -n "$PREPARE_CANDIDATE" ] || { [ "$STAGE_FOR_UPGRADE" -eq 1 ] && [ -L "$PREFIX/current" ]; } || return 0
     [ -n "${CAGENTS_UI_UPDATE_GUARD_FD:-}" ] && [ ! -e "$PREFIX/versions/$VERSION" ] \
@@ -3125,6 +3126,7 @@ else
     if [ "$LAUNCH_FENCE_FREE" -eq 1 ]; then
         # Most of what has to reach the disk gets there before the fence is held.
         sync -f "$INSTALL_STAGE" || fail 'could not durably prepare the new version; nothing was changed'
+        NEW_VERSION_ON_DISK=1
         hold_launch_fence
         # Cleanup removes what NEW_VERSION_DIR names, so it can't name this yet.
         if [ -e "$PREFIX/versions/$VERSION" ] || [ -L "$PREFIX/versions/$VERSION" ]; then
@@ -3148,9 +3150,15 @@ if [ -n "$PREPARE_CANDIDATE" ]; then
             || fail 'cannot publish the new private candidate marker'
         PREPARED_MARKER_TEMP=
     fi
-    # GNU sync -f performs syncfs: flush the full extracted tree, its private
-    # marker and the atomic publication's parent before shutdown is permitted.
-    sync -f "$PREFIX/versions" || fail 'could not durably publish the recovery candidate; the source service was not changed'
+    # The new version has to outlast a power cut before the running one ends.
+    if [ "$NEW_VERSION_ON_DISK" -eq 1 ]; then
+        # Its files do already, and only their folder moved since.
+        sync "$NEW_VERSION_DIR" "$PREFIX/versions"
+    else
+        # GNU sync -f performs syncfs: it flushes the whole tree, its private
+        # marker and the folder it was put in.
+        sync -f "$PREFIX/versions"
+    fi || fail 'could not durably publish the recovery candidate; the source service was not changed'
     NEW_VERSION_PREPARED=1
     TRANSACTION_COMMITTED=1
     printf 'Prepared cagents %s candidate at %s; running services and launchers were preserved.\n' \

@@ -15,6 +15,13 @@ impl Cagents {
         if matches!(action, Action::ReopeningReady(..)) {
             return self.handle_chat_ui_inner(action);
         }
+        if let Action::Ready(target, ready) = &action
+            && ready.connects()
+            && self.page_waits_for_attachments(*target)
+        {
+            self.hold_ready(*target, ready.clone());
+            return Task::none();
+        }
         if self.workspace_write_held() {
             let completing = match &action {
                 Action::Ready(target, ready)
@@ -425,7 +432,12 @@ impl Cagents {
         if runtime.send_now_skips_usage() {
             return self.send_queue_before_usage(target);
         }
-        if runtime.followups_wait_for_reader() {
+        if runtime.followups_wait_for_reader()
+            || (!runtime.update_holds
+                && runtime
+                    .followups_wait_for_access(&runtime.snapshot)
+                    .is_some())
+        {
             runtime.send_followups();
             // What the provider holds has waited longer: the turn it
             // starts sends these when it ends.
@@ -677,7 +689,10 @@ impl Cagents {
         if let Some(target) = action.mutation_target()
             && (self.chat_awaiting_admission(target.card)
                 || (self.chat_start_pending(target.card)
-                    && !(action.only_writes() && self.chat_rejoins_quietly(target.card)))
+                    && !self.page_takes_while_connecting(target.card, &action)
+                    && !(action.only_writes()
+                        && self.chat_rejoins_quietly(target.card)
+                        && (!action.writes_draft() || !self.chat_composer_read_only(target.card))))
                 || self.waits_for_chat_return(target.card)
                 || self
                     .card_state(target.card)
@@ -1203,6 +1218,13 @@ impl Cagents {
             Action::AnswerProjectTrust(target, trusted) => {
                 return self.answer_project_trust(target, trusted);
             }
+            Action::UseProjectPayer(project, entry) => {
+                return super::project_trust::use_payer(project, entry);
+            }
+            Action::ProjectPayerKept(kept) => {
+                self.project_payer_kept(kept);
+                return Task::none();
+            }
             Action::ReadyAfterExitedQueue(target, source, messages, ready) => {
                 if matches!(self.chat_ui.phases.get(&target.card),
                     Some(Phase::Starting(attempt)) if attempt.target == target)
@@ -1470,6 +1492,7 @@ impl Cagents {
             }
             Action::Wake(target, wake) => return self.handle_chat_wake(target, wake),
             Action::SavedViewOpened(view, ready) => return self.saved_view_opened(view, &ready),
+            Action::PageWaited(start) => return self.page_waited(start),
             Action::SignIn(target, account) => return self.sign_in_chat(target, account),
             Action::ResumeAfterSignIn(target) => {
                 return self.resume_after_sign_in(target);
@@ -2163,18 +2186,34 @@ impl Cagents {
                 }
             }
             Action::Find(target, query) => return self.find_typed(target, query),
+            Action::FindInput(target, query) => return self.find_input(target, query),
+            Action::FindDebounced(target, epoch) => return self.find_debounced(target, epoch),
             // Pressing the Previous or Next button blurs the search field;
             // the keyboard goes back to it, so Enter keeps stepping through
             // matches instead of reaching the composer and sending the draft.
             Action::FindNext(target, back) => {
-                return Task::batch([
-                    self.find_step(target, back),
+                let focus =
                     iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
-                        .map(cosmic::Action::App),
-                ]);
+                        .map(cosmic::Action::App);
+                if let Some(flushed) = self.flush_find_debounce(target) {
+                    return if back {
+                        Task::batch([flushed, self.find_step(target, true), focus])
+                    } else {
+                        Task::batch([flushed, focus])
+                    };
+                }
+                return Task::batch([self.find_step(target, back), focus]);
             }
-            Action::FindArrow(target, forward) => return self.find_arrow(target, forward),
-            Action::FindEnter(target) => return self.find_enter(target),
+            Action::FindArrow(target, forward) => {
+                let flushed = self.flush_find_debounce(target).unwrap_or_else(Task::none);
+                return Task::batch([flushed, self.find_arrow(target, forward)]);
+            }
+            Action::FindEnter(target) => {
+                if let Some(flushed) = self.flush_find_for_enter(target) {
+                    return flushed;
+                }
+                return self.find_enter(target);
+            }
             // The list is pressed with the pointer, and the keyboard stays in
             // the field for the same reason.
             Action::FindChoose(target, item) => {
@@ -2185,7 +2224,9 @@ impl Cagents {
                 ]);
             }
             Action::FindSteps(target) => {
+                let flushed = self.flush_find_debounce(target).unwrap_or_else(Task::none);
                 return Task::batch([
+                    flushed,
                     self.find_steps(target),
                     iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
                         .map(cosmic::Action::App),
@@ -2203,15 +2244,21 @@ impl Cagents {
             // The button goes while it searches again, and the keyboard goes
             // to the field, as from the other buttons beside it.
             Action::FindRetry(target) => {
+                let search = self
+                    .flush_find_debounce(target)
+                    .unwrap_or_else(|| self.retry_find(target));
                 return Task::batch([
-                    self.retry_find(target),
+                    search,
                     iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
                         .map(cosmic::Action::App),
                 ]);
             }
             Action::FindTryAgain(target) => {
+                let search = self
+                    .flush_find_debounce(target)
+                    .unwrap_or_else(|| self.try_whole_find_again(target));
                 return Task::batch([
-                    self.try_whole_find_again(target),
+                    search,
                     iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
                         .map(cosmic::Action::App),
                 ]);
@@ -3044,13 +3091,27 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                let changed = answers
-                    .iter()
-                    .any(|(_, became)| *became != chat::sent::Became::Pending);
-                let boot = runtime.session.proof.as_ref().map(|proof| &proof.boot_id);
+                let live = runtime.is_connected_live();
+                let current = if live {
+                    runtime.current_daemon_run()
+                } else {
+                    None
+                };
+                let retains_provider = runtime.session.native_continuity.retains_provider();
+                let mut changed = false;
                 let returned: Vec<_> = answers
                     .into_iter()
-                    .filter_map(|(key, became)| runtime.commands.became(key, became, boot))
+                    .filter_map(|(key, became)| {
+                        if live {
+                            changed |= became != chat::sent::Became::Pending;
+                            runtime
+                                .commands
+                                .became(key, became, current.as_ref(), retains_provider)
+                        } else {
+                            changed |= became == chat::sent::Became::NotSent;
+                            runtime.commands.defer_unconfirmed(key, became)
+                        }
+                    })
                     .collect();
                 let came_back = !returned.is_empty();
                 if came_back {
@@ -3069,7 +3130,7 @@ impl Cagents {
                     runtime.take_back_lined_up(returned);
                 }
                 runtime.prepare_local_prompt();
-                let again = runtime.commands.schedule_delivering();
+                let again = live && runtime.commands.schedule_delivering();
                 if changed {
                     self.persist();
                 }
@@ -3099,17 +3160,6 @@ impl Cagents {
                 let Some(mut pending) = runtime.commands.finish(id) else {
                     return Task::none();
                 };
-                // A stop cagents could not carry out leaves what it named
-                // scheduled, and Stop offered again.
-                if pending.stops_scheduled() && result.is_err() {
-                    runtime.schedule_stops.clear();
-                }
-                // A Stop made here that came to nothing says nothing of how
-                // the turn ends: someone else may still stop it.
-                if result.is_err() && pending.stops_turn() {
-                    runtime.followups_go = None;
-                    runtime.stopped_turn = None;
-                }
                 // Nobody asked for this check. One refused, as when another
                 // window's had already mended the conversation, says nothing.
                 if result.is_err() && runtime.automatic_check_refused(id) {
@@ -3380,10 +3430,6 @@ impl Cagents {
                         if failed_earlier_page || failed_provider_seek {
                             runtime.earlier_page_failed = Some(error.clone());
                         }
-                        if pending.page == Some(view::Page::Latest) {
-                            runtime.scroll_memory.release(scroll::Edge::Latest);
-                            runtime.scroll_memory.cancel_preserve(pending.id);
-                        }
                         let reading = pending.page.is_some() || pending.seeks();
                         // Whether they asked for one place, such as either
                         // end, rather than scrolled there.
@@ -3398,57 +3444,22 @@ impl Cagents {
                             runtime.kept_place_refused();
                         }
                         if reading {
-                            runtime.page_request = None;
-                            runtime.earlier_asked = None;
-                            runtime.later_asked = None;
-                            runtime.sought = None;
                             asked |= runtime.own_message_seek_failed();
-                            runtime.scroll_memory.no_window_comes();
-                            // Stop the failed request's own continuation.
-                            // A newer gesture still gets to choose the next window.
-                            if runtime.deferred_page != Some(HistoryNavigation::Seek) {
-                                runtime.scroll_memory.release(scroll::Edge::Start);
-                                runtime.scroll_memory.cancel_landing();
-                                runtime.scroll_memory.give_up_return();
-                                if runtime.deferred_page == Some(HistoryNavigation::ContinueSeek) {
-                                    runtime.deferred_page = None;
-                                }
-                            }
                         }
-                        // A message the provider did not take goes back to
-                        // the composer, and so does any written after it:
-                        // sent without it, they would arrive out of order.
-                        // Held follow-ups were written after it too, or are
-                        // what it carried.
-                        match (pending.take_unsent(), &pending.request) {
-                            (Some(changes), Some(plan)) => {
-                                runtime.return_plan_changes(plan, changes);
-                                runtime.prepare_local_prompt();
-                                resave = true;
-                            }
-                            (Some(outgoing), None) => {
-                                let mut messages = vec![outgoing];
-                                messages.extend(runtime.commands.withdraw_messages());
-                                runtime.take_back_lined_up(messages);
-                                runtime.prepare_local_prompt();
-                                resave = true;
-                            }
-                            // In the composer they would be one message, and
-                            // so another command than was written.
-                            (None, _)
-                                if !pending.followups.is_empty()
-                                    && runtime.holds_command_among_others() =>
-                            {
-                                runtime.followups_stopped = true;
-                                draft_start::hold_followups_with_note(runtime, &error);
-                                let _ = runtime.present();
-                                resave = true;
-                            }
-                            (None, _) if !pending.followups.is_empty() => {
-                                runtime.restore_followups();
-                                resave = true;
-                            }
-                            (None, _) => {}
+                        if runtime.unwind_failed_command(&mut pending, None, None) {
+                            resave = true;
+                        // In the composer they would be one message, and
+                        // so another command than was written.
+                        } else if !pending.followups.is_empty()
+                            && runtime.holds_command_among_others()
+                        {
+                            runtime.followups_stopped = true;
+                            draft_start::hold_followups_with_note(runtime, &error);
+                            let _ = runtime.present();
+                            resave = true;
+                        } else if !pending.followups.is_empty() {
+                            runtime.restore_followups();
+                            resave = true;
                         }
                         runtime.fork_requested = false;
                         runtime.going_back = None;
@@ -3474,6 +3485,9 @@ impl Cagents {
                         // A page that didn't come leaves a chat as
                         // unconnected as it was, for the reason it was.
                         } else if !(unasked || reading && runtime.disconnected) {
+                            if Runtime::access_failure_kind(provider, &error).is_some() {
+                                runtime.followups_go = None;
+                            }
                             runtime.note(error.clone());
                             runtime.error = Some(error);
                         }
@@ -4206,6 +4220,10 @@ impl Cagents {
             Action::SideQuestionExpired(target, id) => self.side_question_expired(target, &id),
             Action::DismissSideQuestion(target) => return self.dismiss_side_question(target),
             Action::CopySideAnswer(target) => return self.copy_side_answer(target),
+            Action::ToggleSideQuestionHistory(target) => {
+                self.toggle_side_question_history(target);
+            }
+            Action::RetrySideQuestion(target) => return self.retry_side_question(target),
             Action::MoveDraftOffMissingProvider(target) => {
                 if matches!(self.cards.get(&target.card),
                     Some(CardRuntime::Chat(runtime)) if runtime.target == target)

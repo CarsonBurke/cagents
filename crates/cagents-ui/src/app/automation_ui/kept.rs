@@ -21,6 +21,17 @@ impl Cagents {
         (!kept.automations.is_default() || !kept.commands.is_default()).then_some(kept)
     }
 
+    pub(in crate::app) fn hash_kept_automations(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        if self.utility_card(&CardKind::Automations).is_none() {
+            false.hash(state);
+            return;
+        }
+        true.hash(state);
+        self.automation_ui.hash_shown(state);
+        self.commands.pane.hash_shown(state);
+    }
+
     pub(in crate::app) fn reopen_automations(&mut self, kept: KeptAutomations) {
         if self.utility_card(&CardKind::Automations).is_some() {
             self.automation_ui.show_again(kept.automations);

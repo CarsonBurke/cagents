@@ -47,10 +47,13 @@ use std::{
     io::{self, Seek, SeekFrom},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
 };
+
+#[cfg(any(feature = "host", feature = "test-support"))]
+use std::os::unix::fs::PermissionsExt;
 
 #[cfg(feature = "host")]
 use std::{
@@ -281,6 +284,17 @@ impl RuntimePaths {
             lock: instance::daemon_lock_in(&base),
             directory,
         })
+    }
+
+    /// Whether no daemon has served here yet. The lock and the identity in it
+    /// outlive every daemon, but not the runtime directory, which goes at a
+    /// reboot and may go as its person logs out. Whoever starts a daemon can
+    /// have made the lock before it.
+    pub fn is_unserved(&self) -> bool {
+        match fs::symlink_metadata(&self.lock) {
+            Ok(lock) => lock.is_file() && lock.len() == 0,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
     }
 }
 
@@ -1240,7 +1254,7 @@ fn terminate_daemon_at(
     {
         Ok(lock) => lock,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            recover_stale_socket(&paths.socket)?;
+            verify_no_socket_running(&paths.socket)?;
             return Ok(false);
         }
         Err(error) => return Err(error.into()),
@@ -1286,18 +1300,7 @@ fn remove_exited_owner_socket(lock: &File, paths: &RuntimePaths) -> Result<(), P
             Err(error.into())
         };
     }
-    let recovered = (|| {
-        let held = lock.metadata()?;
-        let named = match fs::symlink_metadata(&paths.lock) {
-            Ok(named) => named,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
-            return Ok(());
-        }
-        recover_stale_socket(&paths.socket)
-    })();
+    let recovered = recover_stale_socket_under_current_lock(lock, paths);
     // SAFETY: this descriptor owns the lock acquired above.
     let _ = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
     recovered
@@ -1454,7 +1457,7 @@ fn daemon_pidfd_from_lock(
     // truncated lock file, but an unheld flock proves no daemon can be using it.
     // SAFETY: lock owns a live descriptor and flock takes scalar values.
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        let recovery = recover_stale_socket(&paths.socket);
+        let recovery = recover_stale_socket_under_current_lock(lock, paths);
         // SAFETY: this descriptor owns the lock acquired above.
         let _ = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
         recovery?;
@@ -1484,9 +1487,10 @@ fn open_daemon_pidfd_or_recover(
             if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
                 return Err(validation_error.into());
             }
-            recover_stale_socket(&paths.socket)?;
+            let recovery = recover_stale_socket_under_current_lock(lock, paths);
             // SAFETY: this descriptor still owns the lock acquired above.
             let _ = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
+            recovery?;
             Ok(None)
         }
     }
@@ -1519,20 +1523,41 @@ fn open_validated_pidfd(lock: &File, pid: u32) -> io::Result<PinnedProcess> {
 }
 
 fn prepare_runtime_directory(path: &Path) -> Result<(), PlatformError> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+    let directory = match open_runtime_directory(path) {
+        Ok(directory) => directory,
+        Err(PlatformError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
             let mut builder = DirBuilder::new();
-            builder.mode(PRIVATE_DIRECTORY_MODE).create(path)?;
+            if let Err(error) = builder.mode(PRIVATE_DIRECTORY_MODE).create(path)
+                && error.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(error.into());
+            }
+            open_runtime_directory(path)?
         }
-        Err(error) => return Err(error.into()),
-    }
+        Err(error) => return Err(error),
+    };
 
-    let metadata = fs::symlink_metadata(path)?;
     let effective_uid = current_uid();
-    validate_runtime_directory(path, &metadata, effective_uid)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_DIRECTORY_MODE))?;
-    validate_runtime_directory(path, &fs::symlink_metadata(path)?, effective_uid)
+    validate_runtime_directory(path, &directory.metadata()?, effective_uid)?;
+    crate::fs_safety::set_directory_permissions(&directory, PRIVATE_DIRECTORY_MODE)?;
+    if !directory.is_current() {
+        return Err(PlatformError::UnsafeRuntimeDirectory {
+            path: path.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn open_runtime_directory(path: &Path) -> Result<crate::fs_safety::Root, PlatformError> {
+    crate::fs_safety::Root::open_local(path).map_err(|error| {
+        if crate::fs_safety::names_no_directory(&error) {
+            PlatformError::UnsafeRuntimeDirectory {
+                path: path.to_owned(),
+            }
+        } else {
+            error.into()
+        }
+    })
 }
 
 fn validate_runtime_directory(
@@ -1581,9 +1606,9 @@ fn validate_owner(
     Ok(())
 }
 
-/// Read-only check used during dialog preparation when no lock file exists:
-/// verifies no live daemon is listening on `path` without mutating the
-/// filesystem (locked stale-socket cleanup happens when starting the daemon).
+/// Read-only check used when no lock file exists: verifies no live daemon is
+/// listening on `path` without mutating the filesystem (locked stale-socket
+/// cleanup happens when starting the daemon or holding the current lock).
 fn verify_no_socket_running(path: &Path) -> Result<(), PlatformError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -1601,6 +1626,25 @@ fn verify_no_socket_running(path: &Path) -> Result<(), PlatformError> {
         });
     }
     Ok(())
+}
+
+/// Remove a stale socket only while `lock` holds the exclusive flock and still
+/// names the current lock inode on disk. If the lock path was removed or
+/// replaced by another inode, leave the socket untouched for the new owner.
+fn recover_stale_socket_under_current_lock(
+    lock: &File,
+    paths: &RuntimePaths,
+) -> Result<(), PlatformError> {
+    let held = lock.metadata()?;
+    let named = match fs::symlink_metadata(&paths.lock) {
+        Ok(named) => named,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if !named.is_file() || (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+        return Ok(());
+    }
+    recover_stale_socket(&paths.socket)
 }
 
 fn recover_stale_socket(path: &Path) -> Result<(), PlatformError> {
