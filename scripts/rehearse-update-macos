@@ -19,8 +19,8 @@ that both starts name the unfinished initialization and no program was touched.
 
 It runs only on a GitHub Actions runner unless given --on-this-mac. The HOME,
 runtime directory and processes are its own, but the account's publication lock
-and Launch Services are not private to it: an install or update of your own
-would wait for it.
+and Launch Services are not private to it. An install or update of your own is
+refused, not queued, while this one holds that lock, and the other way round.
 
 Nothing here is published or signed with a release key: both builds trust a key
 made for the run. cagents-ui and cagents-dictate are stand-ins that only state
@@ -28,7 +28,6 @@ their version, so no window takes part. Runs on macOS's own Python 3.9.
 """
 
 import argparse
-import ctypes
 import hashlib
 import json
 import os
@@ -37,6 +36,7 @@ import pwd
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -53,9 +53,13 @@ UNFINISHED = "did not finish workspace initialization"
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 TERMINALS = 4
 CHATS = 2
-# The daemon gives a login shell five seconds, its start included. A kill later
-# than this may have come after it stopped waiting.
-HELD_SECONDS = 3
+# How long a start that must be refused may take, its login shell included.
+REFUSAL_SECONDS = 120
+# A copy an owner forks to start something has its name for a moment.
+FORK_SECONDS = 10
+# The names the daemon's file runs under to hold a terminal or a chat.
+OWNERS = ("cagents-holder", "cagents-native")
+LISTENER = re.compile(r"cagents-codex-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 UPDATE_SECONDS = 900
 
 
@@ -241,16 +245,20 @@ def processes():
     return found
 
 
-def executable(pid):
-    """The file PID runs, whatever name it was given, or None once it is gone."""
-    if sys.platform != "darwin":
-        try:
-            return os.readlink(f"/proc/{pid}/exe")
-        except OSError:
-            return None
-    path = ctypes.create_string_buffer(4096)
-    length = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(pid, path, len(path))
-    return os.fsdecode(path.value) if length > 0 else None
+def environments():
+    """Each running process's command and environment in one line, by PID.
+
+    Darwin shows them for the account's own processes, except Apple's own."""
+    options = ["-axwwE", "-o"] if sys.platform == "darwin" else ["axewwo"]
+    listing = subprocess.run(["ps", *options, "pid=,command="], check=True, capture_output=True, text=True,
+                             errors="replace", env={"PATH": SYSTEM_PATH, "LC_ALL": "C"}).stdout
+    found = {}
+    for line in listing.splitlines():
+        pid, _, rest = line.strip().partition(" ")
+        # A newline in a command or variable continues it on a line of its own.
+        if pid.isdigit():
+            found[int(pid)] = rest
+    return found
 
 
 def wait_for(condition, seconds, message):
@@ -319,7 +327,7 @@ class Rehearsal:
         self.state = self.prefix / ".update"
         self.project = self.home / "src/alpha"
         self.provider_log = root / "logs/codex-provider.jsonl"
-        self.programs, self.chats = [], []
+        self.programs, self.chats, self.holding = [], [], {}
         account = pwd.getpwuid(os.getuid())
         self.shell = account.pw_shell
         # Nothing of the caller's environment, so none of its accounts either.
@@ -405,7 +413,8 @@ class Rehearsal:
     def provider_events(self):
         if not self.provider_log.exists():
             return []
-        return [json.loads(line) for line in self.provider_log.read_text().splitlines()]
+        # The last line may still be being written.
+        return [json.loads(line) for line in self.provider_log.read_text().split("\n")[:-1]]
 
     def turns(self):
         """The provider process that took each prompt, in order."""
@@ -415,11 +424,19 @@ class Rehearsal:
     def listeners(self):
         return [event["pid"] for event in self.provider_events() if event["event"] == "listening"]
 
+    def owners(self):
+        """When each process that holds one of these terminals or chats started, by PID.
+
+        Known by name and environment: on Darwin it runs a copy of the daemon's
+        file that is removed at once, so its path says nothing."""
+        return {pid: process["started"] for pid, process in self.ours().items()
+                if process["command"].split(" ", 1)[0] in OWNERS}
+
     def owner(self, pid, running):
-        """The nearest process above PID that runs this installation's file."""
+        """The nearest process above PID that holds a terminal or chat."""
         while pid in running:
             pid = running[pid]["parent"]
-            if (executable(pid) or "").startswith(f"{self.root}/"):
+            if pid in self.holding:
                 return pid
         return None
 
@@ -446,15 +463,41 @@ class Rehearsal:
             require(len(turns) == 1, f"chat-{number}'s provider took its first prompt {len(turns)} times")
             self.chats.append({"name": f"chat-{number}", "pid": turns[0]})
         self.listening = self.listeners()
+        self.holding = self.settled_owners()
         running = processes()
         for work in self.programs + self.chats:
             require(work["pid"] in running, f"{work['name']}'s process {work['pid']} is not running")
             work["started"] = running[work["pid"]]["started"]
             work["owner"] = self.owner(work["pid"], running)
             require(work["owner"], f"{work['name']} has no owner in this installation")
-        owners = [program["owner"] for program in self.programs]
-        require(len(set(owners)) == TERMINALS, f"terminals share an owner: {owners}")
+        owners = [work["owner"] for work in self.programs + self.chats]
+        require(len(set(owners)) == len(owners), f"programs share an owner: {owners}")
         self.check_served(self.old)
+
+    def settled_owners(self):
+        """The owners once two looks a second apart agree."""
+        found = {}
+
+        def settled():
+            nonlocal found
+            before, found = found, self.owners()
+            if found and before == found:
+                return True
+            time.sleep(1)
+            return False
+        wait_for(settled, 30, "the owners of the open work keep changing")
+        return found
+
+    def check_owners(self):
+        """Nothing else holds a terminal or chat, whether or not it has a program."""
+        deadline = time.monotonic() + FORK_SECONDS
+        while (found := self.owners()) != self.holding:
+            if time.monotonic() >= deadline:
+                running = processes()
+                extra = {pid: running.get(pid, {}).get("command") for pid in found if pid not in self.holding}
+                gone = [pid for pid, started in self.holding.items() if found.get(pid) != started]
+                raise Failure(f"the open work's owners changed: {gone} ended and {extra} were added")
+            time.sleep(0.2)
 
     def check_untouched(self):
         """Every program is the process it was, was launched once and still runs under its owner."""
@@ -472,6 +515,7 @@ class Rehearsal:
             before = int(count.read_text())
             wait_for(lambda: int(count.read_text()) > before, 10, f"{program['name']}'s program stopped counting")
         require(self.listeners() == self.listening, "a chat's provider was launched again")
+        self.check_owners()
 
     def check_answers(self, label):
         """Every program takes one new line once, and its terminal shows the answer."""
@@ -506,7 +550,7 @@ class Rehearsal:
 
     def check_selected(self):
         selected = os.readlink(self.prefix / "current")
-        require(selected == f"versions/{self.new}", f"the installation selects {selected}")
+        require(selected == f"versions/{self.new}", f"the installation selects {selected}, not {self.new}")
 
     def check_carried(self, label):
         self.check_selected()
@@ -549,14 +593,18 @@ class Rehearsal:
         starting = self.daemons()
         require(len(starting) == 1 and starting == self.daemons(self.new),
                 f"expected only {self.new} to be starting, found {starting}")
-        receipts = self.receipts()
         os.kill(starting[0], signal.SIGKILL)
         age = time.time() - held.stat().st_mtime
-        require("ready-init-start.json" in receipts and "ready-init-complete.json" not in receipts
-                and age < HELD_SECONDS,
-                f"the interruption was missed: killed after {age:.1f} s with {receipts}")
         wait_for(lambda: starting[0] not in processes(), 10, "the killed background service is still there")
+        # Only now can it write no more.
+        receipts = self.receipts()
+        require("ready-init-start.json" in receipts and "ready-init-complete.json" not in receipts,
+                f"the interruption was missed: killed after {age:.1f} s with {receipts}")
         self.say(f"Killed {self.new}'s background service {age:.1f} s into its initialization.")
+        # An update that carries only terminals and retained Codex chats
+        # selects the new version before it initializes. One that didn't would
+        # go back to the old version, which is not the case rehearsed here.
+        self.check_selected()
         code = upgrade.wait(UPDATE_SECONDS)
         self.say(f"The update then exited {code}: {self.upgrade_output().strip()}")
         # Its worker restarts the selected version after it has reported.
@@ -579,13 +627,32 @@ class Rehearsal:
         for attempt in ("first", "second"):
             start = self.call(self.home / ".local/bin/cagents", "daemon", "start", timeout=300, check=False)
             require(start.returncode != 0, f"the {attempt} start was not refused")
-            said = start.stdout + start.stderr
-            recorded = "".join(path.read_text(errors="replace")
-                               for path in self.state.glob("*.cutover-start-failed.json"))
-            require(UNFINISHED in said + recorded, f"the {attempt} start was refused for another reason: {said}")
-            self.say(f"The {attempt} start was refused: {said.strip()}")
+            self.say(f"The {attempt} start was refused: {(start.stdout + start.stderr).strip()}")
             wait_for(lambda: not self.daemons(), 30, "a refused background service kept running")
             self.check_untouched()
+            said = self.refusal(attempt)
+            require(UNFINISHED in said, f"the {attempt} start was refused for another reason: {said}")
+            self.say(f"The background service said: {said}")
+            self.check_untouched()
+
+    def refusal(self, attempt):
+        """What the selected background service itself gives as its reason not to start.
+
+        The command starts it with its errors discarded."""
+        log = self.logs / f"{attempt}-start.log"
+        daemon = self.prefix / os.readlink(self.prefix / "current") / "bin/cagentsd"
+        with log.open("w") as output:
+            process = subprocess.Popen([str(daemon)], env=self.environment, cwd=self.home, stdin=subprocess.DEVNULL,
+                                       stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            code = process.wait(REFUSAL_SECONDS)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            raise Failure(f"the {attempt} start of {daemon} was not refused") from None
+        said = log.read_text(errors="replace").strip()
+        require(code != 0, f"the {attempt} start of {daemon} ended without a refusal: {said}")
+        return said
 
     # Cleaning up --------------------------------------------------------------
 
@@ -593,16 +660,46 @@ class Rehearsal:
         for source in (self.state, self.home / "Library", self.root / "logs"):
             for path in source.rglob("*") if source.is_dir() else ():
                 if path.suffix in (".log", ".jsonl") or (source == self.state and path.suffix == ".json"):
-                    if path.is_file() and not path.is_symlink():
-                        shutil.copyfile(path, self.logs / path.name)
+                    try:
+                        if path.is_file() and not path.is_symlink():
+                            shutil.copyfile(path, self.logs / path.name)
+                    except FileNotFoundError:
+                        # What still runs may replace or remove its own files.
+                        pass
         (self.logs / "processes.txt").write_text("".join(
             f"{pid} {process['parent']} {process['started']} {process['command']}\n"
             for pid, process in sorted(self.ours().items())))
 
     def ours(self):
-        """Processes that run a file of this root, or were given one."""
-        return {pid: process for pid, process in processes().items() if pid != os.getpid()
-                and (f"{self.root}/" in process["command"] or (executable(pid) or "").startswith(f"{self.root}/"))}
+        """Processes given this root, in their command or environment, and all beneath them."""
+        root = f"{self.root}/"
+        running = processes()
+        found = {pid for pid, given in environments().items() if root in given}
+        found |= {pid for pid, process in running.items() if root in process["command"]}
+        found.discard(os.getpid())
+        while True:
+            beneath = {pid for pid, process in running.items() if process["parent"] in found} - found
+            if not beneath:
+                return {pid: running[pid] for pid in found if pid in running}
+            found |= beneath
+
+    def remove_listeners(self, roots=(Path("/private/var/tmp"), Path("/var/tmp"))):
+        """Remove the chats' socket directories.
+
+        They are outside this root because their paths beneath it are too long
+        for a socket."""
+        for event in self.provider_events():
+            if event["event"] != "listening":
+                continue
+            directory = Path(event["socket"]).parent
+            if directory.parent not in roots or not LISTENER.fullmatch(directory.name):
+                continue
+            try:
+                status = directory.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(status.st_mode) and status.st_uid == os.getuid():
+                shutil.rmtree(directory)
 
     def stop(self):
         """End what this rehearsal started and remove it, or say what is left."""
@@ -622,6 +719,7 @@ class Rehearsal:
                 except ProcessLookupError:
                     pass
             time.sleep(0.2)
+        self.remove_listeners()
         # Running an executable can register its bundle, which is per account.
         register = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework"
                     "/Support/lsregister")
