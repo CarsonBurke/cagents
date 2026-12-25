@@ -12527,6 +12527,31 @@ fn idle_close_accepted_request_tears_down_without_another_wake() {
 }
 
 #[test]
+fn commands_still_queued_when_the_chat_ends_are_refused() {
+    let (handle, release) = pause_idle_stdio_actor();
+    let answer = handle
+        .begin_courier_prompt("hello".into(), CourierEntry::Prompt, Duration::ZERO)
+        .unwrap();
+    let close = queue_idle_close(
+        &handle,
+        IdleClose::Capacity(DetachedWork::Spare),
+        Instant::now() + OWNERSHIP_ACKNOWLEDGEMENT,
+    );
+    // Its turn is settled, so the actor ends without reading its queue again.
+    handle.request_stop();
+    release.send(()).unwrap();
+    assert_eq!(
+        answer.wait(),
+        Err(Rejection::Refused("Chat is closing".into()))
+    );
+    assert_eq!(
+        close.recv().unwrap(),
+        Err(Rejection::Refused("Chat is closing".into()))
+    );
+    handle.close().unwrap();
+}
+
+#[test]
 fn idle_close_keeps_a_provider_that_has_work_scheduled() {
     let (handle, release) = pause_idle_stdio_actor();
     let at = crate::chat::now_ms().unwrap() + 60_000;
