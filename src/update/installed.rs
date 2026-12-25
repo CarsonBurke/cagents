@@ -2,8 +2,8 @@
 use super::*;
 use crate::digest::{DigestWriter, hex};
 
-const DAEMON_BINARY: &str = "cagentsd";
-const UI_BINARY: &str = "cagents-ui";
+pub(super) const DAEMON_BINARY: &str = "cagentsd";
+pub(super) const UI_BINARY: &str = "cagents-ui";
 const DICTATION_BINARY: &str = "cagents-dictate";
 // Earlier handoff readers stamp the first three programs in this order.
 pub(super) const PROGRAMS: &[&str] = &["cagents", UI_BINARY, DAEMON_BINARY, DICTATION_BINARY];
@@ -188,7 +188,7 @@ pub(super) struct Stamp(Vec<BinaryStamp>);
 type BinaryStamp = (u64, u64, u64, i64, i64, i64, i64);
 
 impl Stamp {
-    fn open_ui(&self, root: &Path) -> Result<File, UpdateError> {
+    pub(super) fn open_ui(&self, root: &Path) -> Result<File, UpdateError> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -352,14 +352,20 @@ pub(super) fn perform(
     };
     let root = candidate.root();
     let layout = locate(&crate::process::current_executable()?)?;
-    let (source_protocol, _) = source::inspect_identity(None)?;
-    // Retain the exact installation boundary even for an older source.
-    let source_owner = installed_daemon_owner(&layout)?;
     if layout.version_root != root {
         return Err(invalid(
             "the installed candidate changed; inspect the installation again",
         ));
     }
+    #[cfg(target_os = "linux")]
+    if let Some(replaced) =
+        takeover::replace(state, job, &layout, takeover::Fence::Acquired).transpose()
+    {
+        return replaced;
+    }
+    let (source_protocol, _) = source::inspect_identity(None)?;
+    // Retain the exact installation boundary even for an older source.
+    let source_owner = installed_daemon_owner(&layout)?;
     let selection = Selection::capture(&layout)?;
     set_phase(
         state,
@@ -1086,7 +1092,7 @@ fn replace_owned_editor_link(link: &Path, previous: &Path, target: &Path) -> io:
 }
 
 #[cfg(target_os = "linux")]
-fn publish_local_editor_launchers(candidate: &InstallLayout) -> Result<(), UpdateError> {
+pub(super) fn publish_local_editor_launchers(candidate: &InstallLayout) -> Result<(), UpdateError> {
     let binary = candidate.version_root.join("bin/ceditor");
     if !entry_exists(&binary)? {
         return Ok(());
@@ -1766,20 +1772,20 @@ const STARTUP_REASON_LIMIT: usize = 400;
 /// than pipes: a descendant that inherited a pipe could hold it open after the
 /// command exits, and this coordinator must return through its fences once the
 /// command itself has been waited.
-struct StartupOutput {
+pub(super) struct StartupOutput {
     stdout: File,
     stderr: File,
 }
 
 impl StartupOutput {
-    fn create(state: &Path) -> io::Result<Self> {
+    pub(super) fn create(state: &Path) -> io::Result<Self> {
         Ok(Self {
             stdout: tempfile::tempfile_in(state)?,
             stderr: tempfile::tempfile_in(state)?,
         })
     }
 
-    fn attach(&self, command: &mut Command) -> io::Result<()> {
+    pub(super) fn attach(&self, command: &mut Command) -> io::Result<()> {
         command
             .stdout(self.stdout.try_clone()?)
             .stderr(self.stderr.try_clone()?);
@@ -1788,7 +1794,7 @@ impl StartupOutput {
 
     /// Copies both streams, bounded, into `log` and returns the command's own
     /// account of a failure: its JSON error message, else its last stderr line.
-    fn record(self, log: &mut impl Write) -> Option<String> {
+    pub(super) fn record(self, log: &mut impl Write) -> Option<String> {
         let stdout = bounded_text(self.stdout);
         let stderr = bounded_text(self.stderr);
         for (name, text) in [("stdout", &stdout), ("stderr", &stderr)] {
@@ -1855,7 +1861,11 @@ fn failure_reason(stderr: &str) -> Option<String> {
 /// Readiness never turns a failed startup command into success, but when the
 /// installed daemon owns the runtime anyway the user must not be told that the
 /// update did not take effect.
-fn startup_failure(error: &io::Error, reason: Option<&str>, successor_runs: bool) -> UpdateError {
+pub(super) fn startup_failure(
+    error: &io::Error,
+    reason: Option<&str>,
+    successor_runs: bool,
+) -> UpdateError {
     fn sentence(text: &str) -> String {
         let text = text.trim_end();
         if text.ends_with(['.', '!', '?', '…']) {
