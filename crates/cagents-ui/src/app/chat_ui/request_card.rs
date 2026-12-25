@@ -294,9 +294,12 @@ impl Card {
     }
 
     /// Whether the card scrolls what it asks about by itself, above answers
-    /// that stay in view. One drawn as its description alone doesn't.
+    /// that stay in view. Approvals, plans, and questions with fields all pin
+    /// their action buttons so Submit / Allow / Skip never scroll off-screen.
     pub(super) fn keeps_answers_in_view(&self) -> bool {
-        self.plan.is_some() || self.subject.is_some()
+        self.plan.is_some()
+            || self.subject.is_some()
+            || (self.request.kind == chat::RequestKind::Question && !self.request.fields.is_empty())
     }
 
     /// An answer the request offers, as its button and its terms say it.

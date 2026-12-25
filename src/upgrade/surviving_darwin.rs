@@ -301,9 +301,38 @@ mod tests {
         }
     }
 
+    const RECOVERY_CAT_NAME: &str = "recovery-cat";
+
+    extern "C" fn hold_recovery_cat() {
+        let Some(program) = std::env::args_os().next() else {
+            return;
+        };
+        if Path::new(&program).file_name() != Some(OsStr::new(RECOVERY_CAT_NAME)) {
+            return;
+        }
+        use std::io::Read;
+        let mut buffer = [0_u8; 64];
+        loop {
+            match io::stdin().read(&mut buffer) {
+                Ok(0) => std::process::exit(0),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => std::process::exit(0),
+            }
+        }
+    }
+
+    #[used]
+    #[unsafe(link_section = "__DATA,__mod_init_func")]
+    static RECOVERY_CAT_FIXTURE: extern "C" fn() = hold_recovery_cat;
+
     fn signed_cat(directory: &Path, restricted: bool) -> std::path::PathBuf {
-        let cat = directory.join("recovery-cat");
-        std::fs::copy("/bin/cat", &cat).unwrap();
+        std::hint::black_box(hold_recovery_cat as extern "C" fn());
+        // Copying an Apple platform arm64e binary like `/bin/cat` and ad-hoc
+        // re-signing it causes AMFI to SIGKILL it on Apple Silicon. Copy the
+        // arm64 test binary instead so ad-hoc and restricted signing run.
+        let cat = directory.join(RECOVERY_CAT_NAME);
+        std::fs::copy(std::env::current_exe().unwrap(), &cat).unwrap();
         let mut sign = std::process::Command::new("/usr/bin/codesign");
         sign.args(["--force", "--sign", "-"]);
         if restricted {

@@ -33,6 +33,8 @@ patches it has no older file for.
 The same archives and the same zstd version always give the same files.
 """
 
+from __future__ import annotations
+
 import argparse
 import concurrent.futures
 import gzip

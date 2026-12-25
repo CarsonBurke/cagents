@@ -3,6 +3,7 @@
 use super::*;
 use crate::model::ChannelId;
 use crate::repository::SavedDiscard;
+use cagents_ui_transcript::chat_ui::text_copy::Intent;
 use cosmic::app::Task;
 
 /// How long a commit or push runs before the panel says so in words. Most
@@ -64,6 +65,7 @@ impl Cagents {
             let history = self.load_pending_history();
             return Task::batch([secondary, history]);
         };
+        let lacks_view = self.secondary_read_lacks_view(&key);
         let mut promoted_ready = false;
         let primary_task =
             if let Some((mut promoted, needs_reload)) = self.inspector_sources.take_model(&key) {
@@ -72,7 +74,7 @@ impl Cagents {
                     &mut promoted,
                 );
                 self.sidebar_model.source_control = Some(promoted);
-                if needs_reload {
+                if needs_reload || lacks_view {
                     self.source_control_snapshot_task(key.clone())
                 } else {
                     promoted_ready = true;
@@ -803,6 +805,7 @@ impl Cagents {
             entry.cancel = Some(cancellation.clone());
             entry.dirty = false;
         }
+        self.note_secondary_read_view(&key);
         if self.folder_scope(&key) {
             let expanded = self
                 .sidebar_state
@@ -1630,6 +1633,26 @@ pub(super) fn stage_refused(stage: bool) -> &'static str {
 
 const UPDATE_TO_DISCARD: &str =
     "Update cagents on the device to discard changes from here. Nothing was changed.";
+
+/// Puts the whole message of the commit at `oid` on the clipboard, unless
+/// something else is copied while Git reads it.
+pub(super) fn copy_commit_message(
+    key: &ActiveWorktreeKey,
+    oid: crate::repository::Oid,
+) -> Task<Message> {
+    let intent = Intent::begin();
+    let worktree = key.canonical_path.clone();
+    let read = async move {
+        tokio::task::spawn_blocking(move || read_commit_message(worktree, oid))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result)
+    };
+    iced::Task::future(read).then(move |read| match read {
+        Ok(message) => intent.clone().write_literal(message.trim_end().to_owned()),
+        Err(error) => cosmic::task::message(Message::CommitMessageNotCopied(error)),
+    })
+}
 
 /// The message of the commit at `oid`, as far as a device that predates being
 /// asked for it can tell: its history joins the lines of a wrapped subject.

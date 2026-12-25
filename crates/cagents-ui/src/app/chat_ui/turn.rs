@@ -1968,11 +1968,46 @@ pub(super) fn command_description(content: &ItemContent) -> Option<&str> {
             ..
         } => {
             let label = label.trim();
-            (!label.is_empty() && !command.trim().is_empty() && label != command.trim())
-                .then_some(label)
+            let command = command.trim();
+            (!label.is_empty()
+                && !command.is_empty()
+                && !description_repeats_command(label, command))
+            .then_some(label)
         }
         _ => None,
     }
+}
+
+/// Whether `label` merely restates `command` (for example `"Run cargo test"`,
+/// ``"Ran `git status`"``, or `"cargo test."`), adding no meaning beyond the
+/// row header that already says `"Ran <command>"`.
+fn description_repeats_command(label: &str, command: &str) -> bool {
+    fn strip_code(text: &str) -> &str {
+        text.trim()
+            .trim_end_matches('.')
+            .trim()
+            .trim_matches('`')
+            .trim()
+    }
+    let clean_command = strip_code(command);
+    if clean_command.is_empty() {
+        return false;
+    }
+    let clean_label = strip_code(label);
+    if clean_label.eq_ignore_ascii_case(clean_command) {
+        return true;
+    }
+    // Strip one leading execution verb ("Run ", "Ran ", "Running ", "Execute ").
+    let lower = clean_label.to_ascii_lowercase();
+    for prefix in ["run ", "ran ", "running ", "execute ", "executing "] {
+        if lower.starts_with(prefix) {
+            let rest = strip_code(&clean_label[prefix.len()..]);
+            if rest.eq_ignore_ascii_case(clean_command) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// A description the closed row keeps beside a command whose first line is

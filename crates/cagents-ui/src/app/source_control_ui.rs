@@ -37,6 +37,17 @@ pub(super) struct SecondarySource {
     pub(super) generation: u64,
     pub(super) cancel: Option<CancellationToken>,
     pub(super) dirty: bool,
+    /// The view its last read was made for, that of the worktree the panel
+    /// was bound to. `None` until this entry is read.
+    pub(super) read_for: Option<SourceView>,
+}
+
+/// What of the panel's view a read lists only when asked: untracked files,
+/// the insides of open folders, and what a folder project's filter finds.
+pub(super) struct SourceView {
+    untracked: bool,
+    expanded: BTreeSet<RepoPath>,
+    files_query: String,
 }
 
 impl InspectorSources {
@@ -82,6 +93,7 @@ impl InspectorSources {
                 generation: 0,
                 cancel: None,
                 dirty,
+                read_for: None,
             },
         );
     }
@@ -605,6 +617,7 @@ impl Cagents {
             MutationKind::Stash => Some("Stashed your changes"),
             MutationKind::RestoreStash => Some("Restored the stash"),
             MutationKind::DropStash => Some("Deleted the stash"),
+            MutationKind::AddToGitignore => Some("Added to .gitignore"),
             // Git may have stopped again at a later step.
             MutationKind::Continue => Some("Continued past that step"),
             MutationKind::Skip => Some("Skipped that step"),
@@ -653,7 +666,8 @@ impl Cagents {
             | MutationKind::Skip
             | MutationKind::Stash
             | MutationKind::RestoreStash
-            | MutationKind::DropStash => None,
+            | MutationKind::DropStash
+            | MutationKind::AddToGitignore => None,
         };
         self.source_control_mutations.remove(&key.canonical_path);
         if committed && let Some(revision) = mutation.commit_revision {
@@ -890,6 +904,7 @@ impl Cagents {
                             generation: 0,
                             cancel: None,
                             dirty: false,
+                            read_for: None,
                         },
                     );
                     true
@@ -906,6 +921,48 @@ impl Cagents {
         }
         self.retain_active_source_requests();
         Task::batch(tasks)
+    }
+
+    fn source_view(&self) -> SourceView {
+        SourceView {
+            untracked: self.sidebar_state.section_expanded(PanelSection::Untracked),
+            expanded: self
+                .sidebar_state
+                .expanded_directory_paths()
+                .cloned()
+                .collect(),
+            files_query: self.sidebar_state.files_query().to_owned(),
+        }
+    }
+
+    /// Notes that `key`, on screen beside the bound worktree, is being read
+    /// for the view the panel has now.
+    pub(super) fn note_secondary_read_view(&mut self, key: &ActiveWorktreeKey) {
+        let view = self.source_view();
+        if let Some(entry) = self.inspector_sources.entries.get_mut(key) {
+            entry.read_for = Some(view);
+        }
+    }
+
+    /// Whether the panel, now showing `key` in its own view, draws open
+    /// something that was left out when `key` was read for another
+    /// worktree's: it would be drawn as empty.
+    pub(super) fn secondary_read_lacks_view(&self, key: &ActiveWorktreeKey) -> bool {
+        let Some(entry) = self.inspector_sources.entries.get(key) else {
+            return false;
+        };
+        let Some(read) = &entry.read_for else {
+            return false;
+        };
+        let view = self.source_view();
+        let mut opened = view.expanded.difference(&read.expanded);
+        if self.folder_scope(key) {
+            return view.files_query != read.files_query || opened.next().is_some();
+        }
+        // Only the insides of ignored folders are read by request.
+        view.untracked && !read.untracked
+            || opened
+                .any(|path| (entry.model.files.iter()).any(|row| row.ignored && row.path == *path))
     }
 
     /// Drops in-flight branch, commit, and history-page tracking for
@@ -2113,6 +2170,43 @@ mod tests {
         assert!(needs_reload);
     }
 
+    /// The fold is one for the window, so what a worktree in another pane
+    /// lists has to follow it too.
+    #[test]
+    fn folding_untracked_rereads_every_worktree_shown() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        app.sidebar_model = sidebar::test_support::panel_model();
+        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+        let (bound, other) = (
+            sidebar::test_support::main_key(),
+            sidebar::test_support::fix_key(),
+        );
+        assert!(app.source_control_is_bound(&bound));
+        let read = app.inspector_sources.next_generation();
+        app.inspector_sources.entries.insert(
+            other.clone(),
+            SecondarySource {
+                model: SourceControlModel::ready(other.clone(), &snapshot()),
+                generation: read,
+                cancel: None,
+                dirty: false,
+                read_for: None,
+            },
+        );
+        for pressed in [bound, other.clone()] {
+            let before = (
+                app.refresh_ui.source_generation,
+                app.inspector_sources.entries[&other].generation,
+            );
+            drop(app.update_sidebar(SidebarAction::ToggleSection {
+                key: pressed,
+                section: PanelSection::Untracked,
+            }));
+            assert_ne!(app.refresh_ui.source_generation, before.0);
+            assert_ne!(app.inspector_sources.entries[&other].generation, before.1);
+        }
+    }
+
     /// Demoting a model into an open secondary inspector keeps its in-flight
     /// history page intact because history page generations are tracked per
     /// worktree until the worktree is evicted.
@@ -2299,6 +2393,7 @@ mod tests {
                 generation: req_b,
                 cancel: Some(CancellationToken::default()),
                 dirty: false,
+                read_for: None,
             },
         );
         let req_main = app.inspector_sources.next_generation();
@@ -2309,6 +2404,7 @@ mod tests {
                 generation: req_main,
                 cancel: Some(CancellationToken::default()),
                 dirty: false,
+                read_for: None,
             },
         );
         app.sidebar_state
@@ -2717,6 +2813,7 @@ mod tests {
                 cancel: Some(cancel),
                 // Simulate a git-watch event arriving while `req` was in flight.
                 dirty: true,
+                read_for: None,
             },
         );
         let handled = app.secondary_source_control_loaded(

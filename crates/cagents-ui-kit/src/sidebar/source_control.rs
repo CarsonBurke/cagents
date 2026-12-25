@@ -638,15 +638,20 @@ impl SourceControlModel {
         self.groups.iter().any(|group| !group.is_empty())
     }
 
-    /// Whether changes can be put aside or taken back now. Git does neither
+    /// Why changes can't be put aside or taken back now. Git does neither
     /// before the first commit, or while it stopped at conflicts.
-    pub fn can_stash(&self) -> bool {
-        !self.busy()
-            && self.head_oid.is_some()
-            && self.operation.is_none()
-            && self
-                .group(ChangeArea::Conflict)
-                .is_none_or(ChangeGroup::is_empty)
+    pub fn stash_refusal(&self) -> Option<Cow<'static, str>> {
+        if self.busy() {
+            Some("Git operation in progress".into())
+        } else if let Some(operation) = &self.operation {
+            Some(format!("Finish or abort the {} first", operation.kind.noun()).into())
+        } else if self.conflict_count() > 0 {
+            Some("Resolve the conflicts first".into())
+        } else if self.head_oid.is_none() {
+            Some("This branch has no commits yet".into())
+        } else {
+            None
+        }
     }
 
     /// What a stash of the changes is called: the first file and how many
@@ -790,6 +795,12 @@ impl SourceControlModel {
             && self.conflict_count() == 0
             && !self.totals.untracked_omitted
             && self.commit_all_rows().next().is_some()
+    }
+
+    /// Whether untracked files were left out of the last read, because their
+    /// section is folded or there are too many to list.
+    pub fn omits_untracked(&self) -> bool {
+        self.totals.untracked_omitted
     }
 
     fn uncommitted_rows(&self) -> impl Iterator<Item = &ChangeRow> {
@@ -1028,6 +1039,7 @@ pub enum MutationOperation {
     Stash,
     RestoreStash,
     DropStash,
+    AddToGitignore,
 }
 
 impl MutationOperation {
@@ -1049,6 +1061,7 @@ impl MutationOperation {
             Self::Stash => "Stashing",
             Self::RestoreStash => "Restoring the stash",
             Self::DropStash => "Deleting the stash",
+            Self::AddToGitignore => "Adding to .gitignore",
         }
     }
 }
@@ -1434,6 +1447,9 @@ impl MutationReport {
                         format!("Couldn't restore the stash{in_loc}.")
                     }
                     MutationOperation::DropStash => format!("Couldn't delete the stash{in_loc}."),
+                    MutationOperation::AddToGitignore => {
+                        format!("Couldn't add to .gitignore{in_loc}.")
+                    }
                 }
             }
             MutationReportOutcome::SucceededWithWarnings { warnings } => {
@@ -1462,6 +1478,9 @@ impl MutationReport {
                         "Marked {} resolved{in_loc}, {suffix}.",
                         file_count(self.paths.len())
                     ),
+                    MutationOperation::AddToGitignore => {
+                        format!("Added to .gitignore{in_loc}, but another rule still includes it.")
+                    }
                     _ => format!("Finished{in_loc}, {suffix}."),
                 }
             }
@@ -1568,6 +1587,7 @@ impl MutationReport {
                 | MutationOperation::Stash
                 | MutationOperation::RestoreStash
                 | MutationOperation::DropStash
+                | MutationOperation::AddToGitignore
                 | MutationOperation::ResolveConflict => format!(
                     "{}{in_loc} may or may not have finished. Checking what Git holds now.",
                     self.operation.noun()
@@ -2095,6 +2115,23 @@ mod report_tests {
         assert_eq!(
             preserve_warn.headline_for(Some("~/repo")),
             "Discarded 1 file in ~/repo, with a warning."
+        );
+
+        let still_included = mutation_report(
+            MutationOperation::AddToGitignore,
+            Ok(MutationOutcome::PartiallyApplied {
+                paths: vec![RepoPath::parse("sub/keep.log").unwrap()],
+                failures: vec![MutationFailure::Path {
+                    path: RepoPath::parse("sub/keep.log").unwrap(),
+                    reason: "“!keep.log” on line 1 of sub/.gitignore includes it".into(),
+                }],
+            }),
+        )
+        .expect("a file that isn't ignored yet produces a report");
+        assert_eq!(
+            still_included.into_single_text(None),
+            "Added to .gitignore, but another rule still includes it.\n\
+             sub/keep.log: “!keep.log” on line 1 of sub/.gitignore includes it"
         );
 
         // Duplicate failed paths are deduplicated before computing totals.

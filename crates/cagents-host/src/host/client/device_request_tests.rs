@@ -1374,14 +1374,15 @@ fn project_close_honors_the_device_windows_saved_ownership() {
     };
 
     let root = tempfile::tempdir().unwrap();
-    let project = root.path().join("project");
-    let other = root.path().join("other");
+    let root = root.path().canonicalize().unwrap();
+    let project = root.join("project");
+    let other = root.join("other");
     std::fs::create_dir(&project).unwrap();
     std::fs::create_dir(&other).unwrap();
     let host = fixture();
-    host.lock().unwrap().install_model(
-        crate::host::model::Registry::at(&root.path().join("model.sqlite3")).unwrap(),
-    );
+    host.lock()
+        .unwrap()
+        .install_model(crate::host::model::Registry::at(&root.join("model.sqlite3")).unwrap());
     process_request(
         &host,
         USER,
@@ -1397,7 +1398,7 @@ fn project_close_honors_the_device_windows_saved_ownership() {
 
     let owned = spawn(&host, &project);
     let protected = spawn(&host, &project);
-    let path = root.path().join("device-window.sqlite3");
+    let path = root.join("device-window.sqlite3");
     let store = StateStore::open(&path, BootId::new("device-request-boot")).unwrap();
     let foreign = ProjectId::new();
     store
