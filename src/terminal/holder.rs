@@ -13,6 +13,8 @@ pub fn directory() -> Result<std::path::PathBuf, String> {
 }
 
 pub use crate::daemon::holder_registry::socket;
+#[cfg(feature = "host")]
+pub use crate::daemon::holder_registry::typed;
 
 pub fn evidence(socket: &std::path::Path) -> Result<Option<Record>, String> {
     crate::daemon::holder_registry::evidence(socket, crate::daemon::holder_registry::Kind::Terminal)

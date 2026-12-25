@@ -667,6 +667,7 @@ pub(super) fn spawn_reserved(
     if let Some(mut residence) = residence.take() {
         residence.retire_on_drop = false;
         holder.record = Some(residence.record.clone());
+        holder.directory = Some(residence.directory.clone());
         holder.fresh_start_pending = true;
     }
     let (report, mut descriptors) = receive_start(&holder.control)
@@ -983,6 +984,10 @@ fn attach_with_replay_protection(
     holder.protocol = protocol;
     holder.adoption_pending = evidence.is_some();
     holder.registered = evidence.is_some();
+    holder.directory = evidence
+        .as_ref()
+        .and_then(|_| socket.parent())
+        .map(Path::to_owned);
     holder.record = evidence;
     holder.original_role = original_role;
     holder.screen_lost = screen_lost;
@@ -1284,6 +1289,8 @@ pub(super) struct Holder {
     screen_lost: bool,
     cleanup_proved: bool,
     record: Option<Record>,
+    /// Where `record` is registered.
+    directory: Option<PathBuf>,
     original_role: Option<crate::daemon::holder_registry::OriginalRole>,
 }
 
@@ -1313,6 +1320,15 @@ impl Holder {
     }
     pub(super) fn record(&self) -> Option<&Record> {
         self.record.as_ref()
+    }
+    /// What was typed into the terminal, recorded for as long as its record
+    /// lets a later daemon find it.
+    pub(super) fn typed(&self) -> Option<Arc<super::typed::Ledger>> {
+        let (record, directory) = (self.record.as_ref()?, self.directory.as_ref()?);
+        Some(super::typed::Ledger::open(
+            &registry::typed(directory, record.terminal),
+            record.execution(),
+        ))
     }
     pub(super) fn prove_cleanup(&mut self) {
         self.cleanup_proved = true;
@@ -1536,6 +1552,7 @@ impl Holder {
             screen_lost: false,
             cleanup_proved: false,
             record: None,
+            directory: None,
             original_role: None,
         }
     }

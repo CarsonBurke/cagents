@@ -1,6 +1,10 @@
 //! One terminal's recovery, attachment and transcript.
 
 use super::*;
+use crate::terminal::{
+    InputNumber,
+    typing::{TypedInput, Typing},
+};
 
 pub(super) fn recover(
     host: &SharedHost,
@@ -93,4 +97,72 @@ pub(super) fn prepare_transcript(
         });
     }
     reply::<PrepareTerminalTranscript>(frame, proof, path, Vec::new())
+}
+
+/// Meets a writer, or types one of its inputs, which is admitted as the
+/// request without a number is.
+pub(super) fn typing(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let Typing {
+        terminal,
+        writer,
+        first,
+        input,
+    } = payload::<Typing>(frame)?;
+    let request = match input.as_ref().map(|input| input.input.clone()) {
+        // It changes no more than an attachment does.
+        None => ClientRequest::TerminalAcknowledge {
+            terminal_id: terminal,
+            epoch: 0,
+        },
+        Some(TypedInput::Bytes(bytes)) => ClientRequest::Input {
+            terminal_id: terminal,
+            bytes,
+        },
+        Some(TypedInput::Paste { text, origin }) => ClientRequest::Paste {
+            terminal_id: terminal,
+            text,
+            origin,
+        },
+        Some(TypedInput::Key(input) | TypedInput::HeldKey(input)) => ClientRequest::Key {
+            terminal_id: terminal,
+            input,
+        },
+        Some(TypedInput::Mouse(input) | TypedInput::HeldButton(input)) => ClientRequest::Mouse {
+            terminal_id: terminal,
+            input,
+        },
+    };
+    ensure_request_open(host, &request)?;
+    ensure_startup_recovery_request(host, &request)?;
+    let gate = control_gate(host);
+    let mut shared = Some(gate.terminal_io());
+    admit_shared_request_or_ask(host, client_id, &gate, &mut shared, &request, Some(stream))
+        .map_err(WireFailure::reply)?;
+    let reached = match input {
+        None => host
+            .presentation()
+            .surface_handle(client_id, terminal)?
+            .begin_typing(writer, first),
+        Some(input) => super::super::dispatch::terminals::type_in(
+            host,
+            client_id,
+            terminal,
+            input.input,
+            Some(InputNumber {
+                execution: input.execution,
+                writer,
+                number: input.number,
+                first,
+            }),
+        )?
+        .typing(writer),
+    };
+    let answer = reached.map_err(crate::host::state::send_error)?;
+    reply::<Typing>(frame, proof, answer, Vec::new())
 }

@@ -115,6 +115,7 @@ pub enum Capability {
     ChatReopens,
     LinkedPrompts,
     DeviceSessions,
+    TerminalTyping,
 }
 
 impl Capability {
@@ -207,6 +208,7 @@ impl Capability {
         Self::ChatReopens,
         Self::LinkedPrompts,
         Self::DeviceSessions,
+        Self::TerminalTyping,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -303,6 +305,7 @@ impl Capability {
             // session gives an agent as that session's, or refuses it.
             Self::LinkedPrompts => "agent.linked_prompts.v1",
             Self::DeviceSessions => "device.sessions.v1",
+            Self::TerminalTyping => "terminal.typing.v1",
         }
     }
 

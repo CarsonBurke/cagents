@@ -777,6 +777,12 @@ impl Worker {
             #[cfg(any(test, feature = "test-support"))]
             drop(self.test_startup_queue.take());
             self.holder.finish_fresh_start();
+            // Only now is no other daemon writing to this terminal.
+            let typed = self
+                .holder
+                .typed()
+                .unwrap_or_else(|| typed::Ledger::memory(self.published.execution_instance));
+            let _ = self.published.typed.set(typed);
         }
         retained
     }
@@ -954,6 +960,8 @@ impl Worker {
     }
 
     pub(super) fn run_to_completion(mut self) -> WorkerCompletion {
+        // Dropped before `self` and its unwritten input, also by a panic.
+        let _typed = FreezeTyped(Arc::clone(&self.published));
         // An adopted terminal's title, set by drawing its screen again.
         self.drain_effects();
         self.publish_fallback_title();
@@ -1587,7 +1595,7 @@ impl Worker {
                 return self.handle_command(*input);
             }
             Command::Interrupt(key) => {
-                self.published.request_interrupt(key);
+                self.published.request_interrupt(key, None);
             }
 
             Command::ReadViewport {
@@ -1854,6 +1862,7 @@ impl Worker {
                     return false;
                 }
                 self.carried = true;
+                self.published.freeze_typed();
                 self.complete_input_handoff();
                 drop(self.conversation_reports.take());
                 self.holder.leave_for_successor();
@@ -1878,6 +1887,7 @@ impl Worker {
             Command::Paste(text, origin) => self.paste(&text, origin),
             Command::Key(input) => self.encode_key(input),
             Command::Mouse(input) => self.encode_mouse(input),
+            Command::OwedRelease(release) => self.write_owed_release(release),
             Command::Focus(focused) => {
                 if focused {
                     self.refresh_resume_hint(true);
@@ -2143,6 +2153,30 @@ impl Worker {
                 self.flush_pty_input();
             }
             Err(error) => self.error("encode mouse event", error.to_string()),
+        }
+    }
+
+    /// A release whose press an earlier daemon wrote has no owner here, and
+    /// the program still holds the key or button down.
+    pub(super) fn write_owed_release(&mut self, release: input_queue::Release) {
+        match encode_release(
+            &self.terminal,
+            &mut self.key_encoder,
+            &mut self.mouse_encoder,
+            &release,
+        ) {
+            Ok(encoded) => {
+                self.flush_pty_input();
+                if !self
+                    .pending_input
+                    .admit_packet(&encoded, self.current_admission.clone())
+                {
+                    self.input_backpressure("write encoded release");
+                    return;
+                }
+                self.flush_pty_input();
+            }
+            Err(error) => self.error("encode release", error.to_string()),
         }
     }
 
@@ -2745,6 +2779,7 @@ impl Worker {
                 return Err(error);
             }
             self.carried = true;
+            self.published.freeze_typed();
             self.complete_input_handoff();
             Ok(Carried {
                 size: self.current_size,
@@ -2975,18 +3010,11 @@ impl Worker {
         let key_encoder = &mut self.key_encoder;
         let mouse_encoder = &mut self.mouse_encoder;
         self.pending_input.settle_holds(|release| {
-            match release {
-                input_queue::Release::Key(input) => {
-                    encode_key_input(terminal, key_encoder, input.clone())
-                }
-                input_queue::Release::Mouse(input) => {
-                    encode_mouse_input(terminal, mouse_encoder, input)
-                }
-            }
-            .inspect_err(|error| {
-                tracing::warn!(%error, "Could not encode a held input's release for a handoff");
-            })
-            .ok()
+            encode_release(terminal, key_encoder, mouse_encoder, release)
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "Could not encode a held input's release for a handoff");
+                })
+                .ok()
         });
         self.flush_pty_input();
     }
@@ -3769,6 +3797,7 @@ impl Worker {
             {
                 break;
             }
+            self.pending_input.writing();
             let front = self.pending_input.front();
             match self.writer.write(&front[..front.len().min(budget)]) {
                 Ok(0) => {
@@ -3783,12 +3812,17 @@ impl Worker {
                     self.pending_input.consume(written);
                     budget -= written;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(error) => {
-                    self.writer_failed = true;
-                    self.error("write terminal input", error.to_string());
-                    return false;
+                    self.pending_input.wrote_nothing();
+                    match error.kind() {
+                        std::io::ErrorKind::Interrupted => continue,
+                        std::io::ErrorKind::WouldBlock => break,
+                        _ => {
+                            self.writer_failed = true;
+                            self.error("write terminal input", error.to_string());
+                            return false;
+                        }
+                    }
                 }
             }
         }
@@ -3801,7 +3835,7 @@ impl Worker {
     }
 
     pub(super) fn interrupt_input_with_carried(&mut self, carried: Option<&Command>) -> u64 {
-        let (boundary, mut key, interrupt_claim, _interrupt_ticket) = {
+        let (boundary, mut key, interrupt_claim, _interrupt_ticket, typed) = {
             let mut order = self
                 .published
                 .input_order
@@ -3815,6 +3849,7 @@ impl Worker {
                 order.interrupt_key.take(),
                 order.interrupt_claim.take(),
                 order.interrupt_ticket.take(),
+                std::mem::take(&mut order.interrupt_typed),
             )
         };
         if let Some(input) = &mut key
@@ -3896,6 +3931,10 @@ impl Worker {
             self.handle_command(command);
         }
         let _admitted = if conventional_interrupt {
+            // Settled once it's sent, as they are dropped after this.
+            for typed in &typed {
+                typed.writing(0, 1);
+            }
             // Reply and cleanup sends above may have started a protocol
             // frame since the original cancellation decision.
             self.signal_interrupt(!can_flush_kernel || !self.pending_input.can_flush_kernel())
@@ -3905,11 +3944,16 @@ impl Worker {
             release.text = None;
             let paired = encode_key_input(&self.terminal, &mut self.key_encoder, release)
                 .is_ok_and(|bytes| !bytes.is_empty());
+            let admission = if typed.is_empty() {
+                self.current_admission.clone()
+            } else {
+                Some(self.published.priority_permit.numbered(typed))
+            };
             let admitted = self.pending_input.admit_key(
                 &input,
                 &encoded,
                 paired,
-                self.current_admission.clone(),
+                admission,
                 interrupt_claim.clone(),
             );
             if !admitted {
@@ -3919,7 +3963,7 @@ impl Worker {
         } else {
             let previous = self
                 .current_admission
-                .replace(self.published.priority_permit.clone());
+                .replace(self.published.priority_permit.numbered(typed));
             let admitted = self.write_user_input(&encoded, "interrupt terminal");
             self.current_admission = previous;
             admitted

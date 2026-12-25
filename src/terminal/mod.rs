@@ -18,6 +18,7 @@ pub use search::SearchMatch;
 mod startup;
 mod theme;
 mod types;
+pub mod typing;
 pub use theme::{
     ENHANCED_TEXT_CONTRAST, FAINT_ALPHA, LegibleInk, MINIMUM_TEXT_CONTRAST, PaneColors,
     TerminalMinimumContrast, TerminalPalette, TerminalTheme, ThemeColor,
