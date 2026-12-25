@@ -129,16 +129,16 @@ impl Install {
 
     /// The version to go back to from the one that runs: the selected one
     /// until `running` has proven itself, then the one before it. Never one
-    /// that did not work here or was taken back.
+    /// that did not work here, nor one further back in its place: `running`
+    /// was not tried out together with that. One that was taken back worked
+    /// here, so it still is a way back.
     pub fn before(&self, running: &Tree) -> Result<Option<Tree>> {
-        let state = self.state();
-        let works = |tree: &Tree| {
-            tree.name() != running.name() && !state.refuses(tree.name(), tree.version())
+        let before = match self.linked(CURRENT)? {
+            Some(current) if current.name() == running.name() => self.previous()?,
+            current => current,
         };
-        Ok(match self.linked(CURRENT)?.filter(works) {
-            Some(current) => Some(current),
-            None => self.previous()?.filter(works),
-        })
+        let state = self.state();
+        Ok(before.filter(|before| !state.has_failed(before.name())))
     }
 
     /// The version that is ready to run: complete, verified and tried out
