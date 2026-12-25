@@ -425,14 +425,19 @@ fn toggle<'a>(
     })
 }
 
-/// What to say of the finished worktrees that are still there, and a line for
-/// each if there are any. `on` is this computer's switch. A device follows its
-/// own, so a window that works with one names it.
-fn staying_text(
-    staying: &Staying,
-    device: Option<&str>,
-    on: bool,
-) -> Option<(String, Vec<String>)> {
+/// What to say of the finished worktrees that are still there.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StayingText {
+    /// Said whether or not the reasons are unfolded, and wrapped, as a
+    /// device's name may be long.
+    said: Option<String>,
+    /// How many stayed, and a line for each.
+    folded: Option<(String, Vec<String>)>,
+}
+
+/// `on` is this computer's switch. A device follows its own, so a window that
+/// works with one names it.
+fn staying_text(staying: &Staying, device: Option<&str>, on: bool) -> Option<StayingText> {
     if device.is_none() && !on {
         return None;
     }
@@ -441,51 +446,76 @@ fn staying_text(
         Staying::Off if device.is_some() => return None,
         // Off to a daemon that hasn't read the switch since it was turned on.
         Staying::Off | Staying::NotLooked => {
-            let unlooked = format!("cagents hasn’t looked for finished worktrees{place} yet.");
-            return Some((unlooked, Vec::new()));
+            return Some(StayingText {
+                said: Some(format!(
+                    "cagents looks for finished worktrees{place} every 10 minutes. Come back after the next look to see which stayed, and why."
+                )),
+                folded: None,
+            });
         }
         Staying::Left(left) => left,
     };
-    let count = match left.len() {
-        0 => return None,
-        1 => format!("1 finished worktree stays{place}"),
-        count => format!("{count} finished worktrees stay{place}"),
+    let mut lines: Vec<String> = left.iter().filter_map(staying_line).collect();
+    let stayed = match lines.len() {
+        1 => "1 finished worktree stayed".to_owned(),
+        count => format!("{count} finished worktrees stayed"),
     };
-    Some((count, left.iter().map(staying_line).collect()))
+    // These may be about to go, so they don't count as staying.
+    let waiting = match left.len() - lines.len() {
+        0 => None,
+        1 => Some("1 finished worktree waits to be checked".to_owned()),
+        count => Some(format!("{count} finished worktrees wait to be checked")),
+    };
+    if lines.is_empty() {
+        return Some(StayingText {
+            said: Some(format!("{}{place}.", waiting?)),
+            folded: None,
+        });
+    }
+    lines.extend(waiting);
+    Some(StayingText {
+        said: device.map(|device| format!("On {device}, by its own setting:")),
+        folded: Some((stayed, lines)),
+    })
 }
 
 /// A worktree by its branch, or by its folder where that names its card, and
-/// its reason on one line.
-fn staying_line(staying: &StayingWorktree) -> String {
+/// its reason on one line, once there is one.
+fn staying_line(staying: &StayingWorktree) -> Option<String> {
+    let reason: Vec<&str> = staying.reason.as_deref()?.split_whitespace().collect();
     let path = std::path::Path::new(&staying.item);
     let name = match path.file_name() {
         Some(folder) if path.is_absolute() => folder.to_string_lossy().into_owned(),
         _ => staying.item.clone(),
     };
-    let reason = staying.reason.as_deref().unwrap_or("not checked yet");
-    let reason: Vec<&str> = reason.split_whitespace().collect();
-    format!("{name}: {}", reason.join(" "))
+    Some(format!("{name}: {}", reason.join(" ")))
 }
 
 /// [`staying_text`] as it stands beneath the switch, folded unless `open`.
-fn staying_worktrees<'a>((count, lines): (String, Vec<String>), open: bool) -> Element<'a, Action> {
-    if lines.is_empty() {
-        return design::description(count).into();
-    }
-    let mut rows: Vec<Element<'a, Action>> = vec![
-        ui_controls::button::disclosure(
-            format!("Show why {count}"),
-            format!("Hide why {count}"),
-            open,
-        )
-        .outdent()
-        .id(widget::Id::new("settings.staying-worktrees"))
-        .on_press(Action::ToggleStayingWorktrees)
-        .into(),
-    ];
-    if open {
-        for line in lines {
-            rows.push(design::description(line).into());
+fn staying_worktrees<'a>(text: StayingText, open: bool) -> Element<'a, Action> {
+    let mut rows: Vec<Element<'a, Action>> = text
+        .said
+        .into_iter()
+        .map(|said| design::description(said).into())
+        .collect();
+    if let Some((stayed, lines)) = text.folded {
+        rows.push(
+            ui_controls::button::disclosure(
+                format!("Show why {stayed}"),
+                format!("Hide why {stayed}"),
+                open,
+            )
+            .outdent()
+            .id(widget::Id::new("settings.staying-worktrees"))
+            .on_press(Action::ToggleStayingWorktrees)
+            .into(),
+        );
+        if open {
+            rows.extend(
+                lines
+                    .into_iter()
+                    .map(|line| design::description(line).into()),
+            );
         }
     }
     widget::column::with_children(rows)
@@ -3406,33 +3436,63 @@ mod keyboard_table_tests {
             reason: reason.map(str::to_owned),
         };
         let one = Staying::Left(vec![staying("fix/login", Some("it is locked"))]);
-        let two = Staying::Left(vec![
+        let more = Staying::Left(vec![
             staying("fix/login", Some("it can't be read:\n  no")),
-            staying("/project/.worktrees/again", None),
+            staying("new", None),
+            staying("/project/.worktrees/again", Some("it is locked")),
         ]);
-        let said = |staying: &Staying, device: Option<&str>, on: bool| {
-            staying_text(staying, device, on).map(|(text, lines)| (text, lines.join("; ")))
+        let unread = Staying::Left(vec![staying("new", None), staying("newer", None)]);
+        let plain = |said: &str| {
+            Some(StayingText {
+                said: Some(said.to_owned()),
+                folded: None,
+            })
         };
-        let text = |text: &str, lines: &str| Some((text.to_owned(), lines.to_owned()));
+        let folded = |said: Option<&str>, stayed: &str, lines: &[&str]| {
+            Some(StayingText {
+                said: said.map(str::to_owned),
+                folded: Some((
+                    stayed.to_owned(),
+                    lines.iter().map(|line| (*line).to_owned()).collect(),
+                )),
+            })
+        };
 
         assert_eq!(
-            said(&one, None, true),
-            text("1 finished worktree stays", "fix/login: it is locked")
-        );
-        assert_eq!(
-            said(&two, Some("studio"), false),
-            text(
-                "2 finished worktrees stay on studio",
-                "fix/login: it can't be read: no; again: not checked yet"
+            staying_text(&one, None, true),
+            folded(
+                None,
+                "1 finished worktree stayed",
+                &["fix/login: it is locked"]
             )
         );
-        assert_eq!(said(&one, None, false), None);
-        assert_eq!(said(&Staying::Left(Vec::new()), None, true), None);
-        let unlooked = "cagents hasn’t looked for finished worktrees yet.";
-        assert_eq!(said(&Staying::NotLooked, None, true), text(unlooked, ""));
+        // The device's name stands where it wraps, not in the button. One that
+        // nobody checked may be about to go, so it isn't counted.
+        assert_eq!(
+            staying_text(&more, Some("studio"), false),
+            folded(
+                Some("On studio, by its own setting:"),
+                "2 finished worktrees stayed",
+                &[
+                    "fix/login: it can't be read: no",
+                    "again: it is locked",
+                    "1 finished worktree waits to be checked"
+                ]
+            )
+        );
+        assert_eq!(
+            staying_text(&unread, Some("studio"), false),
+            plain("2 finished worktrees wait to be checked on studio.")
+        );
+        assert_eq!(staying_text(&one, None, false), None);
+        assert_eq!(staying_text(&Staying::Left(Vec::new()), None, true), None);
+        let looks = plain(
+            "cagents looks for finished worktrees every 10 minutes. Come back after the next look to see which stayed, and why.",
+        );
+        assert_eq!(staying_text(&Staying::NotLooked, None, true), looks);
         // Turned on just now.
-        assert_eq!(said(&Staying::Off, None, true), text(unlooked, ""));
-        assert_eq!(said(&Staying::Off, Some("studio"), true), None);
+        assert_eq!(staying_text(&Staying::Off, None, true), looks);
+        assert_eq!(staying_text(&Staying::Off, Some("studio"), true), None);
     }
 
     /// While the sidebar's checkouts experiment is off, Settings offers

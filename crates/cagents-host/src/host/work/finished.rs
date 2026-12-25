@@ -116,7 +116,7 @@ struct Rest {
     /// By the clock on the wall, which goes on while the computer sleeps.
     since: SystemTime,
     length: Duration,
-    /// Why it stayed.
+    /// Why it stayed, as [`fact`] puts it.
     reason: String,
     /// Whether it stayed for a [`Stays::Lasting`] reason.
     lasting: bool,
@@ -151,11 +151,11 @@ impl LastLook {
     }
 
     /// Notes that the worktree of `item` stays for `reason`.
-    fn stays(&self, item: &Item, reason: &Stays) {
+    fn stays(&self, item: &Item, reason: &str) {
         if let (Some(left), Some(worktree)) = (self.lock().as_mut(), &item.worktree)
             && let Some((_, staying)) = left.iter_mut().find(|(path, _)| *path == worktree.path)
         {
-            staying.reason = Some(reason.to_string());
+            staying.reason = Some(reason.to_owned());
         }
     }
 
@@ -200,6 +200,42 @@ fn left(
         .collect()
 }
 
+/// What `reason` says besides its advice. Removal words its refusals for
+/// somebody who just asked for one, and here nobody did.
+fn fact(reason: &str) -> String {
+    const SENTENCES: [&str; 9] = [
+        "Close it",
+        "Finish or cancel it",
+        "If that doesn't help",
+        "Move it elsewhere",
+        "Nothing was deleted",
+        "Send or discard",
+        "Try again",
+        "Unlock it",
+        "Wait for",
+    ];
+    const CLAUSES: [&str; 5] = [
+        "cancel it first",
+        "close it and retry",
+        "remove it with Git",
+        "retry shortly",
+        "wait and retry",
+    ];
+    let reason = reason.replace(removal::CHANGED, "it changed while it was being checked");
+    let facts: Vec<&str> = reason
+        .split(". ")
+        .filter(|sentence| !SENTENCES.iter().any(|advice| sentence.starts_with(advice)))
+        .map(|sentence| match sentence.rsplit_once("; ") {
+            Some((fact, advice)) if CLAUSES.contains(&advice.trim_end_matches('.')) => fact,
+            _ => sentence,
+        })
+        .collect();
+    if facts.is_empty() {
+        return reason;
+    }
+    facts.join(". ")
+}
+
 impl Rest {
     /// The rest after `stays`, following `before` if it rested already.
     fn after(stays: &Stays, facts: Facts, before: Option<&Self>, now: SystemTime) -> Self {
@@ -215,7 +251,7 @@ impl Rest {
             facts,
             since: now,
             length,
-            reason: stays.to_string(),
+            reason: fact(&stays.to_string()),
             lasting: matches!(stays, Stays::Lasting(_)),
         }
     }
@@ -273,8 +309,12 @@ impl Inner {
     }
 
     fn look(&self, host: &SharedHost, stayed: &mut Stayed) -> Result<(), String> {
+        // Whatever the setting says by now, the last look still tells why.
+        if paused(host) {
+            return Ok(());
+        }
         let work = host.services().work();
-        let Some(managed) = allowed_in(host)? else {
+        let Some(managed) = setting()? else {
             stayed.clear();
             if let Some(work) = work {
                 work.0.finished.forget();
@@ -325,11 +365,14 @@ impl Inner {
                     snapshot = removed.snapshot.as_ref().map(|snapshot| snapshot.refname.as_str()),
                     "deleted a finished worktree and kept its branch"
                 ),
-                Err(_) if cancellation.is_cancelled() => return Ok(()),
+                // It was stopped, which says nothing about the worktree.
+                Err(_) if cancellation.is_cancelled() || allowed_in(host)?.is_none() => {
+                    return Ok(());
+                }
                 Err(reason) => {
                     tracing::info!(path = %path.display(), %reason, "a finished worktree stays");
-                    last.stays(item, &reason);
                     let rest = Rest::after(&reason, facts, stayed.get(&path), SystemTime::now());
+                    last.stays(item, &rest.reason);
                     stayed.insert(path, rest);
                 }
             }
@@ -341,13 +384,23 @@ impl Inner {
     }
 }
 
+/// Whether the daemon begins nothing now: it stops, or gives way to an update.
+fn paused(host: &SharedHost) -> bool {
+    crate::host::client::ensure_control_open(host).is_err()
+        || agent_execution::mailbox::refuses_for_update(host)
+}
+
 /// The directory setting for worktrees, if finished ones may be deleted now.
 fn allowed_in(host: &SharedHost) -> Result<Option<String>, String> {
-    if crate::host::client::ensure_control_open(host).is_err()
-        || agent_execution::mailbox::refuses_for_update(host)
-    {
+    if paused(host) {
         return Ok(None);
     }
+    setting()
+}
+
+/// The directory setting for worktrees, if the settings file says that
+/// finished ones are to be deleted.
+fn setting() -> Result<Option<String>, String> {
     crate::instance::settings_path().map_or(Ok(None), |path| {
         crate::settings::finished_worktrees_deleted_in(&path)
     })
@@ -504,11 +557,7 @@ fn last_logged(log: &[u8]) -> io::Result<Option<SystemTime>> {
 impl Handle {
     /// Why landed worktrees are still there, as the last look found them.
     pub(in crate::host) fn staying(&self) -> Result<Staying, String> {
-        let on = cfg!(target_os = "linux")
-            && match crate::instance::settings_path() {
-                Some(path) => crate::settings::finished_worktrees_deleted_in(&path)?.is_some(),
-                None => false,
-            };
+        let on = cfg!(target_os = "linux") && setting()?.is_some();
         Ok(if on {
             self.0
                 .finished
@@ -633,14 +682,11 @@ impl Handle {
             {
                 tracing::warn!(%error, "could not write that a finished worktree stays");
             }
-            // By now all of it has been read, more than once. Nobody has a plan
-            // to review, as the refusal of a person's removal says.
-            Stays::Lasting(
-                reason.replace(removal::CHANGED, "it changed while it was being checked"),
-            )
+            // By now all of it has been read, more than once.
+            Stays::Lasting(reason)
         })
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

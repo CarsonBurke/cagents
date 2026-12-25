@@ -187,7 +187,7 @@ fn a_look_says_of_each_landed_worktree_why_it_stays() {
         Some(vec![line("a", None), pinned.clone(), ignored.clone()])
     );
 
-    last.stays(&board.items[0], &"a pane opens in it".into());
+    last.stays(&board.items[0], "a pane opens in it");
     std::fs::remove_dir(root.join(".worktrees/held")).unwrap();
     assert_eq!(
         said(),
@@ -203,6 +203,56 @@ fn a_look_says_of_each_landed_worktree_why_it_stays() {
     assert_eq!(said().unwrap()[2], line("held", None));
     last.forget();
     assert_eq!(said(), None);
+}
+
+/// A look as the daemon takes it, having found nothing before.
+#[cfg(target_os = "linux")]
+pub(in crate::host::work) fn look(host: &SharedHost) -> Result<(), String> {
+    let inner = Inner {
+        host: Arc::downgrade(host),
+        wake: Wake::default(),
+    };
+    inner.look(host, &mut Stayed::new())
+}
+
+#[test]
+fn a_reason_leaves_out_advice_for_somebody_who_just_asked() {
+    for (reason, said) in [
+        (
+            "Cagents is still checking an agent in this worktree. Try again in a moment.",
+            "Cagents is still checking an agent in this worktree",
+        ),
+        (
+            "An automation run in this worktree hasn't finished. Finish or cancel it in Automations, then try again.",
+            "An automation run in this worktree hasn't finished",
+        ),
+        (
+            "vim (process 7) is using this worktree; close it and retry",
+            "vim (process 7) is using this worktree",
+        ),
+        (
+            "Nothing was deleted. A cagents window hasn't finished protecting the folders it shows. Try again in half a minute. If that doesn't help, close your cagents windows.",
+            "A cagents window hasn't finished protecting the folders it shows",
+        ),
+        (
+            "This worktree is locked: on a stick. Unlock it with git worktree unlock first. What it held is also saved in refs/a",
+            "This worktree is locked: on a stick. What it held is also saved in refs/a",
+        ),
+        (
+            crate::terminal_ipc::DAEMON_BUSY,
+            "The daemon is finishing another operation",
+        ),
+        (removal::CHANGED, "it changed while it was being checked"),
+        (
+            "it holds ignored files: a.txt; b. c",
+            "it holds ignored files: a.txt; b. c",
+        ),
+        ("Try again.", "Try again."),
+    ] {
+        let stays = Stays::Passing(reason.into());
+        let rest = Rest::after(&stays, (None, None), None, SystemTime::now());
+        assert_eq!(rest.reason, said);
+    }
 }
 
 /// Whatever kept it is said until it is read again, also once its rest is

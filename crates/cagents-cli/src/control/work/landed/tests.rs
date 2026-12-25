@@ -317,7 +317,11 @@ fn a_dry_run_says_what_else_keeps_the_daemon_from_deleting() {
         clear: ["pinned", "unread", "new"]
             .map(|name| plan(&format!("/repo/.worktrees/{name}")))
             .into(),
-        kept: vec![kept("same", ignored), kept("other", ignored)],
+        kept: vec![
+            kept("same", ignored),
+            kept("other", ignored),
+            kept("used", "vim is using it; close it and retry"),
+        ],
         ..Sorted::default()
     };
     let staying = |project: &str, item: &str, reason: Option<&str>| StayingWorktree {
@@ -331,6 +335,7 @@ fn a_dry_run_says_what_else_keeps_the_daemon_from_deleting() {
         staying("/repo/.git", "unread", None),
         staying("/else/.git", "new", Some("it is locked")),
         staying("/repo/.git", "same", Some(ignored)),
+        staying("/repo/.git", "used", Some("vim is using it")),
         staying("/repo/.git", "other", Some("it is locked")),
     ]);
     let project = Path::new("/repo/.git");

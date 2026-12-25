@@ -1333,10 +1333,10 @@ The daemon looks every 10 minutes and deletes one worktree at a time, with a
 rest after each. One that changed lately isn't read again until its day is up.
 Turning the setting off stops it before the next one.
 
-While the setting is on, the line beneath it says how many landed worktrees are
-still there, and unfolds to why each one stays, as the last look found it. In a
-window that works with a device, it speaks of the device, which follows its own
-setting. `cagents work rm --landed --dry-run` adds the daemon's reasons where
+While the setting is on, the line beneath it says how many finished worktrees
+the last look left, and unfolds to why each one stayed. Until the first look, it
+says when to come back. In a window that works with a device, it speaks of the
+device, which follows its own setting. `cagents work rm --landed --dry-run` adds the daemon's reasons where
 they differ from its own.
 
 Before a worktree goes, the daemon writes the time, its path, its branch and its

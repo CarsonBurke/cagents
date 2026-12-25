@@ -133,7 +133,8 @@ fn left_by_setting(sorted: &Sorted, project: &Path, staying: Staying) -> Option<
             .find(|staying| staying.project == project && staying.item == item)?
             .reason
             .clone()
-            .filter(|reason| said != Some(reason.as_str()))
+            // The command may add what to do about the same reason.
+            .filter(|reason| said.is_none_or(|said| !said.starts_with(reason.as_str())))
     };
     let clear = sorted
         .clear
