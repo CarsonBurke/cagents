@@ -3221,10 +3221,7 @@ mod tests {
             card: CardId::new(),
             generation: 0,
         };
-        let logical = selectable_prose::Logical {
-            identity: 42,
-            start: 0,
-        };
+        let logical = selectable_prose::Logical::new(42, 0);
         let renderer = crate::app::tests::headless_renderer();
 
         // Helper laying out `paragraph(...)` at `column_width` and returning
