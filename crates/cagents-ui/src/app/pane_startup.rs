@@ -1302,6 +1302,7 @@ impl Cagents {
         runtime.set_diff_ignore_whitespace(self.settings.diff_ignore_whitespace);
         let mut review = pull_request_review::State::with_git(api, git)
             .with_merging()
+            .with_agents()
             .with_descriptions(self.settings.expand_description_sections)
             .with_pictures(Arc::new(pull_request_cards::read_picture))
             .with_cache(self.session.as_ref().map(|session| {
@@ -1324,6 +1325,7 @@ impl Cagents {
             attended: false,
             from_candidates: None,
             asking_about: Vec::new(),
+            asked_in: HashMap::new(),
         }
     }
 

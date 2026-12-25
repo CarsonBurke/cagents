@@ -635,7 +635,7 @@ impl Cagents {
             runtime.release_start_block();
         }
         if runtime.command_leaves_quotes(mode) {
-            runtime.note_attempt("Take the quoted lines off to use this command.");
+            runtime.note_attempt("Take the quotes off to use this command.");
             return Task::none();
         }
         // What a device didn't receive belongs to the draft until it is

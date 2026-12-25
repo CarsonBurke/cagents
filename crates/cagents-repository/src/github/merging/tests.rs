@@ -95,6 +95,54 @@ fn a_ready_pull_request_has_nothing_against_it() {
 }
 
 #[test]
+fn a_failed_check_keeps_its_workflow_and_link() {
+    let mut linked = run("test", "COMPLETED", Some("FAILURE"), 1);
+    linked["detailsUrl"] = "https://merging.invalid/o/r/actions/runs/1/job/2".into();
+    let checks = [
+        linked,
+        run("lint", "COMPLETED", Some("CANCELLED"), 1),
+        run("docs", "IN_PROGRESS", None, 1),
+    ];
+    let read = standing(&repository("UNSTABLE", Some("FAILURE"), &checks));
+    let failed: Vec<_> = read
+        .failed
+        .iter()
+        .map(|check| {
+            (
+                check.workflow.as_str(),
+                check.name.as_str(),
+                check.state.0.as_str(),
+                check.link.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            // One without a page of its own is on the pull request's.
+            (
+                "CI",
+                "lint",
+                "CANCELLED",
+                "https://merging.invalid/o/r/pull/1"
+            ),
+            (
+                "CI",
+                "test",
+                "FAILURE",
+                "https://merging.invalid/o/r/actions/runs/1/job/2"
+            ),
+        ]
+    );
+
+    // Another program reads what it always has.
+    let sent = serde_json::to_value(&read).unwrap();
+    assert!(sent.get("failed").is_none());
+    let received: Standing = serde_json::from_value(sent).unwrap();
+    assert!(received.failed.is_empty() && received.against == read.against);
+}
+
+#[test]
 fn what_github_will_not_merge_is_held_and_says_why() {
     for (status, held) in [
         ("DIRTY", Held::Conflicts),

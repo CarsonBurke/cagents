@@ -184,7 +184,7 @@ pub(super) enum NoticeKey {
     DiskNearlyFull,
     /// Preparing to check out the pull request reviewed in this card.
     PrCheckout(CardId),
-    /// Finding the chat to ask about the lines selected in this card.
+    /// Finding the chat to ask about something quoted from this card.
     AskedLines(CardId),
     /// Pinning a card of the Work board. Pinning again withdraws it.
     WorkPin,

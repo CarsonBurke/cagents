@@ -1,6 +1,7 @@
 //! Per-card runtime states, browser address bar state, pull-request pane state,
 //! cached card chrome/labels, and pointer-hover focus bookkeeping.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use cagents_terminal_client::TerminalSurface;
@@ -407,6 +408,9 @@ pub(super) struct PullRequestPane {
     pub(super) from_candidates: Option<u64>,
     /// Lines of it on their way to the chat of whoever made it.
     pub(super) asking_about: Vec<AskedLines>,
+    /// By the number of a pull request, the chat that last took a discussion
+    /// or the failed checks of it from here, or was begun for its lines.
+    pub(super) asked_in: HashMap<u64, CardId>,
 }
 
 impl PullRequestPane {

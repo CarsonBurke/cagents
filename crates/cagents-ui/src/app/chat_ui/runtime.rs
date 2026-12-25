@@ -645,14 +645,18 @@ impl Runtime {
     }
 
     /// Adds or takes off quoted lines, as `change` does, as one undoable
-    /// step. Answers whether it did.
+    /// step. Answers whether it did, or they already were as it would have them.
     pub(super) fn change_quotes(
         &mut self,
         change: impl FnOnce(&mut quotes::Composer) -> bool,
     ) -> bool {
+        let held = self.composer.quotes().len();
         let before = self.composer.quotes().into();
         if !change(&mut self.composer) {
             return false;
+        }
+        if self.composer.quotes().len() == held {
+            return true;
         }
         self.composer_undo.record_effect(
             draft_images::Beside::Quotes {

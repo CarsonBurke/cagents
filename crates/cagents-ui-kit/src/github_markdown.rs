@@ -11,6 +11,8 @@ mod links;
 mod read;
 mod view;
 
+pub(crate) use read::without_comments;
+
 use crate::{
     code_fence::Fences, github::GitHubRepoKey, settings::SyntaxTheme, table_layout::Measure,
 };
