@@ -204,3 +204,36 @@ fn the_report_says_what_came_back_and_what_did_not() {
     let moved = report(&[(deleted("a"), Ok(restored(Some("a has moved on"))))]);
     assert_eq!(moved.details.as_deref(), Some("a: a has moved on."));
 }
+
+/// Restore is gone from the status bar once pressed, and the pane in front
+/// has the keyboard then, unless the person has gone elsewhere.
+#[test]
+fn restoring_gives_the_pane_in_front_the_keyboard() {
+    use crate::app::tests::Keyboard;
+    use keyboard::key::Named;
+
+    for left in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.new_native_chat(crate::agent::Provider::Claude, Some("/repo".into())));
+        drop(app.workspace.resize_viewport(1600.0));
+        let chat = app.workspace.focused().unwrap();
+        let id = offer(&mut app, vec![deleted("feature")]).unwrap();
+        let entry = app.notices.recent().next().unwrap().id;
+        let button = widget::Id::from(chrome_ui::notice_restore_id(entry));
+        let mut window = Keyboard::new(&mut app);
+        window.press(Named::Shift);
+        window.focus(&button);
+        if left {
+            window.update(Message::FocusProjectSearch);
+        }
+        let (keyboard, restored) = window.app.restore_offered(id);
+        drop(restored);
+        window.run_operations(keyboard);
+        let expected = if left {
+            crate::sidebar::search_focus_id()
+        } else {
+            window.app.card_keyboard_focus(chat)
+        };
+        assert_eq!(window.focused(), Some(expected), "left: {left}");
+    }
+}
