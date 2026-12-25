@@ -16147,6 +16147,15 @@ fn retained_send_recovery_end_to_end_covers_kill_before_write_late_copy_legacy_a
             )
             .unwrap()
     );
+    let load_accepted = |run_id: RunId| {
+        let store = new_store.lock().unwrap();
+        Accepted {
+            agent: store.agent(initial.agent.id).unwrap(),
+            run: store.agent_run(run_id).unwrap(),
+            created: true,
+        }
+    };
+
     let retained = crate::host::chat::retained_actor::retained_runs(&new_host);
     new_store
         .lock()
@@ -16160,15 +16169,7 @@ fn retained_send_recovery_end_to_end_covers_kill_before_write_late_copy_legacy_a
             .agent_run_is_queued(before_write.run.id)
             .unwrap()
     );
-    let retried1 = Accepted {
-        agent: new_store.lock().unwrap().agent(initial.agent.id).unwrap(),
-        run: new_store
-            .lock()
-            .unwrap()
-            .agent_run(before_write.run.id)
-            .unwrap(),
-        created: true,
-    };
+    let retried1 = load_accepted(before_write.run.id);
     let mut retry_claim1 = new_store
         .lock()
         .unwrap()
@@ -16215,15 +16216,7 @@ fn retained_send_recovery_end_to_end_covers_kill_before_write_late_copy_legacy_a
         assert_eq!(resumed.state, State::Accepted);
         assert!(store.agent_run_is_queued(resumed.id).unwrap());
     }
-    let cont_accepted = Accepted {
-        agent: new_store.lock().unwrap().agent(initial.agent.id).unwrap(),
-        run: new_store
-            .lock()
-            .unwrap()
-            .agent_run(before_write.run.id)
-            .unwrap(),
-        created: true,
-    };
+    let cont_accepted = load_accepted(before_write.run.id);
     let mut cont_claim = new_store
         .lock()
         .unwrap()
@@ -16371,15 +16364,7 @@ fn retained_send_recovery_end_to_end_covers_kill_before_write_late_copy_legacy_a
         script.retained_runs.push(late_copy.run.id);
         script.inputs_executed
     };
-    let retried3 = Accepted {
-        agent: new_store.lock().unwrap().agent(initial.agent.id).unwrap(),
-        run: new_store
-            .lock()
-            .unwrap()
-            .agent_run(late_copy.run.id)
-            .unwrap(),
-        created: true,
-    };
+    let retried3 = load_accepted(late_copy.run.id);
     let mut retry_claim3 = new_store
         .lock()
         .unwrap()
@@ -16484,15 +16469,7 @@ fn retained_send_recovery_end_to_end_covers_kill_before_write_late_copy_legacy_a
             )
             .unwrap()
     };
-    let retried3c = Accepted {
-        agent: new_store.lock().unwrap().agent(initial.agent.id).unwrap(),
-        run: new_store
-            .lock()
-            .unwrap()
-            .agent_run(replaced_helper.run.id)
-            .unwrap(),
-        created: true,
-    };
+    let retried3c = load_accepted(replaced_helper.run.id);
     let mut retry_claim3c = new_store
         .lock()
         .unwrap()

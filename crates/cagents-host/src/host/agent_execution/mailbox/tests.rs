@@ -4524,10 +4524,13 @@ fn recover_claims_settles_deferred_sending_retained_runs() {
     }
 
     // 3. A deferred run whose helper disappeared fails closed to State::Interrupted.
-    let refreshed = Accepted {
-        agent: registry.lock().unwrap().agent(initial.agent.id).unwrap(),
-        run: registry.lock().unwrap().agent_run(deferred.run.id).unwrap(),
-        created: true,
+    let refreshed = {
+        let reg = registry.lock().unwrap();
+        Accepted {
+            agent: reg.agent(initial.agent.id).unwrap(),
+            run: reg.agent_run(deferred.run.id).unwrap(),
+            created: true,
+        }
     };
     let mut dead_claim = registry
         .lock()

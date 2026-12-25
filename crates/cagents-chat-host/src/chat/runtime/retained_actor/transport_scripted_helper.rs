@@ -261,14 +261,6 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
         }
         "snapshot" => Ok(serde_json::to_value(&script.snapshot).unwrap()),
         "recognize_sources" | "preserve" | "retire_acknowledged_inputs" => Ok(Value::Null),
-        "taken" => {
-            let (names,): (Vec<String>,) = serde_json::from_value(request.args).unwrap();
-            let taken: Vec<String> = names
-                .into_iter()
-                .filter(|name| script.taken_names.contains(name))
-                .collect();
-            Ok(serde_json::to_value(taken).unwrap())
-        }
         "taken_or_pending" => {
             if let Some(error) = &script.fail_taken_or_pending {
                 return Err(error.clone());
