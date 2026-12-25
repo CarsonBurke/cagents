@@ -464,7 +464,10 @@ The replacement connects successfully before the current client closes; daemon
 jobs continue. Save or discard editor changes and automation drafts before
 switching. If you have unsaved work when the connection finishes, the device
 opens in a separate window. Save your work and select **Finish switching** in
-the original window, or choose **Keep both windows**. Each device row also has
+the original window, or choose **Keep both windows**. If changes to the sidebar, such
+as a channel's new name, haven't reached the device you leave, cagents names them and
+asks before it connects: **Switch anyway** loses them, and **Don't switch yet** keeps
+the window, which goes on sending them. Each device row also has
 an open-in-a-new-window button for opening a device alongside your current window.
 
 Choosing a device for a new chat keeps both windows open. Choosing again from
