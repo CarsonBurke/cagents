@@ -3040,6 +3040,13 @@ fn a_chat_that_codex_says_is_on_priority_is_in_fast_mode() {
             .receive(json!({"method":"thread/settings/updated","params":{"threadId":"thread-exact","threadSettings":{"model":"model","effort":null,"serviceTier":told}}}))
             .unwrap();
         assert_eq!(mode(&updated), Some(enabled), "{told}");
+        // A fork goes on at this speed, whatever the account's default is.
+        let fork = adapter.command(Command::Branch { id: None }).unwrap();
+        assert_eq!(fork.writes[0]["method"], "thread/fork");
+        assert_eq!(fork.writes[0]["params"]["serviceTier"], sent);
+        adapter
+            .pending
+            .retain(|_, pending| !matches!(pending, Pending::Fork));
     }
 }
 
