@@ -56,7 +56,7 @@ impl Cagents {
             side.push(review.notice(modal_open));
             side.push(review.file_list(
                 modal_open,
-                pane.runtime.comment_room(),
+                review.draft_room(&pane.runtime),
                 &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
             ));
         } else {
@@ -215,7 +215,8 @@ impl Cagents {
             );
         }
         if collapsed
-            && let Some(left) = review.left_draft_notice(modal_open, pane.runtime.comment_room())
+            && let Some(left) =
+                review.left_draft_notice(modal_open, review.draft_room(&pane.runtime))
         {
             main.push(left.map(in_review));
         }

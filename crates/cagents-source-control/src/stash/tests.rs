@@ -333,6 +333,285 @@ fn changes_to_the_same_file_come_first() {
     assert_eq!(fixture.messages(), ["mine"]);
 }
 
+/// A submodule at `sub`, committed at the first of its two commits and checked
+/// out at the second. Answers with both.
+fn submodule(fixture: &Fixture) -> [String; 2] {
+    let sub = fixture.work.join("sub");
+    fs::create_dir(&sub).unwrap();
+    git(&sub, &["init"]);
+    let commit = |message| {
+        git(&sub, &["commit", "--allow-empty", "-m", message]);
+        String::from_utf8(git_output(&sub, &["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let first = commit("first");
+    git(&fixture.work, &["add", "sub"]);
+    git(&fixture.work, &["commit", "-m", "submodule"]);
+    [first, commit("second")]
+}
+
+#[test]
+fn a_staged_submodule_comes_back() {
+    let fixture = Fixture::new();
+    submodule(&fixture);
+    git(&fixture.work, &["add", "sub"]);
+    fixture.write("tracked", "two\n");
+    let before = fixture.status();
+    assert_eq!(before, "M  sub\n M tracked\n");
+    assert!(applied(&fixture.push("submodule")));
+    // Git leaves its folder at the commit it had.
+    assert_eq!(fixture.status(), " M sub\n");
+
+    let stash = fixture.list().remove(0);
+    assert!(applied(&fixture.restore(&stash)));
+    assert_eq!(fixture.status(), before);
+    assert!(fixture.list().is_empty());
+}
+
+#[test]
+fn another_commit_staged_for_a_submodule_comes_first() {
+    let fixture = Fixture::new();
+    submodule(&fixture);
+    git(&fixture.work, &["add", "sub"]);
+    fixture.write("tracked", "two\n");
+    assert!(applied(&fixture.push("submodule")));
+    git(
+        &fixture.work.join("sub"),
+        &["commit", "--allow-empty", "-m", "third"],
+    );
+    git(&fixture.work, &["add", "sub"]);
+
+    let stash = fixture.list().remove(0);
+    let reason = refused(fixture.restore(&stash));
+    assert!(reason.contains("changes to sub"), "{reason}");
+    assert_eq!(fixture.status(), "M  sub\n");
+    assert_eq!(fixture.messages(), ["submodule"]);
+}
+
+#[test]
+fn a_stash_stays_while_only_it_has_a_submodule_s_staged_commit() {
+    for committed in [false, true] {
+        let fixture = Fixture::new();
+        let [first, _] = submodule(&fixture);
+        git(&fixture.work, &["add", "sub"]);
+        fixture.write("tracked", "two\n");
+        assert!(applied(&fixture.push("submodule")));
+        if committed {
+            git(&fixture.work, &["add", "sub"]);
+            git(&fixture.work, &["commit", "-m", "second"]);
+        } else {
+            git(&fixture.work.join("sub"), &["checkout", &first]);
+        }
+        // Git can't bring back what was staged beside this.
+        fixture.write("fresh", "mine\n");
+        git(&fixture.work, &["add", "fresh"]);
+
+        let stash = fixture.list().remove(0);
+        let outcome = fixture.restore(&stash);
+        assert_eq!(fixture.status(), "A  fresh\n M tracked\n");
+        if committed {
+            assert!(applied(&outcome), "{outcome:?}");
+            assert!(fixture.list().is_empty());
+        } else {
+            let reason = partial(outcome);
+            assert!(reason.contains("not what was staged"), "{reason}");
+            assert_eq!(fixture.messages(), ["submodule"]);
+        }
+    }
+}
+
+/// With another file staged too, Git restores what was staged and says
+/// nothing of the submodule.
+#[test]
+fn a_stash_stays_while_git_ignores_its_submodule() {
+    let fixture = Fixture::new();
+    submodule(&fixture);
+    fixture.write(
+        ".gitmodules",
+        "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n",
+    );
+    git(&fixture.work, &["add", ".gitmodules"]);
+    git(&fixture.work, &["commit", "-m", "ignored"]);
+    git(&fixture.work, &["add", "--force", "sub"]);
+    fixture.write("tracked", "two\n");
+    git(&fixture.work, &["add", "tracked"]);
+    assert!(applied(&fixture.push("submodule")));
+
+    let stash = fixture.list().remove(0);
+    let reason = partial(fixture.restore(&stash));
+    assert!(reason.contains("staged for a submodule"), "{reason}");
+    assert_eq!(fixture.read("tracked").as_deref(), Some("two\n"));
+    assert_eq!(fixture.messages(), ["submodule"]);
+}
+
+#[test]
+fn a_submodule_where_the_stash_has_a_file_is_never_lost() {
+    for checked_out in [None, Some(0), Some(1)] {
+        let fixture = Fixture::new();
+        let commits = submodule(&fixture);
+        let sub = fixture.work.join("sub");
+        let aside = fixture.work.with_file_name("aside");
+        fs::rename(&sub, &aside).unwrap();
+        fixture.write("sub", "a file now\n");
+        git(&fixture.work, &["add", "sub"]);
+        assert!(applied(&fixture.push("file")));
+        let stash = fixture.list().remove(0);
+
+        let Some(at) = checked_out else {
+            // Git left an empty folder for the submodule, and never lists
+            // what is put there.
+            fixture.write("sub/new", "only here\n");
+            let reason = refused(fixture.restore(&stash));
+            assert!(reason.contains("doesn't track what is in it"), "{reason}");
+            assert_eq!(fixture.read("sub/new").as_deref(), Some("only here\n"));
+            fs::remove_file(sub.join("new")).unwrap();
+            assert!(applied(&fixture.restore(&stash)));
+            assert_eq!(fixture.read("sub").as_deref(), Some("a file now\n"));
+            continue;
+        };
+        fs::remove_dir(&sub).unwrap();
+        fs::rename(&aside, &sub).unwrap();
+        git(&sub, &["checkout", &commits[at]]);
+        fixture.write("sub/new", "only here\n");
+        let reason = refused(fixture.restore(&stash));
+        assert!(reason.contains("Restoring could delete sub,"), "{reason}");
+        assert_eq!(fixture.read("sub/new").as_deref(), Some("only here\n"));
+        assert!(sub.join(".git").is_dir());
+        assert_eq!(fixture.messages(), ["file"]);
+
+        // Doing as it says is enough.
+        fs::rename(&sub, &aside).unwrap();
+        assert!(applied(&fixture.restore(&stash)));
+        assert_eq!(fixture.read("sub").as_deref(), Some("a file now\n"));
+        assert!(aside.join(".git").is_dir());
+        assert!(fixture.list().is_empty());
+    }
+}
+
+#[test]
+fn a_tracked_file_beside_another_repository_comes_back() {
+    let fixture = Fixture::new();
+    let folder = fixture.work.join("folder");
+    fs::create_dir(&folder).unwrap();
+    fixture.write("folder/file", "one\n");
+    git(&fixture.work, &["add", "folder"]);
+    git(&fixture.work, &["commit", "-m", "folder"]);
+    git(&folder, &["init"]);
+    git(&folder, &["commit", "--allow-empty", "-m", "its own"]);
+    fixture.write("folder/file", "two\n");
+    assert!(applied(&fixture.push("file")));
+
+    let stash = fixture.list().remove(0);
+    assert!(applied(&fixture.restore(&stash)));
+    assert_eq!(fixture.read("folder/file").as_deref(), Some("two\n"));
+    assert!(folder.join(".git").is_dir());
+    assert!(fixture.list().is_empty());
+}
+
+#[test]
+fn a_repository_beside_tracked_files_is_never_lost_with_their_folder() {
+    let fixture = Fixture::new();
+    let lib = fixture.work.join("lib");
+    let nested = lib.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fixture.write("lib/nested/file", "one\n");
+    git(&fixture.work, &["add", "lib"]);
+    git(&fixture.work, &["commit", "-m", "lib"]);
+    git(&nested, &["init"]);
+    git(&nested, &["commit", "--allow-empty", "-m", "only here"]);
+
+    let aside = fixture.work.with_file_name("aside");
+    fs::rename(&lib, &aside).unwrap();
+    fixture.write("lib", "a file now\n");
+    git(&fixture.work, &["add", "--all", "lib"]);
+    assert!(applied(&fixture.push("file")));
+    fs::remove_dir_all(&lib).unwrap();
+    fs::rename(&aside, &lib).unwrap();
+
+    let stash = fixture.list().remove(0);
+    let reason = refused(fixture.restore(&stash));
+    assert!(
+        reason.contains("Restoring could delete lib/nested/.git,"),
+        "{reason}"
+    );
+    assert!(nested.join(".git").is_dir());
+    assert_eq!(fixture.messages(), ["file"]);
+
+    // Doing as it says is enough.
+    fs::rename(nested.join(".git"), &aside).unwrap();
+    assert!(applied(&fixture.restore(&stash)));
+    assert_eq!(fixture.read("lib").as_deref(), Some("a file now\n"));
+    assert!(aside.join("HEAD").is_file());
+    assert!(fixture.list().is_empty());
+}
+
+#[test]
+fn a_repository_beside_files_in_a_tracked_files_place_is_never_stashed_away() {
+    for repository in ["tracked", "tracked/nested"] {
+        let fixture = Fixture::new();
+        let before = fixture.read("tracked");
+        let nested = fixture.work.join(repository);
+        let file = format!("{repository}/file");
+        fs::remove_file(fixture.work.join("tracked")).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        fixture.write(&file, "staged\n");
+        git(&fixture.work, &["add", "--all", "tracked"]);
+        git(&nested, &["init"]);
+        git(&nested, &["commit", "--allow-empty", "-m", "only here"]);
+
+        let reason = refused(fixture.push("file"));
+        assert!(
+            reason.contains(&format!("Stashing could delete {repository}/.git,")),
+            "{reason}"
+        );
+        assert!(nested.join(".git").is_dir());
+        assert!(fixture.list().is_empty());
+
+        // Doing as it says is enough.
+        let aside = fixture.work.with_file_name("aside");
+        fs::rename(nested.join(".git"), &aside).unwrap();
+        assert!(applied(&fixture.push("file")));
+        assert_eq!(fixture.read("tracked"), before);
+        assert!(aside.join("HEAD").is_file());
+        let stash = fixture.list().remove(0);
+        assert!(applied(&fixture.restore(&stash)));
+        assert_eq!(fixture.read(&file).as_deref(), Some("staged\n"));
+    }
+}
+
+#[test]
+fn a_repository_above_or_below_a_stashed_file_is_never_touched() {
+    for (stashed, repository) in [("folder/file", "folder"), ("tracked", "tracked/nested")] {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.work.join("folder")).unwrap();
+        fixture.write("folder/file", "one\n");
+        git(&fixture.work, &["add", "folder"]);
+        git(&fixture.work, &["commit", "-m", "folder"]);
+        fixture.write(stashed, "two\n");
+        assert!(applied(&fixture.push("file")));
+
+        git(&fixture.work, &["rm", stashed]);
+        let nested = fixture.work.join(repository);
+        fs::create_dir_all(&nested).unwrap();
+        git(&nested, &["init"]);
+        git(&nested, &["commit", "--allow-empty", "-m", "only here"]);
+        git(&fixture.work, &["add", repository]);
+        git(&fixture.work, &["commit", "-m", "repository"]);
+
+        let stash = fixture.list().remove(0);
+        let reason = refused(fixture.restore(&stash));
+        assert!(
+            reason.contains(&format!("Restoring could delete {repository},")),
+            "{reason}"
+        );
+        assert_eq!(fixture.status(), "");
+        assert!(nested.join(".git").is_dir());
+        assert_eq!(fixture.messages(), ["file"]);
+    }
+}
+
 #[test]
 fn a_file_that_became_a_folder_comes_back_as_one() {
     let fixture = Fixture::new();

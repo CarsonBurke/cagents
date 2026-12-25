@@ -21,7 +21,8 @@
 mod store;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::Path,
     sync::{Arc, Mutex, Weak},
     thread::JoinHandle,
     time::Duration,
@@ -49,8 +50,10 @@ const FILE_NAME: &str = "schedules.sqlite3";
 /// How often it looks again with nothing due, in case a wake was missed.
 const IDLE_RECHECK: Duration = Duration::from_secs(60);
 /// How often it looks again while something due waits for its conversation,
-/// which wakes it as soon as it settles.
+/// which wakes it as soon as it settles, or a schedule waits to be saved.
 const WAITING_RECHECK: Duration = Duration::from_secs(15);
+/// How often it tries again to open the kept schedules.
+const REOPEN: Duration = Duration::from_secs(30);
 /// How long a conversation that refused a scheduled run or its schedule is
 /// left before it is asked again.
 const REFUSAL_BACKOFF_MS: u64 = 5_000;
@@ -79,43 +82,87 @@ pub(super) const EXITED: &str =
 const STOPPED_MEANWHILE: &str = "The reader stopped this scheduled run before it started.";
 
 pub(super) fn start(host: &SharedHost) -> Result<Scheduler, String> {
-    let directories =
-        crate::instance::project_dirs().ok_or("The application data directory is unavailable")?;
-    let started = start_at(host, &directories.data_dir().join(FILE_NAME));
-    host.services()
-        .set_schedules_failed(started.as_ref().err().cloned());
+    let started = crate::instance::project_dirs()
+        .ok_or_else(|| "The application data directory is unavailable".to_owned())
+        .and_then(|directories| start_at(host, &directories.data_dir().join(FILE_NAME)));
+    if let Err(error) = &started {
+        host.services().set_schedules_failed(Some(error.clone()));
+    }
     started
 }
 
-fn start_at(host: &SharedHost, path: &std::path::Path) -> Result<Scheduler, String> {
-    let handle = Handle::open(host, path)?;
-    let owner = handle.clone();
-    let thread = std::thread::Builder::new()
-        .name("schedules".into())
-        .spawn(move || owner.run())
-        .map_err(|error| error.to_string())?;
-    host.services().set_schedules(Some(handle.clone()));
-    Ok(Scheduler {
-        handle,
-        thread: Some(thread),
-    })
+/// Starts the service with the schedules kept at `path`. Where they can't be
+/// opened, as on a full disk, its thread tries again until they can.
+fn start_at(host: &SharedHost, path: &Path) -> Result<Scheduler, String> {
+    let wake = Arc::new(Wake::default());
+    let opened = Handle::open_with(Arc::downgrade(host), path, wake.clone());
+    match &opened {
+        Ok(handle) => handle.publish(host),
+        Err(error) => {
+            tracing::warn!(%error, "scheduled runs wait until their schedules can be opened");
+            host.services().set_schedules_failed(Some(error.clone()));
+        }
+    }
+    let mut scheduler = Scheduler {
+        host: Arc::downgrade(host),
+        wake: wake.clone(),
+        thread: None,
+    };
+    let weak = Arc::downgrade(host);
+    let path = path.to_owned();
+    // Should this fail, dropping the scheduler takes the service back.
+    scheduler.thread = Some(
+        std::thread::Builder::new()
+            .name("schedules".into())
+            .spawn(move || {
+                if let Some(handle) = opened.ok().or_else(|| open_later(&weak, &path, &wake)) {
+                    handle.run();
+                    handle.work().save_again();
+                }
+            })
+            .map_err(|error| error.to_string())?,
+    );
+    Ok(scheduler)
+}
+
+/// Opens the schedules at `path` once that works. `None` once the service or
+/// the host stops.
+fn open_later(host: &Weak<HostLock>, path: &Path, wake: &Arc<Wake>) -> Option<Handle> {
+    loop {
+        let observed = wake.generation()?;
+        if !wake.wait(observed, Some(REOPEN)) {
+            return None;
+        }
+        let owner = host.upgrade()?;
+        match Handle::open_with(host.clone(), path, wake.clone()) {
+            Ok(handle) => {
+                tracing::info!("the kept schedules could be opened again");
+                handle.publish(&owner);
+                return Some(handle);
+            }
+            Err(error) => owner.services().set_schedules_failed(Some(error)),
+        }
+    }
 }
 
 /// Owns the service's thread; dropping it stops the thread.
 pub(super) struct Scheduler {
-    handle: Handle,
+    host: Weak<HostLock>,
+    /// The one its handle has, which it may not have opened yet.
+    wake: Arc<Wake>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for Scheduler {
     fn drop(&mut self) {
-        if let Some(host) = self.handle.0.host.upgrade() {
-            host.services()
-                .clear_schedules_if(|handle| Arc::ptr_eq(&handle.0, &self.handle.0));
-        }
-        self.handle.0.wake.stop();
+        self.wake.stop();
+        // The thread may be opening the schedules, so it ends first.
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        if let Some(host) = self.host.upgrade() {
+            host.services()
+                .clear_schedules_if(|handle| Arc::ptr_eq(&handle.0.wake, &self.wake));
         }
     }
 }
@@ -129,13 +176,15 @@ struct Inner {
     /// Conversations the reader closed, whose schedule goes with them. Only
     /// ever locked alone, so the host may note one under its own lock.
     closed: Mutex<Vec<TerminalId>>,
-    wake: Wake,
+    wake: Arc<Wake>,
 }
 
 struct Work {
     store: Store,
     /// Each lineage's schedule; none is empty.
     schedules: BTreeMap<Lineage, Schedule>,
+    /// Lineages whose schedule, or its end, could not be saved yet.
+    unsaved: BTreeSet<Lineage>,
     /// What each live conversation was last shown, by the actor it was shown
     /// to: a new actor is shown its schedule again.
     shown: HashMap<TerminalId, (chat::runtime::Handle, Schedule)>,
@@ -381,14 +430,21 @@ struct Due {
 impl Handle {
     /// The service for `host`, with the schedules kept at `path`, before its
     /// thread runs.
-    fn open(host: &SharedHost, path: &std::path::Path) -> Result<Self, String> {
+    #[cfg(test)]
+    fn open(host: &SharedHost, path: &Path) -> Result<Self, String> {
+        Self::open_with(Arc::downgrade(host), path, Arc::default())
+    }
+
+    /// [`Self::open`] with the `wake` its thread waits on.
+    fn open_with(host: Weak<HostLock>, path: &Path, wake: Arc<Wake>) -> Result<Self, String> {
         let store = Store::open(path)?;
         let schedules = store.load()?;
         Ok(Self(Arc::new(Inner {
-            host: Arc::downgrade(host),
+            host,
             work: Mutex::new(Work {
                 store,
                 schedules,
+                unsaved: BTreeSet::new(),
                 shown: HashMap::new(),
                 run_refused: HashMap::new(),
                 show_refused: HashMap::new(),
@@ -398,8 +454,14 @@ impl Handle {
                 exited: HashMap::new(),
             }),
             closed: Mutex::new(Vec::new()),
-            wake: Wake::default(),
+            wake,
         })))
+    }
+
+    /// Makes it `host`'s service.
+    fn publish(&self, host: &SharedHost) {
+        host.services().set_schedules(Some(self.clone()));
+        host.services().set_schedules_failed(None);
     }
 
     /// Tells the service a conversation started, settled or changed.
@@ -491,6 +553,7 @@ impl Handle {
     /// Actors are sent commands without the service's lock, which a Stop and
     /// an agent's tool call take: one slow actor holds up neither.
     fn tick(&self, host: &SharedHost) -> Result<Duration, String> {
+        self.work().save_again();
         // Taken before what is live: a close removes its conversation before
         // noting it, so no conversation noted here is still seen running.
         let closed = std::mem::take(&mut *self.0.closed.lock().unwrap_or_else(|p| p.into_inner()));
@@ -569,7 +632,7 @@ impl Handle {
         if !work.run_refused.is_empty() || !work.show_refused.is_empty() {
             next = next.min(Duration::from_millis(REFUSAL_BACKOFF_MS));
         }
-        if !work.firing.is_empty() {
+        if !work.firing.is_empty() || !work.unsaved.is_empty() {
             next = next.min(WAITING_RECHECK);
         }
         Ok(next)
@@ -967,24 +1030,47 @@ impl Handle {
 
 impl Work {
     /// Keeps `schedule` as `lineage`'s and saves it if it changed. One that
-    /// cannot be saved is still kept, so a run never starts twice; it is
-    /// saved with the next change.
+    /// cannot be saved is still kept, so a run never starts twice; see
+    /// [`Self::save_again`].
     fn save(&mut self, lineage: Lineage, mut schedule: Schedule) {
         schedule.kept = !schedule.is_empty();
         let empty = Schedule::default();
         if self.schedules.get(&lineage).unwrap_or(&empty) == &schedule {
             return;
         }
-        let saved = if schedule.is_empty() {
+        if schedule.is_empty() {
             self.schedules.remove(&lineage);
-            self.store.remove(lineage)
         } else {
-            let saved = self.store.save(lineage, &schedule);
             self.schedules.insert(lineage, schedule);
-            saved
-        };
-        if let Err(error) = saved {
-            tracing::warn!(%lineage, %error, "a schedule could not be saved");
+        }
+        match self.write(lineage) {
+            Ok(()) => {
+                self.unsaved.remove(&lineage);
+            }
+            Err(error) => {
+                if self.unsaved.insert(lineage) {
+                    tracing::warn!(%lineage, %error, "a schedule could not be saved");
+                }
+            }
+        }
+    }
+
+    /// Saves what could not be saved before. Until then a restart would
+    /// bring back what was stopped, and run again what ran.
+    fn save_again(&mut self) {
+        for lineage in std::mem::take(&mut self.unsaved) {
+            if let Err(error) = self.write(lineage) {
+                tracing::debug!(%lineage, %error, "a schedule still can't be saved");
+                self.unsaved.insert(lineage);
+            }
+        }
+    }
+
+    /// Makes the store agree with what is kept for `lineage`.
+    fn write(&self, lineage: Lineage) -> Result<(), String> {
+        match self.schedules.get(&lineage) {
+            Some(schedule) => self.store.save(lineage, schedule),
+            None => self.store.remove(lineage),
         }
     }
 }
@@ -1052,8 +1138,8 @@ fn service(host: &SharedHost, what: &str) -> Result<Handle, String> {
     match host.services().schedules_state() {
         (Some(service), _) => Ok(service),
         (None, Some(error)) => Err(format!(
-            "{what} is unavailable: cagents could not open its schedules ({error}). Restarting \
-             cagents tries again."
+            "{what} is unavailable: cagents could not open its schedules ({error}). It keeps \
+             trying."
         )),
         (None, None) => Err(format!(
             "{what} is unavailable while cagents starts or stops."

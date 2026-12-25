@@ -4201,58 +4201,10 @@ fn pull_choice<'a>(
             .into()
         });
     };
-    let destination = digest::destination(target);
     if source.upstream_replaced > 0 {
-        let new = match source.tracking {
-            TrackingState::Compared { behind, .. } => {
-                behind.saturating_sub(source.upstream_replaced)
-            }
-            _ => 0,
-        };
-        if !refused {
-            return None;
-        }
-        let command = source
-            .upstream_oid
-            .as_ref()
-            .and_then(|seen| force_push_command(branch, target, seen).ok());
-        let advice = if new > 0 {
-            // Still counted once cherry-picked, as copies of them.
-            let replace = match command {
-                Some(command) => format!("run “{command}”"),
-                None => format!("replace {destination} with {}", branch.as_str()),
-            };
-            format!(
-                "It also has {} from elsewhere. In a terminal, cherry-pick {} onto {} unless you have already, then {replace}.",
-                digest::commits(new),
-                if new == 1 { "it" } else { "them" },
-                branch.as_str()
-            )
-        } else {
-            // It doesn't tell whose commits they were: a pull that was reset
-            // away counts too.
-            let replacing = match command {
-                Some(command) => format!("In a terminal, “{command}”"),
-                None => format!("Replacing {destination} in a terminal"),
-            };
-            format!(
-                "{replacing} deletes {} there too, whoever made {}.",
-                digest::commits(source.upstream_replaced),
-                if source.upstream_replaced == 1 {
-                    "it"
-                } else {
-                    "them"
-                },
-            )
-        };
-        return Some(
-            caption(format!(
-                "{} dropped commits that {destination} still has, as amending, rebasing or resetting does, and pulling would bring them back. {advice}",
-                branch.as_str()
-            ))
-            .into(),
-        );
+        return refused.then(|| replace_upstream(source, branch, target, modal_open, scope));
     }
+    let destination = digest::destination(target);
     let standing = match source.tracking {
         _ if refused => None,
         TrackingState::Compared { ahead, behind, .. } if ahead > 0 && behind > 0 => Some(format!(
@@ -4324,6 +4276,148 @@ fn pull_choice<'a>(
             .push(choices)
             .into(),
     )
+}
+
+/// How to replace what the upstream has with a branch that dropped commits of
+/// it, by a command to copy into a terminal. While commits from elsewhere have
+/// to be brought over, the push is given only as the end of that: on its own
+/// it would delete them after a copy that failed.
+fn replace_upstream<'a>(
+    source: &'a SourceControlModel,
+    branch: &ValidatedBranchName,
+    target: &PushTarget,
+    modal_open: bool,
+    scope: PanelScope,
+) -> Element<'a, SidebarAction> {
+    let key = &source.key;
+    let name = branch.as_str();
+    let destination = digest::destination(target);
+    let replaced = source.upstream_replaced;
+    let behind = match source.tracking {
+        TrackingState::Compared { behind, .. } => behind.max(replaced),
+        _ => replaced,
+    };
+    let new = behind - replaced;
+    let them = |count: u64| if count == 1 { "it" } else { "them" };
+    let caption = |text: String| {
+        design::caption(text).wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+    };
+    let command_row = |command: String, control: &str| -> Element<'a, SidebarAction> {
+        let copy = crate::ui_controls::icon_button(Icon::Copy, "Copy command")
+            .dense()
+            .name(format!("Copy the command {command}"))
+            .id(scope.entity(control, key.worktree_id))
+            .on_press_maybe(gated(
+                SidebarAction::CopyCommand {
+                    key: key.clone(),
+                    command: command.clone(),
+                },
+                modal_open,
+            ));
+        crate::command_text::command_row(command, copy.into(), design::base)
+    };
+    let elsewhere = || {
+        format!(
+            "{destination} also has {} from elsewhere.",
+            digest::commits(new)
+        )
+    };
+    // It doesn't tell whose they were: a pull that was reset away counts too.
+    let dropped = || {
+        format!(
+            "{name} dropped {} of {destination}. Pulling would bring {} back.",
+            digest::commits(replaced),
+            them(replaced)
+        )
+    };
+    let column = widget::column::with_capacity(3).spacing(space::XS);
+    let others = source.upstream_others.as_ref();
+    let commands = source.upstream_oid.as_ref().and_then(|seen| {
+        let command = match others {
+            Some(others) if new > 0 && !others.missing.is_empty() => {
+                bring_over_command(branch, &others.missing, target, seen)
+            }
+            _ => force_push_command(branch, target, seen),
+        };
+        command.ok().map(|command| (seen, command))
+    });
+    let Some((seen, command)) = commands else {
+        let advice = if new > 0 {
+            format!(
+                "{} Bring {} over to {name} in a terminal before you replace {destination} with it.",
+                elsewhere(),
+                them(new)
+            )
+        } else {
+            format!(
+                "{} Replacing {destination} in a terminal deletes {}, whoever made {}.",
+                dropped(),
+                them(replaced),
+                them(replaced)
+            )
+        };
+        return caption(advice).into();
+    };
+    match others {
+        _ if new == 0 => column
+            .push(caption(format!(
+                "{} In a terminal, this deletes {}, whoever made {}:",
+                dropped(),
+                them(replaced),
+                them(replaced)
+            )))
+            .push(command_row(command, "panel.replace.copy")),
+        Some(others) if others.missing.is_empty() && others.noted => column
+            .push(caption(format!(
+                "{name} dropped {} of {destination} and has commits marked as copies of the rest. Check those first: a marked copy can lack changes. In a terminal, this replaces them all:",
+                digest::commits(replaced)
+            )))
+            .push(command_row(command, "panel.replace.copy")),
+        Some(others) if others.missing.is_empty() => column
+            .push(caption(format!(
+                "{name} dropped {} of {destination} and has the changes of the rest. In a terminal, this replaces them all:",
+                digest::commits(replaced)
+            )))
+            .push(command_row(command, "panel.replace.copy")),
+        Some(others) => {
+            let count = others.missing.len() as u64;
+            let drop = if count == 1 {
+                "To drop the commit instead, take the cherry-pick out of the command."
+            } else {
+                "To drop one of them instead, take its number out of the command."
+            };
+            let check = if others.noted {
+                format!(" {name} has commits marked as copies of others there. Check those first.")
+            } else {
+                String::new()
+            };
+            column
+                .push(caption(format!(
+                    "{destination} also has {} from elsewhere. In a terminal, this copies {} to {name}, then replaces {destination}:",
+                    digest::commits(count),
+                    them(count)
+                )))
+                .push(command_row(command, "panel.replace.copy"))
+                .push(caption(format!(
+                    "If Git stops, nothing was pushed. Finish the cherry-pick and copy the new command here. {drop}{check}"
+                )))
+        }
+        // No push to copy: it would read as the next step, and nothing here
+        // can tell whether what the list shows was brought over.
+        None => column
+            .push(caption(format!(
+                "{} In a terminal, this lists what {name} doesn’t have:",
+                elsewhere()
+            )))
+            .push(command_row(
+                upstream_log_command(branch, seen),
+                "panel.log.copy",
+            ))
+            .push(caption(format!(
+                "Bring over what should stay. A force push of {name} deletes the rest of the list from {destination}, whoever made it."
+            ))),
+    }
+    .into()
 }
 
 /// What the push control says it does, in the reader's terms: how many
