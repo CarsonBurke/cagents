@@ -724,8 +724,20 @@ fn path_sources<'a>(
                 project.repository.as_path(),
             )
         });
+        // Panes from before the main checkout was found started in the key.
+        let main = project
+            .is_relocated()
+            .then(|| project.primary_worktree())
+            .and_then(|primary| project.worktrees.iter().find(|row| row.path == primary))
+            .map(|row| {
+                (
+                    PathSource::Worktree(project.id, row.id, row.checkout_birth_time()),
+                    project.repository.as_path(),
+                )
+            });
         folder
             .into_iter()
+            .chain(main)
             .chain(project.worktrees.iter().map(|worktree| {
                 (
                     PathSource::Worktree(project.id, worktree.id, worktree.checkout_birth_time()),
@@ -948,6 +960,57 @@ pub(super) fn worktree_state(
         }),
         existence,
     }
+}
+
+/// Closes the saved row at `project`'s key, which stood for its main checkout
+/// until that was found elsewhere and got a row of its own. The record stays,
+/// so the panes that name the key still belong to this project.
+pub(super) fn retired_key_row(project: &SidebarProject) -> Option<WorktreeState> {
+    let row = project
+        .worktrees
+        .iter()
+        .find(|row| row.path == project.repository)?;
+    Some(WorktreeState {
+        id: row.id,
+        project_id: project.id,
+        generation: 0,
+        path: row.path.clone(),
+        branch: row.branch.clone(),
+        existence: main_checkout_found(),
+    })
+}
+
+fn main_checkout_found() -> Existence {
+    project_ui::removed_existence("main checkout found in its own folder")
+}
+
+/// As [`retired_key_row`], for the restored records of projects whose main
+/// checkout already has a row, returning the ones that changed so they can be
+/// saved.
+pub(super) fn retire_key_rows(
+    projects: &[ProjectState],
+    worktrees: &mut [WorktreeState],
+) -> Vec<WorktreeState> {
+    projects
+        .iter()
+        .filter(|project| project.existence.is_open())
+        .filter_map(|project| {
+            let open =
+                |row: &WorktreeState| row.project_id == project.id && row.existence.is_open();
+            repository_load::saved_primary(
+                project,
+                worktrees
+                    .iter()
+                    .filter(|row| open(row))
+                    .map(|row| row.path.as_path()),
+            )?;
+            let row = worktrees
+                .iter_mut()
+                .find(|row| open(row) && row.path == project.repository)?;
+            row.existence = main_checkout_found();
+            Some(row.clone())
+        })
+        .collect()
 }
 
 /// How a record closes when its checkout left the disk by some other hand: a
@@ -1501,9 +1564,9 @@ impl Cagents {
         {
             // Choosing the channel already open still means going to it: the
             // keyboard returns to its focused pane unless something inside
-            // that pane already holds it.
+            // that pane already holds it. Work that finished chose nothing.
             return match self.workspace.focused() {
-                Some(card) if self.card_holds_keyboard(card) => {
+                Some(card) if !self.shows_unasked() && self.card_holds_keyboard(card) => {
                     self.focus_pane_keyboard_after_press(card)
                 }
                 _ => Task::none(),
@@ -2023,13 +2086,18 @@ impl Cagents {
                         .is_some_and(|physical| {
                             self.worktree_protections.protects_path(&active, physical)
                         });
-                if self.history_workspace() == Some(selected) && worktree_is_missing(&active) {
-                    return self.show_worktree_strip(active, false, DurableChange::Content, true);
-                }
-                self.show_resolved_worktree(active, false, DurableChange::Content, protected)
-                    .1
+                let missing_history =
+                    self.history_workspace() == Some(selected) && worktree_is_missing(&active);
+                self.unasked(|app| {
+                    if missing_history {
+                        app.show_worktree_strip(active, false, DurableChange::Content, true)
+                    } else {
+                        app.show_resolved_worktree(active, false, DurableChange::Content, protected)
+                            .1
+                    }
+                })
             });
-        let followed = self.adopt_strip_cards_and_follow();
+        let followed = self.unasked(Self::adopt_strip_cards_and_follow);
         let followup = if std::mem::take(&mut self.channel_ui.queued_background_worktree_owners)
             && self.has_unresolved_ownership_paths(None)
         {
@@ -2805,8 +2873,9 @@ impl Cagents {
             .projects
             .iter()
             .filter_map(|project| {
-                let root = crate::workspace_model::primary_checkout(&project.repository);
+                let root = project.primary_worktree();
                 if !removed.starts_with(root)
+                    && !removed.starts_with(&project.repository)
                     && !project
                         .worktrees
                         .iter()
@@ -2837,7 +2906,12 @@ impl Cagents {
         let removed_scope = self.durable.active_worktree.clone().filter(|scope| {
             let catalogued = self.known_worktree_roots.contains(scope);
             (!worktree_directory_available(scope) && (has_saved_view || catalogued))
-                || (catalogued && self.sidebar_model.worktree_at(scope).is_none())
+                // A Git directory whose checkout was found gives way to it.
+                || (catalogued
+                    && self
+                        .sidebar_model
+                        .worktree_at(scope)
+                        .is_none_or(|key| key.canonical_path != *scope))
         });
         if let Some(scope) = &removed_scope {
             // Retained panes keep their former boundary instead of falling

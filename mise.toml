@@ -266,7 +266,7 @@ run = [
 [tasks."test:contracts"]
 description = "Test the focused vendored-crate contract packages alone, which test:ui also runs"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" help="Additional Cargo arguments, after --"'
-run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-gate test --locked -p cagents-iced-contracts -p cagents-cosmic-text-contracts "$@"'
+run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane test --locked -p cagents-iced-contracts -p cagents-cosmic-text-contracts "$@"'
 
 [tasks.test]
 description = "Test every target of the CLI, host and UI lanes, one lane after another"

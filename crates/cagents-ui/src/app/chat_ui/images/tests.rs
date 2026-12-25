@@ -755,6 +755,8 @@ fn gallery_navigation_wraps_and_resets_pan_and_zoom() {
         reading: None,
         reload: None,
         suspended: false,
+        keyboard: None,
+        opener: None,
     };
     gallery.entries[1].id = gallery.entries[0].id.clone();
     drop(gallery.next(ViewerHost::Dialog, false));
@@ -923,6 +925,8 @@ fn a_stored_copy_that_could_not_be_read_is_not_offered_until_a_read_finds_it() {
         reading: None,
         reload: None,
         suspended: false,
+        keyboard: None,
+        opener: None,
     };
     let stored = Some(External::Stored {
         reference: reference.clone(),
@@ -1075,6 +1079,8 @@ fn the_viewer_says_a_previewed_pictures_full_size_copy_is_unavailable() {
         reading: None,
         reload: None,
         suspended: false,
+        keyboard: None,
+        opener: None,
     };
     drop(gallery.read(ViewerHost::Dialog));
     let (serial, id) = gallery.awaiting();
@@ -1152,6 +1158,8 @@ fn the_viewer_keeps_only_the_shown_pictures_whole_read() {
         reading: None,
         reload: None,
         suspended: false,
+        keyboard: None,
+        opener: None,
     };
     // A read the viewer has moved on from, or one for an earlier viewer,
     // is not kept.

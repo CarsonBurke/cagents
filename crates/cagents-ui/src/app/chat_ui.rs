@@ -187,6 +187,7 @@ mod edits;
 mod failed_reply;
 mod failure;
 mod file_suggestions;
+mod filed_turn;
 mod find_navigation;
 mod flow_layout;
 #[cfg(test)]
@@ -1318,6 +1319,8 @@ pub(super) struct State {
     copied_images: Option<draft_images::Copied>,
     /// Dictation: the helper, the pane listening, and the model download.
     pub(super) dictation: dictation::Shared,
+    /// The turn that filed a candidate, while the reader is on the way to it.
+    filed_turn: filed_turn::State,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1398,6 +1401,7 @@ impl Default for State {
             rejected_draft_models: HashMap::new(),
             copied_images: None,
             dictation: dictation::Shared::default(),
+            filed_turn: filed_turn::State::default(),
         }
     }
 }
@@ -1527,6 +1531,8 @@ impl State {
             copied_images: _,
             dictation: _,
             unsent_answers: _,
+            // One wish for the window, which lapses by itself.
+            filed_turn: _,
         } = self;
 
         channel_names.retain(|target, _| target.card != card);
@@ -4280,6 +4286,15 @@ pub(super) struct ModelPicker {
     pub(super) provider: Option<Provider>,
 }
 
+/// The draft image a preview was last asked of, until its pixels are read.
+struct OpeningAttachment {
+    request: uuid::Uuid,
+    attachment: Attachment,
+    /// The control a key asked from. Another press may come before the image
+    /// opens.
+    opener: Option<iced::widget::Id>,
+}
+
 pub(super) struct Runtime {
     /// The card of the plan that what is in the composer was written about,
     /// which it asks to change. A message is written about none; see
@@ -4345,6 +4360,8 @@ pub(super) struct Runtime {
     /// Whether the person was having the conversation continue on another
     /// account when the pane was last drawn, which sends nothing again.
     continuing: std::cell::Cell<bool>,
+    /// Whether the keyboard belonged to the pane when it was last drawn.
+    has_keyboard: std::cell::Cell<bool>,
     /// How the chat was cut off, by the daemon's word when the pane was last
     /// drawn, until it goes on or the person says it is done.
     cut_off: std::cell::RefCell<Option<cut_off::CutOff>>,
@@ -4636,8 +4653,7 @@ pub(super) struct Runtime {
     /// The tile whose image the composer's caret is on, which the tray shows
     /// as it shows a hovered one.
     caret_reference: Option<uuid::Uuid>,
-    /// The outstanding preview request and the draft image it reads.
-    opening_attachment: Option<(uuid::Uuid, Attachment)>,
+    opening_attachment: Option<OpeningAttachment>,
     thumbnails: thumbnails::Cache,
     attachment_inserts: attachment_inserts::Pending,
     /// The composer revision at which carried-over unsent text may still

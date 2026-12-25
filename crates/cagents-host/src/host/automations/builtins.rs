@@ -95,7 +95,7 @@ fn seed_one(host: &SharedHost, key: &str, legacy_file: Option<&Path>) -> Result<
     if let Some(minutes) = kept.reuse_minutes {
         definition.reuse_minutes = Some(minutes);
     }
-    let (definition, identity) = service::prepare_builtin(host, definition)?;
+    let (definition, identity) = service::prepare_builtin(host, definition, None)?;
     // Its old ID, which its sessions and decisions from before carry, unless
     // a downgrade left a removed one with it.
     let id = if key == PERMISSION_REVIEWER && !first_id_used {

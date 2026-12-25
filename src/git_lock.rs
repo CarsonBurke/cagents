@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use cagents_os::credentials::lines_without_credentials;
 use cagents_repository::git_read;
 
 use crate::{
@@ -97,7 +98,7 @@ pub(crate) fn common_dir(
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
             "git rev-parse --git-common-dir failed: {}",
-            stderr.trim()
+            lines_without_credentials(stderr.trim())
         ));
     }
     let path = parse_single_path_line(&output.stdout, "common_dir")?;
@@ -145,7 +146,10 @@ pub(crate) fn primary_checkout(
         .map_err(|error| error.to_string())?;
     if !output.success {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Not a Git repository: {}", stderr.trim()));
+        return Err(format!(
+            "Not a Git repository: {}",
+            lines_without_credentials(stderr.trim())
+        ));
     }
     let text = std::str::from_utf8(&output.stdout)
         .map_err(|_| "Git worktree list output was not valid UTF-8".to_owned())?;
