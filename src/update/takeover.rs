@@ -90,7 +90,6 @@ pub fn take_over(job_id: &str) -> Result<bool, UpdateError> {
         let recorded = read_job(&state)
             .is_ok_and(|saved| saved.is_some_and(|it| it.id == job.id && it.phase == job.phase));
         if !recorded && !replaced {
-            forget(job_id);
             return result.map(|()| true);
         }
     }
@@ -1031,6 +1030,7 @@ impl Takeover<'_> {
             UpdatePhase::Installing,
             &format!("Starting cagents {old} again"),
         );
+        let _ = self.service.kept.forget_partial();
         let back = self.start_previous(&guard, &reason);
         let reason = first_line(&reason);
         let windows = self
@@ -1187,10 +1187,6 @@ impl Kept {
         optional(fs::remove_dir_all(self.stores())).map(drop)
     }
 
-    #[cfg(any(
-        target_os = "linux",
-        all(test, not(any(feature = "host", feature = "ui")))
-    ))]
     fn forget_partial(&self) -> io::Result<()> {
         optional(fs::remove_dir_all(self.directory.join("partial"))).map(drop)
     }

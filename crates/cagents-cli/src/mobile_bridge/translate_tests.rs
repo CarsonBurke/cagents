@@ -1026,6 +1026,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         id: "plan-1".into(),
         token: "token-1".into(),
         quick: Vec::new(),
+        asked_at_ms: None,
     });
     assert_eq!(
         session(&member, None, &mut unnamed).request,
@@ -1054,6 +1055,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
             }],
             declines: true,
         }],
+        asked_at_ms: None,
     });
     assert_eq!(
         session(&member, None, &mut unnamed)

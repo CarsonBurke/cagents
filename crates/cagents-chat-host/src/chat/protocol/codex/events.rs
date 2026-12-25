@@ -727,7 +727,7 @@ impl Codex {
                     self.idle_retirement.launch_tier = result["serviceTier"].clone();
                     self.selected = result["model"].as_str().map(str::to_owned);
                     self.effective_model = self.selected.clone();
-                    self.service_tier = result["serviceTier"].as_str().map(str::to_owned);
+                    self.service_tier = service_tier(&result["serviceTier"]);
                     self.service_tier_revision = self.service_tier_revision.saturating_add(1);
                     self.reasoning = result["reasoningEffort"].as_str().map(str::to_owned);
                     self.effective_reasoning = self.reasoning.clone();
@@ -885,7 +885,9 @@ impl Codex {
                         }
                         let tiers = value["serviceTiers"].as_array();
                         let fast = if let Some(tiers) = tiers {
-                            tiers.iter().any(|tier| tier["id"].as_str() == Some("fast"))
+                            tiers
+                                .iter()
+                                .any(|tier| service_tier(&tier["id"]).as_deref() == Some("fast"))
                         } else {
                             value["additionalSpeedTiers"]
                                 .as_array()
@@ -1163,9 +1165,11 @@ impl Codex {
                                 .is_some_and(|early| early.terminal_observed)
                         {
                             self.held_stop = HeldStop::Dropped;
+                            self.interrupted = InterruptedTurn::Ended;
                         } else {
                             self.send_interrupt(id.to_owned(), &mut step)?;
                             self.held_stop = HeldStop::Sent;
+                            self.interrupted = InterruptedTurn::Named(id.to_owned());
                         }
                     }
                     // An active-status update may announce newer work before
@@ -1834,7 +1838,7 @@ impl Codex {
                     self.running_reasoning = self.effective_reasoning.clone();
                 }
                 if settings.get("serviceTier").is_some() {
-                    self.service_tier = settings["serviceTier"].as_str().map(str::to_owned);
+                    self.service_tier = service_tier(&settings["serviceTier"]);
                     self.service_tier_revision = self.service_tier_revision.saturating_add(1);
                     self.fast_mode_event(&mut step);
                     step.events.push(Event::Capabilities(self.capabilities()));
@@ -2016,6 +2020,10 @@ impl Codex {
                     compaction.turn.as_deref() == Some(turn_id) && !compaction.user_input
                 });
                 if method == "turn/completed" {
+                    if matches!(&self.interrupted, InterruptedTurn::Named(turn) if turn == turn_id)
+                    {
+                        self.interrupted = InterruptedTurn::Ended;
+                    }
                     self.complete_compaction_turn(turn_id, turn, &mut step);
                 }
                 for item in turn["items"].as_array().into_iter().flatten() {
@@ -2073,6 +2081,7 @@ impl Codex {
                 }
                 if current {
                     if method == "turn/completed" {
+                        self.goals.expect_turn();
                         if self.model_turn.as_deref() == Some(turn_id) {
                             self.model_turn_settled = true;
                         }

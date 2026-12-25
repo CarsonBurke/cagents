@@ -1118,7 +1118,7 @@ impl Session {
     /// Without a remote, a begun thread joins the account's shared daemon just
     /// as a bare `unix://` does. A Codex that a person ran by hand in a
     /// terminal is saved that way.
-    fn codex_arguments_naming_remote(&self) -> Vec<String> {
+    pub(crate) fn codex_arguments_naming_remote(&self) -> Vec<String> {
         let mut arguments = self.launch.recipe.arguments.clone();
         if self.launch.provider == Provider::Codex
             && self.launch.session_id.is_some()
@@ -1393,6 +1393,10 @@ pub struct Snapshot {
     #[serde(skip)]
     #[doc(hidden)]
     pub request_readings: std::collections::BTreeMap<String, RequestReading>,
+    /// Unix milliseconds when each pending request was first observed, by request ID.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub request_asked_at: std::collections::BTreeMap<String, u64>,
     pub capabilities: Capabilities,
     pub models: Vec<Model>,
     pub selected_model: Option<String>,

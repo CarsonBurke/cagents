@@ -131,7 +131,13 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
         return None;
     }
     use crate::{host::fixture_test, process::CommandSpec};
-    let directory = fixture_test::root(".tmp", &std::env::temp_dir());
+    // Darwin's usual per-user TMPDIR can exceed Unix socket address limits
+    // once runtime and Codex listener paths are appended.
+    #[cfg(target_os = "macos")]
+    let base = std::path::PathBuf::from("/var/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = std::env::temp_dir();
+    let directory = fixture_test::root(".tmp", &base);
     let root = directory.path();
     for path in [
         "bin",
@@ -11738,6 +11744,57 @@ fn a_message_sent_again_under_its_id_starts_one_run() {
     assert_eq!(prompts(root), before + 1);
 }
 
+/// The daemon went away before its answer arrived, and the sender asks again
+/// while an update installs. Refused, they would send it as a new one later.
+#[test]
+fn what_was_accepted_before_is_answered_while_an_update_installs() {
+    if isolated("what_was_accepted_before_is_answered_while_an_update_installs").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let send = |request: &Submit| submit(&host, &Authority::default(), request.clone());
+    let first = send(&request).unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    let follow_up = Submit {
+        name: None,
+        destination: Destination::Existing(first.agent.id),
+        prompt: "Also check the docs".into(),
+        idempotency_key: "follow-up".into(),
+    };
+    let second = send(&follow_up).unwrap();
+    assert_eq!(settled(&host, second.run.id).state, State::Succeeded);
+    let before = prompts(root);
+
+    let runtime = root.join("update");
+    std::fs::create_dir(&runtime).unwrap();
+    let _courier = mailbox::Courier::start_in(&host, Some(runtime.clone())).unwrap();
+    let fence = if crate::instance::IS_DEVELOPMENT {
+        "cagents-development-ui.lock.update"
+    } else {
+        "cagents-ui.lock.update"
+    };
+    let fence = crate::instance::owned_file_lock(
+        std::fs::File::create(runtime.join(fence)).unwrap(),
+        libc::LOCK_EX,
+    )
+    .unwrap();
+    for (known, run) in [(&request, first.run.id), (&follow_up, second.run.id)] {
+        let again = send(known).unwrap();
+        assert!(!again.created);
+        assert_eq!(again.run.id, run);
+        let mut other = known.clone();
+        other.idempotency_key.push_str("-other");
+        let refused = send(&other).unwrap_err();
+        assert!(
+            matches!(refused, AcceptanceError::UpdateInProgress),
+            "{refused}"
+        );
+    }
+    drop(fence);
+    assert_eq!(prompts(root), before);
+}
+
 #[test]
 fn a_message_to_a_settled_agent_starts_a_run_with_it() {
     use crate::agent_execution::{
@@ -15441,6 +15498,7 @@ fn a_codex_agent_s_launch_names_its_approval_and_sandbox() {
 /// Driving browser panes is a session's own work, which its provider gates:
 /// one the person moves to a mode that asks keeps its open CDP connection,
 /// and may still mint another (#7855).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_session_that_asks_keeps_driving_its_browser_panes() {
     if isolated("a_session_that_asks_keeps_driving_its_browser_panes").is_some() {

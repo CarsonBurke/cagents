@@ -65,13 +65,12 @@ pub(super) enum Care<'a> {
 }
 
 impl Handle {
-    pub(super) fn removal_plan_for(
+    pub(super) fn removal_plan(
         &self,
         host: &SharedHost,
         scope: &Scope,
         name: &str,
         fetch: bool,
-        caller: super::super::worktree_removal::RemovalCaller,
     ) -> Result<RemovalPlan, String> {
         let subject = self.subject(host, scope, name)?;
         if fetch {
@@ -79,13 +78,7 @@ impl Handle {
         }
         let inspection = analysis::inspect(&subject.request, &self.0.cancellation)
             .map_err(|error| error.to_string())?;
-        let blocker = super::super::worktree_removal::ensure_removable_now_for(
-            host,
-            &subject.request.path,
-            caller,
-        )
-        .err();
-        Ok(subject.plan_with_blocker(inspection, blocker))
+        Ok(subject.plan(inspection))
     }
 
     pub(super) fn remove_for(
@@ -483,17 +476,12 @@ fn compact_removed_view(host: &SharedHost, repository: &Path, path: &Path) -> Re
 
 impl Subject {
     fn plan(&self, inspection: Inspection) -> RemovalPlan {
-        self.plan_with_blocker(inspection, None)
-    }
-
-    fn plan_with_blocker(&self, inspection: Inspection, blocker: Option<String>) -> RemovalPlan {
         RemovalPlan {
             item: self.item.label(),
             project: self.item.project.clone(),
             project_name: self.item.project_name.clone(),
             inspection,
             merged_pull_request: self.merged_pull_request,
-            blocker,
         }
     }
 }

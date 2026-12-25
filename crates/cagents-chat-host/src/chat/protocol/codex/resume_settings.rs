@@ -270,6 +270,15 @@ pub fn recorded_mode(home: &Path, id: &str) -> Option<RecordedMode> {
     })
 }
 
+/// Whether thread `id` of the account at `home` was last in full access under a
+/// permission profile. Resumed where another is selected, it goes on without
+/// asking, and without what that profile denies.
+pub fn may_lose_denied_paths(home: &Path, id: &str) -> bool {
+    ResumeSettings::recorded(home, id, false)
+        .settings
+        .is_some_and(|settings| settings.full() && settings.denies)
+}
+
 /// Whether none of what is recorded of thread `id` of the account at `home` was
 /// written at `since` or later, in Unix milliseconds, so that it needn't be
 /// read. Where that isn't certain, it may have been.
@@ -2962,6 +2971,31 @@ mod tests {
                 at: told.map(|after| u64::try_from(midnight).unwrap() + after),
             };
             assert_eq!(recorded_mode(&home, THREAD), Some(recorded));
+        }
+    }
+
+    #[test]
+    fn only_full_access_under_a_profile_may_lose_what_that_denies() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        assert!(!may_lose_denied_paths(&home, THREAD));
+        let under_profile = changed(THREAD, "never", &denying(&writes_all()), WORK);
+        for (records, loses) in [
+            (vec![under_profile.clone()], true),
+            // Full access chosen since ended what the profile denied.
+            (
+                vec![
+                    under_profile,
+                    later(&changed(THREAD, "never", FULL, "null")),
+                ],
+                false,
+            ),
+            // These ask where their profile isn't the one selected.
+            (vec![under(WORKSPACE, WORK)], false),
+            (vec![under(READ_ONLY, WORK)], false),
+        ] {
+            store(&home, THREAD, "02", &records, false);
+            assert_eq!(may_lose_denied_paths(&home, THREAD), loses, "{records:?}");
         }
     }
 

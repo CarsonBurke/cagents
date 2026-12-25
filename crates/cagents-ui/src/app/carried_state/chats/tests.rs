@@ -174,6 +174,29 @@ impl Window {
         workspace.chat_drafts.remove(&card);
         workspace.kept_chat_drafts.remove(&card);
         self.write(&workspace);
+        let id = card.to_string();
+        let connection =
+            rusqlite::Connection::open(self.directory.path().join("sessions.sqlite3")).unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .unwrap();
+        connection
+            .execute(
+                "DELETE FROM transcript_metadata
+                 WHERE terminal_id IN (SELECT terminal_id FROM terminal_recipes WHERE card_id = ?1)",
+                [&id],
+            )
+            .unwrap();
+        connection
+            .execute("DELETE FROM terminal_recipes WHERE card_id = ?1", [&id])
+            .unwrap();
+        connection
+            .execute("DELETE FROM browser_restore WHERE card_id = ?1", [&id])
+            .unwrap();
+        connection
+            .execute("DELETE FROM cards WHERE card_id = ?1", [&id])
+            .unwrap();
+        self.cards.remove(&card);
     }
 
     /// What `facet` carries for `key`, as JSON.

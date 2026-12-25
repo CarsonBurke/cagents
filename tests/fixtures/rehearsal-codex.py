@@ -225,12 +225,16 @@ def scenario_class(peer, storage, listener):
             return accepted
 
         def request(self, frame, codex_home):
-            if frame.get("method") == "thread/resume":
+            # Codex also tells the goal of a saved thread that it hasn't loaded,
+            # which cagents asks for before it resumes one.
+            asks_goal = str(frame.get("method")).startswith("thread/goal/")
+            if asks_goal or frame.get("method") == "thread/resume":
                 requested = frame.get("params", {}).get("threadId")
                 if requested not in (self.thread, self.child):
                     path = thread_path(requested)
                     if path.exists() or path.is_symlink():
                         self.load(path)
+                        self.unresumed = asks_goal
             responses = super().request(frame, codex_home)
             self.save()
             return responses
