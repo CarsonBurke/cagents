@@ -1201,7 +1201,8 @@ impl Cagents {
         beside: Option<CardId>,
         draft_from: Option<CardId>,
     ) -> Task<Message> {
-        self.insert_chat_card_with_lifetime(session, beside, false, draft_from, None)
+        self.insert_chat_card_as(session, beside, false, draft_from, None, None, false)
+            .1
     }
 
     /// Opens a saved conversation in a new card, restoring its manual pane
@@ -1227,20 +1228,6 @@ impl Cagents {
             reopening,
             read_history,
         )
-    }
-
-    pub(super) fn insert_chat_card_with_lifetime(
-        &mut self,
-        session: chat::Session,
-        beside: Option<CardId>,
-        ephemeral: bool,
-        draft_from: Option<CardId>,
-        user_title: Option<String>,
-    ) -> Task<Message> {
-        self.insert_chat_card_as(
-            session, beside, ephemeral, draft_from, user_title, None, false,
-        )
-        .1
     }
 
     pub(super) fn insert_chat_card_as(
@@ -2002,6 +1989,7 @@ impl Cagents {
                 .held_for_update
                 .get(&card)
                 .is_some_and(|held| !held.is_empty())
+            || self.chat_ui.unsent_attachments.contains_key(&card)
     }
 
     /// Gives `to` the model and effort picked in `from`'s draft, when a shared
@@ -2057,6 +2045,9 @@ impl Cagents {
                 .draft_attachments
                 .insert(canonical, attachments);
         }
+        if let Some(unsent) = self.chat_ui.unsent_attachments.remove(&alias) {
+            self.chat_ui.unsent_attachments.insert(canonical, unsent);
+        }
         if let Some(draft) = self.chat_ui.drafts.remove(&alias) {
             self.chat_ui.drafts.insert(canonical, draft);
         }
@@ -2089,6 +2080,7 @@ impl Cagents {
         self.forget_saved_draft_echo(card);
         self.chat_ui.drafts.remove(&card);
         self.chat_ui.draft_attachments.remove(&card);
+        self.chat_ui.unsent_attachments.remove(&card);
         self.chat_ui.unconfirmed.remove(&card);
         self.chat_ui.recovered_draft_selections.remove(&card);
     }
@@ -3105,7 +3097,7 @@ impl Cagents {
                     if named {
                         runtime.handoff_blocker().map(Cow::Borrowed)
                     } else {
-                        runtime.transition_blocker().map(Cow::Borrowed)
+                        runtime.local_return_blocker().map(Cow::Borrowed)
                     }
                 }
                 _ => None,
@@ -3194,9 +3186,32 @@ impl Cagents {
     pub(in crate::app) fn parked_chat_restart_blocker(&self) -> Option<&'static str> {
         self.chat_ui
             .parked
-            .values()
-            .find_map(|runtime| runtime.restart_blocker())
-            .or_else(|| self.stashed_attachments_blocker())
+            .iter()
+            .find_map(|(card, runtime)| {
+                // Switching to the terminal said how long attachments are
+                // kept, and a terminal has no controls for them.
+                let in_terminal = self
+                    .card_state(*card)
+                    .is_some_and(|state| matches!(state.kind, CardKind::Terminal(_)));
+                if in_terminal {
+                    runtime.unfinished_blocker()
+                } else {
+                    runtime.restart_blocker()
+                }
+            })
+            .or_else(|| {
+                // An open chat between runtimes holds them for its next one.
+                self.chat_ui
+                    .unsent_attachments
+                    .keys()
+                    .any(|card| {
+                        !self.returned_close_is_hidden(*card)
+                            && self.card_state(*card).is_some_and(|state| {
+                                state.existence.is_open() && matches!(state.kind, CardKind::Chat(_))
+                            })
+                    })
+                    .then_some(UNCONNECTED_ATTACHMENT_BLOCKER)
+            })
     }
     /// The conversation a close of `card` would stop while it is working, or
     /// while something it left running goes on, and whether that is known.
@@ -3568,9 +3583,12 @@ impl Cagents {
             return Task::none();
         };
         let snapshot = match self.cards.get(&card) {
-            Some(CardRuntime::Chat(runtime)) if session.launch.provider == Provider::Muse => {
+            Some(CardRuntime::Chat(runtime))
+                if matches!(session.launch.provider, Provider::Muse | Provider::Codex) =>
+            {
                 // The displayed mode can still be the draft preview. The
-                // recorded recipe carries explicit choices until Muse reports.
+                // recorded recipe carries explicit choices until the provider
+                // reports.
                 runtime.handle().map(|handle| handle.snapshot())
             }
             Some(CardRuntime::Chat(runtime)) => Some(runtime.snapshot.clone()),

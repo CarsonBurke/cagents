@@ -744,8 +744,10 @@ in your clone, without a change to `.gitignore`.
 
 If cagents stops while a worktree is being made, it checks what was created when
 it starts again, and never repeats the command by itself. If it can't tell what
-was created, look before you try again. **Cancel** stops the
-command but may leave files behind.
+was created, look before you try again. **Cancel** stops the command. When the
+files couldn't all be written, or you cancelled, Git removes the folder and keeps
+the branch it made; the message says so, and creating the worktree again uses
+that branch.
 
 ## Linear tickets from the CLI
 
@@ -1262,6 +1264,11 @@ A worktree goes only if all of this holds:
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
   untracked files, stashed changes or ignored files outside folders that tools
   recreate
+- every commit that was ever checked out in it is on a branch, a tag or the
+  default branch. A commit made on no branch keeps it, and so does one you
+  amended, rebased or reset away, since only Git's logs still know those. If the
+  worktree's own log is missing or incomplete, it stays. Git trims that log
+  after 90 days by default, so an older worktree may stay for that reason
 
 Its branch always stays, so `git worktree add` brings the worktree back. Files
 in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
@@ -1269,14 +1276,27 @@ not kept.
 
 The daemon looks every 10 minutes and deletes one worktree at a time, with a
 rest after each.
-Turning the setting off stops it before the next one.
+Turning the setting off stops it before the next one. Before a worktree goes,
+the daemon writes the time, its path, its branch and its last commit in
+`${XDG_STATE_HOME:-$HOME/.local/state}/cagents/deleted-worktrees.log`. If it
+can't write there, the worktree stays.
 
-Everything is checked again right before the deletion. A program outside cagents
-that starts writing into the worktree in the moment Git deletes it can still
-lose what it writes. The daemon also can't see a container that has the folder
+Everything is checked again right before the deletion, and once more after the
+folder has been taken away: if anything was written in it meanwhile, the worktree
+is put back as it was. The daemon can't see a container that has the folder
 mounted, another user's programs, or another computer that shares the disk.
 Lock a worktree that any of these uses, with `git worktree lock`, or leave the
 setting off.
+
+### If a deletion is interrupted
+
+A worktree is deleted all at once. Its folder first gets a hidden name beside
+where it was (`.cagents-deleted-…`), so it is gone immediately and its files are
+deleted in the background, however many there are. If the daemon stops or the
+computer loses power before that begins, the worktree is put back whole. If it
+had begun, and what a snapshot keeps was already safely on the disk, the daemon
+deletes the rest. Either happens by itself the next time the daemon looks at the
+project.
 
 ### Restore what a removal kept
 
@@ -1392,7 +1412,8 @@ meanwhile are skipped, and only the automation's name can be edited. Cancel the 
 to stop waiting.
 
 A run whose account can't take its work waits as well, before it starts or
-wherever it was stopped, and says what for:
+wherever it was stopped. So does one whose agent lost its connection. It says
+what for:
 
 - **Waiting for usage**: the account is at its limit. The run continues once the
   limit resets, or sooner on another account that has room.
@@ -1403,7 +1424,12 @@ wherever it was stopped, and says what for:
   none does.
 - **Waiting for the model**: there is no capacity for the chosen model now. The
   run is tried again after a minute, then after longer waits. If there is still
-  none after several tries, the run fails and says so.
+  none after 24 tries, which take ten hours or more, the run fails and says so.
+- **Waiting for the network**: the agent lost its connection to its provider, as
+  on a laptop that is offline. The run continues where it stopped, within a
+  minute or so of the computer having a network again. If there is a network but
+  the provider still can't be reached, it is tried again after a minute, then
+  after longer waits, and fails after 24 tries, which takes ten hours or more.
 
 A run that could not start at all, with nothing sent to its agent, reads
 **Trying again** with the reason. It is tried again after 15 seconds, then after
@@ -1434,8 +1460,9 @@ stopped continues in the same chat with a short prompt saying what happened; its
 prompt is never sent twice.
 
 Pausing or resuming an automation, or closing its project, ends a run of it that is
-waiting. A run you start with **Run now…** while the automation is paused still goes
-on after its wait.
+waiting, and the run says so. One that is working goes on, but if something stops it
+before it is done, it ends there instead of waiting. A run you start with
+**Run now…** while the automation is paused still goes on after its wait.
 
 ### Keep one chat across runs
 
@@ -2590,6 +2617,14 @@ when something arrives below where you are reading, to jump to the latest.
   text. Hold Alt to send a drag to the agent, or Shift to select text in other
   mouse-aware terminal applications. Empty rows and right-side padding do not
   start selections.
+
+On a Mac, what Option does in a terminal depends on the keyboard layout. On
+**ABC**, **U.S.** and **U.S. International** it is Alt, so Option+B goes back a
+word in most shells. On every other layout, **ABC – Extended** and
+**U.S. International – PC** included, it types that layout's further characters,
+such as `{` or `@` on a German one. With an arrow key or Backspace it is Alt on
+every layout. This holds for terminals on your other devices too, whatever
+system they run. In a window on Linux, Alt is always Alt.
 
 A program that rings the bell or asks for a notification (OSC 9 or OSC 777)
 marks its pane as having something new until you look at it.

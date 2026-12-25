@@ -21,8 +21,8 @@ use super::{
     Outcome, RECENT, RECHECK, RETRY, Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State,
     Stop, Turn, Who,
     account_selection::{self, AccountSelection},
-    after, conversation_of, give_up, lineage_of, mailbox, now, owed_modes, resume, runtime, sooner,
-    unfinished, with_registry,
+    after, conversation_of, give_up, lineage_of, mailbox, network, now, owed_modes, resume,
+    runtime, sooner, unfinished, with_registry,
 };
 use crate::{
     account::{Account, AccountId},
@@ -443,6 +443,15 @@ impl Continuations {
             Ok(reread) => reread,
             Err(at) => return Ok(Look::At(Some(at))),
         };
+        if !followed.pressed
+            && wait.waits_for.is_some()
+            && wait.waits_for_usage()
+            && !network::may_connect()
+        {
+            // It is asked once, which would be lost without a network, as
+            // where its usage came back while the computer slept.
+            return Ok(Look::At(Some(after(now, RECHECK))));
+        }
         let not_before = self.state().not_before(wait.lineage);
         Ok(Look::Begin(Box::new(Begin {
             live: live.map(|(chat, turn, _, handle)| (chat, turn, handle)),
@@ -593,19 +602,28 @@ impl Continuations {
         &self,
         courier: &mailbox::Handle,
         host: &SharedHost,
-        lineage: Lineage,
+        begin: &Begin,
         chat: TerminalId,
-        turn: Option<Turn>,
         outcome: &Outcome,
     ) {
         let now = now();
+        let lineage = begin.wait.lineage;
+        let turn = begin.live.as_ref().map(|(_, turn, _)| *turn);
         let (after_, stopped) = {
             let mut state = self.state();
             let followed = state.waits.entry(lineage).or_default();
-            // What the person asked for outlasts what came in between.
-            followed.pressed &= matches!(outcome.after, After::Look | After::Refused);
+            // What the person asked for outlasts what came in between, and so
+            // does what they asked for while this looked, which it didn't know.
+            let unheard = followed.pressed && !begin.pressed;
+            followed.pressed &= matches!(outcome.after, After::Look | After::Refused)
+                || unheard
+                    && matches!(
+                        outcome.after,
+                        After::Waits | After::Holds | After::Closed | After::Slot
+                    );
             followed.overdue = false;
             let look = match outcome.after {
+                After::Waits if followed.pressed => None,
                 After::Waits => Some(RECHECK),
                 After::Look => Some(SETTLING),
                 After::Closed => Some(REOPEN),
@@ -614,6 +632,8 @@ impl Continuations {
             };
             followed.look = look.map(|look| after(now, look));
             followed.failures = match outcome.after {
+                // The person's word is worth as many attempts as at first.
+                After::Refused if unheard => 0,
                 After::Refused => followed.failures + 1,
                 After::Look | After::Closed => followed.failures,
                 _ => 0,
@@ -1173,10 +1193,15 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
     let accounts = AccountSelection::current(host)?.unattended(wait.run.is_some());
     let model = super::super::settings::normalize_recorded_model(provider, wait.kept.model.clone());
     let (model, effort) = (model.as_deref(), wait.kept.reasoning.as_deref());
-    if let Some(own) = wait
+    let own = wait
         .on
         .as_ref()
-        .and_then(|on| accounts.account(provider, on))
+        .and_then(|on| accounts.account(provider, on));
+    // Its connection comes back whatever account it is on.
+    if own.is_none() && wait.stays_on_account() {
+        return Ok(wait.passed(&accounts, None, model, effort) == Some(true));
+    }
+    if let Some(own) = own
         && (wait
             .passed(&accounts, Some(&own), model, effort)
             .unwrap_or_else(|| here && accounts.has_room(&own, wait.stopped_ms, model, effort))
@@ -1187,7 +1212,7 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
     {
         return Ok(true);
     }
-    let Some(on) = &wait.on else {
+    let Some(on) = wait.on.as_ref().filter(|_| !wait.stays_on_account()) else {
         return Ok(false);
     };
     // Asked again also where it waited for its own alone: the person may
@@ -1490,6 +1515,12 @@ fn decide(
         return Ok(());
     }
     if continuations.moving_lineage(host, lineage)? {
+        // cagents can also be finding out by itself whether it can go on, as
+        // it does just after the stop, and tries it for the person next.
+        if change == LimitWaitChange::Start && continuations.press_meanwhile(lineage) {
+            unfinished::wrote(host, chat, Who::Person, stops);
+            return Ok(());
+        }
         return Err("This conversation is going on already.".into());
     }
     let sessions = sessions(host, &wait)?;
@@ -1637,6 +1668,25 @@ impl Continuations {
             .waits
             .get(&lineage)
             .is_some_and(|followed| followed.pressed)
+    }
+
+    /// Notes that the person asks for the conversation of `lineage`, which
+    /// cagents is looking at, to go on. False where they chose something else
+    /// about it since that began.
+    fn press_meanwhile(&self, lineage: Lineage) -> bool {
+        let mut state = self.state();
+        if state
+            .moving
+            .as_ref()
+            .is_some_and(|moving| moving.picked || moving.wrote || moving.stopped || moving.closed)
+        {
+            return false;
+        }
+        let followed = state.waits.entry(lineage).or_default();
+        followed.pressed = true;
+        followed.look = None;
+        followed.gave_way = None;
+        true
     }
 
     /// Whether the conversation of `lineage` is being carried on now.

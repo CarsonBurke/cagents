@@ -707,6 +707,9 @@ pub(super) struct State {
     pub(super) automation_agent_floor: u64,
     /// Retain an exact source only while a withdrawn pane still projects here.
     withdrawn_automation_agents: HashMap<CardId, crate::agent_execution::Agent>,
+    /// The conversation each hidden run's chat last showed here, which storage
+    /// still holds for it, so that it can return with the one it has now.
+    detached_chats: HashMap<CardId, crate::chat::Session>,
     /// Exact closed pane identities, retained across reconnects to this registry.
     pub(super) closed: HashSet<CardId>,
     /// Line reveal request IDs already seen by this window (including baseline
@@ -1171,6 +1174,7 @@ impl State {
             metadata_revisions,
             automation_agent_floor,
             withdrawn_automation_agents,
+            detached_chats,
             closed,
             seen_reveals,
             pending_reveals,
@@ -1263,6 +1267,7 @@ impl State {
             metadata_revisions: metadata_revisions.clone(),
             automation_agent_floor: *automation_agent_floor,
             withdrawn_automation_agents: withdrawn_automation_agents.clone(),
+            detached_chats: detached_chats.clone(),
             closed: closed.clone(),
             seen_reveals: seen_reveals.clone(),
             pending_reveals: pending_reveals.clone(),
